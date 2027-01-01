@@ -3707,16 +3707,34 @@ priv fn cl_pump_io(mut st: ClState, poll_ms: i64) needs { std.sys.Fs, ba_core.Co
         let status_opt: Option<ba_core.CosProcExit> = .None
         match st.worker {
             .Some(w) => {
-                for attempt in 0u64..4u64 {
+                // Close stdin and wait across the existing ERROR_GRACE_NS teardown
+                // window (same cadence as cl_stop_worker) before classifying stdout EOF,
+                // so a worker already terminating is reaped with its real exit status or
+                // signal before cl_stop_worker kills it.
+                let _ = ba_core.os_proc_close_stdin(w.handle)
+                let deadline = ba_core.sat_add_u64(ba_core.os_monotonic_ns(), ERROR_GRACE_NS)
+                loop {
                     match ba_core.os_proc_try_wait_status(w.handle) {
                         .Ok(opt) => match opt {
                             .Some(status) => {
                                 status_opt = .Some(status)
                                 break
                             }
-                            .None => if attempt + 1u64 < 4u64 {
-                                ba_core.os_sleep_ms(1u64)
-                            },
+                            .None => {
+                                let now = ba_core.os_monotonic_ns()
+                                if now >= deadline {
+                                    break
+                                }
+                                let rem_ms = (deadline - now) / 1_000_000u64
+                                let nap: u64 = if rem_ms > STOP_POLL_MS.to_u64() {
+                                    STOP_POLL_MS.to_u64()
+                                } else if rem_ms == 0u64 {
+                                    1u64
+                                } else {
+                                    rem_ms
+                                }
+                                ba_core.os_sleep_ms(nap)
+                            }
                         },
                         .Err(_e) => break,
                     }

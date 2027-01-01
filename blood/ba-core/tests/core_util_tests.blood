@@ -1922,6 +1922,34 @@ test "os proc try_wait_status separates exit 137 from SIGKILL" {
             .None => assert false,
         }
         ba_core.os_proc_free(h_sig)
+
+        // First-reap via nonblocking try_wait_status (without a prior blocking wait).
+        let env3 = Vec.new<str>()
+        let fds3 = Vec.new<i32>()
+        let argv_nb = Vec.with_capacity<str>(2u64)
+        argv_nb.push("-c")
+        argv_nb.push("kill -9 $$$$")
+        let (h_nb, pid_nb) = ba_core.os_proc_spawn("/bin/sh", argv_nb, env3, "", "", fds3)?
+        let _ = pid_nb
+        let nb_status: Option<ba_core.CosProcExit> = .None
+        let nb_deadline = ba_core.sat_add_u64(ba_core.os_monotonic_ns(), 5_000_000_000u64)
+        while nb_status is .None && ba_core.os_monotonic_ns() < nb_deadline {
+            match ba_core.os_proc_try_wait_status(h_nb)? {
+                .Some(v) => { nb_status = .Some(v) },
+                .None => ba_core.os_sleep_ms(1u64),
+            }
+        }
+        match nb_status {
+            .Some(v) => match v {
+                ba_core.CosProcExit.Signal { number } => assert number == 9i32,
+                ba_core.CosProcExit.Code { code } => {
+                    let _ = code
+                    assert false
+                },
+            },
+            .None => assert false,
+        }
+        ba_core.os_proc_free(h_nb)
     }
 }
 
