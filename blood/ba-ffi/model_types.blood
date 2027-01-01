@@ -99,6 +99,8 @@ pub struct ModifierEntry {
     pub show_render: bool = true
     /// Distinct render subdivision level (0 = same as spec.count).
     pub render_count: u32 = 0u32
+    /// True when render_levels was explicitly set (including to 0).
+    pub has_render_count: bool = false
 }
 
 pub struct MeshData {
@@ -471,6 +473,7 @@ pub struct ImageData {
     pub library: Option<str> = .None
     pub is_override: bool = false
     pub override_ref: str = ""
+    pub packed_bytes: Vec<u8> = Vec.new<u8>()
 }
 
 // ---- Lights, Cameras, Armatures, Objects, Collections ----

@@ -829,6 +829,54 @@ priv fn dynamics_raw_cull_aabb(
 
 // ---- Triangle-mesh clamping geometry ----
 
+priv struct dynamics_ClampJob {
+    pub shared: std.sync.Shared<ba_hair_gpu.MeshCollider>
+    priv worker_index: u64
+    pub offsets: Vec<u32>
+    pub points: Vec<[f32; 3]>
+    pub radii: Vec<f32>
+    pub clearance: f32
+    pub max_depth: f32
+    pub keep_roots: bool
+    pub preserve: bool
+}
+
+priv struct dynamics_ClampResult {
+    pub worker_index: u64
+    pub points: Vec<[f32; 3]>
+    pub lifted: u64
+}
+
+priv fn dynamics_clamp_worker(move job: dynamics_ClampJob) -> dynamics_ClampResult {
+    let shared = job.shared
+    let worker_index = job.worker_index
+    let offsets = job.offsets
+    let points = job.points
+    let radii = job.radii
+    let clearance = job.clearance
+    let max_depth = job.max_depth
+    let keep_roots = job.keep_roots
+    let preserve = job.preserve
+    let lifted = std.sync.Shared.with(shared, { mesh => {
+        ba_hair_gpu.clamp_strands_outside_mesh(
+            offsets.view_of(),
+            mut points,
+            radii.view_of(),
+            mesh,
+            clearance,
+            max_depth,
+            keep_roots,
+            preserve,
+        )
+    }})
+    std.sync.Shared.release(move shared)
+    dynamics_ClampResult {
+        worker_index: worker_index
+        points: move points
+        lifted: lifted
+    }
+}
+
 priv fn dynamics_clamp_points(
     offsets: [u32],
     move points: Vec<[f32; 3]>,
@@ -837,7 +885,7 @@ priv fn dynamics_clamp_points(
     clearance: f32,
     max_depth: f32,
     flags: u32,
-) -> (Vec<[f32; 3]>, u64) {
+) -> (Vec<[f32; 3]>, u64) needs { std.sys.Threads, ba_edit.EditOs } {
     if offsets.len() < 2u64 || points.is_empty() || mesh.curr.is_empty() {
         return (move points, 0u64)
     }
@@ -869,16 +917,124 @@ priv fn dynamics_clamp_points(
     ) catch {
         _ => return (move points, 0u64),
     }
-    let lifted = ba_hair_gpu.clamp_strands_outside_mesh(
-        offsets,
-        mut points,
-        radii,
-        bvh,
-        clearance,
-        max_depth,
-        keep_roots,
-        preserve,
-    )
+    let strand_count = offsets.len() - 1u64
+    let par = ba_edit.os_available_parallelism()
+    let mut_workers = if par < 1u64 { 1u64 } else { par }
+    if mut_workers > strand_count {
+        mut_workers = strand_count
+    }
+    if strand_count < 16u64 || mut_workers <= 1u64 {
+        let lifted = ba_hair_gpu.clamp_strands_outside_mesh(
+            offsets,
+            mut points,
+            radii,
+            bvh,
+            clearance,
+            max_depth,
+            keep_roots,
+            preserve,
+        )
+        return (points, lifted)
+    }
+
+    let n_workers = mut_workers
+    let shared = std.sync.Shared.new(move bvh)
+    let results: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(n_workers)
+    let lifts: Vec<u64> = Vec.filled(n_workers, 0u64)
+    let bases: Vec<u64> = Vec.with_capacity<u64>(n_workers)
+    let wi0 = 0u64
+    while wi0 < n_workers {
+        results.push(Vec.new<[f32; 3]>())
+        wi0 = wi0 + 1u64
+    }
+    let handles: Vec<std.sys.Thread<dynamics_ClampResult>> = Vec.new_linear<std.sys.Thread<dynamics_ClampResult>>()
+    let base_count = strand_count / n_workers
+    let extra = strand_count % n_workers
+    let s0 = 0u64
+    let wi = 0u64
+    while wi < n_workers {
+        let count = base_count + if wi < extra { 1u64 } else { 0u64 }
+        let s1 = s0 + count
+        let p0 = offsets[s0].to_u64()
+        let p1 = offsets[s1].to_u64()
+        let pn = p1 - p0
+        bases.push(p0)
+        let off_chunk: Vec<u32> = Vec.with_capacity(count + 1u64)
+        let oi = s0
+        while oi <= s1 {
+            off_chunk.push((offsets[oi].to_u64() - p0).to_u32())
+            oi = oi + 1u64
+        }
+        let pts_chunk: Vec<[f32; 3]> = Vec.with_capacity(pn)
+        let pk = 0u64
+        while pk < pn {
+            pts_chunk.push(points[p0 + pk])
+            pk = pk + 1u64
+        }
+        let rad_chunk: Vec<f32> = Vec.with_capacity(pn)
+        let rk = 0u64
+        while rk < pn {
+            if p0 + rk < radii.len() {
+                rad_chunk.push(radii[p0 + rk])
+            } else {
+                rad_chunk.push(35.0e-6f32)
+            }
+            rk = rk + 1u64
+        }
+        let job = dynamics_ClampJob {
+            shared: std.sync.Shared.share(shared)
+            worker_index: wi
+            offsets: move off_chunk
+            points: move pts_chunk
+            radii: move rad_chunk
+            clearance: clearance
+            max_depth: max_depth
+            keep_roots: keep_roots
+            preserve: preserve
+        }
+        let sp = std.sys.Thread.spawn(
+            move job,
+            std.sys.Thread.Options { name: .Some("hair-clamp"), stack_bytes: .None },
+            dynamics_clamp_worker,
+        )
+        match sp {
+            .Ok(th) => {
+                handles.push_linear(move th)
+            }
+            .Err(std.sys.Thread.SpawnError { arg: failed, error: spawn_error }) => {
+                let _ = spawn_error
+                let out = dynamics_clamp_worker(move failed)
+                let owi = out.worker_index
+                let ol = out.lifted
+                results[owi] = move out.points
+                lifts[owi] = ol
+            }
+        }
+        s0 = s1
+        wi = wi + 1u64
+    }
+    handles.drain_with { move th =>
+        let out = std.sys.Thread.join(move th)
+        let owi = out.worker_index
+        let ol = out.lifted
+        results[owi] = move out.points
+        lifts[owi] = ol
+    }
+    std.sync.Shared.release(move shared)
+    let lifted = 0u64
+    let wj = 0u64
+    while wj < n_workers {
+        let base_off = bases[wj]
+        let out_pts = results[wj]
+        let k = 0u64
+        let chunk_len = out_pts.len()
+        while k < chunk_len {
+            points[base_off + k] = out_pts[k]
+            k = k + 1u64
+        }
+        lifted = lifted + lifts[wj]
+        wj = wj + 1u64
+    }
     (points, lifted)
 }
 
@@ -1964,7 +2120,7 @@ pub fn impl_ba_hair_clamp_raw(
     flags: u32,
     out_positions: u64,
     out_lifted: u64,
-) needs { std.Unsafe } fails { FfiError } {
+) needs { std.Unsafe, std.sys.Threads, ba_edit.EditOs } fails { FfiError } {
     if strand_count == 0u64 || point_count == 0u64 {
         fail err_invalid("ba_hair_clamp_raw requires non-empty strands and points")
     }
@@ -2063,7 +2219,7 @@ priv fn dynamics_write_f32_values(
     }
 }
 
-priv fn dynamics_clamp_raw_skin(parsed: dynamics_RawHair, move points: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+priv fn dynamics_clamp_raw_skin(parsed: dynamics_RawHair, move points: Vec<[f32; 3]>) -> Vec<[f32; 3]> needs { std.sys.Threads, ba_edit.EditOs } {
     if (parsed.flags & BA_HAIR_RAW_SKIN_COLLIDE) == 0u32 {
         return points
     }

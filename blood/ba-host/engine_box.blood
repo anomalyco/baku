@@ -2160,10 +2160,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
             ba_commands.handlers.session.work_finished(mut eb.state)
             match res {
                 .Ok(rep) => {
-                    let digest = match eb.state.cached_sequence_digest(eb.engine) {
-                        .Ok(d) => ba_commands.jv.hex_32(d),
-                        .Err(_) => "".clone(),
-                    }
+                    let digest = rep.sequence_digest.clone()
                     let out_frames = Vec.new<ba_ui_rpc.RenderedFrame>()
                     for f in rep.frames.clone() {
                         out_frames.push(ba_ui_rpc.RenderedFrame {

@@ -579,8 +579,11 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
 int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
     static int (*real_getsockname)(int, struct sockaddr *, socklen_t *) = NULL;
     if (!real_getsockname) real_getsockname = dlsym(RTLD_NEXT, "getsockname");
+    socklen_t orig_len = addrlen ? *addrlen : 0;
     int rc = real_getsockname(fd, addr, addrlen);
-    if (rc == 0 && g_advertise_port != 0 && addr && addrlen && *addrlen >= (socklen_t)sizeof(struct sockaddr_in)
+    if (rc == 0 && g_advertise_port != 0 && addr && addrlen
+        && orig_len >= (socklen_t)sizeof(struct sockaddr_in)
+        && *addrlen >= (socklen_t)sizeof(struct sockaddr_in)
         && addr->sa_family == AF_INET) {
         struct sockaddr_in *sin = (struct sockaddr_in *)addr;
         if (ntohs(sin->sin_port) == g_home_port) {

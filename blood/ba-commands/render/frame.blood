@@ -652,6 +652,12 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     if wants_farm && ff.format != "PNG" && ff.format != "OPEN_EXR" && ff.format != "OPEN_EXR_MULTILAYER" {
         return .Err(invalid("Farm rendering supports PNG, OPEN_EXR and OPEN_EXR_MULTILAYER, not ${ff.format}", "Pass file_format PNG, OPEN_EXR or OPEN_EXR_MULTILAYER, or omit --worker/--farm."))
     }
+    if wants_farm && engine_name != "CYCLES" {
+        if remote_worker || cloud_only {
+            return .Err(ba_commands.render.farm.farm_worker_refusal("not_cycles"))
+        }
+        wants_farm = false
+    }
     let _applied_frames: u64 = ba_commands.physics.fluid.playback.apply_frame_all(mut ctx.engine, ff.frame)?
     ensure_live_sim_frame(mut ctx, ff.frame)?
     let view_opt = ba_commands.jv.get(params, "view")

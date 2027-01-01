@@ -231,6 +231,7 @@ priv fn lp_exec_plugin(
     mut e: ba_commands.dom.NativeEngine,
     req: ba_commands.svc.types.PluginExecReq,
 ) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> needs {
+    ba_farm.FarmOs,
     FfiOs,
     ba_host.HostOs,
     std.sys.Fs,
@@ -1045,6 +1046,7 @@ priv fn lp_prepare_has_jet_liquid(st: SceneState) -> bool {
 }
 
 pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
+    ba_farm.FarmOs,
     FfiOs,
     ba_host.HostOs,
     std.sys.Fs,

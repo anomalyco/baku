@@ -536,7 +536,7 @@ priv fn fe_bundle_recheck(
     engine: ba_commands.dom.NativeEngine,
     bundle: ba_commands.render_export.fluids.Bundle,
     root: Option<str>,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let names = Vec.new<str>()
     if bundle.has_sim {
         let sim = bundle.sim

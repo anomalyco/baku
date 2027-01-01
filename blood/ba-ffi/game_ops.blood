@@ -1858,6 +1858,7 @@ priv fn game_ops_remap_image_paths(mut st: SceneState, from_dir: Option<str>, to
             .None => {},
         }
     }
+    st.edited = true
 }
 
 priv fn game_ops_save_blend_snapshot(

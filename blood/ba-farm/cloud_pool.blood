@@ -2103,19 +2103,23 @@ pub fn pool_permit(ctx: CloudCtx, ids: str, skip_home: bool) -> str
         fail farm_err(.Invalid, "expected public invite ID(s)")
     }
     let parsed = Vec.new<Id16>()
+    let norm_parts = Vec.new<str>()
     for part in parts {
         if !pool_is_hex32(part.clone()) {
             fail farm_err(.Invalid, "expected public invite ID(s)")
         }
-        parsed.push(pool_parse_invite(part.clone())?)
+        let pid = pool_parse_invite(part.clone())?
+        parsed.push(pid)
+        norm_parts.push(hex_encode_16(pid.raw))
     }
     let env = pool_admin_env(ctx)
-    let outcome = pool_await_ready(ctx, parts.clone(), false)?
+    let outcome = pool_await_ready(ctx, norm_parts, false)?
     let ready_ids = Vec.new<Id16>()
     for id in parsed {
+        let want = hex_encode_16(id.raw)
         let is_ready = false
         for rid in outcome.ready.clone() {
-            if rid == hex_encode_16(id.raw) { is_ready = true }
+            if std.text.ascii_lower_str(rid) == want { is_ready = true }
         }
         if is_ready {
             ready_ids.push(id)

@@ -123,7 +123,7 @@ pub layer MockEnvBase = {
     std.sys.SystemProcess,
     std.sys.SystemStdio,
     std.sys.Random.Live,
-    ba_supervisor.SupOs
+    ba_supervisor.SupOs, ba_farm.FarmOs
 }
 
 pub layer MockEnvOk = {

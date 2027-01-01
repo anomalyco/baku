@@ -1583,6 +1583,30 @@ priv fn dd_remap_one(stored: str, src_parts: Vec<str>, src_norm: str, dst_parts:
     dd_parts_join_relative(dst_parts, abs_parts)
 }
 
+priv fn dd_remap_override_ref(raw: str, src_parts: Vec<str>, src_norm: str, dst_parts: Vec<str>) -> str {
+    if !std.text.starts_with(raw.clone(), "//") { return raw.clone() }
+    let idx: Option<u64> = .None
+    let k = raw.len
+    while k > 0u64 {
+        k = k - 1u64
+        if raw.byte(k) == 58u8 {
+            if k > 2u64 { idx = .Some(k) }
+            break
+        }
+    }
+    match idx {
+        .Some(pos) => {
+            let path_part = raw[0u64..pos].clone()
+            let tail = raw[pos..raw.len()].clone()
+            let rem = dd_remap_one(path_part, src_parts, src_norm, dst_parts)
+            let out = rem
+            out.push(tail)
+            out
+        },
+        .None => dd_remap_one(raw, src_parts, src_norm, dst_parts),
+    }
+}
+
 priv fn dd_library_dir(doc: MemDoc, lib_name: Option<str>, doc_path: str) -> str {
     let name: str = match lib_name {
         .Some(n) => n.clone(),
@@ -2974,6 +2998,22 @@ count = count + 1u64 }
             let rem: str = dd_remap_one(e.doc.libraries[i].filepath.clone(), src_parts, src_norm, dst_parts)
             if rem != e.doc.libraries[i].filepath { e.doc.libraries[i].filepath = rem
 count = count + 1u64 }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.objects.len() {
+        match e.doc.objects[i].override_ref.clone() {
+            .Some(oref) => {
+                if std.text.starts_with(oref.clone(), "//") {
+                    let rem = dd_remap_override_ref(oref.clone(), src_parts.clone(), src_norm.clone(), dst_parts.clone())
+                    if rem != oref {
+                        e.doc.objects[i].override_ref = .Some(rem)
+                        count = count + 1u64
+                    }
+                }
+            },
+            .None => {},
         }
         i = i + 1u64
     }

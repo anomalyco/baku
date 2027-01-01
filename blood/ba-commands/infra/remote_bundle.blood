@@ -1123,11 +1123,19 @@ priv fn scan_literal(
     .Ok(())
 }
 
-priv fn discover_manifests(roots: [str], project: Option<str>) -> (Vec<ba_commands.svc.types.ExtManifest>, Vec<str>) {
-    let manifests = Vec.new<ba_commands.svc.types.ExtManifest>()
+priv fn discover_manifests(roots: [str], project: Option<str>) -> (Vec<ba_commands.svc.types.ExtManifest>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let projects = Vec.new<str>()
+    let i = 0u64
+    while i < roots.len() {
+        projects.push(roots[i].clone())
+        i = i + 1u64
+    }
+    match project {
+        .Some(p) => if p.len() > 0u64 { projects.push(p.clone()) },
+        .None => {},
+    }
+    let manifests = ba_commands.farm_abi.discover_ext_manifests_local(projects.view_of())
     let notes = Vec.new<str>()
-    let _ = roots
-    let _ = project
     (manifests, notes)
 }
 
@@ -2193,9 +2201,52 @@ pub fn pack_input_bundle(input: PackInput) -> Result<PackedInputSummary, ba_prot
         }
         ari = ari + 1u64
     }
-    let new_sources = spec.extensions.sources.clone()
+    let out_sources = Vec.new<ba_farm.ExtSource>()
+    let osi = 0u64
+    while osi < spec.extensions.sources.len() {
+        out_sources.push(spec.extensions.sources[osi].clone())
+        osi = osi + 1u64
+    }
+    let aug_entries = manifests_by_id.entries_cloned()
+    let aei = 0u64
+    while aei < aug_entries.len() {
+        let pair = aug_entries[aei].clone()
+        let (_id_key, manifest) = pair
+        aei = aei + 1u64
+        let mid = manifest.id.clone()
+        let needed = false
+        let ari = 0u64
+        while ari < augment_required.len() {
+            if augment_required[ari].id == mid {
+                needed = true
+                break
+            }
+            ari = ari + 1u64
+        }
+        if !needed {
+            continue
+        }
+        let has = false
+        let oi = 0u64
+        while oi < out_sources.len() {
+            if out_sources[oi].id == mid && out_sources[oi].target is .None {
+                has = true
+                break
+            }
+            oi = oi + 1u64
+        }
+        if has {
+            continue
+        }
+        let dir = manifest.dir.clone()
+        let abs = match ba_commands.path.absolutize(dir.clone()) {
+            .Ok(p) => p,
+            .Err(_) => dir,
+        }
+        out_sources.push(ba_farm.ExtSource { id: mid, source: abs, target: .None })
+    }
     spec.extensions.required = required
-    spec.extensions.sources = new_sources
+    spec.extensions.sources = out_sources
 
     let out_parent_opt = ba_commands.path.parent(input.out_path)
     match out_parent_opt {

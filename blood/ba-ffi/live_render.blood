@@ -262,6 +262,7 @@ priv fn lr_core_from_scene(scene: SceneState) -> ba_core.dom.NativeEngine needs 
     ba_core.CoreOs,
     std.sys.Fs,
     std.sys.Env,
+    ba_farm.FarmOs,
 } fails { FfiError } {
     let cmd = lr_cmd_from_scene(scene)?
     match ba_host.core_engine_from_cmd(cmd) {
@@ -282,6 +283,7 @@ priv fn lr_render_preview(
     std.sys.Fs,
     std.sys.Env,
     graphics.gpu.Gpu,
+    ba_farm.FarmOs,
 } fails { FfiError } {
     let core = lr_core_from_scene(scene)?
     let settings = ba_core.preview_raster.Settings.default()
@@ -823,6 +825,7 @@ priv fn lr_bake_cycles(
     std.sys.Fs,
     std.sys.Env,
     std.sys.Process,
+    ba_farm.FarmOs,
 } fails { FfiError } {
     if req.width == 0u32 || req.height == 0u32 || req.samples == 0u32 {
         fail err_invalid("bake dimensions and samples must be positive")
@@ -982,6 +985,7 @@ pub layer RenderBackendLive: RenderBackend needs {
     std.sys.Env,
     std.sys.Process,
     graphics.gpu.Gpu,
+    ba_farm.FarmOs,
 } {
     fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError } {
         lr_warm_spawn(binary, device)?

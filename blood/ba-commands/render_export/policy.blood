@@ -316,7 +316,7 @@ priv fn is_denied_lexical(path: str) -> bool {
     false
 }
 
-priv fn path_starts_with_dir(path: str, dir: str) -> bool {
+priv fn path_starts_with_dir_ci(path: str, dir: str) -> bool {
     let os = std.os.target()
     match os {
         .Windows | .MacOs => {
@@ -330,6 +330,14 @@ priv fn path_starts_with_dir(path: str, dir: str) -> bool {
             }
             true
         }
+        _ => ba_commands.path.is_under(path, dir),
+    }
+}
+
+priv fn path_starts_with_dir(path: str, dir: str) -> bool {
+    let os = std.os.target()
+    match os {
+        .Windows => path_starts_with_dir_ci(path, dir),
         _ => ba_commands.path.is_under(path, dir),
     }
 }
@@ -358,35 +366,15 @@ priv fn canonicalize_opt(p: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// Raw protected directories derived from XDG-style environment variables.
-priv fn baku_raw_protected_dirs() -> Vec<str> needs { std.sys.Env } {
+/// Raw Baku config/state/runtime directories (matches platform::{config,state,runtime}_dir).
+priv fn baku_raw_protected_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out = Vec.new<str>()
-    let home_opt: Option<str> = std.sys.Env.var("HOME")
-    let home: str = match home_opt {
-        .Some(h) => h.clone(),
-        .None => "",
-    }
-    let xch: Option<str> = std.sys.Env.var("XDG_CONFIG_HOME")
-    match xch {
-        .Some(s) => if !s.is_empty() { out.push(s.clone()) },
-        .None => if !home.is_empty() {
-            out.push(ba_commands.path.join(home, ".config"))
-        },
-    }
-    let xsh: Option<str> = std.sys.Env.var("XDG_STATE_HOME")
-    match xsh {
-        .Some(s) => if !s.is_empty() { out.push(s.clone()) },
-        .None => if !home.is_empty() {
-            out.push(ba_commands.path.join(home, ".local/state"))
-        },
-    }
-    let xrh: Option<str> = std.sys.Env.var("XDG_RUNTIME_DIR")
-    match xrh {
-        .Some(s) => if !s.is_empty() { out.push(s.clone()) },
-        .None => if !home.is_empty() {
-            out.push(ba_commands.path.join(home, ".runtime"))
-        },
-    }
+    let cfg = ba_protocol.config_dir()
+    if !cfg.is_empty() { out.push(cfg) }
+    let st = ba_protocol.state_dir()
+    if !st.is_empty() { out.push(st) }
+    let rt = ba_protocol.runtime_dir()
+    if !rt.is_empty() { out.push(rt) }
     out
 }
 
@@ -425,7 +413,7 @@ pub fn is_protected_path(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let dirs = protected_dirs()
     let i: u64 = 0u64
     while i < dirs.len() {
-        if path_starts_with_dir(norm, dirs[i]) { return true }
+        if path_starts_with_dir_ci(norm, dirs[i]) { return true }
         i += 1u64
     }
     false
@@ -616,6 +604,15 @@ priv fn path_inside_root_any(p: str, root_norm: str, canon_root: str) -> bool {
     false
 }
 
+/// Lexical root check that accepts case variants on case-insensitive volume
+/// spelling before the physical target is verified case-sensitively.
+priv fn path_inside_root_any_lexical(p: str, root_norm: str, canon_root: str) -> bool {
+    let pn = ba_commands.path.normalize(p)
+    if root_norm.len() > 0u64 && path_starts_with_dir_ci(pn.clone(), root_norm) { return true }
+    if canon_root.len() > 0u64 && path_starts_with_dir_ci(pn, canon_root) { return true }
+    false
+}
+
 /// Root-aware symlink chain walk for explicit asset roots. Returns the first
 /// protected or out-of-root lexical target (including dangling links).
 priv fn check_symlink_confinement_root(
@@ -740,7 +737,7 @@ pub fn check_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> R
     if is_protected_path(canon_root) {
         return .Err(ExportError.denied(canon_root))
     }
-    if !path_inside_root_any(lexical.clone(), root_norm.clone(), canon_root.clone()) {
+    if !path_inside_root_any_lexical(lexical.clone(), root_norm.clone(), canon_root.clone()) {
         return .Err(ExportError.denied(lexical))
     }
     let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(raw_path)
@@ -1091,4 +1088,79 @@ priv fn str_to_bytes(s: str) -> Vec<u8> {
         i += 1u64
     }
     v
+}
+priv fn verified_path_eq(a: str, b: str) -> bool {
+    let na = ba_commands.path.normalize(a)
+    let nb = ba_commands.path.normalize(b)
+    match std.os.target() {
+        .Windows => ba_commands.jv.lower(na) == ba_commands.jv.lower(nb),
+        _ => na == nb,
+    }
+}
+
+/// Open a previously canonicalized asset path with O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT,
+/// re-verify the kernel-resolved path of the opened descriptor against the expected canonical
+/// path, the protected-path denylist, and any explicit `strict_root` BEFORE reading bytes,
+/// and read directly from that verified descriptor (closing the check/open TOCTOU window).
+pub fn read_verified_asset(
+    canonical: str,
+    strict_root: Option<str>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let expected = ba_commands.path.normalize(canonical)
+    if !ba_commands.path.is_abs(expected) || is_protected_path(expected) {
+        return .Err(ExportError.denied(expected))
+    }
+    let canon_root_opt: Option<str> = match strict_root {
+        .Some(root_raw) => {
+            if !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
+                return .Err(ExportError.denied(expected))
+            }
+            let cr = match canonicalize_opt(root_raw) {
+                .Some(c) => ba_commands.path.normalize(c),
+                .None => ba_commands.path.normalize(root_raw),
+            }
+            if is_protected_path(cr) || !path_starts_with_dir(expected.clone(), cr.clone()) {
+                return .Err(ExportError.denied(expected))
+            }
+            .Some(cr)
+        },
+        .None => .None,
+    }
+    let opened: Result<(i32, str, u64), ba_farm.FosError> = try ba_farm.fos_open_verified_fd(expected.clone(), max_bytes)
+    let (fd, actual_raw, size_hint) = match opened {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e.code == -8i32 {
+                return .Err(ExportError.reason(TOO_LARGE).with_detail(e.msg))
+            }
+            if e.code == -6i32 {
+                return .Err(ExportError.denied(expected))
+            }
+            return .Err(ExportError.missing_path("cannot open file: ${e.msg}", expected))
+        },
+    }
+    defer { let _ = ba_farm.FarmOs.fd_close(fd) }
+    let actual = ba_commands.path.normalize(actual_raw)
+    if is_protected_path(actual) || !verified_path_eq(actual.clone(), expected.clone()) {
+        return .Err(ExportError.denied_symlink(expected, actual))
+    }
+    match canon_root_opt {
+        .Some(cr) => {
+            if !path_starts_with_dir(actual.clone(), cr) {
+                return .Err(ExportError.denied_symlink(expected, actual))
+            }
+        },
+        .None => {},
+    }
+    let read_res: Result<Vec<u8>, ba_farm.FosError> = try ba_farm.fos_read_opened_fd(fd, expected.clone(), size_hint, max_bytes)
+    match read_res {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => {
+            if e.code == -8i32 {
+                return .Err(ExportError.reason(TOO_LARGE).with_detail(e.msg))
+            }
+            .Err(ExportError.missing_path("cannot read file: ${e.msg}", expected))
+        },
+    }
 }

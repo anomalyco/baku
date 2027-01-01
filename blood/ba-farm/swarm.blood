@@ -930,7 +930,7 @@ priv fn swarm_status_kind(status: u8) -> FarmErrKind {
     }
 }
 
-pub fn swarm_session_reply_status(s: SwarmHub, req: CSyncReq) -> u8 {
+pub fn swarm_session_reply_status(s: SwarmHub, req: CSyncReq, caller: Option<Hash32>) -> u8 {
     if s.active.revoked {
         return swarm_STATUS_REVOKED
     }
@@ -962,14 +962,29 @@ pub fn swarm_session_reply_status(s: SwarmHub, req: CSyncReq) -> u8 {
         return swarm_STATUS_REVOKED
     }
     let caller_ok = false
-    for peer in tok.peers {
-        if peer.epoch == req.caller_epoch {
-            caller_ok = true
-            break
-        }
+    match caller {
+        .Some(cid) => {
+            for peer in tok.peers {
+                if peer.epoch == req.caller_epoch && swarm_hash_eq(peer.id, cid) {
+                    caller_ok = true
+                    break
+                }
+            }
+        },
+        .None => {
+            for peer in tok.peers {
+                if peer.epoch == req.caller_epoch {
+                    caller_ok = true
+                    break
+                }
+            }
+        },
     }
     if !caller_ok {
         return swarm_STATUS_UNAUTHORIZED
+    }
+    if s.extra.leaves.len() == 0u64 && s.extra.expected.len() == 0u64 {
+        return swarm_STATUS_NOT_FOUND
     }
     if s.extra.leaves.len() > 0u64 {
         let found = false
@@ -1025,7 +1040,7 @@ priv fn swarm_chunk_allowed(s: SwarmHub, chunk: CasChunk) -> bool {
         }
         return false
     }
-    true
+    false
 }
 
 priv fn swarm_tp_bind(cfg: BindConfig) -> u64 needs { FarmTransport } fails { FarmError } {
@@ -1466,7 +1481,7 @@ priv fn swarm_read_request(stream: u64) -> CSyncReq needs { FarmTransport } fail
     req
 }
 
-pub fn swarm_session_serve(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+pub fn swarm_session_serve(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, caller: Option<Hash32>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
     let req_opt: Option<CSyncReq> = try {
         let r = swarm_read_request(stream)?
         .Some(r)
@@ -1485,7 +1500,7 @@ pub fn swarm_session_serve(mut s: SwarmHub, cache: view std.sync.Shared<std.sync
         swarm_write_status_quiet(stream, swarm_STATUS_REVOKED)
         return
     }
-    let status = swarm_session_reply_status(s, req)
+    let status = swarm_session_reply_status(s, req, caller)
     if status != swarm_STATUS_OK {
         swarm_write_status_quiet(stream, status)
         return

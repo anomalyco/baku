@@ -1809,6 +1809,88 @@ priv fn combined_build_failure(out: std.sys.Output) -> str {
     combined
 }
 
+priv fn discover_ext_pkgs_for(source: str, entry_name: str, modules: [(str, str)]) -> Vec<ExtPkgInput> needs { std.sys.Fs, std.sys.Env } {
+    let used = Vec.new<str>()
+    let uses = scan_top_level_uses(source)
+    let ui = 0u64
+    while ui < uses.len() {
+        let root = root_pkg(uses[ui].0.clone())
+        if root.len() > 0u64 && !ba_commands.jv.contains_str(used.view_of(), root.clone()) {
+            used.push(root)
+        }
+        ui = ui + 1u64
+    }
+    let mi = 0u64
+    while mi < modules.len() {
+        let muses = scan_top_level_uses(modules[mi].1.clone())
+        let mui = 0u64
+        while mui < muses.len() {
+            let root = root_pkg(muses[mui].0.clone())
+            if root.len() > 0u64 && !ba_commands.jv.contains_str(used.view_of(), root.clone()) {
+                used.push(root)
+            }
+            mui = mui + 1u64
+        }
+        mi = mi + 1u64
+    }
+    let out = Vec.new<ExtPkgInput>()
+    if used.len() == 0u64 {
+        return out
+    }
+    let projects = Vec.new<str>()
+    match ba_commands.path.parent(entry_name.clone()) {
+        .Some(p) => {
+            let cur = p.clone()
+            let depth = 0u64
+            while cur.len() > 1u64 && depth < 4u64 {
+                if !ba_commands.jv.contains_str(projects.view_of(), cur.clone()) {
+                    projects.push(cur.clone())
+                }
+                match ba_commands.path.parent(cur.clone()) {
+                    .Some(par) => if par == cur { break } else { cur = par },
+                    .None => break,
+                }
+                depth = depth + 1u64
+            }
+        },
+        .None => {},
+    }
+    let manifests = ba_commands.farm_abi.discover_ext_manifests_local(projects.view_of())
+    let di = 0u64
+    while di < manifests.len() {
+        let m = manifests[di].clone()
+        di = di + 1u64
+        match m.blood_pkg.clone() {
+            .Some(pkg) => {
+                if pkg.name.len() == 0u64 || pkg.dir.len() == 0u64 {
+                    continue
+                }
+                if !ba_commands.jv.contains_str(used.view_of(), pkg.name.clone()) {
+                    continue
+                }
+                if !ba_commands.path.is_file(ba_commands.path.join(pkg.dir.clone(), "package.blood")) {
+                    continue
+                }
+                let dup = false
+                let oi = 0u64
+                while oi < out.len() {
+                    if out[oi].name == pkg.name {
+                        dup = true
+                        break
+                    }
+                    oi = oi + 1u64
+                }
+                if !dup {
+                    let ver = if pkg.version.len() > 0u64 { pkg.version.clone() } else { m.version.clone() }
+                    out.push(ExtPkgInput { name: pkg.name, dir: pkg.dir, version: ver })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
 pub fn compile_or_cached(
     source: str,
     entry_name: str,
@@ -1818,6 +1900,20 @@ pub fn compile_or_cached(
     abi_tag: str,
 ) -> Result<CompiledPlugin, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
+    let eff_exts = Vec.new<ExtPkgInput>()
+    let xi = 0u64
+    while xi < exts.len() {
+        eff_exts.push(exts[xi].clone())
+        xi = xi + 1u64
+    }
+    if eff_exts.len() == 0u64 {
+        let found = discover_ext_pkgs_for(source.clone(), entry_name.clone(), modules)
+        let fi = 0u64
+        while fi < found.len() {
+            eff_exts.push(found[fi].clone())
+            fi = fi + 1u64
+        }
+    }
     let cache_dir = ba_commands.path.join(runtime_root, BLOOD_CACHE_SUBDIR)
     let marker = ba_commands.path.join(cache_dir, ".keep")
     match ba_commands.path.ensure_parent(marker) {
@@ -1851,11 +1947,11 @@ pub fn compile_or_cached(
     let shim_c = sdk_aux.1
     let hotload_blood = sdk_aux.2
     let sdk_hash_val = sdk_hash_hex(sdk_files.view_of())
-    let ext_names = Vec.with_capacity<str>(exts.len())
+    let ext_names = Vec.with_capacity<str>(eff_exts.len())
     let ei: u64 = 0
-    while ei < exts.len() {
-        let ename = exts[ei].name.clone()
-        let edir = exts[ei].dir.clone()
+    while ei < eff_exts.len() {
+        let ename = eff_exts[ei].name.clone()
+        let edir = eff_exts[ei].dir.clone()
         if !ba_commands.path.is_dir(edir) {
             return .Err(ba_commands.jv.err_state_hint("extension package '${ename}' directory '${edir}' does not exist", MISSING_EXT_FIX_HINT))
         }
@@ -1876,7 +1972,7 @@ pub fn compile_or_cached(
         .Some(err) => return .Err(ba_commands.jv.err_script_hint(err.diagnostics, err.fix_hint)),
         .None => (),
     }
-    let combined_sdk_hash = match hash_ext_dirs(sdk_hash_val, exts) {
+    let combined_sdk_hash = match hash_ext_dirs(sdk_hash_val, eff_exts.view_of()) {
         .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
@@ -1903,7 +1999,7 @@ pub fn compile_or_cached(
     } else {
         generate_entry_wrapper(ns)
     }
-    let cache_key = compute_cache_key(prepared_source, prepared_modules.view_of(), combined_sdk_hash, exts, EXPECTED_BLOOD_VERSION, abi_tag)
+    let cache_key = compute_cache_key(prepared_source, prepared_modules.view_of(), combined_sdk_hash, eff_exts.view_of(), EXPECTED_BLOOD_VERSION, abi_tag)
     let ext = plugin_extension()
     let artifact_path = ba_commands.path.join(cache_dir, "${cache_key}${ext}")
     if ba_commands.path.is_file(artifact_path) {
@@ -1921,7 +2017,7 @@ pub fn compile_or_cached(
         sdk_hash_val.clone()
     }
     let ws_dir = ba_commands.path.join(cache_dir, "workspace-${short_hash}")
-    match ensure_workspace_staged(ws_dir, combined_sdk_hash, sdk_files.view_of(), baku_h, shim_c, hotload_blood, exts) {
+    match ensure_workspace_staged(ws_dir, combined_sdk_hash, sdk_files.view_of(), baku_h, shim_c, hotload_blood, eff_exts.view_of()) {
         .Ok(_) => (),
         .Err(e) => return .Err(e),
     }

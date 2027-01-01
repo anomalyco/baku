@@ -71,6 +71,7 @@ pub struct BinaryRenderSequenceReply {
     pub engine: str,
     pub device: str,
     pub mp4_path: str,
+    pub sequence_digest: str,
 }
 
 priv struct ResolvedFrames {
@@ -913,7 +914,9 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     }
     let farm_ineligibility: Option<std.json.Value> = .None
     let local_fallback_warning: str = ""
-    if !home_worker && (farm_choice.0 || explicit_farm || explicit_remote || cloud_only || permit_present) {
+    let store_enabled: bool = bin_frame_store_root() is .Some(_)
+    let use_farm_now: bool = (farm_choice.0 && !store_enabled) || explicit_farm || explicit_remote || cloud_only || permit_present
+    if !home_worker && use_farm_now {
         let unpinned_auto: bool = !explicit_remote && !cloud_only
         let skip_reason: str = ""
         if unpinned_auto && frames.len() < 2u64 {
@@ -2035,6 +2038,30 @@ pub fn render_sequence_binary(mut ctx: ba_commands.state.CommandContext, req: Bi
         })
         i += 1u64
     }
+    let digest_w = ba_commands.jv.BinWriter.with_capacity(160u64)
+    let seq_base: [u8; 32] = match ctx.state.cached_sequence_digest(ctx.engine) {
+        .Ok(d) => d,
+        .Err(_) => [0u8; 32],
+    }
+    let sbi = 0u64
+    while sbi < 32u64 {
+        digest_w.put_u8(seq_base[sbi])
+        sbi = sbi + 1u64
+    }
+    digest_w.put_u8(1u8)
+    digest_w.put_u8(req.engine_tag)
+    digest_w.put_u8(req.format_tag)
+    digest_w.put_bool(req.denoise)
+    digest_w.lp_str(engine_used.clone())
+    digest_w.lp_str(derived_preset.clone())
+    digest_w.put_bool(req.film_transparent)
+    digest_w.put_u32_le(req.width)
+    digest_w.put_u32_le(req.height)
+    digest_w.put_u32_le(req.samples)
+    digest_w.lp_str(req.camera.clone())
+    digest_w.lp_str(req.scene.clone())
+    let digest_payload = ba_commands.jv.BinWriter.into_vec(move digest_w)
+    let sequence_digest = ba_commands.jv.blake3_hex(digest_payload.view_of())
     .Ok(BinaryRenderSequenceReply {
         out_dir: out_dir_used,
         frames_rendered: frames_rendered,
@@ -2044,5 +2071,6 @@ pub fn render_sequence_binary(mut ctx: ba_commands.state.CommandContext, req: Bi
         engine: engine_used,
         device: device_used,
         mp4_path: mp4_path,
+        sequence_digest: sequence_digest,
     })
 }

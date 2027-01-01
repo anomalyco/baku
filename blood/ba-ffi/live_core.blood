@@ -1831,6 +1831,31 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
     let g = MaterialGraph.new()
     let out_ids = Vec.new<u64>()
     let max_id = 0u32
+    let p_idx = tree.nodes.len()
+    for i in 0u64..tree.nodes.len() {
+        let dn = tree.nodes[i]
+        let ty = lc_dn_graph_type(dn.clone())
+        if ty != "principled_bsdf" { continue }
+        if p_idx == tree.nodes.len() { p_idx = i }
+        if dn.id == 1u64 {
+            p_idx = i
+            break
+        }
+    }
+    let p_old: u64 = if p_idx < tree.nodes.len() { tree.nodes[p_idx].id } else { 0u64 }
+    let q_idx = tree.nodes.len()
+    if p_idx < tree.nodes.len() && p_old != 1u64 {
+        for i in 0u64..tree.nodes.len() {
+            let dn = tree.nodes[i]
+            let ty = lc_dn_graph_type(dn.clone())
+            if ty == "output_material" || ty == "output_world" || ty == "output_light" || ty == "output" { continue }
+            if dn.id == 1u64 {
+                q_idx = i
+                break
+            }
+        }
+    }
+    let id_map = std.BTreeMap.new<u64, u32>()
     for i in 0u64..tree.nodes.len() {
         let dn = tree.nodes[i]
         let ty = lc_dn_graph_type(dn.clone())
@@ -1838,7 +1863,14 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
             out_ids.push(dn.id)
             continue
         }
-        let gid = lc_u32(dn.id)
+        let gid: u32 = if i == p_idx {
+            1u32
+        } else if i == q_idx {
+            lc_u32(p_old)
+        } else {
+            lc_u32(dn.id)
+        }
+        let _ = id_map.insert(dn.id, gid)
         if gid > max_id { max_id = gid }
         let gn = ShaderNode {
             id: gid,
@@ -1900,8 +1932,14 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
     if g.next_node_id == 0u32 { g.next_node_id = 1u32 }
     for i in 0u64..tree.links.len() {
         let dl = tree.links[i]
-        let src = lc_u32(dl.src_node)
-        let dst = lc_u32(dl.dst_node)
+        let src: u32 = match id_map.get_cloned(dl.src_node) {
+            .Some(v) => v,
+            .None => lc_u32(dl.src_node),
+        }
+        let dst: u32 = match id_map.get_cloned(dl.dst_node) {
+            .Some(v) => v,
+            .None => lc_u32(dl.dst_node),
+        }
         let dst_is_out = lc_u64_contains(out_ids.view_of(), dl.dst_node)
         let src_ty = lc_tree_node_graph_type(tree.clone(), dl.src_node)
         if dst_is_out {
@@ -3677,6 +3715,7 @@ priv fn lc_image_from_dom(img: ba_commands.dom.ImageData) -> ImageData {
         library: img.library.clone(),
         is_override: lc_dom_prop_bool(img.props.clone(), "is_override", false),
         override_ref: lc_dom_prop_str(img.props.clone(), "override_ref", ""),
+        packed_bytes: img.packed_bytes.clone(),
     }
 }
 
@@ -3691,6 +3730,9 @@ priv fn lc_image_to_dom(img: ImageData) -> ba_commands.dom.ImageData {
     md.colorspace = img.color_space.clone()
     md.alpha_mode = img.alpha_mode.clone()
     md.packed = img.packed
+    if img.packed && !img.packed_bytes.is_empty() {
+        md.packed_bytes = img.packed_bytes.clone()
+    }
     md.library = img.library.clone()
     if img.is_override { md.props.insert("is_override".clone(), ba_commands.jv.bool_v(true)) }
     if !img.override_ref.is_empty() { md.props.insert("override_ref".clone(), ba_commands.jv.str_v(img.override_ref.clone())) }
@@ -4266,6 +4308,7 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
         count = 0u32
     }
     let mut_render_count = count
+    let has_render_count = props.contains("renderLevels") || props.contains("render_levels")
     if props.contains("renderLevels") {
         let rl = lc_dom_prop_i64(props.clone(), "renderLevels", count.to_i64())
         if rl >= 0i64 { mut_render_count = rl.to_u32() } else { mut_render_count = 0u32 }
@@ -4306,6 +4349,7 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
         show_viewport: md.show_viewport,
         show_render: md.show_render,
         render_count: mut_render_count,
+        has_render_count: has_render_count,
     }
 }
 
@@ -4321,7 +4365,7 @@ priv fn lc_modifier_to_dom(entry: ModifierEntry, id: u64) -> ba_commands.dom.Mod
     let spec = entry.spec
     if entry.kind == BA_MOD_SUBSURF {
         md.props.insert("levels".clone(), ba_commands.jv.i64_v(spec.count.to_i64()))
-        let rl = if entry.render_count > 0u32 { entry.render_count } else { spec.count }
+        let rl = if entry.has_render_count || entry.render_count > 0u32 { entry.render_count } else { spec.count }
         md.props.insert("renderLevels".clone(), ba_commands.jv.i64_v(rl.to_i64()))
         if rl != spec.count {
             md.props.insert("render_levels".clone(), ba_commands.jv.i64_v(rl.to_i64()))
@@ -6420,6 +6464,16 @@ priv fn lc_aux_slim_scene(scene: SceneState) -> SceneState {
     out.color.view_curves = scene.color.view_curves.clone()
     out.color.curve_points = scene.color.curve_points.clone()
     out.world = scene.world.clone()
+    let referenced_meshes = std.BTreeMap.new<u32, bool>()
+    for i in 0u64..scene.objects.len() {
+        let o = scene.objects[i]
+        if o.kind == BA_OBJ_MESH {
+            match o.data_id {
+                .Some(did) => { let _ = referenced_meshes.insert(did, true) },
+                .None => { let _ = referenced_meshes.insert(o.id, true) },
+            }
+        }
+    }
     for i in 0u64..scene.objects.len() {
         let o = scene.objects[i]
         let so = SceneObject.new(o.id, o.name.clone(), 0u32, .None)
@@ -6440,6 +6494,13 @@ priv fn lc_aux_slim_scene(scene: SceneState) -> SceneState {
         sm.library = m.library.clone()
         sm.is_override = m.is_override
         sm.override_ref = m.override_ref.clone()
+        let is_orphan = match referenced_meshes.get_cloned(m.id) {
+            .Some(_) => false,
+            .None => true,
+        }
+        if is_orphan && !m.vertex_groups.is_empty() {
+            sm.vertex_groups = m.vertex_groups.clone()
+        }
         for ki in 0u64..m.shape_keys.len() {
             let k = m.shape_keys[ki]
             sm.shape_keys.push(ShapeKey {
@@ -9062,7 +9123,7 @@ priv fn lc_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { FfiError
     Vec.new<u8>()
 }
 
-priv fn lc_save_blend_bytes(scene: SceneState, compress: bool) -> Vec<u8> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } fails { FfiError } {
+priv fn lc_save_blend_bytes(scene: SceneState, compress: bool) -> Vec<u8> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } fails { FfiError } {
     if !scene.edited {
         match scene.source_bytes.clone() {
             .Some(raw) => {
@@ -9169,7 +9230,7 @@ priv fn lc_export_model_gltf(model: ba_commands.assets.model.Model, ce: ba_comma
     }
 }
 
-priv fn lc_export_model_formats(scene: SceneState, path: str, fmt: str, objects: Vec<str>, selected_only: bool, apply_modifiers: bool, embed: bool, export_anim: bool, frame_start: Option<i64>, frame_end: Option<i64>) -> () needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } fails { FfiError } {
+priv fn lc_export_model_formats(scene: SceneState, path: str, fmt: str, objects: Vec<str>, selected_only: bool, apply_modifiers: bool, embed: bool, export_anim: bool, frame_start: Option<i64>, frame_end: Option<i64>) -> () needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } fails { FfiError } {
     if fmt == "blend" {
         let bytes = lc_save_blend_bytes(scene, false)?
         lc_write_file(path, bytes.view_of())?
@@ -9307,6 +9368,7 @@ pub layer CoreBackendLive: CoreBackend needs {
     std.sys.Fs,
     ba_core.CoreOs,
     graphics.gpu.Gpu,
+    ba_farm.FarmOs,
 } {
     fn open_blend_bytes(bytes: [u8], is_engine: bool) -> SceneState fails { FfiError } {
         if bytes.len() >= 8u64 && has_magic(bytes, "BASCENE1") {
@@ -10825,7 +10887,7 @@ priv fn lc_restore_link_ids(st: SceneState, old: SceneState) -> SceneState {
     st2
 }
 
-priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } fails { FfiError } {
+priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs, ba_farm.FarmOs } fails { FfiError } {
     let make_override = kind == "override"
     let src_path = match st.source_path { .Some(p) => p.clone(), .None => "".clone() }
     let abs_guess = if path_is_abs(path.clone()) {

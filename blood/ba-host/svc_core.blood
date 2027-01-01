@@ -623,7 +623,7 @@ priv fn sc_compositor_files(out_reqs: [ba_core.compositor.FileOutputRequest]) ->
 
 priv fn sc_eval_compositor(e: ba_commands.dom.NativeEngine, out: ba_commands.dom.RenderOutput, base_dir: str)
     -> Result<ba_commands.svc.types.CompositorEvalResp, ba_protocol.CommandError>
-    needs { HostOs, ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    needs { HostOs, ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     let started = std.perf.now_ns()
     let w = out.width
     let h = out.height
@@ -731,7 +731,7 @@ priv fn sc_evaluate_lasso(
     img_h: u32,
     margin: f64,
 ) -> Result<ba_commands.svc.types.LassoResult, ba_protocol.CommandError>
-    needs { HostOs, ba_core.CoreOs, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    needs { HostOs, ba_core.CoreOs, std.sys.Env, std.sys.Fs, std.sys.FsSys, ba_farm.FarmOs } {
     let started = std.perf.now_ns()
     let eval_frame = sc_active_frame(e)
     let dg = e.doc_gen
@@ -2788,7 +2788,8 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         std.sys.Process,
         std.sys.Stdio,
         ba_commands.svc.host.JobSvc,
-    } {
+        ba_farm.FarmOs,
+} {
     fn render_preview(
         e: ba_commands.dom.NativeEngine,
         settings: ba_commands.dom.PreviewSettings,
@@ -3372,7 +3373,7 @@ priv fn sc_resolve_library_path(raw: str, base_file: str) -> str needs { std.sys
 }
 
 pub layer BlendSvcLive: ba_commands.svc.core.BlendSvc
-    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     fn parse(bytes: [u8]) -> Result<ba_commands.dom.BlendDoc, str> {
         sc_parse_blend_doc(bytes)
     }

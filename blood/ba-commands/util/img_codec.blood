@@ -3176,6 +3176,8 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
         oi += 1u64
     }
     // Validate every offset and chunk header before allocating any channel storage.
+    let seen: Vec<bool> = Vec.filled<bool>(chunks, false)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(chunks)
     let vi: u64 = 0u64
     while vi < chunks {
         let off = offsets[vi]
@@ -3196,6 +3198,17 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
             return .Err("EXR chunk y coordinate is out of range")
         }
         let vy_rel = vy_rel_i.to_u64()
+        if vy_rel % lines_per_chunk != 0u64 {
+            return .Err("EXR chunk y coordinate is not on a chunk boundary")
+        }
+        let chunk_index = vy_rel / lines_per_chunk
+        if chunk_index >= chunks {
+            return .Err("EXR chunk y coordinate is out of range")
+        }
+        if seen[chunk_index] {
+            return .Err("EXR duplicate chunk y coordinate")
+        }
+        seen[chunk_index] = true
         let vlines = if lines_per_chunk < h64 - vy_rel { lines_per_chunk } else { h64 - vy_rel }
         let vexpected = match img_checked_mul(bytes_per_pixel, vlines) {
             .Some(v) => v,
@@ -3204,7 +3217,61 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
         if vexpected > IMG_EXR_MAX_CHUNK_BYTES {
             return .Err("EXR chunk exceeds decoder limits")
         }
+        if hdr.compression == 0u8 {
+            if dsize != vexpected {
+                return .Err("EXR uncompressed chunk size mismatch")
+            }
+        } else if dsize != vexpected {
+            if dsize > vexpected {
+                return .Err("EXR compressed chunk exceeds raw size")
+            }
+            if dsize < 6u64 {
+                return .Err("EXR compressed chunk is too short")
+            }
+            let cmf = b[data_at]
+            let flg = b[data_at + 1u64]
+            if (cmf & 0x0fu8) != 8u8
+                || (cmf >> 4u8) > 7u8
+                || ((cmf.to_u32() * 256u32 + flg.to_u32()) % 31u32) != 0u32
+                || (flg & 0x20u8) != 0u8
+            {
+                return .Err("EXR compressed chunk has an invalid zlib header")
+            }
+            let max_out = match img_checked_mul(dsize - 6u64, 1032u64) {
+                .Some(v) => v,
+                .None => return .Err("EXR chunk expansion overflows"),
+            }
+            if vexpected > max_out {
+                return .Err("EXR compressed chunk expands beyond deflate limits")
+            }
+        }
+        let chunk_end = match img_checked_add(data_at, dsize) {
+            .Some(v) => v,
+            .None => return .Err("EXR chunk bounds overflow"),
+        }
+        ranges.push((off, chunk_end))
         vi += 1u64
+    }
+    ranges.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let n_ranges: u64 = ranges.len()
+    let prev_end: u64 = 0u64
+    let has_prev: bool = false
+    let ri: u64 = 0u64
+    while ri < n_ranges {
+        let r_start = ranges[ri].0
+        let r_end = ranges[ri].1
+        if has_prev && r_start < prev_end {
+            return .Err("EXR chunk byte ranges overlap")
+        }
+        prev_end = r_end
+        has_prev = true
+        ri += 1u64
     }
     let channels = Vec.with_capacity<ExrChannel>(nch)
     let ci2: u64 = 0u64

@@ -4761,7 +4761,21 @@ priv fn rewrite_blend(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>
     .Ok(out)
 }
 
+pub struct LocalImageRef {
+    pub path: str,
+    pub packed: bool,
+}
+
 pub fn blend_local_image_paths(bytes: [u8]) -> Result<Vec<str>, str> {
+    let refs = blend_local_image_refs(bytes)?
+    let out = Vec.with_capacity<str>(refs.len())
+    for i in 0..refs.len() {
+        out.push(refs[i].path.clone())
+    }
+    .Ok(out)
+}
+
+pub fn blend_local_image_refs(bytes: [u8]) -> Result<Vec<LocalImageRef>, str> {
     let blocks = parse_blocks(bytes)?
     let dna_opt: Option<Sdna> = .None
     for i in 0..blocks.len() {
@@ -4781,13 +4795,15 @@ pub fn blend_local_image_paths(bytes: [u8]) -> Result<Vec<str>, str> {
         .Some(d) => d,
         .None => return .Err("missing SDNA"),
     }
-    let out = Vec.new<str>()
+    let out = Vec.new<LocalImageRef>()
     let fp_span_opt = match sdna_member1(dna, "Image", "filepath") {
         .Some(sp) => Option.Some(sp),
         .None => sdna_member1(dna, "Image", "name"),
     }
     let .Some(fp_span) = fp_span_opt else { return .Ok(out) }
     let lib_span_opt = sdna_member2(dna, "Image", "id", "lib")
+    let packed_direct_opt = sdna_member1(dna, "Image", "packedfile")
+    let packed_list_opt = sdna_member2(dna, "Image", "packedfiles", "first")
     let sz_opt = sdna_struct_size(dna, "Image")
     let sz: u64 = match sz_opt { .Some(v) => v, .None => return .Ok(out) }
     if sz == 0u64 {
@@ -4815,6 +4831,31 @@ pub fn blend_local_image_paths(bytes: [u8]) -> Result<Vec<str>, str> {
                 }
                 .None => {}
             }
+            let is_packed: bool = false
+            match packed_direct_opt {
+                .Some(pf) => {
+                    if pf.1 >= 8u64 && pf.0 + 8u64 <= sz {
+                        match read_u64(bytes, base + pf.0) {
+                            .Some(v) => if v != 0u64 { is_packed = true },
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if !is_packed {
+                match packed_list_opt {
+                    .Some(pf) => {
+                        if pf.1 >= 8u64 && pf.0 + 8u64 <= sz {
+                            match read_u64(bytes, base + pf.0) {
+                                .Some(v) => if v != 0u64 { is_packed = true },
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
             if fp_span.0 + fp_span.1 > sz {
                 continue
             }
@@ -4826,7 +4867,7 @@ pub fn blend_local_image_paths(bytes: [u8]) -> Result<Vec<str>, str> {
             if e > 0u64 {
                 let p: str = std.text.from_utf8_lossy(bytes[fp_at..fp_at + e])
                 if p.len() > 0u64 {
-                    out.push(move p)
+                    out.push(LocalImageRef { path: move p, packed: is_packed })
                 }
             }
         }

@@ -879,6 +879,7 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
     let count: u32 = st.objects[oi].modifiers[found].spec.count
     let flags: u32 = st.objects[oi].modifiers[found].spec.flags
     let render_count: u32 = st.objects[oi].modifiers[found].render_count
+    let has_render_count: bool = st.objects[oi].modifiers[found].has_render_count
     let known = false
     match kind {
         BA_MOD_SUBSURF => {
@@ -889,6 +890,7 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
                 },
                 "render_levels" => {
                     render_count = engine_mesh_mat_checked_count(value)?
+                    has_render_count = true
                     known = true
                 },
                 _ => {},
@@ -1096,6 +1098,7 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
     st.objects[oi].modifiers[found].spec.count = count
     st.objects[oi].modifiers[found].spec.flags = flags
     st.objects[oi].modifiers[found].render_count = render_count
+    st.objects[oi].modifiers[found].has_render_count = has_render_count
     st.edited = true
 }
 

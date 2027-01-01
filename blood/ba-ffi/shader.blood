@@ -1808,6 +1808,7 @@ priv fn shader_scene_map_inner(
                 source_path: .Some(path.clone()),
                 packed: true,
                 pixels: ImagePixels.Rgba8 { data: px },
+                packed_bytes: move data,
             })
         },
         .None => {

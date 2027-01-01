@@ -1306,6 +1306,80 @@ priv fn home_wait_data_ack(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
 }
 
+priv fn home_wait_data_acks(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, mut pending: Vec<(Id16, Hash32)>, deadline_ms: u64) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let _ = h
+    let last_rx = home_now_ms()
+    let next_beat = last_rx + HEARTBEAT_MS
+    let ping_nonce = 1u64
+    let cur_deadline = deadline_ms
+    while pending.len() > 0u64 {
+        let now = home_now_ms()
+        if now > cur_deadline {
+            fail home_ferr(.Timeout, "missing transfer acknowledgement")
+        }
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during transfer")
+        }
+        if now >= next_beat {
+            let active = Vec.new<Id16>()
+            home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
+            ping_nonce = ping_nonce + 1u64
+            next_beat = now + HEARTBEAT_MS
+        }
+        if now.saturating_sub(last_rx) > home_LIVENESS_MS {
+            fail home_ferr(.Timeout, "worker heartbeat missed during transfer")
+        }
+        let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
+            continue
+        }
+        last_rx = home_now_ms()
+        if frame.tag == home_TAG_PING {
+            let c = BinCur.new()
+            let nonce = home_cvu64(mut c, frame.body)?
+            let count = home_cvu32(mut c, frame.body)?.to_u64()
+            if count > 64u64 { fail home_ferr(.Protocol, "ping active list exceeds 64") }
+            let ids = Vec.with_capacity<Id16>(count)
+            let k: u64 = 0u64
+            while k < count {
+                ids.push(home_cid16(mut c, frame.body)?)
+                k = k + 1u64
+            }
+            home_cfinish(c, frame.body)?
+            home_send_ping(stream, mut ww, home_TAG_PONG, nonce, ids)?
+            continue
+        }
+        if frame.tag == home_TAG_PONG {
+            continue
+        }
+        if frame.tag == home_TAG_PROGRESS {
+            let _ = home_parse_progress(frame.body)?
+            continue
+        }
+        if frame.tag == home_TAG_DATA_ACK {
+            let ack = home_parse_data_ack(frame.body)?
+            if ack.2 != 0u8 {
+                fail home_ferr(.Protocol, "missing transfer acknowledgement")
+            }
+            let matched = false
+            let mi = 0u64
+            while mi < pending.len() {
+                if id16_eq(pending[mi].0, ack.0) && hash32_eq(pending[mi].1, ack.1) {
+                    matched = true
+                    break
+                }
+                mi = mi + 1u64
+            }
+            if !matched {
+                fail home_ferr(.Protocol, "missing transfer acknowledgement")
+            }
+            let _ = try { let _ = pending.remove(mi)?; true } catch { std.NotFound { .. } => false }
+            cur_deadline = home_now_ms() + TRANSFER_IDLE_MS
+            continue
+        }
+        fail home_ferr(.Protocol, "missing transfer acknowledgement")
+    }
+}
+
 priv fn home_recv_table_leaf(conn: u64, epoch: u64, run: Id16, offer: Id16, attempt: Id16, ordinal: u32, expect_sha256: Hash32, framed: bool) -> Vec<u8> needs { FarmTransport } fails { FarmError } {
     let Some(stream) = home_accept_uni(conn, TRANSFER_IDLE_MS.to_i64()) else {
         fail home_ferr(.Timeout, "worker did not open the expected result table stream")
@@ -1938,7 +2012,8 @@ priv fn home_swarm_participants(st: BrokerState, idx: u64) -> Vec<Hash32> {
     if run.spec.worker is .Some(_) {
         return out
     }
-    if run.bundle_len < 262144u64 && run.bundle.len() < 262144u64 {
+    let home_holds_scene: bool = run.bundle_path.len() > 0u64 || run.bundle.len() > 0u64
+    if home_holds_scene && run.bundle_len < 262144u64 && run.bundle.len() < 262144u64 {
         return out
     }
     let cloud_run = run.access_cloud is .Some(_)
@@ -2625,21 +2700,25 @@ priv fn home_fetch_chunk_leaf_plan(plan: HomeSelect, index: u32) -> (Vec<u8>, Ha
 }
 
 priv fn home_send_need_leaves(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, owner: Owner, plan: HomeSelect, kind: u32, indices: Vec<u32>, request_seq: u64, framed: bool) needs { FarmTransport, std.sys.Clock, FarmOs } fails { FarmError } {
+    let pending = Vec.new<(Id16, Hash32)>()
     let i: u64 = 0u64
     while i < indices.len() {
         let index = indices[i]
         let _ = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, home_now_ms(), true)?
+        let transfer = home_credit_id(request_seq, index, false)
         if kind == home_KIND_MANIFEST {
             let sha = Hash32 { raw: sha256_bytes(plan.descriptor.view_of()) }
             let b3 = Hash32 { raw: blake3_bytes(plan.descriptor.view_of()) }
-            home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, plan.run, plan.offer, kind, index, request_seq, plan.descriptor.view_of(), sha, b3, framed)?
+            home_send_bulk_leaf(conn, epoch, plan.run, plan.offer, kind, index, request_seq, plan.descriptor.view_of(), sha, b3, framed)?
+            pending.push((transfer, sha))
         } else {
             if plan.remote_only {
                 fail home_ferr(.Protocol, "remote-only offer cannot serve input chunks from Home")
             }
             let fetched = home_fetch_chunk_leaf_plan(plan, index)?
             let (data, sha, b3, _clen) = fetched
-            home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, plan.run, plan.offer, kind, index, request_seq, data.view_of(), sha, b3, framed)?
+            home_send_bulk_leaf(conn, epoch, plan.run, plan.offer, kind, index, request_seq, data.view_of(), sha, b3, framed)?
+            pending.push((transfer, sha))
         }
         let alive = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, home_now_ms(), true)?
         if !alive {
@@ -2647,6 +2726,7 @@ priv fn home_send_need_leaves(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         }
         i = i + 1u64
     }
+    home_wait_data_acks(h, conn, stream, mut ww, mut rw, mut pending, home_now_ms() + TRANSFER_IDLE_MS)?
 }
 
 priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, run_id: Id16, offer: Id16, attempt: Id16, ordinal: u32, receipt: HomeResultReceipt, recipe: Recipe, framed: bool) -> Vec<u8> needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs } fails { FarmError } {

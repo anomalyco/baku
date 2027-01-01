@@ -1735,6 +1735,9 @@ pub fn worker_swarm_apply_grant(w: WorkerState, mut ss: WorkerSession, epoch: u6
         .Some(sr) => if id16_eq(sr, run) { ss.staged_chunks.clone() } else { Vec.new<ManChunk>() },
         .None => Vec.new<ManChunk>(),
     }
+    if chunks.len() == 0u64 {
+        return
+    }
     let inst = worker_swarm_install_chunks(w, grant, run, epoch, chunks)
     if inst is .Some(hub) {
         ss.swarm = .Some(hub)
@@ -2862,7 +2865,7 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
     if grant is .Some(_) {
         let g_clone = grant.clone()
         if g_clone is .Some(g) {
-            let inst = worker_swarm_install(w, g, run, link.epoch)
+            let inst = worker_swarm_install_chunks(w, g, run, link.epoch, manifest.chunks.clone())
             if inst is .Some(hub) {
                 ss.swarm = .Some(hub)
             }
@@ -3406,7 +3409,7 @@ pub fn worker_publish_status(mut w: WorkerState, cache: view std.sync.Shared<std
     let _ = try { std.sys.Fs.write_atomic(path, bytes.view_of())?; true } catch { _ => false }
 }
 
-priv fn worker_accept_seed(conn: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
+priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
     let stream: u64 = 0u64
     let is_uni = false
     let got = false
@@ -3453,7 +3456,7 @@ priv fn worker_accept_seed(conn: u64, cache: view std.sync.Shared<std.sync.Mutex
         ss.swarm = .None
         match move taken {
             .Some(hub) => {
-                let _ = try { swarm_session_serve(mut hub, cache, stream, stop)?; true } catch { _ => false }
+                let _ = try { swarm_session_serve(mut hub, cache, stream, stop, .Some(peer))?; true } catch { _ => false }
                 ss.swarm = .Some(move hub)
             },
             .None => (),
@@ -3632,7 +3635,7 @@ priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex
     let alpn = info.alpn.clone()
     let peer = info.remote_id
     if alpn == ALPN_SEED {
-        worker_accept_seed(conn, cache, mut ss, stop)
+        worker_accept_seed(conn, peer, cache, mut ss, stop)
     } else if alpn == ALPN_CAS {
         worker_accept_cas(conn, cache, stop)
     } else if alpn == ALPN_MESH_RELAY {

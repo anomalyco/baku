@@ -165,13 +165,42 @@ priv fn verify_frame(
         return .Err(ba_commands.jv.err_val("A farm result is empty (0 bytes)"))
     }
     let checked: Result<(), str> = match fmt {
-        .Png => ba_commands.render_plan.checked_png(bytes, dims)
+        .Png => {
+            match ba_commands.codec.img.decode_png_rgba8(bytes) {
+                .Ok(img) => {
+                    if img.width != dims[0] || img.height != dims[1] {
+                        .Err("the farm returned a ${img.width}x${img.height} image, expected ${dims[0]}x${dims[1]}")
+                    } else {
+                        .Ok(())
+                    }
+                },
+                .Err(msg) => .Err(msg),
+            }
+        },
         .OpenExr => ba_commands.render_plan.checked_exr(bytes, dims, false)
         .OpenExrMultilayer => ba_commands.render_plan.checked_exr(bytes, dims, true)
     }
     match checked {
         .Ok(_) => .Ok(())
         .Err(msg) => .Err(ba_commands.jv.err_state("A farm result is not a valid frame: ${msg}").with_hint("The unit was not committed; the farm retries it or fails the run."))
+    }
+}
+
+pub fn farm_worker_refusal(reason: str) -> ba_protocol.CommandError {
+    let detail = ba_commands.jv.obj()
+    ba_commands.jv.set(mut detail, "reason", ba_commands.jv.str_v(reason))
+    let empty = ba_commands.farm_abi.Roster {
+        workers: Vec.new<ba_commands.farm_abi.Worker>(),
+        aliases: Vec.new<(str, str)>(),
+        offline: Vec.new<ba_commands.farm_abi.OfflineWorker>(),
+    }
+    ba_commands.farm_abi.Roster.error(empty, mut detail)
+}
+
+priv fn scene_engine_now(e: ba_commands.dom.NativeEngine) -> str {
+    match e.active_scene_data() {
+        .Ok(sc) => if sc.render.engine.is_empty() { "CYCLES".clone() } else { sc.render.engine.clone() },
+        .Err(_) => "CYCLES".clone(),
     }
 }
 
@@ -543,10 +572,8 @@ priv fn ensure_worker_ready(
     let queued = false
     let worker_id: str = selector.clone()
     loop {
-        if ctx.is_cancelled() {
-            if queued {
-                let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
-            }
+        if queued && ctx.is_cancelled() {
+            let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
             return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
         }
         let roster_waiter: Option<[u8; 16]> = if queued { .Some(waiter_raw) } else { .None }
@@ -571,6 +598,12 @@ priv fn ensure_worker_ready(
                 }
                 let er: str = error_reason(e.clone())
                 if !no_wait && error_is_broker_unreachable(e.clone(), er) {
+                    if ctx.is_cancelled() {
+                        if queued {
+                            let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+                        }
+                        return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
+                    }
                     ctx.emit_progress("waiting_for_worker", 0u64, 0u64, "waiting for farm worker")
                     std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
                     continue
@@ -612,6 +645,12 @@ priv fn ensure_worker_ready(
                         let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
                     }
                     return .Err(e)
+                }
+                if ctx.is_cancelled() {
+                    if queued {
+                        let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+                    }
+                    return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
                 }
                 match ba_commands.svc.host.FarmSvc.queue_worker(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw) {
                     .Ok(.Some(_)) => { queued = true },
@@ -820,6 +859,16 @@ pub fn run_farm_sequence(
             return .Ok(.None)
         }
     }
+    if !ba_commands.jv.eq_ci(scene_engine_now(ctx.engine), "CYCLES") {
+        let pinned = match spec.worker.clone() {
+            .Some(w) => !ba_commands.farm_abi.is_home(w),
+            .None => false,
+        }
+        if pinned {
+            return .Err(farm_worker_refusal("not_cycles"))
+        }
+        return .Err(ba_commands.farm_abi.preflight_refusal("not_cycles"))
+    }
     let session: str = ctx.state.session_id.clone()
     let dims = match ba_commands.farm_abi.recipe_dimensions(spec.recipe) {
         .Some(d) => d
@@ -880,10 +929,6 @@ pub fn run_farm_sequence(
     let outcome_opt: Option<ba_commands.svc.types.FarmRunOutcome> = .None
     let loop_done = false
     while !loop_done {
-        if ctx.is_cancelled() {
-            release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
-            return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
-        }
         let committed = read_resume_frames_valid(out_dir.clone(), resume_key, fmt, dims)
         let missing = Vec.new<i32>()
         let rfi: u64 = 0u64
@@ -893,6 +938,10 @@ pub fn run_farm_sequence(
             rfi = rfi + 1u64
         }
         if missing.len() == 0u64 {
+            if ctx.is_cancelled() {
+                release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+                return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
+            }
             let synth = ba_commands.svc.types.FarmRunOutcome {
                 worker: "",
                 rendered_here: false,
@@ -1140,10 +1189,6 @@ pub fn run_farm_frame(
     let outcome_opt: Option<ba_commands.svc.types.FarmRunOutcome> = .None
     let loop_done = false
     while !loop_done {
-        if ctx.is_cancelled() {
-            release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
-            return .Err(ba_commands.jv.err_cancelled("render.frame cancelled"))
-        }
         let run_spec = spec.clone()
         match resolved_worker.clone() {
             .Some(w) => run_spec.worker = .Some(w),

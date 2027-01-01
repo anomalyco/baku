@@ -503,6 +503,54 @@ int32_t ba_fos_canonicalize(const uint8_t *path, size_t n,
     return rc;
 }
 
+int32_t ba_fos_fd_path(int32_t fd, uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (fd < 0 || !need_out) return inv_ret();
+#if defined(__linux__)
+    char link[64];
+    int ln = snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    if (ln <= 0 || (size_t)ln >= sizeof(link)) return inv_ret();
+    size_t cap = 256u;
+    char *buf = malloc(cap);
+    if (!buf) return err_ret(ENOMEM);
+    for (;;) {
+        ssize_t n = readlink(link, buf, cap);
+        if (n < 0) {
+            int e = errno;
+            free(buf);
+            return err_ret(e);
+        }
+        if ((size_t)n < cap) {
+            if (n == 0) { free(buf); return err_ret(ENOENT); }
+            int rc = put_mem(out, out_len, need_out, buf, (size_t)n);
+            free(buf);
+            return rc;
+        }
+        if (cap > SIZE_MAX / 2u) {
+            free(buf);
+            return err_ret(ENAMETOOLONG);
+        }
+        cap *= 2u;
+        char *next = realloc(buf, cap);
+        if (!next) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        buf = next;
+    }
+#elif defined(__APPLE__)
+    char buf[4096];
+    if (fcntl(fd, F_GETPATH, buf) != 0) return err_ret(errno);
+    size_t n = strnlen(buf, sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return err_ret(ENOENT);
+    return put_mem(out, out_len, need_out, buf, n);
+#else
+    (void)out;
+    (void)out_len;
+    g_err = ENOTSUP;
+    return -7;
+#endif
+}
+
 static ssize_t write_nosig(int fd, const void *buf, size_t len) {
 #if defined(MSG_NOSIGNAL)
     ssize_t r = send(fd, buf, len, MSG_NOSIGNAL);
@@ -1918,6 +1966,39 @@ int32_t ba_fos_canonicalize(const uint8_t *path, size_t n,
     DWORD got = GetFinalPathNameByHandleW(h, wres, need + 1u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     DWORD got_err = got == 0 ? GetLastError() : 0;
     CloseHandle(h);
+    if (got == 0) {
+        free(wres);
+        return err_ret((int)got_err);
+    }
+    if (got > need) {
+        free(wres);
+        return err_ret(EINVAL);
+    }
+    const wchar_t *wout = wres;
+    size_t wlen = (size_t)got;
+    if (wlen >= 8u && wcsncmp(wres, L"\\\\?\\UNC\\", 8u) == 0) {
+        wres[6] = L'\\';
+        wout = wres + 6;
+        wlen -= 6u;
+    } else if (wlen >= 6u && wcsncmp(wres, L"\\\\?\\", 4u) == 0 && wres[5] == L':') {
+        wout = wres + 4;
+        wlen -= 4u;
+    }
+    int rc = win_wput_utf8(wout, wlen, out, out_len, need_out);
+    free(wres);
+    return rc;
+}
+
+int32_t ba_fos_fd_path(int32_t fd, uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+    HANDLE h = win_fd_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) return inv_ret();
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (need == 0) return err_ret((int)GetLastError());
+    wchar_t *wres = malloc(((size_t)need + 1u) * sizeof(wchar_t));
+    if (!wres) return err_ret(ENOMEM);
+    DWORD got = GetFinalPathNameByHandleW(h, wres, need + 1u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    DWORD got_err = got == 0 ? GetLastError() : 0;
     if (got == 0) {
         free(wres);
         return err_ret((int)got_err);

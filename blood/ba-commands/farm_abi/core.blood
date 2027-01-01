@@ -1164,23 +1164,6 @@ pub fn build_ext_requirements(
         }
         return out
     }
-    if eval_ids.len() == 0u64 && manifests.len() > 0u64 {
-        let mi0: u64 = 0u64
-        while mi0 < manifests.len() {
-            let m = manifests[mi0].clone()
-            if m.id.len() > 0u64 && m.evaluators.len() > 0u64 {
-                let evs = Vec.new<str>()
-                let ei0: u64 = 0u64
-                while ei0 < m.evaluators.len() {
-                    evs.push(m.evaluators[ei0].eval_id.clone())
-                    ei0 = ei0 + 1u64
-                }
-                out.push(ba_farm.ExtRequirement { id: m.id.clone(), eval_ids: evs, provenance: .None })
-            }
-            mi0 = mi0 + 1u64
-        }
-        if out.len() > 0u64 { return out }
-    }
     let req_ids = Vec.new<str>()
     let req_evals = Vec.new<Vec<str>>()
     let req_provs = Vec.new<Option<ba_farm.ExtProvenance>>()
@@ -1315,6 +1298,215 @@ priv fn augment_ext_standard_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs
     roots
 }
 
+priv fn ext_split_lines(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 10u8 {
+            let end = i
+            if end > start && s.byte(end - 1u64) == 13u8 {
+                out.push(s[start..(end - 1u64)].clone())
+            } else {
+                out.push(s[start..end].clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let end = n
+        if end > start && s.byte(end - 1u64) == 13u8 {
+            out.push(s[start..(end - 1u64)].clone())
+        } else {
+            out.push(s[start..end].clone())
+        }
+    }
+    out
+}
+
+priv fn ext_toml_unquote(raw: str) -> str {
+    let t = std.text.trim(raw.clone())
+    let n = t.len()
+    if n >= 2u64 {
+        let a = t.byte(0u64)
+        let b = t.byte(n - 1u64)
+        if (a == 34u8 && b == 34u8) || (a == 39u8 && b == 39u8) {
+            return t[1u64..(n - 1u64)].clone()
+        }
+    }
+    t
+}
+
+priv fn ext_parse_manifest_file(manifest_path: str, dir: str) -> Option<ba_commands.svc.types.ExtManifest> needs { std.sys.Fs } {
+    let text = match ba_commands.path.read_text(manifest_path.clone()) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let lines = ext_split_lines(text)
+    let id = ""
+    let name = ""
+    let version = ""
+    let pkg_name = ""
+    let pkg_path = ""
+    let pkg_version = ""
+    let section = ""
+    let li = 0u64
+    while li < lines.len() {
+        let line = std.text.trim(lines[li].clone())
+        li = li + 1u64
+        if line.len() == 0u64 || line.byte(0u64) == 35u8 {
+            continue
+        }
+        if line.byte(0u64) == 91u8 {
+            let end = 1u64
+            while end < line.len() && line.byte(end) != 93u8 {
+                end = end + 1u64
+            }
+            let sec_raw = if end > 1u64 { line[1u64..end].clone() } else { "" }
+            section = ba_commands.jv.lower(std.text.trim(sec_raw))
+            continue
+        }
+        match ba_commands.jv.split_once(line.clone(), "=") {
+            .Some(kv) => {
+                let key = ba_commands.jv.lower(std.text.trim(kv.0.clone()))
+                let val = ext_toml_unquote(kv.1.clone())
+                if section == "extension" || section == "manifest" {
+                    if key == "id" {
+                        id = val.clone()
+                    } else if key == "name" {
+                        name = val.clone()
+                    } else if key == "version" {
+                        version = val.clone()
+                    }
+                } else if section == "blood" || section == "blood_pkg" || section == "bloodpackage" || section == "package" {
+                    if key == "package" || key == "package_name" || key == "name" {
+                        pkg_name = val.clone()
+                    } else if key == "path" || key == "dir" {
+                        pkg_path = val.clone()
+                    } else if key == "version" {
+                        pkg_version = val.clone()
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if id.len() == 0u64 {
+        if name.len() > 0u64 {
+            id = name.clone()
+        } else {
+            match ba_commands.path.file_name(dir.clone()) {
+                .Some(b) => { id = b.clone() },
+                .None => { id = "extension".clone() },
+            }
+        }
+    }
+    if name.len() == 0u64 {
+        name = id.clone()
+    }
+    if version.len() == 0u64 {
+        version = "0.0.0".clone()
+    }
+    let bp: Option<ba_commands.svc.types.BloodPackageSpec> = .None
+    if pkg_name.len() > 0u64 {
+        let rel = if pkg_path.len() > 0u64 { pkg_path.clone() } else { "blood".clone() }
+        let pkg_dir: str = if ba_commands.path.is_abs(rel.clone()) {
+            rel.clone()
+        } else {
+            ba_commands.path.join(dir.clone(), rel)
+        }
+        if ba_commands.path.is_file(ba_commands.path.join(pkg_dir.clone(), "package.blood")) {
+            let pv = if pkg_version.len() > 0u64 { pkg_version.clone() } else { version.clone() }
+            bp = .Some(ba_commands.svc.types.BloodPackageSpec {
+                name: pkg_name.clone(),
+                dir: pkg_dir,
+                entry: "package.blood".clone(),
+                version: pv,
+            })
+        }
+    }
+    .Some(ba_commands.svc.types.ExtManifest {
+        id: id,
+        name: name,
+        version: version,
+        api_version: 0u32,
+        dir: dir.clone(),
+        library_path: "".clone(),
+        description: "".clone(),
+        blood_pkg: bp,
+        capabilities: Vec.new<str>(),
+        commands: Vec.new<str>(),
+        ops: Vec.new<ba_commands.svc.types.ExtOpInfo>(),
+        state_slots: Vec.new<ba_commands.svc.types.ExtSlotInfo>(),
+        evaluators: Vec.new<ba_commands.svc.types.ExtEvaluatorInfo>(),
+        panels: Vec.new<str>(),
+        overlays: Vec.new<str>(),
+        loaded: false,
+    })
+}
+
+/// Discover extension manifests across standard search dirs and each project's .baku/extensions.
+pub fn discover_ext_manifests_local(projects: [str]) -> Vec<ba_commands.svc.types.ExtManifest> needs { std.sys.Fs, std.sys.Env } {
+    let roots = augment_ext_standard_roots()
+    let pi = 0u64
+    while pi < projects.len() {
+        let p = projects[pi].clone()
+        pi = pi + 1u64
+        if p.len() == 0u64 {
+            continue
+        }
+        augment_ext_push_root(mut roots, ba_commands.path.join3(p.clone(), ".baku".clone(), "extensions".clone()))
+    }
+    let out = Vec.new<ba_commands.svc.types.ExtManifest>()
+    let ids = Vec.new<str>()
+    let ri = 0u64
+    while ri < roots.len() {
+        let root = roots[ri].clone()
+        ri = ri + 1u64
+        if !ba_commands.path.is_dir(root.clone()) {
+            continue
+        }
+        let direct = ba_commands.path.join(root.clone(), "extension.toml")
+        if ba_commands.path.is_file(direct.clone()) {
+            match ext_parse_manifest_file(direct, root.clone()) {
+                .Some(m) => if m.id.len() > 0u64 && !ext_str_list_contains(ids.view_of(), m.id.clone()) {
+                    ids.push(m.id.clone())
+                    out.push(m)
+                },
+                .None => {},
+            }
+            continue
+        }
+        match ba_commands.path.list_dir(root.clone()) {
+            .Ok(entries) => {
+                let di = 0u64
+                while di < entries.len() {
+                    let sub = ba_commands.path.join(root.clone(), entries[di].name.clone())
+                    di = di + 1u64
+                    if !ba_commands.path.is_dir(sub.clone()) {
+                        continue
+                    }
+                    let mp = ba_commands.path.join(sub.clone(), "extension.toml")
+                    if !ba_commands.path.is_file(mp.clone()) {
+                        continue
+                    }
+                    match ext_parse_manifest_file(mp, sub) {
+                        .Some(m) => if m.id.len() > 0u64 && !ext_str_list_contains(ids.view_of(), m.id.clone()) {
+                            ids.push(m.id.clone())
+                            out.push(m)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
 priv fn augment_ext_under_roots(dir: str, roots: Vec<str>) -> bool needs {} {
     if dir.len() == 0u64 { return false }
     let norm = ba_commands.path.normalize(dir.clone())
@@ -1391,7 +1583,7 @@ pub fn augment_ext_sources(
 pub fn preflight_scene_eligibility(
     e: ba_commands.dom.NativeEngine,
     frames: [i32],
-) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let sc_eng: str = match e.active_scene_data() {
         .Ok(sc) => sc.render.engine.clone(),
         .Err(_) => "".clone(),
@@ -1403,7 +1595,7 @@ pub fn preflight_scene_eligibility_for(
     e: ba_commands.dom.NativeEngine,
     frames: [i32],
     engine_name: str,
-) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let sc_eng: str = match e.active_scene_data() {
         .Ok(sc) => sc.render.engine.clone(),
         .Err(_) => "".clone(),

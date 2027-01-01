@@ -3959,7 +3959,7 @@ test "dynamics force fields add clear and validation" {
 }
 
 test "dynamics hair clamp raw and invalid flags" {
-    provide { std.Unsafe, FfiOs } {
+    provide { std.Unsafe, FfiOs, std.sys.Threads.Live, ba_edit.EditOs } {
         let offsets = FfiOs.alloc(8u64)
         defer FfiOs.free(offsets)
         actor_armature_sim_tests_put_u32s(offsets, [0u32, 2u32])

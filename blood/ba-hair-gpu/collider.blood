@@ -603,14 +603,24 @@ priv fn col_emit_bvh(
     while k < end {
         let t = order[k]
         let tu = t.to_u64()
-        lo = v3_min(lo, bounds_lo[tu])
-        hi = v3_max(hi, bounds_hi[tu])
+        let blo = bounds_lo[tu]
+        if blo[0] < lo[0] { lo[0] = blo[0] }
+        if blo[1] < lo[1] { lo[1] = blo[1] }
+        if blo[2] < lo[2] { lo[2] = blo[2] }
+        let bhi = bounds_hi[tu]
+        if bhi[0] > hi[0] { hi[0] = bhi[0] }
+        if bhi[1] > hi[1] { hi[1] = bhi[1] }
+        if bhi[2] > hi[2] { hi[2] = bhi[2] }
         let c = centroids[tu]
-        clo = v3_min(clo, c)
-        chi = v3_max(chi, c)
+        if c[0] < clo[0] { clo[0] = c[0] }
+        if c[1] < clo[1] { clo[1] = c[1] }
+        if c[2] < clo[2] { clo[2] = c[2] }
+        if c[0] > chi[0] { chi[0] = c[0] }
+        if c[1] > chi[1] { chi[1] = c[1] }
+        if c[2] > chi[2] { chi[2] = c[2] }
         k = k + 1u64
     }
-    let ext = v3_sub(chi, clo)
+    let ext = [chi[0] - clo[0], chi[1] - clo[1], chi[2] - clo[2]]
     let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
         0u64
     } else if ext[1] >= ext[2] {
@@ -663,46 +673,80 @@ priv fn col_build_bvh(prev: [[f32; 3]], curr: [[f32; 3]], triangles: [[u32; 3]])
 /// Closest point on triangle `(a, b, c)` to `p` (Ericson Voronoi-region test).
 /// Returns `(closest_point, bary_w, bary_u, bary_v)` with `closest = w*a + u*b + v*c`.
 pub fn closest_point_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> ([f32; 3], f32, f32, f32) {
-    let ab = v3_sub(b, a)
-    let ac = v3_sub(c, a)
-    let ap = v3_sub(p, a)
-    let d1 = v3_dot(ab, ap)
-    let d2 = v3_dot(ac, ap)
+    let ab0 = b[0] - a[0]
+    let ab1 = b[1] - a[1]
+    let ab2 = b[2] - a[2]
+    let ac0 = c[0] - a[0]
+    let ac1 = c[1] - a[1]
+    let ac2 = c[2] - a[2]
+    let ap0 = p[0] - a[0]
+    let ap1 = p[1] - a[1]
+    let ap2 = p[2] - a[2]
+    let d1 = ab0 * ap0 + ab1 * ap1 + ab2 * ap2
+    let d2 = ac0 * ap0 + ac1 * ap1 + ac2 * ap2
     if d1 <= 0.0f32 && d2 <= 0.0f32 {
         return (a, 1.0f32, 0.0f32, 0.0f32)
     }
-    let bp = v3_sub(p, b)
-    let d3 = v3_dot(ab, bp)
-    let d4 = v3_dot(ac, bp)
+    let bp0 = p[0] - b[0]
+    let bp1 = p[1] - b[1]
+    let bp2 = p[2] - b[2]
+    let d3 = ab0 * bp0 + ab1 * bp1 + ab2 * bp2
+    let d4 = ac0 * bp0 + ac1 * bp1 + ac2 * bp2
     if d3 >= 0.0f32 && d4 <= d3 {
         return (b, 0.0f32, 1.0f32, 0.0f32)
     }
     let vc = d1 * d4 - d3 * d2
     if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
-        let v = d1 / std.f32.max(d1 - d3, 1.0e-20f32)
-        return (v3_add(a, v3_scale(ab, v)), 1.0f32 - v, v, 0.0f32)
+        let e = d1 - d3
+        let denom = if e > 1.0e-20f32 { e } else { 1.0e-20f32 }
+        let v = d1 / denom
+        return ([a[0] + ab0 * v, a[1] + ab1 * v, a[2] + ab2 * v], 1.0f32 - v, v, 0.0f32)
     }
-    let cp = v3_sub(p, c)
-    let d5 = v3_dot(ab, cp)
-    let d6 = v3_dot(ac, cp)
+    let cp0 = p[0] - c[0]
+    let cp1 = p[1] - c[1]
+    let cp2 = p[2] - c[2]
+    let d5 = ab0 * cp0 + ab1 * cp1 + ab2 * cp2
+    let d6 = ac0 * cp0 + ac1 * cp1 + ac2 * cp2
     if d6 >= 0.0f32 && d5 <= d6 {
         return (c, 0.0f32, 0.0f32, 1.0f32)
     }
     let vb = d5 * d2 - d1 * d6
     if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
-        let w = d2 / std.f32.max(d2 - d6, 1.0e-20f32)
-        return (v3_add(a, v3_scale(ac, w)), 1.0f32 - w, 0.0f32, w)
+        let e = d2 - d6
+        let denom = if e > 1.0e-20f32 { e } else { 1.0e-20f32 }
+        let w = d2 / denom
+        return ([a[0] + ac0 * w, a[1] + ac1 * w, a[2] + ac2 * w], 1.0f32 - w, 0.0f32, w)
     }
     let va = d3 * d6 - d5 * d4
     if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
-        let w = (d4 - d3) / std.f32.max((d4 - d3) + (d5 - d6), 1.0e-20f32)
-        return (v3_add(b, v3_scale(v3_sub(c, b), w)), 0.0f32, 1.0f32 - w, w)
+        let e0 = d4 - d3
+        let e1 = d5 - d6
+        let sum = e0 + e1
+        let denom = if sum > 1.0e-20f32 { sum } else { 1.0e-20f32 }
+        let w = e0 / denom
+        return (
+            [b[0] + (c[0] - b[0]) * w, b[1] + (c[1] - b[1]) * w, b[2] + (c[2] - b[2]) * w],
+            0.0f32,
+            1.0f32 - w,
+            w,
+        )
     }
-    let denom = 1.0f32 / std.f32.max(va + vb + vc, 1.0e-30f32)
+    let sum = va + vb + vc
+    let m = if sum > 1.0e-30f32 { sum } else { 1.0e-30f32 }
+    let denom = 1.0f32 / m
     let bu = vb * denom
     let bv = vc * denom
     let bw = 1.0f32 - bu - bv
-    (v3_add(v3_add(a, v3_scale(ab, bu)), v3_scale(ac, bv)), bw, bu, bv)
+    (
+        [
+            (a[0] + ab0 * bu) + ac0 * bv,
+            (a[1] + ab1 * bu) + ac1 * bv,
+            (a[2] + ab2 * bu) + ac2 * bv,
+        ],
+        bw,
+        bu,
+        bv,
+    )
 }
 
 /// Contact hit returned by [`query_contact`]. `gap < 0` means penetration of `-gap`.
@@ -739,9 +783,9 @@ priv fn col_v3_div_s(a: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 priv fn col_node_dist2(node: BvhNode, p: [f32; 3]) -> f32 {
-    let dx = std.f32.max(std.f32.max(node.lo[0] - p[0], 0.0f32), p[0] - node.hi[0])
-    let dy = std.f32.max(std.f32.max(node.lo[1] - p[1], 0.0f32), p[1] - node.hi[1])
-    let dz = std.f32.max(std.f32.max(node.lo[2] - p[2], 0.0f32), p[2] - node.hi[2])
+    let dx = if p[0] < node.lo[0] { node.lo[0] - p[0] } else if p[0] > node.hi[0] { p[0] - node.hi[0] } else { 0.0f32 }
+    let dy = if p[1] < node.lo[1] { node.lo[1] - p[1] } else if p[1] > node.hi[1] { p[1] - node.hi[1] } else { 0.0f32 }
+    let dz = if p[2] < node.lo[2] { node.lo[2] - p[2] } else if p[2] > node.hi[2] { p[2] - node.hi[2] } else { 0.0f32 }
     dx * dx + dy * dy + dz * dz
 }
 
@@ -1589,7 +1633,8 @@ priv struct col_BestTri {
     priv bw: f32
     priv bu: f32
     priv bv: f32
-    priv face_n: [f32; 3]
+    priv raw_n: [f32; 3]
+    priv n2: f32
 }
 
 /// Closest point, outward smooth normal and signed distance to the current mesh
@@ -1597,7 +1642,7 @@ priv struct col_BestTri {
 priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32) -> Option<col_MeshClosestHit> {
     if mesh.nodes.is_empty()
         || mesh.triangles.is_empty()
-        || !v3_is_finite(p)
+        || !(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]))
         || !std.f32.is_finite(max_search)
         || max_search < 0.0f32
     {
@@ -1606,7 +1651,9 @@ priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32)
     let best_dist2 = max_search * max_search
     let best: Option<col_BestTri> = .None
     let stack: [u32; 64] = [0u32; 64]
+    let stack_d2: [f32; 64] = [0.0f32; 64]
     stack[0] = 0u32
+    stack_d2[0] = col_node_dist2(mesh.nodes[0], p)
     let sp = 1u64
     while sp > 0u64 {
         sp = sp - 1u64
@@ -1614,19 +1661,27 @@ priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32)
         if idx >= mesh.nodes.len() {
             continue
         }
-        let node = mesh.nodes[idx]
-        if col_node_dist2(node, p) > best_dist2 {
+        if stack_d2[sp] > best_dist2 {
             continue
         }
+        let node = mesh.nodes[idx]
         if node.tri == BVH_NONE {
             let left = idx + 1u64
             if left >= mesh.nodes.len() {
                 continue
             }
             let right = mesh.nodes[left].escape.to_u64()
-            let dl = col_node_dist2(mesh.nodes[left], p)
+            let ln = mesh.nodes[left]
+            let ldx = if p[0] < ln.lo[0] { ln.lo[0] - p[0] } else if p[0] > ln.hi[0] { p[0] - ln.hi[0] } else { 0.0f32 }
+            let ldy = if p[1] < ln.lo[1] { ln.lo[1] - p[1] } else if p[1] > ln.hi[1] { p[1] - ln.hi[1] } else { 0.0f32 }
+            let ldz = if p[2] < ln.lo[2] { ln.lo[2] - p[2] } else if p[2] > ln.hi[2] { p[2] - ln.hi[2] } else { 0.0f32 }
+            let dl = ldx * ldx + ldy * ldy + ldz * ldz
             let dr = if right < mesh.nodes.len() {
-                col_node_dist2(mesh.nodes[right], p)
+                let rn = mesh.nodes[right]
+                let rdx = if p[0] < rn.lo[0] { rn.lo[0] - p[0] } else if p[0] > rn.hi[0] { p[0] - rn.hi[0] } else { 0.0f32 }
+                let rdy = if p[1] < rn.lo[1] { rn.lo[1] - p[1] } else if p[1] > rn.hi[1] { p[1] - rn.hi[1] } else { 0.0f32 }
+                let rdz = if p[2] < rn.lo[2] { rn.lo[2] - p[2] } else if p[2] > rn.hi[2] { p[2] - rn.hi[2] } else { 0.0f32 }
+                rdx * rdx + rdy * rdy + rdz * rdz
             } else {
                 std.f32.INFINITY
             }
@@ -1636,18 +1691,24 @@ priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32)
                 if sp + 2u64 <= stack.len() {
                     if dl <= dr {
                         stack[sp] = right.to_u32()
+                        stack_d2[sp] = dr
                         stack[sp + 1u64] = left.to_u32()
+                        stack_d2[sp + 1u64] = dl
                     } else {
                         stack[sp] = left.to_u32()
+                        stack_d2[sp] = dl
                         stack[sp + 1u64] = right.to_u32()
+                        stack_d2[sp + 1u64] = dr
                     }
                     sp = sp + 2u64
                 }
             } else if vl && sp < stack.len() {
                 stack[sp] = left.to_u32()
+                stack_d2[sp] = dl
                 sp = sp + 1u64
             } else if vr && sp < stack.len() {
                 stack[sp] = right.to_u32()
+                stack_d2[sp] = dr
                 sp = sp + 1u64
             }
             continue
@@ -1666,18 +1727,28 @@ priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32)
         let a = mesh.positions[i0]
         let b = mesh.positions[i1]
         let c = mesh.positions[i2]
-        let raw_n = v3_cross(v3_sub(b, a), v3_sub(c, a))
-        let n2 = v3_len_sq(raw_n)
+        let ab0 = b[0] - a[0]
+        let ab1 = b[1] - a[1]
+        let ab2 = b[2] - a[2]
+        let ac0 = c[0] - a[0]
+        let ac1 = c[1] - a[1]
+        let ac2 = c[2] - a[2]
+        let rnx = ab1 * ac2 - ab2 * ac1
+        let rny = ab2 * ac0 - ab0 * ac2
+        let rnz = ab0 * ac1 - ab1 * ac0
+        let n2 = rnx * rnx + rny * rny + rnz * rnz
         if n2 < 1.0e-24f32 {
             continue
         }
-        let face_n = v3_scale(raw_n, 1.0f32 / std.f32.sqrt(n2))
         let hit = closest_point_triangle(p, a, b, c)
         let q = hit.0
         let bw = hit.1
         let bu = hit.2
         let bv = hit.3
-        let dist2 = v3_len_sq(v3_sub(p, q))
+        let ddx = p[0] - q[0]
+        let ddy = p[1] - q[1]
+        let ddz = p[2] - q[2]
+        let dist2 = ddx * ddx + ddy * ddy + ddz * ddz
         let take = if best is .Some(prev_best) {
             dist2 < best_dist2 || (dist2 == best_dist2 && ti.to_u32() < prev_best.ti)
         } else {
@@ -1691,7 +1762,8 @@ priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32)
                 bw: bw
                 bu: bu
                 bv: bv
-                face_n: face_n
+                raw_n: [rnx, rny, rnz]
+                n2: n2
             })
         }
     }
@@ -1704,7 +1776,9 @@ priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32)
     let bw = best_hit.bw
     let bu = best_hit.bu
     let bv = best_hit.bv
-    let face_n = best_hit.face_n
+    let raw_n = best_hit.raw_n
+    let inv_len = 1.0f32 / std.f32.sqrt(best_hit.n2)
+    let face_n = [raw_n[0] * inv_len, raw_n[1] * inv_len, raw_n[2] * inv_len]
     let tri = mesh.triangles[ti]
     let i0 = tri[0].to_u64()
     let i1 = tri[1].to_u64()
@@ -1745,7 +1819,8 @@ priv fn col_lift_point_outside_mesh(
     max_depth: f32,
 ) -> Option<[f32; 3]> {
     let p = point
-    let need = std.f32.max(radius + clearance, 0.0f32)
+    let raw_need = radius + clearance
+    let need = if raw_need > 0.0f32 { raw_need } else { 0.0f32 }
     let search = max_depth + need
     let hit_opt = col_query_mesh_closest(mesh, p, search)
     let .Some(hit) = hit_opt else {
@@ -1786,33 +1861,34 @@ priv fn col_clamp_strand(
         return 0u64
     }
     let first = if keep_roots && n > 1u64 { 1u64 } else { 0u64 }
-    let orig_len: Vec<f32> = Vec.with_capacity(n - 1u64)
-    let orig_dir: Vec<[f32; 3]> = Vec.with_capacity(n - 1u64)
-    if preserve_length {
-        let j = 1u64
-        while j < n {
-            let d = v3_sub(points[start + j], points[start + j - 1u64])
-            let len = v3_len(d)
-            if std.f32.is_finite(len) {
-                orig_len.push(len)
-            } else {
-                orig_len.push(0.0f32)
-            }
-            orig_dir.push(safe_unit(d, [0.0f32, 1.0f32, 0.0f32]))
-            j = j + 1u64
-        }
-    }
-    let lifted_flags: Vec<bool> = if preserve_length {
-        Vec.filled(n, false)
-    } else {
-        Vec.new<bool>()
-    }
+    let orig_len: Vec<f32> = Vec.new<f32>()
+    let orig_dir: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let lifted_flags: Vec<bool> = Vec.new<bool>()
     let lifted = 0u64
     let j = first
     while j < n {
         let rad = col_radius_at(radii, start + j)
         let opt = col_lift_point_outside_mesh(mesh, points[start + j], rad, clearance, max_depth)
         if opt is .Some(np) {
+            if preserve_length && lifted_flags.is_empty() {
+                let bj = 1u64
+                while bj < n {
+                    let d = v3_sub(points[start + bj], points[start + bj - 1u64])
+                    let len = v3_len(d)
+                    if std.f32.is_finite(len) {
+                        orig_len.push(len)
+                    } else {
+                        orig_len.push(0.0f32)
+                    }
+                    orig_dir.push(safe_unit(d, [0.0f32, 1.0f32, 0.0f32]))
+                    bj = bj + 1u64
+                }
+                let fi = 0u64
+                while fi < n {
+                    lifted_flags.push(false)
+                    fi = fi + 1u64
+                }
+            }
             points[start + j] = [np[0], np[1], np[2]]
             if preserve_length {
                 if !lifted_flags[j] {
@@ -1825,7 +1901,7 @@ priv fn col_clamp_strand(
         }
         j = j + 1u64
     }
-    if preserve_length {
+    if preserve_length && lifted > 0u64 {
         let prev_dir = v3_zero()
         let have_prev = false
         let prev_clamped = points[start]

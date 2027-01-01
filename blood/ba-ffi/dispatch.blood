@@ -24,7 +24,7 @@ priv fn dispatch_needs_hw_gpu(op: u32) -> bool {
     }
 }
 
-priv fn dispatch_inner_body(op: u32, args: std.ffi.Ptr<u64>) -> i32 needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, FfiOs, CoreBackend, SimBackend, MediaBackend, ExtBackend, RenderBackend } {
+priv fn dispatch_inner_body(op: u32, args: std.ffi.Ptr<u64>) -> i32 needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Threads, ba_edit.EditOs, FfiOs, CoreBackend, SimBackend, MediaBackend, ExtBackend, RenderBackend } {
     if op == OP_BA_POISON_HELD {
         table_poison_held(args.read_at(0u64).to_u32(), args.read_at(1u64).to_u32(), args.read_at(2u64))
         return BA_OK
@@ -75,16 +75,16 @@ pub fn ba_ffi_dispatch_inner_macos(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
             !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
         }
         if has_gpu {
-            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu_runtime.Metal, LiveBackends } {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, LiveAllOs, graphics.gpu_runtime.Metal, LiveBackends } {
                 dispatch_inner_body(op, args)
             }
         } else {
-            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
                 dispatch_inner_body(op, args)
             }
         }
     } else {
-        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
             dispatch_inner_body(op, args)
         }
     }
@@ -100,18 +100,18 @@ pub fn ba_ffi_dispatch_inner_linux(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
             }
         }
         if has_gpu {
-            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
                 provide { graphics.gpu_runtime.Vulkan, LiveBackends } {
                     dispatch_inner_body(op, args)
                 }
             }
         } else {
-            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
                 dispatch_inner_body(op, args)
             }
         }
     } else {
-        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
             dispatch_inner_body(op, args)
         }
     }
@@ -127,24 +127,24 @@ pub fn ba_ffi_dispatch_inner_windows(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
             }
         }
         if has_gpu {
-            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
                 provide { graphics.gpu_runtime.Vulkan, LiveBackends } {
                     dispatch_inner_body(op, args)
                 }
             }
         } else {
-            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
                 dispatch_inner_body(op, args)
             }
         }
     } else {
-        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, std.sys.Threads.Live, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
             dispatch_inner_body(op, args)
         }
     }
 }
 
-priv fn dispatch_status_op(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, FfiOs, CoreBackend, SimBackend, MediaBackend, ExtBackend, RenderBackend } fails { FfiError } {
+priv fn dispatch_status_op(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Threads, ba_edit.EditOs, FfiOs, CoreBackend, SimBackend, MediaBackend, ExtBackend, RenderBackend } fails { FfiError } {
     if op >= 3u32 && op <= 92u32 { return dispatch_bucket_0(op, args)? }
     if op >= 93u32 && op <= 182u32 { return dispatch_bucket_1(op, args)? }
     if op >= 183u32 && op <= 272u32 { return dispatch_bucket_2(op, args)? }
@@ -440,7 +440,7 @@ priv fn dispatch_bucket_2(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, s
     }
 }
 
-priv fn dispatch_bucket_3(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, SimBackend, ExtBackend } fails { FfiError } {
+priv fn dispatch_bucket_3(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Threads, ba_edit.EditOs, FfiOs, CoreBackend, SimBackend, ExtBackend } fails { FfiError } {
     match op {
         273u32 => impl_ba_object_poly_count(args.read_at(0u64), args.read_at(1u64).to_u32(), args.read_at(2u64), args.read_at(3u64), args.read_at(4u64))?,
         274u32 => impl_ba_scene_snow_materialize(args.read_at(0u64), args.read_at(1u64).to_u32(), args.read_at(2u64).to_u32(), args.read_at(3u64), args.read_at(4u64))?,

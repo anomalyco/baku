@@ -187,7 +187,7 @@ pub fn check_eligibility(
     e: ba_commands.dom.NativeEngine,
     mode: ExportMode,
     asset_root: Option<str>,
-) -> Eligibility needs { std.sys.Fs, std.sys.Env } {
+) -> Eligibility needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let (root_opt, is_home) = match resolve_export_mode(asset_root) {
         .Ok(v) => v,
         .Err(qe) => {
@@ -231,7 +231,7 @@ pub fn export_scene(
     frames: [i32],
     asset_root: Option<str>,
     compress: bool,
-) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
     export_scene_impl(e, mode, frames, asset_root, .None, compress, true)
 }
 
@@ -242,7 +242,7 @@ pub fn export_scene_with_sim(
     asset_root: Option<str>,
     sim_bytes_opt: Option<Vec<u8>>,
     compress: bool,
-) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
     export_scene_impl(e, mode, frames, asset_root, sim_bytes_opt, compress, false)
 }
 
@@ -254,7 +254,7 @@ priv fn export_scene_impl(
     sim_bytes_opt: Option<Vec<u8>>,
     compress: bool,
     auto_sim: bool,
-) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
     let (root_opt, is_home) = match resolve_export_mode(asset_root) {
         .Ok(v) => v,
         .Err(qe) => return .Err(qual_to_export(qe)),
@@ -364,7 +364,7 @@ priv fn export_scene_impl(
     })
 }
 
-pub fn eligible(engine: ba_commands.dom.NativeEngine) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+pub fn eligible(engine: ba_commands.dom.NativeEngine) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let vols: Vec<str> = Vec.new<str>()
     match inspect_engine(engine, .Remote, .None, false, vols.view_of()) {
         .Ok(_) => .Ok(()),
@@ -372,7 +372,7 @@ pub fn eligible(engine: ba_commands.dom.NativeEngine) -> Result<(), str> needs {
     }
 }
 
-pub fn eligible_in_root(engine: ba_commands.dom.NativeEngine, root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+pub fn eligible_in_root(engine: ba_commands.dom.NativeEngine, root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     if !narrow_root(root) {
         return .Err(ASSET_OUTSIDE_ROOT)
     }
@@ -388,7 +388,7 @@ pub fn eligible_rooted(
     engine: ba_commands.dom.NativeEngine,
     root: Option<str>,
     volumes: [str],
-) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let root_opt: Option<str> = match root {
         .Some(r) => {
             if !narrow_root(r) {
@@ -407,7 +407,7 @@ pub fn eligible_rooted(
 pub fn preflight_home(
     engine: ba_commands.dom.NativeEngine,
     frames: [i32],
-) -> Result<Vec<str>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Vec<str>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let vols: Vec<str> = Vec.new<str>()
     let collected: Collected = match inspect_engine(engine, .Remote, .None, true, vols.view_of()) {
         .Ok(c) => c,
@@ -428,7 +428,7 @@ pub fn collect_mode(
     volumes: [str],
     root_opt: Option<str>,
     is_home: bool,
-) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     match inspect_engine(engine, .Remote, root_opt, is_home, volumes) {
         .Ok(c) => .Ok(c),
         .Err(qe) => .Err(qual_to_export(qe)),
@@ -438,14 +438,14 @@ pub fn collect_mode(
 pub fn collect_home(
     engine: ba_commands.dom.NativeEngine,
     volumes: [str],
-) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     collect_mode(engine, volumes, .None, true)
 }
 
 pub fn seal(
     engine: ba_commands.dom.NativeEngine,
     scratch: str,
-) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
     match seal_detailed(engine, scratch) {
         .Ok(bytes) => .Ok(bytes),
         .Err(err) => .Err(ba_commands.render_export.policy.ExportError.to_str(err)),
@@ -455,7 +455,7 @@ pub fn seal(
 pub fn seal_detailed(
     engine: ba_commands.dom.NativeEngine,
     scratch: str,
-) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
+) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
     if !ba_commands.path.is_abs(scratch) {
         return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY))
     }
@@ -900,7 +900,7 @@ priv fn inspect_engine(
     root_opt: Option<str>,
     is_home: bool,
     volumes: [str],
-) -> Result<Collected, QualError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Collected, QualError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     match root_opt {
         .Some(r) => {
             if !narrow_root(r) {
@@ -942,7 +942,7 @@ priv fn inspect_linked_library_images(
     pending: Vec<(str, str)>,
     ctx: InspectCtx,
     mut collected: Collected,
-) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     for i in 0..pending.len() {
         let pair = pending[i].clone()
         let resolved: str = pair.0
@@ -955,18 +955,27 @@ priv fn inspect_linked_library_images(
         collected.visited_libraries.insert(key, true)
         let checked_path: str = recheck_asset_for_read(
             "library", resolved.clone(), key_src, ctx)?
-        let bytes: Vec<u8> = match ba_commands.path.read_bytes(checked_path.clone()) {
+        let lib_strict_root: Option<str> = if ctx.is_home { .None } else { ctx.root_opt.clone() }
+        let bytes: Vec<u8> = match ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES) {
             .Ok(b) => b,
-            .Err(_) => return .Err(QualError.new(MISSING_DATA).with_detail("library '${resolved}': unreadable file")),
+            .Err(err) => {
+                if err.code == ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT {
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("library '${resolved}': denied during verified read"))
+                }
+                return .Err(QualError.new(MISSING_DATA).with_detail("library '${resolved}': unreadable file"))
+            },
         }
-        let paths: Vec<str> = match ba_commands.blend_digest.blend_local_image_paths(bytes.view_of()) {
+        let refs: Vec<ba_commands.blend_digest.LocalImageRef> = match ba_commands.blend_digest.blend_local_image_refs(bytes.view_of()) {
             .Ok(v) => v,
             .Err(_) => return .Err(QualError.new(LOCAL_ONLY).with_detail("library '${resolved}': unsupported .blend")),
         }
         let owner_lib: Option<str> = if canon.len() > 0u64 { .Some(canon.clone()) } else { .None }
-        for pi in 0..paths.len() {
-            let raw: str = paths[pi].clone()
+        for pi in 0..refs.len() {
+            let raw: str = refs[pi].path.clone()
             if raw.len() == 0u64 {
+                continue
+            }
+            if refs[pi].packed {
                 continue
             }
             let owner = "library image '${raw}'"
@@ -981,7 +990,7 @@ priv fn inspect_doc(
     _active_scene_name: Option<str>,
     ctx: InspectCtx,
     mut collected: Collected,
-) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     check_animation_drivers(doc)?
 
     let pending_libs: Vec<(str, str)> = Vec.new<(str, str)>()

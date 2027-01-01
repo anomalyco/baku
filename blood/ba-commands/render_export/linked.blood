@@ -80,7 +80,7 @@ priv fn eligible_with_mode(
     volumes: [str],
     root_opt: Option<str>,
     is_home: bool,
-) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let core_c = match ba_commands.render_export.collect_mode(engine, volumes, root_opt, is_home) {
         .Ok(c) => c,
         .Err(e) => return .Err(e),
@@ -183,7 +183,7 @@ priv fn read_verified_file(
     path: str,
     limit: u64,
     strict_root: Option<str>,
-) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     match strict_root {
         .Some(root) => {
             let checked = match ba_commands.render_export.policy.check_rooted_asset(path.clone(), root, true) {
@@ -222,14 +222,7 @@ priv fn read_verified_file(
     if !path_eq(real, path) {
         return .Err(ba_commands.render_export.policy.ExportError.denied_symlink(path, real));
     }
-    let bytes = match ba_commands.path.read_bytes(path) {
-        .Ok(b) => b,
-        .Err(e) => return .Err(io_to_export(path, e)),
-    };
-    if bytes.len() > limit {
-        return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE));
-    }
-    .Ok(bytes)
+    ba_commands.render_export.policy.read_verified_asset(real, strict_root, limit)
 }
 
 priv fn sort_entries(mut xs: Vec<Entry>) {
@@ -629,7 +622,7 @@ priv fn is_uncompressed_blend_magic(bytes: Vec<u8>) -> bool {
     true
 }
 
-priv fn is_uncompressed_blend(path: str, strict_root: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn is_uncompressed_blend(path: str, strict_root: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let bytes = match read_verified_file(path, ba_farm.MAX_SCENE_BYTES, strict_root) {
         .Ok(b) => b,
         .Err(_) => return false,
@@ -652,7 +645,7 @@ priv fn unique_external_slot(canonical: str, mut used_lower: std.BTreeMap<str, b
     full
 }
 
-pub fn Plan.capture(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Plan, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+pub fn Plan.capture(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Plan, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     Plan.capture_mode(engine, volumes, .None, true)
 }
 
@@ -661,7 +654,7 @@ pub fn Plan.capture_mode(
     volumes: [str],
     root_opt: Option<str>,
     is_home: bool,
-) -> Result<Plan, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Plan, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let blend: str = engine.file_path_val.clone();
     let strict_root: Option<str> = if is_home { .None } else { root_opt.clone() }
     let collected = match eligible_with_mode(engine, volumes, root_opt, is_home) {
@@ -1052,7 +1045,7 @@ pub fn Plan.rewrite_main(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<V
     }
 }
 
-pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     if p.inner is .Some(plan) {
         if plan.entries.len() == 0 {
             return .Ok(bytes);
@@ -1127,7 +1120,7 @@ pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<
     }
 }
 
-pub fn Plan.seal(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+pub fn Plan.seal(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let rewritten = match Plan.rewrite_main(p, move bytes, scratch) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
