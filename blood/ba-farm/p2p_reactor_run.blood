@@ -1478,12 +1478,11 @@ priv fn p2pt_maybe_close_carriers(mut rs: P2ptReactorState, now: u64) needs { st
                 i += 1u64
             } else if pending == 0u64 && !active {
                 p2pt_carrier_flush_ctrl(mut rs, i)
-                if rs.carriers[i].ctrl_tx.len() > 0u64 {
-                    i += 1u64
-                } else if rs.carriers[i].close_drain_deadline_ns == 0u64 {
+                if rs.carriers[i].close_drain_deadline_ns == 0u64 {
                     rs.carriers[i].close_drain_deadline_ns = p2p_core.mc_sat_add(now, P2PT_APP_CLOSE_DRAIN_NS)
                     i += 1u64
                 } else if now >= rs.carriers[i].close_drain_deadline_ns {
+                    rs.carriers[i].ctrl_tx.clear()
                     let cid_opt = rs.carriers[i].ep_id
                     if cid_opt is .Some(cid) {
                         p2p_endpoint.me_close_conn(mut rs.ep, cid)
@@ -1496,6 +1495,9 @@ priv fn p2pt_maybe_close_carriers(mut rs: P2ptReactorState, now: u64) needs { st
                     i += 1u64
                 }
             } else {
+                if rs.carriers[i].close_drain_deadline_ns != 0u64 {
+                    rs.carriers[i].close_drain_deadline_ns = 0u64
+                }
                 i += 1u64
             }
         } else if st == 4u8 {
