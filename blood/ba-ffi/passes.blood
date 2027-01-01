@@ -1221,7 +1221,19 @@ priv fn passes_render_exr_inner(
         }
         passes_remove_dir(dir.clone())
         if !worker_exit_success(out.status) {
-            fail err_engine("worker ${worker_status_text(out.status)}: ${out.stderr}")
+            match out.status {
+                .Signal { number } => if number == 9 {
+                    fail err_engine("cycles_worker_killed: signal 9: ${out.stderr}")
+                } else {
+                    fail err_engine("worker ${worker_status_text(out.status)}: ${out.stderr}")
+                },
+                .Code { code } => if code == 137u8 {
+                    fail err_engine("cycles_worker_killed: exit status 137: ${out.stderr}")
+                } else {
+                    fail err_engine("worker ${worker_status_text(out.status)}: ${out.stderr}")
+                },
+                .Unknown => fail err_engine("worker ${worker_status_text(out.status)}: ${out.stderr}"),
+            }
         }
         return
     }

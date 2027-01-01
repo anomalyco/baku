@@ -408,6 +408,9 @@ priv fn fe_fail_render(
         i = i + 1u64
     }
     let kernel = kernels == "failed" || (std.text.contains(message.clone(), "kernel".clone()) && has_backend)
+    let worker_killed = std.text.contains(message.clone(), "cycles_worker_killed")
+        || std.text.contains(message.clone(), "worker signal: 9")
+        || std.text.contains(message.clone(), "worker exit status: 137")
     let failed = probe && device != .Cpu && error.code == ba_protocol.ErrorCode.BlenderError && kernel
     let reason: u8 = if kernel {
         fe_REASON_KERNELS
@@ -419,7 +422,9 @@ priv fn fe_fail_render(
     let watchdog = !probe
         && device == .Metal
         && ba_commands.render.metal_watchdog.is_metal_watchdog_error(error)
-    let code: i32 = if failed {
+    let code: i32 = if worker_killed {
+        137i32
+    } else if failed {
         fe_RC_BACKEND_UNAVAILABLE
     } else if watchdog {
         fe_RC_METAL_WATCHDOG

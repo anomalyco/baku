@@ -216,9 +216,11 @@ priv fn launch_err_is_metal_watchdog(e: FarmError) -> bool {
     std.text.starts_with(e.message, "metal_watchdog:")
 }
 
-priv fn launch_diag_from_exit(code: i32, sig: i32, tail: str) -> str {
+pub fn launch_diag_from_exit(code: i32, sig: i32, tail: str) -> str {
     let head = if sig != 0i32 {
         "render child killed by signal ${sig}"
+    } else if code == 137i32 {
+        "render child killed by signal 9 (OOM/worker kill)"
     } else if code >= 0i32 {
         let label = if code <= 255i32 {
             match Reason.from_code(code.to_u8()) {
@@ -241,8 +243,11 @@ priv fn launch_diag_from_exit(code: i32, sig: i32, tail: str) -> str {
     "${head}; stderr tail: ${tail}"
 }
 
-priv fn launch_reason_from_exit(code: i32, sig: i32, probe: bool, device: Device, detail: str) -> FarmError {
+pub fn launch_reason_from_exit(code: i32, sig: i32, probe: bool, device: Device, detail: str) -> FarmError {
     if sig != 0i32 {
+        return launch_fail_reason(.RenderCrash, detail)
+    }
+    if code == 137i32 {
         return launch_fail_reason(.RenderCrash, detail)
     }
     if probe && code == 78i32 {
@@ -903,8 +908,12 @@ priv fn launch_drop_render_lane(mut p: LaunchPool) needs { FarmOs, std.sys.Fs } 
     }
 }
 
-priv fn launch_cleanup_exchange_fail(mut p: LaunchPool) needs { std.sys.Fs } {
+priv fn launch_cleanup_exchange_fail(mut p: LaunchPool) needs { FarmOs, std.sys.Fs } {
     let dir = p.work_dir.clone()
+    match launch_pool_child(p) {
+        .Some(c) => launch_kill_and_reap(c),
+        .None => {},
+    }
     p.child = .None
     p.work_dir = ""
     p.lane_scene = .None
@@ -1103,6 +1112,10 @@ priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shar
                     launch_kill_and_reap(child)
                     fail farm_err(.Cancelled, "worker_cancelled_by_home")
                 }
+                if pump_action == 3u8 {
+                    launch_kill_and_reap(child)
+                    fail farm_err(.Cancelled, "worker_frame_superseded")
+                }
                 return frame
             }
             .None => ()
@@ -1129,6 +1142,9 @@ priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shar
             launch_kill_and_reap(child)
             if pump_action == 1u8 {
                 fail farm_err(.Cancelled, "worker_cancelled_by_home")
+            }
+            if pump_action == 3u8 {
+                fail farm_err(.Cancelled, "worker_frame_superseded")
             }
             fail farm_err(.Closed, "home connection lost during render")
         }

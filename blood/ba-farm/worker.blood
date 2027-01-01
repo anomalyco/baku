@@ -181,6 +181,7 @@ pub struct WorkerLink {
     pub native: bool,
     pub last_recv_ms: u64,
     pub last_ping_ms: u64,
+    pub drop_pending: Vec<WorkerMsg>,
 }
 
 pub struct WorkerWork {
@@ -711,6 +712,10 @@ pub fn worker_msg_body(m: WorkerMsg) -> Vec<u8> {
             w.put_raw(m.run.raw)
             w.put_u8(if m.flag { 1u8 } else { 0u8 })
         }
+        56u8 => {
+            w.put_raw(m.attempt.raw)
+            w.put_var_u32(m.num)
+        }
         _ => {
             let _ = m.tag
         }
@@ -1034,6 +1039,10 @@ pub fn worker_msg_decode(tag: u8, body: [u8]) -> WorkerMsg fails { FarmError } {
             let f = x.u8(body)?
             if f > 1u8 { fail farm_err(.Protocol, "invalid seed ready flag") }
             out.flag = f == 1u8
+        }
+        56u8 => {
+            out.attempt = x.id16(body)?
+            out.num = x.u32v(body)?
         }
         _ => {
             fail farm_err(.Protocol, "unknown wire message tag ${tag}")
@@ -1467,6 +1476,47 @@ pub fn worker_link_pump_ping(mut link: WorkerLink, m: WorkerMsg) -> () needs { F
     }
 }
 
+priv fn worker_take_drop(mut link: WorkerLink, mut w: WorkerState, attempt: Id16, ordinal: u32) -> bool {
+    let found = false
+    let kept_l = Vec.new<WorkerMsg>()
+    let li: u64 = 0u64
+    while li < link.drop_pending.len() {
+        let m = link.drop_pending[li].clone()
+        if m.tag == 56u8 && m.attempt == attempt && m.num == ordinal {
+            found = true
+        } else {
+            kept_l.push(move m)
+        }
+        li = li + 1u64
+    }
+    link.drop_pending = kept_l
+    let kept_w = Vec.new<WorkerMsg>()
+    let wi: u64 = 0u64
+    while wi < w.pending.len() {
+        let m = w.pending[wi].clone()
+        if m.tag == 56u8 && m.attempt == attempt && m.num == ordinal {
+            found = true
+        } else {
+            kept_w.push(move m)
+        }
+        wi = wi + 1u64
+    }
+    w.pending = kept_w
+    found
+}
+
+priv fn worker_drain_link_drops(mut link: WorkerLink, mut w: WorkerState) -> () {
+    if link.drop_pending.len() == 0u64 { return }
+    let items = link.drop_pending.clone()
+    link.drop_pending = Vec.new<WorkerMsg>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let m = items[i].clone()
+        w.pending.push(move m)
+        i = i + 1u64
+    }
+}
+
 pub fn worker_pump_control(mut link: WorkerLink, mut w: WorkerState, mut ss: WorkerSession, timeout_ms: i64) -> () needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs } fails { FarmError } {
     let m_opt = worker_link_recv(mut link, timeout_ms)?
     match m_opt {
@@ -1573,6 +1623,14 @@ pub fn worker_bulk_send_single(mut link: WorkerLink, run: Id16, offer: Id16, att
             continue
         }
         if m.tag == 18u8 && (m.attempt == offer || attempt is .Some(a) && m.attempt == a) {
+            deadline = worker_now_ms() + TRANSFER_IDLE_MS
+            continue
+        }
+        if m.tag == 56u8 {
+            if attempt is .Some(a) && ordinal is .Some(o) && m.attempt == a && m.num == o {
+                fail farm_err(.Cancelled, "worker_frame_superseded")
+            }
+            link.drop_pending.push(m)
             deadline = worker_now_ms() + TRANSFER_IDLE_MS
             continue
         }
@@ -1912,6 +1970,45 @@ pub fn worker_staging_ms(bytes: u64) -> u32 {
     if ms > 4294967295u64 { 4294967295u32 } else { ms.to_u32() }
 }
 
+pub fn worker_diag_fields(detail: str) -> (Option<u32>, Option<u32>) needs {} {
+    let d_exit: Option<u32> = .None
+    let d_sig: Option<u32> = .None
+    let sig_pfx = "render child killed by signal "
+    let code_pfx = "render child exited with status "
+    if std.text.starts_with(detail, sig_pfx) {
+        let i: u64 = sig_pfx.len()
+        let v: u32 = 0u32
+        let any = false
+        while i < detail.len() {
+            let b = detail.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                v = v.saturating_mul(10u32).saturating_add((b - 48u8).to_u32())
+                any = true
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if any && v > 0u32 && v <= 255u32 { d_sig = .Some(v) }
+    } else if std.text.starts_with(detail, code_pfx) {
+        let i: u64 = code_pfx.len()
+        let v: u32 = 0u32
+        let any = false
+        while i < detail.len() {
+            let b = detail.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                v = v.saturating_mul(10u32).saturating_add((b - 48u8).to_u32())
+                any = true
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if any { d_exit = .Some(v) }
+    }
+    (d_exit, d_sig)
+}
+
 pub fn worker_send_failed(mut link: WorkerLink, attempt: Id16, reason: u8, detail: str) -> () needs { FarmTransport } fails { FarmError } {
     let m = WorkerMsg.empty()
     if detail.len() == 0u64 {
@@ -1925,42 +2022,8 @@ pub fn worker_send_failed(mut link: WorkerLink, attempt: Id16, reason: u8, detai
     } else {
         detail.clone()
     }
-    let d_exit: Option<u32> = .None
-    let d_sig: Option<u32> = .None
-    let sig_pfx = "render child killed by signal "
-    let code_pfx = "render child exited with status "
-    if std.text.starts_with(bounded, sig_pfx) {
-        let i: u64 = sig_pfx.len()
-        let v: u32 = 0u32
-        let any = false
-        while i < bounded.len() {
-            let b = bounded.byte(i)
-            if b >= 48u8 && b <= 57u8 {
-                v = v.saturating_mul(10u32).saturating_add((b - 48u8).to_u32())
-                any = true
-                i = i + 1u64
-            } else {
-                break
-            }
-        }
-        if any && v > 0u32 && v <= 255u32 { d_sig = .Some(v) }
-    } else if std.text.starts_with(bounded, code_pfx) {
-        let i: u64 = code_pfx.len()
-        let v: u32 = 0u32
-        let any = false
-        while i < bounded.len() {
-            let b = bounded.byte(i)
-            if b >= 48u8 && b <= 57u8 {
-                v = v.saturating_mul(10u32).saturating_add((b - 48u8).to_u32())
-                any = true
-                i = i + 1u64
-            } else {
-                break
-            }
-        }
-        if any { d_exit = .Some(v) }
-    }
-    let failed = WorkerMsg { tag: 23u8, attempt: attempt, reason: reason, has_diag: true, diag_exit: d_exit, diag_signal: d_sig, diag_stderr: bounded, ..m }
+    let fields = worker_diag_fields(bounded.clone())
+    let failed = WorkerMsg { tag: 23u8, attempt: attempt, reason: reason, has_diag: true, diag_exit: fields.0, diag_signal: fields.1, diag_stderr: bounded, ..m }
     worker_link_send_msg(mut link, failed)?
 }
 
@@ -1988,6 +2051,7 @@ pub fn worker_expect_release(mut link: WorkerLink, offer: Id16, stop: view std.s
             continue
         }
         if m.tag == 27u8 && m.offer == offer { return }
+        if m.tag == 56u8 { continue }
         if m.tag == 19u8 || m.tag == 7u8 || m.tag == 18u8 { continue }
         if m.tag == 16u8 && m.offer == offer { continue }
         fail farm_err(.Protocol, "expected release for offer")
@@ -2239,7 +2303,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             fail fe
         }
     }
-    let link = WorkerLink { conn: conn, stream: stream, epoch: 0u64, send_seq: 1u64, recv_seq: 1u64, alpn: alpn.clone(), metered: alpn == ALPN_RENDER_SWARM, native: w.native, last_recv_ms: worker_now_ms(), last_ping_ms: worker_now_ms() }
+    let link = WorkerLink { conn: conn, stream: stream, epoch: 0u64, send_seq: 1u64, recv_seq: 1u64, alpn: alpn.clone(), metered: alpn == ALPN_RENDER_SWARM, native: w.native, last_recv_ms: worker_now_ms(), last_ping_ms: worker_now_ms(), drop_pending: Vec.new<WorkerMsg>() }
     let sent = try { worker_link_send_msg(mut link, out_msg)?; true } catch {
         FarmError { kind, message, where_at, fix } => {
             let denied = worker_connect_denied(conn, pairing, message.clone())
@@ -2574,6 +2638,7 @@ pub fn worker_link_from_session(s: WorkerSession) -> WorkerLink needs { std.sys.
         native: s.alpn == ALPN_RENDER_BSG1,
         last_recv_ms: worker_now_ms(),
         last_ping_ms: worker_now_ms(),
+        drop_pending: Vec.new<WorkerMsg>(),
     }
 }
 
@@ -3278,22 +3343,56 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
 }
 
 pub fn worker_reason_from_message(msg: str) -> u8 {
-    if msg.contains("local_priority") { return Reason.code(.LocalPriority) }
-    if msg.contains("cache_full") { return Reason.code(.CacheFull) }
-    if msg.contains("no_sandbox") { return Reason.code(.NoSandbox) }
-    if msg.contains("scene_input") { return Reason.code(.SceneInput) }
-    if msg.contains("scene_open") { return Reason.code(.SceneOpen) }
-    if msg.contains("scene_ineligible") { return Reason.code(.SceneIneligible) }
-    if msg.contains("device_init") { return Reason.code(.DeviceInit) }
-    if msg.contains("device_activation") { return Reason.code(.DeviceActivation) }
-    if msg.contains("kernels") { return Reason.code(.Kernels) }
-    if msg.contains("cycles_render") { return Reason.code(.CyclesRender) }
-    if msg.contains("frame_output") { return Reason.code(.FrameOutput) }
-    if msg.contains("frame_assets") { return Reason.code(.FrameAssets) }
-    if msg.contains("render_state") { return Reason.code(.RenderState) }
-    if msg.contains("render_timeout") { return Reason.code(.RenderTimeout) }
-    if msg.contains("render_crash") { return Reason.code(.RenderCrash) }
-    if msg.contains("render_child_terminated") { return Reason.code(.RenderCrash) }
+    // Structured launcher errors start with "Reason.label: ...". Match the
+    // prefix first so Cycles stderr tails cannot reclassify the failure.
+    if std.text.starts_with(msg, "local_priority") { return Reason.code(.LocalPriority) }
+    if std.text.starts_with(msg, "cache_full") { return Reason.code(.CacheFull) }
+    if std.text.starts_with(msg, "no_sandbox") { return Reason.code(.NoSandbox) }
+    if std.text.starts_with(msg, "scene_input") { return Reason.code(.SceneInput) }
+    if std.text.starts_with(msg, "scene_open") { return Reason.code(.SceneOpen) }
+    if std.text.starts_with(msg, "scene_ineligible") { return Reason.code(.SceneIneligible) }
+    if std.text.starts_with(msg, "scene_resave") { return Reason.code(.SceneSave) }
+    if std.text.starts_with(msg, "scene_digest_mismatch") { return Reason.code(.ReloadMismatch) }
+    if std.text.starts_with(msg, "scene_digest") { return Reason.code(.SceneDigest) }
+    if std.text.starts_with(msg, "device_init") { return Reason.code(.DeviceInit) }
+    if std.text.starts_with(msg, "cycles_device") { return Reason.code(.DeviceActivation) }
+    if std.text.starts_with(msg, "cycles_kernel") { return Reason.code(.Kernels) }
+    if std.text.starts_with(msg, "kernels") { return Reason.code(.Kernels) }
+    if std.text.starts_with(msg, "cycles_render") { return Reason.code(.CyclesRender) }
+    if std.text.starts_with(msg, "frame_output") { return Reason.code(.FrameOutput) }
+    if std.text.starts_with(msg, "frame_assets") { return Reason.code(.FrameAssets) }
+    if std.text.starts_with(msg, "render_state") { return Reason.code(.RenderState) }
+    if std.text.starts_with(msg, "render_timeout") { return Reason.code(.RenderTimeout) }
+    if std.text.starts_with(msg, "render_crash") { return Reason.code(.RenderCrash) }
+    if std.text.starts_with(msg, "render_child_terminated") { return Reason.code(.RenderCrash) }
+    let head = msg.clone()
+    let cut1 = try { msg.find("; stderr tail")? } catch { _ => msg.len() }
+    let cut2 = try { msg.find(":")? } catch { _ => msg.len() }
+    let cut = if cut1 < cut2 { cut1 } else { cut2 }
+    if cut < msg.len() {
+        head = msg[0u64..cut].clone()
+    }
+    if std.text.starts_with(head.clone(), "render child killed by signal") { return Reason.code(.RenderCrash) }
+    if std.text.starts_with(head.clone(), "render child exited with status 137") { return Reason.code(.RenderCrash) }
+    if std.text.contains(head.clone(), "local_priority") { return Reason.code(.LocalPriority) }
+    if std.text.contains(head.clone(), "cache_full") { return Reason.code(.CacheFull) }
+    if std.text.contains(head.clone(), "no_sandbox") { return Reason.code(.NoSandbox) }
+    if std.text.contains(head.clone(), "scene_input") { return Reason.code(.SceneInput) }
+    if std.text.contains(head.clone(), "scene_open") { return Reason.code(.SceneOpen) }
+    if std.text.contains(head.clone(), "scene_ineligible") { return Reason.code(.SceneIneligible) }
+    if std.text.contains(head.clone(), "device_init") { return Reason.code(.DeviceInit) }
+    if std.text.contains(head.clone(), "device_activation") { return Reason.code(.DeviceActivation) }
+    if std.text.contains(head.clone(), "cycles_device") { return Reason.code(.DeviceActivation) }
+    if std.text.contains(head.clone(), "kernels") { return Reason.code(.Kernels) }
+    if std.text.contains(head.clone(), "cycles_kernel") { return Reason.code(.Kernels) }
+    if std.text.contains(head.clone(), "cycles_render") { return Reason.code(.CyclesRender) }
+    if std.text.contains(head.clone(), "cycles_worker_killed") { return Reason.code(.RenderCrash) }
+    if std.text.contains(head.clone(), "frame_output") { return Reason.code(.FrameOutput) }
+    if std.text.contains(head.clone(), "frame_assets") { return Reason.code(.FrameAssets) }
+    if std.text.contains(head.clone(), "render_state") { return Reason.code(.RenderState) }
+    if std.text.contains(head.clone(), "render_timeout") { return Reason.code(.RenderTimeout) }
+    if std.text.contains(head.clone(), "render_crash") { return Reason.code(.RenderCrash) }
+    if std.text.contains(head.clone(), "render_child_terminated") { return Reason.code(.RenderCrash) }
     Reason.code(.Failed)
 }
 
@@ -3366,6 +3465,13 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
             w.pending.push(m)
             continue
         }
+        if m.tag == 56u8 {
+            if m.attempt == attempt && m.num == ordinal {
+                return 3
+            }
+            w.pending.push(m)
+            continue
+        }
         if m.tag == 25u8 {
             if m.run == run {
                 out_clear(mut w.outbox)?
@@ -3389,7 +3495,16 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
                 if m.list.len() != 1u64 || m.list[0] != 0u32 {
                     fail farm_err(.Protocol, "invalid table request indices")
                 }
-                worker_bulk_send_single(mut link, run, offer, .Some(attempt), .Some(ordinal), 2u8, req, 0u32, table_bytes.view_of(), true)?
+                let sr: Result<(), FarmError> = try { worker_bulk_send_single(mut link, run, offer, .Some(attempt), .Some(ordinal), 2u8, req, 0u32, table_bytes.view_of(), true)?; Result.Ok(()) } catch {
+                    FarmError { kind, message, where_at, fix } => Result.Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
+                }
+                match sr {
+                    .Ok(()) => {},
+                    .Err(be) => {
+                        if std.text.contains(be.message, "worker_frame_superseded") { return 3 }
+                        fail be
+                    },
+                }
             } else if m.kind == 3u8 {
                 for ki in 0..m.list.len() {
                     let idx = m.list[ki]
@@ -3399,7 +3514,16 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
                     let off = worker_chunk_offset(manifest, idx.to_u64())
                     let n = manifest.chunks[idx.to_u64()].len.to_u64()
                     if off + n > png.len() { fail farm_err(.Invalid, "output chunk range exceeds frame bytes") }
-                    worker_bulk_send_single(mut link, run, offer, .Some(attempt), .Some(ordinal), 3u8, req, idx, png[off..off + n], true)?
+                    let sr: Result<(), FarmError> = try { worker_bulk_send_single(mut link, run, offer, .Some(attempt), .Some(ordinal), 3u8, req, idx, png[off..off + n], true)?; Result.Ok(()) } catch {
+                        FarmError { kind, message, where_at, fix } => Result.Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
+                    }
+                    match sr {
+                        .Ok(()) => {},
+                        .Err(be) => {
+                            if std.text.contains(be.message, "worker_frame_superseded") { return 3 }
+                            fail be
+                        },
+                    }
                 }
             } else {
                 fail farm_err(.Protocol, "unsupported upload request kind")
@@ -3861,6 +3985,14 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
         }
         return 0u8
     }
+    if m.tag == 56u8 {
+        if m.attempt == attempt && m.num == ordinal {
+            return 3u8
+        }
+        w.pending.push(m)
+        worker_publish_status(mut w, cache, runtime_root, false)
+        return 0u8
+    }
     w.pending.push(m)
     worker_publish_status(mut w, cache, runtime_root, false)
     0u8
@@ -3957,6 +4089,9 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             if had_lease { return 0u8 }
             return 1u8
         }
+        if m.tag == 56u8 {
+            continue
+        }
         if m.tag == 25u8 {
             if m.run == work.run {
                 out_clear(mut w.outbox)?
@@ -4049,6 +4184,12 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
         worker_link_send_msg(mut link, started)?
         for ui in 0..m.units.len() {
             let unit = m.units[ui]
+            worker_drain_link_drops(mut link, mut w)
+            if worker_take_drop(mut link, mut w, m.attempt, unit.ordinal) {
+                if w.leased > 0u32 { w.leased = w.leased - 1u32 }
+                worker_publish_status(mut w, cache, root.clone(), false)
+                continue
+            }
             let slice_opt: Option<str> = if work.sim_slice is .Some(p) { .Some(p.clone()) } else { ss.sim_slice.clone() }
             let sg: u64 = if work.slice_gen > 0u64 { work.slice_gen } else { ss.slice_gen }
             let t0 = worker_now_ms()
@@ -4076,6 +4217,11 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
                 if std.text.contains(err.message.clone(), "home connection lost during render") {
                     w.leased = 0u32
                     fail farm_err(.Closed, "home connection lost during render")
+                }
+                if std.text.contains(err.message.clone(), "worker_frame_superseded") {
+                    if w.leased > 0u32 { w.leased = w.leased - 1u32 }
+                    worker_publish_status(mut w, cache, root.clone(), false)
+                    continue
                 }
                 let diag = launch_pool_take_diagnostic(mut pool)
                 let rc = worker_reason_from_message(err.message.clone())
@@ -4127,6 +4273,11 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
                     fail farm_err(.Closed, "connection lost during upload; frame queued in outbox")
                 }
                 fail farm_err(.Cancelled, "cancelled")
+            }
+            if tr == 3 {
+                if w.leased > 0u32 { w.leased = w.leased - 1u32 }
+                worker_publish_status(mut w, cache, root.clone(), false)
+                continue
             }
             if tr == 1 {
                 let key = WorkerOutKey { run: work.run, offer: work.offer, attempt: m.attempt, recipe: work.recipe }
@@ -4254,6 +4405,15 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                     continue
                 }
                 fail farm_err(.Protocol, "unexpected flush discard")
+            }
+            if m.tag == 56u8 {
+                if m.attempt == key.attempt && m.num == key.unit_ordinal {
+                    worker_outbox_prune_remove(mut w, fr.ordinal)?
+                    worker_publish_status(mut w, cache, runtime_root.clone(), true)
+                    done = true
+                    continue
+                }
+                continue
             }
             if m.tag == 25u8 {
                 if m.run == key.run {
@@ -5277,6 +5437,9 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
             continue
         }
         if m.tag == 25u8 {
+            continue
+        }
+        if m.tag == 56u8 {
             continue
         }
         if m.tag == 27u8 {

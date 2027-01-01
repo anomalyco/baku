@@ -1287,7 +1287,10 @@ pub fn cb_expire_invites(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex
   needs { std.sys.Clock } {
     let _ = b
     let now_unix = fos_wall_secs().to_u64()
-    h.with_mutex { mut st => bcloud_pool_expire(mut st.cloud, now_ms, now_unix) }
+    h.with_mutex { mut st =>
+        let active = broker_active_peers(st.clone())
+        bcloud_pool_expire_keep_active(mut st.cloud, now_ms, now_unix, active)
+    }
 }
 
 pub fn cb_report_health(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,

@@ -2178,6 +2178,7 @@ test "remote op liveness, progress renewal and cloud permit touch have no wall-c
         assert !bcloud_pool_redeem(mut pool, kf, scope, true, pt)
     }
 }
+
 test "farm-policy parsing relay_url, relay_only, stun_addr, canonicalization and validation" {
     provide { std.sys.Host, FarmOs } {
         let td = std.r#test.TempDir.with_prefix("b-p2p-policy")?
@@ -2224,5 +2225,385 @@ test "farm-policy parsing relay_url, relay_only, stun_addr, canonicalization and
         std.sys.Fs.write(path, std.bytes.of_str("{\"relay\":true,\"relay_url\":null,\"stun_addr\":null}"))?
         let p2 = trust_policy_load(dir)?
         assert p2.relay && !p2.relay_only && p2.relay_url == "" && p2.stun_addr == ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rebalance, hedge, drain and killed-worker diagnostics
+// ---------------------------------------------------------------------------
+
+priv fn cde_warmed(frames_n: u64, s: Owner, h: Owner, s_ms: u32, h_ms: u32)
+    -> SchedState needs { std.sys.Random } fails { FarmError } {
+    let frames = Vec.with_capacity<i32>(frames_n)
+    let fi: u64 = 0u64
+    while fi < frames_n {
+        frames.push(fi.to_i32())
+        fi = fi + 1u64
+    }
+    let st = sched_new(frames, 4u32)?
+    let t: u64 = 1000u64
+    let .Some(l1) = sched_pull(mut st, s, 1u32, t) else { fail farm_err(.Other, "warm pull failed") }
+    assert sched_commit(mut st, s, l1.attempt, l1.units[0u64].ordinal, ftest_seed32(0x81u8), s_ms, t)?
+    let .Some(l2) = sched_pull(mut st, s, 1u32, t) else { fail farm_err(.Other, "warm pull failed") }
+    assert sched_commit(mut st, s, l2.attempt, l2.units[0u64].ordinal, ftest_seed32(0x82u8), s_ms, t)?
+    let .Some(h1) = sched_pull(mut st, h, 1u32, t) else { fail farm_err(.Other, "warm pull failed") }
+    assert sched_commit(mut st, h, h1.attempt, h1.units[0u64].ordinal, ftest_seed32(0x83u8), h_ms, t)?
+    let .Some(h2) = sched_pull(mut st, h, 1u32, t) else { fail farm_err(.Other, "warm pull failed") }
+    assert sched_commit(mut st, h, h2.attempt, h2.units[0u64].ordinal, ftest_seed32(0x84u8), h_ms, t)?
+    st
+}
+
+priv fn cde_warm_stealer(frames_n: u64, s: Owner, s_ms: u32)
+    -> SchedState needs { std.sys.Random } fails { FarmError } {
+    let frames = Vec.with_capacity<i32>(frames_n)
+    let fi: u64 = 0u64
+    while fi < frames_n {
+        frames.push(fi.to_i32())
+        fi = fi + 1u64
+    }
+    let st = sched_new(frames, 4u32)?
+    let t: u64 = 1000u64
+    let .Some(l1) = sched_pull(mut st, s, 1u32, t) else { fail farm_err(.Other, "warm pull failed") }
+    assert sched_commit(mut st, s, l1.attempt, l1.units[0u64].ordinal, ftest_seed32(0x85u8), s_ms, t)?
+    let .Some(l2) = sched_pull(mut st, s, 1u32, t) else { fail farm_err(.Other, "warm pull failed") }
+    assert sched_commit(mut st, s, l2.attempt, l2.units[0u64].ordinal, ftest_seed32(0x86u8), s_ms, t)?
+    st
+}
+
+test "scheduler rebalance staging steal, liveness gates, suspend and benign upload" {
+    provide { std.sys.Host } {
+        let s = sched_owner_new(ftest_seed32(0x11u8), 1u64)
+        let h = sched_owner_new(ftest_seed32(0x22u8), 1u64)
+        let pre = cde_warmed(7u64, s, h, 8000u32, 1000u32)?
+        let hs_pre = Vec.new<SchedHolder>()
+        hs_pre.push(SchedHolder { owner: h, state: 1u8 })
+        assert sched_try_rebalance(mut pre, s, 2000u64, hs_pre) is .None
+
+        let st = cde_warmed(7u64, s, h, 8000u32, 1000u32)?
+        let .Some(lease) = sched_pull(mut st, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        assert sched_pending(st) == 0u32
+        assert lease.units.len() == 3u64
+        assert lease.units[0u64].ordinal == 4u32
+        let old_attempt = lease.attempt
+        sched_mark_alive(mut st, h, 11000u64)
+        let hs = Vec.new<SchedHolder>()
+        hs.push(SchedHolder { owner: h, state: 1u8 })
+        assert sched_try_rebalance(mut st, s, 11000u64 + HEARTBEAT_MS + 1u64, hs.clone()) is .None
+        let susp = sched_suspend_owner(mut st, h, 15000u64, 11000u64)
+        assert susp is .Some(_)
+        assert sched_try_rebalance(mut st, s, 11000u64, hs.clone()) is .None
+        let hs0 = Vec.new<SchedHolder>()
+        hs0.push(SchedHolder { owner: h, state: 0u8 })
+        assert sched_try_rebalance(mut st, s, 11000u64, hs0) is .None
+
+        let st2 = cde_warmed(7u64, s, h, 8000u32, 1000u32)?
+        let .Some(lease2) = sched_pull(mut st2, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        let old2 = lease2.attempt
+        sched_mark_alive(mut st2, h, 11000u64)
+        let hs2 = Vec.new<SchedHolder>()
+        hs2.push(SchedHolder { owner: h, state: 1u8 })
+        let .Some(reb) = sched_try_rebalance(mut st2, s, 11000u64, hs2) else { fail farm_err(.Other, "staging steal did not trigger") }
+        assert reb.kind == 1u8
+        assert reb.lease.units.len() == 2u64
+        assert reb.lease.units[0u64].ordinal == 5u32
+        assert reb.lease.units[1u64].ordinal == 6u32
+        assert reb.dropped.len() == 2u64
+        assert sched_owns_unit(st2, h, old2, 4u32)
+        assert !sched_owns_unit(st2, h, old2, 5u32)
+        assert sched_live_units_for(st2, h, old2).len() == 1u64
+        assert sched_owns_unit(st2, s, reb.lease.attempt, 5u32)
+        assert sched_is_benign_superseded(st2, old2, 5u32)
+        assert !sched_is_benign_superseded(st2, old2, 4u32)
+        assert st2.slots[5u64].attempts == 1u8
+        assert sched_retries(st2) == 0u32
+        assert !sched_stale_upload(st2, h, old2, 5u32, 11000u64)
+        assert !sched_commit(mut st2, h, old2, 5u32, ftest_seed32(0x91u8), 50u32, 11100u64)?
+        assert st2.stale_rejections == 0u64
+        assert sched_commit(mut st2, s, reb.lease.attempt, 5u32, ftest_seed32(0x92u8), 100u32, 11200u64)?
+        assert sched_is_done(st2, 5u32)
+        assert st2.stolen_frames == 2u64
+    }
+}
+
+test "scheduler rebalance rendering tail steal and first-wins benign supersession" {
+    provide { std.sys.Host } {
+        let s = sched_owner_new(ftest_seed32(0x31u8), 1u64)
+        let h = sched_owner_new(ftest_seed32(0x32u8), 1u64)
+        let st = cde_warmed(8u64, s, h, 100u32, 1000u32)?
+        let .Some(lease) = sched_pull(mut st, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        assert lease.units.len() == 4u64
+        assert sched_pending(st) == 0u32
+        let old = lease.attempt
+        sched_mark_unit_started(mut st, h, old, 4u32, 2000u64)
+        sched_mark_alive(mut st, h, 3000u64)
+        let hs = Vec.new<SchedHolder>()
+        hs.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb) = sched_try_rebalance(mut st, s, 3000u64, hs) else { fail farm_err(.Other, "tail steal did not trigger") }
+        assert reb.kind == 2u8
+        assert reb.lease.units.len() == 3u64
+        assert reb.lease.units[0u64].ordinal == 5u32
+        assert reb.lease.units[1u64].ordinal == 6u32
+        assert reb.lease.units[2u64].ordinal == 7u32
+        assert sched_owns_unit(st, h, old, 4u32)
+        assert !sched_owns_unit(st, h, old, 5u32)
+        assert sched_live_units_for(st, h, old).len() == 1u64
+        assert sched_is_benign_superseded(st, old, 5u32)
+        assert st.stolen_frames == 3u64
+        assert sched_retries(st) == 0u32
+        assert sched_commit(mut st, h, old, 4u32, ftest_seed32(0xA1u8), 1000u32, 3100u64)?
+        assert sched_is_done(st, 4u32)
+        assert sched_commit(mut st, s, reb.lease.attempt, 5u32, ftest_seed32(0xA2u8), 100u32, 3200u64)?
+        assert sched_is_done(st, 5u32)
+        let before = st.stale_rejections
+        assert !sched_commit(mut st, h, old, 5u32, ftest_seed32(0xA3u8), 100u32, 3300u64)?
+        assert st.stale_rejections == before
+        assert !sched_stale_upload(st, h, old, 6u32, 3200u64)
+    }
+}
+
+test "scheduler hedges cold timing, slot invariance, renewal and both first-wins paths" {
+    provide { std.sys.Host } {
+        let s = sched_owner_new(ftest_seed32(0x41u8), 1u64)
+        let h = sched_owner_new(ftest_seed32(0x42u8), 1u64)
+
+        let cold = cde_warm_stealer(3u64, s, 100u32)?
+        let .Some(lease_c) = sched_pull(mut cold, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        let old_c = lease_c.attempt
+        sched_mark_unit_started(mut cold, h, old_c, 2u32, 2000u64)
+        sched_mark_alive(mut cold, h, 2250u64)
+        let hs_c = Vec.new<SchedHolder>()
+        hs_c.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb_c) = sched_try_rebalance(mut cold, s, 2250u64, hs_c.clone()) else { fail farm_err(.Other, "cold hedge did not trigger") }
+        assert reb_c.kind == 3u8
+        assert reb_c.lease.units.len() == 1u64
+        assert reb_c.lease.units[0u64].ordinal == 2u32
+        let hedge_c = reb_c.lease.attempt
+        assert cold.slots[2u64].state == 1u8
+        assert hash32_eq(cold.slots[2u64].peer, h.peer)
+        assert id16_eq(cold.slots[2u64].attempt, old_c)
+        assert cold.slots[2u64].attempts == 1u8
+        assert sched_retries(cold) == 0u32
+        assert sched_hedged_in_flight(cold) == 1u32
+        assert sched_hedge_for_ordinal(cold, 2u32)
+        assert sched_try_rebalance(mut cold, s, 2260u64, hs_c) is .None
+        assert sched_renew(mut cold, s, hedge_c, 2300u64)
+        assert sched_note_progress(mut cold, s, hedge_c, 2400u64)
+        assert sched_commit(mut cold, h, old_c, 2u32, ftest_seed32(0xB1u8), 1000u32, 2500u64)?
+        assert sched_is_done(cold, 2u32)
+        assert sched_hedged_in_flight(cold) == 0u32
+        assert sched_is_benign_superseded(cold, hedge_c, 2u32)
+        assert !sched_stale_upload(cold, s, hedge_c, 2u32, 2500u64)
+        assert cold.slots[2u64].attempts == 1u8
+        assert sched_retries(cold) == 0u32
+        assert !sched_commit(mut cold, s, hedge_c, 2u32, ftest_seed32(0xB2u8), 100u32, 2600u64)?
+        assert cold.stale_rejections == 0u64
+
+        let st2 = cde_warmed(5u64, s, h, 100u32, 1000u32)?
+        let .Some(l2) = sched_pull(mut st2, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        let old2 = l2.attempt
+        sched_mark_unit_started(mut st2, h, old2, 4u32, 2000u64)
+        sched_mark_alive(mut st2, h, 2600u64)
+        let hs2 = Vec.new<SchedHolder>()
+        hs2.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb2) = sched_try_rebalance(mut st2, s, 2600u64, hs2) else { fail farm_err(.Other, "warm hedge did not trigger") }
+        assert reb2.kind == 3u8
+        let hedge2 = reb2.lease.attempt
+        assert !id16_eq(hedge2, old2)
+        assert id16_eq(st2.slots[4u64].attempt, old2)
+        assert sched_commit(mut st2, s, hedge2, 4u32, ftest_seed32(0xC1u8), 500u32, 2700u64)?
+        assert sched_is_done(st2, 4u32)
+        assert sched_hedged_in_flight(st2) == 0u32
+        assert sched_is_benign_superseded(st2, old2, 4u32)
+        assert !sched_stale_upload(st2, h, old2, 4u32, 2700u64)
+        assert !sched_owns_unit(st2, h, old2, 4u32)
+        assert !sched_commit(mut st2, h, old2, 4u32, ftest_seed32(0xC2u8), 500u32, 2800u64)?
+        assert st2.stale_rejections == 0u64
+
+        let st3 = cde_warmed(5u64, s, h, 100u32, 1000u32)?
+        let .Some(l3) = sched_pull(mut st3, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        sched_mark_unit_started(mut st3, h, l3.attempt, 4u32, 2000u64)
+        sched_mark_alive(mut st3, h, 2600u64)
+        let hs3 = Vec.new<SchedHolder>()
+        hs3.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb3) = sched_try_rebalance(mut st3, s, 2600u64, hs3) else { fail farm_err(.Other, "warm hedge did not trigger") }
+        let hedge3 = reb3.lease.attempt
+        sched_release(mut st3, s)
+        assert sched_hedged_in_flight(st3) == 0u32
+        assert sched_owns_unit(st3, h, l3.attempt, 4u32)
+        assert sched_live_units_for(st3, s, hedge3).len() == 0u64
+        assert id16_eq(st3.slots[4u64].attempt, l3.attempt)
+        assert sched_retries(st3) == 0u32
+
+        let st4 = cde_warmed(5u64, s, h, 100u32, 1000u32)?
+        let .Some(l4) = sched_pull(mut st4, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        sched_mark_unit_started(mut st4, h, l4.attempt, 4u32, 2000u64)
+        sched_mark_alive(mut st4, h, 2600u64)
+        let hs4 = Vec.new<SchedHolder>()
+        hs4.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb4) = sched_try_rebalance(mut st4, s, 2600u64, hs4) else { fail farm_err(.Other, "warm hedge did not trigger") }
+        let hedge4 = reb4.lease.attempt
+        assert sched_renew(mut st4, h, l4.attempt, 2650u64)
+        let lost4 = sched_expire(mut st4, 17600u64)
+        assert lost4.len() == 0u64
+        assert sched_hedged_in_flight(st4) == 0u32
+        assert sched_owns_unit(st4, h, l4.attempt, 4u32)
+        assert sched_is_benign_superseded(st4, hedge4, 4u32)
+        assert id16_eq(st4.slots[4u64].attempt, l4.attempt)
+        assert sched_retries(st4) == 0u32
+
+        let st5 = cde_warmed(5u64, s, h, 100u32, 1000u32)?
+        let .Some(l5) = sched_pull(mut st5, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        let old5 = l5.attempt
+        sched_mark_unit_started(mut st5, h, old5, 4u32, 2000u64)
+        sched_mark_alive(mut st5, h, 16000u64)
+        let hs5 = Vec.new<SchedHolder>()
+        hs5.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb5) = sched_try_rebalance(mut st5, s, 16000u64, hs5) else { fail farm_err(.Other, "warm hedge did not trigger") }
+        let hedge5 = reb5.lease.attempt
+        let lost5 = sched_expire(mut st5, 17000u64)
+        assert lost5.len() == 1u64
+        assert sched_retries(st5) == 1u32
+        assert sched_hedged_in_flight(st5) == 0u32
+        assert sched_owns_unit(st5, s, hedge5, 4u32)
+        assert !sched_is_benign_superseded(st5, old5, 4u32)
+        assert sched_stale_upload(st5, h, old5, 4u32, 17000u64)
+        assert id16_eq(st5.slots[4u64].attempt, hedge5)
+        assert sched_current(st5, s, hedge5, 4u32, 17000u64)
+        assert sched_commit(mut st5, s, hedge5, 4u32, ftest_seed32(0xD1u8), 1000u32, 17001u64)?
+
+        let st6 = cde_warmed(5u64, s, h, 100u32, 1000u32)?
+        let .Some(l6) = sched_pull(mut st6, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        let old6 = l6.attempt
+        sched_mark_unit_started(mut st6, h, old6, 4u32, 2000u64)
+        sched_mark_alive(mut st6, h, 2600u64)
+        let hs6 = Vec.new<SchedHolder>()
+        hs6.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb6) = sched_try_rebalance(mut st6, s, 2600u64, hs6) else { fail farm_err(.Other, "warm hedge did not trigger") }
+        let hedge6 = reb6.lease.attempt
+        sched_release(mut st6, h)
+        assert sched_retries(st6) == 1u32
+        assert sched_hedged_in_flight(st6) == 0u32
+        assert sched_owns_unit(st6, s, hedge6, 4u32)
+        assert !sched_is_benign_superseded(st6, old6, 4u32)
+        assert id16_eq(st6.slots[4u64].attempt, hedge6)
+        assert sched_commit(mut st6, s, hedge6, 4u32, ftest_seed32(0xD2u8), 1000u32, 2700u64)?
+    }
+}
+
+test "scheduler drain unstarted keeps in-progress, avoids retries and marks benign tails" {
+    provide { std.sys.Host } {
+        let s = sched_owner_new(ftest_seed32(0x51u8), 1u64)
+        let h = sched_owner_new(ftest_seed32(0x52u8), 1u64)
+        let st = cde_warmed(8u64, s, h, 100u32, 1000u32)?
+        let .Some(lease) = sched_pull(mut st, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        assert lease.units.len() == 4u64
+        let old = lease.attempt
+        sched_mark_unit_started(mut st, h, old, 4u32, 2000u64)
+        let dropped = sched_drain_unstarted(mut st, h, old)
+        assert dropped.len() == 3u64
+        assert dropped[0u64] == 5u32
+        assert dropped[1u64] == 6u32
+        assert dropped[2u64] == 7u32
+        assert sched_live_units_for(st, h, old).len() == 1u64
+        assert sched_owns_unit(st, h, old, 4u32)
+        assert !sched_owns_unit(st, h, old, 5u32)
+        assert sched_pending(st) == 3u32
+        assert sched_retries(st) == 0u32
+        assert sched_is_benign_superseded(st, old, 5u32)
+        assert !sched_is_benign_superseded(st, old, 4u32)
+        assert !sched_stale_upload(st, h, old, 5u32, 2500u64)
+        assert st.slots[5u64].attempts == 0u8
+        assert st.slots[5u64].state == 0u8
+        assert st.slots[4u64].attempts == 1u8
+        let .Some(next) = sched_pull(mut st, h, 1u32, 2600u64) else { fail farm_err(.Other, "drained pull failed") }
+        assert next.units.len() == 3u64
+        assert sched_retries(st) == 0u32
+
+        let st2 = cde_warmed(8u64, s, h, 100u32, 1000u32)?
+        let .Some(l2) = sched_pull(mut st2, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        let dropped2 = sched_drain_unstarted(mut st2, h, l2.attempt)
+        assert dropped2.len() == 4u64
+        assert sched_live_units_for(st2, h, l2.attempt).len() == 0u64
+        assert sched_pending(st2) == 4u32
+        assert sched_retries(st2) == 0u32
+        assert !sched_owns_unit(st2, h, l2.attempt, 4u32)
+    }
+}
+
+test "killed worker diagnostics, cloud grant draining and skip-home refusal preservation" {
+    provide { std.sys.Host } {
+        let diag = launch_diag_from_exit(137i32, 0i32, "oom")
+        assert std.text.starts_with(diag, "render child killed by signal 9 (OOM/worker kill)")
+        let err137 = launch_reason_from_exit(137i32, 0i32, false, .Cpu, diag.clone())
+        assert err137.kind == .RenderFailed
+        assert std.text.starts_with(err137.message, "render_child_terminated:")
+        let fields = worker_diag_fields(launch_diag_from_exit(137i32, 0i32, ""))
+        assert fields.1 == .Some(9u32)
+        let fields_exit = worker_diag_fields(launch_diag_from_exit(89i32, 0i32, ""))
+        assert fields_exit.0 == .Some(89u32)
+        let fields_sig = worker_diag_fields(launch_diag_from_exit(0i32, 11i32, ""))
+        assert fields_sig.1 == .Some(11u32)
+
+        assert worker_reason_from_message("cycles_render_failed: render child exited with status 89 (cycles_render_failed); stderr tail: cache_full or scene_input") == Reason.code(.CyclesRender)
+        assert worker_reason_from_message("render_child_terminated: render child killed by signal 9 (OOM/worker kill); stderr tail: cycles_render_failed") == Reason.code(.RenderCrash)
+        assert worker_reason_from_message("device_init_failed: no device: cache_full") == Reason.code(.DeviceInit)
+        assert worker_reason_from_message("cycles_worker_killed: signal 9") == Reason.code(.RenderCrash)
+        assert worker_reason_from_message("plain failure") == Reason.code(.Failed)
+
+        let refu = BrokerRefusal {
+            reason: "worker_render_failed",
+            detail: "cycles_render_failed: worker exited",
+            hint: "Check the worker render diagnostics and retry.",
+            worker: "",
+            error_code: "cycles_render_failed",
+            has_capacity: false,
+            required_bytes: 0u64,
+            available_bytes: 0u64,
+        }
+        let conv = broker_skip_home_refusal_error(.Some(refu))
+        match conv {
+            .Some(e) => {
+                assert e.kind == .RenderFailed
+                assert std.text.starts_with(e.message, "cycles_render_failed: worker exited")
+            },
+            .None => assert false,
+        }
+        assert broker_skip_home_refusal_error(.None) is .None
+
+        let now_s = ftest_now_s()
+        let pool = bcloud_pool_new()
+        let inv = ftest_id16(0x41u8)
+        let doc = ftest_id16(0x42u8)
+        let worker = ftest_seed32(0x43u8)
+        let scope = ftest_seed32(0x44u8)
+        let _ = bcloud_pool_register_invite(mut pool, inv, "drain".clone(), doc, now_s, 30u64, 1000u64)
+        assert bcloud_pool_bind(mut pool, inv, worker, 1000u64)
+        assert bcloud_grant_accepting_new(pool.grants[0u64], 1000u64)
+        let mps = Vec.new<(Hash32, Id16)>()
+        mps.push((worker, inv))
+        let members = BCloudMembers { document: doc, peers: mps }
+        let .Some(permit) = bcloud_pool_permit(mut pool, doc, members.clone(), true, bcloud_PERMIT_SECONDS, scope, 1000u64) else { assert false; return }
+        let _ = permit
+        let active = Vec.new<Hash32>()
+        active.push(worker)
+        bcloud_pool_expire_keep_active(mut pool, 31000u64, now_s + 31u64, active)
+        assert pool.grants.len() == 1u64
+        assert pool.grants[0u64].draining
+        assert !bcloud_grant_accepting_new(pool.grants[0u64], 31000u64)
+        assert bcloud_pool_peek(pool, inv, 31000u64) is .None
+        assert !bcloud_pool_bind_precheck(pool, inv, worker, 31000u64)
+        let none = Vec.new<Hash32>()
+        let perm2 = bcloud_pool_permit(mut pool, doc, members, true, bcloud_PERMIT_SECONDS, scope, 31000u64)
+        assert perm2 is .None
+        bcloud_pool_expire_keep_active(mut pool, 32000u64, now_s + 32u64, none)
+        assert pool.grants.len() == 0u64
+
+        let pool2 = bcloud_pool_new()
+        let inv2 = ftest_id16(0x51u8)
+        let _ = bcloud_pool_register_invite(mut pool2, inv2, "idle".clone(), doc, now_s, 30u64, 1000u64)
+        assert bcloud_pool_bind(mut pool2, inv2, worker, 1000u64)
+        let none2 = Vec.new<Hash32>()
+        bcloud_pool_expire_keep_active(mut pool2, 31000u64, now_s + 31u64, none2)
+        assert pool2.grants.len() == 0u64
     }
 }

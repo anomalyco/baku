@@ -1141,6 +1141,37 @@ priv fn dentry_write_status_snapshot(runtime_root: str, snapshot_json: str) need
     let _ = try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { std.sys.IoError { .. } => {} }
 }
 
+priv fn dentry_refresh_cloud_costs(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, env: DentryEnv) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let cloud_dir = "${env.state_dir}/farm/cloud"
+    let cfg = try { reg_load()? } catch { _ => return }
+    let now_unix = fos_wall_secs().to_u64()
+    let hourly: u64 = 0u64
+    let spent: u64 = 0u64
+    let max_hourly: u64 = 0u64
+    let have = cfg.providers.len() > 0u64
+    let pi: u64 = 0u64
+    while pi < cfg.providers.len() {
+        let p = cfg.providers[pi].clone()
+        max_hourly = max_hourly.saturating_add(p.limits.max_usd_per_hour_micro)
+        let lopt: Option<LedLedger> = try { led_load_readonly(cloud_dir.clone(), p.name.clone())? } catch { _ => .None }
+        match lopt {
+            .Some(l) => {
+                let sp = led_spend(l, p.name.clone(), now_unix)
+                hourly = hourly.saturating_add(sp.active_hourly_micro)
+                spent = spent.saturating_add(sp.spent_micro)
+            },
+            .None => {},
+        }
+        pi = pi + 1u64
+    }
+    if have {
+        let headroom = if max_hourly >= hourly { max_hourly - hourly } else { 0u64 }
+        broker_set_cloud_costs(h, hourly, spent, .Some(headroom))
+    } else {
+        broker_set_cloud_costs(h, 0u64, 0u64, .None)
+    }
+}
+
 priv fn dentry_publish_home_status(runtime_root: str, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     let secs: u64 = if ns > 0i64 { ns.to_u64() / 1000000000u64 } else { 0u64 }
@@ -1977,6 +2008,7 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
         let last_pub: u64 = 0u64
         let last_seq: u64 = 0u64
         while running && !stop_is_set(stop) {
+            cb_expire_invites(mut b, h, fos_now_ms())
             let accepted: Option<IpcStream> = try { Option.Some(ipc_accept(listener, 50i32)?) } catch { FarmError { .. } => Option.None }
             if accepted is .Some(stream) {
                 let _ = try { dentry_admin_serve_home(mut b, h, stop, env.clone(), tpaths.clone(), primary, admin_path, home_addr, loopback, relay, stream)? } catch { FarmError { .. } => {} }
@@ -1984,7 +2016,6 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
                     grace_deadline = fos_now_ms() + 30000u64
                 }
             } else {
-                cb_expire_invites(mut b, h, fos_now_ms())
                 if !dentry_home_active(h) && fos_now_ms() >= grace_deadline {
                     stop_set(stop)
                 }
@@ -1993,8 +2024,9 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
             let now_pub = fos_now_ms()
             let seq = broker_telemetry_changed(h)
             if now_pub >= last_pub + 1000u64 || seq != last_seq {
+                dentry_refresh_cloud_costs(h, env.clone())
                 last_pub = now_pub
-                last_seq = seq
+                last_seq = broker_telemetry_changed(h)
                 dentry_publish_home_status(env.runtime_root.clone(), h)
             }
             if stop_is_set(stop) {

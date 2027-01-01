@@ -307,8 +307,24 @@ priv fn worker_render_bsg1_inner(worker: u64, descriptor: u64, arena: u64, out_e
         .Err(e) => fail err_io_sys(e),
     }
     if !worker_exit_success(out.status) {
-        let status_text = worker_status_text(out.status)
-        fail err_engine("worker ${status_text}: ${out.stderr}")
+        match out.status {
+            .Signal { number } => if number == 9 {
+                fail err_engine("cycles_worker_killed: signal 9: ${out.stderr}")
+            } else {
+                let status_text = worker_status_text(out.status)
+                fail err_engine("worker ${status_text}: ${out.stderr}")
+            },
+            .Code { code } => if code == 137u8 {
+                fail err_engine("cycles_worker_killed: exit status 137: ${out.stderr}")
+            } else {
+                let status_text = worker_status_text(out.status)
+                fail err_engine("worker ${status_text}: ${out.stderr}")
+            },
+            .Unknown => {
+                let status_text = worker_status_text(out.status)
+                fail err_engine("worker ${status_text}: ${out.stderr}")
+            },
+        }
     }
 }
 

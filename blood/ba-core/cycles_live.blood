@@ -3704,7 +3704,22 @@ priv fn cl_pump_io(mut st: ClState, poll_ms: i64) needs { std.sys.Fs, ba_core.Co
     }
     cl_drain_log(mut st)
     if mut_disconnected && st.worker is .Some(_) && !st.fatal && !st.stopped {
-        cl_worker_failed(mut st, "worker exited or closed stdout")
+        let killed = false
+        match st.worker {
+            .Some(w) => match ba_core.os_proc_try_wait(w.handle) {
+                .Ok(opt) => match opt {
+                    .Some(code) => if code == 137i32 || code == 9i32 { killed = true },
+                    .None => {},
+                },
+                .Err(_e) => {},
+            },
+            .None => {},
+        }
+        if killed {
+            cl_report_and_restart(mut st, "cycles_worker_killed: signal 9")
+        } else {
+            cl_worker_failed(mut st, "worker exited or closed stdout")
+        }
     }
 }
 priv fn cl_pump_pending(mut st: ClState) needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
