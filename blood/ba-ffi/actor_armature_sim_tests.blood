@@ -2311,6 +2311,129 @@ test "armature put bones matrix parent bone and rejection cases" {
     }
 }
 
+test "actor bones store evaluated matrices separately and do not feed back to channels" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.EngineOwned)
+        let rig = actor_armature_sim_tests_add_obj(mut st0, "Rig", BA_OBJ_EMPTY)?
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let names = Vec.new<str>()
+        names.push("Root")
+        names.push("Tip")
+        names.push("Keyed")
+        let parents = Vec.new<i32>()
+        parents.push(-1i32)
+        parents.push(0i32)
+        parents.push(1i32)
+        let heads = Vec.new<[f32; 3]>()
+        heads.push([0.0f32, 0.0f32, 0.0f32])
+        heads.push([0.0f32, 1.0f32, 0.0f32])
+        heads.push([0.0f32, 2.0f32, 0.0f32])
+        let tails = Vec.new<[f32; 3]>()
+        tails.push([0.0f32, 1.0f32, 0.0f32])
+        tails.push([0.0f32, 2.0f32, 0.0f32])
+        tails.push([0.0f32, 3.0f32, 0.0f32])
+        actor_armature_sim_tests_put_bones(handle, rig, names.view_of(), parents.view_of(), heads.view_of(), tails.view_of())?
+
+        let binding = act_new_binding("Rig", "rig.eval", "")
+        binding.flags = BA_EXT_ACTOR_RIG
+        let tip_q = Quat.from_axis_angle(Vec3.unit_z(), 0.5f32)
+        let tip_qarr = [tip_q.x, tip_q.y, tip_q.z, tip_q.w]
+        let tip_loc = [0.1f32, 0.2f32, 0.3f32]
+        let keyed_key = (1u32, [0.0f32, 0.0f32, 0.0f32, 1.0f32], Option.Some([0.0f32, 0.0f32, 0.5f32]))
+        let (s_idx, s_bid, st0b) = scene_take(handle)?
+        let arm = st0b.armatures[0u64].clone()
+        arm.bones[1u64].pose_quat = tip_qarr
+        arm.bones[1u64].pose_loc = tip_loc
+        let keyed_keys = Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>()
+        keyed_keys.push(keyed_key)
+        arm.bones[2u64].keys = keyed_keys
+        st0b.armatures[0u64] = arm
+        st0b.actors.push(binding.clone())
+        let root_m = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32]
+        let tip_m = [1.0f32, 0.0f32, 0.0f32, 4.0f32, 0.0f32, 1.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, 1.0f32, 6.0f32]
+        let keyed_m = [1.0f32, 0.0f32, 0.0f32, 7.0f32, 0.0f32, 1.0f32, 0.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 9.0f32]
+        let out_bones = Vec.new<ba_ext.EvalBoneV2>()
+        out_bones.push(ba_ext.EvalBoneV2 { name: "Root".clone(), parent_idx: -1i32, head: [1.0f32, 2.0f32, 3.0f32], tail: [1.0f32, 3.0f32, 3.0f32], world_mat3x4: root_m })
+        out_bones.push(ba_ext.EvalBoneV2 { name: "Tip".clone(), parent_idx: 0i32, head: [4.0f32, 5.0f32, 6.0f32], tail: [4.0f32, 6.0f32, 6.0f32], world_mat3x4: tip_m })
+        out_bones.push(ba_ext.EvalBoneV2 { name: "Keyed".clone(), parent_idx: 1i32, head: [7.0f32, 8.0f32, 9.0f32], tail: [7.0f32, 9.0f32, 9.0f32], world_mat3x4: keyed_m })
+        let eval_out = ba_ext.EvalOutput {
+            flags: 0u16,
+            eval_ns: 0u64,
+            meshes: Vec.new<ba_ext.EvalMesh>(),
+            curves: Vec.new<ba_ext.EvalCurves>(),
+            bones: out_bones,
+            metrics: Vec.new<(str, f32)>(),
+            export_blob: Vec.new<u8>(),
+        }
+        act_pt_apply_actor_bones(mut st0b, 0u64, eval_out)?
+        let root_pose = st0b.armatures[0u64].bones[0u64].pose_quat.clone()
+        let root_loc = st0b.armatures[0u64].bones[0u64].pose_loc.clone()
+        let root_keys = st0b.armatures[0u64].bones[0u64].keys.len()
+        let tip_pose = st0b.armatures[0u64].bones[1u64].pose_quat.clone()
+        let tip_loc_now = st0b.armatures[0u64].bones[1u64].pose_loc.clone()
+        let tip_keys = st0b.armatures[0u64].bones[1u64].keys.len()
+        let keyed_keys_len = st0b.armatures[0u64].bones[2u64].keys.len()
+        let actor_bytes = match st0b.objects[0u64].idprops.get_cloned("ba_actor_bones") {
+            .Some(prop) => match prop.as_bytes() {
+                .Some(b) => b,
+                .None => Vec.new<u8>(),
+            },
+            .None => Vec.new<u8>(),
+        }
+        assert actor_bytes.len() > 12u64
+        assert actor_bytes[0u64] == 66u8 && actor_bytes[1u64] == 65u8 && actor_bytes[2u64] == 66u8 && actor_bytes[3u64] == 49u8
+        assert root_pose[0u64] == 0.0f32 && root_pose[1u64] == 0.0f32 && root_pose[2u64] == 0.0f32 && root_pose[3u64] == 1.0f32
+        assert root_loc[0u64] == 0.0f32 && root_loc[1u64] == 0.0f32 && root_loc[2u64] == 0.0f32
+        assert root_keys == 0u64 && tip_keys == 0u64
+        let k = 0u64
+        while k < 4u64 {
+            assert actor_armature_sim_tests_near(tip_pose[k], tip_qarr[k], 1e-5f32)
+            k += 1u64
+        }
+        assert actor_armature_sim_tests_near(tip_loc_now[0u64], tip_loc[0u64], 1e-6f32)
+        assert actor_armature_sim_tests_near(tip_loc_now[1u64], tip_loc[1u64], 1e-6f32)
+        assert actor_armature_sim_tests_near(tip_loc_now[2u64], tip_loc[2u64], 1e-6f32)
+        assert keyed_keys_len == 1u64
+
+        let entries = eval_armature_local(st0b.clone(), "Rig", 1.0f32)?
+        let root_entry = actor_armature_sim_tests_find_matrix(entries.view_of(), "Root")?
+        let tip_entry = actor_armature_sim_tests_find_matrix(entries.view_of(), "Tip")?
+        let keyed_entry = actor_armature_sim_tests_find_matrix(entries.view_of(), "Keyed")?
+        let root_t = actor_armature_sim_tests_mat_translation(root_entry)
+        let tip_t = actor_armature_sim_tests_mat_translation(tip_entry)
+        let keyed_t = actor_armature_sim_tests_mat_translation(keyed_entry)
+        assert actor_armature_sim_tests_near(root_t[0u64], 1.0f32, 1e-4f32) && actor_armature_sim_tests_near(root_t[1u64], 2.0f32, 1e-4f32) && actor_armature_sim_tests_near(root_t[2u64], 3.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(tip_t[0u64], 4.0f32, 1e-4f32) && actor_armature_sim_tests_near(tip_t[1u64], 5.0f32, 1e-4f32) && actor_armature_sim_tests_near(tip_t[2u64], 6.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(keyed_t[0u64], 7.0f32, 1e-4f32) && actor_armature_sim_tests_near(keyed_t[1u64], 8.0f32, 1e-4f32) && actor_armature_sim_tests_near(keyed_t[2u64], 9.0f32, 1e-4f32)
+        let root_row = armature_bone_matrix_inner(st0b.clone(), rig, "Root", 1.0f32)?
+        assert actor_armature_sim_tests_near(root_row[3u64], 1.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(root_row[7u64], 2.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(root_row[11u64], 3.0f32, 1e-4f32)
+
+        let ctx = act_build_eval_ctx(st0b.clone(), binding.clone(), 1.0f32)
+        let has_root_bone = false
+        let has_root_at = false
+        let has_tip_bone = false
+        let has_tip_at = false
+        let has_keyed_laid = false
+        let bi = 0u64
+        while bi < ctx.bones.len() {
+            let cn = ctx.bones[bi].name.clone()
+            if cn == "bone:Root" { has_root_bone = true }
+            if cn == "bone_at:Root" { has_root_at = true }
+            if cn == "bone:Tip" { has_tip_bone = true }
+            if cn == "bone_at:Tip" { has_tip_at = true }
+            if cn == "bone_laid:Keyed" { has_keyed_laid = true }
+            bi += 1u64
+        }
+        assert !has_root_bone && !has_root_at
+        assert has_tip_bone && has_tip_at
+        assert has_keyed_laid
+        scene_put(s_idx, s_bid, move st0b)
+    }
+}
+
 test "armature add IK validation and evaluated local pose" {
     provide { std.Unsafe, FfiOs } {
         let st0 = SceneState.new(.EngineOwned)

@@ -3895,6 +3895,58 @@ priv fn da_props_obj_idx(doc: MemDoc, m: std.BTreeMap<str, std.json.Value>, key:
     }
 }
 
+priv fn da_actor_bone_overrides(doc: MemDoc, oi: u64) -> Vec<(str, [f32; 16])> {
+    let out = Vec.new<(str, [f32; 16])>()
+    let bytes_opt: Option<Vec<u8>> = doc.objects[oi].idprop_bytes.get_cloned("ba_actor_bones")
+    let .Some(bytes) = bytes_opt else { return out }
+    if bytes.len() < 12u64 { return out }
+    let bs = bytes.view_of()
+    if bs[0u64] != 66u8 || bs[1u64] != 65u8 || bs[2u64] != 66u8 || bs[3u64] != 49u8 { return out }
+    if std.bytes.load_u32_le(bs, 4u64) != 1u32 { return out }
+    let count = std.bytes.load_u32_le(bs, 8u64).to_u64()
+    if count > bytes.len() / 16u64 { return out }
+    let at = 12u64
+    let i = 0u64
+    while i < count {
+        if bytes.len() - at < 4u64 { return Vec.new<(str, [f32; 16])>() }
+        let nlen = std.bytes.load_u32_le(bs, at).to_u64()
+        at += 4u64
+        if nlen > bytes.len() - at { return Vec.new<(str, [f32; 16])>() }
+        let raw = bs[at..at + nlen]
+        let name = match (try std.text.from_utf8_slice(raw)) {
+            .Ok(s) => s,
+            .Err(_) => return Vec.new<(str, [f32; 16])>(),
+        }
+        at += nlen
+        if bytes.len() - at < 48u64 { return Vec.new<(str, [f32; 16])>() }
+        let m: [f32; 16] = [0.0f32; 16]
+        let k = 0u64
+        while k < 12u64 {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(bs, at + k * 4u64))
+            if !std.f32.is_finite(v) { return Vec.new<(str, [f32; 16])>() }
+            m[k] = v
+            k += 1u64
+        }
+        m[15] = 1.0f32
+        at += 48u64
+        out.push((name, m))
+        i += 1u64
+    }
+    if at != bytes.len() { return Vec.new<(str, [f32; 16])>() }
+    out
+}
+
+priv fn da_actor_override_for(overrides: Vec<(str, [f32; 16])>, name: str) -> Option<[f32; 16]> {
+    let i = 0u64
+    while i < overrides.len() {
+        if overrides[i].0 == name {
+            return .Some(overrides[i].1)
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn da_compute_pose_bones(doc: MemDoc, oi: u64) -> Result<Vec<EvaluatedBone>, ShimError> {
     let ai = match da_armature_idx_checked(doc, oi) {
         .Ok(x) => x,
@@ -4073,18 +4125,28 @@ priv fn da_compute_pose_bones(doc: MemDoc, oi: u64) -> Result<Vec<EvaluatedBone>
             }
             pbi = pbi + 1u64
         }
+        let actor_overrides = da_actor_bone_overrides(doc, oi)
         let out = Vec.with_capacity<EvaluatedBone>(n)
         let j: u64 = 0u64
         while j < n {
-            out.push(EvaluatedBone.new(names[j].clone(), cur_mats[j]))
+            let m = match da_actor_override_for(actor_overrides.clone(), names[j].clone()) {
+                .Some(ov) => ov,
+                .None => cur_mats[j],
+            }
+            out.push(EvaluatedBone.new(names[j].clone(), m))
             j = j + 1u64
         }
         return .Ok(out)
     }
+    let actor_overrides = da_actor_bone_overrides(doc, oi)
     let out = Vec.with_capacity<EvaluatedBone>(n)
     let j: u64 = 0u64
     while j < n {
-        out.push(EvaluatedBone.new(names[j].clone(), mats[j]))
+        let m = match da_actor_override_for(actor_overrides.clone(), names[j].clone()) {
+            .Some(ov) => ov,
+            .None => mats[j],
+        }
+        out.push(EvaluatedBone.new(names[j].clone(), m))
         j = j + 1u64
     }
     .Ok(out)

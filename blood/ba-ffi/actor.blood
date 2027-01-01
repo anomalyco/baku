@@ -1123,7 +1123,7 @@ priv fn act_build_eval_ctx(st: SceneState, b: ActorBinding, frame: f32) -> lm_Ac
             if st.find_armature_idx(did) is .Some(ai) {
                 let arm = st.armatures[ai].clone()
                 let mats = Vec.new<Mat4>()
-                let eres = try eval_armature_local(st, b.entity.clone(), frame)
+                let eres = try eval_armature_local_base(st, b.entity.clone(), frame)
                 match eres {
                     .Ok(list) => {
                         for item in list {
@@ -2399,13 +2399,30 @@ priv fn act_pt_refresh_parts(mut st: SceneState, actor_idx: u64, out: ba_ext.Eva
     st.edited = true
 }
 
-priv fn act_pt_mat4_from_row3x4(a: [f32; 12]) -> Mat4 {
-    Mat4.from_cols(
-        [a[0u64], a[4u64], a[8u64], 0.0f32],
-        [a[1u64], a[5u64], a[9u64], 0.0f32],
-        [a[2u64], a[6u64], a[10u64], 0.0f32],
-        [a[3u64], a[7u64], a[11u64], 1.0f32],
-    )
+priv const act_actor_bones_key: str = "ba_actor_bones"
+
+priv fn act_encode_actor_bones(rows: [(str, [f32; 12])]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64 + rows.len() * 48u64)
+    b.push_byte(66u8)
+    b.push_byte(65u8)
+    b.push_byte(66u8)
+    b.push_byte(49u8)
+    b.push_u32_le(1u32)
+    b.push_u32_le(rows.len().to_u32())
+    let i = 0u64
+    while i < rows.len() {
+        let name = rows[i].0
+        b.push_u32_le(name.len().to_u32())
+        b.push_str(name)
+        let matrix = rows[i].1
+        let k = 0u64
+        while k < 12u64 {
+            b.push_u32_le(std.f32.to_bits(matrix[k]))
+            k += 1u64
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
 }
 
 priv fn act_pt_apply_actor_bones(mut st: SceneState, actor_idx: u64, out: ba_ext.EvalOutput) fails { FfiError } {
@@ -2444,55 +2461,21 @@ priv fn act_pt_apply_actor_bones(mut st: SceneState, actor_idx: u64, out: ba_ext
         }
         armature_put_inner(mut st, actor_obj_id, specs.view_of())?
     }
-    let .Some(oi2) = st.find_object_idx(actor_obj_id) else { return }
-    let .Some(did2) = st.objects[oi2].data_id else { return }
-    let .Some(ai) = st.find_armature_idx(did2) else { return }
-    let n = out.bones.len()
-    let rests = Vec.with_capacity<Mat4>(n)
-    let inv_rests = Vec.with_capacity<Mat4>(n)
-    for i in 0u64..n {
-        let r = armature_rest_matrix(st.armatures[ai].bones[i].clone())
-        rests.push(r)
-        match r.inverse_affine() {
-            .Some(inv) => inv_rests.push(inv),
-            .None => inv_rests.push(Mat4.identity()),
-        }
-    }
-    let done = Vec.filled<bool>(n, false)
-    let worlds = Vec.filled<Mat4>(n, Mat4.identity())
-    for i in 0u64..n {
+    let rows = Vec.with_capacity<(str, [f32; 12])>(out.bones.len())
+    for i in 0u64..out.bones.len() {
         let bone = out.bones[i].clone()
-        let w = act_pt_mat4_from_row3x4(bone.world_mat3x4)
-        let base = if bone.parent_idx >= 0i32 && bone.parent_idx.to_u64() < n && bone.parent_idx.to_u64() != i && done[bone.parent_idx.to_u64()] {
-            let p = bone.parent_idx.to_u64()
-            worlds[p].mul(inv_rests[p]).mul(rests[i])
-        } else {
-            rests[i]
+        let ri = 0u64
+        while ri < 12u64 {
+            if !std.f32.is_finite(bone.world_mat3x4[ri]) {
+                fail err_invalid("actor bone '${bone.name}' has a non-finite matrix")
+            }
+            ri += 1u64
         }
-        let base_inv = match base.inverse_affine() {
-            .Some(inv) => inv,
-            .None => Mat4.identity(),
-        }
-        let basis = base_inv.mul(w)
-        let loc: [f32; 3] = [basis.m[12u64], basis.m[13u64], basis.m[14u64]]
-        let sx = std.f32.sqrt(basis.m[0u64] * basis.m[0u64] + basis.m[1u64] * basis.m[1u64] + basis.m[2u64] * basis.m[2u64])
-        let sy = std.f32.sqrt(basis.m[4u64] * basis.m[4u64] + basis.m[5u64] * basis.m[5u64] + basis.m[6u64] * basis.m[6u64])
-        let sz = std.f32.sqrt(basis.m[8u64] * basis.m[8u64] + basis.m[9u64] * basis.m[9u64] + basis.m[10u64] * basis.m[10u64])
-        let sc: [f32; 3] = [
-            if sx > 1e-6f32 { sx } else { 1.0f32 },
-            if sy > 1e-6f32 { sy } else { 1.0f32 },
-            if sz > 1e-6f32 { sz } else { 1.0f32 },
-        ]
-        let q = Mat4.to_quat(basis).normalize()
-        worlds[i] = w
-        done[i] = true
-        st.armatures[ai].bones[i].pose_loc = loc
-        st.armatures[ai].bones[i].pose_quat = [q.x, q.y, q.z, q.w]
-        st.armatures[ai].bones[i].pose_scale = sc
-        st.armatures[ai].bones[i].keys = Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>()
-        st.armatures[ai].bones[i].layer_keys = Vec.new<BoneLayerKey>()
-        st.armatures[ai].bones[i].frac_keys = Vec.new<(f32, [f32; 4], Option<[f32; 3]>)>()
+        rows.push((bone.name.clone(), bone.world_mat3x4))
     }
+    let bytes = act_encode_actor_bones(rows.view_of())
+    let .Some(oi2) = st.find_object_idx(actor_obj_id) else { return }
+    st.objects[oi2].idprops.insert(act_actor_bones_key.clone(), IdProp.Bytes { value: bytes })
     st.edited = true
 }
 // ---------------------------------------------------------------------------

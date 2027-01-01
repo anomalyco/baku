@@ -1927,6 +1927,115 @@ pub fn ls_solve_garment_scene_core(req: GarmentSolveRequest) -> GarmentSolveResu
     GarmentSolveResult { stats: stats, frames: frames }
 }
 
+priv fn ls_propagate_pinned_slivers(
+    points: Vec<[f32; 3]>,
+    initial: [[f32; 3]],
+    tris: [[u32; 3]],
+    sliver: [bool],
+) -> Vec<[f32; 3]> {
+    let n = points.len()
+    if sliver.len() != n { return points.clone() }
+    let any = false
+    let ai = 0u64
+    while ai < sliver.len() {
+        if sliver[ai] { any = true; break }
+        ai += 1u64
+    }
+    if !any { return points.clone() }
+    let adj = Vec.with_capacity<Vec<u32>>(n)
+    let vi = 0u64
+    while vi < n {
+        adj.push(Vec.new<u32>())
+        vi += 1u64
+    }
+    let ti = 0u64
+    while ti < tris.len() {
+        let tri = tris[ti]
+        let edges = [[tri[0u64], tri[1u64]], [tri[1u64], tri[2u64]], [tri[2u64], tri[0u64]]]
+        let ei = 0u64
+        while ei < 3u64 {
+            let x = edges[ei][0u64].to_u64()
+            let y = edges[ei][1u64].to_u64()
+            if x < n && y < n && x != y {
+                let has_x = false
+                let nu = 0u64
+                while nu < adj[x].len() {
+                    if adj[x][nu] == y.to_u32() { has_x = true; break }
+                    nu += 1u64
+                }
+                if !has_x { adj[x].push(y.to_u32()) }
+                let has_y = false
+                nu = 0u64
+                while nu < adj[y].len() {
+                    if adj[y][nu] == x.to_u32() { has_y = true; break }
+                    nu += 1u64
+                }
+                if !has_y { adj[y].push(x.to_u32()) }
+            }
+            ei += 1u64
+        }
+        ti += 1u64
+    }
+    let delta = Vec.with_capacity<[f32; 3]>(n)
+    let di = 0u64
+    while di < n {
+        if sliver[di] {
+            delta.push([0.0f32, 0.0f32, 0.0f32])
+        } else {
+            delta.push([
+                points[di][0u64] - initial[di][0u64],
+                points[di][1u64] - initial[di][1u64],
+                points[di][2u64] - initial[di][2u64],
+            ])
+        }
+        di += 1u64
+    }
+    let it = 0u64
+    while it < 128u64 {
+        let max_change = 0.0f32
+        let v = 0u64
+        while v < n {
+            if sliver[v] && !adj[v].is_empty() {
+                let sum0 = 0.0f32
+                let sum1 = 0.0f32
+                let sum2 = 0.0f32
+                let count = adj[v].len().to_f32()
+                let list = adj[v].clone()
+                let li = 0u64
+                while li < list.len() {
+                    let d = delta[list[li].to_u64()]
+                    sum0 += d[0u64]
+                    sum1 += d[1u64]
+                    sum2 += d[2u64]
+                    li += 1u64
+                }
+                let next = [sum0 / count, sum1 / count, sum2 / count]
+                let change = std.f32.abs(next[0u64] - delta[v][0u64])
+                    + std.f32.abs(next[1u64] - delta[v][1u64])
+                    + std.f32.abs(next[2u64] - delta[v][2u64])
+                if change > max_change { max_change = change }
+                delta[v] = next
+            }
+            v += 1u64
+        }
+        if max_change < 1e-7f32 { break }
+        it += 1u64
+    }
+    let out = points.clone()
+    let oi = 0u64
+    while oi < n {
+        if sliver[oi] {
+            out[oi] = [
+                initial[oi][0u64] + delta[oi][0u64],
+                initial[oi][1u64] + delta[oi][1u64],
+                initial[oi][2u64] + delta[oi][2u64],
+            ]
+        }
+        oi += 1u64
+    }
+    out
+}
+
 pub layer SimBackendLive: SimBackend needs {
     FfiOs,
     std.Unsafe,
@@ -2647,6 +2756,7 @@ pub layer SimBackendLive: SimBackend needs {
             mat.bend = [b, b * 0.85f32, b * 0.62f32]
         }
         mat.validate() catch { e => fail ls_cloth_err(e) }
+        let mat_thickness = mat.thickness
         let mat_vec = Vec.new<ba_cloth_gpu.garment.Material>()
         mat_vec.push(mat)
         let g = ba_cloth_gpu.garment.Garment {
@@ -2669,19 +2779,110 @@ pub layer SimBackendLive: SimBackend needs {
             chambers: Vec.new<ba_cloth_gpu.garment.Chamber>(),
             attachments: Vec.new<ba_cloth_gpu.garment.Attachment>(),
         }
-        let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+        let collider_positions = Vec.new<[f32; 3]>()
+        let collider_triangles = Vec.new<[u32; 3]>()
         if input.collider_vert_count > 0u64 && input.collider_tri_count > 0u64 {
             let cp = ls_read_points(input.collider_verts, input.collider_vert_count, "collider vertices")?
             let ct = ls_read_faces(input.collider_tris, input.collider_tri_count, input.collider_vert_count, "collider triangles")?
+            if !ct.is_empty() {
+                let lo = [1e30f32, 1e30f32, 1e30f32]
+                let hi = [-1e30f32, -1e30f32, -1e30f32]
+                let bounds_pts = Vec.with_capacity<[f32; 3]>(rest.len() + initial.len() + targets.len())
+                for p in rest { bounds_pts.push(p) }
+                for p in initial { bounds_pts.push(p) }
+                for p in targets { bounds_pts.push(p) }
+                let bi = 0u64
+                while bi < bounds_pts.len() {
+                    let pt = bounds_pts[bi]
+                    let k = 0u64
+                    while k < 3u64 {
+                        if pt[k] < lo[k] { lo[k] = pt[k] }
+                        if pt[k] > hi[k] { hi[k] = pt[k] }
+                        k += 1u64
+                    }
+                    bi += 1u64
+                }
+                let gv = input.gravity
+                let seconds = input.settle_steps.to_f32() * input.dt
+                let glen = std.f32.sqrt(gv[0u64] * gv[0u64] + gv[1u64] * gv[1u64] + gv[2u64] * gv[2u64])
+                let fall = 0.5f32 * glen * seconds * seconds
+                let margin = std.f32.max(0.20f32, fall + mat_thickness * 4.0f32 + 0.05f32)
+                let k0 = 0u64
+                while k0 < 3u64 {
+                    lo[k0] -= margin
+                    hi[k0] += margin
+                    k0 += 1u64
+                }
+                let remap = Vec.filled<u32>(cp.len(), 0xFFFFFFFFu32)
+                let kept_positions = Vec.new<[f32; 3]>()
+                let kept_triangles = Vec.new<[u32; 3]>()
+                let ci = 0u64
+                while ci < ct.len() {
+                    let tri = ct[ci]
+                    let va = cp[tri[0u64].to_u64()]
+                    let vb = cp[tri[1u64].to_u64()]
+                    let vc = cp[tri[2u64].to_u64()]
+                    let tlo = [
+                        std.f32.min(va[0u64], std.f32.min(vb[0u64], vc[0u64])),
+                        std.f32.min(va[1u64], std.f32.min(vb[1u64], vc[1u64])),
+                        std.f32.min(va[2u64], std.f32.min(vb[2u64], vc[2u64])),
+                    ]
+                    let thi = [
+                        std.f32.max(va[0u64], std.f32.max(vb[0u64], vc[0u64])),
+                        std.f32.max(va[1u64], std.f32.max(vb[1u64], vc[1u64])),
+                        std.f32.max(va[2u64], std.f32.max(vb[2u64], vc[2u64])),
+                    ]
+                    let keep = !(tlo[0u64] > hi[0u64] || thi[0u64] < lo[0u64]
+                        || tlo[1u64] > hi[1u64] || thi[1u64] < lo[1u64]
+                        || tlo[2u64] > hi[2u64] || thi[2u64] < lo[2u64])
+                    if keep {
+                        let na = remap[tri[0u64].to_u64()]
+                        if na == 0xFFFFFFFFu32 {
+                            na = kept_positions.len().to_u32()
+                            remap[tri[0u64].to_u64()] = na
+                            kept_positions.push(cp[tri[0u64].to_u64()])
+                        }
+                        let nb = remap[tri[1u64].to_u64()]
+                        if nb == 0xFFFFFFFFu32 {
+                            nb = kept_positions.len().to_u32()
+                            remap[tri[1u64].to_u64()] = nb
+                            kept_positions.push(cp[tri[1u64].to_u64()])
+                        }
+                        let nc = remap[tri[2u64].to_u64()]
+                        if nc == 0xFFFFFFFFu32 {
+                            nc = kept_positions.len().to_u32()
+                            remap[tri[2u64].to_u64()] = nc
+                            kept_positions.push(cp[tri[2u64].to_u64()])
+                        }
+                        kept_triangles.push([na, nb, nc])
+                    }
+                    ci += 1u64
+                }
+                if !kept_triangles.is_empty() {
+                    let pi = 0u64
+                    while pi < kept_positions.len() {
+                        collider_positions.push(kept_positions[pi])
+                        pi += 1u64
+                    }
+                    let ti2 = 0u64
+                    while ti2 < kept_triangles.len() {
+                        collider_triangles.push(kept_triangles[ti2])
+                        ti2 += 1u64
+                    }
+                }
+            }
+        } else if input.collider_vert_count != 0u64 || input.collider_tri_count != 0u64 {
+            fail err_invalid("collider vertices and triangles must both be present")
+        }
+        let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+        if !collider_triangles.is_empty() {
             bodies.push(ba_cloth_gpu.garment.Body {
                 name: "raw collider",
-                positions: cp,
-                triangles: ct,
+                positions: collider_positions,
+                triangles: collider_triangles,
                 friction: 1.0f32,
                 gap: 0.0f32,
             })
-        } else if input.collider_vert_count != 0u64 || input.collider_tri_count != 0u64 {
-            fail err_invalid("collider vertices and triangles must both be present")
         }
         let config = ba_cloth_gpu.garment.Config.default()
         config.fps = 1.0f32 / input.dt
@@ -2708,7 +2909,8 @@ pub layer SimBackendLive: SimBackend needs {
         let settled = sim.settle(mut runner, mut cache, frame, input.settle_steps, input.settle_tol) catch {
             e => fail ls_cloth_err(e)
         }
-        let points = settled.0
+        let slivers = sim.pinned_slivers()
+        let points = ls_propagate_pinned_slivers(settled.0, initial.view_of(), tris.view_of(), slivers.view_of())
         sim.destroy(mut runner, mut cache)
         ls_flat_points(points.view_of())
     }
