@@ -3200,6 +3200,10 @@ priv fn bk_cmd_pair(e: ba_protocol.CommandError) -> (str, str) {
     (ba_protocol.ErrorCode.as_str(e.code.clone()), e.message.clone())
 }
 
+priv fn bk_ext_reentrant_pair() -> (str, str) {
+    ("EXT_REENTRANT", "re-entrant extension registry access during extension initialization is not supported")
+}
+
 priv fn bk_ext_error_text(e: ba_ext.NativeExtError) -> str {
     match e.clone() {
         .Trapped { target, code, detail } => "extension call '${target}' trapped (code ${code}): ${detail}",
@@ -3207,80 +3211,115 @@ priv fn bk_ext_error_text(e: ba_ext.NativeExtError) -> str {
     }
 }
 
-priv fn bk_ext_has_loaded() -> bool needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_ext_has_loaded() -> Result<bool, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let any = reg.list().len() > 0u64
     ext_reg_put(move reg)
-    any
+    return .Ok(any)
 }
 
-priv fn bk_reg_lookup_op(name: str) -> Option<ba_ext.ExrInvokeTarget> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_lookup_op(name: str) -> Result<Option<ba_ext.ExrInvokeTarget>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let tgt = reg.lookup_op(name)
     ext_reg_put(move reg)
-    tgt
+    return .Ok(tgt)
 }
 
-priv fn bk_reg_lookup_slot_validate(slot_id: str) -> Option<ba_ext.ExrInvokeTarget> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_lookup_slot_validate(slot_id: str) -> Result<Option<ba_ext.ExrInvokeTarget>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let tgt = reg.lookup_slot_validate(slot_id)
     ext_reg_put(move reg)
-    tgt
+    return .Ok(tgt)
 }
 
-priv fn bk_reg_lookup_slot_default(slot_id: str) -> Option<ba_ext.ExrInvokeTarget> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_lookup_slot_default(slot_id: str) -> Result<Option<ba_ext.ExrInvokeTarget>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let tgt = reg.lookup_slot_default(slot_id)
     ext_reg_put(move reg)
-    tgt
+    return .Ok(tgt)
 }
 
-priv fn bk_reg_lookup_panel(panel_id: str) -> Option<ba_ext.ExrInvokeTarget> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_lookup_panel(panel_id: str) -> Result<Option<ba_ext.ExrInvokeTarget>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let tgt = reg.lookup_panel(panel_id)
     ext_reg_put(move reg)
-    tgt
+    return .Ok(tgt)
 }
 
-priv fn bk_reg_lookup_overlay_build(overlay_id: str) -> Option<ba_ext.ExrInvokeTarget> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_lookup_overlay_build(overlay_id: str) -> Result<Option<ba_ext.ExrInvokeTarget>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let tgt = reg.lookup_overlay_build(overlay_id)
     ext_reg_put(move reg)
-    tgt
+    return .Ok(tgt)
 }
 
-priv fn bk_reg_lookup_overlay_event(overlay_id: str) -> Option<ba_ext.ExrInvokeTarget> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_lookup_overlay_event(overlay_id: str) -> Result<Option<ba_ext.ExrInvokeTarget>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let tgt = reg.lookup_overlay_event(overlay_id)
     ext_reg_put(move reg)
-    tgt
+    return .Ok(tgt)
 }
 
-priv fn bk_reg_slot_id_for_panel(panel_id: str) -> Option<str> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_slot_id_for_panel(panel_id: str) -> Result<Option<str>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let sid = reg.slot_id_for_panel(panel_id)
     ext_reg_put(move reg)
-    sid
+    return .Ok(sid)
 }
 
-priv fn bk_reg_slot_id_for_overlay(overlay_id: str) -> Option<str> needs { HostOs } {
-    let reg = ext_reg_take()
+priv fn bk_reg_slot_id_for_overlay(overlay_id: str) -> Result<Option<str>, (str, str)> needs { HostOs } {
+    let reg = match ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .Err(bk_ext_reentrant_pair()),
+    }
     let sid = reg.slot_id_for_overlay(overlay_id)
     ext_reg_put(move reg)
-    sid
+    return .Ok(sid)
 }
 
 priv fn bk_ext_execute(
     mut ctx: ba_commands.state.CommandContext,
     move op: bk_ext_op,
 ) -> Result<bk_ext_reply, (str, str)> needs { HostOs, ba_commands.svc.host.CmdEnv, ba_ext.ExtOs } {
-    if !bk_ext_has_loaded() {
-        let proj = ctx.state.extensions_project.clone()
-        let _ = ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, proj)
+    match bk_ext_has_loaded() {
+        .Ok(loaded) => {
+            if !loaded {
+                let proj = ctx.state.extensions_project.clone()
+                let _ = ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, proj)
+            }
+        }
+        .Err(e) => return .Err(e),
     }
     match op {
         .List => {
-            let reg = ext_reg_take()
+            let reg = match ext_reg_try_take() {
+                .Some(r) => r,
+                .None => return .Err(bk_ext_reentrant_pair()),
+            }
             let infos = reg.list()
             ext_reg_put(move reg)
             let bytes = ba_ext.encode_ext_list_v2(infos.view_of())
@@ -3311,13 +3350,14 @@ priv fn bk_ext_execute(
         },
         .StateSet { entity, slot_id, bytes, ephemeral } => {
             match bk_reg_lookup_slot_validate(slot_id.clone()) {
-                .Some(t) => {
+                .Ok(.Some(t)) => {
                     match t.slot_validate(bytes.view_of()) {
                         .Ok(()) => {},
                         .Err(e) => return .Err(("VALIDATION_ERROR", bk_ext_error_text(e))),
                     }
                 },
-                .None => {},
+                .Ok(.None) => {},
+                .Err(e) => return .Err(e),
             }
             let hash = ba_commands.jv.blake3_bytes(bytes.view_of())
             let wr = ba_commands.handlers.ext_v2.write_engine_state_slot(mut ctx.engine, entity.clone(), slot_id.clone(), bytes.view_of())
@@ -3344,7 +3384,10 @@ priv fn bk_ext_execute(
         },
         .OpCall { op_name, req } => {
             let cp = ctx.engine.checkpoint()
-            let target = bk_reg_lookup_op(op_name.clone())
+            let target = match bk_reg_lookup_op(op_name.clone()) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
             let call_res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
                 .Some(t) => t.call_op(ctx.engine.backend_handle, req.view_of()),
                 .None => .Err(ba_ext.NativeExtError.NotFound { kind: "op".clone(), name: op_name.clone() }),
@@ -3378,29 +3421,32 @@ priv fn bk_ext_execute(
         .PanelV2 { panel_id, entity } => {
             let mut_slot_bytes = Vec.new<u8>()
             match bk_reg_slot_id_for_panel(panel_id.clone()) {
-                .Some(sid) => {
+                .Ok(.Some(sid)) => {
                     match ba_commands.handlers.ext_v2.read_engine_state_slot(ctx.engine, entity.clone(), sid.clone()) {
                         .Some(b) => {
                             mut_slot_bytes = b
                         },
                         .None => {
                             match bk_reg_lookup_slot_default(sid) {
-                                .Some(t) => {
+                                .Ok(.Some(t)) => {
                                     match t.slot_default() {
                                         .Ok(b) => { mut_slot_bytes = b },
                                         .Err(_) => {},
                                     }
                                 },
-                                .None => {},
+                                .Ok(.None) => {},
+                                .Err(e) => return .Err(e),
                             }
                         },
                     }
                 },
-                .None => {},
+                .Ok(.None) => {},
+                .Err(e) => return .Err(e),
             }
             let build_res: Result<Vec<u8>, ba_ext.NativeExtError> = match bk_reg_lookup_panel(panel_id.clone()) {
-                .Some(t) => t.panel_build(mut_slot_bytes.view_of()),
-                .None => .Err(ba_ext.NativeExtError.NotFound { kind: "panel".clone(), name: panel_id.clone() }),
+                .Ok(.Some(t)) => t.panel_build(mut_slot_bytes.view_of()),
+                .Ok(.None) => .Err(ba_ext.NativeExtError.NotFound { kind: "panel".clone(), name: panel_id.clone() }),
+                .Err(e) => return .Err(e),
             }
             match build_res {
                 .Ok(bpn2) => .Ok(bk_ext_reply {
@@ -3412,7 +3458,10 @@ priv fn bk_ext_execute(
             }
         },
         .OverlayV2 { overlay_id, entity, frame, event } => {
-            let slot_id_opt = bk_reg_slot_id_for_overlay(overlay_id.clone())
+            let slot_id_opt = match bk_reg_slot_id_for_overlay(overlay_id.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
             let slot_bytes = Vec.new<u8>()
             match slot_id_opt.clone() {
                 .Some(sid) => {
@@ -3422,13 +3471,14 @@ priv fn bk_ext_execute(
                         },
                         .None => {
                             match bk_reg_lookup_slot_default(sid) {
-                                .Some(t) => {
+                                .Ok(.Some(t)) => {
                                     match t.slot_default() {
                                         .Ok(b) => { slot_bytes = b },
                                         .Err(_) => {},
                                     }
                                 },
-                                .None => {},
+                                .Ok(.None) => {},
+                                .Err(e) => return .Err(e),
                             }
                         },
                     }
@@ -3438,10 +3488,10 @@ priv fn bk_ext_execute(
             let updated_state = Vec.new<u8>()
             let state_broadcast: Option<ba_ui_rpc.ExtStateSyncEntry> = .None
             if event.len() > 0u64 {
-                let ev_target = bk_reg_lookup_overlay_event(overlay_id.clone())
-                let ev_res: Result<Vec<u8>, ba_ext.NativeExtError> = match ev_target {
-                    .Some(t) => t.overlay_event(slot_bytes.view_of(), event.view_of()),
-                    .None => .Err(ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }),
+                let ev_res: Result<Vec<u8>, ba_ext.NativeExtError> = match bk_reg_lookup_overlay_event(overlay_id.clone()) {
+                    .Ok(.Some(t)) => t.overlay_event(slot_bytes.view_of(), event.view_of()),
+                    .Ok(.None) => .Err(ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }),
+                    .Err(e) => return .Err(e),
                 }
                 match ev_res {
                     .Ok(upd) => {
@@ -3472,8 +3522,9 @@ priv fn bk_ext_execute(
                 }
             }
             let bov_res: Result<Vec<u8>, ba_ext.NativeExtError> = match bk_reg_lookup_overlay_build(overlay_id.clone()) {
-                .Some(t) => t.overlay_build(slot_bytes.view_of(), frame),
-                .None => .Err(ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }),
+                .Ok(.Some(t)) => t.overlay_build(slot_bytes.view_of(), frame),
+                .Ok(.None) => .Err(ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }),
+                .Err(e) => return .Err(e),
             }
             match bov_res {
                 .Ok(bov1) => {

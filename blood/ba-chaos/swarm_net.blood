@@ -56,7 +56,7 @@ priv fn swn_elapsed_ms_to_s(start_ms: u64) -> f64 needs { ChaosOs } {
     dt.to_f64() / 1000.0
 }
 
-priv fn swn_restart_home_with_nat(mut env: IsolatedHome, home_port: u16, upstream: [u16], label: str) -> (bool, ChildProc) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+priv fn swn_restart_home_with_nat(mut env: IsolatedHome, home_port: u16, upstream: [u16], proxy_port: u16, label: str) -> (bool, ChildProc) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
     let dummy = ChildProc { handle: -1i64, pid: 0u32, exited: false, exit_code: 0i32, kill_group: false }
     let so_opt = swm_build_linux_udp_nat_guard(path_join(env.base.clone(), "nat"))
     if so_opt is .Some(nat_so) {
@@ -68,6 +68,8 @@ priv fn swn_restart_home_with_nat(mut env: IsolatedHome, home_port: u16, upstrea
         let envs = Vec.new<(str, str)>()
         envs.push(("LD_PRELOAD", nat_so.clone()))
         envs.push(("BA_CHAOS_PROXY_UPSTREAM_PORTS", ports_csv))
+        envs.push(("BA_CHAOS_HOME_UDP_PORT", "${home_port.to_u64()}"))
+        envs.push(("BA_CHAOS_ADVERTISE_UDP_PORT", "${proxy_port.to_u64()}"))
         let spec = env.command(env.daemon_bin.clone(), envs)
         spec.args.push("--farm-home")
         spec.args.push("--resume")
@@ -190,7 +192,7 @@ pub fn scen_udp_loss_jitter_and_cut_chaos(mut h: Harness) -> std.json.Value need
     proxy.set_jitter_ms(25u64)
 
     let upstream = proxy.upstream_ports()
-    let nat = swn_restart_home_with_nat(mut env, home_port_val, upstream.view_of(), "G13")?
+    let nat = swn_restart_home_with_nat(mut env, home_port_val, upstream.view_of(), proxy.local_port(), "G13")?
     let nat_enforced = nat.0
     let nat_child = nat.1
     defer { swn_send_main_child_signal(nat_child) }
@@ -352,7 +354,7 @@ pub fn scen_high_rtt_bdp_and_ttl_renewal(mut h: Harness) -> std.json.Value needs
     for p in proxy_c.upstream_ports() {
         upstream.push(p)
     }
-    let nat = swn_restart_home_with_nat(mut env, home_port_val, upstream.view_of(), "G3")?
+    let nat = swn_restart_home_with_nat(mut env, home_port_val, upstream.view_of(), proxy_a.local_port(), "G3")?
     let nat_enforced = nat.0
     let nat_child = nat.1
     defer { swn_send_main_child_signal(nat_child) }

@@ -627,6 +627,9 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     if !passes.is_empty() && ff.format != "OPEN_EXR" && ff.format != "OPEN_EXR_MULTILAYER" {
         return .Err(invalid("'passes' requires file_format OPEN_EXR or OPEN_EXR_MULTILAYER", "Pass file_format: \"OPEN_EXR_MULTILAYER\" or omit 'passes'."))
     }
+    if !passes.is_empty() {
+        ba_commands.render.abi.set_scene_exr_passes_override(mut ctx.engine, passes.view_of())?
+    }
     let worker_opt: Option<str> = ba_commands.jv.text_opt(params, "worker")?
     let use_farm = ba_commands.jv.flag(params, "farm", false)?
     let permit_skip_home: bool = ctx.state.active_cloud_skip_home || match ctx.state.active_cloud_permit.clone() {

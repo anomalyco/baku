@@ -25,6 +25,17 @@ pub fn ext_reg_take() -> ba_ext.NativeExtRegistry needs { HostOs } {
     }
 }
 
+pub fn ext_reg_is_held() -> bool needs { HostOs } {
+    HostOs.slot_is_held(SLOT_EXT_REGISTRY) != 0u32
+}
+
+pub fn ext_reg_try_take() -> Option<ba_ext.NativeExtRegistry> needs { HostOs } {
+    if ext_reg_is_held() {
+        return .None
+    }
+    .Some(ext_reg_take())
+}
+
 pub fn ext_reg_put(move r: ba_ext.NativeExtRegistry) needs { HostOs } {
     if HostOs.slot_is_held(SLOT_EXT_REGISTRY) != 0u32 {
         match std.hot.try_box_new_shared<ba_ext.NativeExtRegistry>(move r) {
@@ -61,6 +72,10 @@ pub fn ext_reg_put(move r: ba_ext.NativeExtRegistry) needs { HostOs } {
 
 priv fn sr_ext_err(e: ba_ext.NativeExtError) -> ba_protocol.CommandError {
     ba_commands.jv.err_state(ba_ext.NativeExtError.format(e))
+}
+
+priv fn sr_ext_reentrant_err() -> ba_protocol.CommandError {
+    ba_commands.jv.err_val("re-entrant extension registry access during extension initialization is not supported")
 }
 
 priv fn sr_ext_sync_lookup(reg: ba_ext.NativeExtRegistry) needs { ba_ext.ExtOs } {
@@ -279,7 +294,10 @@ priv fn sr_ext_bytes_payload(data: [u8]) -> std.json.Value {
 
 pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env } {
     fn discover(project_dir: Option<str>, extra_dirs: [str]) -> Result<Vec<ba_commands.svc.types.ExtManifest>, ba_protocol.CommandError> {
-        let reg = ext_reg_take()
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
         sr_ext_sync_lookup(reg)
         let extras = Vec.with_capacity<str>(extra_dirs.len())
         let ei = 0u64
@@ -317,7 +335,10 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
     }
 
     fn load(manifest: ba_commands.svc.types.ExtManifest) -> Result<ba_commands.svc.types.ExtManifest, ba_protocol.CommandError> {
-        let reg = ext_reg_take()
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
         sr_ext_sync_lookup(reg)
         let primary = if manifest.id.len() > 0u64 && manifest.dir.len() > 0u64 {
             manifest.dir.clone()
@@ -351,7 +372,10 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
         } else {
             sr_params_bytes(params.clone(), "bytes")?
         }
-        let reg = ext_reg_take()
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
         let target = reg.lookup_op(op.clone())
         ext_reg_put(move reg)
         let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
@@ -380,7 +404,10 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
     }
 
     fn panel(ext_id: str, panel_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
-        let reg = ext_reg_take()
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
         let target = reg.lookup_panel(panel_id.clone())
         let default_target: Option<ba_ext.ExrInvokeTarget> = .None
         if state_bytes is .None {
@@ -418,7 +445,10 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
     }
 
     fn overlay(ext_id: str, overlay_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
-        let reg = ext_reg_take()
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
         let target = reg.lookup_overlay_build(overlay_id.clone())
         let default_target: Option<ba_ext.ExrInvokeTarget> = .None
         if state_bytes is .None {
@@ -467,7 +497,10 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
         } else {
             sr_params_bytes(params.clone(), "inputs")?
         }
-        let reg = ext_reg_take()
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
         let target = reg.lookup_eval(eval_id.clone())
         ext_reg_put(move reg)
         let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
@@ -492,7 +525,10 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
     }
 
     fn validate_state(slot_id: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError> {
-        let reg = ext_reg_take()
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
         let target = reg.lookup_slot_validate(slot_id.clone())
         ext_reg_put(move reg)
         let res: Result<(), ba_ext.NativeExtError> = match target {

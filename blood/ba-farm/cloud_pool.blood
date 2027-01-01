@@ -2110,7 +2110,21 @@ pub fn pool_permit(ctx: CloudCtx, ids: str, skip_home: bool) -> str
         parsed.push(pool_parse_invite(part.clone())?)
     }
     let env = pool_admin_env(ctx)
-    let id = admin_permit(env, ctx.session.clone(), parsed, skip_home)?
+    let outcome = pool_await_ready(ctx, parts.clone(), false)?
+    let ready_ids = Vec.new<Id16>()
+    for id in parsed {
+        let is_ready = false
+        for rid in outcome.ready.clone() {
+            if rid == hex_encode_16(id.raw) { is_ready = true }
+        }
+        if is_ready {
+            ready_ids.push(id)
+        }
+    }
+    if ready_ids.len() == 0u64 {
+        fail farm_err(.Unavailable, "no ready cloud workers in permit request")
+    }
+    let id = admin_permit(env, ctx.session.clone(), ready_ids, skip_home)?
     if !pool_is_hex32(id) { fail farm_err(.Protocol, "invalid operation permit") }
     id.clone()
 }

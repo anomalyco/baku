@@ -41,6 +41,8 @@ pub struct DentryPolicy {
     pub cache_budget_gb: Option<u64>,
     pub max_scene_bytes: Option<u64>,
     pub cluster_id: Option<str>,
+    pub control_peers: Vec<str>,
+    pub farm_peers: Vec<(str, str)>,
 }
 
 pub struct DentryGpuCfg {
@@ -348,6 +350,8 @@ priv fn dentry_parse_broker_flags(role: Role, flags: Vec<str>) -> DentryPolicy f
         cache_budget_gb: .None,
         max_scene_bytes: .None,
         cluster_id: .None,
+        control_peers: Vec.new<str>(),
+        farm_peers: Vec.new<(str, str)>(),
     }
     let i: u64 = 0u64
     while i < flags.len() {
@@ -663,6 +667,8 @@ priv fn dentry_policy_load(base: str) -> DentryPolicy needs { FarmOs } fails { F
         cache_budget_gb: tp.cache_budget_gb,
         max_scene_bytes: tp.max_scene_bytes,
         cluster_id: tp.cluster_id,
+        control_peers: tp.control_peers.clone(),
+        farm_peers: tp.farm_peers.clone(),
     }
 }
 
@@ -2294,6 +2300,8 @@ priv fn dentry_merge_policy(base: DentryPolicy, flags: DentryPolicy) -> DentryPo
         cache_budget_gb: base.cache_budget_gb,
         max_scene_bytes: base.max_scene_bytes,
         cluster_id: base.cluster_id.clone(),
+        control_peers: base.control_peers.clone(),
+        farm_peers: base.farm_peers.clone(),
     }
     if flags.device is .Some(d) {
         out.device = Option.Some(d.clone())
@@ -2575,7 +2583,8 @@ priv fn dentry_home_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.A
     dentry_remove_endpoint(admin_path)
     let admin_listener = ipc_listen(admin_path, admin_cap)?
     let peers = WatchPeers { home: true, paired: paired_ids.clone(), resolved: Vec.new<(Hash32, Hash32)>() }
-    let hub0 = watch_with_broker(watch_service_new(env.runtime_root.clone(), peers), h)
+    let hub_grants = watch_with_policy_grants(watch_service_new(env.runtime_root.clone(), peers), policy.control_peers.clone(), policy.farm_peers.clone())
+    let hub0 = watch_with_broker(hub_grants, h)
     let hub = try {
         watch_with_edits(move hub0, policy.edit_projects.clone(), policy.read_only)?
     } catch {
@@ -2919,7 +2928,7 @@ priv fn dentry_worker_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync
     let w_handle = std.sync.Shared.new_mutex(move wstate)
     defer std.sync.Shared.release_mutex(move w_handle)
     let peers = WatchPeers { home: false, paired: paired_ids.clone(), resolved: Vec.new<(Hash32, Hash32)>() }
-    let hub0 = watch_service_new(env.runtime_root.clone(), peers)
+    let hub0 = watch_with_policy_grants(watch_service_new(env.runtime_root.clone(), peers), policy.control_peers.clone(), policy.farm_peers.clone())
     let hub = try {
         watch_with_edits(move hub0, policy.edit_projects.clone(), policy.read_only)?
     } catch {
@@ -3201,6 +3210,8 @@ pub fn dentry_run_ephemeral(opts: DentryOpts, stop: view std.sync.Shared<std.syn
         cache_budget_gb: policy_base.cache_budget_gb,
         max_scene_bytes: policy_base.max_scene_bytes,
         cluster_id: policy_base.cluster_id.clone(),
+        control_peers: policy_base.control_peers.clone(),
+        farm_peers: policy_base.farm_peers.clone(),
     }
     let gpu_cfg = dentry_gpu_config(opts.farm_env.clone(), env.clone())
     let device = dentry_worker_device(policy, gpu_cfg)?

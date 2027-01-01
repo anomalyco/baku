@@ -17,6 +17,7 @@ pub struct BundlePlan {
     pub entries: Vec<Entry>
     pub external_bytes: u64
     pub warnings: Vec<str>
+    pub strict_root: Option<str>
 }
 
 pub struct Plan {
@@ -74,8 +75,13 @@ priv fn export_size(size: u64) -> Result<u64, str> {
     .Ok(size)
 }
 
-priv fn eligible_with_mode(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
-    let core_c = match ba_commands.render_export.collect_home(engine, volumes) {
+priv fn eligible_with_mode(
+    engine: ba_commands.dom.NativeEngine,
+    volumes: [str],
+    root_opt: Option<str>,
+    is_home: bool,
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    let core_c = match ba_commands.render_export.collect_mode(engine, volumes, root_opt, is_home) {
         .Ok(c) => c,
         .Err(e) => return .Err(e),
     };
@@ -173,7 +179,31 @@ priv fn io_to_export(path: str, e: std.sys.IoError) -> ba_commands.render_export
     ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.MISSING_DATA)
 }
 
-priv fn read_verified_file(path: str, limit: u64) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs } {
+priv fn read_verified_file(
+    path: str,
+    limit: u64,
+    strict_root: Option<str>,
+) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    match strict_root {
+        .Some(root) => {
+            let checked = match ba_commands.render_export.policy.check_rooted_asset(path.clone(), root, true) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            };
+            if !path_eq(checked, path) {
+                return .Err(ba_commands.render_export.policy.ExportError.denied_symlink(path, checked));
+            }
+        },
+        .None => {
+            let checked = match ba_commands.render_export.policy.check_home_asset(path.clone(), true) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            };
+            if !path_eq(checked, path) {
+                return .Err(ba_commands.render_export.policy.ExportError.denied_symlink(path, checked));
+            }
+        },
+    }
     let st = match ba_commands.path.stat_nofollow(path) {
         .Ok(s) => s,
         .Err(e) => return .Err(io_to_export(path, e)),
@@ -599,8 +629,8 @@ priv fn is_uncompressed_blend_magic(bytes: Vec<u8>) -> bool {
     true
 }
 
-priv fn is_uncompressed_blend(path: str) -> bool needs { std.sys.Fs } {
-    let bytes = match read_verified_file(path, ba_farm.MAX_SCENE_BYTES) {
+priv fn is_uncompressed_blend(path: str, strict_root: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let bytes = match read_verified_file(path, ba_farm.MAX_SCENE_BYTES, strict_root) {
         .Ok(b) => b,
         .Err(_) => return false,
     };
@@ -623,8 +653,18 @@ priv fn unique_external_slot(canonical: str, mut used_lower: std.BTreeMap<str, b
 }
 
 pub fn Plan.capture(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Plan, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    Plan.capture_mode(engine, volumes, .None, true)
+}
+
+pub fn Plan.capture_mode(
+    engine: ba_commands.dom.NativeEngine,
+    volumes: [str],
+    root_opt: Option<str>,
+    is_home: bool,
+) -> Result<Plan, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
     let blend: str = engine.file_path_val.clone();
-    let collected = match eligible_with_mode(engine, volumes) {
+    let strict_root: Option<str> = if is_home { .None } else { root_opt.clone() }
+    let collected = match eligible_with_mode(engine, volumes, root_opt, is_home) {
         .Ok(c) => c,
         .Err(e) => return .Err(e),
     };
@@ -636,7 +676,11 @@ pub fn Plan.capture(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Res
     }
 
     let grant: Option<Grant> = .None;
-    match project_root(blend) {
+    let root_src: Option<Root> = match strict_root.clone() {
+        .Some(r) => .Some(Root.explicit(r)),
+        .None => project_root(blend),
+    };
+    match root_src {
         .Some(root) => {
             match ba_commands.path.parent(blend) {
                 .Some(base_dir) => {
@@ -755,7 +799,7 @@ pub fn Plan.capture(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Res
         let ext_owner_base: str = refs[idx].owner_base.clone();
         let ext_owner_library: Option<str> = refs[idx].owner_library.clone();
 
-        if ext_is_library && !is_uncompressed_blend(ext_canonical) {
+        if ext_is_library && !is_uncompressed_blend(ext_canonical, strict_root.clone()) {
             return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY));
         }
         if ext_is_library {
@@ -969,6 +1013,7 @@ pub fn Plan.capture(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Res
             entries: entries,
             external_bytes: external_bytes,
             warnings: warnings,
+            strict_root: strict_root,
         }),
     })
 }
@@ -1007,7 +1052,7 @@ pub fn Plan.rewrite_main(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<V
     }
 }
 
-pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs } {
+pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
     if p.inner is .Some(plan) {
         if plan.entries.len() == 0 {
             return .Ok(bytes);
@@ -1024,7 +1069,7 @@ pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<
         while ei < plan.entries.len() {
             let entry = plan.entries[ei];
             let remaining: u64 = std.u64.saturating_sub(max_export, total);
-            let file_bytes = match read_verified_file(entry.canonical, remaining) {
+            let file_bytes = match read_verified_file(entry.canonical, remaining, plan.strict_root.clone()) {
                 .Ok(b) => b,
                 .Err(e) => return .Err(e),
             };
@@ -1082,7 +1127,7 @@ pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<
     }
 }
 
-pub fn Plan.seal(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs } {
+pub fn Plan.seal(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
     let rewritten = match Plan.rewrite_main(p, move bytes, scratch) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),

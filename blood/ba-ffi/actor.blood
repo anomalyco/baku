@@ -187,6 +187,19 @@ priv fn act_require_bound(st: SceneState, entity: str) -> u64 fails { FfiError }
     idx
 }
 
+priv fn act_resolve_identity(st: SceneState, entity: str, eval_id: str, slot_id: str) -> u64 fails { FfiError } {
+    let .Some(idx) = act_find_actor_idx(st, entity.clone()) else {
+        fail err_invalid("actor '${entity}' was unbound during actor setup/evaluation")
+    }
+    if st.actors[idx].ext_id != eval_id {
+        fail err_invalid("actor '${entity}' was rebound to a different evaluator during actor setup/evaluation")
+    }
+    if act_slot_of(st.actors[idx].clone()) != slot_id {
+        fail err_invalid("actor '${entity}' was rebound to a different state slot during actor setup/evaluation")
+    }
+    idx
+}
+
 priv fn act_slot_of(b: ActorBinding) -> str {
     if !b.slot_id.is_empty() { return b.slot_id.clone() }
     if !b.kind.is_empty() { return b.kind.clone() }
@@ -2488,7 +2501,7 @@ priv fn act_pt_apply_actor_bones(mut st: SceneState, actor_idx: u64, out: ba_ext
 
 /// Run the evaluator's setup callback outside the scene handle, then mark any
 /// materials it created as actor-owned.
-priv fn act_run_setup(eval_id: str, scene: u64, entity: str, state: [u8]) -> () needs { ExtBackend, FfiOs } fails { FfiError } {
+priv fn act_run_setup(eval_id: str, slot_id: str, scene: u64, entity: str, state: [u8]) -> () needs { ExtBackend, FfiOs } fails { FfiError } {
     clear_last_error()
     let (s_idx, s_bid, st) = scene_take(scene)?
     let before = Vec.with_capacity<u32>(st.materials.len())
@@ -2496,8 +2509,16 @@ priv fn act_run_setup(eval_id: str, scene: u64, entity: str, state: [u8]) -> () 
         before.push(st.materials[i].id)
     }
     scene_put(s_idx, s_bid, move st)
-    let outcome = try ExtBackend.actor_setup(eval_id, scene, entity, state)
+    let outcome = try ExtBackend.actor_setup(eval_id.clone(), scene, entity.clone(), state)
     let (c_idx, c_bid, cst) = scene_take(scene)?
+    let identity_res = try act_resolve_identity(cst, entity.clone(), eval_id.clone(), slot_id.clone())
+    match identity_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            scene_put(c_idx, c_bid, move cst)
+            fail e.clone()
+        },
+    }
     for i in 0u64..cst.materials.len() {
         let mid = cst.materials[i].id
         let existed = for j in 0u64..before.len() {
@@ -2521,7 +2542,7 @@ priv fn act_run_setup(eval_id: str, scene: u64, entity: str, state: [u8]) -> () 
     }
 }
 
-priv fn act_setup_temp_scene(move st: SceneState, eval_id: str, entity: str, state: Vec<u8>) -> (SceneState, Result<(), FfiError>) needs { ExtBackend, FfiOs } {
+priv fn act_setup_temp_scene(move st: SceneState, eval_id: str, slot_id: str, entity: str, state: Vec<u8>) -> (SceneState, Result<(), FfiError>) needs { ExtBackend, FfiOs } {
     let was_engine = st.is_engine
     let was_borrowed = st.live_borrowed
     let temp = st.clone()
@@ -2533,7 +2554,7 @@ priv fn act_setup_temp_scene(move st: SceneState, eval_id: str, entity: str, sta
         .Ok(h) => h,
         .Err(e) => return (st, .Err(e.clone())),
     }
-    let setup_res = try act_run_setup(eval_id, handle, entity, state.view_of())
+    let setup_res = try act_run_setup(eval_id, slot_id, handle, entity, state.view_of())
     let take_res = try scene_take(handle)
     match take_res {
         .Ok(triple) => {
@@ -2630,20 +2651,19 @@ priv fn act_bind_prepare(mut st: SceneState, entity: str, eval_id: str, desc: Ev
     (object_id, setup_state)
 }
 
-priv fn act_bind_eval(mut st: SceneState, entity: str) -> () needs { ExtBackend, FfiOs } fails { FfiError } {
-    let idx = act_require_bound(st, entity)?
+priv fn act_bind_eval(mut st: SceneState, entity: str, eval_id: str, slot_id: str) -> () needs { ExtBackend, FfiOs } fails { FfiError } {
+    let idx = act_resolve_identity(st, entity.clone(), eval_id.clone(), slot_id.clone())?
     let b = st.actors[idx].clone()
     let frame = st.frame_current.to_f32()
     let raw = act_ext_eval_v3(st, b, frame)?
-    st.actors[idx].last_eval = raw.clone()
-    if act_bev2_valid(raw.view_of()) {
-        let decoded = match ba_ext.decode_eval(raw.view_of()) {
-            .Ok(v) => v,
-            .Err(e) => fail act_pt_ext_err(e),
-        }
-        act_pt_apply_actor_bones(mut st, idx, decoded.clone())?
-        act_pt_refresh_parts(mut st, idx, decoded)?
+    let decoded = match ba_ext.decode_eval(raw.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => fail act_pt_ext_err(e),
     }
+    let idx2 = act_resolve_identity(st, entity.clone(), eval_id.clone(), slot_id.clone())?
+    st.actors[idx2].last_eval = raw.clone()
+    act_pt_apply_actor_bones(mut st, idx2, decoded.clone())?
+    act_pt_refresh_parts(mut st, idx2, decoded)?
     st.edited = true
 }
 priv fn act_unbind_inner(mut st: SceneState, entity: str, keep_parts: u32) fails { FfiError } {
@@ -2673,20 +2693,26 @@ priv fn act_unbind_inner(mut st: SceneState, entity: str, keep_parts: u32) fails
 }
 
 pub fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBackend, FfiOs } fails { FfiError } {
-    let indices = Vec.new<u64>()
+    let identities = Vec.new<(str, str, str)>()
     match entity {
         .Some(name) => {
             let idx = act_require_bound(st, name)?
-            indices.push(idx)
+            let b = st.actors[idx].clone()
+            identities.push((b.entity.clone(), b.ext_id.clone(), act_slot_of(b)))
         },
         .None => {
             for i in 0u64..st.actors.len() {
-                indices.push(i)
+                let b = st.actors[i].clone()
+                identities.push((b.entity.clone(), b.ext_id.clone(), act_slot_of(b)))
             }
         },
     }
-    for k in 0u64..indices.len() {
-        let i = indices[k]
+    for k in 0u64..identities.len() {
+        let snap = identities[k].clone()
+        let entity_s = snap.0.clone()
+        let eval_s = snap.1.clone()
+        let slot_s = snap.2.clone()
+        let i = act_resolve_identity(st, entity_s.clone(), eval_s.clone(), slot_s.clone())?
         let old = st.actors[i].state.clone()
         let cur = act_state_get(st, st.actors[i].clone())
         if !bytes_eq(old.view_of(), cur.view_of()) {
@@ -2696,28 +2722,29 @@ pub fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBack
         let b = st.actors[i].clone()
         let frame = st.frame_current.to_f32()
         let raw = act_ext_eval_v3(st, b, frame)?
-        st.actors[i].last_eval = raw.clone()
-        if act_bev2_valid(raw.view_of()) {
-            let decoded = match ba_ext.decode_eval(raw.view_of()) {
-                .Ok(v) => v,
-                .Err(e) => fail act_pt_ext_err(e),
+        let decoded = match ba_ext.decode_eval(raw.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => fail act_pt_ext_err(e),
+        }
+        let i_eval = act_resolve_identity(st, entity_s.clone(), eval_s.clone(), slot_s.clone())?
+        st.actors[i_eval].last_eval = raw.clone()
+        if act_pt_lacks_materials(st, decoded.clone()) {
+            let setup_state = st.actors[i_eval].state.clone()
+            let (moved, setup_res) = act_setup_temp_scene(move st, eval_s.clone(), slot_s.clone(), entity_s.clone(), setup_state)
+            st = moved
+            match setup_res {
+                .Ok(_) => {},
+                .Err(e) => fail e.clone(),
             }
-            if act_pt_lacks_materials(st, decoded.clone()) {
-                let entity_s = st.actors[i].entity.clone()
-                let eval_s = st.actors[i].ext_id.clone()
-                let setup_state = st.actors[i].state.clone()
-                let (moved, setup_res) = act_setup_temp_scene(move st, eval_s, entity_s, setup_state)
-                st = moved
-                match setup_res {
-                    .Ok(_) => {},
-                    .Err(e) => fail e.clone(),
-                }
-            }
-            act_pt_apply_actor_bones(mut st, i, decoded.clone())?
-            act_pt_refresh_parts(mut st, i, decoded)?
+            let i_after = act_resolve_identity(st, entity_s.clone(), eval_s.clone(), slot_s.clone())?
+            act_pt_apply_actor_bones(mut st, i_after, decoded.clone())?
+            act_pt_refresh_parts(mut st, i_after, decoded)?
+        } else {
+            act_pt_apply_actor_bones(mut st, i_eval, decoded.clone())?
+            act_pt_refresh_parts(mut st, i_eval, decoded)?
         }
     }
-    if indices.len() > 0u64 {
+    if identities.len() > 0u64 {
         st.edited = true
     }
 }
@@ -3042,25 +3069,18 @@ priv fn act_has_magic_at(bytes: [u8], magic: str) -> bool {
     true
 }
 
-priv fn act_bev2_valid(bytes: [u8]) -> bool {
-    if bytes.len() < 8u64 { return false }
-    if !act_has_magic_at(bytes, "BEV2") { return false }
-    let version = bytes[4u64].to_u16() | (bytes[5u64].to_u16() << 8u16)
-    if version == 2u16 { return bytes.len() >= 28u64 }
-    if version == 3u16 { return bytes.len() >= 40u64 }
-    false
-}
-
 priv fn act_decode_captured_payload(payload: [u8]) -> (Vec<u8>, Vec<BaafPart>) fails { FfiError } {
     if act_has_magic_at(payload, "BAAF0001") {
         let decoded = decode_baaf0001_canonical(payload)?
-        if !act_bev2_valid(decoded.0.view_of()) {
-            fail err_invalid("BAAF0001 raw eval payload is not valid BEV2")
+        match ba_ext.decode_eval(decoded.0.view_of()) {
+            .Ok(_) => {},
+            .Err(e) => fail act_pt_ext_err(e),
         }
         return decoded
     }
-    if !act_bev2_valid(payload) {
-        fail err_invalid("captured actor eval payload is not valid BEV2")
+    match ba_ext.decode_eval(payload) {
+        .Ok(_) => {},
+        .Err(e) => fail act_pt_ext_err(e),
     }
     (payload.to_vec(), Vec.new<BaafPart>())
 }
@@ -3183,7 +3203,7 @@ pub fn actor_on_state_set(scene: u64, entity: str, slot: str, state: [u8]) needs
     }
     let desc = ExtBackend.describe_evaluator(eval_id.clone())?
     if (desc.flags & ba_ext.BA_EXT_ACTOR_SETUP_ON_STATE) != 0u32 {
-        act_run_setup(eval_id, scene, entity, state)?
+        act_run_setup(eval_id, slot.clone(), scene, entity.clone(), state)?
     }
 }
 
@@ -3307,12 +3327,16 @@ pub fn impl_ba_actor_bind(
         .Ok(pair) => {
             let obj_id = pair.0
             let setup_state = pair.1
+            let slot_s: str = match act_find_actor_idx(st, entity_s.clone()) {
+                .Some(idx) => act_slot_of(st.actors[idx].clone()),
+                .None => eval_s.clone(),
+            }
             scene_put(s_idx, s_bid, move st)
-            let setup_res = try act_run_setup(eval_s.clone(), scene, entity_s.clone(), setup_state.view_of())
+            let setup_res = try act_run_setup(eval_s.clone(), slot_s.clone(), scene, entity_s.clone(), setup_state.view_of())
             match setup_res {
                 .Ok(_) => {
                     let (s_idx2, s_bid2, st2) = scene_take(scene)?
-                    let eval_res = try act_bind_eval(mut st2, entity_s.clone())
+                    let eval_res = try act_bind_eval(mut st2, entity_s.clone(), eval_s.clone(), slot_s.clone())
                     match eval_res {
                         .Ok(_) => {
                             scene_put(s_idx2, s_bid2, move st2)

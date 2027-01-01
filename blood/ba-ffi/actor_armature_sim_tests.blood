@@ -272,6 +272,13 @@ priv fn actor_armature_sim_tests_mock_bump() -> u64 needs { FfiOs } {
     cur + 1u64
 }
 
+priv fn actor_armature_sim_tests_last_eval_decode(bytes: [u8]) -> ba_ext.EvalOutput fails { FfiError } {
+    match ba_ext.decode_eval(bytes) {
+        .Ok(v) => v,
+        .Err(e) => fail err_invalid(ba_ext.NativeExtError.format(e)),
+    }
+}
+
 priv layer actor_armature_sim_tests_extmock: ExtBackend needs { FfiOs } {
     fn discover(root: str) -> Vec<ExtInfo> fails { FfiError } {
         let out = Vec.new<ExtInfo>()
@@ -317,18 +324,31 @@ priv layer actor_armature_sim_tests_extmock: ExtBackend needs { FfiOs } {
     }
     fn actor_eval_v3(ext_id: str, binding: ActorBinding, frame: f32, flags: u32) -> Vec<u8> fails { FfiError } {
         let _ = frame
-        let marker: u8 = if ext_id == "rig.eval" {
-            1u8
-        } else if ext_id == "rig.eval2" {
-            2u8
-        } else {
-            3u8
+        if ext_id == "rig.badbev" {
+            let bad = std.bytes.Bytes.with_capacity(8u64)
+            bad.push_u32_le(0x32564542u32)
+            bad.push_u16_le(3u16)
+            bad.push_u16_le(0u16)
+            return std.bytes.Bytes.into_vec(move bad)
         }
-        let b = std.bytes.Bytes.with_capacity(4u64)
-        b.push_byte(0xA1u8)
-        b.push_byte(marker)
-        b.push_byte((flags & 255u32).to_u8())
-        b.push_byte(binding.state.len().to_u8())
+        let marker: u16 = if ext_id == "rig.eval" {
+            1u16
+        } else if ext_id == "rig.eval2" {
+            2u16
+        } else {
+            3u16
+        }
+        let b = std.bytes.Bytes.with_capacity(40u64)
+        b.push_u32_le(0x32564542u32)
+        b.push_u16_le(3u16)
+        b.push_u16_le(marker)
+        b.push_u64_le(((flags & 65535u32).to_u64() << 32u64) | binding.state.len())
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
         std.bytes.Bytes.into_vec(move b)
     }
     fn actor_apply(ext_id: str, binding: ActorBinding, payload: [u8], flags: u32) -> Vec<u8> fails { FfiError } {
@@ -391,6 +411,17 @@ priv layer actor_armature_sim_tests_extmock: ExtBackend needs { FfiOs } {
                 slot_id: "slotB",
                 default_state: d,
                 flags: 4u32,
+            }
+        }
+        if eval_id == "rig.badbev" {
+            let d = Vec.new<u8>()
+            return EvaluatorDesc {
+                eval_id: eval_id.clone(),
+                ext_id: "bad.ext",
+                ext_version: "1.0",
+                slot_id: "slotBad",
+                default_state: d,
+                flags: 1u32,
             }
         }
         fail err_invalid("evaluator '$eval_id' is not registered")
@@ -1226,8 +1257,11 @@ test "actor bind update parts and part lookup" {
         assert a_slot != a_ext
         assert a_flags == 0x80u32
         assert a_state.len() == 3u64 && a_state[0u64] == 1u8 && a_state[1u64] == 2u8 && a_state[2u64] == 3u8
-        assert a_last.len() == 4u64 && a_last[0u64] == 0xA1u8 && a_last[1u64] == 1u8
-        assert a_last[2u64] == 0x80u8 && a_last[3u64] == 3u8
+        assert a_last.len() == 40u64
+        let a_last_dec = actor_armature_sim_tests_last_eval_decode(a_last.view_of())?
+        assert a_last_dec.flags == 1u16
+        assert a_last_dec.eval_ns == ((0x80u64 << 32u64) | 3u64)
+        assert a_last_dec.meshes.is_empty() && a_last_dec.curves.is_empty() && a_last_dec.bones.is_empty()
         assert obj_count == 1u64 && obj_id == 1u32 && obj_name == "Hero" && obj_kind == BA_OBJ_EMPTY
         let .Some(prop_a) = slot_a_prop else {
             assert false
@@ -1260,8 +1294,10 @@ test "actor bind update parts and part lookup" {
         assert a_slot2 == "slotB" && a_kind2 == "slotB" && a_slot2 != a_ext2
         assert a_flags2 == 4u32
         assert a_state2.len() == 2u64 && a_state2[0u64] == 9u8 && a_state2[1u64] == 10u8
-        assert a_last2.len() == 4u64 && a_last2[0u64] == 0xA1u8 && a_last2[1u64] == 2u8
-        assert a_last2[2u64] == 4u8 && a_last2[3u64] == 2u8
+        assert a_last2.len() == 40u64
+        let a_last2_dec = actor_armature_sim_tests_last_eval_decode(a_last2.view_of())?
+        assert a_last2_dec.flags == 2u16
+        assert a_last2_dec.eval_ns == ((4u64 << 32u64) | 2u64)
         assert obj_count2 == 1u64
         assert stale_key_still && slot_a_still
         let .Some(prop_b) = slot_b_prop else {
@@ -1318,7 +1354,10 @@ test "actor bind update parts and part lookup" {
         }
         assert upd_info.baked == 1u32 && upd_info.current == 0u32
         assert upd_info.first == 1i32 && upd_info.last == 5i32 && upd_info.parts == 2u32 && upd_info.bytes == 88u64
-        assert upd_last.len() == 4u64 && upd_last[0u64] == 0xA1u8 && upd_last[1u64] == 2u8
+        assert upd_last.len() == 40u64
+        let upd_last_dec = actor_armature_sim_tests_last_eval_decode(upd_last.view_of())?
+        assert upd_last_dec.flags == 2u16
+        assert upd_last_dec.eval_ns == ((4u64 << 32u64) | 2u64)
         assert upd_edited
         let .Some(prop) = prop_bytes else {
             assert false
@@ -1342,7 +1381,10 @@ test "actor bind update parts and part lookup" {
         st6.actors[0u64].parts.push(("Body", body_id))
         st6.actors[0u64].parts.push(("Hair", hair_id))
         scene_put(s_idx6, s_bid6, move st6)
-        assert null_last.len() == 4u64 && null_last[0u64] == 0xA1u8 && null_last[1u64] == 2u8
+        assert null_last.len() == 40u64
+        let null_last_dec = actor_armature_sim_tests_last_eval_decode(null_last.view_of())?
+        assert null_last_dec.flags == 2u16
+        assert null_last_dec.eval_ns == ((4u64 << 32u64) | 2u64)
         assert null_edited
         assert body_id == 2u32 && hair_id == 3u32
         let out_len = FfiOs.alloc(8u64)
@@ -1919,6 +1961,51 @@ test "actor apply captured eval rejects non BEV2 and keeps binding" {
         assert after_state.len() == before_state.len() && after_state[0u64] == before_state[0u64]
         assert after_last.len() == before_last.len() && after_last[0u64] == before_last[0u64]
         assert marker_still && !edited_after
+    }
+}
+
+test "actor eval rejects malformed and truncated BEV2 cleanly" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let e = actor_armature_sim_tests_cstr("Hero")
+        defer FfiOs.free(e)
+        let ev = actor_armature_sim_tests_cstr("rig.badbev")
+        defer FfiOs.free(ev)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        let .Err(bind_err) = try impl_ba_actor_bind(handle, e, ev, 0u64, 0u64, out) else {
+            assert false
+            return
+        }
+        assert bind_err.status == .InvalidArgument
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let actors_after = st.actors.len()
+        let objects_after = st.objects.len()
+        scene_put(s_idx, s_bid, move st)
+        assert actors_after == 0u64 && objects_after == 0u64
+        let trunc = std.bytes.Bytes.with_capacity(8u64)
+        trunc.push_u32_le(0x32564542u32)
+        trunc.push_u16_le(3u16)
+        trunc.push_u16_le(0u16)
+        let trunc_bytes = std.bytes.Bytes.into_vec(move trunc)
+        let .Err(_) = ba_ext.decode_eval(trunc_bytes.view_of()) else {
+            assert false
+            return
+        }
+        let bad_magic = trunc_bytes.clone()
+        bad_magic[0u64] = 0u8
+        let .Err(_) = ba_ext.decode_eval(bad_magic.view_of()) else {
+            assert false
+            return
+        }
+        let bad_ver = trunc_bytes.clone()
+        bad_ver[4u64] = 99u8
+        let .Err(_) = ba_ext.decode_eval(bad_ver.view_of()) else {
+            assert false
+            return
+        }
     }
 }
 

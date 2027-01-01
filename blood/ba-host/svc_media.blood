@@ -2974,10 +2974,23 @@ priv fn sm_draco_decode(data: [u8]) -> Result<ba_commands.svc.types.DracoMesh, b
     if cmethod != 1u8 {
         return .Err(ba_commands.jv.err_val_hint("Draco decode: unsupported sequential connectivity method", "Only uncompressed sequential indices are supported."))
     }
-    if num_faces > 4294967295u64 || num_points > 4294967295u64 {
+    if num_faces > 1431655765u64 || num_points > 4294967295u64 {
         return .Err(ba_commands.jv.err_val_hint("Draco decode: mesh is too large", "Pass a smaller mesh."))
     }
-    let indices = Vec.with_capacity<u32>(num_faces * 3u64)
+    let num_indices = num_faces * 3u64
+    let idx_size: u64 = if num_points < 256u64 {
+        1u64
+    } else if num_points < 65536u64 {
+        2u64
+    } else if num_points < 2097152u64 {
+        1u64
+    } else {
+        4u64
+    }
+    if num_indices > (data.len() - pos) / idx_size {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: truncated bitstream", "Pass a complete Draco 2.2 mesh bitstream."))
+    }
+    let indices = Vec.with_capacity<u32>(num_indices)
     let fi = 0u64
     while fi < num_faces {
         let jj = 0u64
@@ -3061,6 +3074,17 @@ priv fn sm_draco_decode(data: [u8]) -> Result<ba_commands.svc.types.DracoMesh, b
             return .Err(ba_commands.jv.err_val_hint("Draco decode: unsupported attribute data type", "Only float32 attributes are supported."))
         }
         let comps = attr.components.to_u64()
+        let supported = (attr.att_type == 0u8 && comps == 3u64)
+            || (attr.att_type == 1u8 && comps == 3u64)
+            || (attr.att_type == 3u8 && comps == 2u64)
+            || (attr.att_type == 2u8 && (comps == 4u64 || comps == 3u64))
+        if !supported {
+            return .Err(ba_commands.jv.err_val_hint("Draco decode: unsupported attribute layout", "Pass a Draco mesh with supported attribute components."))
+        }
+        let elem_bytes = comps * 4u64
+        if num_points > (data.len() - pos) / elem_bytes {
+            return .Err(ba_commands.jv.err_val_hint("Draco decode: truncated bitstream", "Pass a complete Draco 2.2 mesh bitstream."))
+        }
         let total_values = num_points * comps
         let vals = Vec.with_capacity<f32>(total_values)
         let k = 0u64

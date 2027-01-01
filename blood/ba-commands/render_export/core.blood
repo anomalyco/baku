@@ -264,7 +264,8 @@ priv fn export_scene_impl(
         .Ok(c) => c,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
-    let plan = match ba_commands.render_export.linked.Plan.capture(e, vols.view_of()) {
+    let plan = match ba_commands.render_export.linked.Plan.capture_mode(
+        e, vols.view_of(), root_opt.clone(), is_home) {
         .Ok(p) => p,
         .Err(err) => return .Err(err),
     }
@@ -314,7 +315,8 @@ priv fn export_scene_impl(
             if auto_sim {
                 match ba_commands.render_export.fluids.discover_local(e, frames) {
                     .Ok(.Some(local)) => {
-                        match ba_commands.render_export.fluids.pack_sim_bundle(sealed.view_of(), local, frames) {
+                        let sim_root: Option<str> = if is_home { .None } else { root_opt.clone() }
+                        match ba_commands.render_export.fluids.pack_sim_bundle_with_root(sealed.view_of(), local, frames, sim_root) {
                             .Ok(packed) => {
                                 sim_bytes = if packed.len() > sealed_len { packed.len() - sealed_len } else { 0u64 }
                                 packed
@@ -421,14 +423,23 @@ pub fn preflight_home(
     .Ok(warnings)
 }
 
+pub fn collect_mode(
+    engine: ba_commands.dom.NativeEngine,
+    volumes: [str],
+    root_opt: Option<str>,
+    is_home: bool,
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    match inspect_engine(engine, .Remote, root_opt, is_home, volumes) {
+        .Ok(c) => .Ok(c),
+        .Err(qe) => .Err(qual_to_export(qe)),
+    }
+}
+
 pub fn collect_home(
     engine: ba_commands.dom.NativeEngine,
     volumes: [str],
 ) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
-    match inspect_engine(engine, .Remote, .None, true, volumes) {
-        .Ok(c) => .Ok(c),
-        .Err(qe) => .Err(qual_to_export(qe)),
-    }
+    collect_mode(engine, volumes, .None, true)
 }
 
 pub fn seal(
@@ -717,7 +728,7 @@ priv fn resolve_export_mode(
                 if !narrow_root(env_root) {
                     return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("BAKU_FARM_ASSET_ROOT '${env_root}' is not a narrow absolute root"))
                 }
-                .Ok((.Some(env_root.clone()), false))
+                .Ok((.Some(env_root.clone()), true))
             }
             .None => .Ok((.None, true)),
         },
@@ -937,12 +948,14 @@ priv fn inspect_linked_library_images(
         let resolved: str = pair.0
         let canon: str = pair.1
         let key_src: str = if canon.len() > 0u64 { canon.clone() } else { resolved.clone() }
-        let key: str = ba_commands.path.normalize(key_src)
+        let key: str = ba_commands.path.normalize(key_src.clone())
         if collected.visited_libraries.contains(key.clone()) {
             continue
         }
         collected.visited_libraries.insert(key, true)
-        let bytes: Vec<u8> = match ba_commands.path.read_bytes(resolved.clone()) {
+        let checked_path: str = recheck_asset_for_read(
+            "library", resolved.clone(), key_src, ctx)?
+        let bytes: Vec<u8> = match ba_commands.path.read_bytes(checked_path.clone()) {
             .Ok(b) => b,
             .Err(_) => return .Err(QualError.new(MISSING_DATA).with_detail("library '${resolved}': unreadable file")),
         }
@@ -1135,6 +1148,39 @@ priv fn home_check_asset(owner: str, raw: str, resolved: str) -> Result<str, Qua
     }
 }
 
+priv fn rooted_check_asset(
+    owner: str,
+    raw: str,
+    resolved: str,
+    root: str,
+) -> Result<str, QualError> needs { std.sys.Fs, std.sys.Env } {
+    match ba_commands.render_export.policy.check_rooted_asset(resolved.clone(), root, true) {
+        .Ok(canon) => .Ok(canon),
+        .Err(err) => {
+            let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())
+            if err.code == ba_commands.render_export.policy.MISSING_DATA {
+                return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: missing asset '${raw}' (${detail})"))
+            }
+            .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: denied asset '${raw}' (${detail})"))
+        }
+    }
+}
+
+priv fn recheck_asset_for_read(
+    owner: str,
+    raw: str,
+    path: str,
+    ctx: InspectCtx,
+) -> Result<str, QualError> needs { std.sys.Fs, std.sys.Env } {
+    if ctx.is_home {
+        return home_check_asset(owner, raw, path)
+    }
+    match ctx.root_opt {
+        .Some(root) => rooted_check_asset(owner, raw, path, root),
+        .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
+    }
+}
+
 priv fn record_asset(
     owner: str,
     raw: str,
@@ -1177,13 +1223,24 @@ priv fn record_asset(
                 .Ok(p) => p,
                 .Err(err) => return .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
             }
+            let canonical: str = rooted_check_asset(owner, raw, resolved.clone(), root)?
             let resolved_n: str = ba_commands.path.normalize(resolved)
+            let canonical_n: str = ba_commands.path.normalize(canonical)
             let first_new: bool = !collected.assets.contains(resolved_n)
             collected.insert_asset_raw(resolved_n.clone())
+            collected.insert_asset_raw(canonical_n.clone())
             if first_new {
                 collected.asset_count = std.u64.saturating_add(collected.asset_count, 1u64)
             }
-            .Ok((resolved_n, .None))
+            collected.refs.push(ba_commands.render_export.linked.ExternalRef {
+                raw: raw.clone(),
+                resolved: resolved_n.clone(),
+                canonical: canonical_n.clone(),
+                owner_base: base.clone(),
+                owner_library: owner_lib.clone(),
+                is_library: is_library,
+            })
+            .Ok((resolved_n, .Some(canonical_n)))
         }
         .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
     }
@@ -1206,7 +1263,10 @@ priv fn check_unsupported_path(
     match ctx.root_opt {
         .Some(root) => {
             match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
-                .Ok(_) => .Ok(()),
+                .Ok(p) => {
+                    let _ = rooted_check_asset(owner, raw, p, root)?
+                    .Ok(())
+                },
                 .Err(err) => .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
             }
         }
@@ -1236,7 +1296,10 @@ priv fn resolve_one_path(
         match ctx.root_opt {
             .Some(root) => {
                 match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
-                    .Ok(p) => .Ok((p, .None)),
+                    .Ok(p) => {
+                        let canonical: str = rooted_check_asset("library", raw, p.clone(), root)?
+                        .Ok((p, .Some(canonical)))
+                    },
                     .Err(err) => .Err(QualError.new(err).with_detail("library: asset '${raw}' is outside asset root '${root}'")),
                 }
             }

@@ -484,13 +484,10 @@ priv fn farm_active_permit(ctx: ba_commands.state.CommandContext) -> str {
     }
 }
 
-priv fn resolve_asset_root_opt(asset_root: Option<str>) -> Option<str> needs { std.sys.Env } {
+priv fn resolve_asset_root_opt(asset_root: Option<str>) -> Option<str> {
     match asset_root {
         .Some(r) => if r.len() > 0u64 { .Some(r.clone()) } else { .None },
-        .None => match std.sys.Env.var("BAKU_FARM_ASSET_ROOT") {
-            .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
-            .None => .None,
-        },
+        .None => .None,
     }
 }
 
@@ -557,10 +554,10 @@ priv fn ensure_worker_ready(
         let svc_roster = match rr {
             .Ok(v) => v,
             .Err(e) => {
-                if queued {
-                    let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
-                }
                 if std.text.contains(e.message.clone(), "farm roster refused: session_not_granted") {
+                    if queued {
+                        let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+                    }
                     let det = ba_commands.jv.obj()
                     ba_commands.jv.set(mut det, "reason", ba_commands.jv.str_v("session_not_granted"))
                     let avail: Vec<str> = Vec.new<str>()
@@ -571,6 +568,15 @@ priv fn ensure_worker_ready(
                         "Check ba status and the session grant; use an unambiguous worker ID.",
                     )
                     return .Err(err.with_details(det))
+                }
+                let er: str = error_reason(e.clone())
+                if !no_wait && error_is_broker_unreachable(e.clone(), er) {
+                    ctx.emit_progress("waiting_for_worker", 0u64, 0u64, "waiting for farm worker")
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
+                    continue
+                }
+                if queued {
+                    let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
                 }
                 return .Err(e)
             },
@@ -600,7 +606,7 @@ priv fn ensure_worker_ready(
                 if detail_worker.len() > 0u64 {
                     worker_id = detail_worker.clone()
                 }
-                let retryable: bool = reason == "worker_busy" || reason == "worker_offline" || reason == "worker_unavailable" || reason == "local_priority" || reason == "warming" || reason == "broker_busy"
+                let retryable: bool = is_retryable_worker_reason(reason.clone())
                 if no_wait || !retryable {
                     if queued {
                         let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
@@ -612,13 +618,107 @@ priv fn ensure_worker_ready(
                     .Ok(.None) => (),
                     .Err(_) => (),
                 }
-                if queued {
-                    ctx.emit_progress("waiting_for_worker", 0u64, 0u64, "waiting for farm worker")
-                }
+                ctx.emit_progress("waiting_for_worker", 0u64, 0u64, "waiting for farm worker")
                 std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
             },
         }
     }
+}
+
+priv fn error_reason(e: ba_protocol.CommandError) -> str {
+    match e.details.clone() {
+        .Some(d) => ba_commands.jv.str_or(d, "reason", ""),
+        .None => "",
+    }
+}
+
+priv fn is_retryable_worker_reason(reason: str) -> bool {
+    reason == "worker_busy"
+        || reason == "local_priority"
+        || reason == "warming"
+        || reason == "broker_busy"
+        || reason == "worker_offline"
+        || reason == "broker_offline"
+        || reason == "daemon_restarting"
+}
+
+
+priv fn is_transient_worker_state(state: str) -> bool {
+    state == "rendering"
+        || state == "staging"
+        || state == "reserved"
+        || state == "yielded"
+        || state == "warming"
+        || state == "calibrating"
+        || state == "reconnecting"
+}
+
+priv fn pinned_worker_is_transient(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    worker_id: str,
+) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    if worker_id.len() == 0u64 { return false }
+    match ba_commands.svc.host.FarmSvc.roster(root, session, scope, .None) {
+        .Err(e) => error_is_broker_unreachable(e.clone(), error_reason(e)),
+        .Ok(svc_roster) => {
+            let roster = ba_commands.farm_abi.Roster.from_svc(svc_roster)
+            for w in roster.workers {
+                if w.id == worker_id {
+                    return is_transient_worker_state(w.state.clone())
+                }
+            }
+            for o in roster.offline {
+                if o.id == worker_id {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn should_retry_pinned_run(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    resolved_worker: Option<str>,
+    selector: Option<str>,
+    reason: str,
+) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    if is_retryable_worker_reason(reason.clone()) { return true }
+    if reason == "worker_unavailable" || reason == "no_compatible_worker" {
+        let wid = match resolved_worker {
+            .Some(w) => w,
+            .None => match selector { .Some(s) => s, .None => "".clone() },
+        }
+        return pinned_worker_is_transient(root, session, scope, wid)
+    }
+    false
+}
+
+priv fn is_pre_dispatch_fallback_reason(reason: str) -> bool {
+    reason == "no_compatible_worker"
+        || reason == "broker_absent"
+        || reason == "not_configured"
+        || reason == "no_workers"
+        || reason == "session_not_granted"
+        || reason == "farm_disabled"
+}
+
+priv fn error_is_broker_unreachable(e: ba_protocol.CommandError, reason: str) -> bool {
+    reason == "broker_offline"
+        || reason == "broker_absent"
+        || reason == "broker_unavailable"
+        || reason == "daemon_restarting"
+        || reason == "broker_busy"
+        || std.text.contains(e.message.clone(), "connecting to the farm broker")
+        || std.text.contains(e.message.clone(), "No such file")
+        || std.text.contains(e.message.clone(), "errno 2")
+        || std.text.contains(e.message.clone(), "Connection refused")
+        || std.text.contains(e.message.clone(), "end of stream")
+        || std.text.contains(e.message.clone(), "broker closed")
 }
 
 /// Render one indivisible farm unit and return its encoded frame bytes and metadata.
@@ -642,6 +742,13 @@ pub fn render_farm_unit(
     let seq = ctx.next_temp_seq()
     let unit_dir = ba_commands.path.join3(scratch, "farm-unit", ba_commands.jv.fmt_u64_pad(seq, 8u64))
     ensure_dir(unit_dir)?
+    let unit_passes: Vec<str> = ba_commands.render.abi.scene_exr_passes_override(ctx.engine)
+    if unit_passes.len() == 0u64 {
+        match ctx.engine.active_scene_data() {
+            .Ok(sc) => if sc.render.passes.len() > 0u64 { unit_passes = sc.render.passes.clone() },
+            .Err(_) => (),
+        }
+    }
     let ov = ba_commands.render.abi.RenderOverrides {
         preset: "",
         engine: "CYCLES",
@@ -657,7 +764,7 @@ pub fn render_farm_unit(
         film_transparent: .None,
         denoise: .None,
         denoiser: .None,
-        passes: Vec.new<str>(),
+        passes: unit_passes.clone(),
         border: .None,
         crop_to_border: false,
         bloom: .None,
@@ -719,6 +826,11 @@ pub fn run_farm_sequence(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
+    let pinned_remote: bool = match spec.worker.clone() {
+        .Some(w) => !ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
+    let unpinned_fallback_ok: bool = !pinned_remote && !forbid_local && !skip_home
     let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
@@ -761,44 +873,104 @@ pub fn run_farm_sequence(
     }
     let resume_key = farm_resume_key(exp.bytes.view_of(), spec.recipe, fmt)
     let requested_frames: Vec<i32> = spec.frames.clone()
-    let committed = read_resume_frames_valid(out_dir.clone(), resume_key, fmt, dims)
-    let missing = Vec.new<i32>()
-    let rfi: u64 = 0u64
-    while rfi < requested_frames.len() {
-        let rf = requested_frames[rfi]
-        if !frame_hash_match(committed.clone(), rf) { missing.push(rf) }
-        rfi = rfi + 1u64
-    }
-    let run_spec = spec.clone()
-    run_spec.frames = missing.clone()
-    match resolved_worker.clone() {
-        .Some(w) => run_spec.worker = .Some(w),
-        .None => {},
-    }
     ensure_dir(out_dir.clone())?
     let started = std.sys.Clock.now()
     let fg: Option<u64> = if foreground_eligible(spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, run_spec, exp.bytes.view_of(), .Some(exp.scene_label), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
-        if tag == 0u8 {
-            match render_farm_unit(mut ctx, recipe, unit, fmt, .None) {
-                .Ok(pair) => .Ok(pair.0),
-                .Err(e) => .Err(e),
-            }
-        } else {
-            let _ = elapsed
-            match commit_farm_verified(out_dir.clone(), unit, bytes, fmt, dims, resume_key) {
-                .Ok(_) => .Ok(Vec.new<u8>()),
-                .Err(e) => .Err(e),
-            }
-        }
-    }})
-    let outcome = match run {
-        .Ok(v) => v,
-        .Err(e) => {
+    let outcome_opt: Option<ba_commands.svc.types.FarmRunOutcome> = .None
+    let loop_done = false
+    while !loop_done {
+        if ctx.is_cancelled() {
             release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
-            return .Err(e)
-        },
+            return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
+        }
+        let committed = read_resume_frames_valid(out_dir.clone(), resume_key, fmt, dims)
+        let missing = Vec.new<i32>()
+        let rfi: u64 = 0u64
+        while rfi < requested_frames.len() {
+            let rf = requested_frames[rfi]
+            if !frame_hash_match(committed.clone(), rf) { missing.push(rf) }
+            rfi = rfi + 1u64
+        }
+        if missing.len() == 0u64 {
+            let synth = ba_commands.svc.types.FarmRunOutcome {
+                worker: "",
+                rendered_here: false,
+                device: .Some(ba_commands.farm_abi.device_backend(spec.recipe.device)),
+                render_ms: 0.0f64,
+                frames: Vec.new<i32>(),
+                warnings: Vec.new<str>(),
+                images: Vec.new<(i32, Vec<u8>)>(),
+                published_acked: true,
+                publish_refusal: .None,
+                pending_pub: .None,
+            }
+            outcome_opt = .Some(synth)
+            loop_done = true
+            continue
+        }
+        let run_spec = spec.clone()
+        run_spec.frames = missing.clone()
+        match resolved_worker.clone() {
+            .Some(w) => run_spec.worker = .Some(w),
+            .None => {},
+        }
+        let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root.clone(), session.clone(), scope, permit.clone(), skip_home, waiter, run_spec, exp.bytes.view_of(), .Some(exp.scene_label.clone()), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
+            if tag == 0u8 {
+                match render_farm_unit(mut ctx, recipe, unit, fmt, .None) {
+                    .Ok(pair) => .Ok(pair.0),
+                    .Err(e) => .Err(e),
+                }
+            } else {
+                let _ = elapsed
+                match commit_farm_verified(out_dir.clone(), unit, bytes, fmt, dims, resume_key) {
+                    .Ok(_) => .Ok(Vec.new<u8>()),
+                    .Err(e) => .Err(e),
+                }
+            }
+        }})
+        match run {
+            .Ok(v) => {
+                release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+                outcome_opt = .Some(v)
+                loop_done = true
+            },
+            .Err(e) => {
+                release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+                release_ticket = .None
+                waiter = .None
+                if ctx.is_cancelled() {
+                    return .Err(e)
+                }
+                let reason: str = error_reason(e.clone())
+                if unpinned_fallback_ok && (is_pre_dispatch_fallback_reason(reason.clone()) || std.text.contains(e.message.clone(), "farm broker could not render remotely:")) {
+                    return .Ok(.None)
+                }
+                if pinned_remote && !no_wait && e.code != ba_protocol.ErrorCode.JobCancelled && should_retry_pinned_run(root.clone(), session.clone(), scope, resolved_worker.clone(), spec.worker.clone(), reason.clone()) {
+                    match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+                        .Ok(t) => {
+                            match t {
+                                .Some(tv) => {
+                                    resolved_worker = .Some(tv.0.clone())
+                                    if tv.2 {
+                                        waiter = .Some(tv.1)
+                                        release_ticket = .Some((tv.0.clone(), tv.1))
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .Err(we) => return .Err(we),
+                    }
+                    continue
+                }
+                return .Err(e)
+            },
+        }
+    }
+    let outcome = match outcome_opt {
+        .Some(o) => o,
+        .None => return .Err(ba_commands.jv.err_state("Farm render produced no outcome")),
     }
     release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let pending = outcome.pending_pub
@@ -810,19 +982,23 @@ pub fn run_farm_sequence(
             return .Err(e)
         },
     }
+    let device = farm_device_of(outcome.clone(), spec.clone())
     let rendered_images = outcome.images.len()
     let requested_count = requested_frames.len()
-    if rendered_images == 0u64 && requested_count > 0u64 {
-        let _ = ack_farm_publish(root, session, pending, already_acked, false)
-        return .Err(ba_commands.jv.err_state("Farm broker returned no verified frame image bytes"))
-    }
-    let device = farm_device_of(outcome.clone(), spec.clone())
-    match stage_sequence_frames(mut ctx, root.clone(), out_dir.clone(), outcome.images, dims, fmt) {
-        .Ok(_) => {},
-        .Err(e) => {
+    if rendered_images > 0u64 {
+        match stage_sequence_frames(mut ctx, root.clone(), out_dir.clone(), outcome.images, dims, fmt) {
+            .Ok(_) => {},
+            .Err(e) => {
+                let _ = ack_farm_publish(root, session, pending, already_acked, false)
+                return .Err(e)
+            },
+        }
+    } else {
+        let valid_now = read_resume_frames_valid(out_dir.clone(), resume_key, fmt, dims)
+        if requested_count > 0u64 && valid_now.len() < requested_count {
             let _ = ack_farm_publish(root, session, pending, already_acked, false)
-            return .Err(e)
-        },
+            return .Err(ba_commands.jv.err_state("Farm broker returned no verified frame image bytes"))
+        }
     }
     ack_farm_publish(root, session, pending, already_acked, true)?
     clear_resume_sidecar(out_dir.clone())
@@ -954,31 +1130,75 @@ pub fn run_farm_frame(
             return .Ok(.None)
         },
     }
-    let run_spec = spec.clone()
-    match resolved_worker.clone() {
-        .Some(w) => run_spec.worker = .Some(w),
-        .None => {},
-    }
     let started = std.sys.Clock.now()
-    let fg: Option<u64> = if foreground_eligible(run_spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
+    let fg: Option<u64> = if foreground_eligible(spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, run_spec, exp.bytes.view_of(), .Some(exp.scene_label), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
-        if tag == 0u8 {
-            match render_farm_unit(mut ctx, recipe, unit, fmt, .None) {
-                .Ok(pair) => .Ok(pair.0),
-                .Err(e) => .Err(e),
-            }
-        } else {
-            let _ = (bytes, elapsed)
-            .Ok(Vec.new<u8>())
-        }
-    }})
-    let outcome = match run {
-        .Ok(v) => v,
-        .Err(e) => {
+    let pinned_remote: bool = match spec.worker.clone() {
+        .Some(w) => !ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
+    let outcome_opt: Option<ba_commands.svc.types.FarmRunOutcome> = .None
+    let loop_done = false
+    while !loop_done {
+        if ctx.is_cancelled() {
             release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
-            return .Err(e)
-        },
+            return .Err(ba_commands.jv.err_cancelled("render.frame cancelled"))
+        }
+        let run_spec = spec.clone()
+        match resolved_worker.clone() {
+            .Some(w) => run_spec.worker = .Some(w),
+            .None => {},
+        }
+        let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root.clone(), session.clone(), scope, permit.clone(), skip_home, waiter, run_spec, exp.bytes.view_of(), .Some(exp.scene_label.clone()), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
+            if tag == 0u8 {
+                match render_farm_unit(mut ctx, recipe, unit, fmt, .None) {
+                    .Ok(pair) => .Ok(pair.0),
+                    .Err(e) => .Err(e),
+                }
+            } else {
+                let _ = (bytes, elapsed)
+                .Ok(Vec.new<u8>())
+            }
+        }})
+        match run {
+            .Ok(v) => {
+                release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+                outcome_opt = .Some(v)
+                loop_done = true
+            },
+            .Err(e) => {
+                release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+                release_ticket = .None
+                waiter = .None
+                if ctx.is_cancelled() {
+                    return .Err(e)
+                }
+                let reason: str = error_reason(e.clone())
+                if pinned_remote && !no_wait && e.code != ba_protocol.ErrorCode.JobCancelled && should_retry_pinned_run(root.clone(), session.clone(), scope, resolved_worker.clone(), spec.worker.clone(), reason.clone()) {
+                    match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+                        .Ok(t) => {
+                            match t {
+                                .Some(tv) => {
+                                    resolved_worker = .Some(tv.0.clone())
+                                    if tv.2 {
+                                        waiter = .Some(tv.1)
+                                        release_ticket = .Some((tv.0.clone(), tv.1))
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .Err(we) => return .Err(we),
+                    }
+                    continue
+                }
+                return .Err(e)
+            },
+        }
+    }
+    let outcome = match outcome_opt {
+        .Some(o) => o,
+        .None => return .Err(ba_commands.jv.err_state("Farm render produced no outcome")),
     }
     release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let result = finalize_still_outcome(mut ctx, root, session, spec, outcome, out_path, dims, fmt, started)?

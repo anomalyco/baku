@@ -504,8 +504,14 @@ pub const LINUX_UDP_NAT_GUARD_C: str = r##"#define _GNU_SOURCE
 
 static uint16_t g_allowed_ports[64];
 static size_t g_allowed_count = 0;
+static uint16_t g_home_port = 0;
+static uint16_t g_advertise_port = 0;
 
 __attribute__((constructor)) static void init_nat_guard(void) {
+    const char *hp = getenv("BA_CHAOS_HOME_UDP_PORT");
+    const char *ap = getenv("BA_CHAOS_ADVERTISE_UDP_PORT");
+    if (hp) g_home_port = (uint16_t)strtol(hp, NULL, 10);
+    if (ap) g_advertise_port = (uint16_t)strtol(ap, NULL, 10);
     const char *env = getenv("BA_CHAOS_PROXY_UPSTREAM_PORTS");
     if (!env || !*env) return;
     char buf[1024];
@@ -568,6 +574,20 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
         return (ssize_t)iov_total(msg);
     }
     return real_sendmsg(fd, msg, flags);
+}
+
+int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
+    static int (*real_getsockname)(int, struct sockaddr *, socklen_t *) = NULL;
+    if (!real_getsockname) real_getsockname = dlsym(RTLD_NEXT, "getsockname");
+    int rc = real_getsockname(fd, addr, addrlen);
+    if (rc == 0 && g_advertise_port != 0 && addr && addrlen && *addrlen >= (socklen_t)sizeof(struct sockaddr_in)
+        && addr->sa_family == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)addr;
+        if (ntohs(sin->sin_port) == g_home_port) {
+            sin->sin_port = htons(g_advertise_port);
+        }
+    }
+    return rc;
 }
 
 int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {

@@ -4328,7 +4328,7 @@ priv fn rpc_remote_run_exec(
     }
     let input_vals = Vec.new<std.json.Value>()
     for raw in opts.inputs.clone() {
-        input_vals.push(.Str { value: rpc_abs_path(cwd.clone(), raw) })
+        input_vals.push(.Str { value: rpc_abs_path(work_cwd.clone(), raw) })
     }
     let inputs_buf = std.buf.new<std.json.Value>()
     for iv in input_vals {

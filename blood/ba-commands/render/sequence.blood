@@ -807,6 +807,10 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
             .None => (),
         }
     }
+    let seq_passes: Vec<str> = ba_commands.render.abi.parse_passes(params.clone(), fmt.as_str())?
+    if !seq_passes.is_empty() {
+        ba_commands.render.abi.set_scene_exr_passes_override(mut ctx.engine, seq_passes.view_of())?
+    }
     let width_param: i32 = match ba_commands.jv.opt_i32(params, "width")? {
         .Some(v) => v,
         .None => 0i32,
@@ -907,34 +911,53 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
         .Some(w) => !ba_commands.farm_abi.is_home(w),
         .None => false,
     }
+    let farm_ineligibility: Option<std.json.Value> = .None
+    let local_fallback_warning: str = ""
     if !home_worker && (farm_choice.0 || explicit_farm || explicit_remote || cloud_only || permit_present) {
-        let asset_root_param: Option<str> = ba_commands.jv.text_opt(params, "asset_root")?
-        let asset_root: Option<str> = match asset_root_param {
-            .Some(r) => if r.len() > 0u64 { .Some(r.clone()) } else { .None },
-            .None => match std.sys.Env.var("BAKU_FARM_ASSET_ROOT") {
-                .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
+        let unpinned_auto: bool = !explicit_remote && !cloud_only
+        let skip_reason: str = ""
+        if unpinned_auto && frames.len() < 2u64 {
+            skip_reason = "single_frame".clone()
+        } else if unpinned_auto && dims.0.to_u64() * dims.1.to_u64() < 16384u64 {
+            skip_reason = "small".clone()
+        }
+        if skip_reason.len() > 0u64 {
+            match ctx.state.farm_runtime_root.clone() {
+                .Some(r) => if r.len() > 0u64 {
+                    ba_commands.svc.host.FarmSvc.local_only(r, ctx.state.session_id.clone(), skip_reason.clone())
+                },
+                .None => (),
+            }
+            let obj = ba_commands.jv.obj()
+            ba_commands.jv.set(mut obj, "reason", ba_commands.jv.str_v(skip_reason.clone()))
+            farm_ineligibility = .Some(obj)
+            local_fallback_warning = ba_commands.render_plan.skip_warning(skip_reason.clone())
+        } else {
+            let asset_root_param: Option<str> = ba_commands.jv.text_opt(params, "asset_root")?
+            let asset_root: Option<str> = match asset_root_param {
+                .Some(r) => if r.len() > 0u64 { .Some(r.clone()) } else { .None },
                 .None => .None,
-            },
-        }
-        let no_wait: bool = ba_commands.jv.flag(params, "no_wait", false)?
-        let explicit = explicit_farm || explicit_remote || cloud_only
-        let farm_dev: ba_farm.Device = local_device_for_preflight(ctx, requested_device.clone(), engine_name.clone())?
-        let spec: ba_farm.RunSpec = build_run_spec(mut ctx, params, farm_dev, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), chunk_samples, frames.view_of(), chunk_size.to_u32())?
-        match cam_override_early.clone() {
-            .Some(cam) => {
-                if !cam.is_empty() {
-                    apply_scene_camera(mut ctx.engine, cam.clone())?
-                }
-            },
-            .None => ()
-        }
-        match ba_commands.render.farm.run_farm_sequence(mut ctx, spec, out_dir, fmt, asset_root, no_wait, explicit)? {
-            .Some(v) => return .Ok(v),
-            .None => {
-                if explicit {
-                    return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
-                }
-            },
+            }
+            let no_wait: bool = ba_commands.jv.flag(params, "no_wait", false)?
+            let explicit = explicit_farm || explicit_remote || cloud_only
+            let farm_dev: ba_farm.Device = local_device_for_preflight(ctx, requested_device.clone(), engine_name.clone())?
+            let spec: ba_farm.RunSpec = build_run_spec(mut ctx, params, farm_dev, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), chunk_samples, frames.view_of(), chunk_size.to_u32())?
+            match cam_override_early.clone() {
+                .Some(cam) => {
+                    if !cam.is_empty() {
+                        apply_scene_camera(mut ctx.engine, cam.clone())?
+                    }
+                },
+                .None => ()
+            }
+            match ba_commands.render.farm.run_farm_sequence(mut ctx, spec, out_dir, fmt, asset_root, no_wait, explicit)? {
+                .Some(v) => return .Ok(v),
+                .None => {
+                    if explicit {
+                        return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
+                    }
+                },
+            }
         }
     }
     ensure_dir(out_dir)?
@@ -1187,6 +1210,9 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     ba_commands.jv.set(mut result, "first_render_in_session", ba_commands.jv.bool_v(first_render_in_session))
     ba_commands.jv.set(mut result, "elapsed_ms", ba_commands.jv.f64_v(elapsed_ms))
     ba_commands.jv.set(mut result, "video_path", video_val)
+    if local_fallback_warning.len() > 0u64 {
+        warnings.push(local_fallback_warning.clone())
+    }
     let wv = warnings.view_of()
     ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(wv))
     let reuse: std.json.Value = ba_commands.jv.obj()
@@ -1205,6 +1231,10 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     ba_commands.jv.set(mut result, "frame_reuse", reuse)
     if is_exr(fmt) {
         ba_commands.jv.set(mut result, "file_format", ba_commands.jv.str_v(fmt.as_str()))
+    }
+    match farm_ineligibility.clone() {
+        .Some(v) => ba_commands.jv.set(mut result, "farm_ineligibility", move v),
+        .None => (),
     }
     if store_active {
         let rep = ba_commands.jv.obj()

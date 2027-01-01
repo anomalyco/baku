@@ -1085,7 +1085,7 @@ priv fn dfc_action_data(blend: ba_blend.Blend, raw: ba_blend.Value, act: ba_blen
     out.idprops = ip.props
     let si = 0u64
     while si < act.slots.len() {
-        let slot = act.slots[si].clone()
+        let slot = act.slots[si]
         let sd = ba_commands.dom.ActionSlotData.new(slot.handle, slot.name.clone())
         sd.target_id_type = dfc_idcode_from_short(slot.idtype)
         out.slots.push(sd)
@@ -1093,21 +1093,21 @@ priv fn dfc_action_data(blend: ba_blend.Blend, raw: ba_blend.Value, act: ba_blen
     }
     let fi = 0u64
     while fi < act.fcurves.len() {
-        out.fcurves.push(dfc_fcurve_data(act.fcurves[fi].clone(), 1i32, mut doc))
+        out.fcurves.push(dfc_fcurve_data(act.fcurves[fi], 1i32, mut doc))
         fi = fi + 1u64
     }
     let li = 0u64
     while li < act.layers.len() {
-        let layer = act.layers[li].clone()
+        let layer = act.layers[li]
         let sti = 0u64
         while sti < layer.strips.len() {
-            let strip = layer.strips[sti].clone()
+            let strip = layer.strips[sti]
             let bi = 0u64
             while bi < strip.channelbags.len() {
-                let bag = strip.channelbags[bi].clone()
+                let bag = strip.channelbags[bi]
                 let fci = 0u64
                 while fci < bag.fcurves.len() {
-                    out.fcurves.push(dfc_fcurve_data(bag.fcurves[fci].clone(), bag.slot_handle, mut doc))
+                    out.fcurves.push(dfc_fcurve_data(bag.fcurves[fci], bag.slot_handle, mut doc))
                     fci = fci + 1u64
                 }
                 bi = bi + 1u64
@@ -1390,7 +1390,7 @@ priv fn dfc_constraints_of(blend: ba_blend.Blend, owner: ba_blend.Value, mut doc
         .Ok(cs) => {
             let i = 0u64
             while i < cs.len() {
-                out.push(dfc_constraint_data(blend, cs[i].clone(), mut doc))
+                out.push(dfc_constraint_data(blend, cs[i], mut doc))
                 i = i + 1u64
             }
         }
@@ -1411,7 +1411,7 @@ priv fn dfc_pose_bone_data(blend: ba_blend.Blend, ch: ba_blend.PoseChannel, mut 
     out.matrix = dfc_identity16()
     let ci = 0u64
     while ci < ch.constraints.len() {
-        out.constraints.push(dfc_constraint_data(blend, ch.constraints[ci].clone(), mut doc))
+        out.constraints.push(dfc_constraint_data(blend, ch.constraints[ci], mut doc))
         ci = ci + 1u64
     }
     return out
@@ -1425,7 +1425,7 @@ priv fn dfc_pose_bones_of(blend: ba_blend.Blend, raw_object: ba_blend.Value, mut
                 .Some(pose) => {
                     let i = 0u64
                     while i < pose.channels.len() {
-                        out.push(dfc_pose_bone_data(blend, pose.channels[i].clone(), mut doc))
+                        out.push(dfc_pose_bone_data(blend, pose.channels[i], mut doc))
                         i = i + 1u64
                     }
                 }
@@ -1441,7 +1441,7 @@ priv fn dfc_armature_data(blend: ba_blend.Blend, raw: ba_blend.Value, arm: ba_bl
     let out = ba_commands.dom.ArmatureData.new(arm.old, arm.name.clone())
     let ci = 0u64
     while ci < arm.bones.len() {
-        let b = arm.bones[ci].clone()
+        let b = arm.bones[ci]
         let bd = ba_commands.dom.BoneData.new(b.name.clone(), b.arm_head, b.arm_tail)
         match b.parent {
             .Some(pi) => {
@@ -1488,7 +1488,7 @@ priv fn dfc_armature_data(blend: ba_blend.Blend, raw: ba_blend.Value, arm: ba_bl
 // Meshes
 // ---------------------------------------------------------------------------
 
-priv fn dfc_flatten_vec2(vals: Vec<[f32; 2]>) -> Vec<f32> {
+priv fn dfc_flatten_vec2(vals: [[f32; 2]]) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(vals.len() * 2u64)
     let i = 0u64
     while i < vals.len() {
@@ -1499,7 +1499,7 @@ priv fn dfc_flatten_vec2(vals: Vec<[f32; 2]>) -> Vec<f32> {
     return out
 }
 
-priv fn dfc_flatten_vec3(vals: Vec<[f32; 3]>) -> Vec<f32> {
+priv fn dfc_flatten_vec3(vals: [[f32; 3]]) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(vals.len() * 3u64)
     let i = 0u64
     while i < vals.len() {
@@ -1511,7 +1511,7 @@ priv fn dfc_flatten_vec3(vals: Vec<[f32; 3]>) -> Vec<f32> {
     return out
 }
 
-priv fn dfc_flatten_vec4(vals: Vec<[f32; 4]>) -> Vec<f32> {
+priv fn dfc_flatten_vec4(vals: [[f32; 4]]) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(vals.len() * 4u64)
     let i = 0u64
     while i < vals.len() {
@@ -1553,7 +1553,7 @@ priv fn dfc_attr_from_generic(g: ba_blend.GenericAttribute) -> Option<ba_command
             return .Some(ba_commands.dom.MeshAttribute.new(g.name.clone(), dom, .Float, .Floats { data: values.clone() }))
         }
         .Vector { values } => {
-            let flat = dfc_flatten_vec3(values.clone())
+            let flat = dfc_flatten_vec3(values.view_of())
             return .Some(ba_commands.dom.MeshAttribute.new(g.name.clone(), dom, .FloatVector, .Floats { data: flat }))
         }
     }
@@ -1561,7 +1561,7 @@ priv fn dfc_attr_from_generic(g: ba_blend.GenericAttribute) -> Option<ba_command
 
 priv fn dfc_attr_from_color(c: ba_blend.ColorAttribute) -> ba_commands.dom.MeshAttribute {
     let dom = dfc_domain_from_blend(c.domain)
-    let flat = dfc_flatten_vec4(c.values.clone())
+    let flat = dfc_flatten_vec4(c.values.view_of())
     return ba_commands.dom.MeshAttribute.new(c.name.clone(), dom, .FloatColor, .Floats { data: flat })
 }
 
@@ -1617,17 +1617,9 @@ priv fn dfc_light_link_excluded(blend: ba_blend.Blend, coll_old: u64, obj_old: u
 }
 
 priv fn dfc_mesh_attrs_ordered(mut out: ba_commands.dom.MeshData, blend: ba_blend.Blend, raw: ba_blend.Value, mesh: ba_blend.Mesh) {
-    let ga = Vec.new<ba_blend.GenericAttribute>()
-    match blend.generic_attributes(mesh.clone()) {
-        .Ok(pair) => {
-            let gen = pair.0
-            let i = 0u64
-            while i < gen.len() {
-                ga.push(gen[i].clone())
-                i = i + 1u64
-            }
-        }
-        .Err(_) => {}
+    let ga = match blend.generic_attributes(mesh) {
+        .Ok(pair) => pair.0,
+        .Err(_) => Vec.new<ba_blend.GenericAttribute>(),
     }
     let storage_names = Vec.new<str>()
     match raw.field("attribute_storage") {
@@ -1645,15 +1637,15 @@ priv fn dfc_mesh_attrs_ordered(mut out: ba_commands.dom.MeshData, blend: ba_blen
     while si < storage_names.len() {
         let nm = storage_names[si]
         si = si + 1u64
-        if dfc_mesh_attr_emitted(out.attributes.clone(), nm.clone()) {
+        if dfc_mesh_attr_emitted(out.attributes, nm.clone()) {
             continue
         }
         let done = false
         let gi = 0u64
         while gi < ga.len() {
             if ga[gi].name == nm {
-                if !dfc_mesh_attr_skip(out.uv_layers.clone(), nm.clone()) {
-                    match dfc_attr_from_generic(ga[gi].clone()) {
+                if !dfc_mesh_attr_skip(out.uv_layers, nm.clone()) {
+                    match dfc_attr_from_generic(ga[gi]) {
                         .Some(attr) => {
                             out.attributes.push(attr)
                             done = true
@@ -1671,7 +1663,7 @@ priv fn dfc_mesh_attrs_ordered(mut out: ba_commands.dom.MeshData, blend: ba_blen
         let ci = 0u64
         while ci < mesh.colors.len() {
             if mesh.colors[ci].name == nm {
-                out.attributes.push(dfc_attr_from_color(mesh.colors[ci].clone()))
+                out.attributes.push(dfc_attr_from_color(mesh.colors[ci]))
                 break
             }
             ci = ci + 1u64
@@ -1681,20 +1673,20 @@ priv fn dfc_mesh_attrs_ordered(mut out: ba_commands.dom.MeshData, blend: ba_blen
     while gi < ga.len() {
         let nm = ga[gi].name.clone()
         gi = gi + 1u64
-        if dfc_mesh_attr_emitted(out.attributes.clone(), nm.clone()) {
+        if dfc_mesh_attr_emitted(out.attributes, nm.clone()) {
             continue
         }
-        if dfc_mesh_attr_skip(out.uv_layers.clone(), nm.clone()) {
+        if dfc_mesh_attr_skip(out.uv_layers, nm.clone()) {
             continue
         }
-        match dfc_attr_from_generic(ga[gi - 1u64].clone()) {
+        match dfc_attr_from_generic(ga[gi - 1u64]) {
             .Some(attr) => out.attributes.push(attr),
             .None => {}
         }
     }
     let ci = 0u64
     while ci < mesh.colors.len() {
-        let attr = dfc_attr_from_color(mesh.colors[ci].clone())
+        let attr = dfc_attr_from_color(mesh.colors[ci])
         ci = ci + 1u64
         if dfc_mesh_attr_emitted(out.attributes.clone(), attr.name.clone()) {
             continue
@@ -1716,35 +1708,11 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
         .Err(_) => return out
     }
     let g = ba_commands.dom.MeshGeometry.empty()
-    g.positions = mesh.positions.clone()
-    g.edges = mesh.edges.clone()
-    g.face_offsets = mesh.face_offsets.clone()
-    g.corner_verts = mesh.corner_verts.clone()
-    g.uvs = mesh.uvs.clone()
-    g.material_indices = mesh.material_indices.clone()
-    g.sharp_face = mesh.sharp_face.clone()
-    g.sharp_edge = mesh.sharp_edge.clone()
-    match mesh.custom_normals.clone() {
-        .Some(cn) => {
-            match cn {
-                .Float { domain, values } => {
-                    if domain == ba_blend.MeshDomain.Corner && values.len() == mesh.corner_verts.len() {
-                        g.corner_normals = values.clone()
-                    } else if domain == ba_blend.MeshDomain.Point && values.len() == mesh.positions.len() {
-                        g.point_normals = values.clone()
-                    }
-                }
-                .Encoded { .. } => {}
-            }
-        }
-        .None => {}
-    }
-    out.geom = g
     let active_uv_name = if raw.field("active_uv_map_attribute") is .Some(_) { raw.string("active_uv_map_attribute") } else { "" }
     let default_uv_name = if raw.field("default_uv_map_attribute") is .Some(_) { raw.string("default_uv_map_attribute") } else { "" }
     let uvi = 0u64
     while uvi < mesh.uv_maps.len() {
-        let um = mesh.uv_maps[uvi].clone()
+        let um = mesh.uv_maps[uvi]
         let ul = ba_commands.dom.UvLayer.new(um.name.clone())
         ul.uvs = um.values.clone()
         let is_active = match mesh.active_uv_index {
@@ -1777,7 +1745,31 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
     if raw.field("default_color_attribute") is .Some(_) {
         out.default_color = raw.string("default_color_attribute")
     }
-    dfc_mesh_attrs_ordered(mut out, blend, raw, mesh.clone())
+    dfc_mesh_attrs_ordered(mut out, blend, raw, mesh)
+    match move mesh.custom_normals {
+        .Some(cn) => {
+            match move cn {
+                .Float { domain, values } => {
+                    if domain == ba_blend.MeshDomain.Corner && values.len() == mesh.corner_verts.len() {
+                        g.corner_normals = values
+                    } else if domain == ba_blend.MeshDomain.Point && values.len() == mesh.positions.len() {
+                        g.point_normals = values
+                    }
+                }
+                .Encoded { .. } => {}
+            }
+        }
+        .None => {}
+    }
+    g.positions = mesh.positions
+    g.edges = mesh.edges
+    g.face_offsets = mesh.face_offsets
+    g.corner_verts = mesh.corner_verts
+    g.uvs = mesh.uvs
+    g.material_indices = mesh.material_indices
+    g.sharp_face = mesh.sharp_face
+    g.sharp_edge = mesh.sharp_edge
+    out.geom = g
     let totcol = raw.int("totcol")
     let ptrs = raw.pointers("mat")
     let avail = ptrs.len()
@@ -1804,12 +1796,12 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
     }
     match ba_blend.shape_keys_read(raw) {
         .Ok(sopt) => {
-            match sopt {
+            match move sopt {
                 .Some(sk) => {
                     let blocks = sk.blocks
                     let bi = 0u64
                     while bi < blocks.len() {
-                        let blob = blocks[bi].clone()
+                        let blob = blocks[bi]
                         let sh = ba_commands.dom.ShapeKey.new(blob.name.clone())
                         sh.value = blob.value
                         sh.min_val = blob.slider_min
@@ -2080,19 +2072,18 @@ priv fn dfc_pointcloud_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_co
     out.use_fake_user = dfc_fake_user(raw)
     out.library = dfc_library_of(blend, raw)
     let ip = dfc_idprops_of(raw)
-    out.idprops = ip.props.clone()
-    out.idprop_bytes = ip.bytes.clone()
-    out.instance_proto_object = dfc_prop_str_of(out.idprop_bytes.get_cloned("baku_instance_proto"), out.idprops.clone(), "baku_instance_proto")
-    out.instance_proto_mesh = dfc_prop_str_of(out.idprop_bytes.get_cloned("baku_instance_mesh"), out.idprops.clone(), "baku_instance_mesh")
+    out.idprops = ip.props
+    out.idprop_bytes = ip.bytes
+    out.instance_proto_object = dfc_prop_str_of(out.idprop_bytes.get_cloned("baku_instance_proto"), out.idprops, "baku_instance_proto")
+    out.instance_proto_mesh = dfc_prop_str_of(out.idprop_bytes.get_cloned("baku_instance_mesh"), out.idprops, "baku_instance_mesh")
     out.materials = dfc_materials_of_slots(blend, raw)
     let pc = match ba_blend.read_pointcloud_data(blend, raw.old) {
         .Some(p) => p,
         .None => return out
     }
-    out.positions = pc.positions.clone()
-    out.radii = pc.radii.clone()
-    let pos = out.positions.clone()
-    out.attributes.push(ba_commands.dom.MeshAttribute.new("position", .Point, .FloatVector, .Floats { data: dfc_flatten_vec3(pos.clone()) }))
+    out.positions = pc.positions
+    out.radii = pc.radii
+    out.attributes.push(ba_commands.dom.MeshAttribute.new("position", .Point, .FloatVector, .Floats { data: dfc_flatten_vec3(out.positions.view_of()) }))
     let x_axis: Option<Vec<[f32; 3]>> = .None
     let y_axis: Option<Vec<[f32; 3]>> = .None
     let z_axis: Option<Vec<[f32; 3]>> = .None
@@ -2100,7 +2091,7 @@ priv fn dfc_pointcloud_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_co
     let ai = 0u64
     while ai < attrs.len() {
         let aname = attrs[ai].0.clone()
-        let avals = attrs[ai].1.clone()
+        let avals = attrs[ai].1
         match avals {
             .Float(vals) => {
                 out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .Float, .Floats { data: vals.clone() }))
@@ -2118,11 +2109,11 @@ priv fn dfc_pointcloud_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_co
                     } else if aname == "drop_axes" {
                         out.drop_axes = vals.clone()
                     }
-                    out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .FloatVector, .Floats { data: dfc_flatten_vec3(vals.clone()) }))
+                    out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .FloatVector, .Floats { data: dfc_flatten_vec3(vals.view_of()) }))
                 }
             }
             .Float4(vals) => {
-                out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .FloatColor, .Floats { data: dfc_flatten_vec4(vals.clone()) }))
+                out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .FloatColor, .Floats { data: dfc_flatten_vec4(vals.view_of()) }))
             }
             .Int(vals) => {
                 out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .Int, .Ints { data: vals.clone() }))
@@ -2366,7 +2357,7 @@ priv fn dfc_curves_attr_to_mesh(attr: dfc_RawAttr, elem_count: u64) -> Option<ba
     }
     if attr.dtype == 0i16 || attr.dtype == 1i16 {
         let need = if attr.single { 1u64 } else { elem_count }
-        let data = match dfc_raw_attr_slice(attr.clone(), need) {
+        let data = match dfc_raw_attr_slice(attr, need) {
             .Some(d) => d
             .None => return .None
         }
@@ -2390,7 +2381,7 @@ priv fn dfc_curves_attr_to_mesh(attr: dfc_RawAttr, elem_count: u64) -> Option<ba
     }
     if attr.dtype == 3i16 {
         let need = if attr.single { 4u64 } else { elem_count * 4u64 }
-        let data = match dfc_raw_attr_slice(attr.clone(), need) {
+        let data = match dfc_raw_attr_slice(attr, need) {
             .Some(d) => d
             .None => return .None
         }
@@ -2416,7 +2407,7 @@ priv fn dfc_curves_attr_to_mesh(attr: dfc_RawAttr, elem_count: u64) -> Option<ba
     }
     let stride = width * 4u64
     let need = if attr.single { stride } else { elem_count * stride }
-    let data = match dfc_raw_attr_slice(attr.clone(), need) {
+    let data = match dfc_raw_attr_slice(attr, need) {
         .Some(d) => d
         .None => return .None
     }
@@ -2491,11 +2482,11 @@ priv fn dfc_curves_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_comman
     } else {
         Option<Vec<dfc_RawAttr>>.Some(Vec.new<dfc_RawAttr>())
     }
-    match storage {
+    match move storage {
         .Some(attrs) => {
             let ai = 0u64
             while ai < attrs.len() {
-                let a = attrs[ai].clone()
+                let a = attrs[ai]
                 ai = ai + 1u64
                 if a.name == "curve_type" && a.domain == 4i8 && a.dtype == 1i16 {
                     if a.bytes.len() > 0u64 {
@@ -2524,7 +2515,7 @@ priv fn dfc_curves_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_comman
                     }
                 }
                 let elem_count = if a.domain == 4i8 { curves_n } else { points }
-                match dfc_curves_attr_to_mesh(a.clone(), elem_count) {
+                match dfc_curves_attr_to_mesh(a, elem_count) {
                     .Some(ma) => out.attributes.push(ma),
                     .None => {}
                 }
@@ -2895,7 +2886,7 @@ priv fn dfc_scene_data(blend: ba_blend.Blend, raw: ba_blend.Value, gen: u64, mut
     else if us == 2i32 { out.unit_system = "IMPERIAL" }
     else { out.unit_system = "METRIC" }
     let ip = dfc_idprops_of(raw)
-    out.render = dfc_render_settings(raw, ip.props.clone())
+    out.render = dfc_render_settings(raw, ip.props)
     let col = out.color
     if dfc_has(raw, "display_settings.display_device") { col.display_device = raw.string("display_settings.display_device") }
     if dfc_has(raw, "view_settings.view_transform") { col.view_transform = raw.string("view_settings.view_transform") }
@@ -3108,7 +3099,7 @@ priv fn dfc_modifier_data(blend: ba_blend.Blend, mod: ba_blend.ModifierSummary, 
         match blend.get(mod.old) {
             .Some(mv) => {
                 out.vertex_group = dfc_str_or(mv, "defgrp_name", "")
-                out.props = dfc_modifier_props(mod.kind.clone(), mod.clone(), mv)
+                out.props = dfc_modifier_props(mod.kind, mod, mv)
             }
             .None => {}
         }
@@ -3150,7 +3141,7 @@ priv fn dfc_vertex_groups_of(blend: ba_blend.Blend, raw_obj: ba_blend.Value, mes
                 let weights = mesh.weights
                 let vi = 0u64
                 while vi < weights.len() {
-                    let row = weights[vi].clone()
+                    let row = weights[vi]
                     let k = 0u64
                     while k < row.len() {
                         if row[k].0 == gi.to_u32() {
@@ -3264,10 +3255,10 @@ priv fn dfc_object_data(blend: ba_blend.Blend, raw: ba_blend.Value, obj: ba_blen
     } else {
         .None
     }
-    out.vertex_groups = dfc_vertex_groups_of(blend, raw, mesh_opt.clone())
+    out.vertex_groups = dfc_vertex_groups_of(blend, raw, mesh_opt)
     let mi = 0u64
     while mi < obj.modifiers.len() {
-        out.modifiers.push(dfc_modifier_data(blend, obj.modifiers[mi].clone(), mut doc))
+        out.modifiers.push(dfc_modifier_data(blend, obj.modifiers[mi], mut doc))
         mi = mi + 1u64
     }
     out.constraints = dfc_constraints_of(blend, raw, mut doc)
@@ -3492,7 +3483,7 @@ pub fn cmd_engine_from_core(
     let mats = blend.materials()
     let mti = 0u64
     while mti < mats.len() {
-        let m = mats[mti].clone()
+        let m = mats[mti]
         mti = mti + 1u64
         match blend.get(m.old) {
             .Some(raw) => doc.materials.push(dfc_material_data(blend, raw, m)),
@@ -3516,7 +3507,7 @@ pub fn cmd_engine_from_core(
     let cams = blend.cameras()
     let ci = 0u64
     while ci < cams.len() {
-        let c = cams[ci].clone()
+        let c = cams[ci]
         ci = ci + 1u64
         match blend.get(c.old) {
             .Some(raw) => doc.cameras.push(dfc_camera_data(blend, raw, c)),
@@ -3526,7 +3517,7 @@ pub fn cmd_engine_from_core(
     let lights = blend.lights()
     let li = 0u64
     while li < lights.len() {
-        let l = lights[li].clone()
+        let l = lights[li]
         li = li + 1u64
         match blend.get(l.old) {
             .Some(raw) => doc.lights.push(dfc_light_data(blend, raw, l)),
@@ -3536,7 +3527,7 @@ pub fn cmd_engine_from_core(
     let worlds = blend.worlds()
     let wi = 0u64
     while wi < worlds.len() {
-        let w = worlds[wi].clone()
+        let w = worlds[wi]
         wi = wi + 1u64
         match blend.get(w.old) {
             .Some(raw) => doc.worlds.push(dfc_world_data(blend, raw, w)),
@@ -3546,7 +3537,7 @@ pub fn cmd_engine_from_core(
     let arms = blend.armatures()
     let ai = 0u64
     while ai < arms.len() {
-        let a = arms[ai].clone()
+        let a = arms[ai]
         ai = ai + 1u64
         match blend.get(a.old) {
             .Some(raw) => doc.armatures.push(dfc_armature_data(blend, raw, a)),
@@ -3556,7 +3547,7 @@ pub fn cmd_engine_from_core(
     let acts = blend.actions()
     let aci = 0u64
     while aci < acts.len() {
-        let a = acts[aci].clone()
+        let a = acts[aci]
         aci = aci + 1u64
         match blend.get(a.old) {
             .Some(raw) => doc.actions.push(dfc_action_data(blend, raw, a, mut doc)),
@@ -3589,7 +3580,7 @@ pub fn cmd_engine_from_core(
     let imgs = blend.images()
     let imi = 0u64
     while imi < imgs.len() {
-        let img = imgs[imi].clone()
+        let img = imgs[imi]
         imi = imi + 1u64
         match blend.get(img.old) {
             .Some(raw) => doc.images.push(dfc_image_data(blend, raw, img)),

@@ -89,6 +89,10 @@ struct HomeFrame {
     pub body: Vec<u8>,
 }
 
+struct HomeSwarmPush {
+    seen: Vec<(Id16, Hash32)>,
+}
+
 struct HomeConvArg {
     pub h: std.sync.Shared<std.sync.Mutex<BrokerState>>,
     pub server: HomeServer,
@@ -1968,24 +1972,43 @@ priv fn home_swarm_cluster_of(st: BrokerState, peer: Hash32) -> str {
     }
 }
 
-priv fn home_swarm_pick_origin(st: BrokerState, participants: Vec<Hash32>, fallback: Hash32) -> Hash32 {
+priv fn home_swarm_pick_origin(st: BrokerState, idx: u64, participants: Vec<Hash32>, fallback: Hash32) -> Hash32 {
     // Match multi-cluster origin gateway order: first non-LAN cluster
-    // lexicographically (else LAN), then lexicographically smallest peer ID,
-    // restricted to currently idle participants so a busy peer never stalls.
+    // lexicographically (else LAN), then lexicographically smallest peer ID.
+    // Prefer a peer already rendering or staging this run over idle peers so a
+    // late joiner pulls the scene from the peer that already staged it.
     let have = false
     let best = fallback
+    let best_tier: i32 = 99i32
     let best_is_lan = true
     let best_cluster = ""
+    let run_id = st.runs[idx].id
     for cand in participants {
-        let is_idle = match home_peer_index(st, cand) {
-            .Some(pi) => st.peers[pi].state == .Idle,
+        let pi_opt = home_peer_index(st, cand)
+        let Some(pi) = pi_opt else { continue }
+        let p = st.peers[pi].clone()
+        let active_here = sched_active_attempts(st.runs[idx].scheduler, p.owner) > 0u32
+        let prod_here = match broker_swarm_producer(st, run_id) {
+            .Some(pp) => hash32_eq(pp, cand),
             .None => false,
         }
-        if !is_idle { continue }
+        let tier: i32 = if p.state == .Rendering {
+            if active_here || prod_here { 0i32 } else { continue }
+        } else if p.state == .Staging {
+            if active_here || prod_here { 1i32 } else { continue }
+        } else if p.state == .Idle {
+            2i32
+        } else if p.state == .Warming {
+            3i32
+        } else {
+            continue
+        }
         let cl = home_swarm_cluster_of(st, cand)
         let is_lan = cl == LAN_CLUSTER
         let better = if !have {
             true
+        } else if tier != best_tier {
+            tier < best_tier
         } else if is_lan != best_is_lan {
             !is_lan
         } else if cl != best_cluster {
@@ -1996,6 +2019,7 @@ priv fn home_swarm_pick_origin(st: BrokerState, participants: Vec<Hash32>, fallb
         if better {
             have = true
             best = cand
+            best_tier = tier
             best_is_lan = is_lan
             best_cluster = cl
         }
@@ -2013,18 +2037,118 @@ priv fn home_swarm_offer_allowed(mut st: BrokerState, idx: u64, peer: Hash32) ->
     let prod = match prod_opt {
         .Some(p) => if participants.contains(p) { p } else {
             broker_swarm_clear_producer(mut st, run_id)
-            let chosen = home_swarm_pick_origin(st, participants, peer)
+            let chosen = home_swarm_pick_origin(st, idx, participants, peer)
             broker_swarm_set_producer(mut st, run_id, chosen)
+            match home_peer_index(st, chosen) {
+                .Some(cpi) => {
+                    if st.peers[cpi].state == .Rendering && sched_active_attempts(st.runs[idx].scheduler, st.peers[cpi].owner) > 0u32 {
+                        broker_swarm_set_ready_locked(mut st, run_id, chosen)
+                    }
+                },
+                .None => {},
+            }
             chosen
         },
         .None => {
-            let chosen = home_swarm_pick_origin(st, participants, peer)
+            let chosen = home_swarm_pick_origin(st, idx, participants, peer)
             broker_swarm_set_producer(mut st, run_id, chosen)
+            match home_peer_index(st, chosen) {
+                .Some(cpi) => {
+                    if st.peers[cpi].state == .Rendering && sched_active_attempts(st.runs[idx].scheduler, st.peers[cpi].owner) > 0u32 {
+                        broker_swarm_set_ready_locked(mut st, run_id, chosen)
+                    }
+                },
+                .None => {},
+            }
             chosen
         },
     }
     if hash32_eq(peer, prod) { return true }
-    broker_swarm_ready(st, run_id)
+    if !broker_swarm_ready(st, run_id) { return false }
+    let prod_metered = match home_peer_index(st, prod) {
+        .Some(pi) => st.peers[pi].swarm_metered,
+        .None => false,
+    }
+    if !prod_metered { return true }
+    broker_swarm_producer_sent(st, run_id)
+}
+
+priv fn home_swarm_roster_sig(st: BrokerState, idx: u64, run_id: Id16) -> Hash32 {
+    let w = BinWriter.new()
+    w.put_raw(run_id.raw)
+    match broker_swarm_producer(st, run_id) {
+        .Some(p) => {
+            w.put_u8(1u8)
+            w.put_raw(p.raw)
+        },
+        .None => w.put_u8(0u8),
+    }
+    let parts = home_swarm_participants(st, idx)
+    w.put_var_u32(parts.len().to_u32())
+    for p in parts {
+        w.put_raw(p.raw)
+        match home_peer_index(st, p) {
+            .Some(pi) => {
+                let pr = st.peers[pi].clone()
+                w.put_var_u64(pr.owner.epoch)
+                w.put_pc_str(pr.cluster_id.clone())
+            },
+            .None => {},
+        }
+    }
+    let bytes = BinWriter.into_vec(move w)
+    Hash32 { raw: blake3_bytes(bytes.view_of()) }
+}
+
+priv fn home_swarm_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stream: u64, mut ww: HomeWire, mut push: HomeSwarmPush, peer: Hash32, metered: bool, only_run: Option<Id16>) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    if !metered { return }
+    let items = h.with_mutex { st => {
+        let out = Vec.new<(Id16, Hash32)>()
+        let i: u64 = 0u64
+        while i < st.runs.len() {
+            if !st.runs[i].cancelled && !sched_complete(st.runs[i].scheduler) {
+                let rid = st.runs[i].id
+                let wanted = match only_run {
+                    .Some(r) => id16_eq(r, rid),
+                    .None => true,
+                }
+                if wanted && broker_swarm_producer(st, rid) is .Some(_) {
+                    let parts = home_swarm_participants(st, i)
+                    if parts.contains(peer) {
+                        out.push((rid, home_swarm_roster_sig(st, i, rid)))
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        out
+    } }
+    for it in items {
+        let rid = it.0
+        let sig = it.1
+        let last_opt: Option<Hash32> = .None
+        for s in push.seen {
+            if id16_eq(s.0, rid) { last_opt = .Some(s.1) }
+        }
+        let same = match last_opt {
+            .Some(ls) => hash32_eq(ls, sig),
+            .None => false,
+        }
+        if same { continue }
+        match broker_swarm_grant_build(h, rid, home_now_ms()) {
+            .Some(token) => {
+                home_send_swarm_grant(stream, mut ww, rid, token)?
+                broker_swarm_mark_producer_sent(h, rid, peer)
+                let kept = Vec.new<(Id16, Hash32)>()
+                for s in push.seen {
+                    if !id16_eq(s.0, rid) { kept.push(s) }
+                }
+                kept.push((rid, sig))
+                push.seen = kept
+            },
+            .None => {},
+        }
+    }
 }
 
 priv fn home_select_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, owner: Owner, profile: Hash32, cloud: Option<Id16>, now_ms: u64) -> Option<HomeSelect> needs { std.sys.Random, std.sys.Clock } fails { FarmError } {
@@ -2292,6 +2416,23 @@ priv fn home_release_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let rj: u64 = 0u64
         while rj < st.runs.len() {
             if id16_eq(st.runs[rj].id, run_id) {
+                if reason == .LocalPriority {
+                    let held = sched_held_by(st.runs[rj].scheduler, owner)
+                    let h_i: u64 = 0u64
+                    while h_i < held.len() {
+                        let ord = held[h_i].to_u64()
+                        if ord < st.runs[rj].scheduler.slots.len() {
+                            let att = st.runs[rj].scheduler.slots[ord].attempts
+                            if att > 0u8 {
+                                if att > 1u8 {
+                                    st.runs[rj].scheduler.retries = st.runs[rj].scheduler.retries.saturating_sub(1u64)
+                                }
+                                st.runs[rj].scheduler.slots[ord].attempts = att - 1u8
+                            }
+                        }
+                        h_i = h_i + 1u64
+                    }
+                }
                 sched_release(mut st.runs[rj].scheduler, owner)
                 let sig9 = match diag.signal {
                     .Some(sig) => has_diag && sig == 9u8,
@@ -2660,7 +2801,7 @@ priv fn home_parse_failed_reason(attempt: Id16, expected: Id16, frame: HomeFrame
     (parsed.1, parsed.2, parsed.3)
 }
 
-priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, plan: HomeSelect, unit: Unit, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport } fails { FarmError } {
+priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, plan: HomeSelect, unit: Unit, metered: bool, mut swarm_push: HomeSwarmPush, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport } fails { FarmError } {
     let idle_deadline = home_now_ms() + PROGRESS_DEADLINE_MS
     let last_rx = home_now_ms()
     let next_renew = home_now_ms() + HEARTBEAT_MS
@@ -2671,6 +2812,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
         if stop_is_set(stop) {
             fail home_ferr(.Cancelled, "home is stopping")
         }
+        home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
         let now = home_now_ms()
         if home_conn_closed(conn) {
             fail home_ferr(.Closed, "worker connection closed during render")
@@ -2803,12 +2945,8 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
 
 priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport } fails { FarmError } {
     let expires = home_staging_ms(plan.logical_bytes)
-    if metered {
-        match broker_swarm_grant_build(h, plan.run, home_now_ms()) {
-            .Some(token) => home_send_swarm_grant(stream, mut ww, plan.run, token)?,
-            .None => {},
-        }
-    }
+    let swarm_push = HomeSwarmPush { seen: Vec.new<(Id16, Hash32)>() }
+    home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
     home_send_offer(stream, mut ww, plan, expires)?
     let descriptor_sent = false
     let sent: Vec<u32> = Vec.new<u32>()
@@ -2826,6 +2964,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
         if stop_is_set(stop) {
             fail home_ferr(.Cancelled, "home is stopping")
         }
+        home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
         let now = home_now_ms()
         if home_conn_closed(conn) {
             fail home_ferr(.Closed, "worker connection closed during staging")
@@ -3021,10 +3160,12 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
         }
         fail home_ferr(.Protocol, "expected preparation")
     }
-    broker_swarm_set_ready(h, plan.run, peer)
+    broker_swarm_set_ready(h, plan.run, peer, metered)
+    home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
     let offer = plan.offer
     let more_leases = true
     while more_leases {
+        home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
         let lease_ok = h.with_mutex { mut st =>
             let ok = false
             let pi: u64 = 0u64
@@ -3051,6 +3192,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
             if stop_is_set(stop) {
                 fail home_ferr(.Cancelled, "home is stopping")
             }
+            home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
             let now = home_now_ms()
             if home_conn_closed(conn) {
                 fail home_ferr(.Closed, "worker connection closed before start")
@@ -3150,7 +3292,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
         let u: u64 = 0u64
         while u < plan.units.len() {
             let unit = plan.units[u]
-            let status = home_serve_unit(h, conn, stream, mut ww, mut rw, epoch, peer, owner, plan, unit, framed, stop)?
+            let status = home_serve_unit(h, conn, stream, mut ww, mut rw, epoch, peer, owner, plan, unit, metered, mut swarm_push, framed, stop)?
             if status == 0u8 {
                 return 0u8
             }
@@ -4278,11 +4420,13 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     let last_rx = home_now_ms()
     let next_beat = last_rx + HEARTBEAT_MS
     let ping_nonce = 1u64
+    let swarm_push = HomeSwarmPush { seen: Vec.new<(Id16, Hash32)>() }
     let running = true
     while running {
         if stop_is_set(stop) {
             break
         }
+        home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .None)?
         let now = home_now_ms()
         if now >= next_beat {
             home_report_conn_path(h, peer, conn)

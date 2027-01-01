@@ -43,6 +43,75 @@ pub fn watch_service_new(root: str, peers: WatchPeers) -> WatchHub needs {} {
     }
 }
 
+priv fn watch_parse_policy_id(raw: str) -> Option<Hash32> needs {} {
+    let t = std.text.trim(raw)
+    if t.len() != 64u64 { return .None }
+    let arr_opt: Option<[u8; 32]> = try { Option.Some(hex_decode_32(t.clone())?) } catch { CodecError { .. } => Option.None }
+    let .Some(arr) = arr_opt else { return .None }
+    .Some(Hash32 { raw: arr })
+}
+
+priv fn watch_grant_list_has(list: [Hash32], peer: Hash32) -> bool needs {} {
+    for p in list {
+        if hash32_eq(p, peer) { return true }
+    }
+    false
+}
+
+pub fn watch_with_policy_grants(move s: WatchHub, control_peers: Vec<str>,
+  farm_peers: Vec<(str, str)>) -> WatchHub needs {} {
+    let WatchHub { root, peers, grants, edit_handle, edits, control_conn, subscribers, stopping, broker } = move s
+    let WatchGrants { control: old_control, watch_all, farm: old_farm } = move grants
+    let control = Vec.new<Hash32>()
+    let oi: u64 = 0u64
+    while oi < old_control.len() {
+        control.push(old_control[oi])
+        oi = oi + 1u64
+    }
+    let farm = Vec.new<Hash32>()
+    let oj: u64 = 0u64
+    while oj < old_farm.len() {
+        farm.push(old_farm[oj])
+        oj = oj + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < control_peers.len() {
+        match watch_parse_policy_id(control_peers[ci].clone()) {
+            .Some(h) => if !watch_grant_list_has(control.view_of(), h) { control.push(h) },
+            .None => {},
+        }
+        ci = ci + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < farm_peers.len() {
+        let raw = farm_peers[fi].0.clone()
+        let role = farm_peers[fi].1.clone()
+        match watch_parse_policy_id(raw) {
+            .Some(h) => {
+                if role == "watch" || role == "farm-admin" {
+                    if !watch_grant_list_has(farm.view_of(), h) { farm.push(h) }
+                }
+                if role == "farm-admin" && peers.home {
+                    if !watch_grant_list_has(control.view_of(), h) { control.push(h) }
+                }
+            },
+            .None => {},
+        }
+        fi = fi + 1u64
+    }
+    WatchHub {
+        root: root,
+        peers: peers,
+        grants: WatchGrants { control: control, watch_all: watch_all, farm: farm },
+        edit_handle: edit_handle,
+        edits: edits,
+        control_conn: control_conn,
+        subscribers: subscribers,
+        stopping: stopping,
+        broker: broker,
+    }
+}
+
 pub fn watch_hub_clone(s: WatchHub) -> WatchHub needs {} {
     let edits2: Option<std.sync.Shared<std.sync.Mutex<ba_remote_edit.EditHub>>> = match s.edits {
         .Some(sh) => .Some(std.sync.Shared.share(sh)),
@@ -170,7 +239,6 @@ priv fn watch_grants_control(s: WatchHub, peer: Hash32) -> bool needs {} {
     for p in s.grants.control {
         if hash32_eq(p, peer) { return true }
     }
-    if s.peers.home && watch_grants_watch(s, peer) { return true }
     false
 }
 
@@ -1445,7 +1513,7 @@ pub fn watch_handle_remote(mut s: WatchHub, conn: u64,
             }
             let seq: u64 = 0u64
             while !stop_is_set(stop) {
-                if !watch_remote_conn_alive(conn) || !watch_peer_allowed(s, peer) { break }
+                if !watch_remote_conn_alive(conn) || !watch_peer_allowed(s, peer) || !watch_grants_watch(s, peer) { break }
                 let b = match s.broker {
                     .Some(sh) => {
                         let (_op, body) = watch_feed_next(sh, seq, 0u32)?

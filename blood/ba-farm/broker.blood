@@ -158,7 +158,7 @@ priv const broker_GRACE_MS: u64 = 60000u64
 // Matches Blender's full [-1048574..=1048574] frame span (launch_MAX_ORDINAL = 2097148).
 priv const broker_MAX_FRAMES: u64 = 2097149u64
 priv const broker_MAX_FRAME_ABS: i32 = 1048574i32
-priv const broker_MAX_SCENE: u64 = 68719476736u64
+pub const broker_MAX_SCENE: u64 = 68719476736u64
 priv const broker_PENDING_UPLOAD_TTL_MS: u64 = 3600000u64
 priv const broker_BIND_PAIRED: u8 = 2u8
 
@@ -204,6 +204,7 @@ priv struct BrokerRunExtra {
     trace: Vec<(i32, Device, Hash32, u64, u64)>,
     swarm_producer: Option<Hash32>,
     swarm_ready: bool,
+    swarm_producer_sent: bool,
 }
 
 priv struct BrokerPinnedWaiter {
@@ -1970,7 +1971,7 @@ priv fn broker_plan_core(mut st: BrokerState, eff_spec: RunSpec, access_lan: Opt
         while pi < st.peers.len() {
             let p = st.peers[pi].clone()
             if !broker_peer_is_cloud(st, p.id) {
-                let state_ok = p.state == .Idle || (sequence && p.state == .Warming)
+                let state_ok = p.state == .Idle || p.state == .Warming || p.state == .Staging || p.state == .Rendering
                 if state_ok {
                     let cohort = broker_cohort_of_peer(p.clone())
                     let ok_match = broker_cohort_matches(st, cohort, eff_spec.recipe.device)
@@ -2355,6 +2356,7 @@ priv fn broker_start_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             trace: Vec.new<(i32, Device, Hash32, u64, u64)>(),
             swarm_producer: if is_pinned { seeder_opt } else { Option.None },
             swarm_ready: is_pinned,
+            swarm_producer_sent: false,
         })
         match plan.direct {
             .Some(_owner) => match plan.worker_peer {
@@ -3294,8 +3296,10 @@ priv fn broker_next_event_step(mut st: BrokerState, run_id: Id16) -> BrokerStep 
                 let live_ok = match broker_peer_idx(st, target.peer) {
                     .Some(pi) => {
                         let p = st.peers[pi].clone()
+                        let cooperative_yield = p.state == .Yielded
+                            && (p.reason.len() == 0u64 || p.reason == "local_priority" || p.reason == "warming")
                         r.refusal is .None && broker_owner_peer_allowed(st, target, r.clone(), now)
-                            && p.state != .Yielded && p.state != .Unavailable
+                            && (p.state != .Yielded || cooperative_yield) && p.state != .Unavailable
                     },
                     .None => false,
                 }
@@ -3808,11 +3812,46 @@ pub fn broker_swarm_ready(st: BrokerState, run_id: Id16) -> bool {
     }
 }
 
+pub fn broker_swarm_producer_sent(st: BrokerState, run_id: Id16) -> bool {
+    match broker_extra_idx(st, run_id) {
+        .Some(ei) => st.run_extra[ei].swarm_producer_sent,
+        .None => false,
+    }
+}
+
+pub fn broker_swarm_mark_producer_sent(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  run_id: Id16, peer: Hash32) -> () needs {} {
+    let _ = h.with_mutex { mut st =>
+        match broker_extra_idx(st, run_id) {
+            .Some(ei) => {
+                match st.run_extra[ei].swarm_producer {
+                    .Some(p) => if hash32_eq(p, peer) { st.run_extra[ei].swarm_producer_sent = true },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+pub fn broker_swarm_set_ready_locked(mut st: BrokerState, run_id: Id16, peer: Hash32) -> () {
+    match broker_extra_idx(st, run_id) {
+        .Some(ei) => {
+            match st.run_extra[ei].swarm_producer {
+                .Some(p) => if hash32_eq(p, peer) { st.run_extra[ei].swarm_ready = true },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
 pub fn broker_swarm_set_producer(mut st: BrokerState, run_id: Id16, peer: Hash32) -> () {
     match broker_extra_idx(st, run_id) {
         .Some(ei) => {
             st.run_extra[ei].swarm_producer = .Some(peer)
             st.run_extra[ei].swarm_ready = false
+            st.run_extra[ei].swarm_producer_sent = false
         },
         .None => {},
     }
@@ -3823,19 +3862,56 @@ pub fn broker_swarm_clear_producer(mut st: BrokerState, run_id: Id16) -> () {
         .Some(ei) => {
             st.run_extra[ei].swarm_producer = Option.None
             st.run_extra[ei].swarm_ready = false
+            st.run_extra[ei].swarm_producer_sent = false
         },
         .None => {},
     }
 }
 
 pub fn broker_swarm_set_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  run_id: Id16, peer: Hash32) -> () needs {} {
+  run_id: Id16, peer: Hash32, metered: bool) -> () needs {} {
     let _ = h.with_mutex { mut st =>
         match broker_extra_idx(st, run_id) {
             .Some(ei) => {
                 match st.run_extra[ei].swarm_producer {
                     .Some(p) => if hash32_eq(p, peer) { st.run_extra[ei].swarm_ready = true },
-                    .None => {},
+                    .None => {
+                        if metered {
+                            let promote = match broker_run_idx(st, run_id) {
+                                .Some(ri) => {
+                                    let run = st.runs[ri].clone()
+                                    let cloud_run = run.access_cloud is .Some(_)
+                                    let ok = run.spec.worker is .None
+                                    match broker_peer_idx(st, peer) {
+                                        .Some(pi) => {
+                                            let p = st.peers[pi].clone()
+                                            let state_ok = p.state == .Idle || p.state == .Warming || p.state == .Staging || p.state == .Rendering
+                                            let class_ok = if cloud_run { broker_peer_is_cloud(st, p.id) } else { !broker_peer_is_cloud(st, p.id) }
+                                            let device_ok = broker_matches_for_run(st, broker_cohort_of_peer(p), run.spec.recipe.device, run.skip_home)
+                                            let access_ok = match run.access_lan {
+                                                .Some(g) => !cloud_run && trust_allowed(st.trust, p.id, g),
+                                                .None => match run.access_cloud {
+                                                    .Some(members) => members.contains(p.id),
+                                                    .None => false,
+                                                },
+                                            }
+                                            if !(state_ok && class_ok && device_ok && access_ok && !run.declined.contains(p.id) && p.swarm_addr is .Some(_)) {
+                                                ok = false
+                                            }
+                                        },
+                                        .None => ok = false,
+                                    }
+                                    ok
+                                },
+                                .None => false,
+                            }
+                            if promote {
+                                st.run_extra[ei].swarm_producer = .Some(peer)
+                                st.run_extra[ei].swarm_ready = true
+                                st.run_extra[ei].swarm_producer_sent = false
+                            }
+                        }
+                    },
                 }
             },
             .None => {},
@@ -4974,6 +5050,13 @@ priv fn broker_remote_start_fail(reason: str, detail: str, hint: str) -> BrokerR
     }
 }
 
+pub fn broker_check_permit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  session: str, permit: BrokerPermit, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let (perm_opt, err) = h.with_mutex { st => broker_remote_permit_lookup(st, session.clone(), .Some(permit.clone()), now_ms) }
+    let _ = perm_opt
+    err.len() == 0u64
+}
+
 priv fn broker_remote_permit_lookup(st: BrokerState, session: str,
   permit: Option<BrokerPermit>, now_ms: u64) -> (Option<BCloudPermit>, str) needs { std.sys.Clock } {
     match permit {
@@ -5608,7 +5691,7 @@ priv fn broker_extra_blank(id: Id16) -> BrokerRunExtra {
         digest: ZERO_HASH32, recipe_hash: ZERO_HASH32, receipts: Vec.new<BrokerPendingReceipt>(),
         local_queue: Vec.new<(Id16, Unit)>(), local_attempt: .None, delivered: 0u32, local_count: 0u32,
         input: 0u64, home_scene_bytes_sent: 0u64, hits: 0u64, relay_bytes: 0u64,
-        peer_bytes: 0u64, sample_bytes: 0u64, output: 0u64, p2p_attempted: 0u64, p2p_succeeded: 0u64, last_committed: .None, swarm_producer: Option.None, swarm_ready: false,
+        peer_bytes: 0u64, sample_bytes: 0u64, output: 0u64, p2p_attempted: 0u64, p2p_succeeded: 0u64, last_committed: .None, swarm_producer: Option.None, swarm_ready: false, swarm_producer_sent: false,
         mixed: .None, rendered_sent: false, publication_deadline_ms: 0u64, complete_sent: false, terminal: false, journal_cleaned: false,
         stale_in_run: 0u64, issued_attempts: Vec.new<(Id16, u32, Hash32, Unit)>(),
         declined: Vec.new<Hash32>(), contributors: Vec.new<(Hash32, u32)>(), trace: Vec.new<(i32, Device, Hash32, u64, u64)>(),

@@ -66,11 +66,23 @@ pub fn dispatch(
     frames: Option<(i32, i32)>,
 ) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     ba_commands.render_flush.prepare(ctx.engine)?
-    let prep_cp: ba_commands.dom.Checkpoint = ctx.engine.checkpoint()
+    let wants_prep: bool = match op {
+        .Frame => true,
+        .Sequence => true,
+        _ => false,
+    }
+    let prep_cp: Option<ba_commands.dom.Checkpoint> = if wants_prep {
+        Option.Some(ctx.engine.checkpoint())
+    } else {
+        Option.None
+    }
     let prep_pair: (bool, Option<Vec<u8>>) = match prepare_executor_frames(mut ctx, op, params.clone()) {
         .Ok(v) => v,
         .Err(e) => {
-            let _restored = ctx.engine.restore(prep_cp)
+            match prep_cp {
+                .Some(cp) => { let _restored = ctx.engine.restore(cp) },
+                .None => (),
+            }
             return .Err(e)
         },
     }
@@ -94,7 +106,12 @@ pub fn dispatch(
     ba_commands.path.remove_quiet(render_path)
     let pixels_dir: str = ba_commands.path.join(ctx.state.scratch_dir, ".render-pixels")
     ba_commands.path.remove_tree_quiet(pixels_dir)
-    let _restored = ctx.engine.restore(prep_cp)
+    if prepared {
+        match prep_cp {
+            .Some(cp) => { let _restored = ctx.engine.restore(cp) },
+            .None => (),
+        }
+    }
     match prep_prop {
         .Some(bytes) => {
             match ctx.engine.active_scene() {

@@ -1808,27 +1808,55 @@ priv fn game_ops_inner_image_save(st: SceneState, id: u32, path: str, fmt: str) 
     MediaBackend.save_image_ex(img, path, fmt, 0u32)?
 }
 
+priv fn game_ops_remap_relative_path(stored: str, from_base: str, to_dir: str) -> str {
+    if !stored.starts_with("//") { return stored.clone() }
+    let rel = stored[2u64..stored.len()].clone()
+    let abs = if from_base.is_empty() { rel.clone() } else { path_join(from_base, rel) }
+    let new_rel = if to_dir.is_empty() {
+        path_normalize(abs)
+    } else {
+        path_relative(to_dir, abs)
+    }
+    let mut_path = "//"
+    mut_path.push(new_rel)
+    mut_path
+}
+
 priv fn game_ops_remap_image_paths(mut st: SceneState, from_dir: Option<str>, to_dir: str) -> () {
+    let from_base = match from_dir {
+        .Some(d) => d,
+        .None => "",
+    }
     for i in 0u64..st.images.len() {
         let src = match st.images[i].source_path {
             .Some(p) => p,
             .None => continue,
         }
         if !src.starts_with("//") { continue }
-        let rel = src[2u64..src.len()].clone()
-        let from_base = match from_dir {
-            .Some(d) => d,
-            .None => "",
+        st.images[i].source_path = .Some(game_ops_remap_relative_path(src, from_base, to_dir))
+    }
+    let libs = Vec.with_capacity<(str, str)>(st.libraries.len())
+    for i in 0u64..st.libraries.len() {
+        let pair = st.libraries[i]
+        let path = game_ops_remap_relative_path(pair.1.clone(), from_base, to_dir)
+        libs.push((pair.0.clone(), path))
+    }
+    st.libraries = libs
+    for i in 0u64..st.objects.len() {
+        let oref = st.objects[i].override_ref.clone()
+        if !oref.starts_with("//") { continue }
+        match ba_core.str_rfind(oref.clone(), ":") {
+            .Some(idx) => {
+                if idx > 2u64 {
+                    let path_part = oref[0u64..idx].clone()
+                    let tail = oref[idx..oref.len()].clone()
+                    let mut_ref = game_ops_remap_relative_path(path_part, from_base, to_dir)
+                    mut_ref.push(tail)
+                    st.objects[i].override_ref = mut_ref
+                }
+            },
+            .None => {},
         }
-        let abs = if from_base.is_empty() { rel.clone() } else { path_join(from_base, rel) }
-        let new_rel = if to_dir.is_empty() {
-            path_normalize(abs)
-        } else {
-            path_relative(to_dir, abs)
-        }
-        let mut_path = "//"
-        mut_path.push(new_rel)
-        st.images[i].source_path = .Some(mut_path)
     }
 }
 

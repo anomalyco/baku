@@ -3,6 +3,7 @@ namespace ba_commands.render.abi
 
 pub const ALLOWED_FORMATS: [str; 5] = ["PNG", "OPEN_EXR", "OPEN_EXR_MULTILAYER", "TIFF", "TGA"]
 pub const SUPPORTED_EXR_PASSES: str = "beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout"
+pub const EXR_PASSES_PROP: str = "baku_exr_passes"
 pub const GPU_OPT_IN_HINT: str = "This session runs GPU-free (session.info gpu.reason says why) and never takes VRAM. Restart it with the GPU when the card is free: BAKU_GPU=1 ba --session <name> daemon restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still render with Cycles on the CPU (engine CYCLES)."
 
 pub struct RenderOverrides {
@@ -78,6 +79,51 @@ pub fn parse_passes(params: std.json.Value, fmt: str) -> Result<Vec<str>, ba_pro
             .Ok(out)
         }
     }
+}
+
+/// Record explicit AOV passes on the active scene so sealed farm bundles carry them to workers.
+pub fn set_scene_exr_passes_override(mut e: ba_commands.dom.NativeEngine, passes: [str]) -> Result<(), ba_protocol.CommandError> {
+    if passes.len == 0u64 {
+        return .Ok(())
+    }
+    let scene = match e.active_scene() {
+        .Ok(h) => h,
+        .Err(se) => return .Err(se.to_command_error("active scene")),
+    }
+    let joined: str = std.text.join(passes.to_vec(), ",")
+    match e.idprop_set(scene, EXR_PASSES_PROP, ba_commands.jv.str_v(joined)) {
+        .Ok(_) => .Ok(()),
+        .Err(se) => .Err(se.to_command_error("set scene EXR passes")),
+    }
+}
+
+/// Read explicit AOV passes recorded on the active scene (for farm workers and local renders).
+pub fn scene_exr_passes_override(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let scene = match e.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return out,
+    }
+    let raw: str = match e.idprop_get(scene, EXR_PASSES_PROP) {
+        .Ok(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "".clone(),
+        },
+        .Err(_) => "".clone(),
+    }
+    if raw.len() == 0u64 {
+        return out
+    }
+    for part in std.text.split(raw, ",") {
+        let t = std.text.trim(part)
+        if t.len() > 0u64 {
+            match canonical_pass(t.clone()) {
+                .Some(c) => out.push(c),
+                .None => out.push(t),
+            }
+        }
+    }
+    out
 }
 
 priv fn abi_current_frame(e: ba_commands.dom.NativeEngine) -> i32 {
@@ -798,6 +844,18 @@ priv fn render_body(
     let w = scale_dim(raw_w, ov.percentage)
     let h = scale_dim(raw_h, ov.percentage)
     let color = ctx.engine.scene_color_settings()
+    let effective_passes: Vec<str> = ov.passes.clone()
+    if effective_passes.len() == 0u64 && is_exr_format(ov.file_format.clone()) {
+        let recorded = scene_exr_passes_override(ctx.engine)
+        if recorded.len() > 0u64 {
+            effective_passes = recorded
+        } else {
+            match ctx.engine.active_scene_data() {
+                .Ok(sc) => if sc.render.passes.len() > 0u64 { effective_passes = sc.render.passes.clone() },
+                .Err(_) => (),
+            }
+        }
+    }
     let effective = if ov.engine != "" { normalize_engine(ov.engine) } else { "CYCLES" }
     let preset_up = ba_commands.jv.upper(ov.preset)
     let dev_up = ba_commands.jv.upper(ov.device)
@@ -903,7 +961,7 @@ priv fn render_body(
                 lc.camera = cam_opt.clone()
                 lc.view_matrix = ov.view_matrix
                 lc.proj_matrix = ov.proj_matrix
-                lc.passes = ov.passes.clone()
+                lc.passes = effective_passes.clone()
                 lc.denoiser = denoiser_name
                 match ba_commands.svc.core.CoreSvc.render_cycles(ctx.engine, lc) {
                     .Ok(o) => .Ok(o),
@@ -973,7 +1031,7 @@ priv fn render_body(
             .None => (),
         }
     }
-    let passes_vec = ov.passes.clone()
+    let passes_vec = effective_passes.clone()
     let encoded = encode_render_output(out, ov.file_format, passes_vec.view_of(), color, is_preview)?
     let camera_name: str = match cam_opt {
         .Some(c) => c.clone(),

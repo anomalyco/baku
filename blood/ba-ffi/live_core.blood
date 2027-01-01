@@ -433,7 +433,7 @@ priv fn lc_mesh_to_dom(mesh: MeshData) -> ba_commands.dom.MeshData {
         }
     }
     md.geom.positions = move mut_base_pos
-    md.geom.edges = lc_derive_mesh_edges(mesh.clone())
+    md.geom.edges = lc_derive_mesh_edges(mesh)
     if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
         for i in 0u64..mesh.face_offsets.len() {
             md.geom.face_offsets.push(mesh.face_offsets[i].to_i32())
@@ -1850,11 +1850,29 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
             let sock = dn.inputs[j]
             let key0 = lc_param_key_from_socket(sock.name.clone(), sock.identifier.clone())
             let key = key0.clone()
-            if ty == "mix_color" || ty == "mix_float" || ty == "mix_vector" || ty == "mix_vector_non_uniform" {
-                if key0 == "a_color" || key0 == "a_vector" || key0 == "a_float" { key = "a".clone() }
-                else if key0 == "b_color" || key0 == "b_vector" || key0 == "b_float" { key = "b".clone() }
-                else if key0 == "factor_float" || key0 == "factor_vector" { key = "fac".clone() }
+            let skip_sock = false
+            if ty == "mix_color" {
+                if key0 == "a_color" { key = "a".clone() }
+                else if key0 == "b_color" { key = "b".clone() }
+                else if key0 == "factor_float" { key = "fac".clone() }
+                else { skip_sock = true }
+            } else if ty == "mix_float" {
+                if key0 == "a_float" { key = "a".clone() }
+                else if key0 == "b_float" { key = "b".clone() }
+                else if key0 == "factor_float" { key = "fac".clone() }
+                else { skip_sock = true }
+            } else if ty == "mix_vector" {
+                if key0 == "a_vector" { key = "a".clone() }
+                else if key0 == "b_vector" { key = "b".clone() }
+                else if key0 == "factor_float" { key = "fac".clone() }
+                else { skip_sock = true }
+            } else if ty == "mix_vector_non_uniform" {
+                if key0 == "a_vector" { key = "a".clone() }
+                else if key0 == "b_vector" { key = "b".clone() }
+                else if key0 == "factor_vector" { key = "fac".clone() }
+                else { skip_sock = true }
             }
+            if skip_sock { continue }
             let img: Option<str> = if key == "filename" || key == "ies" { dn.image.clone() } else { .None }
             match lc_shader_val_from_json(sock.default_value.clone(), sock.socket_type.clone(), key.clone(), img) {
                 .Some(val) => gn.params.insert(key, move val),
@@ -3687,11 +3705,11 @@ priv fn lc_image_to_dom(img: ImageData) -> ba_commands.dom.ImageData {
             if img.packed && md.packed_bytes.is_empty() {
                 let need = img.width.to_u64() * img.height.to_u64() * 4u64
                 if img.width > 0u32 && img.height > 0u32 && data.len() == need {
-                    let enc = ba_commands.codec.img.encode_png_rgba8(ba_commands.codec.img.Rgba8 {
+                    let enc = ba_commands.codec.img.encode_png_rgba8_level(ba_commands.codec.img.Rgba8 {
                         width: img.width,
                         height: img.height,
                         data: data.clone(),
-                    })
+                    }, 1u8)
                     match enc {
                         .Ok(bytes) => { md.packed_bytes = bytes },
                         .Err(_) => {},
@@ -3705,17 +3723,11 @@ priv fn lc_image_to_dom(img: ImageData) -> ba_commands.dom.ImageData {
             if img.packed && md.packed_bytes.is_empty() {
                 let need = img.width.to_u64() * img.height.to_u64() * 4u64
                 if img.width > 0u32 && img.height > 0u32 && data.len() == need {
-                    let bytes = Vec.with_capacity<u8>(data.len())
-                    for i in 0u64..data.len() {
-                        let x = data[i]
-                        let c = if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
-                        bytes.push(std.f32.round(c * 255.0f32).to_u8())
-                    }
-                    let enc = ba_commands.codec.img.encode_png_rgba8(ba_commands.codec.img.Rgba8 {
+                    let enc = ba_commands.codec.img.encode_exr_rgba(ba_commands.codec.img.RgbaF32 {
                         width: img.width,
                         height: img.height,
-                        data: bytes,
-                    })
+                        data: data.clone(),
+                    }, false, true)
                     match enc {
                         .Ok(out) => { md.packed_bytes = out },
                         .Err(_) => {},
@@ -4112,7 +4124,7 @@ priv fn lc_armature_from_dom(arm: ba_commands.dom.ArmatureData, doc: ba_commands
             let cd = pb.constraints[ci].clone()
             if std.text.ascii_upper_str(cd.kind.clone().trim()) != "IK" { continue }
             let target_id = match cd.target {
-                .Some(nm) => match lc_object_id_by_name(doc.clone(), nm) { .Some(id) => id, .None => BA_INVALID_ID },
+                .Some(nm) => match lc_object_id_by_name(doc, nm) { .Some(id) => id, .None => BA_INVALID_ID },
                 .None => BA_INVALID_ID,
             }
             if target_id == BA_INVALID_ID { continue }
@@ -4121,7 +4133,7 @@ priv fn lc_armature_from_dom(arm: ba_commands.dom.ArmatureData, doc: ba_commands
             let pole_id: Option<u32> = if pole_name.is_empty() {
                 Option<u32>.None
             } else {
-                match lc_object_id_by_name(doc.clone(), pole_name) { .Some(id) => Option.Some(id), .None => Option<u32>.None }
+                match lc_object_id_by_name(doc, pole_name) { .Some(id) => Option.Some(id), .None => Option<u32>.None }
             }
             let chain = lc_dom_prop_i64(cd.props.clone(), "chain_count", 2i64)
             let iters = lc_dom_prop_i64(cd.props.clone(), "iterations", 0i64)
@@ -4210,7 +4222,7 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
     let flags = lc_dom_prop_i64(props.clone(), "flags", 0i64).to_u32()
     if kind == BA_MOD_SUBSURF {
         let lv = lc_dom_prop_i64(props.clone(), "levels", 1i64)
-        count = if lv <= 0i64 { 1u32 } else { lv.to_u32() }
+        count = if lv < 0i64 { 0u32 } else { lv.to_u32() }
     } else if kind == BA_MOD_BEVEL {
         p0 = lc_dom_prop_f64(props.clone(), "width", lc_dom_prop_f64(props.clone(), "value", 0.1f64)).to_f32()
         p1 = lc_dom_prop_f64(props.clone(), "profile", 0.5f64).to_f32()
@@ -4248,14 +4260,18 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
     p2 = lc_dom_prop_f64(props.clone(), "param2", p2.to_f64()).to_f32()
     p3 = lc_dom_prop_f64(props.clone(), "param3", p3.to_f64()).to_f32()
     let c2 = lc_dom_prop_i64(props.clone(), "count", count.to_i64())
-    if c2 > 0i64 { count = c2.to_u32() }
+    if c2 > 0i64 {
+        count = c2.to_u32()
+    } else if kind == BA_MOD_SUBSURF && props.contains("count") && c2 == 0i64 {
+        count = 0u32
+    }
     let mut_render_count = count
     if props.contains("renderLevels") {
         let rl = lc_dom_prop_i64(props.clone(), "renderLevels", count.to_i64())
-        if rl > 0i64 { mut_render_count = rl.to_u32() }
+        if rl >= 0i64 { mut_render_count = rl.to_u32() } else { mut_render_count = 0u32 }
     } else if props.contains("render_levels") {
         let rl = lc_dom_prop_i64(props.clone(), "render_levels", count.to_i64())
-        if rl > 0i64 { mut_render_count = rl.to_u32() }
+        if rl >= 0i64 { mut_render_count = rl.to_u32() } else { mut_render_count = 0u32 }
     }
     let target_name = if !md.vertex_group.is_empty() {
         md.vertex_group.clone()
@@ -4286,7 +4302,7 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
         },
         target_name: target_name,
         params: params,
-        enabled: md.show_viewport || md.show_render,
+        enabled: md.show_viewport && md.show_render,
         show_viewport: md.show_viewport,
         show_render: md.show_render,
         render_count: mut_render_count,
@@ -4508,6 +4524,12 @@ priv fn lc_object_id_by_name(doc: ba_commands.dom.MemDoc, name: str) -> Option<u
 }
 
 priv fn lc_parent_id_by_name(doc: ba_commands.dom.MemDoc, child: ba_commands.dom.ObjectData, name: str) -> Option<u32> {
+    for i in 0u64..doc.objects.len() {
+        if doc.objects[i].name != name { continue }
+        if doc.objects[i].is_override && doc.objects[i].library is .None {
+            return Option<u32>.Some(lc_u32(doc.objects[i].id))
+        }
+    }
     let child_lib = ""
     let child_linked = false
     match child.library {
@@ -4594,7 +4616,7 @@ priv fn lc_curve_from_dom(cv: ba_commands.dom.CurvesData, doc: ba_commands.dom.M
         offsets.push(0u32)
         offsets.push(lc_u32(points.len()))
     }
-    let mat = if cv.materials.len() > 0u64 { lc_material_id_by_name(doc.clone(), cv.materials[0u64].clone()) } else { BA_INVALID_ID }
+    let mat = if cv.materials.len() > 0u64 { lc_material_id_by_name(doc, cv.materials[0u64].clone()) } else { BA_INVALID_ID }
     let cyclic = if cv.cyclic.len() > 0u64 { cv.cyclic[0u64] } else { false }
     let mut_rev = if cv.resolution_u >= 0i32 { cv.resolution_u.to_u32() } else { 0u32 }
     CurveData {
@@ -4730,7 +4752,7 @@ priv fn lc_pointcloud_from_dom(pc: ba_commands.dom.PointCloudData, doc: ba_comma
     }
     let mats = Vec.new<u32>()
     for i in 0u64..pc.materials.len() {
-        let mid = lc_material_id_by_name(doc.clone(), pc.materials[i].clone())
+        let mid = lc_material_id_by_name(doc, pc.materials[i].clone())
         if mid != BA_INVALID_ID { mats.push(mid) }
     }
     let ids = Vec.new<u32>()
@@ -4911,7 +4933,7 @@ priv fn lc_object_from_dom(o: ba_commands.dom.ObjectData, doc: ba_commands.dom.M
         o.rotation_euler.clone()
     }
     let parent: Option<u32> = match o.parent {
-        .Some(nm) => lc_parent_id_by_name(doc.clone(), o.clone(), nm),
+        .Some(nm) => lc_parent_id_by_name(doc, o, nm),
         .None => Option<u32>.None,
     }
     let parent_bone: Option<str> = if parent is .Some(_) && o.parent_type == "BONE" && !o.parent_bone.is_empty() {
@@ -4921,7 +4943,7 @@ priv fn lc_object_from_dom(o: ba_commands.dom.ObjectData, doc: ba_commands.dom.M
     }
     let mats = Vec.new<u32>()
     for i in 0u64..o.material_slots.len() {
-        let mid = lc_material_id_by_name(doc.clone(), o.material_slots[i].clone())
+        let mid = lc_material_id_by_name(doc, o.material_slots[i].clone())
         if mid != BA_INVALID_ID { mats.push(mid) } else { mats.push(BA_INVALID_ID) }
     }
     let mods = Vec.new<ModifierEntry>()
@@ -4930,7 +4952,7 @@ priv fn lc_object_from_dom(o: ba_commands.dom.ObjectData, doc: ba_commands.dom.M
     }
     let cons = Vec.new<ConstraintSpec>()
     for i in 0u64..o.constraints.len() {
-        cons.push(lc_constraint_from_dom(o.constraints[i].clone(), doc.clone()))
+        cons.push(lc_constraint_from_dom(o.constraints[i].clone(), doc))
     }
     let colls = Vec.new<u32>()
     for i in 0u64..doc.collections.len() {
@@ -5048,7 +5070,7 @@ priv fn lc_object_to_dom(scene: SceneState, o: SceneObject, mut doc: ba_commands
                             if ik.bone != b.name { continue }
                             let cid = lc_alloc_doc_id(mut doc)
                             let cd = ba_commands.dom.ConstraintData.new(cid, "IK".clone(), "IK".clone())
-                            match lc_object_name_by_id(scene.clone(), ik.target_obj) {
+                            match lc_object_name_by_id(scene, ik.target_obj) {
                                 .Some(nm) => cd.target = .Some(nm),
                                 .None => cd.target = .None,
                             }
@@ -5060,7 +5082,7 @@ priv fn lc_object_to_dom(scene: SceneState, o: SceneObject, mut doc: ba_commands
                             cd.props.insert("pole_angle".clone(), ba_commands.jv.f32_v(ik.pole_angle))
                             cd.props.insert("weight".clone(), ba_commands.jv.f32_v(ik.influence))
                             match ik.pole_obj {
-                                .Some(pid) => match lc_object_name_by_id(scene.clone(), pid) {
+                                .Some(pid) => match lc_object_name_by_id(scene, pid) {
                                     .Some(pnm) => cd.props.insert("pole_target".clone(), ba_commands.jv.str_v(pnm)),
                                     .None => {},
                                 },
@@ -5122,7 +5144,7 @@ priv fn lc_object_to_dom(scene: SceneState, o: SceneObject, mut doc: ba_commands
 priv fn lc_collection_from_dom(c: ba_commands.dom.CollectionData, doc: ba_commands.dom.MemDoc) -> CollectionData {
     let objs = Vec.new<u32>()
     for i in 0u64..c.objects.len() {
-        match lc_object_id_by_name(doc.clone(), c.objects[i].clone()) {
+        match lc_object_id_by_name(doc, c.objects[i].clone()) {
             .Some(id) => objs.push(id),
             .None => {},
         }
@@ -5582,7 +5604,11 @@ priv fn lc_dom_filter_objects(mut doc: ba_commands.dom.MemDoc) {
             .Some(pnm) => {
                 for j in 0u64..doc.objects.len() {
                     if j != i && names[j] == pnm && shadow[j] && lc_shadow_dropped(names.view_of(), shadow.view_of(), j) {
-                        if !lc_str_contains(parent_keep.view_of(), pnm.clone()) { parent_keep.push(pnm.clone()) }
+                        let has_override = false
+                        for k in 0u64..doc.objects.len() {
+                            if names[k] == pnm && !shadow[k] && doc.objects[k].is_override { has_override = true; break }
+                        }
+                        if !has_override && !lc_str_contains(parent_keep.view_of(), pnm.clone()) { parent_keep.push(pnm.clone()) }
                     }
                 }
             },
@@ -5830,7 +5856,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
         .Some(raw) => st.source_bytes = .Some(raw.clone()),
         .None => st.source_bytes = .None,
     }
-    match lc_active_scene_idx(doc.clone()) {
+    match lc_active_scene_idx(doc) {
         .Some(si) => {
             let sc = doc.scenes[si]
             st.frame_current = sc.frame_current
@@ -5971,38 +5997,38 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
         .None => {},
     }
     for i in 0u64..doc.meshes.len() {
-        st.meshes.push(lc_mesh_from_dom(doc.meshes[i].clone()))
+        st.meshes.push(lc_mesh_from_dom(doc.meshes[i]))
     }
     for i in 0u64..doc.materials.len() {
-        st.materials.push(lc_material_from_dom(doc.materials[i].clone()))
+        st.materials.push(lc_material_from_dom(doc.materials[i]))
     }
     for i in 0u64..doc.images.len() {
-        st.images.push(lc_image_from_dom(doc.images[i].clone()))
+        st.images.push(lc_image_from_dom(doc.images[i]))
     }
     for i in 0u64..doc.lights.len() {
         let ld = doc.lights[i]
-        let obj = lc_object_for_data(doc.clone(), ld.id)
-        st.lights.push(lc_light_from_dom(ld.clone(), obj))
+        let obj = lc_object_for_data(doc, ld.id)
+        st.lights.push(lc_light_from_dom(ld, obj))
     }
     for i in 0u64..doc.cameras.len() {
         let cd = doc.cameras[i]
-        let obj = lc_object_for_data(doc.clone(), cd.id)
-        st.cameras.push(lc_camera_from_dom(cd.clone(), obj))
+        let obj = lc_object_for_data(doc, cd.id)
+        st.cameras.push(lc_camera_from_dom(cd, obj))
     }
     for i in 0u64..doc.armatures.len() {
-        st.armatures.push(lc_armature_from_dom(doc.armatures[i].clone(), doc.clone()))
+        st.armatures.push(lc_armature_from_dom(doc.armatures[i], doc))
     }
     for i in 0u64..doc.curves.len() {
-        st.curves.push(lc_curve_from_dom(doc.curves[i].clone(), doc.clone()))
+        st.curves.push(lc_curve_from_dom(doc.curves[i], doc))
     }
     for i in 0u64..doc.pointclouds.len() {
-        st.pointclouds.push(lc_pointcloud_from_dom(doc.pointclouds[i].clone(), doc.clone()))
+        st.pointclouds.push(lc_pointcloud_from_dom(doc.pointclouds[i], doc))
     }
     for i in 0u64..doc.collections.len() {
-        st.collections.push(lc_collection_from_dom(doc.collections[i].clone(), doc.clone()))
+        st.collections.push(lc_collection_from_dom(doc.collections[i], doc))
     }
     for i in 0u64..doc.objects.len() {
-        st.objects.push(lc_object_from_dom(doc.objects[i].clone(), doc.clone()))
+        st.objects.push(lc_object_from_dom(doc.objects[i], doc))
     }
     for i in 0u64..doc.libraries.len() {
         let lib = doc.libraries[i]
@@ -6086,7 +6112,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
             .None => {},
         }
     }
-    let sc_opt: Option<ba_commands.dom.SceneData> = match lc_active_scene_idx(doc.clone()) {
+    let sc_opt: Option<ba_commands.dom.SceneData> = match lc_active_scene_idx(doc) {
         .Some(si) => .Some(doc.scenes[si].clone()),
         .None => Option<ba_commands.dom.SceneData>.None,
     }
@@ -6094,7 +6120,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
         .Some(sc) => {
             match sc.camera {
                 .Some(cn) => {
-                    match lc_camera_id_for_object_name(st.clone(), cn.clone()) {
+                    match lc_camera_id_for_object_name(st, cn.clone()) {
                         .Some(cid) => st.active_camera = .Some(cid),
                         .None => {
                             for ci in 0u64..st.cameras.len() {
@@ -6110,7 +6136,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
                 let frame_u: u32 = if m.frame < 0i32 { 0u32 } else { m.frame.to_u32() }
                 match m.camera {
                     .Some(cn) => {
-                        let cid = match lc_camera_id_for_object_name(st.clone(), cn.clone()) {
+                        let cid = match lc_camera_id_for_object_name(st, cn.clone()) {
                             .Some(v) => v,
                             .None => {
                                 let found = BA_INVALID_ID
@@ -6120,7 +6146,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
                                 found
                             },
                         }
-                        let cam = match lc_camera_by_id(st.clone(), cid) {
+                        let cam = match lc_camera_by_id(st, cid) {
                             .Some(c) => c,
                             .None => lc_default_cam(),
                         }
@@ -6283,7 +6309,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
             let _ = st.idprops.remove(sk2[ki].0.clone())
         }
     }
-    lc_apply_dom_actions(mut st, doc.clone())
+    lc_apply_dom_actions(mut st, doc)
     lc_merge_aux(mut st, doc)
     st
 }
@@ -6370,8 +6396,110 @@ priv fn lc_aux_needs(scene: SceneState) -> bool {
     false
 }
 
+priv fn lc_aux_slim_scene(scene: SceneState) -> SceneState {
+    let out = SceneState.new(.Document)
+    out.assets = scene.assets.clone()
+    out.force_fields = scene.force_fields.clone()
+    out.liquids = scene.liquids.clone()
+    out.snows = scene.snows.clone()
+    out.garments = scene.garments.clone()
+    out.smokes = scene.smokes.clone()
+    out.couplings = scene.couplings.clone()
+    out.overlay = scene.overlay.clone()
+    out.custom_props = scene.custom_props.clone()
+    out.ext_states = scene.ext_states.clone()
+    out.libraries = scene.libraries.clone()
+    out.actors = scene.actors.clone()
+    out.extensions = scene.extensions.clone()
+    out.warm_worker_id = scene.warm_worker_id
+    out.next_obj_id = scene.next_obj_id
+    out.next_mat_id = scene.next_mat_id
+    out.next_img_id = scene.next_img_id
+    out.active_object = scene.active_object
+    out.color.glare = scene.color.glare.clone()
+    out.color.view_curves = scene.color.view_curves.clone()
+    out.color.curve_points = scene.color.curve_points.clone()
+    out.world = scene.world.clone()
+    for i in 0u64..scene.objects.len() {
+        let o = scene.objects[i]
+        let so = SceneObject.new(o.id, o.name.clone(), 0u32, .None)
+        so.keys_loc = o.keys_loc.clone()
+        so.keys_rot = o.keys_rot.clone()
+        so.keys_scale = o.keys_scale.clone()
+        so.default_interp = o.default_interp
+        so.collider = o.collider.clone()
+        so.library = o.library.clone()
+        so.is_override = o.is_override
+        so.override_ref = o.override_ref.clone()
+        out.objects.push(move so)
+    }
+    for i in 0u64..scene.meshes.len() {
+        let m = scene.meshes[i]
+        let sm = MeshData.new(m.id, m.name.clone())
+        sm.smooth_angle_deg = m.smooth_angle_deg
+        sm.library = m.library.clone()
+        sm.is_override = m.is_override
+        sm.override_ref = m.override_ref.clone()
+        for ki in 0u64..m.shape_keys.len() {
+            let k = m.shape_keys[ki]
+            sm.shape_keys.push(ShapeKey {
+                name: k.name.clone(),
+                positions: Vec.new<[f32; 3]>(),
+                weight: k.weight,
+                keys: k.keys.clone(),
+            })
+        }
+        out.meshes.push(move sm)
+    }
+    for i in 0u64..scene.materials.len() {
+        let m = scene.materials[i]
+        let mm = MaterialData.new(m.id, m.name.clone())
+        mm.maps = m.maps.clone()
+        mm.library = m.library.clone()
+        mm.is_override = m.is_override
+        mm.override_ref = m.override_ref.clone()
+        mm.extra_floats = m.extra_floats.clone()
+        mm.extra_colors = m.extra_colors.clone()
+        mm.optics_meta = m.optics_meta.clone()
+        mm.graph = m.graph.clone()
+        out.materials.push(move mm)
+    }
+    for i in 0u64..scene.curves.len() {
+        let c = scene.curves[i]
+        out.curves.push(CurveData {
+            id: c.id,
+            name: c.name.clone(),
+            points: Vec.new<[f32; 3]>(),
+            radii: Vec.new<f32>(),
+            offsets: Vec.new<u32>(),
+            material: c.material,
+            kind: c.kind,
+            cyclic: c.cyclic,
+            bevel_depth: c.bevel_depth,
+            bevel_resolution: c.bevel_resolution,
+            attrs: Vec.new<MeshAttr>(),
+            frames: c.frames.clone(),
+            idprops: Map.new<str, IdProp>(),
+            library: .None,
+            is_override: false,
+            override_ref: "",
+        })
+    }
+    for i in 0u64..scene.lights.len() {
+        out.lights.push(scene.lights[i].clone())
+    }
+    for i in 0u64..scene.cameras.len() {
+        out.cameras.push(scene.cameras[i].clone())
+    }
+    for i in 0u64..scene.armatures.len() {
+        out.armatures.push(scene.armatures[i].clone())
+    }
+    out
+}
+
 priv fn lc_aux_encode_hex(scene: SceneState) -> Option<str> {
-    let res = try standalone_encode_scene(scene.clone(), false)
+    let slim = lc_aux_slim_scene(scene)
+    let res = try standalone_encode_scene(slim, false)
     match res {
         .Ok(bytes) => Option<str>.Some(std.enc.hex_str(bytes.view_of())),
         .Err(_) => Option<str>.None,
@@ -6424,7 +6552,7 @@ priv fn lc_aux_decode(doc: ba_commands.dom.MemDoc) -> Option<SceneState> {
         },
         .None => {},
     }
-    match lc_active_scene_idx(doc.clone()) {
+    match lc_active_scene_idx(doc) {
         .Some(si) => match doc.scenes[si].idprop_bytes.get_cloned(lc_AUX_KEY.clone()) {
             .Some(raw) => return lc_aux_decode_hex_bytes(raw.view_of()),
             .None => {},
@@ -6966,7 +7094,7 @@ priv fn lc_ensure_action_index(mut doc: ba_commands.dom.MemDoc, doi: u64) -> u64
     }
     let aid = lc_alloc_doc_id(mut doc)
     let nm = doc.objects[doi].name.clone()
-    let aname = lc_unique_action_name(doc.clone(), "${nm}Action")
+    let aname = lc_unique_action_name(doc, "${nm}Action")
     let act = ba_commands.dom.ActionData.new(aid, aname.clone())
     act.slots.push(ba_commands.dom.ActionSlotData.new(1i32, nm.clone()))
     doc.actions.push(move act)
@@ -7141,7 +7269,7 @@ priv fn lc_build_obj_actions(scene: SceneState, mut doc: ba_commands.dom.MemDoc)
         match mi_opt {
             .Some(mi) => {
                 let mesh = scene.meshes[mi]
-                let interp = lc_interp_str(lc_scene_obj_interp(scene.clone(), o.clone(), 4u32))
+                let interp = lc_interp_str(lc_scene_obj_interp(scene, o, 4u32))
                 for ki in 0u64..mesh.shape_keys.len() {
                     let sk = mesh.shape_keys[ki]
                     if sk.keys.is_empty() { continue }
@@ -7530,7 +7658,7 @@ priv fn lc_build_world_dom(scene: SceneState, mut doc: ba_commands.dom.MemDoc) -
         tree.nodes.push(move env_node)
         tree.links.push(ba_commands.dom.ShaderLink.new(coord_id, "Generated".clone(), 0u32, map_id, "Vector".clone(), 0u32))
         tree.links.push(ba_commands.dom.ShaderLink.new(map_id, "Vector".clone(), 0u32, env_id, "Vector".clone(), 0u32))
-        let tint = lc_world_tint(scene.clone())
+        let tint = lc_world_tint(scene)
         let tinted = tint[0u64] != 1.0f32 || tint[1u64] != 1.0f32 || tint[2u64] != 1.0f32
         if tinted {
             let mix_id = next_id
@@ -7728,7 +7856,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     for i in 0u64..scene.materials.len() {
         if lc_shadow_dropped(mat_names.view_of(), mat_shadow.view_of(), i) { continue }
         let md = lc_material_to_dom(scene.materials[i].clone(), all_images.view_of())
-        if lc_sim_material_referenced(scene.clone(), md.id.to_u32()) { md.use_fake_user = true }
+        if lc_sim_material_referenced(scene, md.id.to_u32()) { md.use_fake_user = true }
         lc_note_id(mut doc, md.id)
         doc.materials.push(move md)
     }
@@ -7748,17 +7876,17 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         doc.armatures.push(move md)
     }
     for i in 0u64..scene.curves.len() {
-        let md = lc_curve_to_dom(scene.curves[i].clone(), scene.clone())
+        let md = lc_curve_to_dom(scene.curves[i], scene)
         lc_note_id(mut doc, md.id)
         doc.curves.push(move md)
     }
     for i in 0u64..scene.pointclouds.len() {
-        let md = lc_pointcloud_to_dom(scene.pointclouds[i].clone(), scene.clone())
+        let md = lc_pointcloud_to_dom(scene.pointclouds[i], scene)
         lc_note_id(mut doc, md.id)
         doc.pointclouds.push(move md)
     }
     for i in 0u64..scene.collections.len() {
-        let md = lc_collection_to_dom(scene.collections[i].clone(), scene.clone())
+        let md = lc_collection_to_dom(scene.collections[i], scene)
         lc_note_id(mut doc, md.id)
         doc.collections.push(move md)
     }
@@ -7777,7 +7905,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     }
     for i in 0u64..scene.objects.len() {
         if lc_shadow_dropped(obj_names.view_of(), obj_shadow.view_of(), i) { continue }
-        let md = lc_object_to_dom(scene.clone(), scene.objects[i].clone(), mut doc)
+        let md = lc_object_to_dom(scene, scene.objects[i], mut doc)
         lc_note_id(mut doc, md.id)
         doc.objects.push(move md)
     }
@@ -7793,7 +7921,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
             match o.data_id {
                 .Some(did) => if did == mid {
                     for si in 0u64..o.materials.len() {
-                        let nm = lc_material_name_by_id(scene.clone(), o.materials[si])
+                        let nm = lc_material_name_by_id(scene, o.materials[si])
                         doc.meshes[mi].materials.push(nm)
                     }
                     found = true
@@ -7816,7 +7944,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
             }
         }
         if !found {
-            let nm = lc_unique_doc_object_name(doc.clone(), cam.name.clone())
+            let nm = lc_unique_doc_object_name(doc, cam.name.clone())
             let oid = lc_alloc_doc_id(mut doc)
             let obj = ba_commands.dom.ObjectData.new(oid, nm, "CAMERA".clone())
             obj.data_id = cam.id.to_u64()
@@ -7837,7 +7965,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
             }
         }
         if !found {
-            let nm = lc_unique_doc_object_name(doc.clone(), ld.name.clone())
+            let nm = lc_unique_doc_object_name(doc, ld.name.clone())
             let oid = lc_alloc_doc_id(mut doc)
             let obj = ba_commands.dom.ObjectData.new(oid, nm, "LIGHT".clone())
             obj.data_id = ld.id.to_u64()
@@ -8021,20 +8149,20 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
             doc.collections[master_idx].objects.push(on)
         }
     }
-    lc_build_obj_actions(scene.clone(), mut doc)
+    lc_build_obj_actions(scene, mut doc)
     for i in 0u64..scene.objects.len() {
         let o = scene.objects[i]
         if o.selected { doc.selected.push(o.name.clone()) }
     }
     match scene.active_object {
-        .Some(aid) => match lc_object_name_by_id(scene.clone(), aid) {
+        .Some(aid) => match lc_object_name_by_id(scene, aid) {
             .Some(nm) => doc.active_object = .Some(nm),
             .None => doc.active_object = .None,
         },
         .None => doc.active_object = .None,
     }
     // World
-    let world = lc_build_world_dom(scene.clone(), mut doc)
+    let world = lc_build_world_dom(scene, mut doc)
     doc.worlds.push(move world)
     // Scene-level ext_states
     let mut_scene_extra_bytes = std.BTreeMap.new<str, Vec<u8>>()
@@ -8089,11 +8217,11 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     sc.frame_current = scene.frame_current
     sc.frame_start = scene.frame_start
     sc.frame_end = scene.frame_end
-    sc.render = lc_render_settings_to_dom(scene.clone())
-    sc.color = lc_color_settings_to_dom(scene.clone())
+    sc.render = lc_render_settings_to_dom(scene)
+    sc.color = lc_color_settings_to_dom(scene)
     sc.world = .Some("World".clone())
     match scene.active_camera {
-        .Some(cid) => match lc_doc_camera_object_name(doc.clone(), cid) {
+        .Some(cid) => match lc_doc_camera_object_name(doc, cid) {
             .Some(nm) => sc.camera = Option.Some(nm),
             .None => sc.camera = Option.None,
         },
@@ -8103,7 +8231,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     for i in 0u64..scene.shots.len() {
         let sm = scene.shots[i]
         let m = ba_commands.dom.TimeMarkerData.new(sm.name.clone(), sm.frame.to_i32())
-        match lc_doc_camera_object_name(doc.clone(), sm.camera_id) {
+        match lc_doc_camera_object_name(doc, sm.camera_id) {
             .Some(nm) => m.camera = Option.Some(nm),
             .None => m.camera = Option.Some("".clone()),
         }
@@ -8136,8 +8264,8 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         .None => {},
     }
     // Auxiliary blob (also persisted as scene idprop bytes for .blend round trips)
-    if lc_aux_needs(scene.clone()) {
-        match lc_aux_encode_hex(scene.clone()) {
+    if lc_aux_needs(scene) {
+        match lc_aux_encode_hex(scene) {
             .Some(h) => {
                 doc.extra_props.insert(lc_AUX_KEY.clone(), ba_commands.jv.str_v(h.clone()))
                 let hb = std.bytes.of_str(h).view_of()
@@ -8173,6 +8301,11 @@ priv fn lc_sim_auto_root(scene: SceneState) -> str needs { std.sys.Env } {
 
 priv fn lc_sim_material_name(scene: SceneState, idx: u32, prefix: str) -> str {
     if idx != std.u32.MAX {
+        for k in 0u64..scene.materials.len() {
+            if scene.materials[k].id == idx && !scene.materials[k].name.is_empty() {
+                return scene.materials[k].name.clone()
+            }
+        }
         let i = idx.to_u64()
         if i < scene.materials.len() && !scene.materials[i].name.is_empty() {
             return scene.materials[i].name.clone()
@@ -8181,34 +8314,53 @@ priv fn lc_sim_material_name(scene: SceneState, idx: u32, prefix: str) -> str {
     "${prefix}.${idx}"
 }
 
+priv fn lc_is_hex16(name: str) -> bool {
+    if name.len() != 16u64 { return false }
+    for i in 0u64..16u64 {
+        let c = name.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let lower = c >= 97u8 && c <= 102u8
+        let upper = c >= 65u8 && c <= 70u8
+        if !digit && !lower && !upper { return false }
+    }
+    true
+}
+
+priv fn lc_sim_source_dir(root: str, key: str) -> str {
+    match path_file_name(root.clone()) {
+        .Some(nm) => if lc_is_hex16(nm) { root.clone() } else { path_join(root, key) },
+        .None => path_join(root, key),
+    }
+}
+
 priv fn lc_build_persisted_sim_sources(scene: SceneState) -> Option<PersistedSimSources> needs { std.sys.Env } {
     if scene.snows.is_empty() && scene.liquids.is_empty() { return .None }
-    let auto_root = lc_sim_auto_root(scene.clone())
+    let auto_root = lc_sim_auto_root(scene)
     let out = PersistedSimSources.new()
     for i in 0u64..scene.snows.len() {
-        let snow = scene.snows[i].clone()
+        let snow = scene.snows[i]
         let root = match snow.cache_dir {
             .Some(d) => if !d.is_empty() { d.clone() } else { auto_root.clone() },
             .None => auto_root.clone(),
         }
-        let key = lc_sim_key16(snow_source_config_hash(snow.clone()))
+        let key = lc_sim_key16(snow_source_config_hash(snow))
         if i > std.u32.MAX.to_u64() { return .None }
         out.snow.push(PersistedSnowSource {
             index: i.to_u32(),
-            cache_dir: path_join(root, key),
+            cache_dir: lc_sim_source_dir(root, key),
             fps: snow.config.fps,
             last_frame: snow.config.last_frame,
             show_powder_mesh: snow.look.show_powder_mesh != 0u32,
             mist_density: snow.look.mist_density,
             mist_cell: snow.look.mist_cell,
-            snow_material: lc_sim_material_name(scene.clone(), snow.look.snow_material, "Snow".clone()),
-            flake_material: lc_sim_material_name(scene.clone(), snow.look.flake_material, "Snow.Flake".clone()),
-            powder_material: lc_sim_material_name(scene.clone(), snow.look.powder_material, "Snow.Powder".clone()),
+            snow_material: lc_sim_material_name(scene, snow.look.snow_material, "Snow".clone()),
+            flake_material: lc_sim_material_name(scene, snow.look.flake_material, "Snow.Flake".clone()),
+            powder_material: lc_sim_material_name(scene, snow.look.powder_material, "Snow.Powder".clone()),
             contact_targets: Vec.new<PersistedContactTarget>(),
         })
     }
     for i in 0u64..scene.liquids.len() {
-        let liq = scene.liquids[i].clone()
+        let liq = scene.liquids[i]
         if liq.kind != "jet" { continue }
         let root = match liq.cache_dir {
             .Some(d) => if !d.is_empty() { d.clone() } else { path_join(auto_root.clone(), "liquid".clone()) },
@@ -8219,11 +8371,11 @@ priv fn lc_build_persisted_sim_sources(scene: SceneState) -> Option<PersistedSim
         let fps = if std.f32.is_finite(liq.fps) && liq.fps >= 0.0f32 { liq.fps } else { 0.0f32 }
         out.liquids.push(PersistedLiquidSource {
             index: i.to_u32(),
-            cache_dir: path_join(root, key),
+            cache_dir: lc_sim_source_dir(root, key),
             fps: fps,
-            body_material: lc_sim_material_name(scene.clone(), liq.material, "Liquid.Body".clone()),
-            spray_material: lc_sim_material_name(scene.clone(), liq.spray_material, "Liquid.Spray".clone()),
-            pool_material: lc_sim_material_name(scene.clone(), liq.material, "Liquid.Pool".clone()),
+            body_material: lc_sim_material_name(scene, liq.material, "Liquid.Body".clone()),
+            spray_material: lc_sim_material_name(scene, liq.spray_material, "Liquid.Spray".clone()),
+            pool_material: lc_sim_material_name(scene, liq.material, "Liquid.Pool".clone()),
         })
     }
     if out.is_empty() { return .None }
@@ -8302,7 +8454,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.images[i].name.clone()
         for j in 0u64..old_doc.images.len() {
             if old_doc.images[j].name != nm { continue }
-            let od = old_doc.images[j].clone()
+            let od = old_doc.images[j]
             if doc.images[i].library is .None && od.library is .Some(_) { doc.images[i].library = od.library.clone() }
             if doc.images[i].filepath.is_empty() && !od.filepath.is_empty() { doc.images[i].filepath = od.filepath.clone() }
             if doc.images[i].packed_bytes.is_empty() && !od.packed_bytes.is_empty()
@@ -8328,7 +8480,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.lights[i].name.clone()
         for j in 0u64..old_doc.lights.len() {
             if old_doc.lights[j].name != nm { continue }
-            let od = old_doc.lights[j].clone()
+            let od = old_doc.lights[j]
             if doc.lights[i].library is .None && od.library is .Some(_) { doc.lights[i].library = od.library.clone() }
             break
         }
@@ -8337,7 +8489,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.cameras[i].name.clone()
         for j in 0u64..old_doc.cameras.len() {
             if old_doc.cameras[j].name != nm { continue }
-            let od = old_doc.cameras[j].clone()
+            let od = old_doc.cameras[j]
             if doc.cameras[i].library is .None && od.library is .Some(_) { doc.cameras[i].library = od.library.clone() }
             break
         }
@@ -8346,7 +8498,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.armatures[i].name.clone()
         for j in 0u64..old_doc.armatures.len() {
             if old_doc.armatures[j].name != nm { continue }
-            let od = old_doc.armatures[j].clone()
+            let od = old_doc.armatures[j]
             if doc.armatures[i].library is .None && od.library is .Some(_) { doc.armatures[i].library = od.library.clone() }
             break
         }
@@ -8355,7 +8507,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.curves[i].name.clone()
         for j in 0u64..old_doc.curves.len() {
             if old_doc.curves[j].name != nm { continue }
-            let od = old_doc.curves[j].clone()
+            let od = old_doc.curves[j]
             if doc.curves[i].library is .None && od.library is .Some(_) { doc.curves[i].library = od.library.clone() }
             break
         }
@@ -8364,7 +8516,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.collections[i].name.clone()
         for j in 0u64..old_doc.collections.len() {
             if old_doc.collections[j].name != nm { continue }
-            let od = old_doc.collections[j].clone()
+            let od = old_doc.collections[j]
             if doc.collections[i].library is .None && od.library is .Some(_) { doc.collections[i].library = od.library.clone() }
             if !doc.collections[i].is_override && od.is_override { doc.collections[i].is_override = true }
             break
@@ -8374,9 +8526,12 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.meshes[i].name.clone()
         for j in 0u64..old_doc.meshes.len() {
             if old_doc.meshes[j].name != nm { continue }
-            let od = old_doc.meshes[j].clone()
+            let od = old_doc.meshes[j]
             if doc.meshes[i].library is .None && od.library is .Some(_) { doc.meshes[i].library = od.library.clone() }
-            if doc.meshes[i].materials.is_empty() && !od.materials.is_empty() {
+            let linked_mesh = od.library is .Some(_) || doc.meshes[i].library is .Some(_)
+                || lc_dom_prop_bool(od.props.clone(), "is_override", false)
+                || lc_dom_prop_bool(doc.meshes[i].props.clone(), "is_override", false)
+            if doc.meshes[i].materials.is_empty() && !od.materials.is_empty() && linked_mesh {
                 doc.meshes[i].materials = od.materials.clone()
             }
             if !doc.meshes[i].props.contains("is_override") {
@@ -8397,7 +8552,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let nm = doc.materials[i].name.clone()
         for j in 0u64..old_doc.materials.len() {
             if old_doc.materials[j].name != nm { continue }
-            let od = old_doc.materials[j].clone()
+            let od = old_doc.materials[j]
             if doc.materials[i].library is .None && od.library is .Some(_) { doc.materials[i].library = od.library.clone() }
             if od.use_fake_user { doc.materials[i].use_fake_user = true }
             if !doc.materials[i].props.contains("is_override") {
@@ -8420,7 +8575,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let mut_found = false
         for j in 0u64..old_doc.objects.len() {
             if old_doc.objects[j].name != nm || old_doc.objects[j].is_override != is_ov { continue }
-            let od = old_doc.objects[j].clone()
+            let od = old_doc.objects[j]
             if doc.objects[i].library is .None && od.library is .Some(_) { doc.objects[i].library = od.library.clone() }
             if doc.objects[i].override_ref is .None && od.override_ref is .Some(_) { doc.objects[i].override_ref = od.override_ref.clone() }
             mut_found = true
@@ -8429,7 +8584,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         if mut_found { continue }
         for j in 0u64..old_doc.objects.len() {
             if old_doc.objects[j].name != nm { continue }
-            let od = old_doc.objects[j].clone()
+            let od = old_doc.objects[j]
             if doc.objects[i].library is .None && od.library is .Some(_) { doc.objects[i].library = od.library.clone() }
             if doc.objects[i].override_ref is .None && od.override_ref is .Some(_) { doc.objects[i].override_ref = od.override_ref.clone() }
             break
@@ -8443,7 +8598,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
         let first_slots = Vec.new<str>()
         let mut_ok = true
         for oi in 0u64..doc.objects.len() {
-            let o = doc.objects[oi].clone()
+            let o = doc.objects[oi]
             if !(o.obj_type == "MESH" || o.data_kind is .Mesh) { continue }
             if o.data_id != mid || o.material_slots.is_empty() { continue }
             if count == 0u64 {
@@ -8461,7 +8616,7 @@ priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_comma
 
 priv fn lc_preserve_shadow_objects(mut doc: ba_commands.dom.MemDoc, old_doc: ba_commands.dom.MemDoc) {
     for i in 0u64..old_doc.objects.len() {
-        let so = old_doc.objects[i].clone()
+        let so = old_doc.objects[i]
         if so.is_override { continue }
         match so.library {
             .Some(_) => {},
@@ -8479,8 +8634,8 @@ priv fn lc_preserve_shadow_objects(mut doc: ba_commands.dom.MemDoc, old_doc: ba_
         }
         if !needed || exists { continue }
         let mut_sh = so.clone()
-        let dname = lc_doc_obj_data_name(old_doc.clone(), so.clone())
-        let nid = lc_doc_data_id_by_name(doc.clone(), so.clone(), dname)
+        let dname = lc_doc_obj_data_name(old_doc, so)
+        let nid = lc_doc_data_id_by_name(doc, so, dname)
         mut_sh.data_id = nid
         mut_sh.id = lc_alloc_doc_id(mut doc)
         if mut_sh.data_id != 0u64 {
@@ -8499,22 +8654,23 @@ priv fn lc_preserve_shadow_objects(mut doc: ba_commands.dom.MemDoc, old_doc: ba_
 }
 
 pub fn apply_scene_to_cmd_engine(scene: SceneState, mut e: ba_commands.dom.NativeEngine) -> Result<(), str> needs { std.sys.Env } {
-    let old_doc = e.doc.clone()
-    let scv = scene.clone()
-    if !scv.snows.is_empty() || !scv.liquids.is_empty() {
-        match lc_build_persisted_sim_sources(scv.clone()) {
+    let sim_enc: Vec<u8> = if !scene.snows.is_empty() || !scene.liquids.is_empty() {
+        match lc_build_persisted_sim_sources(scene) {
             .Some(p) => {
                 let enc = try { encode_persisted_sim_sources(p)? } catch { FfiError { .. } => Vec.new<u8>() }
-                if !enc.is_empty() {
-                    scv.idprops.insert(SIM_SOURCES_PROP.clone(), IdProp.Bytes { value: enc })
-                }
+                enc
             },
-            .None => {},
+            .None => Vec.new<u8>(),
         }
+    } else {
+        Vec.new<u8>()
     }
-    let doc = lc_build_doc_from_scene(scv)
-    lc_apply_old_doc_meta(mut doc, old_doc.clone())
-    lc_preserve_shadow_objects(mut doc, old_doc)
+    let doc = lc_build_doc_from_scene(scene)
+    if !sim_enc.is_empty() && doc.scenes.len() > 0u64 {
+        doc.scenes[0u64].idprop_bytes.insert(SIM_SOURCES_PROP.clone(), sim_enc)
+    }
+    lc_apply_old_doc_meta(mut doc, e.doc)
+    lc_preserve_shadow_objects(mut doc, e.doc)
     e.doc = move doc
     e.doc_gen = std.u64.saturating_add(e.doc_gen, 1u64)
     e.doc.generation = e.doc_gen
@@ -8575,7 +8731,7 @@ priv fn lc_mesh_tris(mesh: MeshData) -> Vec<[u32; 3]> {
 }
 
 priv fn lc_rmesh_from_mesh(mesh: MeshData) -> ba_remesh_gpu.Mesh {
-    let tris = lc_mesh_tris(mesh.clone())
+    let tris = lc_mesh_tris(mesh)
     let mats = Vec.new<u32>()
     if mesh.material_indices.len() == tris.len() {
         for i in 0u64..mesh.material_indices.len() { mats.push(mesh.material_indices[i]) }
@@ -8627,7 +8783,7 @@ priv fn lc_csg_from_mesh(mesh: MeshData) -> ba_shape.csg.Mesh {
         let p = mesh.positions[i]
         positions.push(ba_shape.csg.Vec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
     }
-    let tris = lc_mesh_tris(mesh.clone())
+    let tris = lc_mesh_tris(mesh)
     let out = ba_shape.csg.Mesh.new()
     out.positions = positions
     out.triangles = tris
@@ -9015,12 +9171,12 @@ priv fn lc_export_model_gltf(model: ba_commands.assets.model.Model, ce: ba_comma
 
 priv fn lc_export_model_formats(scene: SceneState, path: str, fmt: str, objects: Vec<str>, selected_only: bool, apply_modifiers: bool, embed: bool, export_anim: bool, frame_start: Option<i64>, frame_end: Option<i64>) -> () needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } fails { FfiError } {
     if fmt == "blend" {
-        let bytes = lc_save_blend_bytes(scene.clone(), false)?
+        let bytes = lc_save_blend_bytes(scene, false)?
         lc_write_file(path, bytes.view_of())?
         return
     }
     if fmt == "glb" || fmt == "gltf" || fmt == "fbx" {
-        let ce = match cmd_engine_from_scene(scene.clone()) {
+        let ce = match cmd_engine_from_scene(scene) {
             .Ok(v) => v,
             .Err(msg) => fail err_engine(msg),
         }
@@ -9114,7 +9270,7 @@ priv fn lc_export_model_formats(scene: SceneState, path: str, fmt: str, objects:
         return
     }
     if fmt == "bvh" {
-        let ce = match cmd_engine_from_scene(scene.clone()) {
+        let ce = match cmd_engine_from_scene(scene) {
             .Ok(v) => v,
             .Err(msg) => fail err_engine(msg),
         }
@@ -9273,7 +9429,7 @@ pub layer CoreBackendLive: CoreBackend needs {
         if !std.f32.is_finite(adaptivity) {
             fail err_invalid("adaptivity must be finite")
         }
-        let rm = lc_rmesh_from_mesh(mesh.clone())
+        let rm = lc_rmesh_from_mesh(mesh)
         let st = ba_remesh_gpu.Settings.default()
         st.voxel_size = voxel_size
         let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = if ba_host.gpu_available() {
@@ -9291,7 +9447,7 @@ pub layer CoreBackendLive: CoreBackend needs {
         if target_faces == 0u32 {
             fail err_invalid("target face count must be positive")
         }
-        let rm = lc_rmesh_from_mesh(mesh.clone())
+        let rm = lc_rmesh_from_mesh(mesh)
         let cfg = ba_remesh_gpu.Decimate {
             target_tris: target_faces.to_u64(),
             preserve_uv_seams: true,
@@ -9309,13 +9465,13 @@ pub layer CoreBackendLive: CoreBackend needs {
         if !std.f32.is_finite(ratio) || ratio <= 0.0f32 || ratio > 1.0f32 {
             fail err_invalid("decimate ratio must be in (0, 1]")
         }
-        let tris = lc_mesh_tris(mesh.clone()).len()
+        let tris = lc_mesh_tris(mesh).len()
         if tris == 0u64 {
             fail err_invalid("mesh has no triangles to decimate")
         }
         let target = std.f32.round(ratio * tris.to_f32()).to_u64()
         let target_tris = if target < 1u64 { 1u64 } else { target }
-        let rm = lc_rmesh_from_mesh(mesh.clone())
+        let rm = lc_rmesh_from_mesh(mesh)
         let cfg = ba_remesh_gpu.Decimate {
             target_tris: target_tris,
             preserve_uv_seams: true,
@@ -10036,7 +10192,7 @@ priv fn lc_export_fbx_scene(scene: SceneState, path: str) -> () needs { std.sys.
                     for ci in 0u64..mesh.corner_verts.len() { idx.push(mesh.corner_verts[ci].to_i32()) }
                     for fi in 0u64..mesh.face_offsets.len() { offs.push(mesh.face_offsets[fi].to_i32()) }
                 } else {
-                    let tris = lc_mesh_tris(mesh.clone())
+                    let tris = lc_mesh_tris(mesh)
                     offs.push(0i32)
                     let off = 0i32
                     for ti in 0u64..tris.len() {
@@ -10168,7 +10324,7 @@ priv fn lc_link_copy_mesh(mut st: SceneState, src: SceneState, mid: u32, base_na
             let m = src.meshes[mi].clone()
             m.id = nid
             if unique_mesh {
-                let names = lc_st_mesh_names(st.clone())
+                let names = lc_st_mesh_names(st)
                 m.name = lc_unique_name(names.view_of(), base_name.clone())
             }
             st.meshes.push(m)
@@ -10794,7 +10950,7 @@ priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) 
             .Err(msg) => fail err_engine(msg),
         }
     } else {
-        match cmd_engine_from_scene(st.clone()) {
+        match cmd_engine_from_scene(st) {
             .Ok(v) => v,
             .Err(msg) => fail err_engine(msg),
         }
@@ -10858,25 +11014,29 @@ priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) 
     }
     let st_old = st.clone()
     st = scene_from_cmd_engine(ce2)
-    st = lc_restore_link_ids(st.clone(), st_old)
+    st = lc_restore_link_ids(st, st_old)
     st.edited = true
-    if make_override {
-        for oi in 0u64..st.objects.len() {
-            if st.objects[oi].library is .Some(_) {
-                st.objects[oi].is_override = true
-                if st.objects[oi].override_ref.is_empty() { st.objects[oi].override_ref = stored_path.clone() }
-            }
-        }
-        for mi in 0u64..st.meshes.len() {
-            if st.meshes[mi].library is .Some(_) { st.meshes[mi].is_override = true; if st.meshes[mi].override_ref.is_empty() { st.meshes[mi].override_ref = stored_path.clone() } }
-        }
-        for mi in 0u64..st.materials.len() {
-            if st.materials[mi].library is .Some(_) { st.materials[mi].is_override = true; if st.materials[mi].override_ref.is_empty() { st.materials[mi].override_ref = stored_path.clone() } }
-        }
-    }
     let out_ids = Vec.new<u32>()
     for ni in 0u64..out_names.len() {
-        match st.find_object_by_name(out_names[ni].clone()) {
+        let want_name = out_names[ni].clone()
+        let pick_opt: Option<u64> = .None
+        if make_override {
+            for oi in 0u64..st.objects.len() {
+                let o = st.objects[oi]
+                if o.name == want_name && o.library is .None && o.is_override {
+                    pick_opt = .Some(oi)
+                    break
+                }
+            }
+        }
+        let pick = match pick_opt {
+            .Some(pi) => Option<u64>.Some(pi)
+            .None => match st.find_object_by_name(want_name) {
+                .Some(fi) => Option<u64>.Some(fi)
+                .None => Option<u64>.None
+            }
+        }
+        match pick {
             .Some(oi) => {
                 let id = st.objects[oi].id
                 if !lc_u32_contains(out_ids.clone().view_of(), id) { out_ids.push(id) }

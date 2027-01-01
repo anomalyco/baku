@@ -4782,7 +4782,10 @@ pub fn blend_local_image_paths(bytes: [u8]) -> Result<Vec<str>, str> {
         .None => return .Err("missing SDNA"),
     }
     let out = Vec.new<str>()
-    let fp_span_opt = sdna_member1(dna, "Image", "filepath")
+    let fp_span_opt = match sdna_member1(dna, "Image", "filepath") {
+        .Some(sp) => Option.Some(sp),
+        .None => sdna_member1(dna, "Image", "name"),
+    }
     let .Some(fp_span) = fp_span_opt else { return .Ok(out) }
     let lib_span_opt = sdna_member2(dna, "Image", "id", "lib")
     let sz_opt = sdna_struct_size(dna, "Image")

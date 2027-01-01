@@ -484,12 +484,19 @@ priv fn lm_ext_error_text(e: ba_ext.NativeExtError) -> str {
     ba_ext.NativeExtError.format(e)
 }
 
-priv fn lm_reg_take() -> ba_ext.NativeExtRegistry needs { ba_host.HostOs, FfiOs, ba_ext.ExtOs } {
-    let reg = ba_host.ext_reg_take()
+priv fn lm_reg_reentrant_err() -> FfiError {
+    err_invalid("re-entrant extension registry access during extension initialization is not supported")
+}
+
+priv fn lm_reg_take() -> Option<ba_ext.NativeExtRegistry> needs { ba_host.HostOs, FfiOs, ba_ext.ExtOs } {
+    let reg = match ba_host.ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .None,
+    }
     let lookup = FfiOs.host_lookup_fn_addr()
     reg.set_host_lookup(lookup)
     ba_ext.set_default_host_lookup(lookup)
-    reg
+    .Some(reg)
 }
 
 priv fn lm_reg_put(move reg: ba_ext.NativeExtRegistry) needs { ba_host.HostOs, ba_ext.ExtOs } {
@@ -1340,7 +1347,10 @@ pub layer ExtBackendLive: ExtBackend needs {
     std.sys.Env,
 } {
     fn discover(root: str) -> Vec<ExtInfo> fails { FfiError } {
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let extra = Vec.new<str>()
         if !root.is_empty() {
             extra.push(root.clone())
@@ -1360,7 +1370,10 @@ pub layer ExtBackendLive: ExtBackend needs {
     }
 
     fn load(path: str) -> ExtInfo fails { FfiError } {
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let res = reg.load_path(path)
         lm_reg_put(move reg)
         match res {
@@ -1371,7 +1384,10 @@ pub layer ExtBackendLive: ExtBackend needs {
 
     fn call(ext_id: str, op: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
         let _ = ext_id
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let tgt = reg.lookup_op(op.clone())
         lm_reg_put(move reg)
         match tgt {
@@ -1389,7 +1405,10 @@ pub layer ExtBackendLive: ExtBackend needs {
         let slot = decoded.0
         let frame = decoded.1
         let inputs = decoded.2
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let tgt = reg.lookup_eval(ext_id.clone())
         if tgt is .None {
             let empty_dirs = Vec.new<str>()
@@ -1417,7 +1436,10 @@ pub layer ExtBackendLive: ExtBackend needs {
     fn panel(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
         let _ = scene_handle
         let slot = lm_decode_panel_payload(payload)?
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let tgt = reg.lookup_panel(ext_id.clone())
         if tgt is .None {
             if reg.get_extension(ext_id.clone()) is .Some(info) {
@@ -1441,7 +1463,10 @@ pub layer ExtBackendLive: ExtBackend needs {
         let decoded = lm_decode_overlay_payload(payload)?
         let slot = decoded.0
         let frame = decoded.1
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let tgt = reg.lookup_overlay_build(ext_id.clone())
         if tgt is .None {
             if reg.get_extension(ext_id.clone()) is .Some(info) {
@@ -1461,7 +1486,10 @@ pub layer ExtBackendLive: ExtBackend needs {
     }
 
     fn validate_slot(slot_id: str, bytes: [u8]) -> () fails { FfiError } {
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let tgt = reg.lookup_slot_validate(slot_id.clone())
         lm_reg_put(move reg)
         match tgt {
@@ -1474,7 +1502,10 @@ pub layer ExtBackendLive: ExtBackend needs {
     }
 
     fn describe_evaluator(eval_id: str) -> EvaluatorDesc fails { FfiError } {
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let slot_opt = reg.slot_id_for_evaluator(eval_id.clone())
         let missing = slot_opt.is_none()
         let disc_detail = ""
@@ -1542,7 +1573,10 @@ pub layer ExtBackendLive: ExtBackend needs {
 
     fn library(ext_id: str, query: [u8]) -> Vec<u8> fails { FfiError } {
         let _ = query
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let tgt = reg.lookup_library_list(ext_id.clone())
         lm_reg_put(move reg)
         match tgt {
@@ -1558,7 +1592,10 @@ pub layer ExtBackendLive: ExtBackend needs {
         if !std.f32.is_finite(frame) {
             fail err_invalid("frame must be finite")
         }
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let actor_opt = reg.actor(ext_id.clone())
         let tgt = reg.lookup_eval(ext_id.clone())
         if tgt is .None {
@@ -1596,7 +1633,10 @@ pub layer ExtBackendLive: ExtBackend needs {
             .Ok(s) => s,
             .Err(_) => fail err_invalid("library item id must be UTF-8"),
         }
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let info_res = reg.library_info(ext_id.clone())
         let tgt = reg.lookup_library_apply(ext_id.clone())
         lm_reg_put(move reg)
@@ -1618,7 +1658,10 @@ pub layer ExtBackendLive: ExtBackend needs {
     }
 
     fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError } {
-        let reg = lm_reg_take()
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
         let tgt = reg.lookup_actor_setup(eval_id.clone())
         if tgt is .None {
             let empty_dirs = Vec.new<str>()

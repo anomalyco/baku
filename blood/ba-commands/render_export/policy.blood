@@ -606,6 +606,205 @@ pub fn is_io_not_found(e: std.sys.IoError) -> bool {
     }
 }
 
+
+/// True when `p` (already normalized) is contained by either the lexical
+/// root spelling or its canonical physical form.
+priv fn path_inside_root_any(p: str, root_norm: str, canon_root: str) -> bool {
+    let pn = ba_commands.path.normalize(p)
+    if root_norm.len() > 0u64 && path_starts_with_dir(pn.clone(), root_norm) { return true }
+    if canon_root.len() > 0u64 && path_starts_with_dir(pn, canon_root) { return true }
+    false
+}
+
+/// Root-aware symlink chain walk for explicit asset roots. Returns the first
+/// protected or out-of-root lexical target (including dangling links).
+priv fn check_symlink_confinement_root(
+    raw_path: str,
+    root_norm: str,
+    canon_root: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let current: str = raw_path.clone()
+    let hop: u64 = 0u64
+    while hop < MAX_SYMLINK_HOPS {
+        hop += 1u64
+        if !path_inside_root_any(current.clone(), root_norm, canon_root) {
+            return .Some(current.clone())
+        }
+        let link_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(current)
+        match link_res {
+            .Ok(target) => {
+                let next: str = if ba_commands.path.is_abs(target) {
+                    target.clone()
+                } else {
+                    let parent = ba_commands.path.parent_or_empty(current)
+                    ba_commands.path.join(parent, target)
+                }
+                if is_protected_path(next) { return .Some(next.clone()) }
+                if !path_inside_root_any(next.clone(), root_norm, canon_root) {
+                    return .Some(next.clone())
+                }
+                let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(next)
+                match canon_res {
+                    .Ok(c) => {
+                        if is_protected_path(c) { return .Some(c.clone()) }
+                        if !path_starts_with_dir(ba_commands.path.normalize(c.clone()), canon_root) {
+                            return .Some(c.clone())
+                        }
+                    }
+                    .Err(_e) => {}
+                }
+                current = next
+                continue
+            }
+            .Err(_e) => {}
+        }
+        let ancestors = path_ancestors(current)
+        let followed_ancestor = false
+        let k: u64 = 1u64
+        while k < ancestors.len() {
+            let ancestor = ancestors[k].clone()
+            if !path_inside_root_any(ancestor.clone(), root_norm, canon_root) {
+                break
+            }
+            let alink_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(ancestor)
+            match alink_res {
+                .Ok(atarget) => {
+                    let resolved_anc: str = if ba_commands.path.is_abs(atarget) {
+                        atarget.clone()
+                    } else {
+                        let ap = ba_commands.path.parent_or_empty(ancestor)
+                        ba_commands.path.join(ap, atarget)
+                    }
+                    let rest: str = match ba_commands.path.strip_prefix_path(current, ancestor) {
+                        .Some(r) => r.clone(),
+                        .None => "",
+                    }
+                    let next = ba_commands.path.join(resolved_anc, rest)
+                    if is_protected_path(resolved_anc) || is_protected_path(next) {
+                        return .Some(next.clone())
+                    }
+                    if !path_inside_root_any(resolved_anc.clone(), root_norm, canon_root)
+                        || !path_inside_root_any(next.clone(), root_norm, canon_root) {
+                        return .Some(next.clone())
+                    }
+                    current = next
+                    followed_ancestor = true
+                    break
+                }
+                .Err(_e) => {}
+            }
+            let ac_res: Result<str, std.sys.IoError> = ba_commands.path.physical(ancestor)
+            match ac_res {
+                .Ok(ac) => {
+                    if is_protected_path(ac) { return .Some(ac.clone()) }
+                    let rest: str = match ba_commands.path.strip_prefix_path(current, ancestor) {
+                        .Some(r) => r.clone(),
+                        .None => "",
+                    }
+                    let combined = ba_commands.path.join(ac, rest)
+                    if is_protected_path(combined) { return .Some(combined.clone()) }
+                    if !path_inside_root_any(ac.clone(), root_norm, canon_root)
+                        || !path_inside_root_any(combined.clone(), root_norm, canon_root) {
+                        return .Some(combined.clone())
+                    }
+                    break
+                }
+                .Err(_e) => {}
+            }
+            k += 1u64
+        }
+        if !followed_ancestor { break }
+    }
+    .None
+}
+
+/// Validate a path against an EXPLICIT asset root: canonical/physical target
+/// must remain inside the canonical root, sensitive paths are denied both
+/// lexically and after following symlinks (including dangling targets), and
+/// the target must be a non-empty regular file/directory as requested.
+pub fn check_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> Result<str, ExportError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    if !ba_commands.path.is_abs(raw_path) || !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
+        return .Err(ExportError.denied(raw_path))
+    }
+    let lexical = ba_commands.path.normalize(raw_path)
+    if is_protected_path(raw_path) || is_protected_path(lexical) {
+        return .Err(ExportError.denied(lexical))
+    }
+    let root_norm = ba_commands.path.normalize(root_raw)
+    let canon_root = match canonicalize_opt(root_raw) {
+        .Some(c) => ba_commands.path.normalize(c),
+        .None => root_norm.clone(),
+    }
+    if is_protected_path(canon_root) {
+        return .Err(ExportError.denied(canon_root))
+    }
+    if !path_inside_root_any(lexical.clone(), root_norm.clone(), canon_root.clone()) {
+        return .Err(ExportError.denied(lexical))
+    }
+    let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(raw_path)
+    match canon_res {
+        .Ok(canonical_raw) => {
+            let canonical = ba_commands.path.normalize(canonical_raw)
+            if is_protected_path(canonical) {
+                if canonical != lexical {
+                    return .Err(ExportError.denied_symlink(lexical, canonical))
+                }
+                return .Err(ExportError.denied(canonical))
+            }
+            if !path_starts_with_dir(canonical.clone(), canon_root) {
+                if canonical != lexical {
+                    return .Err(ExportError.denied_symlink(lexical, canonical))
+                }
+                return .Err(ExportError.denied(canonical))
+            }
+            let meta_res: Result<std.sys.Stat, std.sys.IoError> = ba_commands.path.stat_follow(canonical)
+            let meta = match meta_res {
+                .Ok(m) => m,
+                .Err(e) => {
+                    match e.kind {
+                        .NotFound => return .Err(ExportError.missing_path("file not found", lexical)),
+                        _ => return .Err(ExportError.missing_path("cannot inspect file", lexical)),
+                    }
+                },
+            }
+            if require_file {
+                match meta.kind {
+                    .File => {}
+                    _ => return .Err(ExportError.denied(lexical)),
+                }
+                if meta.len == 0u64 {
+                    return .Err(ExportError.missing_path("file is empty", lexical))
+                }
+            } else {
+                match meta.kind {
+                    .Dir => {}
+                    _ => return .Err(ExportError.missing_path("target is not a directory", lexical)),
+                }
+            }
+            .Ok(canonical)
+        }
+        .Err(err) => {
+            match check_symlink_confinement(raw_path) {
+                .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
+                .None => {}
+            }
+            match check_symlink_confinement_root(raw_path, root_norm, canon_root) {
+                .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
+                .None => {}
+            }
+            if is_io_permission_denied(err) {
+                return .Err(ExportError.denied(lexical))
+            }
+            if is_io_not_found(err) {
+                return .Err(ExportError.missing_path("file not found", lexical))
+            }
+            .Err(ExportError.missing_path("cannot resolve path", lexical))
+        }
+    }
+}
+
 /// Validate a resolved Home asset path against the sensitive-path denylist,
 /// both lexically AND after canonicalization so symlinks can NEVER bypass it.
 ///

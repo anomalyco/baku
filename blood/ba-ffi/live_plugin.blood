@@ -517,7 +517,7 @@ priv fn lp_prepare_has_live_aux(e: ba_commands.dom.NativeEngine) -> bool {
         }
     }
     if has_aux {
-        let aux_opt = lc_aux_decode(e.doc.clone())
+        let aux_opt = lc_aux_decode(e.doc)
         match aux_opt {
             .Some(aux) => {
                 if !aux.snows.is_empty() || !aux.liquids.is_empty() || !aux.smokes.is_empty()
@@ -543,14 +543,21 @@ priv fn lp_prepare_key_hash_from_name(name: str) -> Option<[u8; 32]> {
     let dec = try std.enc.hex_decode_vec(name)
     match dec {
         .Ok(key_bytes) => {
-            if key_bytes.len() == 16u64 {
-                for ki in 0u64..16u64 { hash[ki] = key_bytes[ki] }
+            if key_bytes.len() == 8u64 {
+                for ki in 0u64..8u64 { hash[ki] = key_bytes[ki] }
                 ok = true
             }
         },
         .Err(_) => {},
     }
     if ok { .Some(hash) } else { .None }
+}
+
+priv fn lp_prepare_hash8_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for ki in 0u64..8u64 {
+        if a[ki] != b[ki] { return false }
+    }
+    true
 }
 
 priv fn lp_prepare_dir_has_frames(dir: str, is_snow: bool) -> bool needs { std.sys.Fs } {
@@ -665,7 +672,7 @@ priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) -> bool needs { std.
                             match st.snows[idx].spec.clone() {
                                 .Some(sp0) => {
                                     let sp = sp0.clone()
-                                    if sp.config_hash != hash {
+                                    if !lp_prepare_hash8_eq(sp.config_hash, hash) {
                                         sp.config_hash = hash
                                         st.snows[idx].spec = .Some(sp)
                                         st.edited = true
@@ -784,7 +791,7 @@ priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) -> bool needs { std.
             }
             match key_opt {
                 .Some(hash) => {
-                    if st.liquids[idx].config_hash != hash {
+                    if !lp_prepare_hash8_eq(st.liquids[idx].config_hash, hash) {
                         st.liquids[idx].config_hash = hash
                         st.edited = true
                         changed = true
@@ -825,10 +832,10 @@ priv fn lp_prepare_can_skip_liquid(st: SceneState) -> bool needs { std.sys.Fs } 
     if st.liquids.is_empty() { return false }
     for li in 0u64..st.liquids.len() {
         let src = st.liquids[li].clone()
-        let keyed = sim_persist_liquid_keyed_dir(src.clone())
+        let keyed = sim_persist_liquid_keyed_dir(src)
         if lp_prepare_cache_dir_present(src.cache_dir.clone(), keyed) { return false }
         let prefix = "Fluid.${li}."
-        if !lp_prepare_has_object_prefix(st.clone(), prefix) { return false }
+        if !lp_prepare_has_object_prefix(st, prefix) { return false }
     }
     true
 }
@@ -837,11 +844,11 @@ priv fn lp_prepare_can_skip_snow(st: SceneState) -> bool needs { std.sys.Fs } {
     if st.snows.is_empty() { return false }
     for si in 0u64..st.snows.len() {
         let src = st.snows[si].clone()
-        let keyed = sim_persist_snow_keyed_dir(src.clone())
+        let keyed = sim_persist_snow_keyed_dir(src)
         if lp_prepare_cache_dir_present(src.cache_dir.clone(), keyed) { return false }
         let prefix = "Snow.${si}"
-        if !lp_prepare_has_object_prefix(st.clone(), "SnowGPU")
-            && !lp_prepare_has_object_prefix(st.clone(), prefix) {
+        if !lp_prepare_has_object_prefix(st, "SnowGPU")
+            && !lp_prepare_has_object_prefix(st, prefix) {
             return false
         }
     }
@@ -882,7 +889,7 @@ priv fn lp_prepare_render_frames_inner(
                 "Render on this machine with ba run --frames, or s.render_sequence in the script.",
             ))
         }
-        let uncacheable = !st.smokes.is_empty() || lp_prepare_has_uncacheable_liquid(st.clone())
+        let uncacheable = !st.smokes.is_empty() || lp_prepare_has_uncacheable_liquid(st)
         if uncacheable {
             return .Err(ba_commands.jv.err_state_hint(
                 "render.sequence and farm renders cannot see the rain, smoke or replayed fluid of the session's Blood script",
@@ -892,7 +899,7 @@ priv fn lp_prepare_render_frames_inner(
     }
     let reopened = st.source_bytes is .Some(_)
     let changed = lp_prepare_reconcile_cache_dirs(mut st)
-    let has_solvable = !st.snows.is_empty() || lp_prepare_has_jet_liquid(st.clone())
+    let has_solvable = !st.snows.is_empty() || lp_prepare_has_jet_liquid(st)
     if allow_solve && !reopened && !frames.is_empty() && has_solvable {
         let solved = try engine_ensure_sim_frames(mut st, frames)
         match solved {
@@ -928,7 +935,7 @@ priv fn lp_prepare_render_frames_inner(
                         st.liquids[li0].frames = Map.new<u32, CachedJetSurface>()
                     }
                 }
-                let skip_liquids = !allow_solve && lp_prepare_can_skip_liquid(st.clone())
+                let skip_liquids = !allow_solve && lp_prepare_can_skip_liquid(st)
                 if !skip_liquids {
                     match engine_materialize_overlay_classified(mut st, mf) {
                         .Ok(did) => {
@@ -949,7 +956,7 @@ priv fn lp_prepare_render_frames_inner(
                 }
             }
             if !st.snows.is_empty() {
-                let skip_snow = !allow_solve && lp_prepare_can_skip_snow(st.clone())
+                let skip_snow = !allow_solve && lp_prepare_can_skip_snow(st)
                 if !skip_snow {
                     let snowed = try engine_materialize_snow_overlay(mut st, mf)
                     match snowed {
@@ -996,7 +1003,7 @@ priv fn lp_prepare_render_frames_inner(
     }
     if changed {
         lp_prepare_strip_frame_caches(mut st)
-        let specs_after = sim_specs_encode_scene(st.clone())
+        let specs_after = sim_specs_encode_scene(st)
         match apply_scene_to_cmd_engine(st, mut e) {
             .Ok(_) => {
                 sim_specs_store_engine(mut e, specs_after)

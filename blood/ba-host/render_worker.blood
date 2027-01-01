@@ -1847,7 +1847,10 @@ priv fn rw_render_task(mut rep: rw_Replica, task: rw_Task) -> Result<rw_Message,
         ba_core.CoreOs,
     } {
     if task.extensions.len() > 0u64 {
-        let reg = ba_host.ext_reg_take()
+        let reg = match ba_host.ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(rw_failure("re-entrant extension registry access during extension initialization is not supported")),
+        }
         let load_err: Option<str> = .None
         let xi: u64 = 0u64
         while xi < task.extensions.len() {

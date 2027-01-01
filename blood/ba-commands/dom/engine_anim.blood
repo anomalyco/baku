@@ -1427,7 +1427,7 @@ priv fn da_world_matrix_guarded(doc: MemDoc, oi: u64, visited: Vec<u64>) -> [f32
                                 let pw = da_world_matrix_guarded(doc, pi, now)
                                 let pinv = if da_is_zero16(obj.matrix_parent_inverse) { da_identity16() } else { obj.matrix_parent_inverse }
                                 if obj.parent_bone.len() > 0u64 {
-                                    match da_compute_pose_bones(doc.clone(), pi) {
+                                    match da_compute_pose_bones(doc, pi) {
                                         .Ok(bones) => {
                                             match da_find_eval_bone(bones, obj.parent_bone.clone()) {
                                                 .Some(bmat_local) => {
@@ -3964,7 +3964,7 @@ priv fn da_compute_pose_bones(doc: MemDoc, oi: u64) -> Result<Vec<EvaluatedBone>
         da_fk_rebuild(rest_mats.clone(), parents.clone(), base_q.clone(), base_loc.clone(), base_scale.clone(), overrides.clone())
     }
     if !rest_mode && n > 0u64 {
-        let arm_world = da_world_matrix_doc(doc.clone(), oi)
+        let arm_world = da_world_matrix_doc(doc, oi)
         let arm_inv: [f32; 16] = match da_mat4_inv_arr(arm_world) { .Some(x) => x, .None => da_identity16() }
         let arm_inv_mat = da_mat4_of(arm_inv)
         let cur_mats = mats.clone()
@@ -3993,22 +3993,22 @@ priv fn da_compute_pose_bones(doc: MemDoc, oi: u64) -> Result<Vec<EvaluatedBone>
                     .None => da_props_string(props.clone(), "target".clone())
                 }
                 let toi_opt: Option<u64> = match target_name_opt {
-                    .Some(nm) => da_obj_idx_by_name(doc.clone(), nm),
-                    .None => da_props_obj_idx(doc.clone(), props.clone(), "target".clone())
+                    .Some(nm) => da_obj_idx_by_name(doc, nm),
+                    .None => da_props_obj_idx(doc, props.clone(), "target".clone())
                 }
                 let toi = match toi_opt { .Some(x) => x, .None => continue }
-                let target_world = da_ik_translation(da_world_matrix_doc(doc.clone(), toi))
+                let target_world = da_ik_translation(da_world_matrix_doc(doc, toi))
                 let sub_name: str = if c.subtarget.len() > 0u64 {
                     c.subtarget.clone()
                 } else {
                     match da_props_string(props.clone(), "subtarget".clone()) { .Some(s) => s, .None => "" }
                 }
                 if sub_name.len() > 0u64 {
-                    match da_compute_pose_bones(doc.clone(), toi) {
+                    match da_compute_pose_bones(doc, toi) {
                         .Ok(tbones) => {
                             match da_find_eval_bone(tbones, sub_name.clone()) {
                                 .Some(bm) => {
-                                    let tw_mat = da_world_matrix_doc(doc.clone(), toi)
+                                    let tw_mat = da_world_matrix_doc(doc, toi)
                                     target_world = da_ik_translation(da_mat4_mul_arr(tw_mat, bm))
                                 },
                                 .None => {}
@@ -4018,21 +4018,21 @@ priv fn da_compute_pose_bones(doc: MemDoc, oi: u64) -> Result<Vec<EvaluatedBone>
                     }
                 }
                 let target_local = ba_commands.math.Mat4.transform_point(arm_inv_mat, target_world)
-                let pole_obj_opt = da_props_obj_idx(doc.clone(), props.clone(), "pole_target".clone())
+                let pole_obj_opt = da_props_obj_idx(doc, props.clone(), "pole_target".clone())
                 let pole_obj_opt2: Option<u64> = match pole_obj_opt {
                     .Some(x) => Option.Some(x),
-                    .None => da_props_obj_idx(doc.clone(), props.clone(), "pole_object".clone())
+                    .None => da_props_obj_idx(doc, props.clone(), "pole_object".clone())
                 }
                 let pole_local: Option<ba_commands.math.Vec3> = match pole_obj_opt2 {
                     .Some(poi) => {
-                        let pole_world = da_ik_translation(da_world_matrix_doc(doc.clone(), poi))
+                        let pole_world = da_ik_translation(da_world_matrix_doc(doc, poi))
                         let psub: str = match da_props_string(props.clone(), "pole_subtarget".clone()) { .Some(s) => s, .None => "" }
                         if psub.len() > 0u64 {
-                            match da_compute_pose_bones(doc.clone(), poi) {
+                            match da_compute_pose_bones(doc, poi) {
                                 .Ok(pbones) => {
                                     match da_find_eval_bone(pbones, psub.clone()) {
                                         .Some(bm) => {
-                                            let pw_mat = da_world_matrix_doc(doc.clone(), poi)
+                                            let pw_mat = da_world_matrix_doc(doc, poi)
                                             pole_world = da_ik_translation(da_mat4_mul_arr(pw_mat, bm))
                                         },
                                         .None => {}
@@ -5791,7 +5791,7 @@ priv fn da_data_transfer_geom(doc: MemDoc, oi: u64, g: MeshGeometry, m: Modifier
         .Some(n) => n,
         .None => return g.clone()
     }
-    let ti_opt = da_obj_name_idx(doc.clone(), tname)
+    let ti_opt = da_obj_name_idx(doc, tname)
     let ti: u64 = match ti_opt {
         .Some(t) => t,
         .None => return g.clone()
@@ -5799,7 +5799,7 @@ priv fn da_data_transfer_geom(doc: MemDoc, oi: u64, g: MeshGeometry, m: Modifier
     if ti == oi {
         return g.clone()
     }
-    let tg: MeshGeometry = match da_eval_mesh_geometry(doc.clone(), ti) {
+    let tg: MeshGeometry = match da_eval_mesh_geometry(doc, ti) {
         .Some(x) => x,
         .None => return g.clone()
     }
@@ -5829,8 +5829,8 @@ priv fn da_data_transfer_geom(doc: MemDoc, oi: u64, g: MeshGeometry, m: Modifier
     if !has_tuv {
         return g.clone()
     }
-    let sw = da_mat4_of(da_world_matrix_doc(doc.clone(), oi))
-    let tw = da_mat4_of(da_world_matrix_doc(doc.clone(), ti))
+    let sw = da_mat4_of(da_world_matrix_doc(doc, oi))
+    let tw = da_mat4_of(da_world_matrix_doc(doc, ti))
     let twp = Vec.with_capacity<ba_commands.math.Vec3>(tg.positions.len())
     let j: u64 = 0u64
     while j < tg.positions.len() {
@@ -6129,9 +6129,9 @@ priv fn da_eval_mesh_geometry_mode(doc: MemDoc, oi: u64, viewport: bool) -> Opti
         } else if kind == "TRIANGULATE" {
             g_out = da_triangulate_geom(mut g_out)
         } else if kind == "DATA_TRANSFER" {
-            g_out = da_data_transfer_geom(doc.clone(), oi, g_out.clone(), m.clone())
+            g_out = da_data_transfer_geom(doc, oi, g_out.clone(), m.clone())
         } else if kind == "MASK" {
-            g_out = da_mask_geom(doc.clone(), oi, g_out.clone(), m.clone())
+            g_out = da_mask_geom(doc, oi, g_out.clone(), m.clone())
         } else if kind == "ARMATURE" {
             g_out = da_skin_geometry(doc, oi, mut g_out, m)
         }
@@ -6149,7 +6149,7 @@ priv fn da_shrinkwrap_geom(doc: MemDoc, oi: u64, g_in: MeshGeometry, m: Modifier
         .Some(n) => n
         .None => return g.clone()
     }
-    let ti_opt = da_obj_name_idx(doc.clone(), tname)
+    let ti_opt = da_obj_name_idx(doc, tname)
     let ti: u64 = match ti_opt {
         .Some(t) => t,
         .None => return g.clone()
@@ -6157,7 +6157,7 @@ priv fn da_shrinkwrap_geom(doc: MemDoc, oi: u64, g_in: MeshGeometry, m: Modifier
     if ti == oi {
         return g.clone()
     }
-    let tg: MeshGeometry = match da_eval_mesh_geometry(doc.clone(), ti) {
+    let tg: MeshGeometry = match da_eval_mesh_geometry(doc, ti) {
         .Some(x) => x,
         .None => return g.clone()
     }
@@ -6166,13 +6166,13 @@ priv fn da_shrinkwrap_geom(doc: MemDoc, oi: u64, g_in: MeshGeometry, m: Modifier
     if ttris.len() == 0u64 || tg.positions.len() == 0u64 {
         return g.clone()
     }
-    let sw = da_mat4_of(da_world_matrix_doc(doc.clone(), oi))
+    let sw = da_mat4_of(da_world_matrix_doc(doc, oi))
     let sw_inv_opt = ba_commands.math.Mat4.inv(sw)
     let sw_inv = match sw_inv_opt {
         .Some(x) => x,
         .None => return g.clone()
     }
-    let tw = da_mat4_of(da_world_matrix_doc(doc.clone(), ti))
+    let tw = da_mat4_of(da_world_matrix_doc(doc, ti))
     let tpos_world = Vec.with_capacity<ba_commands.math.Vec3>(tg.positions.len())
     let pi: u64 = 0u64
     while pi < tg.positions.len() {
@@ -6542,11 +6542,11 @@ priv fn da_mesh_vertex_uvs(mesh: MeshData, g: MeshGeometry) -> Vec<[f32; 2]> {
 
 priv fn da_build_snapshot(e: NativeEngine, revision: u64) -> Snapshot {
     let doc = e.doc.clone()
-    let frame: i32 = match da_active_scene_idx(doc.clone()) {
+    let frame: i32 = match da_active_scene_idx(doc) {
         .Some(si) => doc.scenes[si].frame_current,
         .None => 0i32
     }
-    let subframe: f32 = match da_active_scene_idx(doc.clone()) {
+    let subframe: f32 = match da_active_scene_idx(doc) {
         .Some(si) => doc.scenes[si].frame_subframe,
         .None => 0.0f32
     }
@@ -6556,7 +6556,7 @@ priv fn da_build_snapshot(e: NativeEngine, revision: u64) -> Snapshot {
     snap.frame = frame
     snap.subframe = subframe
     snap.warnings = e.warnings_list.clone()
-    snap.assets = da_build_asset_records(doc.clone())
+    snap.assets = da_build_asset_records(doc)
     let oi: u64 = 0u64
     while oi < doc.objects.len() {
         let obj = doc.objects[oi].clone()
@@ -7118,11 +7118,11 @@ pub fn NativeEngine.ensure_object_pose(mut e: NativeEngine, obj: Handle) -> Resu
 
 pub fn NativeEngine.evaluated_bone_matrices(e: NativeEngine, arm_or_obj: Handle) -> Result<EvaluatedPose, ShimError> {
     let doc = e.doc.clone()
-    let frame_i: i32 = match da_active_scene_idx(doc.clone()) {
+    let frame_i: i32 = match da_active_scene_idx(doc) {
         .Some(si) => doc.scenes[si].frame_current,
         .None => 0i32
     }
-    let subframe: f32 = match da_active_scene_idx(doc.clone()) {
+    let subframe: f32 = match da_active_scene_idx(doc) {
         .Some(si) => doc.scenes[si].frame_subframe,
         .None => 0.0f32
     }
@@ -7130,24 +7130,24 @@ pub fn NativeEngine.evaluated_bone_matrices(e: NativeEngine, arm_or_obj: Handle)
     let pose_out = EvaluatedPose.default_pose()
     pose_out.world = da_identity16()
     if arm_or_obj.kind == Kind.Object {
-        let oi = da_resolve_object(doc.clone(), arm_or_obj)?
-        let bones = da_compute_pose_bones(doc.clone(), oi)?
-        pose_out.world = da_world_matrix_doc(doc.clone(), oi)
+        let oi = da_resolve_object(doc, arm_or_obj)?
+        let bones = da_compute_pose_bones(doc, oi)?
+        pose_out.world = da_world_matrix_doc(doc, oi)
         pose_out.bones = bones
         return .Ok(pose_out)
     }
-    let ai = da_resolve_armature(doc.clone(), arm_or_obj)?
+    let ai = da_resolve_armature(doc, arm_or_obj)?
     let arm = doc.armatures[ai].clone()
     let arm_id = arm.id
-    let oi_opt = da_obj_for_armature(doc.clone(), arm_id, ai)
+    let oi_opt = da_obj_for_armature(doc, arm_id, ai)
     match oi_opt {
         .Some(oi) => {
-            let bones = da_compute_pose_bones(doc.clone(), oi)?
-            pose_out.world = da_world_matrix_doc(doc.clone(), oi)
+            let bones = da_compute_pose_bones(doc, oi)?
+            pose_out.world = da_world_matrix_doc(doc, oi)
             pose_out.bones = bones
         },
         .None => {
-            let order = da_bone_order_indices(doc.clone(), ai)
+            let order = da_bone_order_indices(doc, ai)
             let out_b = Vec.new<EvaluatedBone>()
             let i: u64 = 0u64
             while i < order.len() {
@@ -7187,7 +7187,7 @@ pub fn NativeEngine.bound_action(e: NativeEngine, owner: Handle) -> Result<Optio
 }
 
 pub fn NativeEngine.bind_action(mut e: NativeEngine, owner: Handle, action: Option<BoundAction>) -> Result<(), ShimError> {
-    let info = da_anim_owner_info(e.doc.clone(), owner, "")?
+    let info = da_anim_owner_info(e.doc, owner, "")?
     match action {
         .Some(ba) => {
             match da_action_idx_by_id(e.doc, ba.action.id) {
@@ -7204,8 +7204,8 @@ pub fn NativeEngine.bind_action(mut e: NativeEngine, owner: Handle, action: Opti
 
 pub fn NativeEngine.keyframe_insert(mut e: NativeEngine, h: Handle, path: str, index: i32, frame: Option<f64>) -> Result<(), ShimError> {
     da_path_valid(path.clone())?
-    let f32_frame = da_frame_option_f32(e.doc.clone(), frame)?
-    let vals = da_read_handle_prop(e.doc.clone(), h, path.clone())?
+    let f32_frame = da_frame_option_f32(e.doc, frame)?
+    let vals = da_read_handle_prop(e.doc, h, path.clone())?
     if vals.len() == 0u64 {
         return .Err(ShimError.missing("property ${path}"))
     }
@@ -7219,7 +7219,7 @@ pub fn NativeEngine.keyframe_insert(mut e: NativeEngine, h: Handle, path: str, i
     if index < -1i32 {
         return .Err(ShimError.range("invalid array index"))
     }
-    let info = da_anim_owner_info(e.doc.clone(), h, path.clone())?
+    let info = da_anim_owner_info(e.doc, h, path.clone())?
     let code = info.0
     let idx = info.1
     let action_path = info.2
@@ -7248,7 +7248,7 @@ pub fn NativeEngine.keyframe_insert(mut e: NativeEngine, h: Handle, path: str, i
 
 pub fn NativeEngine.keyframes_insert(mut e: NativeEngine, h: Handle, path: str, keys: [(f64, Vec<f32>)]) -> Result<(), ShimError> {
     da_path_valid(path.clone())?
-    let vals = da_read_handle_prop(e.doc.clone(), h, path.clone())?
+    let vals = da_read_handle_prop(e.doc, h, path.clone())?
     let width = vals.len()
     if width == 0u64 {
         return .Err(ShimError.missing("property ${path}"))
@@ -7257,7 +7257,7 @@ pub fn NativeEngine.keyframes_insert(mut e: NativeEngine, h: Handle, path: str, 
     if frames.len() == 0u64 {
         return .Ok(())
     }
-    let info = da_anim_owner_info(e.doc.clone(), h, path.clone())?
+    let info = da_anim_owner_info(e.doc, h, path.clone())?
     let code = info.0
     let idx = info.1
     let action_path = info.2
@@ -7313,8 +7313,8 @@ pub fn NativeEngine.keyframe_delete(mut e: NativeEngine, h: Handle, path: str, i
     if index < -1i32 {
         return .Err(ShimError.range("invalid array index"))
     }
-    let f32_frame = da_frame_option_f32(e.doc.clone(), frame)?
-    let info = da_anim_owner_info(e.doc.clone(), h, path.clone())?
+    let f32_frame = da_frame_option_f32(e.doc, frame)?
+    let info = da_anim_owner_info(e.doc, h, path.clone())?
     let code = info.0
     let idx = info.1
     let action_path = info.2
@@ -7374,7 +7374,7 @@ pub fn NativeEngine.driver_add(mut e: NativeEngine, h: Handle, path: str, index:
     if index < -1i32 {
         return .Err(ShimError.range("invalid array index"))
     }
-    let vals = da_read_handle_prop(e.doc.clone(), h, path.clone())?
+    let vals = da_read_handle_prop(e.doc, h, path.clone())?
     if vals.len() == 0u64 {
         return .Err(ShimError.missing("property ${path}"))
     }
@@ -7391,7 +7391,7 @@ pub fn NativeEngine.driver_add(mut e: NativeEngine, h: Handle, path: str, index:
         }
         indices.push(index)
     }
-    let info = da_anim_owner_info(e.doc.clone(), h, path.clone())?
+    let info = da_anim_owner_info(e.doc, h, path.clone())?
     let code = info.0
     let idx = info.1
     let full_path = info.2
@@ -7429,7 +7429,7 @@ pub fn NativeEngine.driver_add(mut e: NativeEngine, h: Handle, path: str, index:
 
 pub fn NativeEngine.driver_variable_add(mut e: NativeEngine, driver: Handle, name: str) -> Result<Handle, ShimError> {
     da_valid_var_name(name.clone())?
-    let di = da_resolve_driver(e.doc.clone(), driver)?
+    let di = da_resolve_driver(e.doc, driver)?
     let dv = DriverVar.new(name.clone(), "SINGLE_PROP")
     e.doc.drivers[di].variables.push(dv)
     let vi = e.doc.drivers[di].variables.len()
@@ -7444,7 +7444,7 @@ pub fn NativeEngine.driver_set_variable_type(mut e: NativeEngine, variable: Hand
     if kind < 0i32 || kind > 4i32 {
         return .Err(ShimError.range("invalid driver variable type"))
     }
-    let pair = da_resolve_var(e.doc.clone(), variable)?
+    let pair = da_resolve_var(e.doc, variable)?
     e.doc.drivers[pair.0].variables[pair.1].var_type = da_var_type_name(kind)
     da_touch(mut e)
     .Ok(())
@@ -7454,7 +7454,7 @@ pub fn NativeEngine.driver_set_target(mut e: NativeEngine, variable: Handle, tar
     if target_index != 0u64 {
         return .Err(ShimError.range("driver target index out of range"))
     }
-    let pair = da_resolve_var(e.doc.clone(), variable)?
+    let pair = da_resolve_var(e.doc, variable)?
     let bad = false
     let pn: u64 = data_path.len()
     let pi: u64 = 0u64
@@ -7467,7 +7467,7 @@ pub fn NativeEngine.driver_set_target(mut e: NativeEngine, variable: Handle, tar
     }
     match id {
         .Some(th) => {
-            if th.id == 0u64 || !da_any_id_exists(e.doc.clone(), th.id) {
+            if th.id == 0u64 || !da_any_id_exists(e.doc, th.id) {
                 return .Err(ShimError.removed("missing driver target ID"))
             }
             e.doc.drivers[pair.0].variables[pair.1].target_id = "${th.id}"
@@ -7487,10 +7487,10 @@ pub fn NativeEngine.driver_set_target_id(mut e: NativeEngine, variable: Handle, 
     if target_index != 0u64 {
         return .Err(ShimError.range("driver target index out of range"))
     }
-    let pair = da_resolve_var(e.doc.clone(), variable)?
+    let pair = da_resolve_var(e.doc, variable)?
     match id {
         .Some(th) => {
-            if th.id == 0u64 || !da_any_id_exists(e.doc.clone(), th.id) {
+            if th.id == 0u64 || !da_any_id_exists(e.doc, th.id) {
                 return .Err(ShimError.removed("missing driver target ID"))
             }
             e.doc.drivers[pair.0].variables[pair.1].target_id = "${th.id}"
@@ -7506,7 +7506,7 @@ pub fn NativeEngine.driver_set_target_id(mut e: NativeEngine, variable: Handle, 
 }
 
 pub fn NativeEngine.driver_set_expression(mut e: NativeEngine, curve: Handle, expression: str) -> Result<(), ShimError> {
-    let di = da_resolve_driver(e.doc.clone(), curve)?
+    let di = da_resolve_driver(e.doc, curve)?
     let names = Vec.new<str>()
     let d = e.doc.drivers[di].clone()
     let i: u64 = 0u64
@@ -7639,7 +7639,7 @@ priv fn da_constraint_owner_target(doc: MemDoc, owner: Handle) -> Result<(u64, i
 }
 
 pub fn NativeEngine.constraints(e: NativeEngine, owner: Handle) -> Result<Vec<Handle>, ShimError> {
-    let target = da_constraint_owner_target(e.doc.clone(), owner)?
+    let target = da_constraint_owner_target(e.doc, owner)?
     let oi = target.0
     let pcode = target.1
     let pi = target.2
@@ -7663,7 +7663,7 @@ pub fn NativeEngine.constraints(e: NativeEngine, owner: Handle) -> Result<Vec<Ha
 }
 
 pub fn NativeEngine.create_constraint(mut e: NativeEngine, owner_handle: Handle, kind: str, name: str) -> Result<Handle, ShimError> {
-    let target = da_constraint_owner_target(e.doc.clone(), owner_handle)?
+    let target = da_constraint_owner_target(e.doc, owner_handle)?
     let oi = target.0
     let pcode = target.1
     let pi = target.2
@@ -7704,7 +7704,7 @@ pub fn NativeEngine.create_constraint(mut e: NativeEngine, owner_handle: Handle,
 }
 
 pub fn NativeEngine.remove_constraint(mut e: NativeEngine, owner_handle: Handle, constraint: Handle) -> Result<(), ShimError> {
-    let target = da_constraint_owner_target(e.doc.clone(), owner_handle)?
+    let target = da_constraint_owner_target(e.doc, owner_handle)?
     let oi = target.0
     let pcode = target.1
     let pi = target.2
@@ -7779,8 +7779,8 @@ pub fn NativeEngine.evaluated_mesh_named(e: NativeEngine, name: str) -> Result<E
 }
 
 pub fn NativeEngine.evaluated_mesh_named_viewport(e: NativeEngine, name: str) -> Result<EvaluatedMesh, ShimError> {
-    let doc = e.doc.clone()
-    let oi_opt = da_obj_name_idx(doc.clone(), name.clone())
+    let doc = e.doc
+    let oi_opt = da_obj_name_idx(doc, name.clone())
     let oi: u64 = match oi_opt {
         .Some(i) => i,
         .None => {
@@ -7795,12 +7795,12 @@ pub fn NativeEngine.evaluated_mesh_named_viewport(e: NativeEngine, name: str) ->
         }
     }
     let obj = doc.objects[oi].clone()
-    let mi_opt = da_mesh_idx_by_id(doc.clone(), obj.data_id)
+    let mi_opt = da_mesh_idx_by_id(doc, obj.data_id)
     let mi: u64 = match mi_opt {
         .Some(x) => x,
         .None => {
             if obj.obj_type == "MESH" {
-                match da_mesh_idx_by_name(doc.clone(), obj.name.clone()) {
+                match da_mesh_idx_by_name(doc, obj.name.clone()) {
                     .Some(x) => x,
                     .None => return .Err(ShimError.missing("mesh object ${name}"))
                 }
@@ -7810,14 +7810,14 @@ pub fn NativeEngine.evaluated_mesh_named_viewport(e: NativeEngine, name: str) ->
         }
     }
     let mesh = doc.meshes[mi].clone()
-    let g: MeshGeometry = match da_eval_mesh_geometry_mode(doc.clone(), oi, true) {
+    let g: MeshGeometry = match da_eval_mesh_geometry_mode(doc, oi, true) {
         .Some(x) => x,
         .None => return .Err(ShimError.missing("mesh object ${name}"))
     }
     let id = da_id16("Object", obj.name.clone(), obj.id)
     let em = EvaluatedMesh.new(id, obj.name.clone())
     em.geometry = da_id16("Mesh", mesh.name.clone(), mesh.id)
-    let world = da_world_matrix_doc(doc.clone(), oi)
+    let world = da_world_matrix_doc(doc, oi)
     em.transform = ba_commands.math.Mat4.to_affine(da_mat4_of(world))
     let pair = da_geom_triangles(g.clone())
     em.positions = g.positions.clone()
@@ -7841,7 +7841,7 @@ pub fn NativeEngine.evaluated_polygon_mesh_viewport(e: NativeEngine, object: Han
         .Some(x) => x,
         .None => return .Err(ShimError.removed("unknown object"))
     }
-    match da_eval_mesh_geometry_mode(e.doc.clone(), oi, true) {
+    match da_eval_mesh_geometry_mode(e.doc, oi, true) {
         .Some(g) => .Ok(.Some(g)),
         .None => .Ok(.None)
     }
@@ -7856,11 +7856,11 @@ pub fn NativeEngine.evaluated_polygon_mesh(e: NativeEngine, object: Handle) -> R
         .None => return .Err(ShimError.removed("unknown object"))
     }
     let doc = e.doc.clone()
-    let frame_i: i32 = match da_active_scene_idx(doc.clone()) {
+    let frame_i: i32 = match da_active_scene_idx(doc) {
         .Some(si) => doc.scenes[si].frame_current,
         .None => 0i32
     }
-    let subframe: f32 = match da_active_scene_idx(doc.clone()) {
+    let subframe: f32 = match da_active_scene_idx(doc) {
         .Some(si) => doc.scenes[si].frame_subframe,
         .None => 0.0f32
     }

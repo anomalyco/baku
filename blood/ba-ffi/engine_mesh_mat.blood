@@ -878,12 +878,17 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
     let p3: f32 = st.objects[oi].modifiers[found].spec.param3
     let count: u32 = st.objects[oi].modifiers[found].spec.count
     let flags: u32 = st.objects[oi].modifiers[found].spec.flags
+    let render_count: u32 = st.objects[oi].modifiers[found].render_count
     let known = false
     match kind {
         BA_MOD_SUBSURF => {
             match param_name {
-                "levels" | "level" | "param0" | "render_levels" => {
+                "levels" | "level" | "param0" => {
                     count = engine_mesh_mat_checked_count(value)?
+                    known = true
+                },
+                "render_levels" => {
+                    render_count = engine_mesh_mat_checked_count(value)?
                     known = true
                 },
                 _ => {},
@@ -1090,6 +1095,7 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
     st.objects[oi].modifiers[found].spec.param3 = p3
     st.objects[oi].modifiers[found].spec.count = count
     st.objects[oi].modifiers[found].spec.flags = flags
+    st.objects[oi].modifiers[found].render_count = render_count
     st.edited = true
 }
 
@@ -1758,7 +1764,7 @@ priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierE
 pub fn engine_apply_modifiers_to_mesh(mesh: MeshData, mods: [ModifierEntry]) -> MeshData fails { FfiError } {
     let work = mesh.clone()
     for k in 0u64..mods.len() {
-        if !mods[k].enabled { continue }
+        if !mods[k].enabled || !mods[k].show_viewport || !mods[k].show_render { continue }
         let entry = mods[k].clone()
         work = engine_mesh_mat_apply_mesh_modifier(mut work, entry)?
     }
@@ -1775,7 +1781,7 @@ priv fn engine_mesh_mat_apply_modifiers_inner(mut st: SceneState, id: u32) fails
     }
     let work = st.meshes[mi].clone()
     for k in 0u64..mods.len() {
-        if !mods[k].enabled { continue }
+        if !mods[k].enabled || !mods[k].show_viewport || !mods[k].show_render { continue }
         let entry = mods[k].clone()
         if entry.kind == BA_MOD_SHRINKWRAP {
             let target_id = engine_mesh_mat_modifier_target_id(st, entry)

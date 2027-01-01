@@ -713,6 +713,17 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 return
             }
         }
+        match permit_opt.clone() {
+            .Some(bp) => if !broker_check_permit(h, req.session.clone(), bp.clone(), fos_now_ms()) {
+                ipcb_write_refused(s, "invalid_permit", "cloud permit is missing, expired, or already consumed", "Retry the cloud operation to obtain a fresh permit.")?
+                return
+            },
+            .None => {},
+        }
+        if req.bundle_len > broker_MAX_SCENE {
+            ipcb_write_refused(s, "invalid_request", "input bundle size ${req.bundle_len} is outside the supported range", "Provide a non-empty scene no larger than 64 GiB.")?
+            return
+        }
         ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())?
         let stage_dir = std.path.join(root, "remote-run-stage")
         let touch_permit = permit_opt.clone()
@@ -833,6 +844,13 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 return
             }
         }
+        match permit_opt.clone() {
+            .Some(bp) => if !broker_check_permit(h, spec0.session.clone(), bp.clone(), fos_now_ms()) {
+                ipcb_write_refused(s, "invalid_permit", "cloud permit is missing, expired, or already consumed", "Retry the cloud operation to obtain a fresh permit.")?
+                return
+            },
+            .None => {},
+        }
         let pin_opt = try { Option.Some(wire_remote_scene_pin_decode(req.pin_bytes.clone())?) } catch {
             FarmError { .. } => {
                 ipcb_write_refused(s, "invalid_request", "invalid BRSP0001 scene pin in START_REMOTE request", "Send a valid pinned remote scene.")?
@@ -927,6 +945,13 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
                 return
             }
+        }
+        match permit_opt.clone() {
+            .Some(bp) => if !broker_check_permit(h, req.session.clone(), bp.clone(), fos_now_ms()) {
+                ipcb_write_refused(s, "invalid_permit", "cloud permit is missing, expired, or already consumed", "Retry the cloud operation to obtain a fresh permit.")?
+                return
+            },
+            .None => {},
         }
         let start_res = try { Option.Some(broker_pull_scene(h, req.session.clone(), req.generation, permit_opt, req.pin_bytes.clone(), fos_now_ms())?) } catch {
             FarmError { message, .. } => {
@@ -1122,6 +1147,11 @@ pub fn ipcb_handle_cloud_forward(cache: view std.sync.Shared<std.sync.Mutex<CasS
         }
         let selection = res.sel ?? fail farm_err_at(.Invalid, "missing cloud selection", "cloud-forward remote run", "Retry with a fresh cloud-forward permit.")
         let home_addr = res.home ?? fail farm_err_at(.Invalid, "missing Home address", "cloud-forward remote run", "Pair the worker with its Home broker.")
+        if req.bundle_len > broker_MAX_SCENE {
+            ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+            ipcb_write_refused(s, "invalid_request", "input bundle size ${req.bundle_len} is outside the supported range", "Provide a non-empty scene no larger than 64 GiB.")?
+            return
+        }
         let file_sent = try { ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())? } catch {
             FarmError { .. } => {
                 ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)

@@ -524,7 +524,7 @@ priv fn sim_persist_liquid_key_hex(src: LiquidSource) -> str {
     sim_persist_key16(src.config_hash)
 }
 
-priv fn sim_persist_name_is_hex16(name: str) -> bool {
+pub fn sim_persist_is_hex16(name: str) -> bool {
     if name.len() != 16u64 { return false }
     for i in 0u64..16u64 {
         let c = name.byte(i)
@@ -534,6 +534,22 @@ priv fn sim_persist_name_is_hex16(name: str) -> bool {
         if !digit && !lower && !upper { return false }
     }
     true
+}
+
+priv fn sim_persist_name_is_hex16(name: str) -> bool {
+    sim_persist_is_hex16(name)
+}
+
+/// Heal legacy doubly-nested key directories (root/<key>/<key>) without ever
+/// appending a second key to an already-keyed cache directory.
+priv fn sim_persist_collapse_dup_key(root: str, name: str) -> str {
+    match path_parent(root.clone()) {
+        .Some(par) => match path_file_name(par.clone()) {
+            .Some(pnm) => if pnm == name && sim_persist_is_hex16(pnm) { par } else { root },
+            .None => root,
+        },
+        .None => root,
+    }
 }
 
 priv fn sim_persist_dir_has_frames(dir: str, is_snow: bool) -> bool needs { std.sys.Fs } {
@@ -563,7 +579,7 @@ priv fn sim_persist_snow_keyed_dir(snow: SnowSource) -> Option<str> needs { std.
         // must not be re-keyed with a second nested hash folder.
         if path_file_name(root.clone()) is .Some(nm) {
             if sim_persist_name_is_hex16(nm) {
-                return .Some(root)
+                return .Some(sim_persist_collapse_dup_key(root, nm))
             }
         }
         if sim_persist_dir_has_frames(root.clone(), true) {
@@ -581,7 +597,7 @@ priv fn sim_persist_liquid_keyed_dir(src: LiquidSource) -> Option<str> needs { s
         if root.is_empty() { return .None }
         if path_file_name(root.clone()) is .Some(nm) {
             if sim_persist_name_is_hex16(nm) {
-                return .Some(root)
+                return .Some(sim_persist_collapse_dup_key(root, nm))
             }
         }
         if sim_persist_dir_has_frames(root.clone(), false) {
@@ -1209,6 +1225,43 @@ pub fn engine_ensure_sim_frames(
 
 priv const sim_bfluid01_HEADER_LEN: u64 = 48u64
 priv const sim_bfluid01_VERT_CHUNK: u64 = 16384u64
+priv const sim_bfluid01_MIN_RAW: u64 = 14u64
+priv const sim_bfluid01_ZSTD_BLOCK_MAX: u64 = 131072u64
+
+priv fn sim_bfluid01_quant_min_bytes(count: u64) -> Option<u64> {
+    let chunks: u64 = if count == 0u64 {
+        0u64
+    } else {
+        let hi: u64 = match (try std.u64.checked_add(count, sim_bfluid01_VERT_CHUNK - 1u64)) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        hi / sim_bfluid01_VERT_CHUNK
+    }
+    let planes: u64 = match (try std.u64.checked_mul(count, 6u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let bounds: u64 = match (try std.u64.checked_mul(chunks, 24u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match (try std.u64.checked_add(planes, bounds)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sim_bfluid01_zstd_max_raw(payload_len: u64) -> Option<u64> {
+    let blocks: u64 = match (try std.u64.checked_add(payload_len / 3u64, 1u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match (try std.u64.checked_mul(blocks, sim_bfluid01_ZSTD_BLOCK_MAX)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
 
 priv fn sim_bfluid01_push_quant_vec3(mut out: std.bytes.Bytes, vals: Vec<[f32; 3]>) fails { FfiError } {
     if vals.len() > std.u32.MAX.to_u64() {
@@ -1245,6 +1298,13 @@ priv fn sim_bfluid01_push_quant_vec3(mut out: std.bytes.Bytes, vals: Vec<[f32; 3
 
 priv fn sim_bfluid01_read_quant_vec3(mut r: BinReader, data: [u8], what: str) -> Vec<[f32; 3]> fails { FfiError } {
     let count = r.read_u32(data, what)?.to_u64()
+    let need = match sim_bfluid01_quant_min_bytes(count) {
+        .Some(v) => v,
+        .None => fail err_invalid("BFLUID01 count overflow"),
+    }
+    if need > r.remaining(data) {
+        fail err_invalid("truncated BFLUID01 quantized vector")
+    }
     let out = Vec.with_capacity<[f32; 3]>(count)
     let remaining = count
     while remaining > 0u64 {
@@ -1323,7 +1383,14 @@ priv fn sim_bfluid01_read_mesh(mut r: BinReader, data: [u8], what: str) -> Fluid
     if n_count != positions.len() {
         fail err_invalid("BFLUID01 normal count mismatch")
     }
-    let nb = r.read_bytes(data, n_count * 4u64, what)?
+    let n_bytes = match (try std.u64.checked_mul(n_count, 4u64)) {
+        .Ok(v) => v,
+        .Err(_) => fail err_invalid("BFLUID01 normal overflow"),
+    }
+    if n_bytes > r.remaining(data) {
+        fail err_invalid("truncated BFLUID01 normals")
+    }
+    let nb = r.read_bytes(data, n_bytes, what)?
     let normals = Vec.with_capacity<[f32; 3]>(n_count)
     for i in 0u64..n_count {
         let qx = load_u16_le(nb.view_of(), i * 4u64).to_i16()
@@ -1335,7 +1402,14 @@ priv fn sim_bfluid01_read_mesh(mut r: BinReader, data: [u8], what: str) -> Fluid
         fail err_invalid("BFLUID01 velocity count mismatch")
     }
     let icount = r.read_u32(data, what)?.to_u64()
-    let ib = r.read_bytes(data, icount * 4u64, what)?
+    let i_bytes = match (try std.u64.checked_mul(icount, 4u64)) {
+        .Ok(v) => v,
+        .Err(_) => fail err_invalid("BFLUID01 index overflow"),
+    }
+    if i_bytes > r.remaining(data) {
+        fail err_invalid("truncated BFLUID01 indices")
+    }
+    let ib = r.read_bytes(data, i_bytes, what)?
     let indices = Vec.with_capacity<u32>(icount)
     let prev: u64 = 0u64
     for i in 0u64..icount {
@@ -1420,6 +1494,12 @@ pub fn decode_bfluid01_legacy(bytes: [u8], expected_frame: u32) -> CachedJetSurf
     }
     let raw_len = load_u64_le(bytes, 24u64)
     let payload = bytes[sim_bfluid01_HEADER_LEN..bytes.len()].to_vec()
+    if payload.is_empty() {
+        fail err_invalid("empty BFLUID01 payload")
+    }
+    if raw_len < sim_bfluid01_MIN_RAW {
+        fail err_invalid("BFLUID01 raw length too small")
+    }
     let digest = std.hash.blake3(payload.view_of())
     for i in 0u64..16u64 {
         if digest[i] != bytes[32u64 + i] {
@@ -1427,6 +1507,13 @@ pub fn decode_bfluid01_legacy(bytes: [u8], expected_frame: u32) -> CachedJetSurf
         }
     }
     let raw: Vec<u8> = if (flags & 2u32) != 0u32 {
+        let max_raw = match sim_bfluid01_zstd_max_raw(payload.len()) {
+            .Some(v) => v,
+            .None => fail err_invalid("BFLUID01 raw length overflow"),
+        }
+        if raw_len > max_raw {
+            fail err_invalid("BFLUID01 raw length exceeds zstd expansion bound")
+        }
         let dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(payload.view_of(), raw_len)
         match dec_res {
             .Ok(v) => {
@@ -1456,7 +1543,14 @@ pub fn decode_bfluid01_legacy(bytes: [u8], expected_frame: u32) -> CachedJetSurf
     if (presence & 2u8) != 0u8 {
         wet = .Some(sim_bfluid01_read_mesh(mut r, body, "BFLUID01 wetting")?)
         let count = r.read_u32(body, "BFLUID01 wetting mask")?.to_u64()
-        let mb = r.read_bytes(body, count * 2u64, "BFLUID01 wetting mask")?
+        let mask_bytes = match (try std.u64.checked_mul(count, 2u64)) {
+            .Ok(v) => v,
+            .Err(_) => fail err_invalid("BFLUID01 wetting mask overflow"),
+        }
+        if mask_bytes > r.remaining(body) {
+            fail err_invalid("truncated BFLUID01 wetting mask")
+        }
+        let mb = r.read_bytes(body, mask_bytes, "BFLUID01 wetting mask")?
         for i in 0u64..count {
             let q = load_u16_le(mb.view_of(), i * 2u64)
             mask.push(q.to_f32() / 65535.0f32)

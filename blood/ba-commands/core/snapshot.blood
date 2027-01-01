@@ -939,6 +939,53 @@ priv fn save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) 
     .Ok(out)
 }
 
+priv fn open_engine_exact_blend(mut e: ba_commands.dom.NativeEngine, path: str) -> Result<i32, ba_commands.dom.ShimError> needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        let bytes = match ba_commands.path.read_bytes(path.clone()) {
+            .Ok(b) => b,
+            .Err(ioe) => {
+                let msg: str = "cannot read '${path}': ${ba_commands.jv.io_kind_str(ioe.kind)}"
+                return .Err(ba_commands.dom.ShimError.io(msg))
+            },
+        }
+        if !ba_commands.dom.is_memdoc_bytes(bytes.view_of()) {
+            let next = match ba_commands.svc.core.BlendSvc.open_engine_blend(bytes.view_of(), "", e.gpu_on) {
+                .Ok(n) => n,
+                .Err(msg) => return .Err(ba_commands.dom.ShimError.new(ba_commands.dom.BA_ERR_BLENDER, ba_commands.dom.RNA_ERROR, msg)),
+            }
+            let next_raw_unmod: bool = next.raw_blend_unmodified()
+            let count: i32 = next.doc.objects.len().to_i32()
+            let next_file_path: str = next.file_path_val.clone()
+            let next_file_gen: u64 = next.file_gen
+            let next_doc_gen: u64 = next.doc_gen
+            let next_cycles_active: str = next.cycles_device_active.clone()
+            let next_cycles_avail: Vec<str> = next.cycles_devices_available.clone()
+            e.doc = next.doc
+            e.file_path_val = next_file_path
+            e.file_gen = next_file_gen
+            e.doc_gen = next_doc_gen
+            e.eval_dirty = true
+            e.cached_save_rev = 0u64
+            e.cached_save_bytes = Vec.new<u8>()
+            if next_cycles_active.len() > 0u64 && (e.cycles_device_active.len() == 0u64 || e.cycles_device_active == "CPU") {
+                e.cycles_device_active = next_cycles_active
+            }
+            if next_cycles_avail.len() > 0u64 && e.cycles_devices_available.len() == 0u64 {
+                e.cycles_devices_available = next_cycles_avail
+            }
+            if e.doc.raw_blend is .Some(_) {
+                if next_raw_unmod {
+                    e.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+                } else {
+                    e.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+                }
+            }
+            return .Ok(count)
+        }
+    }
+    ba_commands.core.session.open_engine_file(mut e, path)
+}
+
 priv fn restore_to(mut ctx: ba_commands.state.CommandContext, name: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc, ba_commands.svc.core.BlendSvc } {
     let meta_opt = ctx.state.snapshots.get_view(name)
     let (path, file_seq, access, loaded_opt) = match meta_opt {
@@ -994,7 +1041,7 @@ priv fn restore_to(mut ctx: ba_commands.state.CommandContext, name: str) -> Resu
         .None => (),
     }
     let started_ns = std.sys.Clock.now()
-    let objects_i32 = match ba_commands.core.session.open_engine_file(mut ctx.engine, path.clone()) {
+    let objects_i32 = match open_engine_exact_blend(mut ctx.engine, path.clone()) {
         .Ok(n) => n,
         .Err(e) => return .Err(ba_commands.core.support.shim(e).with_hint(
             "The snapshot .blend may be corrupt; save a fresh checkpoint.",

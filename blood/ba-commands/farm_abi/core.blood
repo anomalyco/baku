@@ -1258,11 +1258,79 @@ pub fn build_ext_requirements(
     out
 }
 
+priv fn augment_ext_push_root(mut roots: Vec<str>, raw: str) needs { std.sys.Fs } {
+    if raw.len() == 0u64 { return }
+    let abs = match ba_commands.path.absolutize(raw.clone()) { .Ok(p) => p, .Err(_) => raw.clone() }
+    let i: u64 = 0u64
+    while i < roots.len() {
+        if roots[i] == abs { return }
+        i = i + 1u64
+    }
+    roots.push(abs)
+}
+
+priv fn augment_ext_standard_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots = Vec.new<str>()
+    match std.sys.Env.var("BA_EXTENSIONS_DIR".clone()) {
+        .Some(v) => if v.len() > 0u64 {
+            for part in ba_commands.path.split_paths(v) {
+                if part.len() > 0u64 { augment_ext_push_root(mut roots, part.clone()) }
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("BAKU_EXTENSIONS".clone()) {
+        .Some(v) => if v.len() > 0u64 {
+            for part in ba_commands.path.split_paths(v) {
+                if part.len() > 0u64 { augment_ext_push_root(mut roots, part.clone()) }
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("BAKU_SESSION_EXTENSIONS".clone()) {
+        .Some(v) => if v.len() > 0u64 {
+            for part in ba_commands.path.split_paths(v) {
+                if part.len() > 0u64 { augment_ext_push_root(mut roots, part.clone()) }
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("XDG_DATA_HOME".clone()) {
+        .Some(xdg) => if xdg.len() > 0u64 {
+            augment_ext_push_root(mut roots, ba_commands.path.join3(xdg.clone(), "baku".clone(), "extensions".clone()))
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("HOME".clone()) {
+        .Some(home) => if home.len() > 0u64 {
+            let p = ba_commands.path.join3(home.clone(), ".local".clone(), "share".clone())
+            augment_ext_push_root(mut roots, ba_commands.path.join3(p, "baku".clone(), "extensions".clone()))
+        },
+        .None => {},
+    }
+    match ba_commands.path.cwd() {
+        .Ok(cwd) => augment_ext_push_root(mut roots, ba_commands.path.join3(cwd.clone(), ".baku".clone(), "extensions".clone())),
+        .Err(_) => {},
+    }
+    roots
+}
+
+priv fn augment_ext_under_roots(dir: str, roots: Vec<str>) -> bool needs {} {
+    if dir.len() == 0u64 { return false }
+    let norm = ba_commands.path.normalize(dir.clone())
+    for root in roots {
+        let rnorm = ba_commands.path.normalize(root.clone())
+        if norm == rnorm { return true }
+        if ba_commands.path.is_under(norm.clone(), rnorm.clone()) { return true }
+    }
+    false
+}
+
 pub fn augment_ext_sources(
     required: Vec<ba_farm.ExtRequirement>,
     explicit: Vec<ba_farm.ExtSource>,
     manifests: Vec<ba_commands.svc.types.ExtManifest>,
-) -> Vec<ba_farm.ExtSource> needs { std.sys.Fs, ba_commands.svc.rig.ExtSvc } {
+) -> Vec<ba_farm.ExtSource> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.rig.ExtSvc } {
     let out = Vec.new<ba_farm.ExtSource>()
     let i: u64 = 0u64
     while i < explicit.len() {
@@ -1270,6 +1338,7 @@ pub fn augment_ext_sources(
         i = i + 1u64
     }
     let extra_dirs: Vec<str> = Vec.new<str>()
+    let standard_roots = augment_ext_standard_roots()
     let standard: Vec<ba_commands.svc.types.ExtManifest> = match ba_commands.svc.rig.ExtSvc.discover(.None, extra_dirs.view_of()) {
         .Ok(v) => v,
         .Err(_) => Vec.new<ba_commands.svc.types.ExtManifest>(),
@@ -1290,7 +1359,7 @@ pub fn augment_ext_sources(
                 let m = standard[mi].clone()
                 if m.id == req.id || ext_starts_with_eval(req.id.clone(), m.id.clone()) {
                     let dir = m.dir.clone()
-                    if dir.len() > 0u64 {
+                    if dir.len() > 0u64 && augment_ext_under_roots(dir.clone(), standard_roots.clone()) {
                         let abs = match ba_commands.path.absolutize(dir.clone()) { .Ok(p) => p, .Err(_) => dir }
                         out.push(ba_farm.ExtSource { id: m.id.clone(), source: abs, target: .None })
                         found = true
@@ -1304,7 +1373,7 @@ pub fn augment_ext_sources(
                     let m = manifests[mj].clone()
                     if !m.loaded && (m.id == req.id || ext_starts_with_eval(req.id.clone(), m.id.clone())) {
                         let dir = m.dir.clone()
-                        if dir.len() > 0u64 {
+                        if dir.len() > 0u64 && augment_ext_under_roots(dir.clone(), standard_roots.clone()) {
                             let abs = match ba_commands.path.absolutize(dir.clone()) { .Ok(p) => p, .Err(_) => dir }
                             out.push(ba_farm.ExtSource { id: m.id.clone(), source: abs, target: .None })
                             found = true

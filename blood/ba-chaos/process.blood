@@ -22,16 +22,25 @@ pub fn Process.spawn(spec: CmdSpec) -> Process needs { ChaosOs } fails { ChaosEr
     Process { child: child, out_pipe: out_pipe, err_pipe: err_pipe }
 }
 
-priv fn proc_drain_stream(handle: i64, which: i32, eof: bool, mut buf: Vec<u8>) -> bool needs { ChaosOs } {
+priv fn proc_drain_stream(handle: i64, which: i32, eof: bool, mut buf: Vec<u8>, deadline_ns: u64) -> (bool, bool) needs { ChaosOs } {
+    // Returns (eof, deadline_expired). Drains at most 4 x 64 KiB per call so
+    // both streams make progress and the deadline is checked between chunks.
     if eof {
-        return true
+        return (true, false)
     }
     let chunk = Vec.filled(65536u64, 0u8)
     let done = false
-    loop {
+    let expired = false
+    let reads: u64 = 0u64
+    while reads < 4u64 {
         let n = ChaosOs.child_read_pipe(handle, which, mut chunk, 0i32)
         if n > 0i64 {
             buf.push_bytes(chunk.view_of()[0u64..n.to_u64()])
+            reads = reads + 1u64
+            if now_mono_ns() >= deadline_ns {
+                expired = true
+                break
+            }
             continue
         }
         if n == 0i64 {
@@ -48,7 +57,7 @@ priv fn proc_drain_stream(handle: i64, which: i32, eof: bool, mut buf: Vec<u8>) 
         done = true
         break
     }
-    done
+    (done, expired)
 }
 
 priv fn proc_wait_drain(mut p: Process, deadline_ns: u64, cleanup: bool) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
@@ -58,11 +67,20 @@ priv fn proc_wait_drain(mut p: Process, deadline_ns: u64, cleanup: bool) -> (i32
     let err_eof = false
     let code: i32 = 0i32
     loop {
+        let deadline_hit = false
         if p.out_pipe && !out_eof {
-            out_eof = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out)
+            let d = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out, deadline_ns)
+            out_eof = d.0
+            if d.1 {
+                deadline_hit = true
+            }
         }
-        if p.err_pipe && !err_eof {
-            err_eof = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err)
+        if !deadline_hit && p.err_pipe && !err_eof {
+            let d = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err, deadline_ns)
+            err_eof = d.0
+            if d.1 {
+                deadline_hit = true
+            }
         }
         if cleanup {
             if now_mono_ns() >= deadline_ns {
@@ -100,10 +118,28 @@ priv fn proc_wait_drain(mut p: Process, deadline_ns: u64, cleanup: bool) -> (i32
         sleep_ms(5u64)
     }
     if p.out_pipe && !out_eof {
-        out_eof = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out)
+        let more = true
+        while more && !out_eof {
+            let before = out.len()
+            let d = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out, deadline_ns)
+            out_eof = d.0
+            if d.1 {
+                break
+            }
+            more = out.len() > before
+        }
     }
     if p.err_pipe && !err_eof {
-        err_eof = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err)
+        let more = true
+        while more && !err_eof {
+            let before = err.len()
+            let d = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err, deadline_ns)
+            err_eof = d.0
+            if d.1 {
+                break
+            }
+            more = err.len() > before
+        }
     }
     (code, out, err)
 }

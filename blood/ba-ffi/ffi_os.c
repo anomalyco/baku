@@ -1028,8 +1028,10 @@ static int ba_fos_try_symbolizer_tool(
 ) {
     char hex_addr[64];
     char hex_base[64];
+    char hex_query[64];
     (void)snprintf(hex_addr, sizeof(hex_addr), "0x%llx", (unsigned long long)(query - base));
     (void)snprintf(hex_base, sizeof(hex_base), "0x%llx", (unsigned long long)base);
+    (void)snprintf(hex_query, sizeof(hex_query), "0x%llx", (unsigned long long)query);
     uint8_t *captured = NULL;
     size_t captured_len = 0u;
     int ran = 0;
@@ -1041,9 +1043,8 @@ static int ba_fos_try_symbolizer_tool(
         argv[2] = (char *)module;
         argv[3] = (char *)"-l";
         argv[4] = hex_base;
-        argv[5] = (char *)"-f";
-        argv[6] = hex_addr;
-        argv[7] = NULL;
+        argv[5] = hex_query;
+        argv[6] = NULL;
         ran = ba_fos_run_capture(argv, &captured, &captured_len);
     } else
 #endif
@@ -1078,36 +1079,87 @@ static int ba_fos_try_symbolizer_tool(
         free(captured);
         return 0;
     }
-    char *cursor = (char *)captured;
-    char *func_line = NULL;
-    char *loc_line = NULL;
-    for (;;) {
-        char *ln = ba_fos_next_line(&cursor);
-        if (!ln) break;
-        size_t ln_len = 0u;
-        char *t = ba_fos_trim_span(ln, &ln_len);
-        if (ln_len == 0u) continue;
-        if (!func_line) {
-            func_line = t;
-        } else {
-            loc_line = t;
+    int ok = 0;
+#if defined(__APPLE__)
+    if (strcmp(tool, "atos") == 0) {
+        /* atos prints one line: "func (in binary) (file:line)" or
+           "func (in binary) + offset" when no debug info is available. */
+        char *acursor = (char *)captured;
+        for (;;) {
+            char *ln = ba_fos_next_line(&acursor);
+            if (!ln) break;
+            size_t ln_len = 0u;
+            char *t = ba_fos_trim_span(ln, &ln_len);
+            if (ln_len == 0u) continue;
+            char *func_span = t;
+            char *rest = NULL;
+            char *in_marker = strstr(t, " (in ");
+            if (in_marker) {
+                *in_marker = '\0';
+                char *in_end = strchr(in_marker + 5u, ')');
+                if (in_end) rest = in_end + 1u;
+            }
+            if (rest) {
+                while (*rest == ' ' || *rest == '\t') rest++;
+            }
+            if (rest && *rest == '(') {
+                char *loc = rest + 1u;
+                char *loc_end = strchr(loc, ')');
+                if (loc_end) {
+                    *loc_end = '\0';
+                    char *path = NULL;
+                    uint32_t line = 0u;
+                    uint32_t col = 0u;
+                    ba_fos_parse_location(loc, &path, &line, &col);
+                    if (path && line > 0u) {
+                        char *path_dup = strdup(path);
+                        if (path_dup) {
+                            *path_out = path_dup;
+                            *line_out = line;
+                            *col_out = col;
+                            if (func_span[0] != '\0' && strcmp(func_span, "??") != 0) {
+                                *func_out = strdup(func_span);
+                            }
+                            ok = 1;
+                        }
+                    }
+                }
+            }
             break;
         }
-    }
-    int ok = 0;
-    if (loc_line) {
-        char *path = NULL;
-        uint32_t line = 0u;
-        uint32_t col = 0u;
-        ba_fos_parse_location(loc_line, &path, &line, &col);
-        if (path && line > 0u) {
-            if (func_line && strcmp(func_line, "??") != 0) {
-                *func_out = strdup(func_line);
+    } else
+#endif
+    {
+        char *cursor = (char *)captured;
+        char *func_line = NULL;
+        char *loc_line = NULL;
+        for (;;) {
+            char *ln = ba_fos_next_line(&cursor);
+            if (!ln) break;
+            size_t ln_len = 0u;
+            char *t = ba_fos_trim_span(ln, &ln_len);
+            if (ln_len == 0u) continue;
+            if (!func_line) {
+                func_line = t;
+            } else {
+                loc_line = t;
+                break;
             }
-            *path_out = strdup(path);
-            *line_out = line;
-            *col_out = col > 0u ? col : 0u;
-            ok = (*path_out != NULL);
+        }
+        if (loc_line) {
+            char *path = NULL;
+            uint32_t line = 0u;
+            uint32_t col = 0u;
+            ba_fos_parse_location(loc_line, &path, &line, &col);
+            if (path && line > 0u) {
+                if (func_line && strcmp(func_line, "??") != 0) {
+                    *func_out = strdup(func_line);
+                }
+                *path_out = strdup(path);
+                *line_out = line;
+                *col_out = col > 0u ? col : 0u;
+                ok = (*path_out != NULL);
+            }
         }
     }
     free(captured);

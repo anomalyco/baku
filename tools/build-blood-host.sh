@@ -91,8 +91,9 @@ case "$(uname -s)" in
     ;;
 esac
 
-# Build identity is computed before any file is touched, so the git dirty check
-# sees the working tree as the caller left it (never our temporary stamp).
+# Build identity is computed under the build lock (see refresh_build_commit),
+# before any temporary stamp is written, so overlapping builds never observe
+# each other's stamped files as -dirty.
 package_version() {
   local v
   v="$(sed -nE 's/^[[:space:]]*version[[:space:]]*[:=][[:space:]]*"([^"]*)".*/\1/p' "$repo_root/blood/ba/package.blood" 2>/dev/null | head -n 1)"
@@ -103,15 +104,13 @@ build_version="$(printf '%s' "${BAKU_VERSION:-}" | sed -e 's/^[[:space:]]*//' -e
 [[ -n "$build_version" ]] || build_version="$(package_version)"
 build_commit="unknown"
 build_commit_time=""
+# The dirty-tree check runs under the build lock (refresh_build_commit) so a
+# concurrent build's temporary build_meta.blood/cloud_mock.blood stamp is never
+# observed as -dirty. The non-dirty identity is computed up front.
 if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   short_hash="$(git -C "$repo_root" rev-parse --short=7 HEAD 2>/dev/null || true)"
   if [[ -n "$short_hash" ]]; then
-    status_out="$(git -C "$repo_root" --no-optional-locks status --porcelain --untracked-files=no 2>/dev/null || true)"
-    if [[ -n "$status_out" ]]; then
-      build_commit="${short_hash}-dirty"
-    else
-      build_commit="${short_hash}"
-    fi
+    build_commit="${short_hash}"
     build_commit_time="$(git -C "$repo_root" show -s --format=%ct HEAD 2>/dev/null || true)"
   fi
 fi
@@ -119,9 +118,24 @@ build_date="$(date -u +%Y-%m-%d)"
 farm_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
 [[ -n "$farm_commit" ]] || farm_commit="unknown"
 
+refresh_build_commit() {
+  if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local short_hash status_out
+    short_hash="$(git -C "$repo_root" rev-parse --short=7 HEAD 2>/dev/null || true)"
+    if [[ -n "$short_hash" ]]; then
+      status_out="$(git -C "$repo_root" --no-optional-locks status --porcelain --untracked-files=no 2>/dev/null || true)"
+      if [[ -n "$status_out" ]]; then
+        build_commit="${short_hash}-dirty"
+      else
+        build_commit="${short_hash}"
+      fi
+      build_commit_time="$(git -C "$repo_root" show -s --format=%ct HEAD 2>/dev/null || true)"
+    fi
+  fi
+}
+
 cc_wrap_dir=""
 stage_dir=""
-build_lock_dir=""
 build_lock_owned=0
 mock_marker='BAKU_FARM_MOCK_HTTP'
 build_meta_file="$repo_root/blood/ba-spec/build_meta.blood"
@@ -150,12 +164,9 @@ cleanup() {
     rm -rf "$stage_dir"
     stage_dir=""
   fi
-  if [[ "${build_lock_owned:-0}" -eq 1 && -n "${build_lock_dir:-}" ]]; then
-    if [[ "$(cat "$build_lock_dir/pid" 2>/dev/null || true)" == "$$" ]]; then
-      rm -rf "$build_lock_dir"
-    fi
+  if [[ "${build_lock_owned:-0}" -eq 1 ]]; then
+    exec 9>&- 2>/dev/null || true
     build_lock_owned=0
-    build_lock_dir=""
   fi
 }
 trap cleanup EXIT INT TERM
@@ -181,33 +192,25 @@ build_lock_root() {
 }
 
 acquire_build_lock() {
-  local root lock_path waited holder
+  local root lock_path
   root="$(build_lock_root)"
   lock_path="$root/baku-blood-host-build.lock"
-  waited=0
-  while ! mkdir "$lock_path" 2>/dev/null; do
-    holder=""
-    if [[ -f "$lock_path/pid" ]]; then
-      holder="$(cat "$lock_path/pid" 2>/dev/null || true)"
-    fi
-    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
-      echo "[build-blood-host] removing stale build lock held by PID $holder" >&2
-      rm -rf "$lock_path" 2>/dev/null || true
-      continue
-    fi
-    if [[ -z "$holder" && "$waited" -ge 5 ]]; then
-      echo "[build-blood-host] removing stale build lock with no owner PID" >&2
-      rm -rf "$lock_path" 2>/dev/null || true
-      continue
-    fi
-    if [[ $((waited % 30)) -eq 0 ]]; then
-      echo "[build-blood-host] waiting for build lock: $lock_path (holder PID ${holder:-unknown}, ${waited}s)" >&2
-    fi
-    sleep 1
-    waited=$((waited + 1))
-  done
-  printf '%s\n' "$$" > "$lock_path/pid"
-  build_lock_dir="$lock_path"
+  # Kernel-managed advisory lock held on bash fd 9 for the life of this process.
+  # The lock file is never unlinked: unlinking would break flock mutual exclusion
+  # between a holder and a waiter that opened the old path.
+  exec 9>>"$lock_path"
+  if command -v flock >/dev/null 2>&1; then
+    echo "[build-blood-host] waiting for build lock: $lock_path" >&2
+    flock 9
+  elif command -v perl >/dev/null 2>&1; then
+    echo "[build-blood-host] waiting for build lock: $lock_path" >&2
+    perl -MFcntl=:flock -e 'open(my $fh, ">&=", 9) or exit 1; flock($fh, LOCK_EX) or exit 1;'
+  elif command -v python3 >/dev/null 2>&1; then
+    echo "[build-blood-host] waiting for build lock: $lock_path" >&2
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+  else
+    die "no flock, perl, or python3 available for build lock"
+  fi
   build_lock_owned=1
 }
 
@@ -388,6 +391,7 @@ if [[ "$need_blood" -eq 1 ]]; then
   # restored build_meta.blood and cloud_mock.blood, so overlapping stock and
   # --cloud-mock builds cannot see or leave each other's stamped files.
   acquire_build_lock
+  refresh_build_commit
   assert_cloud_mock_clean
 
   stamp_build_meta

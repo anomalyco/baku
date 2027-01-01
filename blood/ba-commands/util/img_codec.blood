@@ -3085,6 +3085,13 @@ priv fn img_exr_decode_payload(payload: [u8], compression: u8, expected: u64) ->
     .Ok(img_exr_zip_postprocess(mut inflated))
 }
 
+// Mirrors ba_core.exr.Limits.default() (existing repo constants).
+priv const IMG_EXR_MAX_WIDTH: u64 = 65_536u64
+priv const IMG_EXR_MAX_HEIGHT: u64 = 65_536u64
+priv const IMG_EXR_MAX_PIXELS: u64 = 67_108_864u64
+priv const IMG_EXR_MAX_CHANNELS: u64 = 1024u64
+priv const IMG_EXR_MAX_CHUNK_BYTES: u64 = 268_435_456u64
+
 pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
     let hdr = img_exr_parse_header(b)?
     if hdr.multipart || hdr.tiled {
@@ -3095,12 +3102,20 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
     }
     let w64 = hdr.width.to_u64()
     let h64 = hdr.height.to_u64()
+    if w64 == 0u64 || h64 == 0u64 || w64 > IMG_EXR_MAX_WIDTH || h64 > IMG_EXR_MAX_HEIGHT {
+        return .Err("EXR dimensions exceed decoder limits")
+    }
     let pixels = match img_checked_mul(w64, h64) {
         .Some(v) => v,
         .None => return .Err("EXR dimensions overflow"),
     }
+    if pixels > IMG_EXR_MAX_PIXELS {
+        return .Err("EXR pixel count exceeds decoder limits")
+    }
     let nch = hdr.channels.len()
-    let channels = Vec.with_capacity<ExrChannel>(nch)
+    if nch > IMG_EXR_MAX_CHANNELS {
+        return .Err("EXR channel count exceeds decoder limits")
+    }
     let bytes_per_pixel: u64 = 0u64
     let ci: u64 = 0u64
     while ci < nch {
@@ -3116,13 +3131,33 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
         let bpp: u64 = if ptype == 1i32 { 2u64 } else { 4u64 }
         let row_bytes_ch = img_checked_mul(w64, bpp) ?? { return .Err("EXR channel size overflows") }
         bytes_per_pixel = img_checked_add(bytes_per_pixel, row_bytes_ch) ?? { return .Err("EXR channel size overflows") }
-        let cname = hdr.channels[ci].name.clone()
-        channels.push(ExrChannel {
-            name: cname,
-            values: Vec.filled<f32>(pixels, 0.0f32),
-            half: ptype == 1i32,
-        })
         ci += 1u64
+    }
+    let chan_bytes = match img_checked_mul(pixels, 4u64) {
+        .Some(v) => v,
+        .None => return .Err("EXR channel size overflows"),
+    }
+    let total_chan_bytes = match img_checked_mul(chan_bytes, nch) {
+        .Some(v) => v,
+        .None => return .Err("EXR channel size overflows"),
+    }
+    let limit_pixels = match img_checked_mul(IMG_EXR_MAX_PIXELS, 4u64) {
+        .Some(v) => v,
+        .None => return .Err("EXR channel size overflows"),
+    }
+    let max_total_chan_bytes = match img_checked_mul(limit_pixels, IMG_EXR_MAX_CHANNELS) {
+        .Some(v) => v,
+        .None => return .Err("EXR channel size overflows"),
+    }
+    if total_chan_bytes > max_total_chan_bytes {
+        return .Err("EXR channel storage exceeds decoder limits")
+    }
+    let raw_total = match img_checked_mul(bytes_per_pixel, h64) {
+        .Some(v) => v,
+        .None => return .Err("EXR channel size overflows"),
+    }
+    if hdr.compression == 0u8 && raw_total > b.len() {
+        return .Err("EXR chunk data is truncated")
     }
     let lines_per_chunk: u64 = if hdr.compression == 0u8 || hdr.compression == 2u8 { 1u64 } else { 16u64 }
     let chunks = (h64 + lines_per_chunk - 1u64) / lines_per_chunk
@@ -3133,11 +3168,55 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
     if hdr.data_start > b.len() || table_bytes > b.len() - hdr.data_start {
         return .Err("EXR offset table is truncated")
     }
+    let table_end = hdr.data_start + table_bytes
     let offsets = Vec.with_capacity<u64>(chunks)
     let oi: u64 = 0u64
     while oi < chunks {
         offsets.push(std.bytes.load_u64_le(b, hdr.data_start + oi * 8u64))
         oi += 1u64
+    }
+    // Validate every offset and chunk header before allocating any channel storage.
+    let vi: u64 = 0u64
+    while vi < chunks {
+        let off = offsets[vi]
+        if off < table_end || off > b.len() || b.len() - off < 8u64 {
+            return .Err("EXR chunk header is out of bounds")
+        }
+        let y = std.bytes.load_i32_le(b, off)
+        let dsize = std.bytes.load_u32_le(b, off + 4u64).to_u64()
+        let data_at = off + 8u64
+        if data_at > b.len() || dsize > b.len() - data_at {
+            return .Err("EXR chunk data is truncated")
+        }
+        if dsize > IMG_EXR_MAX_CHUNK_BYTES {
+            return .Err("EXR chunk exceeds decoder limits")
+        }
+        let vy_rel_i: i64 = y.to_i64() - hdr.y_min.to_i64()
+        if vy_rel_i < 0i64 || vy_rel_i >= hdr.height.to_i64() {
+            return .Err("EXR chunk y coordinate is out of range")
+        }
+        let vy_rel = vy_rel_i.to_u64()
+        let vlines = if lines_per_chunk < h64 - vy_rel { lines_per_chunk } else { h64 - vy_rel }
+        let vexpected = match img_checked_mul(bytes_per_pixel, vlines) {
+            .Some(v) => v,
+            .None => return .Err("EXR chunk size overflows"),
+        }
+        if vexpected > IMG_EXR_MAX_CHUNK_BYTES {
+            return .Err("EXR chunk exceeds decoder limits")
+        }
+        vi += 1u64
+    }
+    let channels = Vec.with_capacity<ExrChannel>(nch)
+    let ci2: u64 = 0u64
+    while ci2 < nch {
+        let ptype = hdr.channels[ci2].ptype
+        let cname = hdr.channels[ci2].name.clone()
+        channels.push(ExrChannel {
+            name: cname,
+            values: Vec.filled<f32>(pixels, 0.0f32),
+            half: ptype == 1i32,
+        })
+        ci2 += 1u64
     }
     let chunk_i: u64 = 0u64
     while chunk_i < chunks {

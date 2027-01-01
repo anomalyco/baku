@@ -234,7 +234,9 @@ priv fn sc_wait_state(h: Harness, id: str, state: str) -> std.json.Value needs {
             continue
         }
         let got = j_str_at(done, "state") ?? ""
-        ensure_ok(got == state, "job ${id} expected ${state}, got ${got}")?
+        if got != state {
+            fail cerr("job ${id} expected ${state}, got ${got}: ${j_encode(done.clone())}")
+        }
         return done
     }
 }

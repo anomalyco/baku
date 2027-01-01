@@ -246,8 +246,10 @@ static int make_pipe(int fds[2]) {
 }
 
 /* Post-fork child helper: close every fd >= 3 except keep_fd. Async-signal-safe:
-   raw syscalls only, no malloc/opendir, no glibc close_range() wrapper (Rocky 8 has glibc 2.28). */
-static void close_fds_except(int keep_fd) {
+   raw syscalls only, no malloc/opendir, no glibc close_range() wrapper (Rocky 8 has glibc 2.28).
+   Returns 0 only after a complete close (close_range success or a clean EOF directory
+   scan); on failure returns -1 with errno set so the child fails before execve. */
+static int close_extra_fds(int keep_fd) {
 #if defined(__linux__)
     {
         unsigned int start = 3u;
@@ -258,10 +260,9 @@ static void close_fds_except(int keep_fd) {
             }
             start = (unsigned int)keep_fd + 1u;
         }
-        if (cr_ok && syscall(SYS_close_range, start, ~0u, 0u) == 0) return;
+        if (cr_ok && syscall(SYS_close_range, start, ~0u, 0u) == 0) return 0;
     }
-#endif
-#if defined(__linux__) && defined(SYS_getdents64)
+#if defined(SYS_getdents64)
     {
         struct ba_linux_dirent64 {
             uint64_t d_ino;
@@ -270,49 +271,75 @@ static void close_fds_except(int keep_fd) {
             unsigned char d_type;
             char d_name[];
         };
-        int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd >= 0) {
-            union {
-                char b[4096];
-                uint64_t align;
-            } du;
-            int saw = 0;
-            for (;;) {
-                long n = syscall(SYS_getdents64, dfd, du.b, sizeof(du.b));
-                if (n > 0) saw = 1;
-                if (n <= 0) break;
-                long off = 0;
-                size_t hdr = offsetof(struct ba_linux_dirent64, d_name);
-                while (off + (long)hdr < n) {
-                    const struct ba_linux_dirent64 *de =
-                        (const struct ba_linux_dirent64 *)(const void *)(du.b + off);
-                    if (de->d_reclen < (unsigned short)(hdr + 1u) ||
-                        off + (long)de->d_reclen > n) break;
-                    size_t name_cap = (size_t)de->d_reclen - hdr;
-                    unsigned int fd = 0u;
-                    int numeric = 1, any = 0;
-                    size_t si;
-                    for (si = 0u; si < name_cap; si++) {
-                        char ch = de->d_name[si];
-                        if (ch == '\0') break;
-                        if (ch < '0' || ch > '9') { numeric = 0; break; }
-                        any = 1;
-                        if (fd > 0x0fffffffu) { numeric = 0; break; }
-                        fd = fd * 10u + (unsigned int)(ch - '0');
-                    }
-                    if (si == name_cap) numeric = 0;
-                    if (numeric && any && fd >= 3u && fd <= 0x7fffffffu &&
-                        (int)fd != keep_fd && (int)fd != dfd) {
-                        (void)close((int)fd);
-                    }
-                    off += (long)de->d_reclen;
-                }
+        int dfd;
+        do {
+            dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (dfd < 0 && errno == EINTR);
+        if (dfd < 0) return -1;
+        union {
+            char b[4096];
+            uint64_t align;
+        } du;
+        int complete = 0;
+        for (;;) {
+            long n = syscall(SYS_getdents64, dfd, du.b, sizeof(du.b));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                (void)close(dfd);
+                errno = e ? e : EIO;
+                return -1;
             }
-            (void)close(dfd);
-            if (saw) return;
+            if (n == 0) {
+                complete = 1;
+                break;
+            }
+            long off = 0;
+            size_t hdr = offsetof(struct ba_linux_dirent64, d_name);
+            while (off + (long)hdr < n) {
+                const struct ba_linux_dirent64 *de =
+                    (const struct ba_linux_dirent64 *)(const void *)(du.b + off);
+                if (de->d_reclen < (unsigned short)(hdr + 1u) ||
+                    off + (long)de->d_reclen > n) {
+                    (void)close(dfd);
+                    errno = EIO;
+                    return -1;
+                }
+                size_t name_cap = (size_t)de->d_reclen - hdr;
+                unsigned int fd = 0u;
+                int numeric = 1, any = 0;
+                size_t si;
+                for (si = 0u; si < name_cap; si++) {
+                    char ch = de->d_name[si];
+                    if (ch == '\0') break;
+                    if (ch < '0' || ch > '9') { numeric = 0; break; }
+                    any = 1;
+                    if (fd > 0x0fffffffu) { numeric = 0; break; }
+                    fd = fd * 10u + (unsigned int)(ch - '0');
+                }
+                if (si == name_cap) numeric = 0;
+                if (numeric && any && fd >= 3u && fd <= 0x7fffffffu &&
+                    (int)fd != keep_fd && (int)fd != dfd) {
+                    (void)close((int)fd);
+                }
+                off += (long)de->d_reclen;
+            }
+            if (off != n) {
+                (void)close(dfd);
+                errno = EIO;
+                return -1;
+            }
         }
+        (void)close(dfd);
+        if (complete) return 0;
+        errno = EIO;
+        return -1;
     }
+#else
+    errno = ENOSYS;
+    return -1;
 #endif
+#else
     long limit = -1;
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
@@ -327,6 +354,8 @@ static void close_fds_except(int keep_fd) {
     for (long fd = 3; fd < limit; fd++) {
         if (fd != (long)keep_fd) (void)close((int)fd);
     }
+    return 0;
+#endif
 }
 
 static int open_cloexec(const char *path, int flags, mode_t mode) {
@@ -1222,7 +1251,11 @@ int32_t ba_fos_spawn(const uint8_t *argv_bsl, size_t argv_len,
             if (dup2(null_err, 2) < 0) { write_err_code(ep[1], errno); _exit(127); }
         }
         if (flags & 1024u) {
-            close_fds_except(ep[1]);
+            if (close_extra_fds(ep[1]) != 0) {
+                int e = errno;
+                write_err_code(ep[1], e ? e : EIO);
+                _exit(127);
+            }
         } else {
             int known[] = {p_in[0], p_in[1], p_out[0], p_out[1], p_err[0], p_err[1],
                            null_in, null_out, null_err, ep[0]};

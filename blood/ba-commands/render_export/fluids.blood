@@ -641,7 +641,16 @@ pub fn pack_sim_bundle(
     scene_bytes: [u8],
     local: Local,
     frames: [i32],
-) -> Result<Vec<u8>, ba_protocol.CommandError> needs { std.sys.Fs } {
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    pack_sim_bundle_with_root(scene_bytes, local, frames, .None)
+}
+
+pub fn pack_sim_bundle_with_root(
+    scene_bytes: [u8],
+    local: Local,
+    frames: [i32],
+    strict_root: Option<str>,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<u8> = Vec.with_capacity<u8>(scene_bytes.len())
     for i in 0..scene_bytes.len() {
         out.push(scene_bytes[i])
@@ -652,25 +661,28 @@ pub fn pack_sim_bundle(
         Vec.with_capacity<ba_commands.farm_abi.sim_bundle.FluidTrack>(local.tracks.len())
     for i in 0..local.tracks.len() {
         let track = local.tracks[i]
-        let ft = pack_local_fluid_track(track, frames, mut out)?
+        let ft = pack_local_fluid_track(track, frames, mut out, strict_root.clone())?
         fluid_tracks.push(ft)
     }
 
-    let snow_tracks: Vec<ba_commands.farm_abi.sim_bundle.SnowTrack> =
+    let snow_tracks0: Vec<ba_commands.farm_abi.sim_bundle.SnowTrack> =
         Vec.with_capacity<ba_commands.farm_abi.sim_bundle.SnowTrack>(local.snow.len())
-    let snow_chunks: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk> =
+    let snow_chunks0: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk> =
         Vec.new<ba_commands.farm_abi.sim_bundle.SnowChunk>()
     for i in 0..local.snow.len() {
         let track = local.snow[i]
-        let st = pack_local_snow_track(track, frames, mut out, mut snow_chunks)?
-        snow_tracks.push(st)
+        let st = pack_local_snow_track(track, frames, mut out, mut snow_chunks0, strict_root.clone())?
+        snow_tracks0.push(st)
     }
+    let snow_norm = normalize_snow_chunks(snow_chunks0, snow_tracks0)
+    let snow_chunks = snow_norm.0
+    let snow_tracks = snow_norm.1
 
     let liquid01_tracks: Vec<ba_commands.farm_abi.sim_bundle.Liquid01Track> =
         Vec.with_capacity<ba_commands.farm_abi.sim_bundle.Liquid01Track>(local.liquid01.len())
     for i in 0..local.liquid01.len() {
         let track = local.liquid01[i]
-        let lt = pack_local_liquid01_track(track, frames, mut out)?
+        let lt = pack_local_liquid01_track(track, frames, mut out, strict_root.clone())?
         liquid01_tracks.push(lt)
     }
 
@@ -707,11 +719,12 @@ fn pack_local_fluid_track(
     track: LocalFluidTrack,
     frames: [i32],
     mut out: Vec<u8>,
-) -> Result<ba_commands.farm_abi.sim_bundle.FluidTrack, ba_protocol.CommandError> needs { std.sys.Fs } {
+    strict_root: Option<str>,
+) -> Result<ba_commands.farm_abi.sim_bundle.FluidTrack, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
     let index_span: Option<(u64, u64)> = .None
     if track.indexed {
         let manifest_path: str = ba_commands.path.join(track.dir, MANIFEST_FILE)
-        match append_file_span(manifest_path, mut out) {
+        match append_file_span(manifest_path, mut out, strict_root.clone(), .None, 0u64) {
             .Ok(span) => index_span = .Some(span),
             .Err(err) => {
                 return .Err(ba_commands.jv.err_state_hint(
@@ -727,7 +740,7 @@ fn pack_local_fluid_track(
         let frame: i32 = frames[i]
         let mapped: Option<i32> = map_sample_frame(track.frames, frame)
         let sample_opt: Option<ba_commands.farm_abi.sim_bundle.FluidSample> =
-            pack_fluid_sample(track, mapped, frame, mut out)?
+            pack_fluid_sample(track, mapped, frame, mut out, strict_root.clone())?
         match sample_opt {
             .Some(sample) => {
                 samples.insert(frame, sample)
@@ -750,11 +763,12 @@ fn pack_fluid_sample(
     mapped: Option<i32>,
     scene_frame: i32,
     mut out: Vec<u8>,
-) -> Result<Option<ba_commands.farm_abi.sim_bundle.FluidSample>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    strict_root: Option<str>,
+) -> Result<Option<ba_commands.farm_abi.sim_bundle.FluidSample>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
     if track.layer == LAYER_VDB {
         // VDB tracks stream the raw .vdb file referenced by the volume
         let src: str = track.path
-        match append_file_span(src, mut out) {
+        match append_file_span(src, mut out, strict_root.clone(), .None, 0u64) {
             .Ok(span) => {
                 return .Ok(.Some(ba_commands.farm_abi.sim_bundle.FluidSample {
                     number: scene_frame.to_u32(),
@@ -788,14 +802,14 @@ fn pack_fluid_sample(
             }
         }
     }
-    let data_span: (u64, u64) = match append_file_span(sample_path, mut out) {
+    let data_span: (u64, u64) = match append_file_span(sample_path, mut out, strict_root.clone(), .None, 0u64) {
         .Ok(span) => span,
         .Err(err) => return .Err(err),
     }
     let scalars_span: Option<(u64, u64)> = match ba_commands.path.with_extension(sample_path, "scalars") {
         .Some(scalar_path) => {
             if ba_commands.path.exists(scalar_path) {
-                match append_file_span(scalar_path, mut out) {
+                match append_file_span(scalar_path, mut out, strict_root.clone(), .None, 0u64) {
                     .Ok(span) => .Some(span),
                     .Err(_) => .None,
                 }
@@ -817,9 +831,9 @@ fn pack_local_snow_track(
     frames: [i32],
     mut out: Vec<u8>,
     mut snow_chunks: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk>,
-) -> Result<ba_commands.farm_abi.sim_bundle.SnowTrack, ba_protocol.CommandError> needs { std.sys.Fs } {
+    strict_root: Option<str>,
+) -> Result<ba_commands.farm_abi.sim_bundle.SnowTrack, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
     let chunk_paths: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
-    let chunk_spans: std.BTreeMap<str, (u64, u64)> = std.BTreeMap.new<str, (u64, u64)>()
     let samples: std.BTreeMap<i32, ba_commands.farm_abi.sim_bundle.SnowSample> =
         std.BTreeMap.new<i32, ba_commands.farm_abi.sim_bundle.SnowSample>()
 
@@ -839,9 +853,9 @@ fn pack_local_snow_track(
                 return .Err(ba_commands.jv.err_state_hint("${track.target_object}: $msg", ""))
             }
         }
-        let hashes: Vec<[u8; 32]> = inspect_bsnow_chunks(fpath)?
-        for j in 0..hashes.len() {
-            let h: [u8; 32] = hashes[j]
+        let records: Vec<([u8; 32], u32)> = inspect_bsnow_chunks(fpath.clone(), strict_root.clone())?
+        for j in 0..records.len() {
+            let h: [u8; 32] = records[j].0
             if chunk_paths.contains(ba_commands.jv.hex_32(h)) {
                 continue
             }
@@ -853,43 +867,37 @@ fn pack_local_snow_track(
             }
             chunk_paths.insert(ba_commands.jv.hex_32(h), chunk_path)
         }
-        let data_span: (u64, u64) = match append_file_span(fpath, mut out) {
+        let data_span: (u64, u64) = match append_file_span(fpath, mut out, strict_root.clone(), .None, 0u64) {
             .Ok(span) => span,
             .Err(err) => return .Err(err),
         }
-        let chunk_refs: Vec<u32> = Vec.new<u32>()
-        for j in 0..hashes.len() {
-            let h: [u8; 32] = hashes[j]
-            if chunk_spans.contains(ba_commands.jv.hex_32(h)) {
-                continue
+        let sample_refs: Vec<u32> = Vec.new<u32>()
+        for j in 0..records.len() {
+            let h: [u8; 32] = records[j].0
+            let raw_len: u64 = records[j].1.to_u64()
+            let existing: Option<u32> = find_chunk_index(snow_chunks, h)
+            let idx: u32 = match existing {
+                .Some(v) => v,
+                .None => {
+                    let chunk_path: str = match chunk_paths.get_cloned(ba_commands.jv.hex_32(h)) {
+                        .Some(p) => p,
+                        .None => return .Err(ba_commands.jv.err_state_hint(
+                            "${track.target_object}: missing snow chunk", ""))
+                    }
+                    let span: (u64, u64) = match append_file_span(
+                        chunk_path, mut out, strict_root.clone(), .Some(h), raw_len) {
+                        .Ok(s) => s,
+                        .Err(err) => return .Err(err),
+                    }
+                    let ni: u32 = snow_chunks.len().to_u32()
+                    snow_chunks.push(ba_commands.farm_abi.sim_bundle.SnowChunk {
+                        hash: h,
+                        span: span,
+                    })
+                    ni
+                }
             }
-            let chunk_path: str = match chunk_paths.get_cloned(ba_commands.jv.hex_32(h)) {
-                .Some(p) => p,
-                .None => return .Err(ba_commands.jv.err_state_hint(
-                    "${track.target_object}: missing snow chunk", ""))
-            }
-            let span: (u64, u64) = match append_file_span(chunk_path, mut out) {
-                .Ok(s) => s,
-                .Err(err) => return .Err(err),
-            }
-            chunk_spans.insert(ba_commands.jv.hex_32(h), span)
-            let idx: u32 = snow_chunks.len().to_u32()
-            snow_chunks.push(ba_commands.farm_abi.sim_bundle.SnowChunk {
-                hash: h,
-                span: span,
-            })
-            chunk_refs.push(idx)
-        }
-        // Map all hashes to their final indices for the sample
-        let sample_refs: Vec<u32> = Vec.with_capacity<u32>(hashes.len())
-        for j in 0..hashes.len() {
-            let h: [u8; 32] = hashes[j]
-            // Find in snow_chunks by linear scan (small)
-            let found: Option<u32> = find_chunk_index(snow_chunks, h)
-            match found {
-                .Some(idx) => sample_refs.push(idx),
-                .None => {}
-            }
+            sample_refs.push(idx)
         }
         samples.insert(frame, ba_commands.farm_abi.sim_bundle.SnowSample {
             number: std.num.max(frame, 0).to_u32(),
@@ -911,11 +919,119 @@ fn pack_local_snow_track(
     })
 }
 
+priv fn snow_hash_less(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+        i += 1u64
+    }
+    false
+}
+
+priv fn snow_ref_contains(xs: [u32], needle: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn snow_remap_refs(old_refs: [u32], remap: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for i in 0..old_refs.len() {
+        let oi: u64 = old_refs[i].to_u64()
+        if oi < remap.len() && !snow_ref_contains(out.view_of(), remap[oi]) {
+            out.push(remap[oi])
+        }
+    }
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && out[j] < out[j - 1u64] {
+            let tmp = out[j - 1u64]
+            out[j - 1u64] = out[j]
+            out[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn normalize_snow_chunks(
+    chunks: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk>,
+    tracks: Vec<ba_commands.farm_abi.sim_bundle.SnowTrack>,
+) -> (Vec<ba_commands.farm_abi.sim_bundle.SnowChunk>, Vec<ba_commands.farm_abi.sim_bundle.SnowTrack>) {
+    let n: u64 = chunks.len()
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        order.push(i.to_u32())
+    }
+    let oi: u64 = 1u64
+    while oi < n {
+        let j = oi
+        while j > 0u64 {
+            let left_hash: [u8; 32] = chunks[order[j - 1u64].to_u64()].hash
+            let right_hash: [u8; 32] = chunks[order[j].to_u64()].hash
+            if !snow_hash_less(right_hash, left_hash) { break }
+            let tmp: u32 = order[j - 1u64]
+            order[j - 1u64] = order[j]
+            order[j] = tmp
+            j -= 1u64
+        }
+        oi += 1u64
+    }
+    let sorted: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk> =
+        Vec.with_capacity<ba_commands.farm_abi.sim_bundle.SnowChunk>(n)
+    let remap: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        remap.push(0u32)
+    }
+    for ni in 0..n {
+        let old_i: u64 = order[ni].to_u64()
+        sorted.push(chunks[old_i].clone())
+        remap[old_i] = ni.to_u32()
+    }
+    let out_tracks: Vec<ba_commands.farm_abi.sim_bundle.SnowTrack> =
+        Vec.with_capacity<ba_commands.farm_abi.sim_bundle.SnowTrack>(tracks.len())
+    for ti in 0..tracks.len() {
+        let tr = tracks[ti]
+        let new_frames: std.BTreeMap<i32, ba_commands.farm_abi.sim_bundle.SnowSample> =
+            std.BTreeMap.new<i32, ba_commands.farm_abi.sim_bundle.SnowSample>()
+        for pair in tr.frames.entries_cloned() {
+            let sm = pair.1
+            let refs: Vec<u32> = snow_remap_refs(sm.chunk_refs.view_of(), remap.view_of())
+            new_frames.insert(pair.0, ba_commands.farm_abi.sim_bundle.SnowSample {
+                number: sm.number,
+                data: sm.data,
+                chunk_refs: refs,
+            })
+        }
+        out_tracks.push(ba_commands.farm_abi.sim_bundle.SnowTrack {
+            index: tr.index,
+            target_object: tr.target_object.clone(),
+            fps: tr.fps,
+            show_powder_mesh: tr.show_powder_mesh,
+            mist_density: tr.mist_density,
+            mist_cell: tr.mist_cell,
+            snow_material: tr.snow_material.clone(),
+            flake_material: tr.flake_material.clone(),
+            powder_material: tr.powder_material.clone(),
+            frames: new_frames,
+        })
+    }
+    (sorted, out_tracks)
+}
+
 fn pack_local_liquid01_track(
     track: LocalLiquid01Track,
     frames: [i32],
     mut out: Vec<u8>,
-) -> Result<ba_commands.farm_abi.sim_bundle.Liquid01Track, ba_protocol.CommandError> needs { std.sys.Fs } {
+    strict_root: Option<str>,
+) -> Result<ba_commands.farm_abi.sim_bundle.Liquid01Track, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
     let samples: std.BTreeMap<i32, ba_commands.farm_abi.sim_bundle.Liquid01Sample> =
         std.BTreeMap.new<i32, ba_commands.farm_abi.sim_bundle.Liquid01Sample>()
     for i in 0..frames.len() {
@@ -923,7 +1039,7 @@ fn pack_local_liquid01_track(
         let number: u32 = std.num.max(frame, 0).to_u32()
         let filename: str = liquid_frame_name(number)
         let p: str = ba_commands.path.join(track.path, filename)
-        let span: (u64, u64) = match append_file_span(p, mut out) {
+        let span: (u64, u64) = match append_file_span(p, mut out, strict_root.clone(), .None, 0u64) {
             .Ok(s) => s,
             .Err(err) => return .Err(err),
         }
@@ -1926,6 +2042,43 @@ fn upload_snow_air(
 
 priv const bfluid01_HEADER_LEN: u64 = 48u64
 priv const bfluid01_VERT_CHUNK: u64 = 16384u64
+priv const bfluid01_MIN_RAW: u64 = 14u64
+priv const bfluid01_ZSTD_BLOCK_MAX: u64 = 131072u64
+
+priv fn bfluid01_quant_min_bytes(count: u64) -> Option<u64> {
+    let chunks: u64 = if count == 0u64 {
+        0u64
+    } else {
+        let hi: u64 = match (try std.u64.checked_add(count, bfluid01_VERT_CHUNK - 1u64)) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        hi / bfluid01_VERT_CHUNK
+    }
+    let planes: u64 = match (try std.u64.checked_mul(count, 6u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let bounds: u64 = match (try std.u64.checked_mul(chunks, 24u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match (try std.u64.checked_add(planes, bounds)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn bfluid01_zstd_max_raw(payload_len: u64) -> Option<u64> {
+    let blocks: u64 = match (try std.u64.checked_add(payload_len / 3u64, 1u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match (try std.u64.checked_mul(blocks, bfluid01_ZSTD_BLOCK_MAX)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
 
 priv struct Bfluid01Mesh {
     priv positions: Vec<[f32; 3]>
@@ -1945,8 +2098,12 @@ priv struct Bfluid01Surface {
 
 priv fn read_bfluid01_quant_vec3(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<[f32; 3]>, str> {
     let count: u64 = c.read_u32_le(data)?.to_u64()
-    if count > data.len() {
-        return .Err("BFLUID01 count overflow")
+    let need: u64 = match bfluid01_quant_min_bytes(count) {
+        .Some(v) => v,
+        .None => return .Err("BFLUID01 count overflow"),
+    }
+    if need > c.remaining(data) {
+        return .Err("truncated BFLUID01 quantized vector")
     }
     let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
     let remaining: u64 = count
@@ -2000,10 +2157,14 @@ priv fn read_bfluid01_mesh(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Resul
     if n_count != positions.len() {
         return .Err("BFLUID01 normal count mismatch")
     }
-    if n_count > data.len() / 4u64 + 1u64 {
-        return .Err("BFLUID01 normal overflow")
+    let n_bytes: u64 = match (try std.u64.checked_mul(n_count, 4u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("BFLUID01 normal overflow"),
     }
-    let nb: Vec<u8> = c.bytes(data, n_count * 4u64)?
+    if n_bytes > c.remaining(data) {
+        return .Err("truncated BFLUID01 normals")
+    }
+    let nb: Vec<u8> = c.bytes(data, n_bytes)?
     let nbv = nb.view_of()
     let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n_count)
     let i: u64 = 0u64
@@ -2018,10 +2179,14 @@ priv fn read_bfluid01_mesh(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Resul
         return .Err("BFLUID01 velocity count mismatch")
     }
     let icount: u64 = c.read_u32_le(data)?.to_u64()
-    if icount > data.len() / 4u64 + 1u64 {
-        return .Err("BFLUID01 index overflow")
+    let i_bytes: u64 = match (try std.u64.checked_mul(icount, 4u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("BFLUID01 index overflow"),
     }
-    let ib: Vec<u8> = c.bytes(data, icount * 4u64)?
+    if i_bytes > c.remaining(data) {
+        return .Err("truncated BFLUID01 indices")
+    }
+    let ib: Vec<u8> = c.bytes(data, i_bytes)?
     let ibv = ib.view_of()
     let indices: Vec<u32> = Vec.with_capacity<u32>(icount)
     let prev: i64 = 0i64
@@ -2074,6 +2239,12 @@ priv fn decode_bfluid01_surface(bytes: [u8], expected_frame: u32) -> Result<Bflu
     }
     let raw_len: u64 = std.bytes.load_u64_le(bytes, 24u64)
     let payload: [u8] = bytes[bfluid01_HEADER_LEN..bytes.len()]
+    if payload.len() == 0u64 {
+        return .Err("empty BFLUID01 payload")
+    }
+    if raw_len < bfluid01_MIN_RAW {
+        return .Err("BFLUID01 raw length too small")
+    }
     let digest: [u8; 32] = std.hash.blake3(payload)
     let di: u64 = 0u64
     while di < 16u64 {
@@ -2083,6 +2254,13 @@ priv fn decode_bfluid01_surface(bytes: [u8], expected_frame: u32) -> Result<Bflu
         di = di + 1u64
     }
     let raw: Vec<u8> = if (flags & 2u32) != 0u32 {
+        let max_raw: u64 = match bfluid01_zstd_max_raw(payload.len()) {
+            .Some(v) => v,
+            .None => return .Err("BFLUID01 raw length overflow"),
+        }
+        if raw_len > max_raw {
+            return .Err("BFLUID01 raw length exceeds zstd expansion bound")
+        }
         let dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(payload, raw_len)
         match dec_res {
             .Ok(v) => {
@@ -2114,10 +2292,14 @@ priv fn decode_bfluid01_surface(bytes: [u8], expected_frame: u32) -> Result<Bflu
     if (presence & 2u8) != 0u8 {
         wet = .Some(read_bfluid01_mesh(mut r, body)?)
         let count: u64 = r.read_u32_le(body)?.to_u64()
-        if count > body.len() / 2u64 + 1u64 {
-            return .Err("BFLUID01 wetting mask overflow")
+        let mask_bytes: u64 = match (try std.u64.checked_mul(count, 2u64)) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("BFLUID01 wetting mask overflow"),
         }
-        let mb: Vec<u8> = r.bytes(body, count * 2u64)?
+        if mask_bytes > r.remaining(body) {
+            return .Err("truncated BFLUID01 wetting mask")
+        }
+        let mb: Vec<u8> = r.bytes(body, mask_bytes)?
         let mbv = mb.view_of()
         let mi: u64 = 0u64
         while mi < count {
@@ -2827,20 +3009,147 @@ fn sim_missing_data(path: str, cause: str) -> ba_protocol.CommandError {
     ba_commands.jv.err_state_hint(msg, hint).with_details(d)
 }
 
-fn append_file_span(path: str, mut out: Vec<u8>) -> Result<(u64, u64), ba_protocol.CommandError> needs { std.sys.Fs } {
-    let data: Vec<u8> = match ba_commands.path.read_bytes(path.clone()) {
+priv fn sim_bytes_prefix(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() { return false }
+    let i: u64 = 0u64
+    while i < magic.len() {
+        if data[i] != magic[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sim_policy_denied(path: str, detail: str) -> ba_protocol.CommandError {
+    let msg: str = "simulation cache asset outside allowed root: '${path}' (${detail})"
+    let d = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v("asset_outside_root"))
+    ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v("${path}: ${detail}"))
+    let hint: str = "Point the simulation cache at an allowed asset path inside the configured asset root."
+    ba_commands.jv.err_state_hint(msg, hint).with_details(d)
+}
+
+priv fn sim_confined_read(path: str, strict_root: Option<str>) -> Result<(str, Vec<u8>), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let canonical: str = match strict_root {
+        .Some(root) => match ba_commands.render_export.policy.check_rooted_asset(path.clone(), root, true) {
+            .Ok(c) => c,
+            .Err(err) => {
+                let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())
+                if err.code == ba_commands.render_export.policy.MISSING_DATA {
+                    return .Err(sim_missing_data(path, detail))
+                }
+                return .Err(sim_policy_denied(path, detail))
+            }
+        },
+        .None => match ba_commands.render_export.policy.check_home_asset(path.clone(), true) {
+            .Ok(c) => c,
+            .Err(err) => {
+                let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())
+                if err.code == ba_commands.render_export.policy.MISSING_DATA {
+                    return .Err(sim_missing_data(path, detail))
+                }
+                return .Err(sim_policy_denied(path, detail))
+            }
+        },
+    }
+    let data: Vec<u8> = match ba_commands.path.read_bytes(canonical.clone()) {
         .Ok(b) => b,
         .Err(err) => {
             let cause: str = "file is missing or unreadable (${ba_commands.jv.io_kind_str(err.kind)})"
             return .Err(sim_missing_data(path, cause))
         },
     }
+    .Ok((canonical, data))
+}
+
+priv fn sim_valid_cache_bytes(path: str, data: [u8]) -> bool {
+    let ext: str = ba_commands.path.extension_lower(path.clone())
+    let is_manifest: bool = match ba_commands.path.file_name(path) {
+        .Some(n) => n == MANIFEST_FILE,
+        .None => false,
+    }
+    if ext == BFLUID_EXT {
+        if data.len() < 8u64 { return false }
+        if sim_bytes_prefix(data, b"BFLUID01") { return true }
+        if !sim_bytes_prefix(data, b"BFLD") { return false }
+        return std.bytes.load_u32_le(data, 4u64) == 2u32
+    }
+    if ext == BSNOW_EXT {
+        if data.len() < 8u64 { return false }
+        return sim_bytes_prefix(data, b"BSNOW001") || sim_bytes_prefix(data, b"BSNOW002")
+    }
+    if ext == "ba_mseq" {
+        if data.len() < 4u64 { return false }
+        return sim_bytes_prefix(data, b"WT01") || sim_bytes_prefix(data, b"TF01")
+            || sim_bytes_prefix(data, b"SW01") || sim_bytes_prefix(data, b"TC01")
+            || sim_bytes_prefix(data, b"SC01")
+    }
+    if ext == SCALARS_EXT {
+        return data.len() >= 8u64 && sim_bytes_prefix(data, b"BSAT") && std.bytes.load_u32_le(data, 4u64) == BSAT_SUPPORTED_VERSION
+    }
+    if ext == VDB_EXT {
+        return data.len() >= 8u64 && sim_bytes_prefix(data, b" BDV\0\0\0\0")
+    }
+    if is_manifest {
+        let txt = std.text.from_utf8_lossy(data)
+        let t = std.text.trim(txt)
+        return t.len() >= 2u64 && t.starts_with("{") && t.ends_with("}")
+    }
+    false
+}
+
+priv fn sim_hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn append_file_span(
+    path: str,
+    mut out: Vec<u8>,
+    strict_root: Option<str>,
+    chunk_hash: Option<[u8; 32]>,
+    chunk_raw_len: u64,
+) -> Result<(u64, u64), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let read = sim_confined_read(path.clone(), strict_root)?
+    let _canonical: str = read.0
+    let data: Vec<u8> = read.1
+    let ext: str = ba_commands.path.extension_lower(path.clone())
+    if ext == "bchk" {
+        if data.len() == 0u64 {
+            return .Err(sim_missing_data(path, "empty BSNOW002 chunk blob"))
+        }
+        let codec: u8 = data[0]
+        if codec != ba_commands.codec.sim.BSNOW_V2_CODEC_RAW
+            && codec != ba_commands.codec.sim.BSNOW_V2_CODEC_ZSTD {
+            return .Err(sim_missing_data(path, "unknown BSNOW002 chunk codec ${codec}"))
+        }
+        match chunk_hash {
+            .Some(expected) => {
+                let decoded = match ba_commands.codec.sim.decode_bsnow_chunk(
+                    data.view_of(), chunk_raw_len) {
+                    .Ok(v) => v,
+                    .Err(msg) => return .Err(sim_missing_data(path, "corrupt BSNOW002 chunk: ${msg}")),
+                }
+                let digest: [u8; 32] = ba_commands.jv.blake3_bytes(decoded.view_of())
+                if !sim_hash32_eq(digest, expected) {
+                    return .Err(sim_missing_data(path, "BSNOW002 chunk hash does not match its frame record"))
+                }
+            },
+            .None => {
+                return .Err(sim_missing_data(path, "BSNOW002 chunk has no hash reference"))
+            },
+        }
+    } else if !sim_valid_cache_bytes(path.clone(), data.view_of()) {
+        return .Err(sim_missing_data(path, "unsupported or corrupt simulation cache header"))
+    }
     let start: u64 = out.len()
     for i in 0..data.len() {
         out.push(data[i])
     }
     let end: u64 = out.len()
-
     .Ok((start, end))
 }
 
@@ -2934,14 +3243,9 @@ priv fn snow_chunk_file_name(h: [u8; 32]) -> str {
     "${name}.bchk"
 }
 
-fn inspect_bsnow_chunks(path: str) -> Result<Vec<[u8; 32]>, ba_protocol.CommandError> needs { std.sys.Fs } {
-    let bytes: Vec<u8> = match ba_commands.path.read_bytes(path.clone()) {
-        .Ok(b) => b,
-        .Err(err) => {
-            let cause: str = "file is missing or unreadable (${ba_commands.jv.io_kind_str(err.kind)})"
-            return .Err(sim_missing_data(path, cause))
-        },
-    }
+fn inspect_bsnow_chunks(path: str, strict_root: Option<str>) -> Result<Vec<([u8; 32], u32)>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let read = sim_confined_read(path.clone(), strict_root)?
+    let bytes: Vec<u8> = read.1
     if bytes.len() < 16u64 {
         return .Err(sim_missing_data(path, "truncated BSNOW header"))
     }
@@ -2949,26 +3253,43 @@ fn inspect_bsnow_chunks(path: str) -> Result<Vec<[u8; 32]>, ba_protocol.CommandE
     for i in 0..8u64 {
         head[i] = bytes[i]
     }
+    if head == BSNOW_INNER_MAGIC {
+        let empty: Vec<([u8; 32], u32)> = Vec.new<([u8; 32], u32)>()
+        return .Ok(empty)
+    }
     if head != BSNOW_OUTER_MAGIC {
         return .Err(sim_missing_data(path, "unsupported .bsnow format (expected BSNOW002)"))
     }
     match ba_commands.codec.sim.decode_bsnow002_header(bytes.view_of()) {
         .Ok(hdr) => {
-            // Chunk hashes follow the 160-byte BSNOW002 outer header.
-            let hashes: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(hdr.chunk_count.to_u64())
+            if (hdr.flags & ba_commands.codec.sim.BSNOW_V2_FLAG_DEDUP) == 0u32 {
+                let empty: Vec<([u8; 32], u32)> = Vec.new<([u8; 32], u32)>()
+                return .Ok(empty)
+            }
+            let count: u64 = hdr.chunk_count.to_u64()
+            let table: u64 = match (try std.u64.checked_mul(count, 36u64)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(sim_missing_data(path, "BSNOW002 chunk table overflow")),
+            }
+            let need: u64 = match (try std.u64.checked_add(160u64, table)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(sim_missing_data(path, "BSNOW002 chunk table overflow")),
+            }
+            if need > bytes.len() {
+                return .Err(sim_missing_data(path, "truncated BSNOW002 chunk table"))
+            }
+            let records: Vec<([u8; 32], u32)> = Vec.with_capacity<([u8; 32], u32)>(count)
             let base: u64 = 160u64
-            for i in 0..hdr.chunk_count.to_u64() {
-                let off: u64 = base + i * 32u64
-                if off + 32u64 > bytes.len() {
-                    break
-                }
+            for i in 0..count {
+                let off: u64 = base + i * 36u64
                 let h: [u8; 32] = [0u8; 32]
                 for j in 0..32u64 {
                     h[j] = bytes[off + j]
                 }
-                hashes.push(h)
+                let len: u32 = std.bytes.load_u32_le(bytes.view_of(), off + 32u64)
+                records.push((h, len))
             }
-            .Ok(hashes)
+            .Ok(records)
         },
         .Err(msg) => .Err(sim_missing_data(path, "BSNOW002 chunk scan failed: ${msg}")),
     }

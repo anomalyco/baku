@@ -147,7 +147,26 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
                 stream: st,
             })
         },
-        .Err(e) => .Err(farm_ipc_err("connecting to the farm broker", ba_farm.FarmError.format(e))),
+        .Err(e) => {
+            let fmt_msg = ba_farm.FarmError.format(e.clone())
+            let absent = match e.kind {
+                .NotFound => true,
+                .Io => std.text.contains(e.message.clone(), "errno 2)")
+                    || std.text.contains(e.message.clone(), "errno 111)")
+                    || std.text.contains(e.message.clone(), "errno 61)")
+                    || std.text.contains(e.message.clone(), "No such file")
+                    || std.text.contains(e.message.clone(), "Connection refused"),
+                _ => false,
+            }
+            let ce = farm_ipc_err("connecting to the farm broker", fmt_msg)
+            if absent {
+                let d = ba_commands.jv.obj()
+                ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v("broker_absent"))
+                .Err(ce.with_details(d))
+            } else {
+                .Err(ce)
+            }
+        },
     }
 }
 

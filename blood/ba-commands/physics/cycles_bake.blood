@@ -459,6 +459,19 @@ fn get_strs(params: std.json.Value, key: str) -> Vec<str> {
     out
 }
 
+priv fn json_number_value(v: std.json.Value) -> Option<f64> {
+    match v.clone().as_f64() {
+        .Some(x) => {
+            if std.f64.is_finite(x) {
+                .Some(x)
+            } else {
+                .None
+            }
+        },
+        .None => ba_commands.jv.f64_at(v, "value"),
+    }
+}
+
 fn get_u32s(params: std.json.Value, key: str) -> Vec<u32> {
     let out = Vec.new<u32>()
     match ba_commands.jv.get(params, key) {
@@ -469,12 +482,10 @@ fn get_u32s(params: std.json.Value, key: str) -> Vec<u32> {
             let entries = ba_commands.jv.items(v)
             for i in 0..entries.len() {
                 let item = entries[i]
-                match ba_commands.jv.f64_at(item, "value") {
+                match json_number_value(item) {
                     .Some(n) => {
-                        if n == std.f64.floor(n) {
-                            if n >= 0.0 && n <= std.f64.MAX {
-                                out.push(n.to_u32())
-                            }
+                        if n >= 0.0 && n <= 4294967295.0 && n == std.f64.floor(n) {
+                            out.push(n.to_u32())
                         }
                     }
                     .None => {}
@@ -503,8 +514,8 @@ fn get_uv_pairs(params: std.json.Value) -> Result<Option<Vec<[f32; 2]>>, ba_prot
                         params_hint(),
                     ))
                 }
-                let a = ba_commands.jv.f64_at(inner[0], "value")
-                let b = ba_commands.jv.f64_at(inner[1], "value")
+                let a = json_number_value(inner[0])
+                let b = json_number_value(inner[1])
                 let u = match a {
                     .Some(x) => x,
                     .None => {
@@ -1036,7 +1047,7 @@ fn parse_request(
                     .None,
                 ))
             }
-            let n = match ba_commands.jv.f64_at(v, "value") {
+            let n = match json_number_value(v) {
                 .Some(x) => x,
                 .None => {
                     return .Err(ba_commands.jv.err_val_hint(
