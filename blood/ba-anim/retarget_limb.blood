@@ -1,0 +1,318 @@
+namespace ba_anim.retarget
+
+// Joint semantic role mapping (Canonical / BVH / Mixamo / SMPL / MHR),
+// MHR finger-name classification and foot contact weight estimation.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LimbRole {
+    Pelvis
+    Neck
+    Head
+    Jaw
+    LeftEye
+    RightEye
+    LeftClavicle
+    RightClavicle
+    LeftUpperArm
+    RightUpperArm
+    LeftForearm
+    RightForearm
+    LeftWrist
+    RightWrist
+    LeftThigh
+    RightThigh
+    LeftShin
+    RightShin
+    LeftAnkle
+    RightAnkle
+    LeftBall
+    RightBall
+}
+
+priv fn normalize_joint_key(raw: str) -> str {
+    let s0 = std.text.ascii_lower_str(std.text.trim(raw))
+    let s1 = try { std.text.split_once(s0, ":")?.after.clone() } catch {
+        std.NotFound { .. } => s0.clone(),
+    }
+    let s2 = try { std.text.strip_prefix(s1, "bip01_")?.clone() } catch {
+        std.NotFound { .. } => s1.clone(),
+    }
+    let s3 = try { std.text.strip_prefix(s2, "bip001_")?.clone() } catch {
+        std.NotFound { .. } => s2.clone(),
+    }
+    let s4 = std.text.replace(s3, " ", "_")
+    let s5 = std.text.replace(s4, "-", "_")
+    std.text.replace(s5, ".", "_")
+}
+
+priv fn classify_joint_role(name: str) -> Option<LimbRole> {
+    let k = normalize_joint_key(name)
+    match k {
+        "pelvis" | "hips" | "hip" | "root" | "c_pelvis" => .Some(LimbRole.Pelvis),
+        "neck" | "neck1" | "c_neck" | "neck_01" => .Some(LimbRole.Neck),
+        "head" | "c_head" => .Some(LimbRole.Head),
+        "jaw" | "c_jaw" => .Some(LimbRole.Jaw),
+        "leye" | "l_eye" | "lefteye" | "left_eye" | "eye_l" => .Some(LimbRole.LeftEye),
+        "reye" | "r_eye" | "righteye" | "right_eye" | "eye_r" => .Some(LimbRole.RightEye),
+        "l_clavicle" | "left_collar" | "leftshoulder" | "leftcollar" | "l_collar"
+        | "clavicle_l" | "lclavicle" => .Some(LimbRole.LeftClavicle),
+        "r_clavicle" | "right_collar" | "rightshoulder" | "rightcollar" | "r_collar"
+        | "clavicle_r" | "rclavicle" => .Some(LimbRole.RightClavicle),
+        "l_uparm" | "left_shoulder" | "leftarm" | "leftupperarm" | "l_upperarm" | "upper_arm_l"
+        | "upperarm_l" | "l_shoulder" | "lupperarm" | "l_arm" => .Some(LimbRole.LeftUpperArm),
+        "r_uparm" | "right_shoulder" | "rightarm" | "rightupperarm" | "r_upperarm"
+        | "upper_arm_r" | "upperarm_r" | "r_shoulder" | "rupperarm" | "r_arm" => .Some(LimbRole.RightUpperArm),
+        "l_lowarm" | "left_elbow" | "leftforearm" | "leftelbow" | "l_forearm" | "forearm_l"
+        | "lowerarm_l" | "l_elbow" | "lforearm" => .Some(LimbRole.LeftForearm),
+        "r_lowarm" | "right_elbow" | "rightforearm" | "rightelbow" | "r_forearm" | "forearm_r"
+        | "lowerarm_r" | "r_elbow" | "rforearm" => .Some(LimbRole.RightForearm),
+        "l_wrist" | "left_wrist" | "lefthand" | "leftwrist" | "l_hand" | "hand_l" | "lhand" => {
+            .Some(LimbRole.LeftWrist)
+        }
+        "r_wrist" | "right_wrist" | "righthand" | "rightwrist" | "r_hand" | "hand_r" | "rhand" => {
+            .Some(LimbRole.RightWrist)
+        }
+        "l_upleg" | "left_hip" | "leftupleg" | "lefthip" | "l_hip" | "thigh_l" | "l_thigh"
+        | "lthigh" | "leftthigh" | "l_leg" => .Some(LimbRole.LeftThigh),
+        "r_upleg" | "right_hip" | "rightupleg" | "righthip" | "r_hip" | "thigh_r" | "r_thigh"
+        | "rthigh" | "rightthigh" | "r_leg" => .Some(LimbRole.RightThigh),
+        "l_lowleg" | "left_knee" | "leftleg" | "leftknee" | "l_knee" | "shin_l" | "calf_l"
+        | "l_shin" | "lshin" | "leftshin" => .Some(LimbRole.LeftShin),
+        "r_lowleg" | "right_knee" | "rightleg" | "rightknee" | "r_knee" | "shin_r" | "calf_r"
+        | "r_shin" | "rshin" | "rightshin" => .Some(LimbRole.RightShin),
+        "l_foot" | "left_ankle" | "leftfoot" | "leftankle" | "l_ankle" | "ankle_l" | "foot_l"
+        | "lfoot" => .Some(LimbRole.LeftAnkle),
+        "r_foot" | "right_ankle" | "rightfoot" | "rightankle" | "r_ankle" | "ankle_r"
+        | "foot_r" | "rfoot" => .Some(LimbRole.RightAnkle),
+        "l_ball" | "left_foot" | "lefttoebase" | "lefttoe" | "l_toe" | "ball_l" | "toe_l"
+        | "ltoe" | "left_toe" => .Some(LimbRole.LeftBall),
+        "r_ball" | "right_foot" | "righttoebase" | "righttoe" | "r_toe" | "ball_r" | "toe_r"
+        | "rtoe" | "right_toe" => .Some(LimbRole.RightBall),
+        _ => .None,
+    }
+}
+
+priv fn is_spine_joint_name(name: str) -> bool {
+    let k = normalize_joint_key(name)
+    match k {
+        "lowerback" | "abdomen" | "spine" | "spine0" | "spine1" | "spine2" | "spine3"
+        | "spine_01" | "spine_02" | "spine_03" | "c_spine0" | "c_spine1" | "c_spine2"
+        | "c_spine3" | "chest" | "chest1" | "chest2" | "chest3" | "chest4" | "upperchest"
+        | "upper_chest" | "thorax" => true,
+        _ => false,
+    }
+}
+
+priv fn rtl_trim_leading_underscore(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && s.byte(i) == 95u8 {
+        i += 1u64
+    }
+    s[i..].clone()
+}
+
+priv fn classify_mhr_finger(name: str) -> Option<str> {
+    let k = normalize_joint_key(name)
+    let is_left = true
+    let rest = ""
+    if std.text.starts_with(k, "left_hand_") {
+        is_left = true
+        rest = k[10u64..].clone()
+    } else if std.text.starts_with(k, "lefthand") {
+        is_left = true
+        rest = rtl_trim_leading_underscore(k[8u64..])
+    } else if std.text.starts_with(k, "left_") {
+        is_left = true
+        rest = k[5u64..].clone()
+    } else if std.text.starts_with(k, "l_") {
+        is_left = true
+        rest = k[2u64..].clone()
+    } else if std.text.starts_with(k, "right_hand_") {
+        is_left = false
+        rest = k[11u64..].clone()
+    } else if std.text.starts_with(k, "righthand") {
+        is_left = false
+        rest = rtl_trim_leading_underscore(k[9u64..])
+    } else if std.text.starts_with(k, "right_") {
+        is_left = false
+        rest = k[6u64..].clone()
+    } else if std.text.starts_with(k, "r_") {
+        is_left = false
+        rest = k[2u64..].clone()
+    } else {
+        return .None
+    }
+
+    if is_left {
+        match rest {
+            "index0" => .Some("l_index0"),
+            "index1" | "index_1" => .Some("l_index1"),
+            "index2" | "index_2" => .Some("l_index2"),
+            "index3" | "index_3" => .Some("l_index3"),
+            "middle0" => .Some("l_middle0"),
+            "middle1" | "middle_1" => .Some("l_middle1"),
+            "middle2" | "middle_2" => .Some("l_middle2"),
+            "middle3" | "middle_3" => .Some("l_middle3"),
+            "ring0" => .Some("l_ring0"),
+            "ring1" | "ring_1" => .Some("l_ring1"),
+            "ring2" | "ring_2" => .Some("l_ring2"),
+            "ring3" | "ring_3" => .Some("l_ring3"),
+            "pinky0" | "little0" => .Some("l_pinky0"),
+            "pinky1" | "pinky_1" | "little1" => .Some("l_pinky1"),
+            "pinky2" | "pinky_2" | "little2" => .Some("l_pinky2"),
+            "pinky3" | "pinky_3" | "little3" => .Some("l_pinky3"),
+            "thumb0" => .Some("l_thumb0"),
+            "thumb1" | "thumb_1" => .Some("l_thumb1"),
+            "thumb2" | "thumb_2" => .Some("l_thumb2"),
+            "thumb3" | "thumb_3" => .Some("l_thumb3"),
+            _ => .None,
+        }
+    } else {
+        match rest {
+            "index0" => .Some("r_index0"),
+            "index1" | "index_1" => .Some("r_index1"),
+            "index2" | "index_2" => .Some("r_index2"),
+            "index3" | "index_3" => .Some("r_index3"),
+            "middle0" => .Some("r_middle0"),
+            "middle1" | "middle_1" => .Some("r_middle1"),
+            "middle2" | "middle_2" => .Some("r_middle2"),
+            "middle3" | "middle_3" => .Some("r_middle3"),
+            "ring0" => .Some("r_ring0"),
+            "ring1" | "ring_1" => .Some("r_ring1"),
+            "ring2" | "ring_2" => .Some("r_ring2"),
+            "ring3" | "ring_3" => .Some("r_ring3"),
+            "pinky0" | "little0" => .Some("r_pinky0"),
+            "pinky1" | "pinky_1" | "little1" => .Some("r_pinky1"),
+            "pinky2" | "pinky_2" | "little2" => .Some("r_pinky2"),
+            "pinky3" | "pinky_3" | "little3" => .Some("r_pinky3"),
+            "thumb0" => .Some("r_thumb0"),
+            "thumb1" | "thumb_1" => .Some("r_thumb1"),
+            "thumb2" | "thumb_2" => .Some("r_thumb2"),
+            "thumb3" | "thumb_3" => .Some("r_thumb3"),
+            _ => .None,
+        }
+    }
+}
+
+priv fn rtl_min_z(pts: [math.Vec3]) -> f32 {
+    let z = std.f32.INFINITY
+    for p in pts {
+        z = std.f32.min(z, p.z)
+    }
+    z
+}
+
+priv fn rtl_contact_at(pts: [math.Vec3], z0: f32, f: u64, frames: u64, dt: f32) -> f32 {
+    let dz = std.f32.max(pts[f].z - z0, 0.0f32)
+    let vel = if frames <= 1u64 {
+        0.0f32
+    } else if f == 0u64 {
+        math.Vec3.length(math.Vec3.sub(pts[1u64], pts[0u64])) / dt
+    } else {
+        math.Vec3.length(math.Vec3.sub(pts[f], pts[f - 1u64])) / dt
+    }
+    let h_w = 1.0f32 - smoothstep(0.025f32, 0.065f32, dz)
+    let v_w = 1.0f32 - smoothstep(0.35f32, 0.95f32, vel)
+    ba_anim.safe_clamp_f32(h_w * v_w, 0.0f32, 1.0f32)
+}
+
+/// Estimate 4-channel [l_heel, l_toe, r_heel, r_toe] foot contact weights from a Z-up .bmot clip.
+priv fn estimate_foot_contacts(
+    parent_indices: [i16],
+    rest_offsets: [[f32; 3]],
+    joint_names: [str],
+    root_pos: [[f32; 3]],
+    joint_rot: [[f32; 4]],
+    fps: f32,
+) -> Vec<[f32; 4]> {
+    let frames = root_pos.len()
+    let joints = joint_names.len()
+    if frames == 0u64 || joints == 0u64 {
+        return Vec.new<[f32; 4]>()
+    }
+    let roles = Map.new<LimbRole, u64>()
+    for j in 0u64..joints {
+        if classify_joint_role(joint_names[j]) is .Some(role) {
+            if !roles.contains(role) {
+                roles.insert(role, j)
+            }
+        }
+    }
+    let l_ank = roles.lookup(LimbRole.LeftAnkle)
+    let r_ank = roles.lookup(LimbRole.RightAnkle)
+    let l_ball_opt = roles.lookup(LimbRole.LeftBall)
+    let r_ball_opt = roles.lookup(LimbRole.RightBall)
+    if l_ank is .None || r_ank is .None {
+        let zero = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let zero_out = Vec.with_capacity<[f32; 4]>(frames)
+        for _ in 0u64..frames {
+            zero_out.push(zero)
+        }
+        return zero_out
+    }
+    let la = match l_ank {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let ra = match r_ank {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let lb = match l_ball_opt {
+        .Some(v) => v,
+        .None => la,
+    }
+    let rb = match r_ball_opt {
+        .Some(v) => v,
+        .None => ra,
+    }
+
+    let pos_la = Vec.with_capacity<math.Vec3>(frames)
+    let pos_lb = Vec.with_capacity<math.Vec3>(frames)
+    let pos_ra = Vec.with_capacity<math.Vec3>(frames)
+    let pos_rb = Vec.with_capacity<math.Vec3>(frames)
+
+    let world_rot = Vec.filled<math.Mat3>(joints, math.Mat3.IDENTITY)
+    let world_pos = Vec.filled<math.Vec3>(joints, math.Vec3.ZERO)
+
+    for f in 0u64..frames {
+        let rp = root_pos[f]
+        for j in 0u64..joints {
+            let arr = joint_rot[f * joints + j]
+            let q = math.Quat.from_xyzw(arr[0], arr[1], arr[2], arr[3])
+            let local_m = math.Mat3.from_quat(q)
+            let p = parent_indices[j]
+            if p >= 0i16 {
+                let pi = p.to_u64()
+                world_rot[j] = math.Mat3.mul(world_rot[pi], local_m)
+                let off = math.Vec3.new(rest_offsets[j][0], rest_offsets[j][1], rest_offsets[j][2])
+                let rotated = math.Mat3.mul_vec3(world_rot[pi], off)
+                world_pos[j] = math.Vec3.add(world_pos[pi], rotated)
+            } else {
+                world_rot[j] = local_m
+                world_pos[j] = math.Vec3.new(rp[0], rp[1], rp[2])
+            }
+        }
+        pos_la.push(world_pos[la])
+        pos_lb.push(world_pos[lb])
+        pos_ra.push(world_pos[ra])
+        pos_rb.push(world_pos[rb])
+    }
+
+    let z0_la = rtl_min_z(pos_la)
+    let z0_lb = rtl_min_z(pos_lb)
+    let z0_ra = rtl_min_z(pos_ra)
+    let z0_rb = rtl_min_z(pos_rb)
+    let dt = 1.0f32 / std.f32.max(fps, 1.0f32)
+
+    let out = Vec.with_capacity<[f32; 4]>(frames)
+    for f in 0u64..frames {
+        out.push([
+            rtl_contact_at(pos_la, z0_la, f, frames, dt),
+            rtl_contact_at(pos_lb, z0_lb, f, frames, dt),
+            rtl_contact_at(pos_ra, z0_ra, f, frames, dt),
+            rtl_contact_at(pos_rb, z0_rb, f, frames, dt),
+        ])
+    }
+    out
+}

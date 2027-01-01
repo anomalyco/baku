@@ -1,0 +1,1118 @@
+namespace ufbx_write
+
+// Scene container, element kinds and deterministic ID registry, foreign/scene handle
+// validation, and typed data structs for every element supported by the writer.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ElementKind {
+    Node
+    Mesh
+    SkinDeformer
+    SkinCluster
+    BlendDeformer
+    BlendChannel
+    BlendShape
+    Light
+    Camera
+    Bone
+    BindPose
+    Material
+    Texture
+    Video
+    AnimCurve
+    AnimProp
+    AnimLayer
+    AnimStack
+    SceneInfo
+    GlobalSettings
+    Document
+}
+
+pub fn ElementKind.to_code(kind: ElementKind) -> u64 {
+    match kind {
+        .Node => 2u64
+        .Mesh => 4u64
+        .SkinDeformer => 5u64
+        .SkinCluster => 6u64
+        .BlendDeformer => 7u64
+        .BlendChannel => 8u64
+        .BlendShape => 9u64
+        .Light => 14u64
+        .Camera => 15u64
+        .Bone => 16u64
+        .BindPose => 17u64
+        .Material => 18u64
+        .Texture => 21u64
+        .Video => 22u64
+        .AnimCurve => 26u64
+        .AnimProp => 27u64
+        .AnimLayer => 28u64
+        .AnimStack => 29u64
+        .SceneInfo => 31u64
+        .GlobalSettings => 32u64
+        .Document => 33u64
+    }
+}
+
+pub fn ElementKind.from_code(code: u64) -> Option<ElementKind> {
+    match code {
+        2u64 => .Some(.Node)
+        4u64 => .Some(.Mesh)
+        5u64 => .Some(.SkinDeformer)
+        6u64 => .Some(.SkinCluster)
+        7u64 => .Some(.BlendDeformer)
+        8u64 => .Some(.BlendChannel)
+        9u64 => .Some(.BlendShape)
+        14u64 => .Some(.Light)
+        15u64 => .Some(.Camera)
+        16u64 => .Some(.Bone)
+        17u64 => .Some(.BindPose)
+        18u64 => .Some(.Material)
+        21u64 => .Some(.Texture)
+        22u64 => .Some(.Video)
+        26u64 => .Some(.AnimCurve)
+        27u64 => .Some(.AnimProp)
+        28u64 => .Some(.AnimLayer)
+        29u64 => .Some(.AnimStack)
+        31u64 => .Some(.SceneInfo)
+        32u64 => .Some(.GlobalSettings)
+        33u64 => .Some(.Document)
+        _ => .None
+    }
+}
+
+pub fn ElementKind.object_type(kind: ElementKind) -> str {
+    match kind {
+        .Node => "Model"
+        .Mesh => "Geometry"
+        .SkinDeformer => "Deformer"
+        .SkinCluster => "Deformer"
+        .BlendDeformer => "Deformer"
+        .BlendChannel => "Deformer"
+        .BlendShape => "Geometry"
+        .Light => "NodeAttribute"
+        .Camera => "NodeAttribute"
+        .Bone => "NodeAttribute"
+        .BindPose => "Pose"
+        .Material => "Material"
+        .Texture => "Texture"
+        .Video => "Video"
+        .AnimCurve => "AnimationCurve"
+        .AnimProp => "AnimationCurveNode"
+        .AnimLayer => "AnimationLayer"
+        .AnimStack => "AnimationStack"
+        .SceneInfo => ""
+        .GlobalSettings => "GlobalSettings"
+        .Document => ""
+    }
+}
+
+pub fn ElementKind.fbx_type(kind: ElementKind) -> str {
+    match kind {
+        .Node => "Model"
+        .Mesh => "Geometry"
+        .SkinDeformer => "Deformer"
+        .SkinCluster => "SubDeformer"
+        .BlendDeformer => "Deformer"
+        .BlendChannel => "SubDeformer"
+        .BlendShape => "Geometry"
+        .Light => "NodeAttribute"
+        .Camera => "NodeAttribute"
+        .Bone => "NodeAttribute"
+        .BindPose => "Pose"
+        .Material => "Material"
+        .Texture => "Texture"
+        .Video => "Video"
+        .AnimCurve => "AnimCurve"
+        .AnimProp => "AnimCurveNode"
+        .AnimLayer => "AnimLayer"
+        .AnimStack => "AnimStack"
+        .SceneInfo => ""
+        .GlobalSettings => ""
+        .Document => ""
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ElementRef {
+    pub kind: ElementKind
+    pub index: u64
+}
+
+pub fn ElementRef.new(kind: ElementKind, index: u64) -> ElementRef {
+    ElementRef { kind: kind, index: index }
+}
+
+@derive(Eq, Show)
+pub struct AnimConn {
+    pub anim_prop_id: u64
+    pub dst_prop: str
+}
+
+pub fn AnimConn.new(anim_prop_id: u64, dst_prop: str) -> AnimConn {
+    AnimConn { anim_prop_id: anim_prop_id, dst_prop: dst_prop.clone() }
+}
+
+pub struct MatTexRef {
+    pub texture_id: u64
+    pub prop_name: str
+}
+
+pub fn MatTexRef.new(texture_id: u64, prop_name: str) -> MatTexRef {
+    MatTexRef { texture_id: texture_id, prop_name: prop_name.clone() }
+}
+
+pub struct TexMatRef {
+    pub material_id: u64
+    pub prop_name: str
+}
+
+pub fn TexMatRef.new(material_id: u64, prop_name: str) -> TexMatRef {
+    TexMatRef { material_id: material_id, prop_name: prop_name.clone() }
+}
+
+pub struct CurveConn {
+    pub curve_id: u64
+    pub prop_name: str
+}
+
+pub fn CurveConn.new(curve_id: u64, prop_name: str) -> CurveConn {
+    CurveConn { curve_id: curve_id, prop_name: prop_name.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlendShapeConn {
+    pub shape_id: u64
+    pub target_weight: f64
+}
+
+pub fn BlendShapeConn.new(shape_id: u64, target_weight: f64) -> BlendShapeConn {
+    BlendShapeConn { shape_id: shape_id, target_weight: target_weight }
+}
+
+@derive(Eq, Show)
+pub struct PoseNodeData {
+    pub node_id: u64
+    pub matrix: Matrix
+}
+
+pub fn PoseNodeData.new(node_id: u64, matrix: Matrix) -> PoseNodeData {
+    PoseNodeData { node_id: node_id, matrix: matrix }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyframeData {
+    pub time: i64
+    pub value: f32
+    pub flags: u32
+    pub weight_left: f32
+    pub weight_right: f32
+    pub slope_left: f32
+    pub slope_right: f32
+}
+
+pub fn KeyframeData.new(time: i64, value: f32, flags: u32) -> KeyframeData {
+    KeyframeData {
+        time: time,
+        value: value,
+        flags: flags,
+        weight_left: 0.33333334,
+        weight_right: 0.33333334,
+        slope_left: 0.0,
+        slope_right: 0.0,
+    }
+}
+
+pub enum MeshAttrValues {
+    None
+    Int(Vec<i32>)
+    Real(Vec<f64>)
+    Vec2(Vec<Vec2>)
+    Vec3(Vec<Vec3>)
+    Vec4(Vec<Vec4>)
+}
+
+pub struct MeshAttrLayer {
+    pub attribute: MeshAttribute
+    pub set_index: i32 = 0
+    pub mapping: AttributeMapping = .None
+    pub name: str = ""
+    pub values: MeshAttrValues = .None
+    pub has_values: bool = false
+    pub values_w: Vec<f64> = []
+    pub has_values_w: bool = false
+    pub indices: Vec<i32> = []
+    pub has_indices: bool = false
+}
+
+pub fn MeshAttrLayer.new(
+    attribute: MeshAttribute,
+    set_index: i32,
+    mapping: AttributeMapping,
+) -> MeshAttrLayer {
+    MeshAttrLayer { attribute: attribute, set_index: set_index, mapping: mapping }
+}
+
+pub struct SceneInfoData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub document_url: str = ""
+    pub src_document_url: str = ""
+    pub original_application_vendor: str = ""
+    pub original_application_name: str = ""
+    pub original_application_version: str = ""
+    pub original_date_time: str = ""
+    pub original_filename: str = ""
+    pub last_application_vendor: str = ""
+    pub last_application_name: str = ""
+    pub last_application_version: str = ""
+    pub last_date_time: str = ""
+}
+
+pub fn SceneInfoData.new(id: u64) -> SceneInfoData {
+    SceneInfoData { id: id, props: prop_element_props(.SceneInfo, "") }
+}
+
+pub struct GlobalSettingsData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub up_axis: i32 = 1
+    pub up_axis_sign: i32 = 1
+    pub front_axis: i32 = 2
+    pub front_axis_sign: i32 = 1
+    pub coord_axis: i32 = 0
+    pub coord_axis_sign: i32 = 1
+    pub original_up_axis: i32 = 0
+    pub original_up_axis_sign: i32 = 0
+    pub unit_scale_factor: f64 = 1.0
+    pub original_unit_scale_factor: f64 = 0.0
+    pub time_mode: i32 = 11
+    pub time_protocol: i32 = 2
+    pub snap_on_frame_mode: i32 = 0
+    pub time_span_start: i64 = 0
+    pub time_span_stop: i64 = 0
+    pub custom_frame_rate: f64 = -1.0
+    pub current_time_marker: i32 = -1
+}
+
+pub fn GlobalSettingsData.new(id: u64) -> GlobalSettingsData {
+    GlobalSettingsData { id: id, props: prop_element_props(.GlobalSettings, "") }
+}
+
+pub struct DocumentData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub root_node: u64 = 0
+}
+
+pub fn DocumentData.new(id: u64) -> DocumentData {
+    DocumentData { id: id, props: prop_element_props(.Document, "") }
+}
+
+pub struct NodeData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub parent: u64 = 0
+    pub children: Vec<u64> = []
+    pub attribute: u64 = 0
+    pub materials: Vec<u64> = []
+    pub skin_clusters: Vec<u64> = []
+    pub display_layers: Vec<u64> = []
+    pub selection_nodes: Vec<u64> = []
+    pub lcl_translation: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub lcl_rotation: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub lcl_scaling: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub pre_rotation: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub post_rotation: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation_offset: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation_pivot: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub scaling_offset: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub scaling_pivot: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub geometric_translation: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub geometric_rotation: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub geometric_scaling: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub rotation_order: i32 = 0
+    pub inherit_type: i32 = 1
+    pub visibility: f64 = 1.0
+    pub visibility_inheritance: bool = true
+    pub default_attribute_index: i32 = 0
+}
+
+pub fn NodeData.new(id: u64) -> NodeData {
+    NodeData { id: id, props: prop_element_props(.Node, "") }
+}
+
+pub struct MeshData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub instances: Vec<u64> = []
+    pub deformers: Vec<u64> = []
+    pub vertices: Vec<Vec3> = []
+    pub has_vertices: bool = false
+    pub vertex_indices: Vec<i32> = []
+    pub face_offsets: Vec<i32> = []
+    pub polygon_vertex_index: Vec<i32> = []
+    pub has_polygon_vertex_index: bool = false
+    pub edges: Vec<i32> = []
+    pub has_edges: bool = false
+    pub attributes: Vec<MeshAttrLayer> = []
+}
+
+pub fn MeshData.new(id: u64) -> MeshData {
+    MeshData { id: id, props: prop_element_props(.Mesh, "") }
+}
+
+pub struct SkinDeformerData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub geometries: Vec<u64> = []
+    pub clusters: Vec<u64> = []
+    pub skinning_type: SkinningType = .Linear
+    pub has_mesh_bind_transform: bool = false
+    pub mesh_bind_transform: Matrix = Matrix.identity()
+    pub dual_quaternion_indices: Vec<i32> = []
+    pub dual_quaternion_weights: Vec<f64> = []
+    pub bind_pose: u64 = 0
+}
+
+pub fn SkinDeformerData.new(id: u64) -> SkinDeformerData {
+    SkinDeformerData { id: id, props: prop_element_props(.SkinDeformer, "") }
+}
+
+pub struct SkinClusterData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub deformer: u64 = 0
+    pub node: u64 = 0
+    pub indices: Vec<i32> = []
+    pub weights: Vec<f64> = []
+    pub transform: Matrix = Matrix.identity()
+    pub transform_link: Matrix = Matrix.identity()
+}
+
+pub fn SkinClusterData.new(id: u64) -> SkinClusterData {
+    SkinClusterData { id: id, props: prop_element_props(.SkinCluster, "") }
+}
+
+pub struct BlendDeformerData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub geometries: Vec<u64> = []
+    pub channels: Vec<u64> = []
+}
+
+pub fn BlendDeformerData.new(id: u64) -> BlendDeformerData {
+    BlendDeformerData { id: id, props: prop_element_props(.BlendDeformer, "") }
+}
+
+pub struct BlendChannelData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub deformer: u64 = 0
+    pub blend_shapes: Vec<BlendShapeConn> = []
+    pub deform_percent: f64 = 0.0
+    pub custom_full_weights: Vec<f64> = []
+    pub has_custom_full_weights: bool = false
+}
+
+pub fn BlendChannelData.new(id: u64) -> BlendChannelData {
+    BlendChannelData { id: id, props: prop_element_props(.BlendChannel, "") }
+}
+
+pub struct BlendShapeData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub blend_channels: Vec<u64> = []
+    pub indices: Vec<i32> = []
+    pub vertices: Vec<Vec3> = []
+    pub normals: Vec<Vec3> = []
+}
+
+pub fn BlendShapeData.new(id: u64) -> BlendShapeData {
+    BlendShapeData { id: id, props: prop_element_props(.BlendShape, "") }
+}
+
+pub struct LightData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub instances: Vec<u64> = []
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub intensity: f64 = 100.0
+    pub decay_type: i32 = 0
+    pub light_type: i32 = 0
+    pub inner_angle: f64 = 0.0
+    pub outer_angle: f64 = 45.0
+}
+
+pub fn LightData.new(id: u64) -> LightData {
+    LightData { id: id, props: prop_element_props(.Light, "") }
+}
+
+pub struct CameraData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub instances: Vec<u64> = []
+}
+
+pub fn CameraData.new(id: u64) -> CameraData {
+    CameraData { id: id, props: prop_element_props(.Camera, "") }
+}
+
+pub struct BoneData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub instances: Vec<u64> = []
+    pub bone_type: BoneType = .LimbNode
+    pub limb_length: f64 = 1.0
+    pub size: f64 = 100.0
+}
+
+pub fn BoneData.new(id: u64, bone_type: BoneType) -> BoneData {
+    BoneData { id: id, bone_type: bone_type, props: prop_element_props(.Bone, "") }
+}
+
+pub struct BindPoseData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub pose_nodes: Vec<PoseNodeData> = []
+}
+
+pub fn BindPoseData.new(id: u64) -> BindPoseData {
+    BindPoseData { id: id, props: prop_element_props(.BindPose, "") }
+}
+
+pub struct MaterialData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub class_name: str = "FbxSurfaceMaterial"
+    pub shading_model: str = "unknown"
+    pub multi_layer: bool = false
+    pub textures: Vec<MatTexRef> = []
+    pub conn_nodes: Vec<u64> = []
+    pub implementation: u64 = 0
+}
+
+pub fn MaterialData.new(id: u64, kind: MaterialType) -> MaterialData {
+    let cls = "FbxSurfaceMaterial"
+    let shading = "unknown"
+    match kind {
+        .FbxLambert => {
+            cls = "FbxSurfaceLambert"
+            shading = "lambert"
+        }
+        .FbxPhong => {
+            cls = "FbxSurfacePhong"
+            shading = "phong"
+        }
+        .Custom => {}
+    }
+    MaterialData {
+        id: id,
+        class_name: cls,
+        shading_model: shading,
+        props: prop_element_props(.Material, cls),
+    }
+}
+
+pub struct TextureData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub class_name: str = "FbxFileTexture"
+    pub texture_type_name: str = "TextureVideoClip"
+    pub filename: str = ""
+    pub relative_filename: str = ""
+    pub video: u64 = 0
+    pub conn_materials: Vec<TexMatRef> = []
+}
+
+pub fn TextureData.new(id: u64) -> TextureData {
+    TextureData { id: id, props: prop_element_props(.Texture, "FbxFileTexture") }
+}
+
+pub struct VideoData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub filename: str = ""
+    pub relative_filename: str = ""
+    pub path_set: bool = false
+    pub rel_path_set: bool = false
+    pub content: Vec<u8> = []
+    pub has_content: bool = false
+    pub textures: Vec<u64> = []
+}
+
+pub fn VideoData.new(id: u64) -> VideoData {
+    VideoData { id: id, props: prop_element_props(.Video, "") }
+}
+
+pub struct AnimStackData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub layers: Vec<u64> = []
+    pub local_start: i64 = 0
+    pub local_stop: i64 = 0
+    pub reference_start: i64 = 0
+    pub reference_stop: i64 = 0
+}
+
+pub fn AnimStackData.new(id: u64) -> AnimStackData {
+    AnimStackData { id: id, props: prop_element_props(.AnimStack, "") }
+}
+
+pub struct AnimLayerData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub stack: u64 = 0
+    pub weight: f64 = 100.0
+    pub anim_prop_ids: Vec<u64> = []
+}
+
+pub fn AnimLayerData.new(id: u64) -> AnimLayerData {
+    AnimLayerData { id: id, props: prop_element_props(.AnimLayer, "") }
+}
+
+pub struct AnimPropData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub target_id: u64 = 0
+    pub prop_name: str = ""
+    pub layer_id: u64 = 0
+    pub defaults: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub curve_conns: Vec<CurveConn> = []
+}
+
+pub fn AnimPropData.new(id: u64) -> AnimPropData {
+    AnimPropData { id: id, props: prop_element_props(.AnimProp, "") }
+}
+
+pub struct AnimCurveData {
+    pub id: u64
+    pub name: str = ""
+    pub props: PropList = PropList.new()
+    pub anim_props: Vec<AnimConn> = []
+    pub anim_prop_id: u64 = 0
+    pub prop_name: str = ""
+    pub keys: Vec<KeyframeData> = []
+    pub keys_out_of_order: bool = false
+    pub pre_extrapolation: i32 = 0
+    pub post_extrapolation: i32 = 0
+    pub pre_repeat: i32 = -1
+    pub post_repeat: i32 = -1
+}
+
+pub fn AnimCurveData.new(id: u64) -> AnimCurveData {
+    AnimCurveData { id: id, props: prop_element_props(.AnimCurve, "") }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FbxDateTime {
+    pub year: i32 = 0
+    pub month: i32 = 0
+    pub day: i32 = 0
+    pub hour: i32 = 0
+    pub minute: i32 = 0
+    pub second: i32 = 0
+    pub millisecond: i32 = 0
+}
+
+pub fn FbxDateTime.zero() -> FbxDateTime {
+    FbxDateTime {}
+}
+
+pub struct SaveInfo {
+    pub document_url: str = ""
+    pub application_vendor: str = ""
+    pub application_name: str = ""
+    pub application_version: str = ""
+    pub src_document_url: str = ""
+    pub original_filename: str = ""
+    pub original_application_vendor: str = ""
+    pub original_application_name: str = ""
+    pub original_application_version: str = ""
+    pub no_default_date_time: bool = false
+    pub date_time_utc: FbxDateTime = FbxDateTime {}
+    pub original_date_time_utc: FbxDateTime = FbxDateTime {}
+}
+
+pub fn SaveInfo.new() -> SaveInfo {
+    SaveInfo {}
+}
+
+pub struct Scene {
+    priv scene_tag: u64 = 0
+    pub registered_ids: Set<u64> = Set.new<u64>()
+    pub interned_props: Set<str> = Set.new<str>()
+    pub errors: Vec<str> = []
+    pub fatal_error: Option<str> = .None
+    pub save_info: SaveInfo = SaveInfo.new()
+    pub active_anim_stack: u64 = 0
+    pub default_anim_stack: u64 = 0
+    pub default_anim_layer: u64 = 0
+    pub global_settings_id: u64 = 0
+    pub scene_info_id: u64 = 0
+    pub document_id: u64 = 0
+    pub order: Vec<ElementRef> = []
+    pub scene_infos: Vec<SceneInfoData> = []
+    pub global_settings: Vec<GlobalSettingsData> = []
+    pub documents: Vec<DocumentData> = []
+    pub nodes: Vec<NodeData> = []
+    pub meshes: Vec<MeshData> = []
+    pub skin_deformers: Vec<SkinDeformerData> = []
+    pub skin_clusters: Vec<SkinClusterData> = []
+    pub blend_deformers: Vec<BlendDeformerData> = []
+    pub blend_channels: Vec<BlendChannelData> = []
+    pub blend_shapes: Vec<BlendShapeData> = []
+    pub lights: Vec<LightData> = []
+    pub cameras: Vec<CameraData> = []
+    pub bones: Vec<BoneData> = []
+    pub bind_poses: Vec<BindPoseData> = []
+    pub materials: Vec<MaterialData> = []
+    pub textures: Vec<TextureData> = []
+    pub videos: Vec<VideoData> = []
+    pub anim_curves: Vec<AnimCurveData> = []
+    pub anim_props: Vec<AnimPropData> = []
+    pub anim_layers: Vec<AnimLayerData> = []
+    pub anim_stacks: Vec<AnimStackData> = []
+}
+
+pub fn Scene.new(no_default_anim: bool) -> Scene {
+    let tag = std.sync.next_unique_id()
+    Scene.new_tagged(no_default_anim, tag)
+}
+
+priv fn Scene.new_tagged(no_default_anim: bool, tag: u64) -> Scene {
+    let s = Scene { scene_tag: tag }
+    let names = prop_all_prop_names()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let _ = s.interned_props.insert(names[ni].clone())
+        ni += 1u64
+    }
+
+    let si_idx = s.scene_infos.len()
+    let si_id = ss_alloc_id(.SceneInfo, si_idx)
+    let si = SceneInfoData.new(si_id)
+    si.name = "GlobalInfo"
+    s.scene_infos.push(si)
+    ss_push_order(mut s, .SceneInfo, si_idx)
+    s.scene_info_id = si_id
+
+    let gs_idx = s.global_settings.len()
+    let gs_id = ss_alloc_id(.GlobalSettings, gs_idx)
+    let gs = GlobalSettingsData.new(gs_id)
+    s.global_settings.push(gs)
+    ss_push_order(mut s, .GlobalSettings, gs_idx)
+    s.global_settings_id = gs_id
+
+    let doc_idx = s.documents.len()
+    let doc_id = ss_alloc_id(.Document, doc_idx)
+    let doc = DocumentData.new(doc_id)
+    s.documents.push(doc)
+    ss_push_order(mut s, .Document, doc_idx)
+    s.document_id = doc_id
+
+    if !no_default_anim {
+        let st_idx = s.anim_stacks.len()
+        let st_id = ss_alloc_id(.AnimStack, st_idx)
+        let st = AnimStackData.new(st_id)
+        st.name = "Take 001"
+        s.anim_stacks.push(st)
+        ss_push_order(mut s, .AnimStack, st_idx)
+        s.default_anim_stack = st_id
+
+        let lay_idx = s.anim_layers.len()
+        let lay_id = ss_alloc_id(.AnimLayer, lay_idx)
+        let lay = AnimLayerData.new(lay_id)
+        lay.name = "BaseLayer"
+        lay.stack = st_id
+        s.anim_layers.push(lay)
+        s.anim_stacks[st_idx].layers.push(lay_id)
+        ss_push_order(mut s, .AnimLayer, lay_idx)
+        s.default_anim_layer = lay_id
+    }
+
+    s
+}
+
+priv fn ss_scene_tag(scene: Scene) -> u64 {
+    scene.scene_tag
+}
+
+priv fn ss_register(mut scene: Scene, id: u64) {
+    let _ = scene.registered_ids.insert(id)
+}
+
+priv fn ss_is_registered(scene: Scene, id: u64) -> bool {
+    scene.registered_ids.contains(id)
+}
+
+priv fn ss_alloc_id(kind: ElementKind, index: u64) -> u64 {
+    (kind.to_code() << 48u64) | (1u64 << 32u64) | index
+}
+
+priv fn ss_push_order(mut scene: Scene, kind: ElementKind, index: u64) {
+    scene.order.push(ElementRef.new(kind, index))
+}
+
+priv fn ss_record_error(mut scene: Scene, msg: str) {
+    scene.errors.push(msg.clone())
+}
+
+priv fn ss_find_node(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.nodes.len() { return .None }
+    if scene.nodes[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_mesh(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.meshes.len() { return .None }
+    if scene.meshes[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_skin_deformer(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.skin_deformers.len() { return .None }
+    if scene.skin_deformers[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_skin_cluster(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.skin_clusters.len() { return .None }
+    if scene.skin_clusters[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_blend_deformer(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.blend_deformers.len() { return .None }
+    if scene.blend_deformers[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_blend_channel(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.blend_channels.len() { return .None }
+    if scene.blend_channels[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_blend_shape(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.blend_shapes.len() { return .None }
+    if scene.blend_shapes[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_light(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.lights.len() { return .None }
+    if scene.lights[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_camera(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.cameras.len() { return .None }
+    if scene.cameras[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_bone(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.bones.len() { return .None }
+    if scene.bones[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_bind_pose(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.bind_poses.len() { return .None }
+    if scene.bind_poses[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_material(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.materials.len() { return .None }
+    if scene.materials[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_texture(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.textures.len() { return .None }
+    if scene.textures[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_video(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.videos.len() { return .None }
+    if scene.videos[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_anim_curve(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.anim_curves.len() { return .None }
+    if scene.anim_curves[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_anim_prop(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.anim_props.len() { return .None }
+    if scene.anim_props[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_anim_layer(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.anim_layers.len() { return .None }
+    if scene.anim_layers[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_anim_stack(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.anim_stacks.len() { return .None }
+    if scene.anim_stacks[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_scene_info(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.scene_infos.len() { return .None }
+    if scene.scene_infos[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_global_settings(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.global_settings.len() { return .None }
+    if scene.global_settings[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_document(scene: Scene, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    let idx = id & 0xffff_ffffu64
+    if idx >= scene.documents.len() { return .None }
+    if scene.documents[idx].id != id { return .None }
+    .Some(idx)
+}
+
+priv fn ss_find_in_kind(scene: Scene, id: u64, kind: ElementKind) -> Option<u64> {
+    match kind {
+        .Node => ss_find_node(scene, id)
+        .Mesh => ss_find_mesh(scene, id)
+        .SkinDeformer => ss_find_skin_deformer(scene, id)
+        .SkinCluster => ss_find_skin_cluster(scene, id)
+        .BlendDeformer => ss_find_blend_deformer(scene, id)
+        .BlendChannel => ss_find_blend_channel(scene, id)
+        .BlendShape => ss_find_blend_shape(scene, id)
+        .Light => ss_find_light(scene, id)
+        .Camera => ss_find_camera(scene, id)
+        .Bone => ss_find_bone(scene, id)
+        .BindPose => ss_find_bind_pose(scene, id)
+        .Material => ss_find_material(scene, id)
+        .Texture => ss_find_texture(scene, id)
+        .Video => ss_find_video(scene, id)
+        .AnimCurve => ss_find_anim_curve(scene, id)
+        .AnimProp => ss_find_anim_prop(scene, id)
+        .AnimLayer => ss_find_anim_layer(scene, id)
+        .AnimStack => ss_find_anim_stack(scene, id)
+        .SceneInfo => ss_find_scene_info(scene, id)
+        .GlobalSettings => ss_find_global_settings(scene, id)
+        .Document => ss_find_document(scene, id)
+    }
+}
+
+priv fn ss_contains(scene: Scene, id: u64) -> bool {
+    if id == 0u64 {
+        return false
+    }
+    let code = id >> 48u64
+    match ElementKind.from_code(code) {
+        .Some(kind) => {
+            match ss_find_in_kind(scene, id, kind) {
+                .Some(_) => true
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn ss_check_handle(
+    scene: Scene,
+    id: u64,
+    tag: u64,
+    expected: ElementKind,
+    kind_name: str,
+) -> Option<str> {
+    if tag != scene.scene_tag {
+        return .Some("${kind_name} handle ${id} was created by another scene")
+    }
+    if id == 0u64 {
+        if expected == .AnimProp && scene.registered_ids.contains(0u64) {
+            return .None
+        }
+        return .Some("${kind_name} handle ${id} was not created by this scene")
+    }
+    if !scene.registered_ids.contains(id) {
+        return .Some("${kind_name} handle ${id} was not created by this scene")
+    }
+    match ss_find_in_kind(scene, id, expected) {
+        .Some(_) => .None,
+        .None => .Some("${kind_name} handle ${id} was not created by this scene"),
+    }
+}
+
+priv fn ss_check_raw(scene: Scene, id: u64, kind_name: str) -> Option<str> {
+    if scene.registered_ids.contains(id) {
+        .None
+    } else {
+        .Some("${kind_name} handle ${id} was not created by this scene")
+    }
+}
+
+pub fn NodeData.sync_props(mut n: NodeData) {
+    let _ = n.props.set_vec3("Lcl Translation", n.lcl_translation)
+    let _ = n.props.set_vec3("Lcl Rotation", n.lcl_rotation)
+    let _ = n.props.set_vec3("Lcl Scaling", n.lcl_scaling)
+    let _ = n.props.set_vec3("PreRotation", n.pre_rotation)
+    let _ = n.props.set_vec3("PostRotation", n.post_rotation)
+    let _ = n.props.set_vec3("RotationOffset", n.rotation_offset)
+    let _ = n.props.set_vec3("RotationPivot", n.rotation_pivot)
+    let _ = n.props.set_vec3("ScalingOffset", n.scaling_offset)
+    let _ = n.props.set_vec3("ScalingPivot", n.scaling_pivot)
+    let _ = n.props.set_vec3("GeometricTranslation", n.geometric_translation)
+    let _ = n.props.set_vec3("GeometricRotation", n.geometric_rotation)
+    let _ = n.props.set_vec3("GeometricScaling", n.geometric_scaling)
+    let _ = n.props.set_int("RotationOrder", n.rotation_order)
+    let _ = n.props.set_int("InheritType", n.inherit_type)
+    let _ = n.props.set_real("Visibility", n.visibility)
+    let _ = n.props.set_bool("Visibility Inheritance", n.visibility_inheritance)
+    let _ = n.props.set_int("DefaultAttributeIndex", n.default_attribute_index)
+}
+
+pub fn GlobalSettingsData.sync_props(mut g: GlobalSettingsData) {
+    let _ = g.props.set_int("UpAxis", g.up_axis)
+    let _ = g.props.set_int("UpAxisSign", g.up_axis_sign)
+    let _ = g.props.set_int("FrontAxis", g.front_axis)
+    let _ = g.props.set_int("FrontAxisSign", g.front_axis_sign)
+    let _ = g.props.set_int("CoordAxis", g.coord_axis)
+    let _ = g.props.set_int("CoordAxisSign", g.coord_axis_sign)
+    let _ = g.props.set_int("OriginalUpAxis", g.original_up_axis)
+    let _ = g.props.set_int("OriginalUpAxisSign", g.original_up_axis_sign)
+    let _ = g.props.set_real("UnitScaleFactor", g.unit_scale_factor)
+    let _ = g.props.set_real("OriginalUnitScaleFactor", g.original_unit_scale_factor)
+    let _ = g.props.set_int("TimeMode", g.time_mode)
+    let _ = g.props.set_int("TimeProtocol", g.time_protocol)
+    let _ = g.props.set_int("SnapOnFrameMode", g.snap_on_frame_mode)
+    let _ = g.props.set_int64("TimeSpanStart", g.time_span_start)
+    let _ = g.props.set_int64("TimeSpanStop", g.time_span_stop)
+    let _ = g.props.set_real("CustomFrameRate", g.custom_frame_rate)
+    let _ = g.props.set_int("CurrentTimeMarker", g.current_time_marker)
+}
+
+pub fn LightData.sync_props(mut l: LightData) {
+    let _ = l.props.set_vec3("Color", l.color)
+    let _ = l.props.set_int("LightType", l.light_type)
+    let _ = l.props.set_real("Intensity", l.intensity)
+    let _ = l.props.set_int("DecayType", l.decay_type)
+    let _ = l.props.set_real("InnerAngle", l.inner_angle)
+    let _ = l.props.set_real("OuterAngle", l.outer_angle)
+}
+
+pub fn BlendChannelData.sync_props(mut c: BlendChannelData) {
+    let _ = c.props.set_real("DeformPercent", c.deform_percent)
+}
+
+pub fn AnimLayerData.sync_props(mut l: AnimLayerData) {
+    let _ = l.props.set_real("Weight", l.weight)
+}
+
+pub fn AnimStackData.sync_props(mut s: AnimStackData) {
+    let _ = s.props.set_int64("LocalStart", s.local_start)
+    let _ = s.props.set_int64("LocalStop", s.local_stop)
+    let _ = s.props.set_int64("ReferenceStart", s.reference_start)
+    let _ = s.props.set_int64("ReferenceStop", s.reference_stop)
+}
+
+pub fn TextureData.sync_props(mut t: TextureData) {
+    let _ = t.props.set_string("Path", t.filename)
+    let _ = t.props.set_string("RelPath", t.relative_filename)
+}
+
+pub fn VideoData.sync_props(mut v: VideoData) {
+    let _ = v.props.set_string("Path", v.filename)
+    let _ = v.props.set_string("RelPath", v.relative_filename)
+    prop_props_set_force(mut v.props, "Path", !v.path_set)
+    prop_props_set_force(mut v.props, "RelPath", !v.rel_path_set)
+}

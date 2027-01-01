@@ -1,0 +1,1023 @@
+namespace ba_anim.fullbody_ik
+
+// Pin planning/projection/enforcement and interactive drag solving for full-body IK.
+
+@derive(Copy)
+priv enum PinKind {
+    Leg { thigh: u64, shin: u64, ankle: u64, left: bool },
+    Arm { upper: u64, fore: u64, hand: u64, left: bool },
+    Root,
+    Other,
+}
+
+priv struct PinPlan {
+    priv joint_idx: u64,
+    priv joint_target: math.Vec3,
+    priv mode: PinMode,
+    priv target_rot: Option<math.Quat>,
+    priv kind: PinKind,
+    priv effector_target: math.Vec3,
+    priv desired_rot: Option<math.Quat>,
+}
+
+priv fn find_leg_chain(
+    rig: Rig,
+    foot_role: HumanoidRole,
+    toe_role: Option<HumanoidRole>,
+) -> Option<(u64, u64, u64, Option<u64>, bool)> {
+    let roles_pair: Option<(HumanoidRole, HumanoidRole)> = match foot_role {
+        .LFoot => .Some((HumanoidRole.LThigh, HumanoidRole.LShin)),
+        .RFoot => .Some((HumanoidRole.RThigh, HumanoidRole.RShin)),
+        _ => .None,
+    }
+    let (thigh_role, shin_role) = match roles_pair {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let left = foot_role == HumanoidRole.LFoot
+    let thigh = match rig_role_idx(rig, thigh_role) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let shin = match rig_role_idx(rig, shin_role) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ankle = match rig_role_idx(rig, foot_role) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let toe: Option<u64> = match toe_role {
+        .Some(r) => rig_role_idx(rig, r),
+        .None => Option.None,
+    }
+    .Some((thigh, shin, ankle, toe, left))
+}
+
+priv fn build_pin_plans(
+    rig: Rig,
+    pins: Vec<PinConstraint>,
+    floor_z: f32,
+    ids: Map<str, u64>,
+) -> Vec<PinPlan> fails { ba_anim.AnimError } {
+    let plans = Vec.with_capacity<PinPlan>(pins.len())
+    let pelvis_idx = rig_role_idx(rig, HumanoidRole.Pelvis)
+    for pin in pins {
+        let joint_idx = match ids.lookup(pin.joint_id) {
+            .Some(v) => v,
+            .None => fail ba_anim.err("pin joint `${pin.joint_id}` not found"),
+        }
+        let joint_target = parse_vec3(pin.target_pos, "pin target_pos")?
+        if pin.mode == PinMode.Floor {
+            joint_target = math.Vec3.new(
+                joint_target.x,
+                joint_target.y,
+                std.f32.max(joint_target.z, floor_z),
+            )
+        }
+        let target_rot: Option<math.Quat> = match pin.target_rot {
+            .Some(r) => .Some(parse_quat(r, "pin target_rot")?),
+            .None => Option.None,
+        }
+        let role = rig.roles[joint_idx]
+        let foot_role_opt: Option<HumanoidRole> = match role {
+            .Some(r) => {
+                if r == HumanoidRole.LFoot || r == HumanoidRole.RFoot {
+                    .Some(r)
+                } else {
+                    .None
+                }
+            }
+            .None => Option.None,
+        }
+        let toe_role_opt: Option<HumanoidRole> = match role {
+            .Some(r) => {
+                if r == HumanoidRole.LToe || r == HumanoidRole.RToe {
+                    .Some(r)
+                } else {
+                    .None
+                }
+            }
+            .None => Option.None,
+        }
+        let hand_left: Option<bool> = match role {
+            .Some(r) => {
+                if r == HumanoidRole.LHand {
+                    .Some(true)
+                } else if r == HumanoidRole.RHand {
+                    .Some(false)
+                } else {
+                    .None
+                }
+            }
+            .None => Option.None,
+        }
+
+        if foot_role_opt is .Some(foot_role) {
+            let toe_role = if foot_role == HumanoidRole.LFoot {
+                HumanoidRole.LToe
+            } else {
+                HumanoidRole.RToe
+            }
+            let chain = match find_leg_chain(rig, foot_role, .Some(toe_role)) {
+                .Some(c) => c,
+                .None => fail ba_anim.err("leg chain missing for pinned joint `${pin.joint_id}`"),
+            }
+            let (thigh, shin, ankle, toe, left) = chain
+            let desired_rot = match target_rot {
+                .Some(rot) => rot,
+                .None => {
+                    if pin.mode == PinMode.Floor {
+                        flat_foot_rot(rig, ankle, toe)
+                    } else {
+                        rig.rest_world_rot[ankle]
+                    }
+                }
+            }
+            plans.push(PinPlan {
+                joint_idx: joint_idx,
+                joint_target: joint_target,
+                mode: pin.mode,
+                target_rot: target_rot,
+                kind: PinKind.Leg { thigh: thigh, shin: shin, ankle: ankle, left: left },
+                effector_target: joint_target,
+                desired_rot: .Some(desired_rot),
+            })
+        } else if toe_role_opt is .Some(toe_role) {
+            let foot_role = if toe_role == HumanoidRole.LToe {
+                HumanoidRole.LFoot
+            } else {
+                HumanoidRole.RFoot
+            }
+            let chain = match find_leg_chain(rig, foot_role, .Some(toe_role)) {
+                .Some(c) => c,
+                .None => fail ba_anim.err("leg chain missing for pinned joint `${pin.joint_id}`"),
+            }
+            let (thigh, shin, ankle, toe, left) = chain
+            let toe_idx = match toe {
+                .Some(t) => t,
+                .None => joint_idx,
+            }
+            let desired_rot = match target_rot {
+                .Some(rot) => rot,
+                .None => {
+                    if pin.mode == PinMode.Floor {
+                        flat_foot_rot(rig, ankle, .Some(toe_idx))
+                    } else {
+                        rig.rest_world_rot[ankle]
+                    }
+                }
+            }
+            let rest_offset = rig.rest_world_pos[toe_idx].sub(rig.rest_world_pos[ankle])
+            let local_offset = rig.rest_world_rot[ankle].inverse().mul_vec3(rest_offset)
+            let effector_target = joint_target.sub(desired_rot.mul_vec3(local_offset))
+            plans.push(PinPlan {
+                joint_idx: joint_idx,
+                joint_target: joint_target,
+                mode: pin.mode,
+                target_rot: target_rot,
+                kind: PinKind.Leg { thigh: thigh, shin: shin, ankle: ankle, left: left },
+                effector_target: effector_target,
+                desired_rot: .Some(desired_rot),
+            })
+        } else if hand_left is .Some(left) {
+            let (upper_role, fore_role) = if left {
+                (HumanoidRole.LUpperArm, HumanoidRole.LForearm)
+            } else {
+                (HumanoidRole.RUpperArm, HumanoidRole.RForearm)
+            }
+            match (rig_role_idx(rig, upper_role), rig_role_idx(rig, fore_role)) {
+                (.Some(upper), .Some(fore)) => {
+                    plans.push(PinPlan {
+                        joint_idx: joint_idx,
+                        joint_target: joint_target,
+                        mode: pin.mode,
+                        target_rot: target_rot,
+                        kind: PinKind.Arm {
+                            upper: upper,
+                            fore: fore,
+                            hand: joint_idx,
+                            left: left,
+                        },
+                        effector_target: joint_target,
+                        desired_rot: target_rot,
+                    })
+                }
+                _ => {
+                    plans.push(PinPlan {
+                        joint_idx: joint_idx,
+                        joint_target: joint_target,
+                        mode: pin.mode,
+                        target_rot: target_rot,
+                        kind: PinKind.Other,
+                        effector_target: joint_target,
+                        desired_rot: target_rot,
+                    })
+                }
+            }
+        } else {
+            let parent_none = match rig.parent[joint_idx] {
+                .None => true,
+                .Some(_) => false,
+            }
+            if pelvis_idx == Option.Some(joint_idx) || parent_none {
+                plans.push(PinPlan {
+                    joint_idx: joint_idx,
+                    joint_target: joint_target,
+                    mode: pin.mode,
+                    target_rot: target_rot,
+                    kind: PinKind.Root,
+                    effector_target: joint_target,
+                    desired_rot: target_rot,
+                })
+            } else {
+                plans.push(PinPlan {
+                    joint_idx: joint_idx,
+                    joint_target: joint_target,
+                    mode: pin.mode,
+                    target_rot: target_rot,
+                    kind: PinKind.Other,
+                    effector_target: joint_target,
+                    desired_rot: target_rot,
+                })
+            }
+        }
+    }
+    plans
+}
+
+priv fn project_pelvis_for_pins(
+    mut rig: Rig,
+    plans: Vec<PinPlan>,
+    pelvis_idx: u64,
+    floor_z: f32,
+    reach_factor: f32,
+    min_pelvis_z: f32,
+) {
+    for _ in 0u64..4u64 {
+        let moved = false
+        for plan in plans {
+            match plan.kind {
+                .Leg { thigh, shin, ankle, left } => {
+                    let _ = left
+                    let leg_len = rig_segment_len(rig, thigh, shin)
+                        + rig_segment_len(rig, shin, ankle)
+                    let max_reach = reach_factor * leg_len
+                    if max_reach <= 1.0e-5f32 {
+                        continue
+                    }
+                    let hip = rig.world_pos[thigh]
+                    let delta = plan.effector_target.sub(hip)
+                    let dist = delta.length()
+                    if dist > max_reach {
+                        let wanted_hip = plan.effector_target.add(
+                            hip.sub(plan.effector_target).scale(max_reach / dist),
+                        )
+                        let shift = wanted_hip.sub(hip)
+                        rig_translate_world(mut rig, pelvis_idx, shift)
+                        moved = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pelvis_z = rig.world_pos[pelvis_idx].z
+        let min_z = std.f32.max(min_pelvis_z, floor_z + FLOOR_EPS)
+        if pelvis_z < min_z {
+            rig_translate_world(
+                mut rig,
+                pelvis_idx,
+                math.Vec3.new(0.0f32, 0.0f32, min_z - pelvis_z),
+            )
+            moved = true
+        }
+        if !moved {
+            break
+        }
+    }
+}
+
+priv fn enforce_pins(
+    mut rig: Rig,
+    model: BiomechanicalModel,
+    plans: Vec<PinPlan>,
+    pelvis_idx: u64,
+    floor_z: f32,
+    forward: math.Vec3,
+    dragged: Option<u64>,
+) {
+    if plans.is_empty() {
+        return
+    }
+    project_pelvis_for_pins(
+        mut rig,
+        plans,
+        pelvis_idx,
+        floor_z,
+        0.9995f32,
+        floor_z + FLOOR_EPS,
+    )
+
+    for plan in plans {
+        if dragged == Option.Some(plan.joint_idx) {
+            continue
+        }
+        match plan.kind {
+            .Leg { thigh, shin, ankle, left } => {
+                let leg_len = rig_segment_len(rig, thigh, shin)
+                    + rig_segment_len(rig, shin, ankle)
+                let max_reach = 0.9995f32 * leg_len
+                let hip = rig.world_pos[thigh]
+                let delta = plan.effector_target.sub(hip)
+                let dist = delta.length()
+                if max_reach > 1.0e-5f32 && dist > max_reach {
+                    let wanted_hip = plan.effector_target.add(
+                        hip.sub(plan.effector_target).scale(max_reach / dist),
+                    )
+                    rig_translate_world(mut rig, pelvis_idx, wanted_hip.sub(hip))
+                    let pelvis_z = rig.world_pos[pelvis_idx].z
+                    let min_z = floor_z + FLOOR_EPS
+                    if pelvis_z < min_z {
+                        rig_translate_world(
+                            mut rig,
+                            pelvis_idx,
+                            math.Vec3.new(0.0f32, 0.0f32, min_z - pelvis_z),
+                        )
+                    }
+                }
+                let outward = if left { math.Vec3.NEG_X } else { math.Vec3.X }
+                let pole = forward.add(outward.scale(0.05f32))
+                solve_two_bone(mut rig, model, thigh, shin, ankle, plan.effector_target, pole)
+                match plan.desired_rot {
+                    .Some(rot) => rig_set_world_rot(mut rig, ankle, rot),
+                    .None => {}
+                }
+            }
+            .Arm { upper, fore, hand, left } => {
+                let pole = arm_pole(rig, forward, left, upper, fore)
+                solve_two_bone(mut rig, model, upper, fore, hand, plan.effector_target, pole)
+                match plan.target_rot {
+                    .Some(rot) => rig_set_world_rot(mut rig, hand, rot),
+                    .None => {}
+                }
+            }
+            .Root => {
+                let delta = plan.effector_target.sub(rig.world_pos[plan.joint_idx])
+                rig_translate_world(mut rig, plan.joint_idx, delta)
+                match plan.desired_rot {
+                    .Some(rot) => rig_set_world_rot(mut rig, plan.joint_idx, rot),
+                    .None => {}
+                }
+            }
+            .Other => {
+                let ancestors = Vec.new<u64>()
+                let current = rig.parent[plan.joint_idx]
+                loop {
+                    match current {
+                        .Some(p) => {
+                            ancestors.push(p)
+                            current = rig.parent[p]
+                        }
+                        .None => break,
+                    }
+                }
+                for _ in 0u64..3u64 {
+                    for k in 0u64..ancestors.len() {
+                        let a = ancestors[ancestors.len() - 1u64 - k]
+                        aim_joint(mut rig, a, plan.joint_idx, plan.effector_target, 0.35f32)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DragSpec {
+    priv idx: u64,
+    priv mode: DragMode,
+    priv target_pos: Option<math.Vec3>,
+    priv target_rot: Option<math.Quat>,
+}
+
+@derive(Copy)
+priv enum PullKind {
+    Pelvis,
+    Spine,
+    ArmLeft {
+        upper: u64,
+        fore: u64,
+        hand: u64,
+        clav: Option<u64>,
+        dragged_role: HumanoidRole,
+    },
+    ArmRight {
+        upper: u64,
+        fore: u64,
+        hand: u64,
+        clav: Option<u64>,
+        dragged_role: HumanoidRole,
+    },
+    Leg {
+        thigh: u64,
+        shin: u64,
+        ankle: u64,
+        toe: Option<u64>,
+        left: bool,
+        dragged_role: HumanoidRole,
+    },
+    Generic,
+}
+
+priv fn fbp_classify_arm(rig: Rig, left: bool, dragged_role: HumanoidRole) -> PullKind {
+    let (upper_role, fore_role, hand_role, clav_role) = if left {
+        (
+            HumanoidRole.LUpperArm,
+            HumanoidRole.LForearm,
+            HumanoidRole.LHand,
+            HumanoidRole.LShoulder,
+        )
+    } else {
+        (
+            HumanoidRole.RUpperArm,
+            HumanoidRole.RForearm,
+            HumanoidRole.RHand,
+            HumanoidRole.RShoulder,
+        )
+    }
+    match (
+        rig_role_idx(rig, upper_role),
+        rig_role_idx(rig, fore_role),
+        rig_role_idx(rig, hand_role),
+    ) {
+        (.Some(upper), .Some(fore), .Some(hand)) => {
+            let clav = rig_role_idx(rig, clav_role)
+            if left {
+                PullKind.ArmLeft {
+                    upper: upper,
+                    fore: fore,
+                    hand: hand,
+                    clav: clav,
+                    dragged_role: dragged_role,
+                }
+            } else {
+                PullKind.ArmRight {
+                    upper: upper,
+                    fore: fore,
+                    hand: hand,
+                    clav: clav,
+                    dragged_role: dragged_role,
+                }
+            }
+        }
+        _ => PullKind.Generic,
+    }
+}
+
+priv fn fbp_classify_leg(rig: Rig, left: bool, dragged_role: HumanoidRole) -> PullKind {
+    let (thigh_role, shin_role, foot_role, toe_role) = if left {
+        (
+            HumanoidRole.LThigh,
+            HumanoidRole.LShin,
+            HumanoidRole.LFoot,
+            HumanoidRole.LToe,
+        )
+    } else {
+        (
+            HumanoidRole.RThigh,
+            HumanoidRole.RShin,
+            HumanoidRole.RFoot,
+            HumanoidRole.RToe,
+        )
+    }
+    match (
+        rig_role_idx(rig, thigh_role),
+        rig_role_idx(rig, shin_role),
+        rig_role_idx(rig, foot_role),
+    ) {
+        (.Some(thigh), .Some(shin), .Some(ankle)) => PullKind.Leg {
+            thigh: thigh,
+            shin: shin,
+            ankle: ankle,
+            toe: rig_role_idx(rig, toe_role),
+            left: left,
+            dragged_role: dragged_role,
+        },
+        _ => PullKind.Generic,
+    }
+}
+
+priv fn classify_pull(rig: Rig, idx: u64) -> PullKind {
+    let role = rig.roles[idx]
+    let parent_none = match rig.parent[idx] {
+        .None => true,
+        .Some(_) => false,
+    }
+    match role {
+        .Some(r) => match r {
+            .Pelvis => PullKind.Pelvis,
+            .Spine | .Spine1 | .Chest | .Neck | .Head => PullKind.Spine,
+            .LHand => fbp_classify_arm(rig, true, HumanoidRole.LHand),
+            .LForearm => fbp_classify_arm(rig, true, HumanoidRole.LForearm),
+            .RHand => fbp_classify_arm(rig, false, HumanoidRole.RHand),
+            .RForearm => fbp_classify_arm(rig, false, HumanoidRole.RForearm),
+            .LFoot => fbp_classify_leg(rig, true, HumanoidRole.LFoot),
+            .LToe => fbp_classify_leg(rig, true, HumanoidRole.LToe),
+            .LShin => fbp_classify_leg(rig, true, HumanoidRole.LShin),
+            .RFoot => fbp_classify_leg(rig, false, HumanoidRole.RFoot),
+            .RToe => fbp_classify_leg(rig, false, HumanoidRole.RToe),
+            .RShin => fbp_classify_leg(rig, false, HumanoidRole.RShin),
+            _ => {
+                if parent_none {
+                    PullKind.Pelvis
+                } else {
+                    PullKind.Generic
+                }
+            }
+        },
+        .None => {
+            if parent_none {
+                PullKind.Pelvis
+            } else {
+                PullKind.Generic
+            }
+        }
+    }
+}
+
+priv fn has_floor_pin(plans: Vec<PinPlan>) -> bool {
+    for p in plans {
+        if p.mode == PinMode.Floor {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clamp_pelvis_for_pull(
+    mut rig: Rig,
+    plans: Vec<PinPlan>,
+    pelvis_idx: u64,
+    floor_z: f32,
+) {
+    if has_floor_pin(plans) {
+        let min_z = floor_z + 0.05f32
+        let pelvis_z = rig.world_pos[pelvis_idx].z
+        if pelvis_z < min_z {
+            rig_translate_world(
+                mut rig,
+                pelvis_idx,
+                math.Vec3.new(0.0f32, 0.0f32, min_z - pelvis_z),
+            )
+        }
+    }
+    if !plans.is_empty() {
+        project_pelvis_for_pins(mut rig, plans, pelvis_idx, floor_z, 0.999f32, floor_z)
+    }
+}
+
+priv fn spine_chain_to(rig: Rig, idx: u64) -> Vec<u64> {
+    let chain = Vec.new<u64>()
+    let current = rig.parent[idx]
+    loop {
+        match current {
+            .Some(p) => {
+                chain.push(p)
+                current = rig.parent[p]
+            }
+            .None => break,
+        }
+    }
+    chain.reverse()
+    chain
+}
+
+priv fn apply_arm_recruitment(
+    mut rig: Rig,
+    upper: u64,
+    fore: u64,
+    hand: u64,
+    clav: Option<u64>,
+    left: bool,
+    target: math.Vec3,
+    plans: Vec<PinPlan>,
+    pelvis_idx: u64,
+    floor_z: f32,
+) {
+    let _ = left
+    let l_upper = rig_segment_len(rig, upper, fore)
+    let l_fore = rig_segment_len(rig, fore, hand)
+    let arm_len = l_upper + l_fore
+    if arm_len <= 1.0e-5f32 {
+        return
+    }
+    match clav {
+        .Some(clav_idx) => {
+            let to_target = target.sub(rig.world_pos[upper])
+            if to_target.length_sq() > 1.0e-6f32 {
+                let elev_deg = ba_anim.f32_to_deg(ba_anim.v3_angle_between(
+                    math.Vec3.NEG_Z,
+                    to_target.normalize_or_zero(),
+                ))
+                if elev_deg > 75.0f32 {
+                    let weight = ba_anim.safe_clamp_f32(
+                        (elev_deg - 75.0f32) / 85.0f32,
+                        0.0f32,
+                        1.0f32,
+                    ) * 0.36f32
+                    aim_joint(mut rig, clav_idx, upper, target, weight)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let dist = rig.world_pos[upper].distance(target)
+    if dist <= 0.85f32 * arm_len {
+        return
+    }
+    let excess = dist - 0.85f32 * arm_len
+    let factor = ba_anim.safe_clamp_f32(excess / (0.15f32 * arm_len), 0.0f32, 1.0f32)
+
+    let spine_joints = Vec.new<(u64, f32)>()
+    let current = rig.parent[upper]
+    loop {
+        match current {
+            .Some(p) => {
+                let weight = match rig.roles[p] {
+                    .Some(r) => match r {
+                        .Spine => 0.18f32,
+                        .Spine1 => 0.18f32,
+                        .Chest => 0.22f32,
+                        .LShoulder | .RShoulder => 0.28f32,
+                        .Pelvis => 0.0f32,
+                        _ => 0.0f32,
+                    },
+                    .None => 0.0f32,
+                }
+                if weight > 0.0f32 {
+                    spine_joints.push((p, weight))
+                }
+                current = rig.parent[p]
+            }
+            .None => break,
+        }
+    }
+    spine_joints.reverse()
+    for item in spine_joints {
+        let (joint, weight) = item
+        aim_joint(mut rig, joint, hand, target, weight * factor)
+    }
+
+    let shoulder = rig.world_pos[upper]
+    let lateral = math.Vec3.new(target.x - shoulder.x, target.y - shoulder.y, 0.0f32)
+    let lateral_len = lateral.length()
+    if lateral_len > 1.0e-4f32 {
+        let step = std.f32.min(0.015f32 * factor, lateral_len)
+        rig_translate_world(
+            mut rig,
+            pelvis_idx,
+            lateral.normalize_or_zero().scale(step),
+        )
+        clamp_pelvis_for_pull(mut rig, plans, pelvis_idx, floor_z)
+    }
+}
+
+priv fn apply_arm_analytic(
+    mut rig: Rig,
+    model: BiomechanicalModel,
+    upper: u64,
+    fore: u64,
+    hand: u64,
+    left: bool,
+    forward: math.Vec3,
+    target: math.Vec3,
+) {
+    let pole = arm_pole(rig, forward, left, upper, fore)
+    solve_two_bone(mut rig, model, upper, fore, hand, target, pole)
+}
+
+priv fn solve_spine_pull(
+    mut rig: Rig,
+    idx: u64,
+    target: math.Vec3,
+    plans: Vec<PinPlan>,
+    pelvis_idx: u64,
+    floor_z: f32,
+) {
+    let chain = spine_chain_to(rig, idx)
+    for _ in 0u64..3u64 {
+        for k in 0u64..chain.len() {
+            let a = chain[chain.len() - 1u64 - k]
+            let weight = match rig.roles[a] {
+                .Some(r) => match r {
+                    .Pelvis => 0.08f32,
+                    .Spine | .Spine1 | .Chest => 0.32f32,
+                    _ => 0.28f32,
+                },
+                .None => 0.28f32,
+            }
+            aim_joint(mut rig, a, idx, target, weight)
+        }
+    }
+    let reach = 0.0f32
+    let prev = pelvis_idx
+    for a in chain {
+        if a == pelvis_idx {
+            continue
+        }
+        if rig.parent[a] == Option.Some(prev) || prev != pelvis_idx {
+            reach += rig_segment_len(rig, prev, a)
+        }
+        prev = a
+    }
+    if idx != pelvis_idx {
+        let a = idx
+        if rig.parent[a] == Option.Some(prev) || prev != pelvis_idx {
+            reach += rig_segment_len(rig, prev, a)
+        }
+    }
+    if reach < 0.05f32 {
+        reach = match rig.rest_world_pos.get_cloned(idx) {
+            .Some(p) => p.distance(rig.rest_world_pos[pelvis_idx]),
+            .None => 0.0f32,
+        }
+    }
+    let pelvis = rig.world_pos[pelvis_idx]
+    let delta = target.sub(pelvis)
+    let horizontal = math.Vec3.new(delta.x, delta.y, 0.0f32)
+    let dist = delta.length()
+    let reach_floor = std.f32.max(reach, 0.3f32)
+    if dist > 0.9f32 * reach_floor && horizontal.length() > 1.0e-4f32 {
+        let excess = dist - 0.9f32 * reach_floor
+        let step = std.f32.min(excess * 0.15f32, 0.04f32)
+        rig_translate_world(
+            mut rig,
+            pelvis_idx,
+            horizontal.normalize_or_zero().scale(step),
+        )
+        clamp_pelvis_for_pull(mut rig, plans, pelvis_idx, floor_z)
+    }
+}
+
+priv fn solve_leg_pull(
+    mut rig: Rig,
+    model: BiomechanicalModel,
+    thigh: u64,
+    shin: u64,
+    ankle: u64,
+    toe: Option<u64>,
+    left: bool,
+    dragged_role: HumanoidRole,
+    target: math.Vec3,
+    plans: Vec<PinPlan>,
+    floor_z: f32,
+    forward: math.Vec3,
+) {
+    let dragged_left = left
+    let floor_pinned = false
+    if has_floor_pin(plans) {
+        for p in plans {
+            if p.mode == PinMode.Floor {
+                match p.kind {
+                    .Leg { thigh: p_thigh, shin: p_shin, ankle: p_ankle, left: p_left } => {
+                        let _ = p_thigh
+                        let _ = p_shin
+                        let _ = p_ankle
+                        if p_left == dragged_left {
+                            floor_pinned = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let eff_target = if floor_pinned {
+        math.Vec3.new(target.x, target.y, std.f32.max(target.z, floor_z))
+    } else {
+        target
+    }
+    let outward = if left { math.Vec3.NEG_X } else { math.Vec3.X }
+    let pole = forward.add(outward.scale(0.05f32))
+    match dragged_role {
+        .LShin | .RShin => {
+            let from = rig.world_pos[shin].sub(rig.world_pos[thigh])
+            let to = eff_target.sub(rig.world_pos[thigh])
+            rig_rotate_world(mut rig, thigh, arc_between(from, to))
+        }
+        .LToe | .RToe => {
+            let toe_idx = match toe {
+                .Some(t) => t,
+                .None => ankle,
+            }
+            let foot_rot = rig.world_rot[ankle]
+            let rest_offset = rig.rest_world_pos[toe_idx].sub(rig.rest_world_pos[ankle])
+            let local_offset = rig.rest_world_rot[ankle].inverse().mul_vec3(rest_offset)
+            let ankle_target = eff_target.sub(foot_rot.mul_vec3(local_offset))
+            solve_two_bone(mut rig, model, thigh, shin, ankle, ankle_target, pole)
+        }
+        _ => {
+            solve_two_bone(mut rig, model, thigh, shin, ankle, eff_target, pole)
+        }
+    }
+}
+
+priv fn solve_drag_pull(
+    mut rig: Rig,
+    model: BiomechanicalModel,
+    spec: DragSpec,
+    plans: Vec<PinPlan>,
+    pelvis_idx: u64,
+    floor_z: f32,
+    forward: math.Vec3,
+    initial: bool,
+) {
+    let target = match spec.target_pos {
+        .Some(t) => t,
+        .None => return,
+    }
+    let kind = classify_pull(rig, spec.idx)
+    match kind {
+        .Pelvis => {
+            if initial {
+                let delta = target.sub(rig.world_pos[spec.idx])
+                rig_translate_world(mut rig, spec.idx, delta)
+                clamp_pelvis_for_pull(mut rig, plans, pelvis_idx, floor_z)
+            }
+        }
+        .Spine => {
+            if initial {
+                solve_spine_pull(mut rig, spec.idx, target, plans, pelvis_idx, floor_z)
+            }
+        }
+        .ArmLeft { upper, fore, hand, clav, dragged_role } => {
+            if initial {
+                apply_arm_recruitment(
+                    mut rig,
+                    upper,
+                    fore,
+                    hand,
+                    clav,
+                    true,
+                    target,
+                    plans,
+                    pelvis_idx,
+                    floor_z,
+                )
+            }
+            if dragged_role == HumanoidRole.LForearm {
+                let from = rig.world_pos[fore].sub(rig.world_pos[upper])
+                let to = target.sub(rig.world_pos[upper])
+                rig_rotate_world(mut rig, upper, arc_between(from, to))
+            } else {
+                apply_arm_analytic(mut rig, model, upper, fore, hand, true, forward, target)
+            }
+        }
+        .ArmRight { upper, fore, hand, clav, dragged_role } => {
+            if initial {
+                apply_arm_recruitment(
+                    mut rig,
+                    upper,
+                    fore,
+                    hand,
+                    clav,
+                    false,
+                    target,
+                    plans,
+                    pelvis_idx,
+                    floor_z,
+                )
+            }
+            if dragged_role == HumanoidRole.RForearm {
+                let from = rig.world_pos[fore].sub(rig.world_pos[upper])
+                let to = target.sub(rig.world_pos[upper])
+                rig_rotate_world(mut rig, upper, arc_between(from, to))
+            } else {
+                apply_arm_analytic(mut rig, model, upper, fore, hand, false, forward, target)
+            }
+        }
+        .Leg { thigh, shin, ankle, toe, left, dragged_role } => {
+            solve_leg_pull(
+                mut rig,
+                model,
+                thigh,
+                shin,
+                ankle,
+                toe,
+                left,
+                dragged_role,
+                target,
+                plans,
+                floor_z,
+                forward,
+            )
+        }
+        .Generic => {
+            let chain = spine_chain_to(rig, spec.idx)
+            for _ in 0u64..3u64 {
+                for k in 0u64..chain.len() {
+                    let a = chain[chain.len() - 1u64 - k]
+                    aim_joint(mut rig, a, spec.idx, target, 0.3f32)
+                }
+            }
+        }
+    }
+}
+
+priv fn solve_drag_rotate(mut rig: Rig, model: BiomechanicalModel, spec: DragSpec) {
+    match spec.target_rot {
+        .Some(rot) => {
+            for chain in model.forearms {
+                if chain.hand == spec.idx && !chain.serial_to_hand {
+                    for item in chain.helpers {
+                        let (_, h) = item
+                        rig.local_rot[h.idx] = rig.rest_local_rot[h.idx]
+                    }
+                }
+            }
+            rig_set_world_rot(mut rig, spec.idx, rot)
+        }
+        .None => {}
+    }
+}
+
+priv fn maintain_limb_drag(
+    mut rig: Rig,
+    model: BiomechanicalModel,
+    spec: DragSpec,
+    pelvis_idx: u64,
+    floor_z: f32,
+    forward: math.Vec3,
+    plans: Vec<PinPlan>,
+) {
+    if spec.mode != DragMode.Pull {
+        return
+    }
+    let target = match spec.target_pos {
+        .Some(t) => t,
+        .None => return,
+    }
+    let kind = classify_pull(rig, spec.idx)
+    match kind {
+        .ArmLeft { upper, fore, hand, clav, dragged_role } => {
+            apply_arm_recruitment(
+                mut rig,
+                upper,
+                fore,
+                hand,
+                clav,
+                true,
+                target,
+                plans,
+                pelvis_idx,
+                floor_z,
+            )
+            if dragged_role == HumanoidRole.LForearm {
+                let from = rig.world_pos[fore].sub(rig.world_pos[upper])
+                let to = target.sub(rig.world_pos[upper])
+                rig_rotate_world(mut rig, upper, arc_between(from, to))
+            } else {
+                apply_arm_analytic(mut rig, model, upper, fore, hand, true, forward, target)
+            }
+        }
+        .ArmRight { upper, fore, hand, clav, dragged_role } => {
+            apply_arm_recruitment(
+                mut rig,
+                upper,
+                fore,
+                hand,
+                clav,
+                false,
+                target,
+                plans,
+                pelvis_idx,
+                floor_z,
+            )
+            if dragged_role == HumanoidRole.RForearm {
+                let from = rig.world_pos[fore].sub(rig.world_pos[upper])
+                let to = target.sub(rig.world_pos[upper])
+                rig_rotate_world(mut rig, upper, arc_between(from, to))
+            } else {
+                apply_arm_analytic(mut rig, model, upper, fore, hand, false, forward, target)
+            }
+        }
+        .Leg { thigh, shin, ankle, toe, left, dragged_role } => {
+            solve_leg_pull(
+                mut rig,
+                model,
+                thigh,
+                shin,
+                ankle,
+                toe,
+                left,
+                dragged_role,
+                target,
+                plans,
+                floor_z,
+                forward,
+            )
+        }
+        .Pelvis | .Spine | .Generic => {}
+    }
+}

@@ -1,0 +1,2968 @@
+namespace ba_anim.blend
+
+// Shared error type, checked arithmetic helpers, little-endian scalar helpers,
+// block-code helpers and small value structs for the ba_blend package.
+
+@derive(Eq, Show)
+pub enum BlendError {
+    Invalid { msg: str },
+    Io { msg: str },
+}
+
+pub fn err_invalid(msg: str) -> BlendError {
+    BlendError.Invalid { msg: msg.clone() }
+}
+
+pub fn err_io(msg: str) -> BlendError {
+    BlendError.Io { msg: msg.clone() }
+}
+
+pub fn BlendError.format(e: BlendError) -> str {
+    match e {
+        .Invalid { msg } => "invalid blend: ${msg}",
+        .Io { msg } => msg.clone(),
+    }
+}
+
+pub fn bl_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+pub fn bl_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a != 0u64 && b > std.u64.MAX / a {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+pub fn bl_checked_sub(a: u64, b: u64) -> Option<u64> {
+    if a < b {
+        .None
+    } else {
+        .Some(a - b)
+    }
+}
+
+pub fn bl_load_f32_le(bs: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bs, at))
+}
+
+pub fn bl_load_f64_le(bs: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bs, at))
+}
+
+pub fn bl_load_f32_be(bs: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(bs, at))
+}
+
+pub fn bl_load_f64_be(bs: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(bs, at))
+}
+
+pub fn bl_push_f32_le(mut out: Vec<u8>, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn bl_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_u16_le(v)
+}
+
+pub fn bl_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push_u32_le(v)
+}
+
+pub fn bl_push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push_u64_le(v)
+}
+
+pub fn bl_push_i32_le(mut out: Vec<u8>, v: i32) {
+    out.push_u32_le(v.to_u32())
+}
+
+pub fn bl_push_i64_le(mut out: Vec<u8>, v: i64) {
+    out.push_u64_le(v.to_u64())
+}
+
+pub fn bl_store_f32_le(mut dst: [u8], at: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut dst, at, std.f32.to_bits(v))
+}
+
+pub fn bl_code_eq(a: [u8; 4], b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    a[0] == b0 && a[1] == b1 && a[2] == b2 && a[3] == b3
+}
+
+pub fn bl_code_from_str(s: str) -> Option<[u8; 4]> {
+    if s.len() != 4u64 {
+        return .None
+    }
+    .Some([s.byte(0u64), s.byte(1u64), s.byte(2u64), s.byte(3u64)])
+}
+
+pub fn bl_code_key(c: [u8; 4]) -> u32 {
+    c[0].to_u32() | (c[1].to_u32() << 8u32) | (c[2].to_u32() << 16u32) | (c[3].to_u32() << 24u32)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U64Pair {
+    pub a: u64,
+    pub b: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U32Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Code4 {
+    pub b0: u8,
+    pub b1: u8,
+    pub b2: u8,
+    pub b3: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InstanceMode {
+    Render,
+    Viewport,
+}
+
+namespace ba_anim.blend
+
+// Blend-file header encoding and decoding for both the classic 12-byte
+// Blender header (BLENDER-v###) and the Blender 5.0+ 17-byte v1 header
+// (BLENDER17-01v####). Little- and big-endian classic headers and 4/8-byte
+// pointers are supported; v1 headers are 64-bit little-endian.
+
+/// User-facing error returned for pre-Blender 5.0 .blend files.
+pub const LEGACY_BLEND_UNSUPPORTED: str = "Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+"
+
+priv const bc_hdr_CLASSIC_HEADER_LEN: u64 = 12u64
+priv const bc_hdr_MODERN_HEADER_LEN: u64 = 17u64
+priv const bc_hdr_LARGE_BHEAD8_SIZE: u64 = 32u64
+priv const bc_hdr_CLASSIC_BHEAD8_SIZE: u64 = 24u64
+priv const bc_hdr_CLASSIC_BHEAD4_SIZE: u64 = 20u64
+priv const bc_hdr_MIN_BLENDER_VERSION: u16 = 500u16
+
+/// Byte order of multi-byte values in a blend file.
+@derive(Copy, Eq, Hash, Show)
+pub enum Endian {
+    /// Little-endian (v in the file header).
+    Little,
+    /// Big-endian (V in a classic file header).
+    Big,
+}
+
+/// Decode a 16-bit unsigned integer.
+pub fn Endian.u16(e: Endian, b: [u8; 2]) -> u16 {
+    match e {
+        .Little => b[0].to_u16() | (b[1].to_u16() << 8u16),
+        .Big => (b[0].to_u16() << 8u16) | b[1].to_u16(),
+    }
+}
+
+/// Decode a 32-bit unsigned integer.
+pub fn Endian.u32(e: Endian, b: [u8; 4]) -> u32 {
+    match e {
+        .Little => b[0].to_u32()
+            | (b[1].to_u32() << 8u32)
+            | (b[2].to_u32() << 16u32)
+            | (b[3].to_u32() << 24u32),
+        .Big => (b[0].to_u32() << 24u32)
+            | (b[1].to_u32() << 16u32)
+            | (b[2].to_u32() << 8u32)
+            | b[3].to_u32(),
+    }
+}
+
+/// Decode a 64-bit unsigned integer.
+pub fn Endian.u64(e: Endian, b: [u8; 8]) -> u64 {
+    match e {
+        .Little => b[0].to_u64()
+            | (b[1].to_u64() << 8u64)
+            | (b[2].to_u64() << 16u64)
+            | (b[3].to_u64() << 24u64)
+            | (b[4].to_u64() << 32u64)
+            | (b[5].to_u64() << 40u64)
+            | (b[6].to_u64() << 48u64)
+            | (b[7].to_u64() << 56u64),
+        .Big => (b[0].to_u64() << 56u64)
+            | (b[1].to_u64() << 48u64)
+            | (b[2].to_u64() << 40u64)
+            | (b[3].to_u64() << 32u64)
+            | (b[4].to_u64() << 24u64)
+            | (b[5].to_u64() << 16u64)
+            | (b[6].to_u64() << 8u64)
+            | b[7].to_u64(),
+    }
+}
+
+/// Decode a 32-bit IEEE-754 float.
+pub fn Endian.f32(e: Endian, b: [u8; 4]) -> f32 {
+    std.f32.from_bits(Endian.u32(e, b))
+}
+
+/// Decode a 64-bit IEEE-754 double.
+pub fn Endian.f64(e: Endian, b: [u8; 8]) -> f64 {
+    std.f64.from_bits(Endian.u64(e, b))
+}
+
+priv fn bc_load_u16(bs: [u8], at: u64, e: Endian) -> u16 {
+    Endian.u16(e, [bs[at], bs[at + 1u64]])
+}
+
+priv fn bc_load_u32(bs: [u8], at: u64, e: Endian) -> u32 {
+    Endian.u32(e, [bs[at], bs[at + 1u64], bs[at + 2u64], bs[at + 3u64]])
+}
+
+priv fn bc_load_u64(bs: [u8], at: u64, e: Endian) -> u64 {
+    Endian.u64(e, [
+        bs[at], bs[at + 1u64], bs[at + 2u64], bs[at + 3u64],
+        bs[at + 4u64], bs[at + 5u64], bs[at + 6u64], bs[at + 7u64],
+    ])
+}
+
+priv fn bc_load_i32(bs: [u8], at: u64, e: Endian) -> i32 {
+    bc_load_u32(bs, at, e).to_i32()
+}
+
+priv fn bc_load_f32(bs: [u8], at: u64, e: Endian) -> f32 {
+    std.f32.from_bits(bc_load_u32(bs, at, e))
+}
+
+priv fn bc_load_f64(bs: [u8], at: u64, e: Endian) -> f64 {
+    std.f64.from_bits(bc_load_u64(bs, at, e))
+}
+
+priv fn bc_ptr_at(bs: [u8], at: u64, ps: u64, e: Endian) -> Option<u64> {
+    if ps == 4u64 {
+        if at > bs.len() || bs.len() - at < 4u64 {
+            return .None
+        }
+        return .Some(bc_load_u32(bs, at, e).to_u64())
+    }
+    if at > bs.len() || bs.len() - at < 8u64 {
+        return .None
+    }
+    return .Some(bc_load_u64(bs, at, e))
+}
+
+/// Parsed .blend file header.
+@derive(Copy, Eq, Hash, Show)
+pub struct Header {
+    /// Byte order of all block headers and field data in the file.
+    pub endian: Endian,
+    /// Pointer width in bytes: 4 or 8 for classic files, always 8 for v1.
+    pub pointer_size: u64,
+    /// Blender version number, e.g. 503 for 5.3.
+    pub version: u16,
+    /// true for the 17-byte v1 header and LargeBHead8 block headers.
+    pub large: bool,
+}
+
+priv fn bc_hdr_parse_digits(bs: [u8]) -> Result<u16, BlendError> {
+    let value: u16 = 0u16
+    for i in 0u64..bs.len() {
+        let byte = bs[i]
+        if byte < 48u8 || byte > 57u8 {
+            return .Err(err_invalid("non-numeric blend version"))
+        }
+        let digit = (byte - 48u8).to_u16()
+        let mul = match bl_checked_mul(value.to_u64(), 10u64) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("blend version overflow")),
+        }
+        let add = match bl_checked_add(mul, digit.to_u64()) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("blend version overflow")),
+        }
+        if add > 65535u64 {
+            return .Err(err_invalid("blend version overflow"))
+        }
+        value = add.to_u16()
+    }
+    .Ok(value)
+}
+
+priv fn bc_hdr_push_decimal_4(mut out: Vec<u8>, value: u16) {
+    out.push(((value / 1000u16) % 10u16).to_u8() + 48u8)
+    out.push(((value / 100u16) % 10u16).to_u8() + 48u8)
+    out.push(((value / 10u16) % 10u16).to_u8() + 48u8)
+    out.push((value % 10u16).to_u8() + 48u8)
+}
+
+priv fn bc_hdr_push_decimal_3(mut out: Vec<u8>, value: u16) {
+    out.push(((value / 100u16) % 10u16).to_u8() + 48u8)
+    out.push(((value / 10u16) % 10u16).to_u8() + 48u8)
+    out.push((value % 10u16).to_u8() + 48u8)
+}
+
+/// Parse the Blender 5.0+ v1 17-byte header at the start of bytes.
+/// Classic 12-byte headers are syntax-checked and then rejected as legacy.
+pub fn Header.parse(bytes: [u8]) -> Result<Header, BlendError> {
+    if bytes.len() < 7u64 {
+        return .Err(err_invalid("truncated blend header"))
+    }
+    if bytes[0] != 66u8 || bytes[1] != 76u8 || bytes[2] != 69u8 || bytes[3] != 78u8 || bytes[4] != 68u8 || bytes[5] != 69u8 || bytes[6] != 82u8 {
+        return .Err(err_invalid("invalid blend header magic"))
+    }
+    if bytes.len() < 8u64 {
+        return .Err(err_invalid("truncated blend header"))
+    }
+    let style = bytes[7]
+    if style == 95u8 || style == 45u8 {
+        if bytes.len() < bc_hdr_CLASSIC_HEADER_LEN {
+            return .Err(err_invalid("truncated blend header"))
+        }
+        if bytes[8] != 118u8 && bytes[8] != 86u8 {
+            return .Err(err_invalid("invalid blend header endianness"))
+        }
+        let _ = match bc_hdr_parse_digits(bytes[9u64..12u64]) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Err(err_invalid(LEGACY_BLEND_UNSUPPORTED))
+    }
+    if style != 49u8 {
+        return .Err(err_invalid("unsupported blend header"))
+    }
+    if bytes.len() < bc_hdr_MODERN_HEADER_LEN {
+        return .Err(err_invalid("truncated blend header"))
+    }
+    if bytes[7] != 49u8 || bytes[8] != 55u8 {
+        return .Err(err_invalid("unsupported blend header size"))
+    }
+    if bytes[9] != 45u8 {
+        return .Err(err_invalid("malformed blend header"))
+    }
+    if bytes[10] != 48u8 || bytes[11] != 49u8 {
+        return .Err(err_invalid("unsupported blend format version"))
+    }
+    if bytes[12] != 118u8 {
+        return .Err(err_invalid("unsupported blend header endianness"))
+    }
+    let version = match bc_hdr_parse_digits(bytes[13u64..17u64]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if version < bc_hdr_MIN_BLENDER_VERSION {
+        return .Err(err_invalid(LEGACY_BLEND_UNSUPPORTED))
+    }
+    .Ok(Header {
+        endian: Endian.Little,
+        pointer_size: 8u64,
+        version: version,
+        large: true,
+    })
+}
+
+/// Validate that this header is a supported canonical v1 header.
+pub fn Header.validate(h: Header) -> Result<(), BlendError> {
+    if h.pointer_size != 8u64 {
+        return .Err(err_invalid("v1 blend header requires 64-bit pointers"))
+    }
+    match h.endian {
+        .Little => {},
+        .Big => return .Err(err_invalid("v1 blend header requires little-endian")),
+    }
+    if !h.large || h.version < bc_hdr_MIN_BLENDER_VERSION {
+        return .Err(err_invalid(LEGACY_BLEND_UNSUPPORTED))
+    }
+    .Ok(())
+}
+
+/// Encode this header in canonical 17-byte v1 form.
+pub fn Header.encode(h: Header) -> Result<Vec<u8>, BlendError> {
+    match Header.validate(h) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if h.version > 9999u16 {
+        return .Err(err_invalid("blend version does not fit header"))
+    }
+    let out = Vec.with_capacity<u8>(bc_hdr_MODERN_HEADER_LEN)
+    out.push_str("BLENDER17-01v")
+    bc_hdr_push_decimal_4(mut out, h.version)
+    .Ok(out)
+}
+
+/// Length of this encoded file header in bytes.
+pub fn Header.len_bytes(h: Header) -> u64 {
+    if h.large {
+        bc_hdr_MODERN_HEADER_LEN
+    } else {
+        bc_hdr_CLASSIC_HEADER_LEN
+    }
+}
+
+/// Size in bytes of one block header following this header.
+pub fn Header.block_size(h: Header) -> u64 {
+    if h.large {
+        bc_hdr_LARGE_BHEAD8_SIZE
+    } else if h.pointer_size == 4u64 {
+        bc_hdr_CLASSIC_BHEAD4_SIZE
+    } else {
+        bc_hdr_CLASSIC_BHEAD8_SIZE
+    }
+}
+// Blend-file block header parsing and encoding.
+
+/// One block header and the location of its payload.
+@derive(Copy, Eq, Hash, Show)
+pub struct Block {
+    /// Four-byte block code, e.g. OB\\0\\0, DATA, or DNA1.
+    pub code: [u8; 4],
+    /// Block address at save time, used to resolve pointers.
+    pub old: u64,
+    /// Index into the DNA struct table (SDNAnr).
+    pub sdna: u64,
+    /// Number of structs in the payload (nr).
+    pub count: u64,
+    /// Payload length in bytes.
+    pub len: u64,
+    /// Absolute offset of the payload in the raw file (immediately after this header).
+    pub start: u64,
+}
+
+/// Parse the block header at offset in bytes, validating that the payload lies within bytes.
+pub fn Block.parse(bytes: [u8], offset: u64, header: Header) -> Result<Block, BlendError> {
+    match Header.validate(header) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let header_end = match bl_checked_add(offset, header.block_size()) {
+        .Some(v) => v,
+        .None => return .Err(err_invalid("block header offset overflow")),
+    }
+    if header_end > bytes.len() {
+        return .Err(err_invalid("truncated block header"))
+    }
+    let code: [u8; 4] = [
+        bytes[offset],
+        bytes[offset + 1u64],
+        bytes[offset + 2u64],
+        bytes[offset + 3u64],
+    ]
+    let endian = header.endian
+    let sdna: u64 = 0u64
+    let old: u64 = 0u64
+    let len_raw: u64 = 0u64
+    let count_raw: u64 = 0u64
+    if header.large {
+        let sdna_raw = bc_load_u32(bytes, offset + 4u64, endian)
+        if sdna_raw > 0x7fffffffu32 {
+            return .Err(err_invalid("negative 32-bit block field"))
+        }
+        sdna = sdna_raw.to_u64()
+        old = bc_load_u64(bytes, offset + 8u64, endian)
+        len_raw = bc_load_u64(bytes, offset + 16u64, endian)
+        if len_raw > 0x7fffffffffffffffu64 {
+            return .Err(err_invalid("negative 64-bit block field"))
+        }
+        count_raw = bc_load_u64(bytes, offset + 24u64, endian)
+        if count_raw > 0x7fffffffffffffffu64 {
+            return .Err(err_invalid("negative 64-bit block field"))
+        }
+    } else {
+        let len_i = bc_load_i32(bytes, offset + 4u64, endian)
+        if len_i < 0i32 {
+            return .Err(err_invalid("negative 32-bit block field"))
+        }
+        len_raw = len_i.to_u64()
+        let ps = header.pointer_size
+        if ps == 4u64 {
+            old = bc_load_u32(bytes, offset + 8u64, endian).to_u64()
+        } else {
+            old = bc_load_u64(bytes, offset + 8u64, endian)
+        }
+        let sdna_at = offset + 8u64 + ps
+        let sdna_i = bc_load_i32(bytes, sdna_at, endian)
+        if sdna_i < 0i32 {
+            return .Err(err_invalid("negative 32-bit block field"))
+        }
+        sdna = sdna_i.to_u64()
+        let count_i = bc_load_i32(bytes, sdna_at + 4u64, endian)
+        if count_i < 0i32 {
+            return .Err(err_invalid("negative 32-bit block field"))
+        }
+        count_raw = count_i.to_u64()
+    }
+    let start = header_end
+    let payload_end = match bl_checked_add(start, len_raw) {
+        .Some(v) => v,
+        .None => return .Err(err_invalid("block payload offset overflow")),
+    }
+    if payload_end > bytes.len() {
+        return .Err(err_invalid("truncated block payload"))
+    }
+    .Ok(Block {
+        code: code,
+        old: old,
+        sdna: sdna,
+        count: count_raw,
+        len: len_raw,
+        start: start,
+    })
+}
+
+/// Validate that this block's header fields fit in the file's block header format.
+pub fn Block.validate_header(b: Block, header: Header) -> Result<(), BlendError> {
+    match Header.validate(header) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if header.large {
+        if b.sdna > 0x7fffffffu64 {
+            return .Err(err_invalid("struct index too large for block header"))
+        }
+        if b.len > 0x7fffffffffffffffu64 {
+            return .Err(err_invalid("block length too large for 64-bit field"))
+        }
+        if b.count > 0x7fffffffffffffffu64 {
+            return .Err(err_invalid("struct count too large for 64-bit field"))
+        }
+        return .Ok(())
+    }
+    if b.sdna > 0x7fffffffu64 {
+        return .Err(err_invalid("struct index too large for block header"))
+    }
+    if b.len > 0x7fffffffu64 {
+        return .Err(err_invalid("block length too large for 32-bit field"))
+    }
+    if b.count > 0x7fffffffu64 {
+        return .Err(err_invalid("struct count too large for 32-bit field"))
+    }
+    .Ok(())
+}
+
+priv fn bc_blk_push_u32(mut out: Vec<u8>, v: u32, e: Endian) {
+    match e {
+        .Little => out.push_u32_le(v),
+        .Big => out.push_u32_be(v),
+    }
+}
+
+priv fn bc_blk_push_u64(mut out: Vec<u8>, v: u64, e: Endian) {
+    match e {
+        .Little => out.push_u64_le(v),
+        .Big => out.push_u64_be(v),
+    }
+}
+
+/// Append this block's header bytes into out.
+pub fn Block.encode_into(b: Block, header: Header, mut out: Vec<u8>) -> Result<(), BlendError> {
+    match Block.validate_header(b, header) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    out.push(b.code[0])
+    out.push(b.code[1])
+    out.push(b.code[2])
+    out.push(b.code[3])
+    let endian = header.endian
+    if header.large {
+        out.push_u32_le(b.sdna.to_u32())
+        out.push_u64_le(b.old)
+        out.push_u64_le(b.len)
+        out.push_u64_le(b.count)
+        return .Ok(())
+    }
+    bc_blk_push_u32(mut out, b.len.to_u32(), endian)
+    if header.pointer_size == 4u64 {
+        bc_blk_push_u32(mut out, b.old.to_u32(), endian)
+    } else {
+        bc_blk_push_u64(mut out, b.old, endian)
+    }
+    bc_blk_push_u32(mut out, b.sdna.to_u32(), endian)
+    bc_blk_push_u32(mut out, b.count.to_u32(), endian)
+    .Ok(())
+}
+
+/// Encode just this block's header bytes.
+pub fn Block.encode(b: Block, header: Header) -> Result<Vec<u8>, BlendError> {
+    let out = Vec.with_capacity<u8>(header.block_size())
+    match Block.encode_into(b, header, mut out) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    .Ok(out)
+}
+
+namespace ba_anim.blend
+
+// Compression codec for Blender .blend streams: raw, gzip and concatenated
+// zstd frames (including Blender's skippable seek table). Limits are strictly
+// caller-supplied; std.u64.MAX means no cap.
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Raw,
+    Zstd,
+}
+
+@derive(Copy)
+priv struct bc_cmp_ZHead {
+    header_len: u64,
+    has_size: bool,
+    content_size: u64,
+    checksum: bool,
+}
+
+/// True when the bytes begin with a gzip or zstd (standard or skippable) header.
+pub fn comp_is_compressed(input: [u8]) -> bool {
+    if input.len() >= 3u64
+        && input[0u64] == 31u8
+        && input[1u64] == 139u8
+        && input[2u64] == 8u8
+    {
+        return true
+    }
+    if input.len() < 4u64 {
+        return false
+    }
+    if input[0u64] == 0x28u8
+        && input[1u64] == 0xb5u8
+        && input[2u64] == 0x2fu8
+        && input[3u64] == 0xfdu8
+    {
+        return true
+    }
+    if input[0u64] >= 0x50u8
+        && input[0u64] <= 0x5fu8
+        && input[1u64] == 0x2au8
+        && input[2u64] == 0x4du8
+        && input[3u64] == 0x18u8
+    {
+        return true
+    }
+    false
+}
+
+priv fn bc_cmp_is_blender(input: [u8]) -> bool {
+    if input.len() < 7u64 {
+        return false
+    }
+    input[0u64] == 66u8
+        && input[1u64] == 76u8
+        && input[2u64] == 69u8
+        && input[3u64] == 78u8
+        && input[4u64] == 68u8
+        && input[5u64] == 69u8
+        && input[6u64] == 82u8
+}
+
+priv fn bc_cmp_is_blen4(input: [u8]) -> bool {
+    input.len() >= 4u64
+        && input[0u64] == 66u8
+        && input[1u64] == 76u8
+        && input[2u64] == 69u8
+        && input[3u64] == 78u8
+}
+
+priv fn bc_cmp_gzip_fail(e: std.compress.gzip.Error) -> BlendError {
+    match e {
+        .OutputTooLarge => err_invalid("decompression limit exceeded"),
+        _ => err_invalid("invalid compressed stream"),
+    }
+}
+
+priv fn bc_cmp_zstd_fail(e: std.compress.zstd.Error, has_size: bool) -> BlendError {
+    match e {
+        .OutputTooLarge => err_invalid("decompression limit exceeded"),
+        .ChecksumMismatch => err_invalid("zstd checksum mismatch"),
+        .Corrupt => if has_size {
+            err_invalid("zstd content size mismatch")
+        } else {
+            err_invalid("bad zstd frame")
+        },
+        _ => err_invalid("bad zstd frame"),
+    }
+}
+
+priv fn bc_cmp_zstd_seek_fail(e: std.compress.zstd.Error, has_size: bool) -> BlendError {
+    match e {
+        .ChecksumMismatch => err_invalid("zstd checksum mismatch"),
+        .OutputTooLarge => err_invalid("inconsistent zstd seek table"),
+        .Corrupt => if has_size {
+            err_invalid("zstd content size mismatch")
+        } else {
+            err_invalid("invalid seekable frame")
+        },
+        _ => err_invalid("invalid seekable frame"),
+    }
+}
+
+// Parse an RFC 8878 standard frame header at magic_at (points at magic).
+priv fn bc_cmp_parse_zhead(input: [u8], magic_at: u64) -> Result<bc_cmp_ZHead, BlendError> {
+    if input.len() < 5u64 || magic_at > input.len() - 5u64 {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    let desc: u8 = input[magic_at + 4u64]
+    let fcs_flag: u8 = desc >> 6u8
+    let single: bool = (desc & 0x20u8) != 0u8
+    if (desc & 0x08u8) != 0u8 {
+        return .Err(err_invalid("bad zstd frame"))
+    }
+    let checksum: bool = (desc & 0x04u8) != 0u8
+    let did_flag: u8 = desc & 3u8
+    let pos: u64 = magic_at + 5u64
+
+    let header_pos: u64 = if single {
+        pos
+    } else {
+        if pos >= input.len() {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        pos + 1u64
+    }
+    let did_len: u64 = match did_flag {
+        0u8 => 0u64,
+        1u8 => 1u64,
+        2u8 => 2u64,
+        _ => 4u64,
+    }
+    if did_len > input.len() - header_pos {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    let fcs_at: u64 = header_pos + did_len
+    let fcs_len: u64 = if fcs_flag == 0u8 {
+        if single { 1u64 } else { 0u64 }
+    } else if fcs_flag == 1u8 {
+        2u64
+    } else if fcs_flag == 2u8 {
+        4u64
+    } else {
+        8u64
+    }
+    if fcs_len > input.len() - fcs_at {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    let content_size: u64 = if fcs_len == 1u64 {
+        input[fcs_at].to_u64()
+    } else if fcs_len == 2u64 {
+        std.bytes.load_u16_le(input, fcs_at).to_u64() + 256u64
+    } else if fcs_len == 4u64 {
+        std.bytes.load_u32_le(input, fcs_at).to_u64()
+    } else if fcs_len == 8u64 {
+        std.bytes.load_u64_le(input, fcs_at)
+    } else {
+        0u64
+    }
+    .Ok(bc_cmp_ZHead {
+        header_len: fcs_at + fcs_len - magic_at,
+        has_size: fcs_len > 0u64,
+        content_size: content_size,
+        checksum: checksum,
+    })
+}
+
+// Walk zstd block headers to find the exact end of one standard frame.
+priv fn bc_cmp_frame_end(input: [u8], start: u64, head: bc_cmp_ZHead) -> Result<u64, BlendError> {
+    let pos: u64 = start + head.header_len
+    loop {
+        if pos > input.len() || input.len() - pos < 3u64 {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        let lo: u32 = input[pos].to_u32()
+        let mid: u32 = input[pos + 1u64].to_u32()
+        let hi: u32 = input[pos + 2u64].to_u32()
+        let hdr: u32 = lo | (mid << 8u32) | (hi << 16u32)
+        let last: bool = (hdr & 1u32) != 0u32
+        let kind: u32 = (hdr >> 1u32) & 3u32
+        let size: u64 = (hdr >> 3u32).to_u64()
+        if kind == 3u32 {
+            return .Err(err_invalid("bad zstd frame"))
+        }
+        let wire: u64 = if kind == 1u32 { 1u64 } else { size }
+        let after: u64 = pos + 3u64
+        if wire > input.len() - after {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        let next: u64 = after + wire
+        if last {
+            if head.checksum {
+                if input.len() - next < 4u64 {
+                    return .Err(err_io("failed to fill whole buffer"))
+                }
+                return .Ok(next + 4u64)
+            }
+            return .Ok(next)
+        }
+        if next <= pos {
+            return .Err(err_invalid("bad zstd frame"))
+        }
+        pos = next
+    }
+}
+
+priv fn bc_cmp_decode_zstd(input: [u8], limit: u64) -> Result<Vec<u8>, BlendError> {
+    let out: Vec<u8> = []
+    let at: u64 = 0u64
+    while at < input.len() {
+        if input.len() - at < 4u64 {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        let magic: u32 = std.bytes.load_u32_le(input, at)
+        if magic == 0xfd2fb528u32 {
+            let head = match bc_cmp_parse_zhead(input, at) {
+                .Ok(h) => h,
+                .Err(e) => return .Err(e),
+            }
+            let remaining: u64 = if out.len() > limit {
+                return .Err(err_invalid("decompression limit exceeded"))
+            } else {
+                limit - out.len()
+            }
+            if head.has_size && head.content_size > remaining {
+                return .Err(err_invalid("zstd size exceeds limit"))
+            }
+            let end = match bc_cmp_frame_end(input, at, head) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let frame: [u8] = input[at..end]
+            let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(frame, remaining)
+            let decoded = match res {
+                .Ok(v) => v,
+                .Err(e) => return .Err(bc_cmp_zstd_fail(e, head.has_size)),
+            }
+            if head.has_size && decoded.len() != head.content_size {
+                return .Err(err_invalid("zstd content size mismatch"))
+            }
+            out.push_bytes(decoded)
+            at = end
+        } else if magic >= 0x184d2a50u32 && magic <= 0x184d2a5fu32 {
+            if input.len() - at < 8u64 {
+                return .Err(err_io("failed to fill whole buffer"))
+            }
+            let n: u64 = std.bytes.load_u32_le(input, at + 4u64).to_u64()
+            let payload_at: u64 = at + 8u64
+            if n > input.len() - payload_at {
+                return .Err(err_invalid("truncated zstd seek table"))
+            }
+            at = payload_at + n
+        } else {
+            return .Err(err_invalid("unknown file or compression header"))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn bc_cmp_seekable(input: [u8], limit: u64) -> Result<Option<Vec<u8>>, BlendError> {
+    if input.len() < 9u64 {
+        return .Ok(.None)
+    }
+    let footer_at: u64 = input.len() - 9u64
+    if input[footer_at + 4u64] != 0u8
+        || input[footer_at + 5u64] != 0xb1u8
+        || input[footer_at + 6u64] != 0xeau8
+        || input[footer_at + 7u64] != 0x92u8
+        || input[footer_at + 8u64] != 0x8fu8
+    {
+        return .Ok(.None)
+    }
+    let n: u64 = std.bytes.load_u32_le(input, footer_at).to_u64()
+    if n < 4u64 {
+        return .Ok(.None)
+    }
+    let n8 = match bl_checked_mul(n, 8u64) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let tail_len = match bl_checked_add(n8, 17u64) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if tail_len > input.len() {
+        return .Ok(.None)
+    }
+    let start: u64 = input.len() - tail_len
+    let table_len = match bl_checked_add(n8, 9u64) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if input[start] != 0x5eu8
+        || input[start + 1u64] != 0x2au8
+        || input[start + 2u64] != 0x4du8
+        || input[start + 3u64] != 0x18u8
+    {
+        return .Ok(.None)
+    }
+    if std.bytes.load_u32_le(input, start + 4u64).to_u64() != table_len {
+        return .Ok(.None)
+    }
+
+    let compressed: u64 = 0u64
+    let size: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let rec: u64 = start + 8u64 + i * 8u64
+        let clen: u64 = std.bytes.load_u32_le(input, rec).to_u64()
+        let dlen: u64 = std.bytes.load_u32_le(input, rec + 4u64).to_u64()
+        if compressed > start || start - compressed < 4u64 {
+            return .Ok(.None)
+        }
+        if input[compressed] != 0x28u8
+            || input[compressed + 1u64] != 0xb5u8
+            || input[compressed + 2u64] != 0x2fu8
+            || input[compressed + 3u64] != 0xfdu8
+        {
+            return .Ok(.None)
+        }
+        let next_compressed = match bl_checked_add(compressed, clen) {
+            .Some(v) => v,
+            .None => return .Ok(.None),
+        }
+        let next_size = match bl_checked_add(size, dlen) {
+            .Some(v) => v,
+            .None => return .Ok(.None),
+        }
+        compressed = next_compressed
+        size = next_size
+        i = i + 1u64
+    }
+    let cap16: u64 = if start > std.u64.MAX / 16u64 {
+        std.u64.MAX
+    } else {
+        start * 16u64
+    }
+    if compressed != start || size < 4194304u64 || size > limit || size > cap16 {
+        return .Ok(.None)
+    }
+
+    let out = Vec.with_capacity<u8>(size)
+    let src: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let rec: u64 = start + 8u64 + j * 8u64
+        let clen: u64 = std.bytes.load_u32_le(input, rec).to_u64()
+        let dlen: u64 = std.bytes.load_u32_le(input, rec + 4u64).to_u64()
+        if src > start || clen > start - src {
+            return .Err(err_invalid("inconsistent zstd seek table"))
+        }
+        let frame: [u8] = input[src..(src + clen)]
+        if frame.len() < 5u64 {
+            return .Err(err_invalid("short seekable frame"))
+        }
+        let desc: u8 = frame[4u64]
+        if (desc & 0x20u8) == 0u8 && frame.len() < 6u64 {
+            return .Err(err_invalid("short seekable frame"))
+        }
+        let head = match bc_cmp_parse_zhead(frame, 0u64) {
+            .Ok(h) => h,
+            .Err(_) => return .Err(err_invalid("invalid seekable frame")),
+        }
+        let end = match bc_cmp_frame_end(frame, 0u64, head) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(err_invalid("invalid seekable frame")),
+        }
+        if end != frame.len() {
+            return .Err(err_invalid("inconsistent zstd seek table"))
+        }
+        if (desc & 0xe0u8) != 0u8 && head.content_size != dlen {
+            return .Err(err_invalid("zstd content size mismatch"))
+        }
+        let zres: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(frame, dlen)
+        let decoded = match zres {
+            .Ok(v) => v,
+            .Err(e) => return .Err(bc_cmp_zstd_seek_fail(e, head.has_size)),
+        }
+        if decoded.len() != dlen {
+            return .Err(err_invalid("inconsistent zstd seek table"))
+        }
+        out.push_bytes(decoded)
+        src = src + clen
+        j = j + 1u64
+    }
+    .Ok(.Some(out))
+}
+
+/// Decode a compressed stream. Returns Ok(None) for an uncompressed BLENDER stream.
+pub fn comp_decode(input: [u8], limit: u64) -> Result<Option<Vec<u8>>, BlendError> {
+    if bc_cmp_is_blender(input) {
+        return .Ok(.None)
+    }
+    let seek = match bc_cmp_seekable(input, limit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if seek is .Some(inflated) {
+        return .Ok(.Some(inflated))
+    }
+    if input.len() < 4u64 {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    if bc_cmp_is_blen4(input) {
+        if input.len() > limit {
+            return .Err(err_invalid("decompression limit exceeded"))
+        }
+        return .Ok(.Some(input.to_vec()))
+    }
+    if input[0u64] == 31u8 && input[1u64] == 139u8 && input[2u64] == 8u8 {
+        let gres: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(input, limit)
+        let decoded = match gres {
+            .Ok(v) => v,
+            .Err(e) => return .Err(bc_cmp_gzip_fail(e)),
+        }
+        return .Ok(.Some(decoded))
+    }
+    let inflated = match bc_cmp_decode_zstd(input, limit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.Some(inflated))
+}
+
+/// Decode when compressed, or copy the raw bytes when uncompressed.
+pub fn comp_decode_owned(input: [u8], limit: u64) -> Result<Vec<u8>, BlendError> {
+    let decoded = match comp_decode(input, limit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match decoded {
+        .Some(v) => .Ok(v),
+        .None => .Ok(input.to_vec()),
+    }
+}
+
+/// Encode raw bytes with the requested compression mode.
+pub fn comp_encode(raw: [u8], mode: Compression) -> Result<Vec<u8>, BlendError> {
+    match mode {
+        .Raw => .Ok(raw.to_vec()),
+        .Zstd => {
+            let encoded = std.compress.zstd.compress(raw)
+            if encoded.is_empty() {
+                return .Err(err_invalid("zstd compression failed"))
+            }
+            .Ok(encoded)
+        }
+    }
+}
+
+namespace ba_anim.blend
+
+// Blender 5.0+ DNA (SDNA) schema parsing and encoding (64-bit little-endian).
+//
+// The SDNA payload is a self-describing schema: interned member names,
+// interned type names, one size per type, and a layout per structure. Fields
+// store indexes into those tables rather than copied strings. Pointer and
+// function-pointer members use 8-byte 64-bit pointers, and any number of
+// nested array dimensions are folded into the field's element count and total
+// byte size.
+
+/// SDNA table indices are signed shorts in Blender.
+priv const bc_dna_max_ids: u64 = 32767u64
+
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub name: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub count: u64,
+    pub pointer: bool,
+    pub ty: u64,
+}
+
+pub struct Structure {
+    pub name: str,
+    pub size: u64,
+    pub ty: u64,
+    pub fields: Vec<Field>,
+    pub field_index: Map<str, u64>,
+}
+
+pub struct Dna {
+    pub names: Vec<str>,
+    pub bare_names: Vec<str>,
+    pub types: Vec<str>,
+    pub type_sizes: Vec<u64>,
+    pub structures: Vec<Structure>,
+    pub by_name: Map<str, u64>,
+    pub pointer_size: u64,
+    pub endian: Endian,
+}
+
+@derive(Copy)
+priv struct bc_dna_name_meta {
+    count: u64,
+    pointer: bool,
+}
+
+@derive(Copy)
+priv struct bc_dna_reader {
+    bytes: [u8],
+    pos: u64,
+    endian: Endian,
+}
+
+priv fn bc_dna_reader_remaining(rd: bc_dna_reader) -> u64 {
+    if rd.pos >= rd.bytes.len() {
+        0u64
+    } else {
+        rd.bytes.len() - rd.pos
+    }
+}
+
+priv fn bc_dna_reader_advance(mut rd: bc_dna_reader, count: u64) -> Result<(), BlendError> {
+    let end = match bl_checked_add(rd.pos, count) {
+        .Some(v) => v,
+        .None => { return .Err(err_invalid("SDNA offset overflow")) }
+    }
+    if end > rd.bytes.len() {
+        return .Err(err_invalid("truncated SDNA"))
+    }
+    rd.pos = end
+    .Ok(())
+}
+
+priv fn bc_dna_reader_u16(mut rd: bc_dna_reader) -> Result<u16, BlendError> {
+    let at = rd.pos
+    bc_dna_reader_advance(mut rd, 2u64)?
+    .Ok(bc_load_u16(rd.bytes, at, rd.endian))
+}
+
+priv fn bc_dna_reader_u32(mut rd: bc_dna_reader) -> Result<u32, BlendError> {
+    let at = rd.pos
+    bc_dna_reader_advance(mut rd, 4u64)?
+    .Ok(bc_load_u32(rd.bytes, at, rd.endian))
+}
+
+priv fn bc_dna_reader_tag(mut rd: bc_dna_reader, expected: str) -> Result<(), BlendError> {
+    let at = rd.pos
+    bc_dna_reader_advance(mut rd, 4u64)?
+    if expected.len() < 4u64 {
+        return .Err(err_invalid("bad SDNA section tag"))
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if rd.bytes[at + i] != expected.byte(i) {
+            return .Err(err_invalid("bad SDNA section tag"))
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn bc_dna_reader_align4(mut rd: bc_dna_reader) -> Result<(), BlendError> {
+    let pad = (4u64 - (rd.pos & 3u64)) & 3u64
+    bc_dna_reader_advance(mut rd, pad)
+}
+
+priv fn bc_dna_reader_strings(mut rd: bc_dna_reader, tag: str) -> Result<Vec<str>, BlendError> {
+    bc_dna_reader_tag(mut rd, tag)?
+    let count = bc_dna_reader_u32(mut rd)?.to_u64()
+    if count == 0u64 || count > bc_dna_max_ids {
+        return .Err(err_invalid("invalid SDNA string count"))
+    }
+    if count > bc_dna_reader_remaining(rd) {
+        return .Err(err_invalid("SDNA string count exceeds input"))
+    }
+    let strings = Vec.with_capacity<str>(count)
+    let ci: u64 = 0u64
+    while ci < count {
+        let remaining = bc_dna_reader_remaining(rd)
+        let len: u64 = 0u64
+        let found = false
+        while len < remaining {
+            if rd.bytes[rd.pos + len] == 0u8 {
+                found = true
+                break
+            }
+            len += 1u64
+        }
+        if !found {
+            return .Err(err_invalid("unterminated SDNA string"))
+        }
+        if len == 0u64 {
+            return .Err(err_invalid("empty SDNA string"))
+        }
+        let value = try {
+            std.text.from_utf8_slice(rd.bytes[rd.pos..rd.pos + len])?
+        } catch {
+            _ => { return .Err(err_invalid("invalid UTF-8 in SDNA")) }
+        }
+        strings.push(value)
+        let advance = match bl_checked_add(len, 1u64) {
+            .Some(v) => v,
+            .None => { return .Err(err_invalid("SDNA offset overflow")) }
+        }
+        bc_dna_reader_advance(mut rd, advance)?
+        ci += 1u64
+    }
+    bc_dna_reader_align4(mut rd)?
+    .Ok(move strings)
+}
+
+priv fn bc_dna_is_id_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn bc_dna_bare_name(full: str) -> str {
+    let n = full.len()
+    let start: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < n {
+        if bc_dna_is_id_byte(full.byte(i)) {
+            start = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return ""
+    }
+    let end: u64 = n
+    let j: u64 = start
+    while j < n {
+        if !bc_dna_is_id_byte(full.byte(j)) {
+            end = j
+            break
+        }
+        j += 1u64
+    }
+    full[start..end].clone()
+}
+
+priv fn bc_dna_parse_member_name(name: str) -> Result<bc_dna_name_meta, BlendError> {
+    let pointer = name.starts_with("*") || name.starts_with("(*")
+    let n = name.len()
+    let count: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b == 91u8 {
+            let cursor = i + 1u64
+            let digits: u64 = 0u64
+            let dim: u64 = 0u64
+            let terminated = false
+            while cursor < n {
+                let c = name.byte(cursor)
+                if c == 93u8 {
+                    terminated = true
+                    break
+                }
+                if c < 48u8 || c > 57u8 {
+                    return .Err(err_invalid("invalid SDNA array dimension"))
+                }
+                let digit = (c - 48u8).to_u64()
+                let times = match bl_checked_mul(dim, 10u64) {
+                    .Some(v) => v,
+                    .None => { return .Err(err_invalid("SDNA array dimension overflow")) }
+                }
+                dim = match bl_checked_add(times, digit) {
+                    .Some(v) => v,
+                    .None => { return .Err(err_invalid("SDNA array dimension overflow")) }
+                }
+                digits += 1u64
+                cursor += 1u64
+            }
+            if !terminated || digits == 0u64 || dim == 0u64 {
+                return .Err(err_invalid("invalid SDNA array dimension"))
+            }
+            count = match bl_checked_mul(count, dim) {
+                .Some(v) => v,
+                .None => { return .Err(err_invalid("SDNA array count overflow")) }
+            }
+            i = cursor + 1u64
+        } else if b == 93u8 {
+            return .Err(err_invalid("unbalanced SDNA array bracket"))
+        } else {
+            i += 1u64
+        }
+    }
+    .Ok(bc_dna_name_meta { count: count, pointer: pointer })
+}
+
+pub fn Dna.parse(bytes: [u8], header: Header) -> Result<Dna, BlendError> {
+    Header.validate(header)?
+    let rd = bc_dna_reader { bytes: bytes, pos: 0u64, endian: header.endian }
+    bc_dna_reader_tag(mut rd, "SDNA")?
+
+    let names = bc_dna_reader_strings(mut rd, "NAME")?
+    let metas = Vec.with_capacity<bc_dna_name_meta>(names.len())
+    let bare_names = Vec.with_capacity<str>(names.len())
+    let mi: u64 = 0u64
+    while mi < names.len() {
+        let meta = bc_dna_parse_member_name(names[mi])?
+        metas.push(meta)
+        bare_names.push(bc_dna_bare_name(names[mi]))
+        mi += 1u64
+    }
+
+    let types = bc_dna_reader_strings(mut rd, "TYPE")?
+
+    bc_dna_reader_tag(mut rd, "TLEN")?
+    let type_sizes = Vec.with_capacity<u64>(types.len())
+    let ti: u64 = 0u64
+    while ti < types.len() {
+        type_sizes.push(bc_dna_reader_u16(mut rd)?.to_u64())
+        ti += 1u64
+    }
+    bc_dna_reader_align4(mut rd)?
+
+    bc_dna_reader_tag(mut rd, "STRC")?
+    let struct_count = bc_dna_reader_u32(mut rd)?.to_u64()
+    if struct_count == 0u64 || struct_count > types.len() {
+        return .Err(err_invalid("invalid SDNA struct count"))
+    }
+    let min_struct_bytes = match bl_checked_mul(struct_count, 4u64) {
+        .Some(v) => v,
+        .None => { return .Err(err_invalid("SDNA struct count overflow")) }
+    }
+    if min_struct_bytes > bc_dna_reader_remaining(rd) {
+        return .Err(err_invalid("truncated SDNA structs"))
+    }
+
+    let structures = Vec.with_capacity<Structure>(struct_count)
+    let seen_types = Set.new<u64>()
+
+    let si: u64 = 0u64
+    while si < struct_count {
+        let type_idx = bc_dna_reader_u16(mut rd)?.to_u64()
+        let field_count = bc_dna_reader_u16(mut rd)?.to_u64()
+        if type_idx >= types.len() {
+            return .Err(err_invalid("invalid SDNA struct type index"))
+        }
+        if seen_types.contains(type_idx) {
+            return .Err(err_invalid("duplicate SDNA struct type index"))
+        }
+        seen_types.insert(type_idx)
+
+        let field_bytes = match bl_checked_mul(field_count, 4u64) {
+            .Some(v) => v,
+            .None => { return .Err(err_invalid("SDNA field count overflow")) }
+        }
+        if field_bytes > bc_dna_reader_remaining(rd) {
+            return .Err(err_invalid("truncated SDNA fields"))
+        }
+
+        let declared_size = type_sizes[type_idx]
+        let fields = Vec.with_capacity<Field>(field_count)
+        let field_index = Map.with_capacity<str, u64>(field_count)
+        let offset: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < field_count {
+            let fty = bc_dna_reader_u16(mut rd)?.to_u64()
+            let name_idx = bc_dna_reader_u16(mut rd)?.to_u64()
+            if fty >= types.len() {
+                return .Err(err_invalid("invalid SDNA field type index"))
+            }
+            if name_idx >= names.len() {
+                return .Err(err_invalid("invalid SDNA field name index"))
+            }
+            let meta_count = metas[name_idx].count
+            let meta_pointer = metas[name_idx].pointer
+            let unit = if meta_pointer { header.pointer_size } else { type_sizes[fty] }
+            let size = match bl_checked_mul(unit, meta_count) {
+                .Some(v) => v,
+                .None => { return .Err(err_invalid("SDNA field size overflow")) }
+            }
+            let next = match bl_checked_add(offset, size) {
+                .Some(v) => v,
+                .None => { return .Err(err_invalid("SDNA field offset overflow")) }
+            }
+            if next > declared_size {
+                return .Err(err_invalid("SDNA field exceeds struct size"))
+            }
+            fields.push(Field {
+                name: name_idx,
+                offset: offset,
+                size: size,
+                count: meta_count,
+                pointer: meta_pointer,
+                ty: fty,
+            })
+            field_index.ensure_str(names[name_idx], fi)
+            field_index.ensure_str(bare_names[name_idx], fi)
+            offset = next
+            fi += 1u64
+        }
+        if offset != declared_size {
+            return .Err(err_invalid("SDNA struct size mismatch"))
+        }
+        structures.push(Structure {
+            name: types[type_idx].clone(),
+            size: declared_size,
+            ty: type_idx,
+            fields: move fields,
+            field_index: move field_index,
+        })
+        si += 1u64
+    }
+
+    if rd.pos != bytes.len() {
+        return .Err(err_invalid("trailing data in SDNA"))
+    }
+
+    let by_name = Map.with_capacity<str, u64>(structures.len())
+    let bi: u64 = 0u64
+    while bi < structures.len() {
+        by_name.ensure_str(structures[bi].name, bi)
+        bi += 1u64
+    }
+
+    .Ok(Dna {
+        names: move names,
+        bare_names: move bare_names,
+        types: move types,
+        type_sizes: move type_sizes,
+        structures: move structures,
+        by_name: move by_name,
+        pointer_size: header.pointer_size,
+        endian: header.endian,
+    })
+}
+
+priv fn bc_dna_pad4(mut out: Vec<u8>) {
+    let pad = (4u64 - (out.len() & 3u64)) & 3u64
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn bc_dna_str_has_nul(value: str) -> bool {
+    let n = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        if value.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bc_dna_encode_strings(mut out: Vec<u8>, tag: str, values: Vec<str>) -> Result<(), BlendError> {
+    if values.is_empty() || values.len() > bc_dna_max_ids {
+        return .Err(err_invalid("invalid SDNA table size"))
+    }
+    if values.len() > 0xffff_ffffu64 {
+        return .Err(err_invalid("SDNA string count overflow"))
+    }
+    out.push_str(tag)
+    out.push_u32_le(values.len().to_u32())
+    let vi: u64 = 0u64
+    while vi < values.len() {
+        let value = values[vi]
+        if value.len() == 0u64 || bc_dna_str_has_nul(value) {
+            return .Err(err_invalid("invalid SDNA string"))
+        }
+        out.push_str(value)
+        out.push_byte(0u8)
+        vi += 1u64
+    }
+    bc_dna_pad4(mut out)
+    .Ok(())
+}
+
+pub fn Dna.encode(d: Dna) -> Result<Vec<u8>, BlendError> {
+    if d.names.is_empty() || d.types.is_empty() || d.names.len() > bc_dna_max_ids || d.types.len() > bc_dna_max_ids {
+        return .Err(err_invalid("invalid SDNA table size"))
+    }
+    if d.structures.is_empty() || d.structures.len() > d.types.len() {
+        return .Err(err_invalid("invalid SDNA struct count"))
+    }
+    if d.type_sizes.len() != d.types.len() {
+        return .Err(err_invalid("SDNA type table length mismatch"))
+    }
+
+    let out = Vec.new<u8>()
+    out.push_str("SDNA")
+    bc_dna_encode_strings(mut out, "NAME", d.names)?
+    bc_dna_encode_strings(mut out, "TYPE", d.types)?
+
+    out.push_str("TLEN")
+    let ti: u64 = 0u64
+    while ti < d.type_sizes.len() {
+        let size = d.type_sizes[ti]
+        if size > 65535u64 {
+            return .Err(err_invalid("SDNA type size does not fit TLEN"))
+        }
+        out.push_u16_le(size.to_u16())
+        ti += 1u64
+    }
+    bc_dna_pad4(mut out)
+
+    out.push_str("STRC")
+    if d.structures.len() > 0xffff_ffffu64 {
+        return .Err(err_invalid("SDNA struct count overflow"))
+    }
+    out.push_u32_le(d.structures.len().to_u32())
+
+    let seen_types = Set.new<u64>()
+    let si: u64 = 0u64
+    while si < d.structures.len() {
+        let st = d.structures[si]
+        if st.ty >= d.types.len() {
+            return .Err(err_invalid("invalid SDNA struct type index"))
+        }
+        if seen_types.contains(st.ty) {
+            return .Err(err_invalid("invalid SDNA struct type index"))
+        }
+        seen_types.insert(st.ty)
+        if st.ty > 65535u64 {
+            return .Err(err_invalid("SDNA struct type index overflow"))
+        }
+        let field_count = st.fields.len()
+        if field_count > 65535u64 {
+            return .Err(err_invalid("SDNA field count overflow"))
+        }
+        out.push_u16_le(st.ty.to_u16())
+        out.push_u16_le(field_count.to_u16())
+        let fi: u64 = 0u64
+        while fi < field_count {
+            let fty = st.fields[fi].ty
+            let fname = st.fields[fi].name
+            if fty >= d.types.len() || fname >= d.names.len() {
+                return .Err(err_invalid("invalid SDNA field index"))
+            }
+            if fty > 65535u64 {
+                return .Err(err_invalid("SDNA field type index overflow"))
+            }
+            if fname > 65535u64 {
+                return .Err(err_invalid("SDNA field name index overflow"))
+            }
+            out.push_u16_le(fty.to_u16())
+            out.push_u16_le(fname.to_u16())
+            fi += 1u64
+        }
+        si += 1u64
+    }
+    .Ok(move out)
+}
+
+pub fn Dna.structure(d: Dna, sdna: u64) -> Option<view Structure> from { d } {
+    d.structures.get_view(sdna)
+}
+
+pub fn Dna.find(d: Dna, name: str) -> Option<u64> {
+    d.by_name.lookup(name)
+}
+
+pub fn Dna.field(d: Dna, sdna: u64, name: str) -> Option<Field> {
+    if name.is_empty() {
+        return .None
+    }
+    let st = match d.structure(sdna) {
+        .Some(s) => s,
+        .None => { return .None }
+    }
+    let idx = match st.field_index.lookup(name) {
+        .Some(i) => i,
+        .None => { return .None }
+    }
+    st.fields.get_cloned(idx)
+}
+
+pub fn Dna.type_name(d: Dna, ty: u64) -> view str from { d } {
+    match d.types.get_view(ty) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn Dna.type_size(d: Dna, ty: u64) -> u64 {
+    match d.type_sizes.get_cloned(ty) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+pub fn Dna.member_name(d: Dna, index: u64) -> view str from { d } {
+    match d.names.get_view(index) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn Dna.field_name(d: Dna, f: Field) -> view str from { d } {
+    d.member_name(f.name)
+}
+
+namespace ba_anim.blend
+
+// Checked, borrowed SDNA field views for Blender 5.0+ files (little-endian).
+// Dotted paths descend through inline structs only. Use follow to cross a pointer.
+
+@derive(Copy)
+pub struct Value {
+    pub file: Blend,
+    pub old: u64,
+    pub start: u64,
+    pub offset: u64,
+    pub data: [u8],
+    pub ty: view str,
+    pub count: u64,
+    pub pointer: bool,
+}
+
+/// Construct a view from an internal block whose start is already a raw token.
+pub fn Value.from_raw(file: Blend, b: Block, i: u64) -> Option<Value> from { file } {
+    if b.sdna == 0u64 {
+        return .None
+    }
+    let .Some(st) = file.dna.structure(b.sdna) else {
+        return .None
+    }
+    let .Some(offset) = bl_checked_mul(i, st.size) else {
+        return .None
+    }
+    let payload = file.payload_by_raw_start(b.start, b.len)
+    if offset > payload.len() {
+        return .None
+    }
+    let rest = payload[offset..payload.len()]
+    if rest.len() < st.size {
+        return .None
+    }
+    let data = rest[0u64..st.size]
+    return .Some(Value {
+        file: file,
+        old: b.old,
+        start: b.start,
+        offset: offset,
+        data: data,
+        ty: st.name,
+        count: 1u64,
+        pointer: false,
+    })
+}
+
+/// Serialized start offset of this value's owning block.
+pub fn Value.block_start(v: Value) -> u64 {
+    return v.file.real_start(v.start)
+}
+
+/// Dotted field lookup descending inline structs. Empty name returns self.
+pub fn Value.field(v: Value, name: str) -> Option<Value> from { v } {
+    if name.is_empty() {
+        return .Some(v)
+    }
+    let cur = v
+    for segment in name.split(".") {
+        if cur.pointer {
+            return .None
+        }
+        let .Some(sdna) = cur.file.dna.find(cur.ty) else {
+            return .None
+        }
+        let .Some(f) = cur.file.dna.field(sdna, segment) else {
+            return .None
+        }
+        if f.offset > cur.data.len() {
+            return .None
+        }
+        let rest = cur.data[f.offset..cur.data.len()]
+        if f.size > rest.len() {
+            return .None
+        }
+        let new_data = rest[0u64..f.size]
+        let .Some(new_offset) = bl_checked_add(cur.offset, f.offset) else {
+            return .None
+        }
+        cur = Value {
+            file: cur.file,
+            old: cur.old,
+            start: cur.start,
+            offset: new_offset,
+            data: new_data,
+            ty: cur.file.dna.type_name(f.ty),
+            count: f.count,
+            pointer: f.pointer,
+        }
+    }
+    return .Some(cur)
+}
+
+/// Array element view; index must be within count.
+pub fn Value.at(v: Value, index: u64) -> Option<Value> from { v } {
+    if v.count == 0u64 || index >= v.count {
+        return .None
+    }
+    let size = v.data.len() / v.count
+    let .Some(start) = bl_checked_mul(size, index) else {
+        return .None
+    }
+    let .Some(offset) = bl_checked_add(v.offset, start) else {
+        return .None
+    }
+    let .Some(end) = bl_checked_add(start, size) else {
+        return .None
+    }
+    if end > v.data.len() {
+        return .None
+    }
+    let data = v.data[start..end]
+    return .Some(Value {
+        file: v.file,
+        old: v.old,
+        start: v.start,
+        offset: offset,
+        data: data,
+        ty: v.ty,
+        count: 1u64,
+        pointer: v.pointer,
+    })
+}
+
+/// Pointer field address, or zero for a non-pointer or absent field.
+pub fn Value.ptr(v: Value, name: str) -> u64 {
+    let .Some(f) = v.field(name) else {
+        return 0u64
+    }
+    if !f.pointer {
+        return 0u64
+    }
+    match bc_ptr_at(f.data, 0u64, v.file.header.pointer_size, v.file.header.endian) {
+        .Some(x) => x,
+        .None => 0u64,
+    }
+}
+
+/// Scalar accessor; defaults to zero for fields absent in this file version.
+pub fn Value.int(v: Value, name: str) -> i64 {
+    let .Some(f) = v.field(name) else {
+        return 0i64
+    }
+    if f.pointer {
+        return 0i64
+    }
+    let .Some(x) = f.at(0u64) else {
+        return 0i64
+    }
+    let unsigned = x.ty.starts_with("u") || x.ty == "bool" || x.ty == "char"
+    let endian = v.file.header.endian
+    let n = x.data.len()
+    if n == 1u64 {
+        if unsigned {
+            return x.data[0u64].to_i64()
+        }
+        return x.data[0u64].to_i8().to_i64()
+    }
+    if n == 2u64 {
+        let raw = bc_load_u16(x.data, 0u64, endian)
+        if unsigned {
+            return raw.to_i64()
+        }
+        return raw.to_i16().to_i64()
+    }
+    if n == 4u64 {
+        let raw = bc_load_u32(x.data, 0u64, endian)
+        if unsigned {
+            return raw.to_i64()
+        }
+        return raw.to_i32().to_i64()
+    }
+    if n == 8u64 {
+        return bc_load_u64(x.data, 0u64, endian).to_i64()
+    }
+    return 0i64
+}
+
+pub fn Value.float(v: Value, name: str) -> f32 {
+    let .Some(f) = v.field(name) else {
+        return 0.0f32
+    }
+    if f.pointer {
+        return 0.0f32
+    }
+    if f.data.len() < 4u64 {
+        return 0.0f32
+    }
+    return bc_load_f32(f.data, 0u64, v.file.header.endian)
+}
+
+/// Read a scalar f64 field, defaulting to zero for absent, pointer, or short fields.
+pub fn Value.double(v: Value, name: str) -> f64 {
+    let .Some(f) = v.field(name) else {
+        return 0.0f64
+    }
+    if f.pointer {
+        return 0.0f64
+    }
+    if f.data.len() < 8u64 {
+        return 0.0f64
+    }
+    return bc_load_f64(f.data, 0u64, v.file.header.endian)
+}
+
+/// Read up to n little-endian f32 values, zero-padding absent or short data.
+pub fn Value.floats_vec(v: Value, name: str, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let f_opt = v.field(name)
+    if f_opt is .None {
+        for _ in 0u64..n {
+            out.push(0.0f32)
+        }
+        return out
+    }
+    let .Some(f) = f_opt else {
+        return out
+    }
+    if f.pointer {
+        for _ in 0u64..n {
+            out.push(0.0f32)
+        }
+        return out
+    }
+    let endian = v.file.header.endian
+    let avail = f.data.len() / 4u64
+    let count = if avail < n { avail } else { n }
+    for i in 0u64..count {
+        out.push(bc_load_f32(f.data, i * 4u64, endian))
+    }
+    for _ in count..n {
+        out.push(0.0f32)
+    }
+    return out
+}
+
+pub fn Value.floats2(v: Value, name: str) -> [f32; 2] {
+    let out: [f32; 2] = [0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 2u64)
+    for i in 0u64..2u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats3(v: Value, name: str) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 3u64)
+    for i in 0u64..3u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats4(v: Value, name: str) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 4u64)
+    for i in 0u64..4u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats9(v: Value, name: str) -> [f32; 9] {
+    let out: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let fs = v.floats_vec(name, 9u64)
+    for i in 0u64..9u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+pub fn Value.floats16(v: Value, name: str) -> [f32; 16] {
+    let out: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32
+    ]
+    let fs = v.floats_vec(name, 16u64)
+    for i in 0u64..16u64 {
+        out[i] = fs[i]
+    }
+    return out
+}
+
+/// Column-major 4x4 matrix from 16 floats (out[col][row]).
+pub fn Value.mat4(v: Value, name: str) -> [[f32; 4]; 4] {
+    let fs = v.floats_vec(name, 16u64)
+    let out: [[f32; 4]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    ]
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            out[col][row] = fs[col * 4u64 + row]
+        }
+    }
+    return out
+}
+
+/// Read a C string within its owning field or pointed-to block.
+pub fn Value.string(v: Value, name: str) -> str {
+    let .Some(f) = v.field(name) else {
+        return ""
+    }
+    let data = if f.pointer {
+        let .Some(d) = f.data_bytes("") else {
+            return ""
+        }
+        d
+    } else {
+        f.data
+    }
+    let n = data.len()
+    let str_end = n
+    let i = 0u64
+    while i < n {
+        if data[i] == 0u8 {
+            str_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let parsed = try {
+        std.text.from_utf8_slice(data[0u64..str_end])?
+    } catch {
+        std.Malformed { .. } => {
+            return ""
+        }
+    }
+    return parsed
+}
+
+/// ID display name with Blender's 2-byte code prefix removed on a text boundary.
+pub fn Value.id_name(v: Value) -> str {
+    let raw = if v.ty == "ID" {
+        v.string("name")
+    } else {
+        v.string("id.name")
+    }
+    if raw.len() <= 2u64 {
+        return ""
+    }
+    let b = raw.byte(2u64)
+    if (b & 0xc0u8) == 0x80u8 {
+        return ""
+    }
+    let sub: view str = raw[2u64..raw.len()]
+    return sub.to_owned()
+}
+
+/// Owning stream. Serialized addresses are meaningful only in this file.
+pub fn Value.local_block_meta(v: Value, old: u64) -> Option<BlockMeta> {
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return .None
+    }
+    return .Some(BlockMeta.from_block(b))
+}
+
+pub fn Value.has_local_block(v: Value, old: u64) -> bool {
+    let b_opt = v.file.local_data_raw(v.start, old)
+    if b_opt is .Some(_) {
+        return true
+    }
+    return false
+}
+
+/// Resolve a typed DATA value strictly inside this ID's DATA namespace.
+pub fn Value.local_get(v: Value, old: u64) -> Option<Value> from { v } {
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return .None
+    }
+    return Value.from_raw(v.file, b, 0u64)
+}
+
+pub fn Value.get(v: Value, old: u64) -> Option<Value> from { v } {
+    let .Some(b) = v.file.resolve_raw(v.start, old) else {
+        return .None
+    }
+    return Value.from_raw(v.file, b, 0u64)
+}
+
+priv fn bc_val_get_from(file: Blend, from_raw: u64, old: u64) -> Option<Value> from { file } {
+    let .Some(b) = file.resolve_raw(from_raw, old) else {
+        return .None
+    }
+    return Value.from_raw(file, b, 0u64)
+}
+
+priv fn bc_val_follow_from(file: Blend, v: Value, name: str) -> Option<Value> from { file } {
+    let .Some(field) = v.field(name) else {
+        return .None
+    }
+    let old = field.ptr("")
+    let gb = file.global_raw(old)
+    if gb is .Some(b) {
+        let target = Value.from_raw(file, b, 0u64)
+        if target is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                return .Some(t)
+            }
+        }
+    }
+    return bc_val_get_from(file, v.start, old)
+}
+
+/// Follow a pointer field, matching a global block of compatible type first.
+pub fn Value.follow(v: Value, name: str) -> Option<Value> from { v } {
+    let .Some(field) = v.field(name) else {
+        return .None
+    }
+    let old = field.ptr("")
+    let gb = v.file.global_raw(old)
+    if gb is .Some(b) {
+        let target = Value.from_raw(v.file, b, 0u64)
+        if target is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                return .Some(t)
+            }
+        }
+    }
+    return v.get(old)
+}
+
+/// Raw payload of the DATA block addressed by pointer field name.
+pub fn Value.data_bytes(v: Value, name: str) -> Option<[u8]> from { v } {
+    let old = v.ptr(name)
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return .None
+    }
+    return .Some(v.file.payload_raw(b))
+}
+
+/// Iterate array elements from the DATA block addressed by pointer field name.
+pub fn Value.array(v: Value, name: str) -> Vec<Value> from { v } {
+    let out = Vec.new<Value>()
+    let old = v.ptr(name)
+    let .Some(b) = v.file.local_data_raw(v.start, old) else {
+        return out
+    }
+    if b.sdna == 0u64 {
+        return out
+    }
+    let i = 0u64
+    while i < b.count {
+        let item = Value.from_raw(v.file, b, i)
+        if item is .Some(val) {
+            out.push(val)
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Addresses stored in the DATA block addressed by pointer field name.
+pub fn Value.pointers(v: Value, name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let .Some(data) = v.data_bytes(name) else {
+        return out
+    }
+    let ps = v.file.header.pointer_size
+    let endian = v.file.header.endian
+    if ps != 4u64 && ps != 8u64 {
+        return out
+    }
+    let chunks = data.len() / ps
+    let i = 0u64
+    while i < chunks {
+        match bc_ptr_at(data, i * ps, ps, endian) {
+            .Some(p) => out.push(p),
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Walk a linked list from pointer field name, guarding cycles on item.old.
+pub fn Value.list(v: Value, name: str) -> Vec<Value> from { v } {
+    let out = Vec.new<Value>()
+    let seen = Set.new<u64>()
+    let .Some(f) = v.field(name) else {
+        return out
+    }
+    let .Some(first) = bc_val_follow_from(v.file, f, "first") else {
+        return out
+    }
+    let next = first
+    let ps = v.file.header.pointer_size
+    let endian = v.file.header.endian
+    while true {
+        if !seen.insert(next.old) {
+            break
+        }
+        out.push(next)
+        if next.data.len() < ps {
+            break
+        }
+        let next_old = match bc_ptr_at(next.data, 0u64, ps, endian) {
+            .Some(p) => p,
+            .None => { break },
+        }
+        let .Some(link) = bc_val_get_from(v.file, next.start, next_old) else {
+            break
+        }
+        next = link
+    }
+    return out
+}
+
+pub fn Value.ty_str(v: Value) -> str {
+    return v.ty.to_owned()
+}
+
+pub fn Value.ty_eq(v: Value, s: str) -> bool {
+    return v.ty == s
+}
+
+/// Byte order of the owning file.
+pub fn Value.file_endian(v: Value) -> Endian {
+    return v.file.header.endian
+}
+
+/// Borrow the raw field bytes of this value.
+pub fn Value.raw_bytes(v: Value) -> [u8] from { v } {
+    return v.data
+}
+
+/// Alias for raw_bytes.
+pub fn Value.bytes(v: Value) -> [u8] from { v } {
+    return v.data
+}
+
+/// Owning file header.
+pub fn Value.header(v: Value) -> Header {
+    return v.file.header
+}
+
+/// True when the named field exists in this value's DNA type.
+pub fn Value.has_field(v: Value, name: str) -> bool {
+    if v.field(name) is .Some(_) {
+        return true
+    }
+    return false
+}
+
+/// Byte length of the named field, or zero when absent.
+pub fn Value.field_len(v: Value, name: str) -> u64 {
+    let .Some(f) = v.field(name) else {
+        return 0u64
+    }
+    return f.data.len()
+}
+
+/// Element count of the block owning this value.
+pub fn Value.block_count(v: Value) -> u64 {
+    let bs = v.file.layout.blocks
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i].start == v.start {
+            return bs[i].count
+        }
+        i = i + 1u64
+    }
+    return v.count
+}
+
+/// Payload byte length of the block owning this value.
+pub fn Value.block_len(v: Value) -> u64 {
+    let bs = v.file.layout.blocks
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i].start == v.start {
+            return bs[i].len
+        }
+        i = i + 1u64
+    }
+    return v.data.len()
+}
+
+// Reader index over raw file bytes: block index, DATA namespaces and ID lookup.
+
+pub const OVERLAY_START_BIT: u64 = 0x8000_0000_0000_0000u64
+
+@derive(Copy, Eq, Show)
+pub struct BlockMeta {
+    pub code: [u8; 4]
+    pub old: u64
+    pub sdna: u64
+    pub count: u64
+    pub len: u64
+}
+
+pub fn BlockMeta.from_block(b: Block) -> BlockMeta {
+    BlockMeta {
+        code: b.code
+        old: b.old
+        sdna: b.sdna
+        count: b.count
+        len: b.len
+    }
+}
+
+@derive(Copy)
+pub struct BlockOverlay {
+    pub structural: bool
+    pub has_any: bool
+}
+
+pub fn BlockOverlay.empty() -> BlockOverlay {
+    BlockOverlay {
+        structural: false
+        has_any: false
+    }
+}
+
+pub struct BlockLayout {
+    pub blocks: Vec<Block>
+    pub index: Map<u64, u64>
+    pub unique_data: Map<u64, u64>
+    pub scoped: Map<U64Pair, u64>
+    pub owners: Vec<u64>
+    pub owner_olds: Vec<u64>
+    pub dna_block_idx: u64
+}
+
+@derive(Copy)
+pub struct Blend {
+    pub header: Header
+    pub bytes: [u8]
+    pub layout: view BlockLayout
+    pub dna: view Dna
+    pub overlay: view BlockOverlay
+    pub evaluation: InstanceMode
+    pub has_root_bound: bool
+    pub root_bound: view str
+    /// Stable identity token for this source file instance.
+    pub source_id: u64
+}
+
+pub struct BlendOwned {
+    pub header: Header
+    pub bytes: Vec<u8>
+    pub layout: BlockLayout
+    pub dna: Dna
+    pub overlay: BlockOverlay
+    pub evaluation: InstanceMode
+    pub root_bound: Option<str>
+    /// Stable identity token for this source file instance.
+    pub source_id: u64 = 0u64
+}
+
+priv fn bc_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn bc_is_tracked_id(code: [u8; 4], old: u64) -> bool {
+    old != 0u64 && !bl_code_eq(code, 'R', 'E', 'N', 'D') && !bl_code_eq(code, 'T', 'E', 'S', 'T') && !bl_code_eq(code, 'D', 'N', 'A', '1') && !bl_code_eq(code, 'E', 'N', 'D', 'B')
+}
+
+priv fn bc_map_has_u64_value(m: Map<u64, u64>, value: u64) -> bool {
+    let vs = m.values_view()
+    let i = 0u64
+    while i < vs.len() {
+        if vs[i] == value {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn BlockLayout.owner_pos(layout: BlockLayout, from: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = layout.owners.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if layout.owners[mid] <= from {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    .Some(lo - 1u64)
+}
+
+pub fn BlockLayout.owner_start(layout: BlockLayout, from: u64) -> Option<u64> {
+    let .Some(pos) = BlockLayout.owner_pos(layout, from) else {
+        return .None
+    }
+    .Some(layout.owners[pos])
+}
+
+pub fn BlockLayout.owner_old(layout: BlockLayout, from: u64) -> Option<u64> {
+    let .Some(pos) = BlockLayout.owner_pos(layout, from) else {
+        return .None
+    }
+    .Some(layout.owner_olds[pos])
+}
+
+pub fn BlockLayout.local_data(layout: BlockLayout, from: u64, old: u64) -> Option<Block> {
+    let .Some(i) = layout.unique_data.lookup(old) else {
+        return .None
+    }
+    let .Some(owner) = BlockLayout.owner_start(layout, from) else {
+        return .None
+    }
+    if i == std.u64.MAX {
+        let key = U64Pair { a: owner, b: old }
+        let .Some(idx) = layout.scoped.lookup(key) else {
+            return .None
+        }
+        if idx >= layout.blocks.len() {
+            return .None
+        }
+        return .Some(layout.blocks[idx])
+    }
+    if i >= layout.blocks.len() {
+        return .None
+    }
+    let b = layout.blocks[i]
+    if BlockLayout.owner_start(layout, b.start) == .Some(owner) {
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn bc_global_raw_parts(layout: BlockLayout, old: u64) -> Option<Block> {
+    if layout.index.lookup(old) is .Some(i) {
+        if i < layout.blocks.len() {
+            return .Some(layout.blocks[i])
+        }
+    }
+    .None
+}
+
+priv fn bc_unique_data_raw_parts(layout: BlockLayout, old: u64) -> Option<Block> {
+    let .Some(i) = layout.unique_data.lookup(old) else {
+        return .None
+    }
+    if i >= layout.blocks.len() {
+        return .None
+    }
+    .Some(layout.blocks[i])
+}
+
+priv fn bc_block_raw_parts(layout: BlockLayout, old: u64) -> Option<Block> {
+    if bc_global_raw_parts(layout, old) is .Some(b) {
+        return .Some(b)
+    }
+    bc_unique_data_raw_parts(layout, old)
+}
+
+priv fn bc_resolve_raw_parts(layout: BlockLayout, dna: Dna, from_raw: u64, old: u64) -> Option<Block> {
+    if BlockLayout.local_data(layout, from_raw, old) is .Some(b) {
+        return .Some(b)
+    }
+    if bc_global_raw_parts(layout, old) is .Some(b) {
+        return .Some(b)
+    }
+    if bc_unique_data_raw_parts(layout, old) is .Some(b) {
+        if dna.structure(b.sdna) is .Some(st) {
+            if st.name == "ViewLayer" || st.name == "WorkSpaceInstanceHook" || st.name == "WorkSpaceLayout" {
+                return .Some(b)
+            }
+        }
+    }
+    .None
+}
+
+priv fn bc_validate_blocks(blocks: [Block], dna: Dna) -> Result<(), BlendError> {
+    let i = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if b.sdna != 0u64 {
+            let st = match dna.structure(b.sdna) {
+                .Some(s) => s,
+                .None => return .Err(err_invalid("bad SDNA index")),
+            }
+            if st.size == 0u64 || b.count == 0u64 {
+                return .Err(err_invalid("inconsistent typed block size"))
+            }
+            match bl_checked_mul(st.size, b.count) {
+                .Some(total) => {
+                    if total != b.len {
+                        return .Err(err_invalid("inconsistent typed block size"))
+                    }
+                }
+                .None => return .Err(err_invalid("inconsistent typed block size")),
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn bc_build_scoped(blocks: [Block], unique_data: Map<u64, u64>, mut scoped: Map<U64Pair, u64>) -> Result<(), BlendError> {
+    let owner = 0u64
+    let i = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if !bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+            owner = b.start
+        }
+        if bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+            if unique_data.lookup(b.old) is .Some(v) {
+                if v == std.u64.MAX {
+                    let key = U64Pair { a: owner, b: b.old }
+                    if scoped.contains(key) {
+                        return .Err(err_invalid("duplicate DATA address within ID"))
+                    }
+                    scoped.insert(key, i)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+pub fn blend_parse_layout(raw: [u8], prev_dna: Option<view Dna>) -> Result<(Header, BlockLayout, Option<Dna>), BlendError> {
+    let header = Header.parse(raw)?
+    let offset = header.len_bytes()
+    let blocks: Vec<Block> = Vec.with_capacity<Block>(16u64)
+    let index: Map<u64, u64> = Map.new<u64, u64>()
+    let unique_data: Map<u64, u64> = Map.new<u64, u64>()
+    let owners: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let owner_olds: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let dna_opt: Option<Dna> = .None
+    let reused_prev = false
+    let seen_dna = false
+    let dna_block_idx = 0u64
+    let done = false
+    let cur_offset = offset
+    while !done {
+        let block = Block.parse(raw, cur_offset, header)?
+        cur_offset = block.start + block.len
+        let last = bl_code_eq(block.code, 'E', 'N', 'D', 'B')
+        if last && (block.len != 0u64 || cur_offset != raw.len()) {
+            return .Err(err_invalid("bad end block"))
+        }
+        if bl_code_eq(block.code, 'D', 'N', 'A', '1') {
+            if seen_dna {
+                return .Err(err_invalid("duplicate DNA1"))
+            }
+            seen_dna = true
+            dna_block_idx = blocks.len()
+            let payload: [u8] = raw[block.start..cur_offset]
+            let matched = false
+            if prev_dna is .Some(pd) {
+                match Dna.encode(pd) {
+                    .Ok(enc) => {
+                        if bc_slice_eq(enc, payload) {
+                            matched = true
+                        }
+                    }
+                    .Err(_) => (),
+                }
+            }
+            if matched {
+                reused_prev = true
+            } else {
+                let parsed = Dna.parse(payload, header)?
+                dna_opt = .Some(parsed)
+            }
+        }
+        if bl_code_eq(block.code, 'D', 'A', 'T', 'A') {
+            if owners.is_empty() {
+                return .Err(err_invalid("orphan DATA block"))
+            }
+            if block.old != 0u64 {
+                if unique_data.contains(block.old) {
+                    unique_data.insert(block.old, std.u64.MAX)
+                } else {
+                    unique_data.insert(block.old, blocks.len())
+                }
+            }
+        } else {
+            owners.push(block.start)
+            owner_olds.push(block.old)
+            if bc_is_tracked_id(block.code, block.old) {
+                if index.contains(block.old) {
+                    return .Err(err_invalid("duplicate ID address"))
+                }
+                index.insert(block.old, blocks.len())
+            }
+        }
+        blocks.push(block)
+        if last {
+            done = true
+        }
+    }
+    if !seen_dna {
+        return .Err(err_invalid("missing DNA1"))
+    }
+    let has_dup = bc_map_has_u64_value(unique_data, std.u64.MAX)
+    let scoped: Map<U64Pair, u64> = Map.new<U64Pair, u64>()
+    if reused_prev {
+        if prev_dna is .Some(pd) {
+            bc_validate_blocks(blocks, pd)?
+            if has_dup {
+                bc_build_scoped(blocks, unique_data, mut scoped)?
+            }
+        } else {
+            return .Err(err_invalid("missing DNA1"))
+        }
+        let layout = BlockLayout {
+            blocks
+            index
+            unique_data
+            scoped
+            owners
+            owner_olds
+            dna_block_idx
+        }
+        return .Ok((header, layout, .None))
+    }
+    let dna = match dna_opt {
+        .Some(d) => d,
+        .None => return .Err(err_invalid("missing DNA1")),
+    }
+    bc_validate_blocks(blocks, dna)?
+    if has_dup {
+        bc_build_scoped(blocks, unique_data, mut scoped)?
+    }
+    let layout = BlockLayout {
+        blocks
+        index
+        unique_data
+        scoped
+        owners
+        owner_olds
+        dna_block_idx
+    }
+    .Ok((header, layout, .Some(dna)))
+}
+
+pub fn BlendOwned.parse(input: [u8]) -> Result<BlendOwned, BlendError> {
+    BlendOwned.parse_with_limit(input, std.u64.MAX)
+}
+
+pub fn BlendOwned.parse_with_limit(input: [u8], max_inflated: u64) -> Result<BlendOwned, BlendError> {
+    let raw = comp_decode_owned(input, max_inflated)?
+    let (header, layout, dna_opt) = blend_parse_layout(raw, .None)?
+    let dna = match dna_opt {
+        .Some(d) => d,
+        .None => return .Err(err_invalid("missing DNA1")),
+    }
+    .Ok(BlendOwned {
+        header
+        bytes: raw
+        layout
+        dna
+        overlay: BlockOverlay.empty()
+        evaluation: InstanceMode.Render
+        root_bound: .None
+        source_id: std.sync.next_unique_id()
+    })
+}
+
+pub fn Blend.parse(input: [u8]) -> Result<BlendOwned, BlendError> {
+    BlendOwned.parse(input)
+}
+
+pub fn BlendOwned.open(path: str) -> Result<BlendOwned, BlendError> needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let raw = match read_res {
+        .Ok(v) => v,
+        .Err(_) => return .Err(err_io("failed to read blend file")),
+    }
+    BlendOwned.parse(raw.view_of())
+}
+
+pub fn Blend.open(path: str) -> Result<BlendOwned, BlendError> needs { std.sys.Fs } {
+    BlendOwned.open(path)
+}
+
+pub fn BlendOwned.parse_file(path: str) -> Result<BlendOwned, BlendError> needs { std.sys.Fs } {
+    BlendOwned.open(path)
+}
+
+pub fn BlendOwned.as_view(b: BlendOwned) -> Blend from { b } {
+    let has_rb = b.root_bound.is_some()
+    let rb: view str = match b.root_bound {
+        .Some(s) => s,
+        .None => "",
+    }
+    Blend {
+        header: b.header
+        bytes: b.bytes.view_of()
+        layout: b.layout
+        dna: b.dna
+        overlay: b.overlay
+        evaluation: b.evaluation
+        has_root_bound: has_rb
+        root_bound: rb
+        source_id: b.source_id
+    }
+}
+
+pub fn Blend.is_structural(f: Blend) -> bool {
+    f.overlay.structural
+}
+
+pub fn Blend.has_overlay(f: Blend) -> bool {
+    f.overlay.has_any || f.overlay.structural
+}
+
+pub fn Blend.blocks(f: Blend) -> Vec<Block> {
+    f.layout.blocks.clone()
+}
+
+pub fn Blend.blocks_vec(f: Blend) -> Vec<Block> {
+    f.layout.blocks.clone()
+}
+
+pub fn Blend.raw_blocks_vec(f: Blend) -> Vec<Block> {
+    f.layout.blocks.clone()
+}
+
+pub fn Blend.real_start(f: Blend, raw_start: u64) -> u64 {
+    raw_start
+}
+
+pub fn Blend.raw_start_of_real(f: Blend, real_start: u64) -> Option<u64> {
+    .Some(real_start)
+}
+
+pub fn Blend.global_raw(f: Blend, old: u64) -> Option<Block> {
+    bc_global_raw_parts(f.layout, old)
+}
+
+pub fn Blend.local_data_raw(f: Blend, from_raw: u64, old: u64) -> Option<Block> {
+    BlockLayout.local_data(f.layout, from_raw, old)
+}
+
+pub fn Blend.block_raw(f: Blend, old: u64) -> Option<Block> {
+    bc_block_raw_parts(f.layout, old)
+}
+
+pub fn Blend.resolve_raw(f: Blend, from_raw: u64, old: u64) -> Option<Block> {
+    bc_resolve_raw_parts(f.layout, f.dna, from_raw, old)
+}
+
+pub fn Blend.payload_by_raw_start(f: Blend, raw_start: u64, len: u64) -> [u8] from { f } {
+    let .Some(end) = bl_checked_add(raw_start, len) else {
+        return []
+    }
+    if raw_start > f.bytes.len() || end > f.bytes.len() {
+        return []
+    }
+    f.bytes[raw_start..end]
+}
+
+pub fn Blend.payload_raw(f: Blend, b: Block) -> [u8] from { f } {
+    Blend.payload_by_raw_start(f, b.start, b.len)
+}
+
+pub fn Blend.payload(f: Blend, b: Block) -> [u8] from { f } {
+    Blend.payload_raw(f, b)
+}
+
+pub fn Blend.block_meta(f: Blend, old: u64) -> Option<BlockMeta> {
+    if Blend.block_raw(f, old) is .Some(b) {
+        return .Some(BlockMeta.from_block(b))
+    }
+    .None
+}
+
+pub fn Blend.id_block_meta(f: Blend, old: u64) -> Option<BlockMeta> {
+    if Blend.global_raw(f, old) is .Some(b) {
+        return .Some(BlockMeta.from_block(b))
+    }
+    .None
+}
+
+pub fn Blend.id_payload(f: Blend, old: u64) -> Option<[u8]> from { f } {
+    if Blend.global_raw(f, old) is .Some(b) {
+        return .Some(Blend.payload_raw(f, b))
+    }
+    .None
+}
+
+pub fn Blend.local_block_meta(f: Blend, owner: u64, old: u64) -> Option<BlockMeta> {
+    if f.layout.index.lookup(owner) is .Some(idx) {
+        if idx < f.layout.blocks.len() {
+            if BlockLayout.local_data(f.layout, f.layout.blocks[idx].start, old) is .Some(b) {
+                return .Some(BlockMeta.from_block(b))
+            }
+        }
+    }
+    .None
+}
+
+pub fn Blend.local_payload(f: Blend, owner: u64, old: u64) -> Option<[u8]> from { f } {
+    if f.layout.index.lookup(owner) is .Some(idx) {
+        if idx < f.layout.blocks.len() {
+            if BlockLayout.local_data(f.layout, f.layout.blocks[idx].start, old) is .Some(b) {
+                return .Some(Blend.payload_raw(f, b))
+            }
+        }
+    }
+    .None
+}
+
+pub fn Blend.owned_data_olds(f: Blend, owner: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if f.layout.index.lookup(owner) is .Some(idx) {
+        let i = idx + 1u64
+        while i < f.layout.blocks.len() {
+            let b = f.layout.blocks[i]
+            if !bl_code_eq(b.code, 'D', 'A', 'T', 'A') {
+                break
+            }
+            if b.old != 0u64 {
+                out.push(b.old)
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn Blend.data(f: Blend, old: u64) -> Option<[u8]> from { f } {
+    if Blend.block_raw(f, old) is .Some(b) {
+        return .Some(Blend.payload_raw(f, b))
+    }
+    .None
+}
+
+pub fn Blend.get(f: Blend, old: u64) -> Option<Value> from { f } {
+    if Blend.block_raw(f, old) is .Some(b) {
+        return Value.from_raw(f, b, 0u64)
+    }
+    .None
+}
+
+pub fn Blend.find_old(f: Blend, old: u64) -> Option<Value> from { f } {
+    Blend.get(f, old)
+}
+
+priv fn bc_code_key_for(code: str) -> Option<[u8; 4]> {
+    let len = code.len()
+    if len == 0u64 || len > 4u64 {
+        return .None
+    }
+    let key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let ki = 0u64
+    while ki < len {
+        key[ki] = code.byte(ki)
+        ki = ki + 1u64
+    }
+    .Some(key)
+}
+
+priv fn bc_code_eq_key(a: [u8; 4], key: [u8; 4]) -> bool {
+    a[0] == key[0] && a[1] == key[1] && a[2] == key[2] && a[3] == key[3]
+}
+
+pub fn Blend.id_olds(f: Blend, code: str) -> Vec<u64> {
+    let list = Vec.new<u64>()
+    let .Some(key) = bc_code_key_for(code) else {
+        return list
+    }
+    let bi = 0u64
+    while bi < f.layout.blocks.len() {
+        let block = f.layout.blocks[bi]
+        if bc_code_eq_key(block.code, key) {
+            list.push(block.old)
+        }
+        bi = bi + 1u64
+    }
+    list
+}
+
+pub fn Blend.ids(f: Blend, code: str) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    let olds = Blend.id_olds(f, code)
+    let i = 0u64
+    while i < olds.len() {
+        if Blend.get(f, olds[i]) is .Some(v) {
+            out.push(v)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Blend.blocks_of_code(f: Blend, code: str) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    let .Some(key) = bc_code_key_for(code) else {
+        return out
+    }
+    let blocks = Blend.raw_blocks_vec(f)
+    let bi = 0u64
+    while bi < blocks.len() {
+        if bc_code_eq_key(blocks[bi].code, key) {
+            if Value.from_raw(f, blocks[bi], 0u64) is .Some(v) {
+                out.push(v)
+            }
+        }
+        bi = bi + 1u64
+    }
+    return out
+}
+
+pub fn Blend.by_code(f: Blend, code: str) -> Vec<Value> from { f } {
+    Blend.blocks_of_code(f, code)
+}
+
+pub fn Blend.blocks_of_type(f: Blend, ty: str) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    let blocks = Blend.raw_blocks_vec(f)
+    let bi = 0u64
+    while bi < blocks.len() {
+        if blocks[bi].sdna != 0u64 {
+            if f.dna.structure(blocks[bi].sdna) is .Some(st) {
+                if st.name == ty {
+                    if Value.from_raw(f, blocks[bi], 0u64) is .Some(v) {
+                        out.push(v)
+                    }
+                }
+            }
+        }
+        bi = bi + 1u64
+    }
+    return out
+}
+
+pub fn Blend.by_type(f: Blend, ty: str) -> Vec<Value> from { f } {
+    Blend.blocks_of_type(f, ty)
+}
+
+priv fn bc_value_has_name(v: Value, name: str) -> bool {
+    if v.id_name() == name {
+        return true
+    }
+    if v.string("name") == name {
+        return true
+    }
+    false
+}
+
+pub fn Blend.find(f: Blend, ty: str, name: str) -> Option<Value> from { f } {
+    let tlen = ty.len()
+    if tlen > 0u64 && tlen <= 4u64 {
+        let vals = Blend.blocks_of_code(f, ty)
+        let i = 0u64
+        while i < vals.len() {
+            if bc_value_has_name(vals[i], name) {
+                return .Some(vals[i])
+            }
+            i = i + 1u64
+        }
+    }
+    let typed = Blend.blocks_of_type(f, ty)
+    let j = 0u64
+    while j < typed.len() {
+        if bc_value_has_name(typed[j], name) {
+            return .Some(typed[j])
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+pub fn Blend.objects(f: Blend) -> Vec<Value> from { f } {
+    Blend.ids(f, "OB")
+}
+
+pub fn Blend.scenes(f: Blend) -> Vec<Value> from { f } {
+    Blend.ids(f, "SC")
+}
+
+pub fn Blend.endian(f: Blend) -> Endian {
+    f.header.endian
+}
+
+pub fn Blend.version(f: Blend) -> u16 {
+    f.header.version
+}
+
+pub fn Blend.pointer_size(f: Blend) -> u64 {
+    f.header.pointer_size
+}
+
+pub fn Blend.array(f: Blend, old: u64) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    if Blend.block_raw(f, old) is .Some(b) {
+        if b.sdna != 0u64 {
+            let i = 0u64
+            while i < b.count {
+                if Value.from_raw(f, b, i) is .Some(v) {
+                    out.push(v)
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn Blend.serialized_len(f: Blend) -> u64 {
+    f.bytes.len()
+}
+
+// Convenience forwarding so callers can keep the owned result of Blend.parse/Blend.open.
+pub fn BlendOwned.blocks(b: BlendOwned) -> Vec<Block> {
+    b.layout.blocks.clone()
+}
+
+pub fn BlendOwned.blocks_vec(b: BlendOwned) -> Vec<Block> {
+    b.layout.blocks.clone()
+}
+
+pub fn BlendOwned.endian(b: BlendOwned) -> Endian {
+    b.header.endian
+}
+
+pub fn BlendOwned.version(b: BlendOwned) -> u16 {
+    b.header.version
+}
+
+pub fn BlendOwned.pointer_size(b: BlendOwned) -> u64 {
+    b.header.pointer_size
+}
+
+/// Stable identity token for this file instance.
+pub fn Blend.source_id(f: Blend) -> u64 {
+    f.source_id
+}
+
+/// Return this view tagged with an explicit source identity token.
+pub fn Blend.with_source_id(f: Blend, id: u64) -> Blend {
+    Blend {
+        header: f.header
+        bytes: f.bytes
+        layout: f.layout
+        dna: f.dna
+        overlay: f.overlay
+        evaluation: f.evaluation
+        has_root_bound: f.has_root_bound
+        root_bound: f.root_bound
+        source_id: id
+    }
+}
+
+/// Stable identity token of the file backing this value.
+pub fn Value.source_id(v: Value) -> u64 {
+    v.file.source_id
+}
+
+/// Clone an owned blend under a fresh, distinct source identity token.
+pub fn BlendOwned.clone_distinct(b: BlendOwned) -> BlendOwned {
+    let out = b.clone()
+    out.source_id = std.sync.next_unique_id()
+    out
+}
+

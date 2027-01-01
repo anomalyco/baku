@@ -1,0 +1,377 @@
+namespace ba_shape.levelset
+
+// Marching Tetrahedra isosurface extraction on a uniform grid. Each grid cell
+// is split into six Kuhn tetrahedra sharing the main cell diagonal; every cell
+// uses the same decomposition, so shared faces carry matching diagonals and
+// edge crossings deduplicate by ordered grid sample index pairs. Samples
+// strictly above level are inside, and boundary samples are clamped to the
+// outside side so the extracted surface always closes inside the sampling box.
+
+priv const ls_T_MIN: f64 = 0.000001
+priv const ls_T_MAX: f64 = 0.999999
+priv const ls_EXACT_INT_LIMIT: f64 = 9007199254740992.0
+
+@derive(Eq, Show)
+pub struct LevelSetError {
+    pub message: str
+}
+
+pub struct LevelSetMesh {
+    pub positions: Vec<[f64; 3]>
+    pub triangles: Vec<[u32; 3]>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LsEdgeKey {
+    pub lo: u64
+    pub hi: u64
+}
+
+priv struct LsBuilder {
+    pub positions: Vec<[f64; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub verts: Map<LsEdgeKey, u32>
+    pub origin: [f64; 3]
+    pub spacing: [f64; 3]
+    pub nx: u64
+    pub ny: u64
+    pub level: f64
+}
+
+priv fn ls_sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn ls_add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn ls_scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn ls_cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn ls_dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn ls_pick4(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], slot: u64) -> [f64; 3] {
+    if slot == 0u64 {
+        a
+    } else if slot == 1u64 {
+        b
+    } else if slot == 2u64 {
+        c
+    } else {
+        d
+    }
+}
+
+priv fn ls_avg3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    ls_scale3(ls_add3(ls_add3(a, b), c), 1.0 / 3.0)
+}
+
+priv fn ls_mid3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    ls_scale3(ls_add3(a, b), 0.5)
+}
+
+priv fn ls_axis_samples(span: f64, edge_length: f64) -> u64 fails { LevelSetError } {
+    let q = std.f64.floor(span / edge_length)
+    if !std.f64.is_finite(q) || q < 0.0 || q > ls_EXACT_INT_LIMIT {
+        fail LevelSetError { message: "level set grid dimension overflows" }
+    }
+    if q < 1.0 {
+        return 2u64
+    }
+    if q == 1.0 && span > edge_length {
+        return 3u64
+    }
+    q.to_u64() + 1u64
+}
+
+priv fn LsBuilder.ls_id_pos(b: LsBuilder, id: u64) -> [f64; 3] {
+    let x = id % b.nx
+    let q = id / b.nx
+    let y = q % b.ny
+    let z = q / b.ny
+    [
+        b.origin[0] + x.to_f64() * b.spacing[0],
+        b.origin[1] + y.to_f64() * b.spacing[1],
+        b.origin[2] + z.to_f64() * b.spacing[2],
+    ]
+}
+
+priv fn LsBuilder.ls_edge_vertex(
+    mut b: LsBuilder,
+    id_a: u64,
+    id_b: u64,
+    val_a: f64,
+    val_b: f64,
+) -> u32 fails { LevelSetError } {
+    let a_first = id_a < id_b
+    let lo = if a_first { id_a } else { id_b }
+    let hi = if a_first { id_b } else { id_a }
+    let vlo = if a_first { val_a } else { val_b }
+    let vhi = if a_first { val_b } else { val_a }
+    let key = LsEdgeKey { lo: lo, hi: hi }
+    if b.verts.lookup(key) is .Some(idx) {
+        return idx
+    }
+    if b.positions.len() >= std.u32.MAX.to_u64() {
+        fail LevelSetError { message: "level set mesh exceeds u32 vertex index range" }
+    }
+    let plo = b.ls_id_pos(lo)
+    let phi = b.ls_id_pos(hi)
+    let denom = vhi - vlo
+    let safe_den = denom != 0.0 && std.f64.is_finite(denom)
+    let r = if safe_den { (b.level - vlo) / denom } else { 0.5 }
+    let t0 = if std.f64.is_finite(r) { r } else { 0.5 }
+    let t = if t0 < ls_T_MIN {
+        ls_T_MIN
+    } else if t0 > ls_T_MAX {
+        ls_T_MAX
+    } else {
+        t0
+    }
+    let p = [
+        plo[0] + (phi[0] - plo[0]) * t,
+        plo[1] + (phi[1] - plo[1]) * t,
+        plo[2] + (phi[2] - plo[2]) * t,
+    ]
+    if !std.f64.is_finite(p[0]) || !std.f64.is_finite(p[1]) || !std.f64.is_finite(p[2]) {
+        fail LevelSetError { message: "level set surface position is not finite" }
+    }
+    let idx = b.positions.len().to_u32()
+    b.positions.push(p)
+    b.verts.insert(key, idx)
+    idx
+}
+
+priv fn LsBuilder.ls_emit(mut b: LsBuilder, va: u32, vb: u32, vc: u32, dir: [f64; 3]) {
+    if va == vb || vb == vc || va == vc {
+        return
+    }
+    let pa = b.positions[va.to_u64()]
+    let pb = b.positions[vb.to_u64()]
+    let pc = b.positions[vc.to_u64()]
+    let n = ls_cross3(ls_sub3(pb, pa), ls_sub3(pc, pa))
+    if ls_dot3(n, dir) < 0.0 {
+        b.triangles.push([va, vc, vb])
+    } else {
+        b.triangles.push([va, vb, vc])
+    }
+}
+
+priv fn LsBuilder.ls_add_tet(
+    mut b: LsBuilder,
+    tid: [u64; 4],
+    tval: [f64; 4],
+) fails { LevelSetError } {
+    let in0 = tval[0] > b.level
+    let in1 = tval[1] > b.level
+    let in2 = tval[2] > b.level
+    let in3 = tval[3] > b.level
+    let nin = (if in0 { 1u64 } else { 0u64 })
+        + (if in1 { 1u64 } else { 0u64 })
+        + (if in2 { 1u64 } else { 0u64 })
+        + (if in3 { 1u64 } else { 0u64 })
+    if nin == 0u64 || nin == 4u64 {
+        return
+    }
+    let ins: [u64; 4] = [0u64; 4]
+    let outs: [u64; 4] = [0u64; 4]
+    let ci: u64 = 0u64
+    let co: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        if tval[k] > b.level {
+            ins[ci] = k
+            ci = ci + 1u64
+        } else {
+            outs[co] = k
+            co = co + 1u64
+        }
+        k = k + 1u64
+    }
+    let p0 = b.ls_id_pos(tid[0])
+    let p1 = b.ls_id_pos(tid[1])
+    let p2 = b.ls_id_pos(tid[2])
+    let p3 = b.ls_id_pos(tid[3])
+    if nin == 1u64 {
+        let ii = ins[0]
+        let oa = outs[0]
+        let ob = outs[1]
+        let oc = outs[2]
+        let dir = ls_sub3(
+            ls_avg3(
+                ls_pick4(p0, p1, p2, p3, oa),
+                ls_pick4(p0, p1, p2, p3, ob),
+                ls_pick4(p0, p1, p2, p3, oc),
+            ),
+            ls_pick4(p0, p1, p2, p3, ii),
+        )
+        let ea = b.ls_edge_vertex(tid[ii], tid[oa], tval[ii], tval[oa])?
+        let eb = b.ls_edge_vertex(tid[ii], tid[ob], tval[ii], tval[ob])?
+        let ec = b.ls_edge_vertex(tid[ii], tid[oc], tval[ii], tval[oc])?
+        b.ls_emit(ea, eb, ec, dir)
+    } else if nin == 3u64 {
+        let oo = outs[0]
+        let ia = ins[0]
+        let ib = ins[1]
+        let ic = ins[2]
+        let dir = ls_sub3(
+            ls_pick4(p0, p1, p2, p3, oo),
+            ls_avg3(
+                ls_pick4(p0, p1, p2, p3, ia),
+                ls_pick4(p0, p1, p2, p3, ib),
+                ls_pick4(p0, p1, p2, p3, ic),
+            ),
+        )
+        let ea = b.ls_edge_vertex(tid[oo], tid[ia], tval[oo], tval[ia])?
+        let eb = b.ls_edge_vertex(tid[oo], tid[ib], tval[oo], tval[ib])?
+        let ec = b.ls_edge_vertex(tid[oo], tid[ic], tval[oo], tval[ic])?
+        b.ls_emit(ea, eb, ec, dir)
+    } else {
+        let ia = ins[0]
+        let ib = ins[1]
+        let oc = outs[0]
+        let od = outs[1]
+        let dir = ls_sub3(
+            ls_mid3(
+                ls_pick4(p0, p1, p2, p3, oc),
+                ls_pick4(p0, p1, p2, p3, od),
+            ),
+            ls_mid3(
+                ls_pick4(p0, p1, p2, p3, ia),
+                ls_pick4(p0, p1, p2, p3, ib),
+            ),
+        )
+        let eac = b.ls_edge_vertex(tid[ia], tid[oc], tval[ia], tval[oc])?
+        let ead = b.ls_edge_vertex(tid[ia], tid[od], tval[ia], tval[od])?
+        let ebd = b.ls_edge_vertex(tid[ib], tid[od], tval[ib], tval[od])?
+        let ebc = b.ls_edge_vertex(tid[ib], tid[oc], tval[ib], tval[oc])?
+        b.ls_emit(eac, ead, ebd, dir)
+        b.ls_emit(eac, ebd, ebc, dir)
+    }
+}
+
+pub fn extract_level_set(
+    min_pt: [f64; 3],
+    max_pt: [f64; 3],
+    edge_length: f64,
+    level: f64,
+    eval: ([f64; 3]) -> f64,
+) -> LevelSetMesh fails { LevelSetError } {
+    if !std.f64.is_finite(edge_length) || edge_length <= 0.0 {
+        fail LevelSetError { message: "level set edge_length must be finite and positive" }
+    }
+    if !std.f64.is_finite(level) {
+        fail LevelSetError { message: "level set level must be finite" }
+    }
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        if !std.f64.is_finite(min_pt[axis]) || !std.f64.is_finite(max_pt[axis]) {
+            fail LevelSetError { message: "level set bounds must be finite" }
+        }
+        if !(max_pt[axis] > min_pt[axis]) {
+            fail LevelSetError { message: "level set bounds max must be greater than min on every axis" }
+        }
+        axis = axis + 1u64
+    }
+    let dx = max_pt[0] - min_pt[0]
+    let dy = max_pt[1] - min_pt[1]
+    let dz = max_pt[2] - min_pt[2]
+    let nx = ls_axis_samples(dx, edge_length)?
+    let ny = ls_axis_samples(dy, edge_length)?
+    let nz = ls_axis_samples(dz, edge_length)?
+    if nx > std.u64.MAX / ny {
+        fail LevelSetError { message: "level set grid sample count overflows" }
+    }
+    let nxy = nx * ny
+    if nxy > std.u64.MAX / nz {
+        fail LevelSetError { message: "level set grid sample count overflows" }
+    }
+    let total = nxy * nz
+    let byte_count = total.checked_mul(8u64) ?? fail LevelSetError { message: "level set grid sample count overflows" }
+    if byte_count > std.i64.MAX.to_u64() {
+        fail LevelSetError { message: "level set grid sample buffer exceeds addressable memory" }
+    }
+    let sx = dx / (nx - 1u64).to_f64()
+    let sy = dy / (ny - 1u64).to_f64()
+    let sz = dz / (nz - 1u64).to_f64()
+    if !std.f64.is_finite(sx) || !(sx > 0.0)
+        || !std.f64.is_finite(sy) || !(sy > 0.0)
+        || !std.f64.is_finite(sz) || !(sz > 0.0)
+    {
+        fail LevelSetError { message: "level set grid spacing is not finite" }
+    }
+    let values = Vec.filled<f64>(total, 0.0)
+    for z in 0u64..nz {
+        let pz = min_pt[2] + z.to_f64() * sz
+        let z_edge = z == 0u64 || z + 1u64 == nz
+        for y in 0u64..ny {
+            let py = min_pt[1] + y.to_f64() * sy
+            let yz_edge = z_edge || y == 0u64 || y + 1u64 == ny
+            for x in 0u64..nx {
+                let px = min_pt[0] + x.to_f64() * sx
+                let raw = eval([px, py, pz])
+                if !std.f64.is_finite(raw) {
+                    fail LevelSetError { message: "level set field returned a non-finite value" }
+                }
+                let is_boundary = yz_edge || x == 0u64 || x + 1u64 == nx
+                let v = if is_boundary && raw > level { level } else { raw }
+                let id = (z * ny + y) * nx + x
+                values[id] = v
+            }
+        }
+    }
+    let b = LsBuilder {
+        positions: Vec.new<[f64; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        verts: Map.new<LsEdgeKey, u32>(),
+        origin: [min_pt[0], min_pt[1], min_pt[2]],
+        spacing: [sx, sy, sz],
+        nx: nx,
+        ny: ny,
+        level: level,
+    }
+    for z in 0u64..nz - 1u64 {
+        for y in 0u64..ny - 1u64 {
+            for x in 0u64..nx - 1u64 {
+                let c0 = (z * ny + y) * nx + x
+                let c1 = c0 + 1u64
+                let c2 = c0 + nx
+                let c3 = c2 + 1u64
+                let c4 = c0 + nxy
+                let c5 = c4 + 1u64
+                let c6 = c4 + nx
+                let c7 = c6 + 1u64
+                let v0 = values[c0]
+                let v1 = values[c1]
+                let v2 = values[c2]
+                let v3 = values[c3]
+                let v4 = values[c4]
+                let v5 = values[c5]
+                let v6 = values[c6]
+                let v7 = values[c7]
+                b.ls_add_tet([c0, c1, c3, c7], [v0, v1, v3, v7])?
+                b.ls_add_tet([c0, c1, c5, c7], [v0, v1, v5, v7])?
+                b.ls_add_tet([c0, c2, c3, c7], [v0, v2, v3, v7])?
+                b.ls_add_tet([c0, c2, c6, c7], [v0, v2, v6, v7])?
+                b.ls_add_tet([c0, c4, c5, c7], [v0, v4, v5, v7])?
+                b.ls_add_tet([c0, c4, c6, c7], [v0, v4, v6, v7])?
+            }
+        }
+    }
+    LevelSetMesh {
+        positions: move b.positions,
+        triangles: move b.triangles,
+    }
+}

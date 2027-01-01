@@ -1,0 +1,625 @@
+// Split each incident face fan at the selected creases. An inset vertex
+// belongs to a whole fan (including coplanar triangulation edges). Pairs
+// of fans span a round strip, with one shared arc at each endpoint.
+namespace ba_shape.edges
+
+priv const eg_FRAC_PI_2: f64 = 1.5707963267948966f64
+
+@derive(Copy, Eq, Hash)
+priv struct EgEdgeKey {
+    priv x: u64 = 0u64
+    priv y: u64 = 0u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EgLkKey {
+    priv a: u32 = 0u32
+    priv b: u32 = 0u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EgArcKey {
+    priv a: u32 = 0u32
+    priv b: u32 = 0u32
+    priv k: u64 = 0u64
+}
+
+priv struct EgPlanes {
+    priv a: math.DMat3
+    priv b: math.DVec3
+}
+
+priv fn eg_empty_planes() -> EgPlanes {
+    EgPlanes { a: math.DMat3.ZERO, b: math.DVec3.ZERO }
+}
+
+priv fn eg_f32_str(x: f32) -> str {
+    let out: str = ""
+    out.push_f32_shortest(x)
+    out
+}
+
+priv fn eg_dmat3_add(a: math.DMat3, b: math.DMat3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.add(a.x_axis, b.x_axis),
+        math.DVec3.add(a.y_axis, b.y_axis),
+        math.DVec3.add(a.z_axis, b.z_axis),
+    )
+}
+
+priv fn eg_dmat3_inv(m: math.DMat3) -> math.DMat3 {
+    let tmp0 = math.DVec3.cross(m.y_axis, m.z_axis)
+    let tmp1 = math.DVec3.cross(m.z_axis, m.x_axis)
+    let tmp2 = math.DVec3.cross(m.x_axis, m.y_axis)
+    let det = math.DVec3.dot(m.z_axis, tmp2)
+    let inv_det = 1.0f64 / det
+    math.DMat3.transpose(math.DMat3.from_cols(
+        math.DVec3.scale(tmp0, inv_det),
+        math.DVec3.scale(tmp1, inv_det),
+        math.DVec3.scale(tmp2, inv_det),
+    ))
+}
+
+priv fn eg_offset(a: math.DMat3, b: math.DVec3) -> math.DVec3 {
+    let eps = 1e-8f64
+    let m = eg_dmat3_add(a, math.DMat3.from_diagonal(math.DVec3.new(eps, eps, eps)))
+    math.DMat3.mul_vec3(eg_dmat3_inv(m), b)
+}
+
+priv fn eg_accum(mut planes: EgPlanes, n: math.DVec3) {
+    let outer = math.DMat3.from_cols(
+        math.DVec3.scale(n, n.x),
+        math.DVec3.scale(n, n.y),
+        math.DVec3.scale(n, n.z),
+    )
+    planes.a = eg_dmat3_add(planes.a, outer)
+    planes.b = math.DVec3.add(planes.b, n)
+}
+
+priv fn eg_root(mut parent: Vec<u64>, i0: u64) -> u64 {
+    let i = i0
+    while i != parent[i] {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+priv fn eg_next(i: u64) -> u64 {
+    i / 3u64 * 3u64 + (i + 1u64) % 3u64
+}
+
+priv fn eg_positive(g: ba_shape.Geometry, t: [u32; 3], n: math.DVec3) -> bool {
+    let a = ba_shape.dv3_from_v3(ba_shape.v3_from_arr(g.positions[t[0].to_u64()]))
+    let b = ba_shape.dv3_from_v3(ba_shape.v3_from_arr(g.positions[t[1].to_u64()]))
+    let c = ba_shape.dv3_from_v3(ba_shape.v3_from_arr(g.positions[t[2].to_u64()]))
+    let cross = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+    math.DVec3.dot(cross, n) > 0.0f64
+}
+
+priv fn eg_format_fixed(x: f64, decimals: i32) -> str {
+    let formatted = std.text.fmt_f64_fixed(x, decimals.to_u64())
+    if std.text.contains(formatted, ".") {
+        let end = formatted.len()
+        while end > 0u64 && formatted.byte(end - 1u64) == 48u8 {
+            end -= 1u64
+        }
+        if end > 0u64 && formatted.byte(end - 1u64) == 46u8 {
+            end -= 1u64
+        }
+        if end == 0u64 {
+            "0"
+        } else {
+            formatted[0u64..end].clone()
+        }
+    } else {
+        formatted
+    }
+}
+
+/// Format a positive width strictly below limit (4 significant digits,
+/// truncated down) so callers can paste the reported value directly.
+pub fn format_strictly_below(limit: f64) -> str {
+    if !(std.f64.is_finite(limit) && limit > 0.0f64) {
+        return "0"
+    }
+    let exp = std.f64.floor(std.f64.log10(limit)).to_i32()
+    let scale = std.f64.pow(10.0f64, (3i32 - exp).to_f64())
+    let floored = std.f64.floor(limit * scale) / scale
+    if floored >= limit || floored.to_f32() >= limit.to_f32() {
+        let adjusted = std.f64.max(std.f64.floor(limit * scale) - 1.0f64, 0.0f64)
+        floored = adjusted / scale
+    }
+    let dec_raw = 3i32 - exp
+    let decimals = if dec_raw < 0i32 {
+        0i32
+    } else if dec_raw > 8i32 {
+        8i32
+    } else {
+        dec_raw
+    }
+    eg_format_fixed(floored, decimals)
+}
+
+priv fn eg_before_fix(msg: str) -> str {
+    let parts = std.text.split(msg, " | fix: ")
+    if parts.len() > 0u64 {
+        parts[0].clone()
+    } else {
+        msg.clone()
+    }
+}
+
+priv fn eg_probe(
+    base_and_dir: [(math.DVec3, math.DVec3)],
+    indices: [[u32; 3]],
+    normals: [math.DVec3],
+    w: f64,
+) -> bool {
+    let positions = Vec.with_capacity<[f32; 3]>(base_and_dir.len())
+    for i in 0u64..base_and_dir.len() {
+        let p = base_and_dir[i].0
+        let d = base_and_dir[i].1
+        let q = math.DVec3.add(p, math.DVec3.scale(d, w))
+        positions.push(ba_shape.v3_to_arr(ba_shape.dv3_to_v3(q)))
+    }
+    let tri = Vec.with_capacity<[u32; 3]>(indices.len())
+    for i in 0u64..indices.len() {
+        tri.push(indices[i])
+    }
+    let cand = ba_shape.Geometry { positions: positions, indices: tri }
+    let res = try retessellate(mut cand, normals)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Compute the largest bevel width in [0, requested) (formatted strictly
+/// rounded down so re-running with the printed value succeeds) for which
+/// retessellate keeps every inset face positively oriented.
+priv fn eg_max_safe_bevel_width(
+    base_and_dir: [(math.DVec3, math.DVec3)],
+    indices: [[u32; 3]],
+    normals: [math.DVec3],
+    requested: f64,
+) -> str {
+    if !(std.f64.is_finite(requested) && requested > 0.0f64) {
+        return "0"
+    }
+    let lo = 0.0f64
+    let hi = requested
+    let it = 0u64
+    while it < 24u64 {
+        let mid = 0.5f64 * (lo + hi)
+        if eg_probe(base_and_dir, indices, normals, mid) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        it += 1u64
+    }
+    if lo <= 0.0f64 {
+        return "0"
+    }
+    let exp = std.f64.floor(std.f64.log10(lo)).to_i32()
+    let scale = std.f64.pow(10.0f64, (3i32 - exp).to_f64())
+    let floored = std.f64.floor(lo * scale) / scale
+    while floored > 0.0f64 && !eg_probe(base_and_dir, indices, normals, floored.to_f32().to_f64()) {
+        floored = std.f64.max(floored * scale - 1.0f64, 0.0f64) / scale
+    }
+    let dec_raw = 3i32 - exp
+    let decimals = if dec_raw < 0i32 {
+        0i32
+    } else if dec_raw > 8i32 {
+        8i32
+    } else {
+        dec_raw
+    }
+    eg_format_fixed(floored, decimals)
+}
+
+/// Flip only coplanar internal diagonals; never change a boundary edge.
+pub fn retessellate(mut g: ba_shape.Geometry, normals: [math.DVec3]) fails { ba_shape.ShapeError } {
+    let bad = Vec.with_capacity<u64>(g.indices.len())
+    for i in 0u64..g.indices.len() {
+        if !eg_positive(g, g.indices[i], normals[i]) {
+            bad.push(i)
+        }
+    }
+    if bad.is_empty() {
+        return
+    }
+    let links: std.Map<EgLkKey, u64> = std.Map.new<EgLkKey, u64>()
+    let li = 0u64
+    while li < g.indices.len() {
+        let t = g.indices[li]
+        links.insert(EgLkKey { a: t[0], b: t[1] }, li)
+        links.insert(EgLkKey { a: t[1], b: t[2] }, li)
+        links.insert(EgLkKey { a: t[2], b: t[0] }, li)
+        li += 1u64
+    }
+    while !bad.is_empty() {
+        let before = bad.len()
+        let next_bad = Vec.with_capacity<u64>(bad.len())
+        for bi in 0u64..bad.len() {
+            let i = bad[bi]
+            let face = g.indices[i]
+            if eg_positive(g, face, normals[i]) {
+                continue
+            }
+            let fixed = false
+            let k = 0u64
+            while k < 3u64 {
+                let a = face[k]
+                let b = face[(k + 1u64) % 3u64]
+                let c = face[(k + 2u64) % 3u64]
+                let j_opt = links.lookup(EgLkKey { a: b, b: a })
+                if j_opt is .Some(j) {
+                    if !(math.DVec3.dot(normals[i], normals[j]) < 1.0f64 - 1e-8f64) {
+                        let other = g.indices[j]
+                        let d_opt: Option<u32> = .None
+                        for oi in 0u64..3u64 {
+                            let ov = other[oi]
+                            if d_opt is .None && ov != a && ov != b {
+                                d_opt = .Some(ov)
+                            }
+                        }
+                        if d_opt is .Some(d) {
+                            let x = [c, a, d]
+                            let y = [d, b, c]
+                            if !links.contains(EgLkKey { a: c, b: d })
+                                && !links.contains(EgLkKey { a: d, b: c })
+                                && eg_positive(g, x, normals[i])
+                                && eg_positive(g, y, normals[j])
+                            {
+                                let _ = links.remove(EgLkKey { a: a, b: b })
+                                let _ = links.remove(EgLkKey { a: b, b: a })
+                                g.indices[i] = x
+                                g.indices[j] = y
+                                links.insert(EgLkKey { a: x[0], b: x[1] }, i)
+                                links.insert(EgLkKey { a: x[1], b: x[2] }, i)
+                                links.insert(EgLkKey { a: x[2], b: x[0] }, i)
+                                links.insert(EgLkKey { a: y[0], b: y[1] }, j)
+                                links.insert(EgLkKey { a: y[1], b: y[2] }, j)
+                                links.insert(EgLkKey { a: y[2], b: y[0] }, j)
+                                fixed = true
+                                k = 3u64
+                            }
+                        }
+                    }
+                }
+                k += 1u64
+            }
+            if !fixed {
+                next_bad.push(i)
+            }
+        }
+        bad = next_bad
+        if !(bad.len() < before) {
+            fail ba_shape.err("the bevel is so wide that it crosses a neighbouring edge | fix: use a smaller width")
+        }
+    }
+}
+
+pub fn apply(g: ba_shape.Geometry, mask: str, width: f32, segs: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    for fi in 0u64..g.indices.len() {
+        let f = g.indices[fi]
+        if !(f[0].to_u64() < g.positions.len()
+            && f[1].to_u64() < g.positions.len()
+            && f[2].to_u64() < g.positions.len())
+        {
+            fail ba_shape.err("the mesh has a triangle index out of range")
+        }
+    }
+    if mask == "vertical" {
+        let vert = ba_shape.extrude.vertical(g, width, segs)?
+        return vert
+    }
+    let w = width.to_f64()
+    let (lo, hi) = ba_shape.bounds(g)
+    let mid = math.Vec3.scale(math.Vec3.add(hi, lo), 0.5f32)
+    let center = ba_shape.dv3_from_v3(mid)
+    let tol = 1e-6f64 * ba_shape.v3_max_elem(math.Vec3.sub(hi, lo)).to_f64()
+    let points = Vec.with_capacity<math.DVec3>(g.positions.len())
+    for i in 0u64..g.positions.len() {
+        points.push(ba_shape.dv3_from_v3(ba_shape.v3_from_arr(g.positions[i])))
+    }
+    let corners = Vec.with_capacity<u32>(g.indices.len() * 3u64)
+    for fi in 0u64..g.indices.len() {
+        let f = g.indices[fi]
+        corners.push(f[0])
+        corners.push(f[1])
+        corners.push(f[2])
+    }
+    let parent = Vec.with_capacity<u64>(corners.len())
+    for i in 0u64..corners.len() {
+        parent.push(i)
+    }
+    let adjacent: std.Map<EgEdgeKey, u64> = std.Map.new<EgEdgeKey, u64>()
+    let normals = Vec.with_capacity<math.DVec3>(g.indices.len())
+    for fi in 0u64..g.indices.len() {
+        let f = g.indices[fi]
+        let a = points[f[0].to_u64()]
+        let b = points[f[1].to_u64()]
+        let c = points[f[2].to_u64()]
+        let cross = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        let n = match math.DVec3.try_normalize(cross) {
+            .Some(v) => v,
+            .None => fail ba_shape.err("the mesh has faces with no area, so its edges cannot be rounded | fix: remove those faces first"),
+        }
+        normals.push(n)
+    }
+    // A curved wall can meet either end cap. Detect shallow turns across
+    // adjacent faces, independent of the order of cap and wall triangles.
+    let curved = Vec.filled<bool>(points.len(), false)
+    let pairs = Vec.with_capacity<(u64, u64)>(corners.len() / 2u64)
+    for i in 0u64..corners.len() {
+        let x = corners[i].to_u64()
+        let y = corners[eg_next(i)].to_u64()
+        let removed = adjacent.remove(EgEdgeKey { x: y, y: x })
+        if removed is .Some(j) {
+            let dot = math.DVec3.dot(normals[i / 3u64], normals[j / 3u64])
+            if dot >= 0.8660254f64 && dot < 0.99999999f64 {
+                curved[x] = true
+                curved[y] = true
+            }
+            pairs.push((i, j))
+        } else {
+            adjacent.insert(EgEdgeKey { x: x, y: y }, i)
+        }
+    }
+    let selected = Vec.with_capacity<(u64, u64)>(pairs.len())
+    for pi in 0u64..pairs.len() {
+        let i = pairs[pi].0
+        let j = pairs[pi].1
+        let x = corners[i].to_u64()
+        let y = corners[eg_next(i)].to_u64()
+        let a = points[x]
+        let b = points[y]
+        let diff = math.DVec3.sub(b, a)
+        let edge = math.DVec3.scale(diff, 1.0f64 / math.DVec3.length(diff))
+        let left = normals[i / 3u64]
+        let right = normals[j / 3u64]
+        let horizontal = std.f64.abs(edge.z) < 1e-5f64
+        let sharp = math.DVec3.dot(left, right) < 0.8660254f64
+        let convex = math.DVec3.dot(math.DVec3.cross(left, right), edge) > 0.0f64
+        let radial = math.DVec3.sub(
+            math.DVec3.scale(math.DVec3.add(a, b), 0.5f64),
+            center,
+        )
+        let choose = false
+        if sharp {
+            if mask == "horizontal" {
+                choose = horizontal
+            } else if mask == "rim" {
+                choose = horizontal || curved[x] || curved[y]
+            } else if mask == "outer_rim" {
+                let sum = math.DVec3.add(left, right)
+                choose = horizontal && math.DVec2.dot(
+                    math.DVec3.truncate(sum),
+                    math.DVec3.truncate(radial),
+                ) > 0.0f64
+            } else if mask == "top_rim" {
+                choose = horizontal && a.z >= hi.z.to_f64() - tol
+            } else if mask == "bottom_rim" {
+                choose = horizontal && a.z <= lo.z.to_f64() + tol
+            } else if mask == "convex" {
+                choose = convex
+            } else {
+                choose = true
+            }
+        }
+        if choose {
+            if !convex {
+                fail ba_shape.err("the mesh has an inward crease that a bevel cannot round | fix: bevel each part before joining them with a boolean")
+            }
+            selected.push((i, j))
+        } else {
+            let ra = eg_root(mut parent, i)
+            let rb = eg_root(mut parent, eg_next(j))
+            parent[ra] = rb
+            let ra2 = eg_root(mut parent, eg_next(i))
+            let rb2 = eg_root(mut parent, j)
+            parent[ra2] = rb2
+        }
+    }
+    if !adjacent.is_empty() {
+        fail ba_shape.err("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
+    }
+    if selected.is_empty() {
+        fail ba_shape.err("the mesh has no sharp edges to bevel | fix: leave the bevel out, or bevel before smoothing")
+    }
+    let seg_verts = std.u64.checked_mul(segs, 2u64) ?? fail ba_shape.err("bevel vertex count overflow")
+    let seg_verts2 = std.u64.checked_add(seg_verts, 2u64) ?? fail ba_shape.err("bevel vertex count overflow")
+    let add_verts = std.u64.checked_mul(selected.len(), seg_verts2) ?? fail ba_shape.err("bevel vertex count overflow")
+    let new_verts = std.u64.checked_add(points.len(), add_verts) ?? fail ba_shape.err("bevel vertex count overflow")
+    let seg_tris = std.u64.checked_mul(segs, 4u64) ?? fail ba_shape.err("bevel triangle count overflow")
+    let add_tris = std.u64.checked_mul(selected.len(), seg_tris) ?? fail ba_shape.err("bevel triangle count overflow")
+    let new_tris = std.u64.checked_add(g.indices.len(), add_tris) ?? fail ba_shape.err("bevel triangle count overflow")
+    ba_shape.shape.check_size(new_verts, new_tris)?
+    let all = Vec.with_capacity<EgPlanes>(points.len())
+    for i in 0u64..points.len() {
+        all.push(eg_empty_planes())
+    }
+    let planes = Vec.with_capacity<EgPlanes>(corners.len())
+    for i in 0u64..corners.len() {
+        planes.push(eg_empty_planes())
+    }
+    let used = Vec.filled<bool>(corners.len(), false)
+    for i in 0u64..corners.len() {
+        let group = eg_root(mut parent, i)
+        parent[i] = group
+        let v = corners[i].to_u64()
+        eg_accum(mut all[v], normals[i / 3u64])
+        eg_accum(mut planes[group], normals[i / 3u64])
+        used[group] = true
+    }
+    let out = ba_shape.Geometry.new()
+    let ids = Vec.filled<u32>(corners.len(), 0u32)
+    let centers = Vec.with_capacity<math.DVec3>(points.len())
+    for i in 0u64..points.len() {
+        centers.push(math.DVec3.ZERO)
+    }
+    let base_and_dir = Vec.with_capacity<(math.DVec3, math.DVec3)>(corners.len())
+    for i in 0u64..corners.len() {
+        if !used[i] {
+            continue
+        }
+        let v = corners[i].to_u64()
+        let all_off = eg_offset(all[v].a, all[v].b)
+        let fan_off = eg_offset(planes[i].a, planes[i].b)
+        let dir = math.DVec3.sub(fan_off, all_off)
+        centers[v] = math.DVec3.sub(points[v], math.DVec3.scale(all_off, w))
+        let p = math.DVec3.add(points[v], math.DVec3.scale(dir, w))
+        ids[i] = out.positions.len().to_u32()
+        out.positions.push(ba_shape.v3_to_arr(ba_shape.dv3_to_v3(p)))
+        base_and_dir.push((points[v], dir))
+    }
+    for fi in 0u64..g.indices.len() {
+        let i0 = fi * 3u64
+        let tri = [
+            ids[parent[i0]],
+            ids[parent[i0 + 1u64]],
+            ids[parent[i0 + 2u64]],
+        ]
+        out.indices.push(tri)
+    }
+    let any_diff = false
+    for si in 0u64..selected.len() {
+        let i = selected[si].0
+        let j = selected[si].1
+        if ids[parent[i]] != ids[parent[eg_next(j)]]
+            || ids[parent[eg_next(i)]] != ids[parent[j]]
+        {
+            any_diff = true
+        }
+    }
+    if !any_diff {
+        fail ba_shape.err("edges meet at a corner this bevel cannot round | fix: bevel the simpler part before combining it with others")
+    }
+    let initial_indices = out.indices.clone()
+    let re_res = try retessellate(mut out, normals.view_of())
+    match re_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            let safe = eg_max_safe_bevel_width(
+                base_and_dir.view_of(),
+                initial_indices.view_of(),
+                normals.view_of(),
+                w,
+            )
+            let full = ba_shape.ShapeError.message(err)
+            let head = eg_before_fix(full)
+            let wstr = eg_f32_str(width)
+            fail ba_shape.err("$head (requested width $wstr, max safe width $safe) | fix: pass at most $safe")
+        }
+    }
+    let arcs: std.Map<EgArcKey, u32> = std.Map.new<EgArcKey, u32>()
+    let gap_used = Vec.filled<bool>(points.len(), false)
+    let gaps = Vec.with_capacity<Vec<(u32, u32)>>(points.len())
+    for i in 0u64..points.len() {
+        gaps.push(Vec.new<(u32, u32)>())
+    }
+    for si in 0u64..selected.len() {
+        let i = selected[si].0
+        let j = selected[si].1
+        let prev = [ids[parent[i]], ids[parent[eg_next(i)]]]
+        let k = 1u64
+        while k <= segs {
+            let curr: [u32; 2] = [0u32, 0u32]
+            let slot_edges = [[i, eg_next(j)], [eg_next(i), j]]
+            let slot = 0u64
+            while slot < 2u64 {
+                let ca = slot_edges[slot][0]
+                let cb = slot_edges[slot][1]
+                let v = corners[ca].to_u64()
+                let ai = ids[parent[ca]]
+                let bi = ids[parent[cb]]
+                let cval: u32 = 0u32
+                if k == segs || ai == bi {
+                    cval = bi
+                } else {
+                    let key = if ai < bi {
+                        EgArcKey { a: ai, b: bi, k: k }
+                    } else {
+                        EgArcKey { a: bi, b: ai, k: segs - k }
+                    }
+                    let existing = arcs.lookup(key)
+                    if existing is .Some(id) {
+                        cval = id
+                    } else {
+                        let angle = eg_FRAC_PI_2 * k.to_f64() / segs.to_f64()
+                        let sc = std.f64.sin_cos(angle)
+                        let s = sc.0
+                        let c = sc.1
+                        let pa_arr = out.positions[ai.to_u64()]
+                        let pa = math.DVec3.sub(
+                            ba_shape.dv3_from_v3(ba_shape.v3_from_arr(pa_arr)),
+                            centers[v],
+                        )
+                        let pb_arr = out.positions[bi.to_u64()]
+                        let pb = math.DVec3.sub(
+                            ba_shape.dv3_from_v3(ba_shape.v3_from_arr(pb_arr)),
+                            centers[v],
+                        )
+                        let q = math.DVec3.add(
+                            math.DVec3.add(centers[v], math.DVec3.scale(pa, c)),
+                            math.DVec3.scale(pb, s),
+                        )
+                        let nid = out.positions.len().to_u32()
+                        out.positions.push(ba_shape.v3_to_arr(ba_shape.dv3_to_v3(q)))
+                        arcs.insert(key, nid)
+                        cval = nid
+                    }
+                }
+                curr[slot] = cval
+                if ai != bi {
+                    let p = prev[slot]
+                    let q = curr[slot]
+                    let pair = if slot == 0u64 { (q, p) } else { (p, q) }
+                    gaps[v].push(pair)
+                    gap_used[v] = true
+                }
+                slot += 1u64
+            }
+            let pa = prev[0]
+            let pb = prev[1]
+            let pc = curr[0]
+            let pd = curr[1]
+            if pa != pc {
+                out.indices.push([pb, pa, pc])
+            }
+            if pb != pd {
+                out.indices.push([pb, pc, pd])
+            }
+            prev[0] = pc
+            prev[1] = pd
+            k += 1u64
+        }
+    }
+    for v in 0u64..points.len() {
+        if !gap_used[v] {
+            continue
+        }
+        let edges = gaps[v].view_of()
+        if edges.len() == 2u64 * segs {
+            continue
+        }
+        let sum = math.Vec3.ZERO
+        for ei in 0u64..edges.len() {
+            let pos = out.positions[edges[ei].0.to_u64()]
+            sum = math.Vec3.add(sum, ba_shape.v3_from_arr(pos))
+        }
+        let lenf = edges.len().to_f32()
+        let p = math.Vec3.new(sum.x / lenf, sum.y / lenf, sum.z / lenf)
+        let id = out.positions.len().to_u32()
+        out.positions.push(ba_shape.v3_to_arr(p))
+        for ei in 0u64..edges.len() {
+            let e = edges[ei]
+            out.indices.push([id, e.0, e.1])
+        }
+    }
+    let solid = ba_shape.shape.require_solid(out, "reduce width or select another edge mask")?
+    solid
+}

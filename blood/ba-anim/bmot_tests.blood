@@ -1,0 +1,323 @@
+namespace ba_anim.bmot
+
+// Unit tests for the .bmot v1 binary codec, validation, BLAKE3 verification,
+// corruption rejection, and KeyProvenance/KeyAuthor wire parity.
+
+priv fn bmt_quat_from_axis_angle(axis_raw: [f32; 3], angle: f32) -> [f32; 4] {
+    let len = std.f32.sqrt(axis_raw[0] * axis_raw[0] + axis_raw[1] * axis_raw[1] + axis_raw[2] * axis_raw[2])
+    let ax = axis_raw[0] / len
+    let ay = axis_raw[1] / len
+    let az = axis_raw[2] / len
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    let qx = ax * s
+    let qy = ay * s
+    let qz = az * s
+    let qw = std.f32.cos(half)
+    let ql = std.f32.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    [qx / ql, qy / ql, qz / ql, qw / ql]
+}
+
+priv fn bmt_sample_1200_x_65_clip() -> BmotClip {
+    let frames: u64 = 1200u64
+    let joints: u64 = 65u64
+    let joint_names = Vec.with_capacity<str>(joints)
+    let j0: u64 = 0u64
+    while j0 < joints {
+        let name = if j0 < 10u64 { "j_0${j0}" } else { "j_${j0}" }
+        joint_names.push(name)
+        j0 += 1u64
+    }
+    let parent_indices = Vec.with_capacity<i16>(joints)
+    let j1: u64 = 0u64
+    while j1 < joints {
+        if j1 == 0u64 {
+            parent_indices.push(-1i16)
+        } else {
+            parent_indices.push((j1 - 1u64).to_i16())
+        }
+        j1 += 1u64
+    }
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(joints)
+    let j2: u64 = 0u64
+    while j2 < joints {
+        rest_offsets.push([0.0f32, 0.01f32 * j2.to_f32(), 0.02f32])
+        j2 += 1u64
+    }
+    let blendshape_names = Vec.with_capacity<str>(2u64)
+    blendshape_names.push("blink_l")
+    blendshape_names.push("blink_r")
+
+    let root_pos = Vec.with_capacity<[f32; 3]>(frames)
+    let joint_rot = Vec.with_capacity<[f32; 4]>(frames * joints)
+    let foot_contacts = Vec.with_capacity<[f32; 4]>(frames)
+    let key_author = Vec.with_capacity<KeyProvenance>(frames)
+    let blendshapes = Vec.with_capacity<f32>(frames * 2u64)
+
+    let f: u64 = 0u64
+    while f < frames {
+        let t = f.to_f32() / 60.0f32
+        root_pos.push([0.05f32 * std.f32.sin(t), -1.2f32 * t, 0.924f32 + 0.015f32 * std.f32.cos(t * 4.0f32)])
+        let j: u64 = 0u64
+        while j < joints {
+            let jf = j.to_f32()
+            let axis_raw = [std.f32.sin(jf * 0.37f32), std.f32.cos(jf * 0.71f32), 0.5f32]
+            let angle = 0.35f32 * std.f32.sin(t * 2.5f32 + jf * 0.1f32)
+            joint_rot.push(bmt_quat_from_axis_angle(axis_raw, angle))
+            j += 1u64
+        }
+        let phase = std.f32.sin(t * 2.0f32 * std.f32.PI)
+        let l = if phase >= 0.0f32 { 1.0f32 } else { 0.0f32 }
+        let r = 1.0f32 - l
+        foot_contacts.push([l, l, r, r])
+        if f % 120u64 == 48u64 {
+            key_author.push(KeyProvenance.Animator)
+        } else {
+            key_author.push(KeyProvenance.Agent)
+        }
+        blendshapes.push(std.f32.clamp(std.f32.abs(std.f32.sin(t * 1.5f32)), 0.0f32, 1.0f32))
+        blendshapes.push(std.f32.clamp(std.f32.abs(std.f32.cos(t * 1.5f32)), 0.0f32, 1.0f32))
+        f += 1u64
+    }
+
+    BmotClip {
+        fps: 60.0f32,
+        rig_kind: RigKind.Mhr,
+        looping: true,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: blendshape_names,
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .Some(foot_contacts),
+        key_author: .Some(key_author),
+        blendshapes: blendshapes,
+    }
+}
+
+priv fn bmt_store_u32_le(mut b: Vec<u8>, at: u64, v: u32) {
+    let shift: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b[at + i] = ((v >> shift.to_u32()) & 0xffu32).to_u8()
+        shift += 8u64
+        i += 1u64
+    }
+}
+
+priv fn bmt_encode_fails(clip: BmotClip) -> bool {
+    let res = try clip.encode()
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn bmt_decode_fails(bytes: [u8]) -> bool {
+    let res = try BmotClip.decode(bytes)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn bmt_decode_err(bytes: [u8]) -> str {
+    let res = try BmotClip.decode(bytes)
+    match res {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => e.message
+    }
+}
+
+priv fn bmt_minimal_clip() -> BmotClip {
+    let joint_names = Vec.new<str>()
+    joint_names.push("root")
+    let parent_indices = Vec.new<i16>()
+    parent_indices.push(-1i16)
+    let rest_offsets = Vec.new<[f32; 3]>()
+    rest_offsets.push([0.0f32, 0.0f32, 0.0f32])
+    let root_pos = Vec.new<[f32; 3]>()
+    root_pos.push([0.0f32, 0.0f32, 0.0f32])
+    let joint_rot = Vec.new<[f32; 4]>()
+    joint_rot.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    return BmotClip {
+        fps: 24.0f32,
+        rig_kind: RigKind.Canonical,
+        looping: false,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: Vec.new<str>(),
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .None,
+        key_author: .None,
+        blendshapes: Vec.new<f32>(),
+    }
+}
+
+priv fn bmt_hash_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "bmot_v1_roundtrip_1200f_x_65j_bit_exact_and_blake3_verified" {
+    let clip = bmt_sample_1200_x_65_clip()
+    let .Ok(warm) = try clip.encode() else { assert false; return }
+    assert warm[0] == 66u8 && warm[1] == 77u8 && warm[2] == 79u8 && warm[3] == 84u8
+    assert std.bytes.load_u32_le(warm, 4u64) == 1u32
+    let .Ok(_warm_decoded) = try BmotClip.decode(warm) else { assert false; return }
+
+    provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.now()
+        let .Ok(bytes) = try clip.encode() else { assert false; return }
+        let .Ok(decoded) = try BmotClip.decode(bytes) else { assert false; return }
+        let t1 = std.sys.Clock.now()
+        assert t1 >= t0
+        assert t1 - t0 < 5_000_000u64
+        assert BmotClip.eq(decoded, clip)
+        let .Ok(reencoded) = try decoded.encode() else { assert false; return }
+        assert reencoded == bytes
+
+        let .Ok(summary) = try inspect_bmot_bytes(bytes) else { assert false; return }
+        assert summary.header.version == 1u32
+        assert summary.header.frame_count == 1200u32
+        assert summary.header.joint_count == 65u32
+        assert summary.header.blendshape_count == 2u32
+        assert summary.header.rig_kind == RigKind.Mhr
+        assert summary.header.has_contacts()
+        assert summary.header.has_author()
+        assert summary.header.is_looping()
+        assert summary.animator_frames == 10u64
+        assert summary.agent_frames == 1190u64
+        assert summary.total_bytes == bytes.len()
+        let payload_hash = std.hash.blake3(bytes.view_of()[HEADER_BYTES..bytes.len()])
+        assert bmt_hash_eq(payload_hash, summary.header.blake3_payload_hash)
+        assert summary.header.payload_blake3_hex() == hex_32(payload_hash)
+        assert summary.file_blake3_hex.len() == 64u64
+    }
+}
+
+test "bmot_v1_fail_closed_reader_rejects_corrupt_inputs" {
+    let clip = bmt_sample_1200_x_65_clip()
+    let .Ok(valid) = try clip.encode() else { assert false; return }
+
+    // 1. Wrong magic
+    let bad1 = valid.clone()
+    bad1[0] = 88u8
+    assert bmt_decode_fails(bad1)
+
+    // 2. Wrong version
+    let bad2 = valid.clone()
+    bmt_store_u32_le(mut bad2, 4u64, 2u32)
+    assert bmt_decode_fails(bad2)
+
+    // 3. Unknown flags
+    let bad3 = valid.clone()
+    bmt_store_u32_le(mut bad3, 8u64, 0x80000000u32)
+    assert bmt_decode_fails(bad3)
+
+    // 4. Non-zero reserved byte
+    let bad4 = valid.clone()
+    bad4[40] = 1u8
+    assert bmt_decode_fails(bad4)
+
+    // 5. Payload single-bit tamper caught by BLAKE3
+    let bad5 = valid.clone()
+    let mid = bad5.len() / 2u64
+    bad5[mid] = bad5[mid] ^ 1u8
+    let msg5 = bmt_decode_err(bad5)
+    assert std.text.contains(msg5, "BLAKE3")
+
+    // 6. Trailing byte rejected after updating BLAKE3
+    let bad6 = valid.clone()
+    bad6.push(0u8)
+    let h6 = std.hash.blake3(bad6.view_of()[HEADER_BYTES..bad6.len()])
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        bad6[96u64 + hi] = h6[hi]
+        hi += 1u64
+    }
+    assert bmt_decode_fails(bad6)
+
+    // 7. Non-finite float and zero quaternion rejected
+    let bad_clip = clip.clone()
+    let pos0 = bad_clip.root_pos[0]
+    pos0[1] = std.f32.NAN
+    bad_clip.root_pos[0] = pos0
+    assert bmt_encode_fails(bad_clip)
+
+    let bad_quat = clip
+    bad_quat.joint_rot[0] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert bmt_encode_fails(bad_quat)
+}
+
+test "key_provenance_and_key_author_share_canonical_wire_bits" {
+    let ka_animator = ba_anim.key_author.KeyAuthor.Animator
+    let ka_agent = ba_anim.key_author.KeyAuthor.Agent
+    assert KeyProvenance.Animator.as_u8() == 0u8
+    assert KeyProvenance.Agent.as_u8() == 1u8
+    assert ka_animator.as_u8() == 0u8
+    assert ka_agent.as_u8() == 1u8
+    let .Ok(kp0) = try KeyProvenance.from_u8(0u8) else { assert false; return }
+    assert kp0 == KeyProvenance.Animator
+    let .Ok(kp1) = try KeyProvenance.from_u8(1u8) else { assert false; return }
+    assert kp1 == KeyProvenance.Agent
+    assert ba_anim.key_author.KeyAuthor.from_u8(0u8) == .Some(ka_animator)
+    assert ba_anim.key_author.KeyAuthor.from_u8(1u8) == .Some(ka_agent)
+    assert KeyProvenance.from_key_author(ka_animator).as_u8() == KeyProvenance.Animator.as_u8()
+    assert KeyProvenance.from_key_author(ka_agent).as_u8() == KeyProvenance.Agent.as_u8()
+    assert KeyProvenance.Animator.to_key_author().as_u8() == 0u8
+    assert KeyProvenance.Agent.to_key_author().as_u8() == 1u8
+    assert KeyProvenance.from_key_author(KeyProvenance.Animator.to_key_author()) == KeyProvenance.Animator
+    assert KeyProvenance.from_key_author(KeyProvenance.Agent.to_key_author()) == KeyProvenance.Agent
+}
+
+test "bmot_rejects_blendshape_count_before_allocation" {
+    let clip = bmt_minimal_clip()
+    let .Ok(valid) = try clip.encode() else { assert false; return }
+    assert std.bytes.load_u32_le(valid, 24u64) == 0u32
+    let bad = valid.clone()
+    bmt_store_u32_le(mut bad, 24u64, 0xffffffffu32)
+    assert std.bytes.load_u32_le(bad, 24u64) == 4294967295u32
+    let hash_ok = match try decode_header_and_verify_hash(bad) {
+        .Ok(h) => h.blendshape_count == 4294967295u32
+        .Err(_) => false
+    }
+    assert hash_ok
+    let res = try BmotClip.decode(bad)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert std.text.contains(e.message, "blendshape")
+    }
+}
+
+test "bmot_joint_quat_checked_bounds_and_index_helpers" {
+    let clip = bmt_sample_1200_x_65_clip()
+    let .Ok(valid) = try clip.encode() else { assert false; return }
+    let .Ok(decoded) = try BmotClip.decode(valid) else { assert false; return }
+    let before = decoded.joint_quat(1u64, 0u64)
+    let q = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let bad_set = try decoded.try_set_joint_quat(0u64, 65u64, q)
+    assert bad_set is .Err(_)
+    let after = decoded.joint_quat(1u64, 0u64)
+    assert after[0] == before[0] && after[1] == before[1] && after[2] == before[2] && after[3] == before[3]
+    let bad_get = try decoded.try_joint_quat(1200u64, 0u64)
+    assert bad_get is .Err(_)
+    let bad_joint_get = try decoded.try_joint_quat(0u64, 65u64)
+    assert bad_joint_get is .Err(_)
+    let good = decoded.try_joint_quat(0u64, 64u64)?
+    assert good[3] == decoded.joint_quat(0u64, 64u64)[3]
+    let good_set = try decoded.try_set_joint_quat(1u64, 64u64, q)
+    assert good_set is .Ok(_)
+    let updated = decoded.joint_quat(1u64, 64u64)
+    assert updated[0] == 0.0f32 && updated[1] == 0.0f32 && updated[2] == 0.0f32 && updated[3] == 1.0f32
+}

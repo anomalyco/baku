@@ -21,6 +21,24 @@ Lock {
       allow_ffi: true
     }
     LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:8aaa27cadfc5679d94e1f2318e46d7585da73fc8a3e0a0219c65487ca7d1b53b"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "math"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:90df5c66f860f9012a2e01d3c6dd12ea05e98e2c985f632ee668e533ba6b535c"
+      path: "pkg/math"
+    }
+    LockedDep {
       name: "p2p_conn"
       url: "https://github.com/anomalyco/blood-p2p.git"
       version: "0.1.0"

@@ -1,0 +1,616 @@
+namespace ufbx_write
+
+// FBX 7.x binary encoder and decoder.
+
+// "Kaydara FBX Binary  " + 0x00 + 0x1a + 0x00.
+priv const BIN_MAGIC: [u8; 23] = [
+    75u8, 97u8, 121u8, 100u8, 97u8, 114u8, 97u8, 32u8, 70u8, 66u8, 88u8, 32u8,
+    66u8, 105u8, 110u8, 97u8, 114u8, 121u8, 32u8, 32u8, 0u8, 26u8, 0u8,
+]
+
+priv const BIN_FOOTER_DATA: [u8; 16] = [
+    0xf8u8, 0x5au8, 0x8cu8, 0x6au8, 0xdeu8, 0xf5u8, 0xd9u8, 0x7eu8,
+    0xecu8, 0xe9u8, 0x0cu8, 0xe3u8, 0x75u8, 0x8fu8, 0x29u8, 0x0bu8,
+]
+
+priv const BIN_DEFLATE_MIN_BYTES: u64 = 129u64
+priv const BIN_DEFLATE_LEVEL: u8 = 6u8
+
+priv fn bin_append_zeros(mut out: Vec<u8>, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn bin_array_wire_check(count: u64, raw_len: u64, compress: bool, encoded_len: u64) -> () fails { FbxError } {
+    if count > std.u32.MAX.to_u64() {
+        fail FbxError.new("FBX array element count exceeds u32 limit")
+    }
+    if compress && raw_len >= BIN_DEFLATE_MIN_BYTES {
+        if encoded_len > std.u32.MAX.to_u64() {
+            fail FbxError.new("compressed FBX array payload exceeds u32 limit")
+        }
+    } else if raw_len > std.u32.MAX.to_u64() {
+        fail FbxError.new("FBX array payload exceeds u32 limit")
+    }
+}
+
+priv fn bin_write_array(mut out: Vec<u8>, code: u8, count: u64, raw: Vec<u8>, compress: bool) -> () fails { FbxError } {
+    let raw_len: u64 = raw.len()
+    if compress && raw_len >= BIN_DEFLATE_MIN_BYTES {
+        let z: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), BIN_DEFLATE_LEVEL)
+        bin_array_wire_check(count, raw_len, true, z.len())?
+        out.push_byte(code)
+        out.push_u32_le(count.to_u32())
+        out.push_u32_le(1u32)
+        out.push_u32_le(z.len().to_u32())
+        out.push_bytes(z.view_of())
+    } else {
+        bin_array_wire_check(count, raw_len, false, 0u64)?
+        out.push_byte(code)
+        out.push_u32_le(count.to_u32())
+        out.push_u32_le(0u32)
+        out.push_u32_le(raw_len.to_u32())
+        out.push_bytes(raw.view_of())
+    }
+}
+
+priv fn bin_write_prop(mut out: Vec<u8>, prop: FbxProp, compress: bool) -> () fails { FbxError } {
+    match prop {
+        .Bool(v) => {
+            out.push_byte('C')
+            out.push_byte(if v { 1u8 } else { 0u8 })
+        },
+        .Char(v) => {
+            out.push_byte('C')
+            out.push_byte(v)
+        },
+        .ObjName { name, class_name } => {
+            let base: u64 = name.len().checked_add(2u64) ?? fail FbxError.new("FBX object name exceeds u32 limit")
+            let total: u64 = base.checked_add(class_name.len()) ?? fail FbxError.new("FBX object name exceeds u32 limit")
+            if total > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX object name exceeds u32 limit")
+            }
+            out.push_byte('S')
+            out.push_u32_le(total.to_u32())
+            out.push_str(name)
+            out.push_byte(0u8)
+            out.push_byte(1u8)
+            out.push_str(class_name)
+        },
+        .I16(v) => {
+            out.push_byte('Y')
+            out.push_u16_le(v.to_u16())
+        },
+        .I32(v) => {
+            out.push_byte('I')
+            out.push_u32_le(v.to_u32())
+        },
+        .I64(v) => {
+            out.push_byte('L')
+            out.push_u64_le(v.to_u64())
+        },
+        .F32(v) => {
+            out.push_byte('F')
+            out.push_u32_le(v.to_bits())
+        },
+        .F64(v) => {
+            out.push_byte('D')
+            out.push_u64_le(v.to_bits())
+        },
+        .Str(s) => {
+            let len: u64 = s.len()
+            if len > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX string property exceeds u32 limit")
+            }
+            out.push_byte('S')
+            out.push_u32_le(len.to_u32())
+            out.push_str(s)
+        },
+        .Raw(bytes) => {
+            let len: u64 = bytes.len()
+            if len > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX raw property exceeds u32 limit")
+            }
+            out.push_byte('R')
+            out.push_u32_le(len.to_u32())
+            out.push_bytes(bytes.view_of())
+        },
+        .BoolArr(values) => {
+            let count: u64 = values.len()
+            if count > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX array element count exceeds u32 limit")
+            }
+            let raw: Vec<u8> = Vec.with_capacity<u8>(count)
+            for v in values {
+                raw.push_byte(if v { 1u8 } else { 0u8 })
+            }
+            bin_write_array(mut out, 'b', count, raw, compress)?
+        },
+        .I32Arr(values) => {
+            let count: u64 = values.len()
+            if count > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX array element count exceeds u32 limit")
+            }
+            let raw: Vec<u8> = Vec.with_capacity<u8>(count.checked_mul(4u64) ?? fail FbxError.new("FBX array byte size exceeds u64 limit"))
+            for v in values {
+                raw.push_u32_le(v.to_u32())
+            }
+            bin_write_array(mut out, 'i', count, raw, compress)?
+        },
+        .I64Arr(values) => {
+            let count: u64 = values.len()
+            if count > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX array element count exceeds u32 limit")
+            }
+            let raw: Vec<u8> = Vec.with_capacity<u8>(count.checked_mul(8u64) ?? fail FbxError.new("FBX array byte size exceeds u64 limit"))
+            for v in values {
+                raw.push_u64_le(v.to_u64())
+            }
+            bin_write_array(mut out, 'l', count, raw, compress)?
+        },
+        .F32Arr(values) => {
+            let count: u64 = values.len()
+            if count > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX array element count exceeds u32 limit")
+            }
+            let raw: Vec<u8> = Vec.with_capacity<u8>(count.checked_mul(4u64) ?? fail FbxError.new("FBX array byte size exceeds u64 limit"))
+            for v in values {
+                raw.push_u32_le(v.to_bits())
+            }
+            bin_write_array(mut out, 'f', count, raw, compress)?
+        },
+        .F64Arr(values) => {
+            let count: u64 = values.len()
+            if count > std.u32.MAX.to_u64() {
+                fail FbxError.new("FBX array element count exceeds u32 limit")
+            }
+            let raw: Vec<u8> = Vec.with_capacity<u8>(count.checked_mul(8u64) ?? fail FbxError.new("FBX array byte size exceeds u64 limit"))
+            for v in values {
+                raw.push_u64_le(v.to_bits())
+            }
+            bin_write_array(mut out, 'd', count, raw, compress)?
+        },
+    }
+}
+
+priv fn bin_write_node(mut out: Vec<u8>, node: FbxNode, version: u32, compress: bool) -> () fails { FbxError } {
+    let wide: bool = version >= FBX_VERSION_7500
+    let header_pos: u64 = out.len()
+    let num_props: u64 = node.props.len()
+    if wide {
+        out.push_u64_le(0u64)
+        out.push_u64_le(num_props)
+        out.push_u64_le(0u64)
+    } else {
+        if num_props > std.u32.MAX.to_u64() {
+            fail FbxError.new("FBX node has too many properties for a 32-bit record")
+        }
+        out.push_u32_le(0u32)
+        out.push_u32_le(num_props.to_u32())
+        out.push_u32_le(0u32)
+    }
+    let name_len: u64 = node.name.len()
+    if name_len == 0u64 {
+        fail FbxError.new("FBX node name is empty")
+    }
+    if name_len > 255u64 {
+        fail FbxError.new("FBX node name exceeds 255 bytes")
+    }
+    out.push_byte(name_len.to_u8())
+    out.push_str(node.name)
+    let props_start: u64 = out.len()
+    for prop in node.props {
+        bin_write_prop(mut out, prop, compress)?
+    }
+    let props_end: u64 = out.len()
+    let props_len: u64 = props_end - props_start
+    let is_open: bool = node.children.len() > 0u64 || node.force_block
+    if is_open {
+        for child in node.children {
+            bin_write_node(mut out, child, version, compress)?
+        }
+        let null_size: u64 = if wide { 25u64 } else { 13u64 }
+        bin_append_zeros(mut out, null_size)
+    }
+    let end_offset: u64 = out.len()
+    if wide {
+        out.put_u64_le(header_pos, end_offset)
+        out.put_u64_le(header_pos + 16u64, props_len)
+    } else {
+        if end_offset > std.u32.MAX.to_u64() {
+            fail FbxError.new("FBX node end offset exceeds u32 record limit")
+        }
+        if props_len > std.u32.MAX.to_u64() {
+            fail FbxError.new("FBX node property block exceeds u32 record limit")
+        }
+        out.put_u32_le(header_pos, end_offset.to_u32())
+        out.put_u32_le(header_pos + 8u64, props_len.to_u32())
+    }
+}
+
+pub fn encode_binary(doc: FbxDoc, compress: bool, file_id: [u8; 16], time_str: str) -> Vec<u8> fails { FbxError } {
+    if doc.version < FBX_VERSION_7100 || doc.version > FBX_VERSION_7700 {
+        fail FbxError.new("unsupported FBX version")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    out.push_bytes(BIN_MAGIC)
+    out.push_u32_le(doc.version)
+    for node in doc.nodes {
+        bin_write_node(mut out, node, doc.version, compress)?
+    }
+    let null_size: u64 = if doc.version >= FBX_VERSION_7500 { 25u64 } else { 13u64 }
+    bin_append_zeros(mut out, null_size)
+    let footer_code: [u8; 16] = fbx_compute_footer_code(file_id, time_str)
+    out.push_bytes(footer_code)
+    let file_offset: u64 = out.len()
+    let align: u64 = 16u64 - (file_offset % 16u64)
+    bin_append_zeros(mut out, align)
+    out.push_u32_le(0u32)
+    out.push_u32_le(doc.version)
+    bin_append_zeros(mut out, 120u64)
+    out.push_bytes(BIN_FOOTER_DATA)
+    out
+}
+
+// --- Decoder ---
+
+@derive(Copy)
+priv struct BinRecordHeader {
+    priv end_offset: u64
+    priv num_props: u64
+    priv props_len: u64
+    priv name_len: u8
+}
+
+priv fn bin_need_size(bytes: [u8], at: u64, count: u64) -> () fails { FbxError } {
+    if at > bytes.len() || count > bytes.len() - at {
+        fail FbxError.new("truncated FBX binary data")
+    }
+}
+
+priv fn bin_need_region(bytes: [u8], at: u64, count: u64, region_end: u64) -> () fails { FbxError } {
+    if at > region_end || count > region_end - at || at > bytes.len() || count > bytes.len() - at {
+        fail FbxError.new("truncated FBX binary property data")
+    }
+}
+
+priv fn bin_read_header(bytes: [u8], mut pos: u64, version: u32, region_end: u64) -> BinRecordHeader fails { FbxError } {
+    let wide: bool = version >= FBX_VERSION_7500
+    let field: u64 = if wide { 8u64 } else { 4u64 }
+    let size: u64 = field * 3u64 + 1u64
+    if pos > region_end || size > region_end - pos {
+        fail FbxError.new("truncated FBX binary data")
+    }
+    bin_need_size(bytes, pos, size)?
+    let start: u64 = pos
+    let end_offset: u64 = if wide {
+        std.bytes.load_u64_le(bytes, start)
+    } else {
+        std.bytes.load_u32_le(bytes, start).to_u64()
+    }
+    let num_props: u64 = if wide {
+        std.bytes.load_u64_le(bytes, start + field)
+    } else {
+        std.bytes.load_u32_le(bytes, start + field).to_u64()
+    }
+    let props_len: u64 = if wide {
+        std.bytes.load_u64_le(bytes, start + field * 2u64)
+    } else {
+        std.bytes.load_u32_le(bytes, start + field * 2u64).to_u64()
+    }
+    let name_len: u8 = bytes[start + field * 3u64]
+    pos = start + size
+    BinRecordHeader { end_offset: end_offset, num_props: num_props, props_len: props_len, name_len: name_len }
+}
+
+priv fn bin_take_u8(bytes: [u8], mut pos: u64, region_end: u64) -> u8 fails { FbxError } {
+    bin_need_region(bytes, pos, 1u64, region_end)?
+    let v: u8 = bytes[pos]
+    pos += 1u64
+    v
+}
+
+priv fn bin_take_u16(bytes: [u8], mut pos: u64, region_end: u64) -> u16 fails { FbxError } {
+    bin_need_region(bytes, pos, 2u64, region_end)?
+    let v: u16 = std.bytes.load_u16_le(bytes, pos)
+    pos += 2u64
+    v
+}
+
+priv fn bin_take_u32(bytes: [u8], mut pos: u64, region_end: u64) -> u32 fails { FbxError } {
+    bin_need_region(bytes, pos, 4u64, region_end)?
+    let v: u32 = std.bytes.load_u32_le(bytes, pos)
+    pos += 4u64
+    v
+}
+
+priv fn bin_take_u64(bytes: [u8], mut pos: u64, region_end: u64) -> u64 fails { FbxError } {
+    bin_need_region(bytes, pos, 8u64, region_end)?
+    let v: u64 = std.bytes.load_u64_le(bytes, pos)
+    pos += 8u64
+    v
+}
+
+priv fn bin_inflate_zlib(input: [u8], expected: u64) -> Vec<u8> fails { FbxError } {
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: expected,
+        max_blocks: std.u64.MAX,
+    }
+    let out: Vec<u8> = std.compress.deflate.inflate_zlib(input, opts) catch {
+        std.compress.deflate.Error.Malformed => fail FbxError.new("malformed zlib-compressed FBX array"),
+        std.compress.deflate.Error.Truncated => fail FbxError.new("truncated zlib-compressed FBX array"),
+        std.compress.deflate.Error.OutputTooLarge => fail FbxError.new("zlib FBX array exceeds declared size"),
+        std.compress.deflate.Error.ChecksumMismatch => fail FbxError.new("zlib FBX array checksum mismatch"),
+        std.compress.deflate.Error.BlockLimit => fail FbxError.new("zlib FBX array block limit reached"),
+        std.compress.deflate.Error.UnsupportedDictionary => fail FbxError.new("zlib FBX array uses unsupported dictionary"),
+    }
+    out
+}
+
+priv fn bin_decode_array_prop(bytes: [u8], mut pos: u64, region_end: u64, code: u8) -> FbxProp fails { FbxError } {
+    let count: u64 = bin_take_u32(bytes, mut pos, region_end)?.to_u64()
+    let encoding: u32 = bin_take_u32(bytes, mut pos, region_end)?
+    let byte_len: u64 = bin_take_u32(bytes, mut pos, region_end)?.to_u64()
+    if byte_len > region_end - pos {
+        fail FbxError.new("FBX array payload exceeds property block")
+    }
+    let input: [u8] = bytes[pos..pos + byte_len]
+    pos += byte_len
+    let elem_size: u64 = if code == 'b' {
+        1u64
+    } else if code == 'i' || code == 'f' {
+        4u64
+    } else {
+        8u64
+    }
+    let expected: u64 = count.checked_mul(elem_size) ?? fail FbxError.new("FBX array byte size exceeds u64 limit")
+    let data: Vec<u8> = if encoding == 0u32 {
+        if byte_len != expected {
+            fail FbxError.new("uncompressed FBX array size does not match element count")
+        }
+        input.to_vec()
+    } else if encoding == 1u32 {
+        if expected == 0u64 {
+            fail FbxError.new("empty FBX array cannot be compressed")
+        }
+        let inflated: Vec<u8> = bin_inflate_zlib(input, expected)?
+        if inflated.len() != expected {
+            fail FbxError.new("decompressed FBX array size does not match element count")
+        }
+        inflated
+    } else {
+        fail FbxError.new("unsupported FBX array encoding")
+    }
+    let view: [u8] = data.view_of()
+    if code == 'b' {
+        let out: Vec<bool> = Vec.with_capacity<bool>(count)
+        let i: u64 = 0u64
+        while i < count {
+            out.push(view[i] != 0u8)
+            i += 1u64
+        }
+        return FbxProp.BoolArr(move out)
+    }
+    if code == 'i' {
+        let out: Vec<i32> = Vec.with_capacity<i32>(count)
+        let i: u64 = 0u64
+        while i < count {
+            out.push(std.bytes.load_i32_le(view, i * 4u64))
+            i += 1u64
+        }
+        return FbxProp.I32Arr(move out)
+    }
+    if code == 'l' {
+        let out: Vec<i64> = Vec.with_capacity<i64>(count)
+        let i: u64 = 0u64
+        while i < count {
+            out.push(std.bytes.load_i64_le(view, i * 8u64))
+            i += 1u64
+        }
+        return FbxProp.I64Arr(move out)
+    }
+    if code == 'f' {
+        let out: Vec<f32> = Vec.with_capacity<f32>(count)
+        let i: u64 = 0u64
+        while i < count {
+            out.push(std.f32.from_bits(std.bytes.load_u32_le(view, i * 4u64)))
+            i += 1u64
+        }
+        return FbxProp.F32Arr(move out)
+    }
+    if code == 'd' {
+        let out: Vec<f64> = Vec.with_capacity<f64>(count)
+        let i: u64 = 0u64
+        while i < count {
+            out.push(std.f64.from_bits(std.bytes.load_u64_le(view, i * 8u64)))
+            i += 1u64
+        }
+        return FbxProp.F64Arr(move out)
+    }
+    fail FbxError.new("unknown FBX array element type")
+}
+
+priv fn bin_decode_prop(bytes: [u8], mut pos: u64, region_end: u64) -> FbxProp fails { FbxError } {
+    let code: u8 = bin_take_u8(bytes, mut pos, region_end)?
+    if code == 'C' {
+        let b: u8 = bin_take_u8(bytes, mut pos, region_end)?
+        return FbxProp.Char(b)
+    }
+    if code == 'Y' {
+        return FbxProp.I16(bin_take_u16(bytes, mut pos, region_end)?.to_i16())
+    }
+    if code == 'I' {
+        return FbxProp.I32(bin_take_u32(bytes, mut pos, region_end)?.to_i32())
+    }
+    if code == 'L' {
+        return FbxProp.I64(bin_take_u64(bytes, mut pos, region_end)?.to_i64())
+    }
+    if code == 'F' {
+        return FbxProp.F32(std.f32.from_bits(bin_take_u32(bytes, mut pos, region_end)?))
+    }
+    if code == 'D' {
+        return FbxProp.F64(std.f64.from_bits(bin_take_u64(bytes, mut pos, region_end)?))
+    }
+    if code == 'S' {
+        let len: u64 = bin_take_u32(bytes, mut pos, region_end)?.to_u64()
+        if len > region_end - pos {
+            fail FbxError.new("FBX string property exceeds property block")
+        }
+        let s: str = std.text.from_utf8_slice(bytes[pos..pos + len]) catch {
+            std.Malformed { .. } => fail FbxError.new("invalid UTF-8 in FBX string property")
+        }
+        pos += len
+        return FbxProp.Str(s)
+    }
+    if code == 'R' {
+        let len: u64 = bin_take_u32(bytes, mut pos, region_end)?.to_u64()
+        if len > region_end - pos {
+            fail FbxError.new("FBX raw property exceeds property block")
+        }
+        let raw: Vec<u8> = bytes[pos..pos + len].to_vec()
+        pos += len
+        return FbxProp.Raw(raw)
+    }
+    if code == 'b' || code == 'i' || code == 'l' || code == 'f' || code == 'd' {
+        return bin_decode_array_prop(bytes, mut pos, region_end, code)?
+    }
+    fail FbxError.new("unknown FBX property type code")
+}
+
+priv fn bin_decode_node(bytes: [u8], mut pos: u64, version: u32, region_end: u64) -> Option<FbxNode> fails { FbxError } {
+    let h: BinRecordHeader = bin_read_header(bytes, mut pos, version, region_end)?
+    if h.end_offset == 0u64 {
+        if h.num_props != 0u64 || h.props_len != 0u64 || h.name_len != 0u8 {
+            fail FbxError.new("invalid null record in FBX binary")
+        }
+        return .None
+    }
+    if h.end_offset < pos {
+        fail FbxError.new("invalid FBX node end offset")
+    }
+    if h.end_offset > bytes.len() || h.end_offset > region_end {
+        fail FbxError.new("FBX node end offset out of range")
+    }
+    let name_len: u64 = h.name_len.to_u64()
+    if name_len == 0u64 {
+        fail FbxError.new("FBX node name is empty")
+    }
+    if name_len > h.end_offset - pos {
+        fail FbxError.new("FBX node name exceeds node bounds")
+    }
+    let name: str = std.text.from_utf8_slice(bytes[pos..pos + name_len]) catch {
+        std.Malformed { .. } => fail FbxError.new("invalid UTF-8 in FBX node name")
+    }
+    pos += name_len
+    if h.props_len > h.end_offset - pos {
+        fail FbxError.new("FBX node property block exceeds node bounds")
+    }
+    let props_end: u64 = pos + h.props_len
+    let props: Vec<FbxProp> = Vec.new<FbxProp>()
+    let i: u64 = 0u64
+    while i < h.num_props {
+        let p: FbxProp = bin_decode_prop(bytes, mut pos, props_end)?
+        props.push(move p)
+        i += 1u64
+    }
+    if pos != props_end {
+        fail FbxError.new("FBX node property block size mismatch")
+    }
+    if pos == h.end_offset {
+        return .Some(FbxNode { name: name, props: props, children: Vec.new<FbxNode>(), force_block: false })
+    }
+    let children: Vec<FbxNode> = Vec.new<FbxNode>()
+    while pos < h.end_offset {
+        let maybe = bin_decode_node(bytes, mut pos, version, h.end_offset)?
+        match maybe {
+            .Some(child) => children.push(move child),
+            .None => {
+                if pos != h.end_offset {
+                    fail FbxError.new("FBX node child list does not end at node boundary")
+                }
+                let force: bool = children.len() == 0u64
+                return .Some(FbxNode { name: name, props: props, children: children, force_block: force })
+            },
+        }
+    }
+    fail FbxError.new("FBX node child list is missing a null terminator")
+}
+
+priv fn bin_zeros_at(bytes: [u8], at: u64, count: u64) -> bool {
+    if at > bytes.len() || count > bytes.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < count {
+        if bytes[at + i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bin_validate_footer(bytes: [u8], pos: u64, version: u32) -> () fails { FbxError } {
+    bin_need_size(bytes, pos, 16u64)?
+    let at: u64 = pos + 16u64
+    let align: u64 = 16u64 - (at % 16u64)
+    bin_need_size(bytes, at, align)?
+    if !bin_zeros_at(bytes, at, align) {
+        fail FbxError.new("FBX binary footer alignment padding is not zero")
+    }
+    at += align
+    bin_need_size(bytes, at, 144u64)?
+    if std.bytes.load_u32_le(bytes, at) != 0u32 {
+        fail FbxError.new("FBX binary footer header word is not zero")
+    }
+    if std.bytes.load_u32_le(bytes, at + 4u64) != version {
+        fail FbxError.new("FBX binary footer version does not match header")
+    }
+    if !bin_zeros_at(bytes, at + 8u64, 120u64) {
+        fail FbxError.new("FBX binary footer reserved bytes are not zero")
+    }
+    at += 128u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if bytes[at + i] != BIN_FOOTER_DATA[i] {
+            fail FbxError.new("FBX binary footer magic mismatch")
+        }
+        i += 1u64
+    }
+    at += 16u64
+    if at != bytes.len() {
+        fail FbxError.new("trailing data after FBX binary footer")
+    }
+}
+
+pub fn decode_binary(bytes: [u8]) -> FbxDoc fails { FbxError } {
+    if bytes.len() < 27u64 {
+        fail FbxError.new("truncated FBX binary header")
+    }
+    let i: u64 = 0u64
+    while i < 23u64 {
+        if bytes[i] != BIN_MAGIC[i] {
+            fail FbxError.new("invalid FBX binary magic")
+        }
+        i += 1u64
+    }
+    let version: u32 = std.bytes.load_u32_le(bytes, 23u64)
+    if version < FBX_VERSION_7100 || version > FBX_VERSION_7700 {
+        fail FbxError.new("unsupported FBX version")
+    }
+    let pos: u64 = 27u64
+    let nodes: Vec<FbxNode> = Vec.new<FbxNode>()
+    let done: bool = false
+    while !done {
+        let maybe = bin_decode_node(bytes, mut pos, version, bytes.len())?
+        match maybe {
+            .Some(node) => nodes.push(move node),
+            .None => done = true,
+        }
+    }
+    bin_validate_footer(bytes, pos, version)?
+    FbxDoc { version: version, nodes: nodes }
+}

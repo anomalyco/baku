@@ -1,0 +1,639 @@
+namespace ba_anim.armature
+
+// Unit tests for pose-bone transforms, scale inheritance and armature hierarchy.
+
+priv const art_FRAC_PI_2: f32 = 1.5707964f32
+priv const art_FRAC_PI_3: f32 = 1.0471976f32
+
+priv fn art_assert_mat(a: math.Mat4, b: math.Mat4, eps: f32) {
+    let ca = ba_anim.m4_to_cols_arr(a)
+    let cb = ba_anim.m4_to_cols_arr(b)
+    let i = 0u64
+    while i < 16u64 {
+        assert std.f32.abs(ca[i] - cb[i]) <= eps
+        i += 1u64
+    }
+}
+
+priv fn art_assert_vec(a: math.Vec3, b: math.Vec3, eps: f32) {
+    assert math.Vec3.distance(a, b) <= eps
+}
+
+priv fn art_make_bone(
+    name: str,
+    parent: Option<u64>,
+    parent_length: f32,
+    bone_mat: math.Mat3,
+    rest: math.Mat4,
+    length: f32,
+    flag: i32,
+    inherit: i32,
+) -> ba_anim.blend.Bone {
+    let head = math.Vec4.truncate(rest.w_axis)
+    let tail = math.Vec3.add(head, math.Vec3.scale(math.Vec4.truncate(rest.y_axis), length))
+    let local_head = head
+    if (flag & ar_BONE_CONNECTED) != 0i32 {
+        local_head = math.Vec3.ZERO
+    } else if parent is .Some(_) {
+        local_head = math.Vec3.new(head.x, head.y - parent_length, head.z)
+    }
+    let bone = ba_anim.blend.Bone {}
+    bone.old = 0u64
+    bone.name = name.clone()
+    bone.parent = parent
+    bone.parent_old = 0u64
+    bone.children = Vec.new<u64>()
+    bone.head = ba_anim.v3_to_arr(local_head)
+    bone.tail = ba_anim.v3_to_arr(tail)
+    bone.roll = 0.0f32
+    bone.arm_head = ba_anim.v3_to_arr(head)
+    bone.arm_tail = ba_anim.v3_to_arr(tail)
+    bone.arm_roll = 0.0f32
+    bone.rest = ba_anim.m4_to_cols_2d(rest)
+    bone.bone_mat = ba_anim.m3_to_cols_2d(bone_mat)
+    bone.length = length
+    bone.flag = flag
+    bone.segments = 1i16
+    bone.inherit_scale_mode = inherit
+    bone
+}
+
+priv fn art_armature(bones: Vec<ba_anim.blend.Bone>) -> ba_anim.blend.Armature {
+    let roots = Vec.with_capacity<u64>(bones.len())
+    let i = 0u64
+    while i < bones.len() {
+        if bones[i].parent is .None {
+            roots.push(i)
+        }
+        i += 1u64
+    }
+    let arm = ba_anim.blend.Armature {}
+    arm.old = 0u64
+    arm.name = "Armature"
+    arm.flag = 0i32
+    arm.bones = bones.clone()
+    arm.roots = roots
+    arm
+}
+
+priv fn art_chain() -> ba_anim.blend.Armature {
+    let root = art_make_bone(
+        "root",
+        .None,
+        0.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.IDENTITY,
+        1.0f32,
+        0i32,
+        ar_INHERIT_FULL,
+    )
+    let child = art_make_bone(
+        "child",
+        .Some(0u64),
+        1.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+        1.0f32,
+        ar_BONE_CONNECTED,
+        ar_INHERIT_FULL,
+    )
+    let tip = art_make_bone(
+        "tip",
+        .Some(1u64),
+        1.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.from_translation(math.Vec3.new(0.0f32, 2.0f32, 0.0f32)),
+        1.0f32,
+        ar_BONE_CONNECTED,
+        ar_INHERIT_FULL,
+    )
+    let bones = Vec.with_capacity<ba_anim.blend.Bone>(3)
+    bones.push(root)
+    bones.push(child)
+    bones.push(tip)
+    art_armature(bones)
+}
+
+priv fn art_matrix_fails(t: Transform) -> bool {
+    let res = try Transform.matrix(t)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn art_solve_bone_fails(
+    arm: ba_anim.blend.Armature,
+    index: u64,
+    local: Transform,
+    parent: Option<math.Mat4>,
+) -> bool {
+    let res = try solve_bone(arm, index, local, parent)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn art_solve_fails(
+    arm: ba_anim.blend.Armature,
+    local: Vec<Transform>,
+    world: math.Mat4,
+) -> bool {
+    let res = try solve(arm, local, world)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+test "default_transform_is_identity" {
+    let t = Transform.default()
+    assert t.scale.x == 1.0f32 && t.scale.y == 1.0f32 && t.scale.z == 1.0f32
+    assert t.rotation_quaternion.x == 0.0f32
+    assert t.rotation_quaternion.y == 0.0f32
+    assert t.rotation_quaternion.z == 0.0f32
+    assert t.rotation_quaternion.w == 1.0f32
+    assert t.rotation_mode == 0i32
+    art_assert_mat(Transform.matrix(t)?, math.Mat4.IDENTITY, 1.0e-7f32)
+}
+
+test "local_matrix_composes_location_rotation_scale" {
+    let t = Transform {}
+    t.location = math.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    t.rotation_mode = 0i32
+    t.rotation_quaternion = math.Quat.from_rotation_z(art_FRAC_PI_2)
+    t.scale = math.Vec3.new(2.0f32, 3.0f32, 4.0f32)
+    let m = Transform.matrix(t)?
+    art_assert_vec(
+        math.Vec4.truncate(m.w_axis),
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        1.0e-6f32,
+    )
+    // Local +X scaled by 2 rotates onto +Y; local +Y scaled by 3 onto -X.
+    art_assert_vec(
+        math.Vec4.truncate(m.x_axis),
+        math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        1.0e-5f32,
+    )
+    art_assert_vec(
+        math.Vec4.truncate(m.y_axis),
+        math.Vec3.new(-3.0f32, 0.0f32, 0.0f32),
+        1.0e-5f32,
+    )
+    art_assert_vec(
+        math.Vec4.truncate(m.z_axis),
+        math.Vec3.new(0.0f32, 0.0f32, 4.0f32),
+        1.0e-5f32,
+    )
+}
+
+test "euler_orders_match_blender_composition" {
+    let angles = math.Vec3.new(0.3f32, -0.4f32, 0.55f32)
+    let x = angles.x
+    let y = angles.y
+    let z = angles.z
+    let rx = math.Mat3.from_rotation_x(x)
+    let ry = math.Mat3.from_rotation_y(y)
+    let rz = math.Mat3.from_rotation_z(z)
+    let expected = Vec.with_capacity<math.Mat3>(6)
+    expected.push(math.Mat3.mul(math.Mat3.mul(rz, ry), rx))
+    expected.push(math.Mat3.mul(math.Mat3.mul(ry, rz), rx))
+    expected.push(math.Mat3.mul(math.Mat3.mul(rz, rx), ry))
+    expected.push(math.Mat3.mul(math.Mat3.mul(rx, rz), ry))
+    expected.push(math.Mat3.mul(math.Mat3.mul(ry, rx), rz))
+    expected.push(math.Mat3.mul(math.Mat3.mul(rx, ry), rz))
+    let offset = 0u64
+    while offset < 6u64 {
+        let want = expected[offset]
+        let mode = offset.to_i32() + 1i32
+        let t = Transform {}
+        t.rotation_mode = mode
+        t.rotation_euler = angles
+        let got = math.Mat3.from_mat4(Transform.matrix(t)?)
+        art_assert_mat(math.Mat4.from_mat3(got), math.Mat4.from_mat3(want), 1.0e-5f32)
+        offset += 1u64
+    }
+    // Extrinsic variant agrees with Blender's XYZ order.
+    let qext = ba_anim.q_from_euler(ba_anim.EulerOrder.XyzEx, x, y, z)
+    let extrinsic = math.Quat.to_mat3(qext)
+    art_assert_mat(
+        math.Mat4.from_mat3(extrinsic),
+        math.Mat4.from_mat3(expected[0]),
+        1.0e-5f32,
+    )
+}
+
+test "quaternion_axis_angle_and_channel_conversion" {
+    let q = math.Quat.from_rotation_z(art_FRAC_PI_3)
+    let quat_t = Transform {}
+    quat_t.rotation_mode = 0i32
+    quat_t.rotation_quaternion = q
+    let angle_t = Transform {}
+    angle_t.rotation_mode = -1i32
+    angle_t.axis = math.Vec3.Z
+    angle_t.angle = art_FRAC_PI_3
+    let base = math.Mat4.from_rotation_z(art_FRAC_PI_3)
+    art_assert_mat(Transform.matrix(quat_t)?, base, 1.0e-6f32)
+    art_assert_mat(Transform.matrix(angle_t)?, base, 1.0e-6f32)
+
+    // Zero axis is identity; zero quaternion follows the 180-degree X fallback.
+    let zero_axis = Transform {}
+    zero_axis.rotation_mode = -1i32
+    zero_axis.axis = math.Vec3.ZERO
+    zero_axis.angle = 1.0f32
+    art_assert_mat(Transform.matrix(zero_axis)?, math.Mat4.IDENTITY, 1.0e-7f32)
+    let zero_quat = Transform {}
+    zero_quat.rotation_quaternion = math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    art_assert_mat(
+        Transform.matrix(zero_quat)?,
+        math.Mat4.from_rotation_x(std.f32.PI),
+        1.0e-6f32,
+    )
+
+    let channel = ba_anim.blend.PoseChannel {}
+    channel.name = "bone"
+    channel.location = [1.0f32, 2.0f32, 3.0f32]
+    channel.rotation_euler = [0.1f32, 0.2f32, 0.3f32]
+    channel.rotation_quaternion = [q.w, q.x, q.y, q.z]
+    channel.axis = [0.0f32, 0.0f32, 1.0f32]
+    channel.angle = 0.5f32
+    channel.rotation_mode = 0i32
+    channel.scale = [2.0f32, 2.0f32, 2.0f32]
+    channel.constraints = Vec.new<ba_anim.blend.Constraint>()
+    let from = Transform.from_channel(channel)
+    art_assert_vec(from.location, math.Vec3.new(1.0f32, 2.0f32, 3.0f32), 0.0f32)
+    assert from.rotation_quaternion.x == q.x
+    assert from.rotation_quaternion.y == q.y
+    assert from.rotation_quaternion.z == q.z
+    assert from.rotation_quaternion.w == q.w
+    assert from.rotation_mode == 0i32
+    art_assert_vec(from.scale, math.Vec3.splat(2.0f32), 0.0f32)
+}
+
+test "rejects_invalid_inputs" {
+    let bad_mode = Transform {}
+    bad_mode.rotation_mode = 7i32
+    assert art_matrix_fails(bad_mode)
+    let nan = Transform {}
+    nan.location = math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32)
+    assert art_matrix_fails(nan)
+    let arm = art_chain()
+    assert art_solve_bone_fails(arm, 99u64, Transform.default(), .None)
+    assert art_solve_bone_fails(arm, 1u64, Transform.default(), .None)
+    assert art_solve_fails(arm, Vec.new<Transform>(), math.Mat4.IDENTITY)
+    let locals = Vec.filled<Transform>(3u64, Transform.default())
+    assert art_solve_fails(
+        arm,
+        locals,
+        math.Mat4.from_scale(math.Vec3.splat(std.f32.NAN)),
+    )
+}
+
+test "connected_hierarchy_rotates_about_parent_tail" {
+    let arm = art_chain()
+    let t0 = Transform {}
+    t0.rotation_quaternion = math.Quat.from_rotation_z(art_FRAC_PI_2)
+    // Connected: this translation must be ignored.
+    let t1 = Transform {}
+    t1.location = math.Vec3.new(5.0f32, 5.0f32, 5.0f32)
+    let local = Vec.with_capacity<Transform>(3)
+    local.push(t0)
+    local.push(t1)
+    local.push(Transform.default())
+    let pose = solve(arm, local, math.Mat4.IDENTITY)?
+    art_assert_vec(math.Vec4.truncate(pose[0].w_axis), math.Vec3.ZERO, 1.0e-6f32)
+    art_assert_vec(
+        math.Vec4.truncate(pose[1].w_axis),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        1.0e-6f32,
+    )
+    art_assert_vec(
+        math.Vec4.truncate(pose[2].w_axis),
+        math.Vec3.new(-2.0f32, 0.0f32, 0.0f32),
+        1.0e-6f32,
+    )
+    art_assert_vec(
+        math.Vec4.truncate(pose[2].y_axis),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        1.0e-6f32,
+    )
+}
+
+test "disconnected_child_applies_local_translation" {
+    let arm = art_chain()
+    arm.bones[1].flag = 0i32
+    let t0 = Transform {}
+    t0.rotation_quaternion = math.Quat.from_rotation_z(art_FRAC_PI_2)
+    let t1 = Transform {}
+    t1.location = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let local = Vec.with_capacity<Transform>(3)
+    local.push(t0)
+    local.push(t1)
+    local.push(Transform.default())
+    let pose = solve(arm, local, math.Mat4.IDENTITY)?
+    // Parent tail (0,1,0) plus local (1,0,0), rotated 90 degrees about Z.
+    art_assert_vec(
+        math.Vec4.truncate(pose[1].w_axis),
+        math.Vec3.new(-1.0f32, 1.0f32, 0.0f32),
+        1.0e-5f32,
+    )
+}
+
+test "scale_inheritance_modes" {
+    let parent_local = Transform {}
+    parent_local.scale = math.Vec3.new(2.0f32, 4.0f32, 1.0f32)
+    let modes = Vec.with_capacity<i32>(6)
+    modes.push(ar_INHERIT_FULL)
+    modes.push(ar_INHERIT_FIX_SHEAR)
+    modes.push(ar_INHERIT_AVERAGE)
+    modes.push(ar_INHERIT_NONE)
+    modes.push(ar_INHERIT_NONE_LEGACY)
+    modes.push(ar_INHERIT_ALIGNED)
+    assert modes.len() == 6u64
+    let mi = 0u64
+    while mi < modes.len() {
+        let mode = modes[mi]
+        let root = art_make_bone(
+            "root",
+            .None,
+            0.0f32,
+            math.Mat3.IDENTITY,
+            math.Mat4.IDENTITY,
+            1.0f32,
+            0i32,
+            ar_INHERIT_FULL,
+        )
+        let child = art_make_bone(
+            "child",
+            .Some(0u64),
+            1.0f32,
+            math.Mat3.IDENTITY,
+            math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+            1.0f32,
+            0i32,
+            mode,
+        )
+        let bones = Vec.with_capacity<ba_anim.blend.Bone>(2)
+        bones.push(root)
+        bones.push(child)
+        let arm = art_armature(bones)
+        let local = Vec.with_capacity<Transform>(2)
+        local.push(parent_local)
+        local.push(Transform.default())
+        let pose = solve(arm, local, math.Mat4.IDENTITY)?
+        let child_scale = math.Vec3.new(
+            math.Vec3.length(math.Vec4.truncate(pose[1].x_axis)),
+            math.Vec3.length(math.Vec4.truncate(pose[1].y_axis)),
+            math.Vec3.length(math.Vec4.truncate(pose[1].z_axis)),
+        )
+        let wpos = math.Vec4.truncate(pose[1].w_axis)
+        assert mode >= ar_INHERIT_FULL && mode <= ar_INHERIT_ALIGNED
+        if mode == ar_INHERIT_FULL || mode == ar_INHERIT_FIX_SHEAR || mode == ar_INHERIT_ALIGNED {
+            art_assert_vec(child_scale, math.Vec3.new(2.0f32, 4.0f32, 1.0f32), 1.0e-5f32)
+            art_assert_vec(wpos, math.Vec3.new(0.0f32, 4.0f32, 0.0f32), 1.0e-5f32)
+        } else if mode == ar_INHERIT_AVERAGE {
+            art_assert_vec(child_scale, math.Vec3.splat(2.0f32), 1.0e-5f32)
+            art_assert_vec(wpos, math.Vec3.new(0.0f32, 4.0f32, 0.0f32), 1.0e-5f32)
+        } else {
+            assert mode == ar_INHERIT_NONE || mode == ar_INHERIT_NONE_LEGACY
+            art_assert_vec(child_scale, math.Vec3.ONE, 1.0e-5f32)
+            art_assert_vec(wpos, math.Vec3.new(0.0f32, 4.0f32, 0.0f32), 1.0e-4f32)
+        }
+        mi += 1u64
+    }
+}
+
+test "hinge_ignores_parent_rotation_but_follows_position" {
+    let arm = art_chain()
+    arm.bones[1].flag = ar_BONE_HINGE | ar_BONE_CONNECTED
+    let t0 = Transform {}
+    t0.rotation_quaternion = math.Quat.from_rotation_z(art_FRAC_PI_2)
+    let local = Vec.with_capacity<Transform>(3)
+    local.push(t0)
+    local.push(Transform.default())
+    local.push(Transform.default())
+    let pose = solve(arm, local, math.Mat4.IDENTITY)?
+    art_assert_vec(
+        math.Vec4.truncate(pose[1].w_axis),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        1.0e-5f32,
+    )
+    art_assert_mat(
+        pose[1],
+        math.Mat4.from_translation(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32)),
+        1.0e-5f32,
+    )
+}
+
+test "world_matrix_premultiplies_result" {
+    let arm = art_chain()
+    let world = math.Mat4.from_translation(math.Vec3.new(10.0f32, 20.0f32, 30.0f32))
+    let local = Vec.with_capacity<Transform>(3)
+    local.push(Transform.default())
+    local.push(Transform.default())
+    local.push(Transform.default())
+    let pose = solve(arm, local, world)?
+    art_assert_vec(
+        math.Vec4.truncate(pose[0].w_axis),
+        math.Vec3.new(10.0f32, 20.0f32, 30.0f32),
+        1.0e-6f32,
+    )
+    art_assert_vec(
+        math.Vec4.truncate(pose[2].w_axis),
+        math.Vec3.new(10.0f32, 22.0f32, 30.0f32),
+        1.0e-6f32,
+    )
+}
+
+test "solve_accepts_out_of_order_bones_and_rejects_cycles" {
+    let child = art_make_bone(
+        "child",
+        .Some(1u64),
+        1.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+        1.0f32,
+        0i32,
+        ar_INHERIT_FULL,
+    )
+    let root = art_make_bone(
+        "root",
+        .None,
+        0.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.IDENTITY,
+        1.0f32,
+        0i32,
+        ar_INHERIT_FULL,
+    )
+    let bones = Vec.with_capacity<ba_anim.blend.Bone>(2)
+    bones.push(child)
+    bones.push(root)
+    let arm = art_armature(bones)
+    let local = Vec.with_capacity<Transform>(2)
+    local.push(Transform.default())
+    local.push(Transform.default())
+    let pose = solve(arm, local, math.Mat4.IDENTITY)?
+    art_assert_vec(
+        math.Vec4.truncate(pose[0].w_axis),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        1.0e-6f32,
+    )
+
+    let a = art_make_bone(
+        "a",
+        .Some(1u64),
+        0.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.IDENTITY,
+        1.0f32,
+        0i32,
+        ar_INHERIT_FULL,
+    )
+    let b = art_make_bone(
+        "b",
+        .Some(0u64),
+        0.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.IDENTITY,
+        1.0f32,
+        0i32,
+        ar_INHERIT_FULL,
+    )
+    let cbones = Vec.with_capacity<ba_anim.blend.Bone>(2)
+    cbones.push(a)
+    cbones.push(b)
+    let cyclic = art_armature(cbones)
+    cyclic.roots = Vec.new<u64>()
+    let clocal = Vec.with_capacity<Transform>(2)
+    clocal.push(Transform.default())
+    clocal.push(Transform.default())
+    assert art_solve_fails(cyclic, clocal, math.Mat4.IDENTITY)
+}
+
+test "pole_roll_preserves_the_existing_bend_plane" {
+    let root = math.Mat4.from_rotation_x(0.2f32)
+    let chain = Vec.with_capacity<math.Mat4>(2)
+    chain.push(root)
+    chain.push(math.Mat4.mul(
+        math.Mat4.from_translation(math.Vec4.truncate(root.y_axis)),
+        math.Mat4.from_rotation_x(-0.2f32),
+    ))
+    let lengths = Vec.with_capacity<f32>(2)
+    lengths.push(1.0f32)
+    lengths.push(1.0f32)
+    ba_anim.ik.solve(
+        mut chain,
+        lengths,
+        math.Vec3.scale(math.Vec3.Y, 1.4f32),
+        .Some((math.Vec3.scale(math.Vec3.X, 2.0f32), 0.0f32)),
+        64u64,
+    )?
+    art_assert_vec(
+        math.Vec4.truncate(chain[1].w_axis),
+        math.Vec3.new(0.0f32, 0.7f32, std.f32.sqrt(0.51f32)),
+        1.0e-5f32,
+    )
+}
+
+test "pole_roll_for_single_and_overfolded_chains" {
+    let one = Vec.with_capacity<math.Mat4>(1)
+    one.push(math.Mat4.IDENTITY)
+    let l1 = Vec.with_capacity<f32>(1)
+    l1.push(1.0f32)
+    ba_anim.ik.solve(
+        mut one,
+        l1,
+        math.Vec3.add(math.Vec3.X, math.Vec3.Z),
+        .Some((math.Vec3.scale(math.Vec3.Y, 2.0f32), 0.0f32)),
+        500u64,
+    )?
+    art_assert_vec(math.Vec4.truncate(one[0].x_axis), math.Vec3.Y, 1.0e-5f32)
+    let folded = Vec.with_capacity<math.Mat4>(2)
+    folded.push(math.Mat4.IDENTITY)
+    folded.push(math.Mat4.mul(
+        math.Mat4.from_translation(math.Vec3.Y),
+        math.Mat4.from_rotation_x(ba_anim.f32_to_rad(150.0f32)),
+    ))
+    let l2 = Vec.with_capacity<f32>(2)
+    l2.push(1.0f32)
+    l2.push(3.0f32)
+    let ok = ba_anim.planar.solve(
+        mut folded,
+        l2,
+        math.Vec3.scale(math.Vec3.NEG_Y, 2.5f32),
+        .Some((math.Vec3.scale(math.Vec3.Z, 2.0f32), art_FRAC_PI_2)),
+        500u64,
+    )
+    assert ok
+    art_assert_vec(math.Vec4.truncate(folded[0].x_axis), math.Vec3.X, 1.0e-5f32)
+    art_assert_vec(
+        math.Vec4.truncate(folded[1].w_axis),
+        math.Vec3.new(0.0f32, 0.35000062f32, 0.93674946f32),
+        1.0e-5f32,
+    )
+}
+
+test "convert_local_rejects_missing_bone_and_parent_pose" {
+    let arm = art_chain()
+    assert (try ba_anim.armature.convert_local(
+        arm,
+        1u64,
+        [],
+        math.Mat4.IDENTITY,
+        true,
+    )).is_err()
+    let poses = Vec.with_capacity<math.Mat4>(3u64)
+    poses.push(math.Mat4.IDENTITY)
+    poses.push(math.Mat4.IDENTITY)
+    poses.push(math.Mat4.IDENTITY)
+    assert (try ba_anim.armature.convert_local(
+        arm,
+        3u64,
+        poses.view_of(),
+        math.Mat4.IDENTITY,
+        true,
+    )).is_err()
+    let converted = ba_anim.armature.convert_local(
+        arm,
+        0u64,
+        poses.view_of(),
+        math.Mat4.IDENTITY,
+        true,
+    )?
+    assert math.Mat4.is_finite(converted)
+}
+
+namespace ba_anim.bendy
+
+test "bendy zero ease follows the next control point" {
+    let tangent = math.Vec3.new(1.0f32, 2.0f32, 0.0f32)
+    let got = by_endpoint(math.Vec3.ZERO, tangent)
+    let want = math.Vec3.try_normalize(tangent) ?? math.Vec3.Y
+    assert math.Vec3.distance(got, want) <= 1.0e-6f32
+}
+
+test "bendy straight limit and end clamps" {
+    let n = 2u64
+    while n <= 32u64 {
+        let rings = Vec.with_capacity<math.Mat4>(n + 1u64)
+        let i = 0u64
+        while i <= n {
+            rings.push(math.Mat4.from_translation(
+                math.Vec3.scale(math.Vec3.Y, i.to_f32() / n.to_f32()),
+            ))
+            i += 1u64
+        }
+        let m = by_mapping_new(rings)?
+        let step: i32 = -2i32
+        while step <= 66i32 {
+            let y = step.to_f32() / 64.0f32
+            let actual = by_mapping_index(m, math.Vec3.new(0.31f32, y, 0.77f32))
+            let want = ba_anim.safe_clamp_f32(y, 0.0f32, 1.0f32) * n.to_f32()
+            assert std.f32.abs(actual - want) < 1.0e-5f32
+            step += 1i32
+        }
+        n += 1u64
+    }
+}

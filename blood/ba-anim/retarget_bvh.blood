@@ -1,0 +1,676 @@
+namespace ba_anim.retarget
+
+// BVH motion importer: parses a .bvh text stream (Z-up/Y-up, Mixamo, or
+// optical +X local-axis CMU/ACCAD/LAFAN1) directly into a validated Z-up
+// metric .bmot v1 clip.
+
+@derive(Copy, Show)
+pub struct BvhImportOptions {
+    pub unit_scale: Option<f32> = .None
+    pub looping: bool = false
+}
+
+pub fn BvhImportOptions.default() -> BvhImportOptions {
+    BvhImportOptions {}
+}
+
+@derive(Copy, Eq, Show)
+priv enum BvhChannel {
+    XPos
+    YPos
+    ZPos
+    XRot
+    YRot
+    ZRot
+    Other
+}
+
+priv struct BvhJoint {
+    priv name: str
+    priv parent: i16
+    priv offset: math.Vec3
+    priv end_offset: Option<math.Vec3>
+    priv channels: Vec<BvhChannel>
+    priv chan_start: u64
+}
+
+priv fn rtb_parse_f32(tok: str, what: str) -> f32 fails { ba_anim.AnimError } {
+    let v = try { std.num.parse_f32(tok)? } catch {
+        std.Malformed { .. } => fail ba_anim.err("${what}: invalid float literal")
+    }
+    return v
+}
+
+priv fn rtb_parse_u64(tok: str, what: str) -> u64 fails { ba_anim.AnimError } {
+    let v = try { std.text.parse_u64(tok)? } catch {
+        std.Malformed { .. } => fail ba_anim.err("${what}: invalid integer")
+        std.Overflow { .. } => fail ba_anim.err("${what}: integer overflow")
+    }
+    return v
+}
+
+priv fn rtb_channel_from_token(tok: str) -> BvhChannel {
+    match tok {
+        "Xposition" => .XPos
+        "Yposition" => .YPos
+        "Zposition" => .ZPos
+        "Xrotation" => .XRot
+        "Yrotation" => .YRot
+        "Zrotation" => .ZRot
+        _ => .Other
+    }
+}
+
+priv fn rtb_checked_add(a: u64, b: u64, what: str) -> u64 fails { ba_anim.AnimError } {
+    let r = try std.u64.checked_add(a, b)
+    match r {
+        .Ok(v) => v
+        .Err(_) => fail ba_anim.err("${what} overflow")
+    }
+}
+
+priv fn rtb_checked_mul(a: u64, b: u64, what: str) -> u64 fails { ba_anim.AnimError } {
+    let r = try std.u64.checked_mul(a, b)
+    match r {
+        .Ok(v) => v
+        .Err(_) => fail ba_anim.err("${what} overflow")
+    }
+}
+
+priv fn rtb_check_frame_joint_bytes(frames: u64, joints: u64, what: str) -> () fails { ba_anim.AnimError } {
+    let pairs = rtb_checked_mul(frames, joints, what)?
+    let bytes = rtb_checked_mul(pairs, 16u64, what)?
+    if bytes > std.i64.MAX.to_u64() {
+        fail ba_anim.err("${what} byte size ${bytes} exceeds addressable range")
+    }
+}
+
+pub fn bvh_to_bmot(bvh_text: str, opts: BvhImportOptions) -> ba_anim.bmot.BmotClip fails { ba_anim.AnimError } {
+    let joints = Vec.new<BvhJoint>()
+    let stack = Vec.new<u64>()
+    let total_channels: u64 = 0u64
+    let in_end_site = false
+    let all_lines = std.text.lines(bvh_text)
+    let line_idx: u64 = 0u64
+    let saw_motion = false
+
+    while line_idx < all_lines.len() {
+        let raw_line = all_lines[line_idx]
+        line_idx = line_idx + 1u64
+        let line = std.text.trim(raw_line)
+        if line.len() == 0u64 || std.text.eq_ignore_ascii_case(line, "HIERARCHY") || line == "{" {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(line, "MOTION") {
+            saw_motion = true
+            break
+        }
+        if std.text.starts_with(line, "ROOT ") || std.text.starts_with(line, "JOINT ") {
+            let rest = if std.text.starts_with(line, "ROOT ") {
+                line[5u64..line.len()]
+            } else {
+                line[6u64..line.len()]
+            }
+            let name = std.text.trim(rest)
+            if name.len() == 0u64 {
+                fail ba_anim.err("BVH joint has empty name")
+            }
+            if joints.len() >= 32767u64 {
+                fail ba_anim.err("BVH joint count exceeds BMOT limit 32767")
+            }
+            let parent = if stack.len() == 0u64 {
+                -1i16
+            } else {
+                stack[stack.len() - 1u64].to_i16()
+            }
+            let idx = joints.len()
+            joints.push(BvhJoint {
+                name: name.clone(),
+                parent: parent,
+                offset: math.Vec3.ZERO,
+                end_offset: .None,
+                channels: Vec.new<BvhChannel>(),
+                chan_start: total_channels,
+            })
+            stack.push(idx)
+            in_end_site = false
+        } else if std.text.starts_with(line, "End Site") || std.text.eq_ignore_ascii_case(line, "End Site") {
+            in_end_site = true
+        } else if std.text.starts_with(line, "OFFSET") {
+            let rest = line[6u64..line.len()]
+            let toks = std.text.split_whitespace(rest)
+            if toks.len() < 1u64 {
+                fail ba_anim.err("BVH OFFSET missing X")
+            }
+            let x = rtb_parse_f32(toks[0u64], "BVH OFFSET X")?
+            if toks.len() < 2u64 {
+                fail ba_anim.err("BVH OFFSET missing Y")
+            }
+            let y = rtb_parse_f32(toks[1u64], "BVH OFFSET Y")?
+            if toks.len() < 3u64 {
+                fail ba_anim.err("BVH OFFSET missing Z")
+            }
+            let z = rtb_parse_f32(toks[2u64], "BVH OFFSET Z")?
+            if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)) {
+                fail ba_anim.err("non-finite BVH OFFSET")
+            }
+            if stack.len() == 0u64 {
+                fail ba_anim.err("BVH OFFSET outside joint")
+            }
+            let cur = stack[stack.len() - 1u64]
+            if in_end_site {
+                joints[cur].end_offset = .Some(math.Vec3.new(x, y, z))
+            } else {
+                joints[cur].offset = math.Vec3.new(x, y, z)
+            }
+        } else if std.text.starts_with(line, "CHANNELS") {
+            let rest = line[8u64..line.len()]
+            let toks = std.text.split_whitespace(rest)
+            if toks.len() < 1u64 {
+                fail ba_anim.err("BVH CHANNELS missing count")
+            }
+            let count = rtb_parse_u64(toks[0u64], "BVH CHANNELS count")?
+            let chans = Vec.new<BvhChannel>()
+            let ci: u64 = 0u64
+            while ci < count {
+                if ci >= toks.len() - 1u64 {
+                    fail ba_anim.err("BVH CHANNELS truncated")
+                }
+                chans.push(rtb_channel_from_token(toks[ci + 1u64]))
+                ci = ci + 1u64
+            }
+            if stack.len() == 0u64 {
+                fail ba_anim.err("BVH CHANNELS outside joint")
+            }
+            let cur = stack[stack.len() - 1u64]
+            joints[cur].chan_start = total_channels
+            joints[cur].channels = chans
+            total_channels = rtb_checked_add(total_channels, count, "BVH channel count")?
+        } else if line == "}" {
+            if in_end_site {
+                in_end_site = false
+            } else {
+                let _ = stack.try_pop()
+            }
+        }
+    }
+
+    if !saw_motion {
+        fail ba_anim.err("BVH missing MOTION section")
+    }
+    if joints.len() == 0u64 {
+        fail ba_anim.err("BVH has 0 joints")
+    }
+    if !(total_channels > 0u64) {
+        fail ba_anim.err("BVH has 0 channels")
+    }
+
+    let frame_time: f32 = 1.0f32 / 30.0f32
+    let raw_frames = Vec.new<Vec<f32>>()
+    let declared_frames: Option<u64> = .None
+
+    while line_idx < all_lines.len() {
+        let raw_line = all_lines[line_idx]
+        line_idx = line_idx + 1u64
+        let line = std.text.trim(raw_line)
+        if line.len() == 0u64 {
+            continue
+        }
+        if std.text.starts_with(line, "Frames:") {
+            let rest = line[7u64..line.len()]
+            let declared = rtb_parse_u64(std.text.trim(rest), "BVH Frames")?
+            if declared > std.u32.MAX.to_u64() {
+                fail ba_anim.err("BVH declared frame count ${declared} exceeds BMOT limit")
+            }
+            rtb_check_frame_joint_bytes(declared, joints.len(), "BVH declared frame * joint")?
+            declared_frames = .Some(declared)
+            let reserve_n = if declared < 16384u64 { declared } else { 16384u64 }
+            raw_frames.reserve(reserve_n)
+            continue
+        }
+        if std.text.starts_with(line, "Frame Time:") {
+            let rest = line[11u64..line.len()]
+            frame_time = rtb_parse_f32(std.text.trim(rest), "BVH Frame Time")?
+            if !(std.f32.is_finite(frame_time) && frame_time > 0.0f32) {
+                fail ba_anim.err("invalid BVH Frame Time ${frame_time}")
+            }
+            continue
+        }
+        let row = Vec.new<f32>()
+        let toks = std.text.split_whitespace(line)
+        for tok in toks {
+            let v = rtb_parse_f32(tok, "BVH frame")?
+            if !std.f32.is_finite(v) {
+                fail ba_anim.err("non-finite float in BVH frame ${raw_frames.len()}")
+            }
+            row.push(v)
+        }
+        if row.len() != total_channels {
+            fail ba_anim.err("BVH frame ${raw_frames.len()} has ${row.len()} channels, expected ${total_channels}")
+        }
+        if raw_frames.len() >= std.u32.MAX.to_u64() {
+            fail ba_anim.err("BVH frame count exceeds BMOT limit")
+        }
+        if declared_frames is .Some(d) {
+            if raw_frames.len() >= d {
+                fail ba_anim.err("BVH contains more frames than declared ${d}")
+            }
+        }
+        rtb_check_frame_joint_bytes(raw_frames.len() + 1u64, joints.len(), "BVH frame * joint")?
+        raw_frames.push(row)
+    }
+
+    if declared_frames is .Some(d) {
+        if raw_frames.len() != d {
+            fail ba_anim.err("BVH parsed ${raw_frames.len()} frames but declared ${d}")
+        }
+    }
+    if raw_frames.len() == 0u64 {
+        fail ba_anim.err("BVH MOTION contains 0 frames")
+    }
+    let n_frames_check = raw_frames.len()
+    if n_frames_check > std.u32.MAX.to_u64() {
+        fail ba_anim.err("BVH frame count ${n_frames_check} exceeds BMOT limit")
+    }
+    rtb_check_frame_joint_bytes(n_frames_check, joints.len(), "BVH frame * joint")?
+    let fps = 1.0f32 / frame_time
+    if !(std.f32.is_finite(fps) && fps > 0.0f32) {
+        fail ba_anim.err("invalid BVH Frame Time ${frame_time}")
+    }
+
+    let seen_names = Map.new<str, u64>()
+    let jn: u64 = 0u64
+    while jn < joints.len() {
+        let count = match seen_names.lookup_str(joints[jn].name) {
+            .Some(c) => c + 1u64,
+            .None => 1u64
+        }
+        seen_names.insert(joints[jn].name.clone(), count)
+        if count > 1u64 {
+            let old = joints[jn].name.clone()
+            joints[jn].name = "${old}_${count}"
+        }
+        jn = jn + 1u64
+    }
+
+    let is_mixamo = false
+    let mi: u64 = 0u64
+    while mi < joints.len() {
+        let low = std.text.ascii_lower_str(joints[mi].name)
+        if std.text.starts_with(low, "mixamorig") {
+            is_mixamo = true
+        }
+        mi = mi + 1u64
+    }
+    let rig_kind = if is_mixamo {
+        ba_anim.bmot.RigKind.Mixamo
+    } else {
+        ba_anim.bmot.RigKind.Bvh
+    }
+
+    let n_joints = joints.len()
+    let rest_pos = Vec.filled<math.Vec3>(n_joints, math.Vec3.ZERO)
+    let roles = Map.new<LimbRole, u64>()
+    let ri: u64 = 0u64
+    while ri < n_joints {
+        let off = joints[ri].offset
+        let p = joints[ri].parent
+        if p >= 0i16 {
+            rest_pos[ri] = math.Vec3.add(rest_pos[p.to_u64()], off)
+        } else {
+            rest_pos[ri] = off
+        }
+        if classify_joint_role(joints[ri].name) is .Some(role) {
+            if !roles.contains(role) {
+                roles.insert(role, ri)
+            }
+        }
+        ri = ri + 1u64
+    }
+
+    let pelvis_idx = match roles.lookup(LimbRole.Pelvis) {
+        .Some(v) => v,
+        .None => 0u64
+    }
+    let head_idx = roles.lookup(LimbRole.Head)
+    let l_thigh = roles.lookup(LimbRole.LeftThigh)
+    let l_shin = roles.lookup(LimbRole.LeftShin)
+    let l_ankle = roles.lookup(LimbRole.LeftAnkle)
+
+    let is_optical_x = true
+    let opt_roles: [LimbRole; 4] = [
+        LimbRole.LeftShin,
+        LimbRole.RightShin,
+        LimbRole.LeftForearm,
+        LimbRole.RightForearm,
+    ]
+    for role in opt_roles {
+        match roles.lookup(role) {
+            .Some(idx) => {
+                let o = joints[idx].offset
+                if !(o.x > 0.0f32 && std.f32.hypot(o.y, o.z) < 0.015f32 * o.x) {
+                    is_optical_x = false
+                }
+            }
+            .None => {
+                is_optical_x = false
+            }
+        }
+    }
+    match l_thigh {
+        .Some(idx) => {
+            if !(std.f32.abs(joints[idx].offset.z) > 1.0e-4f32) {
+                is_optical_x = false
+            }
+        }
+        .None => {
+            is_optical_x = false
+        }
+    }
+
+    let raw_leg_len: f32 = match (l_thigh, l_shin, l_ankle) {
+        (.Some(th), .Some(sh), .Some(an)) => {
+            let l1 = if is_optical_x {
+                math.Vec3.length(joints[sh].offset)
+            } else {
+                math.Vec3.length(math.Vec3.sub(rest_pos[sh], rest_pos[th]))
+            }
+            let l2 = if is_optical_x {
+                math.Vec3.length(joints[an].offset)
+            } else {
+                math.Vec3.length(math.Vec3.sub(rest_pos[an], rest_pos[sh]))
+            }
+            std.f32.max(l1 + l2, 1.0e-4f32)
+        }
+        _ => {
+            let base = match head_idx {
+                .Some(hd) => {
+                    math.Vec3.length(math.Vec3.sub(rest_pos[hd], rest_pos[pelvis_idx])) * 1.1f32
+                }
+                .None => 0.82f32
+            }
+            std.f32.max(base, 1.0e-4f32)
+        }
+    }
+
+    let unit_scale = match opts.unit_scale {
+        .Some(v) => v,
+        .None => {
+            if raw_leg_len > 40.0f32 {
+                0.01f32
+            } else if raw_leg_len > 15.0f32 {
+                0.0254f32
+            } else if raw_leg_len > 3.0f32 {
+                0.056444f32
+            } else {
+                1.0f32
+            }
+        }
+    }
+    if !(std.f32.is_finite(unit_scale) && unit_scale > 0.0f32) {
+        fail ba_anim.err("invalid BVH unit_scale ${unit_scale}")
+    }
+
+    let basis_y_up_pos_x = math.Mat3.from_cols(
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+    )
+    let basis_y_up_neg_x = math.Mat3.from_cols(
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    )
+    let basis_z_up_neg_x = math.Mat3.from_cols(
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    )
+
+    let basis = if is_optical_x {
+        basis_y_up_pos_x
+    } else {
+        let up_is_z = match head_idx {
+            .Some(hd) => {
+                let v = math.Vec3.sub(rest_pos[hd], rest_pos[pelvis_idx])
+                std.f32.abs(v.z) > std.f32.abs(v.y) && std.f32.abs(v.z) > std.f32.abs(v.x)
+            }
+            .None => false
+        }
+        let lx = match l_thigh {
+            .Some(th) => rest_pos[th].x - rest_pos[pelvis_idx].x,
+            .None => 1.0f32
+        }
+        if up_is_z {
+            if lx >= -1.0e-4f32 {
+                math.Mat3.IDENTITY
+            } else {
+                basis_z_up_neg_x
+            }
+        } else if lx >= -1.0e-4f32 {
+            basis_y_up_pos_x
+        } else {
+            basis_y_up_neg_x
+        }
+    }
+    let basis_t = math.Mat3.transpose(basis)
+
+    let optical_bind = Vec.filled<math.Mat3>(n_joints, math.Mat3.IDENTITY)
+    let optical_inv = Vec.filled<math.Mat3>(n_joints, math.Mat3.IDENTITY)
+    if is_optical_x {
+        let torso = math.Mat3.from_cols(
+            math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+            math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        )
+        let leg = math.Mat3.from_cols(
+            math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+            math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        )
+        let shoe_cols = math.Mat3.from_cols(
+            math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        )
+        let shoe = math.Mat3.mul(shoe_cols, math.Mat3.from_rotation_x(0.37f32))
+        let oj: u64 = 0u64
+        while oj < n_joints {
+            optical_inv[oj] = torso
+            optical_bind[oj] = math.Mat3.mul(torso, basis)
+            oj = oj + 1u64
+        }
+        let side_idx: u64 = 0u64
+        while side_idx < 2u64 {
+            let is_left = side_idx == 0u64
+            let s = if is_left { 1.0f32 } else { -1.0f32 }
+            let arm = math.Mat3.from_cols(
+                math.Vec3.new(s, 0.0f32, 0.0f32),
+                math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+                math.Vec3.new(0.0f32, 0.0f32, s),
+            )
+            let side_roles: [LimbRole; 8] = if is_left {
+                [
+                    LimbRole.LeftThigh,
+                    LimbRole.LeftShin,
+                    LimbRole.LeftAnkle,
+                    LimbRole.LeftBall,
+                    LimbRole.LeftClavicle,
+                    LimbRole.LeftUpperArm,
+                    LimbRole.LeftForearm,
+                    LimbRole.LeftWrist,
+                ]
+            } else {
+                [
+                    LimbRole.RightThigh,
+                    LimbRole.RightShin,
+                    LimbRole.RightAnkle,
+                    LimbRole.RightBall,
+                    LimbRole.RightClavicle,
+                    LimbRole.RightUpperArm,
+                    LimbRole.RightForearm,
+                    LimbRole.RightWrist,
+                ]
+            }
+            for role in side_roles {
+                match roles.lookup(role) {
+                    .Some(idx) => {
+                        let inv = match role {
+                            .LeftAnkle | .RightAnkle | .LeftBall | .RightBall => shoe
+                            .LeftThigh | .RightThigh | .LeftShin | .RightShin => leg
+                            _ => arm
+                        }
+                        optical_inv[idx] = inv
+                        optical_bind[idx] = math.Mat3.mul(inv, basis)
+                    }
+                    .None => {}
+                }
+            }
+            side_idx = side_idx + 1u64
+        }
+    }
+
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(n_joints)
+    let rj: u64 = 0u64
+    while rj < n_joints {
+        let p = joints[rj].parent
+        let off_m = if is_optical_x {
+            if p >= 0i16 {
+                let inv_t = math.Mat3.transpose(optical_inv[p.to_u64()])
+                math.Mat3.mul_vec3(inv_t, math.Vec3.scale(joints[rj].offset, unit_scale))
+            } else {
+                math.Mat3.mul_vec3(basis, math.Vec3.scale(joints[rj].offset, unit_scale))
+            }
+        } else {
+            math.Mat3.mul_vec3(basis, math.Vec3.scale(joints[rj].offset, unit_scale))
+        }
+        rest_offsets.push(ba_anim.v3_to_arr(off_m))
+        rj = rj + 1u64
+    }
+
+    let n_frames = raw_frames.len()
+    let root_pos = Vec.with_capacity<[f32; 3]>(n_frames)
+    let joint_rot = Vec.with_capacity<[f32; 4]>(rtb_checked_mul(n_frames, n_joints, "BVH joint_rot capacity")?)
+    let world_src = Vec.filled<math.Mat3>(n_joints, math.Mat3.IDENTITY)
+    let world_zup = Vec.filled<math.Mat3>(n_joints, math.Mat3.IDENTITY)
+
+    for row in raw_frames {
+        let r_pos = math.Vec3.scale(joints[0u64].offset, unit_scale)
+        let fj: u64 = 0u64
+        while fj < n_joints {
+            let chan_len = joints[fj].channels.len()
+            let chan_start = joints[fj].chan_start
+            if fj == 0u64 {
+                let has_pos = false
+                let px = 0.0f32
+                let py = 0.0f32
+                let pz = 0.0f32
+                let ci: u64 = 0u64
+                while ci < chan_len {
+                    let c = joints[fj].channels[ci]
+                    let v = row[chan_start + ci]
+                    match c {
+                        .XPos => {
+                            px = v
+                            has_pos = true
+                        }
+                        .YPos => {
+                            py = v
+                            has_pos = true
+                        }
+                        .ZPos => {
+                            pz = v
+                            has_pos = true
+                        }
+                        _ => {}
+                    }
+                    ci = ci + 1u64
+                }
+                if has_pos {
+                    r_pos = math.Vec3.scale(math.Vec3.new(px, py, pz), unit_scale)
+                }
+            }
+            let local_m = math.Mat3.IDENTITY
+            let ci2: u64 = 0u64
+            while ci2 < chan_len {
+                let c = joints[fj].channels[ci2]
+                let deg = row[chan_start + ci2]
+                let rad = deg * DEG_TO_RAD
+                match c {
+                    .XRot => {
+                        local_m = math.Mat3.mul(local_m, math.Mat3.from_rotation_x(rad))
+                    }
+                    .YRot => {
+                        local_m = math.Mat3.mul(local_m, math.Mat3.from_rotation_y(rad))
+                    }
+                    .ZRot => {
+                        local_m = math.Mat3.mul(local_m, math.Mat3.from_rotation_z(rad))
+                    }
+                    _ => {}
+                }
+                ci2 = ci2 + 1u64
+            }
+            let p = joints[fj].parent
+            world_src[fj] = if p >= 0i16 {
+                math.Mat3.mul(world_src[p.to_u64()], local_m)
+            } else {
+                local_m
+            }
+            let src_aligned = if is_optical_x {
+                math.Mat3.mul(world_src[fj], optical_bind[fj])
+            } else {
+                world_src[fj]
+            }
+            world_zup[fj] = math.Mat3.mul(math.Mat3.mul(basis, src_aligned), basis_t)
+            fj = fj + 1u64
+        }
+        root_pos.push(ba_anim.v3_to_arr(math.Mat3.mul_vec3(basis, r_pos)))
+
+        let qj: u64 = 0u64
+        while qj < n_joints {
+            let p = joints[qj].parent
+            let rel = if p >= 0i16 {
+                math.Mat3.mul(math.Mat3.transpose(world_zup[p.to_u64()]), world_zup[qj])
+            } else {
+                world_zup[qj]
+            }
+            joint_rot.push(ba_anim.q_to_xyzw_arr(quat_from_mat3_clean(rel)))
+            qj = qj + 1u64
+        }
+    }
+
+    let parent_indices = Vec.with_capacity<i16>(n_joints)
+    let joint_names = Vec.with_capacity<str>(n_joints)
+    let gj: u64 = 0u64
+    while gj < n_joints {
+        parent_indices.push(joints[gj].parent)
+        joint_names.push(joints[gj].name.clone())
+        gj = gj + 1u64
+    }
+    let foot_contacts = estimate_foot_contacts(
+        parent_indices.view_of(),
+        rest_offsets.view_of(),
+        joint_names.view_of(),
+        root_pos.view_of(),
+        joint_rot.view_of(),
+        fps,
+    )
+    let key_author = Vec.filled<ba_anim.bmot.KeyProvenance>(n_frames, ba_anim.bmot.KeyProvenance.Agent)
+
+    let clip = ba_anim.bmot.BmotClip {
+        fps: fps,
+        rig_kind: rig_kind,
+        looping: opts.looping,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: Vec.new<str>(),
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .Some(foot_contacts),
+        key_author: .Some(key_author),
+        blendshapes: Vec.new<f32>(),
+    }
+    clip.validate()?
+    return clip
+}

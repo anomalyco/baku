@@ -1,0 +1,1165 @@
+namespace ba_anim.bmot
+
+// .bmot v1 versioned little-endian binary motion codec (BMOT, version 1).
+//
+// Layout (all multi-byte integers and IEEE-754 floats are little-endian):
+// - Header (HEADER_BYTES = 128, 64-byte aligned):
+//   - [0..4]    magic: "BMOT"
+//   - [4..8]    version: u32 = 1
+//   - [8..12]   flags: u32 (FLAG_CONTACTS, FLAG_AUTHOR, FLAG_LOOPING)
+//   - [12..16]  fps: f32 (finite, > 0.0)
+//   - [16..20]  frame_count: u32 (>= 1)
+//   - [20..24]  joint_count: u32 (>= 1)
+//   - [24..28]  blendshape_count: u32
+//   - [28..32]  rig_kind: u32 (0=Canonical, 1=Mhr, 2=Smpl, 3=Mixamo, 4=Bvh)
+//   - [32..96]  reserved: [u8; 64] (must be all zeros in v1)
+//   - [96..128] blake3_payload_hash: [u8; 32] (BLAKE3 digest of bytes[128..])
+// - Payload (bytes[128..], 16-byte aligned numeric sections):
+//   - parent_indices: [i16; joint_count] (-1 root, else valid acyclic index),
+//     padded with 0u8 to a 4-byte boundary.
+//   - rest_offsets: [[f32; 3]; joint_count] (meters, finite).
+//   - Compact UTF-8 string table: joint_count joint names followed by
+//     blendshape_count blendshape names, each len: u16 + UTF-8 bytes
+//     (non-empty, unique), padded with 0u8 to a 16-byte file boundary.
+//   - root_pos: [[f32; 3]; frame_count] (meters, Z-up, finite).
+//   - joint_rot: [[f32; 4]; frame_count * joint_count] ([x, y, z, w] unit quats).
+//   - foot_contacts (iff FLAG_CONTACTS): [[f32; 4]; frame_count].
+//   - blendshapes (iff blendshape_count > 0): [f32; frame_count * blendshape_count].
+//   - key_author (iff FLAG_AUTHOR): [u8; frame_count] (0=Animator, 1=Agent).
+
+pub const BMOT_MAGIC: [u8; 4] = [66u8, 77u8, 79u8, 84u8]
+pub const BMOT_VERSION: u32 = 1u32
+pub const HEADER_BYTES: u64 = 128u64
+pub const FLAG_CONTACTS: u32 = 1u32
+pub const FLAG_AUTHOR: u32 = 2u32
+pub const FLAG_LOOPING: u32 = 4u32
+
+priv const KNOWN_FLAGS: u32 = 7u32
+priv const QUAT_NORM_SQ_TOL: f32 = 0.025f32
+priv const FOOT_MIN: f32 = -0.001f32
+priv const FOOT_MAX: f32 = 1.001f32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RigKind {
+    Canonical
+    Mhr
+    Smpl
+    Mixamo
+    Bvh
+}
+
+pub fn RigKind.as_u32(k: RigKind) -> u32 {
+    match k {
+        .Canonical => 0u32
+        .Mhr => 1u32
+        .Smpl => 2u32
+        .Mixamo => 3u32
+        .Bvh => 4u32
+    }
+}
+
+pub fn RigKind.from_u32(raw: u32) -> RigKind fails { ba_anim.AnimError } {
+    if raw == 0u32 { return .Canonical }
+    if raw == 1u32 { return .Mhr }
+    if raw == 2u32 { return .Smpl }
+    if raw == 3u32 { return .Mixamo }
+    if raw == 4u32 { return .Bvh }
+    fail ba_anim.err("unsupported .bmot rig_kind ${raw}")
+}
+
+pub fn RigKind.as_str(k: RigKind) -> str {
+    match k {
+        .Canonical => "canonical"
+        .Mhr => "mhr"
+        .Smpl => "smpl"
+        .Mixamo => "mixamo"
+        .Bvh => "bvh"
+    }
+}
+
+pub fn RigKind.parse(name: str) -> RigKind fails { ba_anim.AnimError } {
+    let low = std.text.ascii_lower_str(std.text.trim(name))
+    if low == "canonical" { return .Canonical }
+    if low == "mhr" { return .Mhr }
+    if low == "smpl" || low == "smplx" || low == "smpl-x" { return .Smpl }
+    if low == "mixamo" { return .Mixamo }
+    if low == "bvh" { return .Bvh }
+    fail ba_anim.err("unknown rig_kind '${low}'")
+}
+
+// Per-frame keyframe provenance stored when FLAG_AUTHOR is set.
+// Canonical wire values: 0 = Animator, 1 = Agent.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyProvenance {
+    Animator
+    Agent
+}
+
+pub fn KeyProvenance.as_u8(k: KeyProvenance) -> u8 {
+    match k {
+        .Animator => 0u8
+        .Agent => 1u8
+    }
+}
+
+pub fn KeyProvenance.from_u8(raw: u8) -> KeyProvenance fails { ba_anim.AnimError } {
+    if raw == 0u8 { return .Animator }
+    if raw == 1u8 { return .Agent }
+    fail ba_anim.err("invalid .bmot key_author value ${raw} (expected 0=Animator or 1=Agent)")
+}
+
+pub fn KeyProvenance.as_str(k: KeyProvenance) -> str {
+    match k {
+        .Animator => "animator"
+        .Agent => "agent"
+    }
+}
+
+pub fn KeyProvenance.from_key_author(a: ba_anim.key_author.KeyAuthor) -> KeyProvenance {
+    match a {
+        .Animator => .Animator
+        .Agent => .Agent
+    }
+}
+
+pub fn KeyProvenance.to_key_author(k: KeyProvenance) -> ba_anim.key_author.KeyAuthor {
+    match k {
+        .Animator => ba_anim.key_author.KeyAuthor.Animator
+        .Agent => ba_anim.key_author.KeyAuthor.Agent
+    }
+}
+
+// Parsed 128-byte .bmot v1 header.
+@derive(Copy, Show)
+pub struct BmotHeader {
+    pub version: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub fps: f32 = 0.0f32
+    pub frame_count: u32 = 0u32
+    pub joint_count: u32 = 0u32
+    pub blendshape_count: u32 = 0u32
+    pub rig_kind: RigKind = .Canonical
+    pub blake3_payload_hash: [u8; 32] = [0u8; 32]
+}
+
+pub fn BmotHeader.has_contacts(h: BmotHeader) -> bool {
+    (h.flags & FLAG_CONTACTS) != 0u32
+}
+
+pub fn BmotHeader.has_author(h: BmotHeader) -> bool {
+    (h.flags & FLAG_AUTHOR) != 0u32
+}
+
+pub fn BmotHeader.is_looping(h: BmotHeader) -> bool {
+    (h.flags & FLAG_LOOPING) != 0u32
+}
+
+pub fn BmotHeader.payload_blake3_hex(h: BmotHeader) -> str {
+    hex_32(h.blake3_payload_hash)
+}
+
+// Lightweight summary returned by inspect_bmot_bytes.
+pub struct BmotSummary {
+    pub header: BmotHeader = BmotHeader {}
+    pub joint_names: Vec<str> = []
+    pub parent_indices: Vec<i16> = []
+    pub blendshape_names: Vec<str> = []
+    pub total_bytes: u64 = 0u64
+    pub file_blake3_hex: str = ""
+    pub agent_frames: u64 = 0u64
+    pub animator_frames: u64 = 0u64
+}
+
+// Decoded in-memory .bmot v1 motion clip.
+pub struct BmotClip {
+    pub fps: f32 = 0.0f32
+    pub rig_kind: RigKind = .Canonical
+    pub looping: bool = false
+    pub joint_names: Vec<str> = []
+    pub parent_indices: Vec<i16> = []
+    pub rest_offsets: Vec<[f32; 3]> = []
+    pub blendshape_names: Vec<str> = []
+    // [f32; 3] per frame (len == frame_count), meters, Z-up.
+    pub root_pos: Vec<[f32; 3]> = []
+    // [x, y, z, w] unit quaternion per (frame, joint).
+    pub joint_rot: Vec<[f32; 4]> = []
+    // Optional [l_heel, l_toe, r_heel, r_toe] per frame.
+    pub foot_contacts: Option<Vec<[f32; 4]>> = .None
+    // Optional keyframe author per frame.
+    pub key_author: Option<Vec<KeyProvenance>> = .None
+    // Optional blendshape weights (len == frame_count * blendshape_count).
+    pub blendshapes: Vec<f32> = []
+}
+
+pub fn BmotHeader.eq(a: BmotHeader, b: BmotHeader) -> bool {
+    a.version == b.version &&
+        a.flags == b.flags &&
+        a.fps == b.fps &&
+        a.frame_count == b.frame_count &&
+        a.joint_count == b.joint_count &&
+        a.blendshape_count == b.blendshape_count &&
+        a.rig_kind == b.rig_kind &&
+        bm_hash32_eq(a.blake3_payload_hash, b.blake3_payload_hash)
+}
+
+pub fn BmotSummary.eq(a: BmotSummary, b: BmotSummary) -> bool {
+    BmotHeader.eq(a.header, b.header) &&
+        bm_str_vec_eq(a.joint_names, b.joint_names) &&
+        bm_i16_vec_eq(a.parent_indices, b.parent_indices) &&
+        bm_str_vec_eq(a.blendshape_names, b.blendshape_names) &&
+        a.total_bytes == b.total_bytes &&
+        a.file_blake3_hex == b.file_blake3_hex &&
+        a.agent_frames == b.agent_frames &&
+        a.animator_frames == b.animator_frames
+}
+
+pub fn BmotClip.eq(a: BmotClip, b: BmotClip) -> bool {
+    a.fps == b.fps &&
+        a.rig_kind == b.rig_kind &&
+        a.looping == b.looping &&
+        bm_str_vec_eq(a.joint_names, b.joint_names) &&
+        bm_i16_vec_eq(a.parent_indices, b.parent_indices) &&
+        bm_vec3_vec_eq(a.rest_offsets, b.rest_offsets) &&
+        bm_str_vec_eq(a.blendshape_names, b.blendshape_names) &&
+        bm_vec3_vec_eq(a.root_pos, b.root_pos) &&
+        bm_vec4_vec_eq(a.joint_rot, b.joint_rot) &&
+        bm_contacts_eq(a.foot_contacts, b.foot_contacts) &&
+        bm_authors_eq(a.key_author, b.key_author) &&
+        bm_f32_vec_eq(a.blendshapes, b.blendshapes)
+}
+
+pub fn BmotClip.frame_count(clip: BmotClip) -> u64 {
+    clip.root_pos.len()
+}
+
+pub fn BmotClip.joint_count(clip: BmotClip) -> u64 {
+    clip.joint_names.len()
+}
+
+pub fn BmotClip.blendshape_count(clip: BmotClip) -> u64 {
+    clip.blendshape_names.len()
+}
+
+pub fn BmotClip.flags(clip: BmotClip) -> u32 {
+    let flags: u32 = 0u32
+    if clip.foot_contacts is .Some(_) {
+        flags = flags | FLAG_CONTACTS
+    }
+    if clip.key_author is .Some(_) {
+        flags = flags | FLAG_AUTHOR
+    }
+    if clip.looping {
+        flags = flags | FLAG_LOOPING
+    }
+    flags
+}
+
+pub fn BmotClip.duration_seconds(clip: BmotClip) -> f32 {
+    let frames = clip.frame_count()
+    if frames <= 1u64 || clip.fps <= 0.0f32 {
+        0.0f32
+    } else {
+        (frames - 1u64).to_f32() / clip.fps
+    }
+}
+
+pub fn BmotClip.joint_quat(clip: BmotClip, frame: u64, joint: u64) -> [f32; 4] requires frame < clip.frame_count() && joint < clip.joint_count() {
+    clip.joint_rot[frame * clip.joint_names.len() + joint]
+}
+
+pub fn BmotClip.set_joint_quat(mut clip: BmotClip, frame: u64, joint: u64, quat_xyzw: [f32; 4]) requires frame < clip.frame_count() && joint < clip.joint_count() {
+    let j = clip.joint_names.len()
+    clip.joint_rot[frame * j + joint] = quat_xyzw
+}
+
+pub fn BmotClip.try_joint_quat(clip: BmotClip, frame: u64, joint: u64) -> [f32; 4] fails { ba_anim.AnimError } {
+    let index = bm_joint_index(clip, frame, joint)?
+    clip.joint_rot[index]
+}
+
+pub fn BmotClip.try_set_joint_quat(mut clip: BmotClip, frame: u64, joint: u64, quat_xyzw: [f32; 4]) fails { ba_anim.AnimError } {
+    let index = bm_joint_index(clip, frame, joint)?
+    clip.joint_rot[index] = quat_xyzw
+}
+
+pub fn BmotClip.joint_index(clip: BmotClip, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < clip.joint_names.len() {
+        if clip.joint_names[i] == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Strict fail-closed validation of all structural, numerical, and quaternion invariants.
+pub fn BmotClip.validate(clip: BmotClip) -> () fails { ba_anim.AnimError } {
+    if !(std.f32.is_finite(clip.fps) && clip.fps > 0.0f32) {
+        fail bm_err("invalid .bmot fps ${clip.fps}: must be finite and > 0")
+    }
+    let frames = clip.root_pos.len()
+    let joints = clip.joint_names.len()
+    let shapes = clip.blendshape_names.len()
+    if frames < 1u64 { fail bm_err(".bmot clip must contain at least 1 frame") }
+    if joints < 1u64 { fail bm_err(".bmot clip must contain at least 1 joint") }
+    if frames > 4294967295u64 { fail bm_err("frame_count overflow") }
+    if joints > 4294967295u64 { fail bm_err("joint_count overflow") }
+    if shapes > 4294967295u64 { fail bm_err("blendshape_count overflow") }
+    if joints > 32767u64 {
+        fail bm_err("joint_count ${joints} exceeds i16 parent index range")
+    }
+    if clip.parent_indices.len() != joints {
+        fail bm_err("parent_indices length ${clip.parent_indices.len()} != joint_count ${joints}")
+    }
+    if clip.rest_offsets.len() != joints {
+        fail bm_err("rest_offsets length ${clip.rest_offsets.len()} != joint_count ${joints}")
+    }
+    let expected_rots = bm_checked_mul(frames, joints, "frame_count * joint_count")?
+    if clip.joint_rot.len() != expected_rots {
+        fail bm_err("joint_rot length ${clip.joint_rot.len()} != frame_count * joint_count (${expected_rots})")
+    }
+    bm_validate_string_table(clip.joint_names, "joint")?
+    if shapes > 0u64 {
+        bm_validate_string_table(clip.blendshape_names, "blendshape")?
+    }
+    bm_validate_parent_graph(clip.parent_indices)?
+
+    let j: u64 = 0u64
+    while j < clip.rest_offsets.len() {
+        let off = clip.rest_offsets[j]
+        if !(std.f32.is_finite(off[0]) && std.f32.is_finite(off[1]) && std.f32.is_finite(off[2])) {
+            fail bm_err("non-finite rest_offset at joint ${j}")
+        }
+        j += 1u64
+    }
+    let f: u64 = 0u64
+    while f < clip.root_pos.len() {
+        let pos = clip.root_pos[f]
+        if !(std.f32.is_finite(pos[0]) && std.f32.is_finite(pos[1]) && std.f32.is_finite(pos[2])) {
+            fail bm_err("non-finite root_pos at frame ${f}")
+        }
+        f += 1u64
+    }
+    let idx: u64 = 0u64
+    while idx < clip.joint_rot.len() {
+        let q = clip.joint_rot[idx]
+        if !(std.f32.is_finite(q[0]) && std.f32.is_finite(q[1]) && std.f32.is_finite(q[2]) && std.f32.is_finite(q[3])) {
+            fail bm_err("non-finite joint_rot at index ${idx}")
+        }
+        let norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+        if std.f32.abs(norm_sq - 1.0f32) > QUAT_NORM_SQ_TOL {
+            fail bm_err("unnormalized quaternion at index ${idx} (norm_sq=${norm_sq})")
+        }
+        idx += 1u64
+    }
+    if clip.foot_contacts is .Some(contacts) {
+        if contacts.len() != frames {
+            fail bm_err("foot_contacts length ${contacts.len()} != frame_count ${frames}")
+        }
+        let cf: u64 = 0u64
+        while cf < contacts.len() {
+            let c = contacts[cf]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let w = c[k]
+                if !(std.f32.is_finite(w) && w >= FOOT_MIN && w <= FOOT_MAX) {
+                    fail bm_err("invalid foot_contact weight ${w} at frame ${cf}")
+                }
+                k += 1u64
+            }
+            cf += 1u64
+        }
+    }
+    if clip.key_author is .Some(authors) {
+        if authors.len() != frames {
+            fail bm_err("key_author length ${authors.len()} != frame_count ${frames}")
+        }
+    }
+    let expected_shapes = bm_checked_mul(frames, shapes, "frame_count * blendshape_count")?
+    if clip.blendshapes.len() != expected_shapes {
+        fail bm_err("blendshapes length ${clip.blendshapes.len()} != ${expected_shapes}")
+    }
+    let si: u64 = 0u64
+    while si < clip.blendshapes.len() {
+        let w = clip.blendshapes[si]
+        if !std.f32.is_finite(w) {
+            fail bm_err("non-finite blendshape weight at index ${si}")
+        }
+        si += 1u64
+    }
+}
+
+// Encode this clip to .bmot v1 bytes, stamping the 32-byte BLAKE3 payload digest.
+pub fn BmotClip.encode(clip: BmotClip) -> Vec<u8> fails { ba_anim.AnimError } {
+    clip.validate()?
+    let frames = clip.frame_count()
+    let joints = clip.joint_count()
+    let shapes = clip.blendshape_count()
+    let flags = clip.flags()
+
+    let parent_bytes = bm_checked_mul(joints, 2u64, "parent_indices byte")?
+    let parent_padded = bm_align_up(parent_bytes, 4u64)?
+    let rest_bytes = bm_checked_mul(joints, 12u64, "rest_offsets byte")?
+    let str_bytes: u64 = 0u64
+    let si: u64 = 0u64
+    while si < clip.joint_names.len() {
+        let n = clip.joint_names[si].len()
+        str_bytes = bm_checked_add(str_bytes, bm_checked_add(2u64, n, "string table")?, "string table")?
+        si += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < clip.blendshape_names.len() {
+        let n = clip.blendshape_names[bi].len()
+        str_bytes = bm_checked_add(str_bytes, bm_checked_add(2u64, n, "string table")?, "string table")?
+        bi += 1u64
+    }
+    let meta_unaligned = bm_checked_add(HEADER_BYTES, parent_padded, "metadata size")?
+    let meta_unaligned = bm_checked_add(meta_unaligned, rest_bytes, "metadata size")?
+    let meta_unaligned = bm_checked_add(meta_unaligned, str_bytes, "metadata size")?
+    let numeric_start = bm_align_up(meta_unaligned, 16u64)?
+
+    let root_bytes = bm_checked_mul(frames, 12u64, "root_pos byte")?
+    let rot_bytes = bm_checked_mul(clip.joint_rot.len(), 16u64, "joint_rot byte")?
+    let contact_bytes = if clip.foot_contacts is .Some(_) {
+        bm_checked_mul(frames, 16u64, "foot_contacts byte")?
+    } else {
+        0u64
+    }
+    let shape_bytes = bm_checked_mul(clip.blendshapes.len(), 4u64, "blendshapes byte")?
+    let author_bytes = if clip.key_author is .Some(_) { frames } else { 0u64 }
+
+    let total_bytes = bm_checked_add(numeric_start, root_bytes, "total .bmot size")?
+    let total_bytes = bm_checked_add(total_bytes, rot_bytes, "total .bmot size")?
+    let total_bytes = bm_checked_add(total_bytes, contact_bytes, "total .bmot size")?
+    let total_bytes = bm_checked_add(total_bytes, shape_bytes, "total .bmot size")?
+    let total_bytes = bm_checked_add(total_bytes, author_bytes, "total .bmot size")?
+
+    let b = std.bytes.Bytes.with_capacity(total_bytes)
+    b.resize(HEADER_BYTES, 0u8)
+
+    // 1. Parent indices + 4-byte alignment padding
+    let pi: u64 = 0u64
+    while pi < clip.parent_indices.len() {
+        let p = clip.parent_indices[pi]
+        let raw_i: i32 = if p < 0i16 { 65536i32 + p.to_i32() } else { p.to_i32() }
+        b.push_u16_le(raw_i.to_u16())
+        pi += 1u64
+    }
+    let parent_end = bm_checked_add(HEADER_BYTES, parent_padded, "parent_indices offset")?
+    b.resize(parent_end, 0u8)
+
+    // 2. Rest local offsets
+    let rj: u64 = 0u64
+    while rj < clip.rest_offsets.len() {
+        let off = clip.rest_offsets[rj]
+        bm_push_f32(mut b, off[0])
+        bm_push_f32(mut b, off[1])
+        bm_push_f32(mut b, off[2])
+        rj += 1u64
+    }
+
+    // 3. Compact UTF-8 string table + 16-byte alignment padding
+    let nj: u64 = 0u64
+    while nj < clip.joint_names.len() {
+        bm_push_name(mut b, clip.joint_names[nj])?
+        nj += 1u64
+    }
+    let nb: u64 = 0u64
+    while nb < clip.blendshape_names.len() {
+        bm_push_name(mut b, clip.blendshape_names[nb])?
+        nb += 1u64
+    }
+    b.resize(numeric_start, 0u8)
+
+    // 4. Contiguous 16-byte aligned numeric payloads
+    let rf: u64 = 0u64
+    while rf < clip.root_pos.len() {
+        let pos = clip.root_pos[rf]
+        bm_push_f32(mut b, pos[0])
+        bm_push_f32(mut b, pos[1])
+        bm_push_f32(mut b, pos[2])
+        rf += 1u64
+    }
+    let qi: u64 = 0u64
+    while qi < clip.joint_rot.len() {
+        let q = clip.joint_rot[qi]
+        bm_push_f32(mut b, q[0])
+        bm_push_f32(mut b, q[1])
+        bm_push_f32(mut b, q[2])
+        bm_push_f32(mut b, q[3])
+        qi += 1u64
+    }
+    if clip.foot_contacts is .Some(contacts) {
+        let cf: u64 = 0u64
+        while cf < contacts.len() {
+            let c = contacts[cf]
+            bm_push_f32(mut b, c[0])
+            bm_push_f32(mut b, c[1])
+            bm_push_f32(mut b, c[2])
+            bm_push_f32(mut b, c[3])
+            cf += 1u64
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < clip.blendshapes.len() {
+        bm_push_f32(mut b, clip.blendshapes[wi])
+        wi += 1u64
+    }
+    if clip.key_author is .Some(authors) {
+        let ai: u64 = 0u64
+        while ai < authors.len() {
+            b.push_byte(authors[ai].as_u8())
+            ai += 1u64
+        }
+    }
+
+    // 5. Compute BLAKE3 payload hash over bytes[HEADER_BYTES..] and stamp header
+    let payload_hash = bm_hash_payload(b)
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        b.set(mi, BMOT_MAGIC[mi])
+        mi += 1u64
+    }
+    b.put_u32_le(4u64, BMOT_VERSION)
+    b.put_u32_le(8u64, flags)
+    b.put_u32_le(12u64, std.f32.to_bits(clip.fps))
+    b.put_u32_le(16u64, frames.to_u32())
+    b.put_u32_le(20u64, joints.to_u32())
+    b.put_u32_le(24u64, shapes.to_u32())
+    b.put_u32_le(28u64, clip.rig_kind.as_u32())
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        b.set(96u64 + hi, payload_hash[hi])
+        hi += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Strictly decode and verify a .bmot v1 binary buffer (fail-closed).
+pub fn BmotClip.decode(bytes: [u8]) -> BmotClip fails { ba_anim.AnimError } {
+    let header = decode_header_and_verify_hash(bytes)?
+    let frames = header.frame_count.to_u64()
+    let joints = header.joint_count.to_u64()
+    let shapes = header.blendshape_count.to_u64()
+    if joints > 32767u64 {
+        fail bm_err("joint_count ${joints} exceeds i16 parent index range")
+    }
+    let cur: u64 = HEADER_BYTES
+
+    // 1. Parent indices
+    let parent_bytes = bm_checked_mul(joints, 2u64, "parent_indices byte")?
+    let parent_padded = bm_align_up(parent_bytes, 4u64)?
+    let parent_end = bm_checked_add(cur, parent_padded, "parent_indices offset")?
+    let parent_data_end = bm_checked_add(cur, parent_bytes, "parent_indices offset")?
+    if parent_data_end > bytes.len() {
+        fail bm_err("truncated .bmot parent_indices")
+    }
+    if parent_end > bytes.len() {
+        fail bm_err("truncated .bmot parent_indices padding")
+    }
+    let pi: u64 = parent_data_end
+    while pi < parent_end {
+        if bytes[pi] != 0u8 {
+            fail bm_err("non-zero padding bytes after parent_indices")
+        }
+        pi += 1u64
+    }
+    let parent_indices = Vec.with_capacity<i16>(joints)
+    let poff: u64 = cur
+    while poff < parent_data_end {
+        parent_indices.push(std.bytes.load_i16_le(bytes, poff))
+        poff += 2u64
+    }
+    bm_validate_parent_graph(parent_indices)?
+    cur = parent_end
+
+    // 2. Rest offsets
+    let rest_bytes = bm_checked_mul(joints, 12u64, "rest_offsets byte")?
+    let rest_end = bm_checked_add(cur, rest_bytes, "rest_offsets offset")?
+    if rest_end > bytes.len() {
+        fail bm_err("truncated .bmot rest_offsets")
+    }
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(joints)
+    let roff: u64 = cur
+    let rj: u64 = 0u64
+    while rj < joints {
+        let x = bm_load_f32(bytes, roff)
+        let y = bm_load_f32(bytes, roff + 4u64)
+        let z = bm_load_f32(bytes, roff + 8u64)
+        if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)) {
+            fail bm_err("non-finite rest_offset at joint ${rj}")
+        }
+        rest_offsets.push([x, y, z])
+        roff += 12u64
+        rj += 1u64
+    }
+    cur = rest_end
+
+    // 3. String table (joint names + blendshape names)
+    if joints > (bytes.len() - cur) / 3u64 {
+        fail bm_err("truncated .bmot joint name table (joint_count=${joints})")
+    }
+    let joint_names = Vec.with_capacity<str>(joints)
+    let jni: u64 = 0u64
+    while jni < joints {
+        let (name, next) = bm_read_name(bytes, cur, "joint")?
+        joint_names.push(name)
+        cur = next
+        jni += 1u64
+    }
+    bm_validate_string_table(joint_names, "joint")?
+
+    if shapes > (bytes.len() - cur) / 3u64 {
+        fail bm_err("truncated .bmot blendshape name table (blendshape_count=${shapes})")
+    }
+    let blendshape_names = Vec.with_capacity<str>(shapes)
+    let bni: u64 = 0u64
+    while bni < shapes {
+        let (name, next) = bm_read_name(bytes, cur, "blendshape")?
+        blendshape_names.push(name)
+        cur = next
+        bni += 1u64
+    }
+    if shapes > 0u64 {
+        bm_validate_string_table(blendshape_names, "blendshape")?
+    }
+
+    let numeric_start = bm_align_up(cur, 16u64)?
+    if numeric_start > bytes.len() {
+        fail bm_err("truncated .bmot string table alignment padding")
+    }
+    let sp: u64 = cur
+    while sp < numeric_start {
+        if bytes[sp] != 0u8 {
+            fail bm_err("non-zero alignment padding after string table")
+        }
+        sp += 1u64
+    }
+    cur = numeric_start
+
+    // Verify exact remaining byte count before allocating frame arrays.
+    let rot_count = bm_checked_mul(frames, joints, "frame_count * joint_count")?
+    let shape_count = bm_checked_mul(frames, shapes, "frame_count * blendshape_count")?
+    let root_bytes = bm_checked_mul(frames, 12u64, "root_pos byte")?
+    let rot_bytes = bm_checked_mul(rot_count, 16u64, "joint_rot byte")?
+    let contact_bytes = if header.has_contacts() {
+        bm_checked_mul(frames, 16u64, "foot_contacts byte")?
+    } else {
+        0u64
+    }
+    let shape_bytes = bm_checked_mul(shape_count, 4u64, "blendshapes byte")?
+    let author_bytes = if header.has_author() { frames } else { 0u64 }
+
+    let expected_end = bm_checked_add(cur, root_bytes, "payload end offset")?
+    let expected_end = bm_checked_add(expected_end, rot_bytes, "payload end offset")?
+    let expected_end = bm_checked_add(expected_end, contact_bytes, "payload end offset")?
+    let expected_end = bm_checked_add(expected_end, shape_bytes, "payload end offset")?
+    let expected_end = bm_checked_add(expected_end, author_bytes, "payload end offset")?
+    if bytes.len() != expected_end {
+        fail bm_err(".bmot payload length mismatch: expected ${expected_end} bytes, got ${bytes.len()} bytes")
+    }
+
+    // 4. Decode contiguous numeric payloads
+    let root_pos = Vec.with_capacity<[f32; 3]>(frames)
+    let off: u64 = cur
+    let rf: u64 = 0u64
+    while rf < frames {
+        let x = bm_load_f32(bytes, off)
+        let y = bm_load_f32(bytes, off + 4u64)
+        let z = bm_load_f32(bytes, off + 8u64)
+        if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)) {
+            fail bm_err("non-finite root_pos at frame ${rf}")
+        }
+        root_pos.push([x, y, z])
+        off += 12u64
+        rf += 1u64
+    }
+    cur = bm_checked_add(cur, root_bytes, "root_pos offset")?
+
+    let joint_rot = Vec.with_capacity<[f32; 4]>(rot_count)
+    let qoff: u64 = cur
+    let qi: u64 = 0u64
+    while qi < rot_count {
+        let x = bm_load_f32(bytes, qoff)
+        let y = bm_load_f32(bytes, qoff + 4u64)
+        let z = bm_load_f32(bytes, qoff + 8u64)
+        let w = bm_load_f32(bytes, qoff + 12u64)
+        let norm_sq = x * x + y * y + z * z + w * w
+        if !(std.f32.is_finite(norm_sq) && std.f32.abs(norm_sq - 1.0f32) <= QUAT_NORM_SQ_TOL) {
+            fail bm_err("invalid or unnormalized quaternion at index ${qi} (norm_sq=${norm_sq})")
+        }
+        joint_rot.push([x, y, z, w])
+        qoff += 16u64
+        qi += 1u64
+    }
+    cur = bm_checked_add(cur, rot_bytes, "joint_rot offset")?
+
+    let foot_contacts: Option<Vec<[f32; 4]>> = if header.has_contacts() {
+        let contacts = Vec.with_capacity<[f32; 4]>(frames)
+        let coff: u64 = cur
+        let cf: u64 = 0u64
+        while cf < frames {
+            let lh = bm_load_f32(bytes, coff)
+            let lt = bm_load_f32(bytes, coff + 4u64)
+            let rh = bm_load_f32(bytes, coff + 8u64)
+            let rt = bm_load_f32(bytes, coff + 12u64)
+            if !(bm_foot_weight_valid(lh) && bm_foot_weight_valid(lt) && bm_foot_weight_valid(rh) && bm_foot_weight_valid(rt)) {
+                fail bm_err("invalid foot_contact weight at frame ${cf}")
+            }
+            contacts.push([
+                std.f32.clamp(lh, 0.0f32, 1.0f32),
+                std.f32.clamp(lt, 0.0f32, 1.0f32),
+                std.f32.clamp(rh, 0.0f32, 1.0f32),
+                std.f32.clamp(rt, 0.0f32, 1.0f32),
+            ])
+            coff += 16u64
+            cf += 1u64
+        }
+        cur = bm_checked_add(cur, contact_bytes, "foot_contacts offset")?
+        .Some(contacts)
+    } else {
+        .None
+    }
+
+    let blendshapes = Vec.with_capacity<f32>(shape_count)
+    if shape_bytes > 0u64 {
+        let soff: u64 = cur
+        let wi: u64 = 0u64
+        while wi < shape_count {
+            let w = bm_load_f32(bytes, soff)
+            if !std.f32.is_finite(w) {
+                fail bm_err("non-finite blendshape weight at index ${wi}")
+            }
+            blendshapes.push(w)
+            soff += 4u64
+            wi += 1u64
+        }
+        cur = bm_checked_add(cur, shape_bytes, "blendshapes offset")?
+    }
+
+    let key_author: Option<Vec<KeyProvenance>> = if header.has_author() {
+        let authors = Vec.with_capacity<KeyProvenance>(frames)
+        let af: u64 = 0u64
+        while af < frames {
+            let raw = bytes[cur + af]
+            authors.push(KeyProvenance.from_u8(raw)?)
+            af += 1u64
+        }
+        cur = bm_checked_add(cur, author_bytes, "key_author offset")?
+        .Some(authors)
+    } else {
+        .None
+    }
+
+    BmotClip {
+        fps: header.fps,
+        rig_kind: header.rig_kind,
+        looping: header.is_looping(),
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: blendshape_names,
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: foot_contacts,
+        key_author: key_author,
+        blendshapes: blendshapes,
+    }
+}
+
+pub fn BmotClip.write_to_file(clip: BmotClip, path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_anim.AnimError } {
+    let bytes = clip.encode()?
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(_) {
+        let parent: str = try {
+            std.path.parent_in(std.path.host_flavor(), path)?
+        } catch {
+            std.NotFound { .. } => fail bm_err("path has no parent directory: ${path}"),
+        }
+        if parent.len() > 0u64 {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail bm_err("io error creating parent directory: ${std.sys.IoKind.message(kind)}"),
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bm_err("io error writing .bmot file: ${std.sys.IoKind.message(kind)}"),
+    }
+    bytes
+}
+
+pub fn BmotClip.read_from_file(path: str) -> BmotClip needs { std.sys.Fs } fails { ba_anim.AnimError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bm_err("io error reading .bmot file: ${std.sys.IoKind.message(kind)}"),
+    }
+    let clip = BmotClip.decode(bytes.view_of())?
+    clip
+}
+
+
+// Parse only the 128-byte header and verify the BLAKE3 payload digest.
+pub fn decode_header_and_verify_hash(bytes: [u8]) -> BmotHeader fails { ba_anim.AnimError } {
+    if bytes.len() < HEADER_BYTES {
+        fail bm_err("truncated .bmot header: expected >= ${HEADER_BYTES} bytes, got ${bytes.len()}")
+    }
+    if !(bytes[0] == BMOT_MAGIC[0] && bytes[1] == BMOT_MAGIC[1] && bytes[2] == BMOT_MAGIC[2] && bytes[3] == BMOT_MAGIC[3]) {
+        fail bm_err("invalid .bmot magic (expected BMOT)")
+    }
+    let version = std.bytes.load_u32_le(bytes, 4u64)
+    if version != BMOT_VERSION {
+        fail bm_err("unsupported .bmot version ${version} (expected ${BMOT_VERSION})")
+    }
+    let flags = std.bytes.load_u32_le(bytes, 8u64)
+    if (flags & KNOWN_FLAGS) != flags {
+        fail bm_err("unknown .bmot flags 0x${flags}")
+    }
+    let fps = bm_load_f32(bytes, 12u64)
+    if !(std.f32.is_finite(fps) && fps > 0.0f32) {
+        fail bm_err("invalid .bmot fps ${fps}: must be finite and > 0")
+    }
+    let frame_count = std.bytes.load_u32_le(bytes, 16u64)
+    let joint_count = std.bytes.load_u32_le(bytes, 20u64)
+    let blendshape_count = std.bytes.load_u32_le(bytes, 24u64)
+    let rig_kind_raw = std.bytes.load_u32_le(bytes, 28u64)
+    if frame_count < 1u32 {
+        fail bm_err(".bmot frame_count must be >= 1")
+    }
+    if joint_count < 1u32 {
+        fail bm_err(".bmot joint_count must be >= 1")
+    }
+    let rig_kind = RigKind.from_u32(rig_kind_raw)?
+    let ri: u64 = 32u64
+    while ri < 96u64 {
+        if bytes[ri] != 0u8 {
+            fail bm_err("non-zero reserved bytes in .bmot v1 header")
+        }
+        ri += 1u64
+    }
+    let blake3_payload_hash: [u8; 32] = [0u8; 32]
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        blake3_payload_hash[hi] = bytes[96u64 + hi]
+        hi += 1u64
+    }
+    let actual_hash = std.hash.blake3(bytes[HEADER_BYTES..bytes.len()])
+    if !bm_hash32_eq(actual_hash, blake3_payload_hash) {
+        fail bm_err(".bmot BLAKE3 payload hash mismatch (expected ${hex_32(blake3_payload_hash)}, got ${hex_32(actual_hash)})")
+    }
+    BmotHeader {
+        version: version,
+        flags: flags,
+        fps: fps,
+        frame_count: frame_count,
+        joint_count: joint_count,
+        blendshape_count: blendshape_count,
+        rig_kind: rig_kind,
+        blake3_payload_hash: blake3_payload_hash,
+    }
+}
+
+// Inspect and fully validate a .bmot v1 buffer, returning header + table metadata.
+pub fn inspect_bmot_bytes(bytes: [u8]) -> BmotSummary fails { ba_anim.AnimError } {
+    let header = decode_header_and_verify_hash(bytes)?
+    let clip = BmotClip.decode(bytes)?
+    let agent_frames: u64 = 0u64
+    let animator_frames: u64 = 0u64
+    if clip.key_author is .Some(authors) {
+        let i: u64 = 0u64
+        while i < authors.len() {
+            if authors[i] == KeyProvenance.Animator {
+                animator_frames = animator_frames + 1u64
+            }
+            i += 1u64
+        }
+        agent_frames = authors.len() - animator_frames
+    } else {
+        agent_frames = clip.frame_count()
+        animator_frames = 0u64
+    }
+    let file_hash = std.hash.blake3(bytes)
+    BmotSummary {
+        header: header,
+        joint_names: clip.joint_names.clone(),
+        parent_indices: clip.parent_indices.clone(),
+        blendshape_names: clip.blendshape_names.clone(),
+        total_bytes: bytes.len(),
+        file_blake3_hex: hex_32(file_hash),
+        agent_frames: agent_frames,
+        animator_frames: animator_frames,
+    }
+}
+
+pub fn hex_32(bytes: [u8; 32]) -> str {
+    std.enc.hex_32(bytes)
+}
+
+priv fn bm_err(msg: str) -> ba_anim.AnimError {
+    ba_anim.err(msg)
+}
+
+priv fn bm_checked_add(a: u64, b: u64, what: str) -> u64 fails { ba_anim.AnimError } {
+    let res = try std.u64.checked_add(a, b)
+    match res {
+        .Ok(v) => v
+        .Err(_) => fail bm_err("${what} overflow")
+    }
+}
+
+priv fn bm_checked_mul(a: u64, b: u64, what: str) -> u64 fails { ba_anim.AnimError } {
+    let res = try std.u64.checked_mul(a, b)
+    match res {
+        .Ok(v) => v
+        .Err(_) => fail bm_err("${what} overflow")
+    }
+}
+
+priv fn bm_joint_index(clip: BmotClip, frame: u64, joint: u64) -> u64 fails { ba_anim.AnimError } {
+    let frames = clip.frame_count()
+    let joints = clip.joint_count()
+    if frame >= frames {
+        fail bm_err("frame ${frame} out of range (frame_count=${frames})")
+    }
+    if joint >= joints {
+        fail bm_err("joint ${joint} out of range (joint_count=${joints})")
+    }
+    let index = bm_checked_add(
+        bm_checked_mul(frame, joints, "joint_rot index")?,
+        joint,
+        "joint_rot index"
+    )?
+    if index >= clip.joint_rot.len() {
+        fail bm_err("joint_rot index ${index} out of range (len=${clip.joint_rot.len()})")
+    }
+    return index
+}
+
+priv fn bm_align_up(offset: u64, align: u64) -> u64 fails { ba_anim.AnimError } {
+    let v = bm_checked_add(offset, align - 1u64, "alignment")?
+    v & (std.u64.MAX - (align - 1u64))
+}
+
+priv fn bm_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn bm_load_f32(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+priv fn bm_push_name(mut b: std.bytes.Bytes, s: str) -> () fails { ba_anim.AnimError } {
+    if s.len() > 65535u64 {
+        fail bm_err("name '${s}' exceeds u16 length")
+    }
+    b.push_u16_le(s.len().to_u16())
+    b.push_str(s)
+}
+
+priv fn bm_hash_payload(b: std.bytes.Bytes) -> [u8; 32] {
+    let view = b.view_of()
+    std.hash.blake3(view[HEADER_BYTES..view.len()])
+}
+
+priv fn bm_hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bm_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bm_i16_vec_eq(a: Vec<i16>, b: Vec<i16>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bm_f32_vec_eq(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bm_vec3_vec_eq(a: Vec<[f32; 3]>, b: Vec<[f32; 3]>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x[0] != y[0] || x[1] != y[1] || x[2] != y[2] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bm_vec4_vec_eq(a: Vec<[f32; 4]>, b: Vec<[f32; 4]>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x[0] != y[0] || x[1] != y[1] || x[2] != y[2] || x[3] != y[3] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bm_contacts_eq(a: Option<Vec<[f32; 4]>>, b: Option<Vec<[f32; 4]>>) -> bool {
+    match a {
+        .None => match b {
+            .None => true
+            .Some(_) => false
+        }
+        .Some(x) => match b {
+            .None => false
+            .Some(y) => bm_vec4_vec_eq(x, y)
+        }
+    }
+}
+
+priv fn bm_authors_eq(a: Option<Vec<KeyProvenance>>, b: Option<Vec<KeyProvenance>>) -> bool {
+    match a {
+        .None => match b {
+            .None => true
+            .Some(_) => false
+        }
+        .Some(x) => match b {
+            .None => false
+            .Some(y) => {
+                if x.len() != y.len() { return false }
+                let i: u64 = 0u64
+                while i < x.len() {
+                    if x[i] != y[i] { return false }
+                    i += 1u64
+                }
+                true
+            }
+        }
+    }
+}
+
+priv fn bm_foot_weight_valid(w: f32) -> bool {
+    std.f32.is_finite(w) && w >= FOOT_MIN && w <= FOOT_MAX
+}
+
+priv fn bm_read_name(bytes: [u8], cur: u64, kind: str) -> (str, u64) fails { ba_anim.AnimError } {
+    let len_end = bm_checked_add(cur, 2u64, "name length offset")?
+    if len_end > bytes.len() {
+        fail bm_err("truncated .bmot ${kind} name length")
+    }
+    let len = std.bytes.load_u16_le(bytes, cur).to_u64()
+    if len == 0u64 {
+        fail bm_err("empty ${kind} name in .bmot string table")
+    }
+    let end = bm_checked_add(len_end, len, "${kind} name offset")?
+    if end > bytes.len() {
+        fail bm_err("truncated .bmot ${kind} name")
+    }
+    let raw = bytes[len_end..end]
+    let s: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail bm_err("invalid UTF-8 in .bmot ${kind} name"),
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            fail bm_err("NUL byte inside .bmot ${kind} name")
+        }
+        i += 1u64
+    }
+    (s, end)
+}
+
+priv fn bm_validate_string_table(names: Vec<str>, kind: str) -> () fails { ba_anim.AnimError } {
+    let seen = Set.new<str>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name = names[i]
+        if name.len() == 0u64 {
+            fail bm_err("empty ${kind} name")
+        }
+        let k: u64 = 0u64
+        while k < name.len() {
+            if name.byte(k) == 0u8 {
+                fail bm_err("NUL byte in ${kind} name")
+            }
+            k += 1u64
+        }
+        if name.len() > 65535u64 {
+            fail bm_err("${kind} name '${name}' exceeds 65535 UTF-8 bytes")
+        }
+        if seen.contains_str(name) {
+            fail bm_err("duplicate ${kind} name '${name}' in .bmot string table")
+        }
+        seen.insert(name.clone())
+        i += 1u64
+    }
+}
+
+priv fn bm_validate_parent_graph(parents: Vec<i16>) -> () fails { ba_anim.AnimError } {
+    let n = parents.len()
+    let j: u64 = 0u64
+    while j < n {
+        let p = parents[j]
+        if !(p.to_i64() >= -1i64 && p.to_i64() < n.to_i64()) {
+            fail bm_err("out-of-bounds parent index ${p} at joint ${j} (joint_count=${n})")
+        }
+        if p.to_i64() == j.to_i64() {
+            fail bm_err("self-parent cycle at joint ${j}")
+        }
+        j += 1u64
+    }
+    // 0 = unvisited, 1 = visiting, 2 = done
+    let state = Vec.filled<u8>(n, 0u8)
+    let start: u64 = 0u64
+    while start < n {
+        let cur = start
+        while state[cur] == 0u8 {
+            state[cur] = 1u8
+            let p = parents[cur]
+            if p.to_i64() < 0i64 {
+                break
+            }
+            let next = p.to_u64()
+            if state[next] == 1u8 {
+                fail bm_err("cycle detected in .bmot joint parent hierarchy at joint ${next}")
+            }
+            cur = next
+        }
+        let cur2 = start
+        while state[cur2] == 1u8 {
+            state[cur2] = 2u8
+            let p = parents[cur2]
+            if p.to_i64() < 0i64 {
+                break
+            }
+            cur2 = p.to_u64()
+        }
+        start += 1u64
+    }
+}

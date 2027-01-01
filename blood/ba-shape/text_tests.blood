@@ -1,0 +1,214 @@
+namespace ba_shape.text
+
+// Unit tests for the text geometry builder: watertight extruded glyphs with
+// real counter holes, full ASCII coverage, sizing/alignment/spacing, planar
+// default, empty input, and fail-closed Fallback classification.
+
+priv fn tx_bounds(g: ba_shape.Geometry) -> ([f32; 3], [f32; 3]) {
+    let min = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        for k in 0u64..3u64 {
+            if p[k] < min[k] { min[k] = p[k] }
+            if p[k] > max[k] { max[k] = p[k] }
+        }
+    }
+    (min, max)
+}
+
+priv fn tx_case(key: str, move val: ba_shape.Value) -> ba_shape.Value {
+    let p = ba_shape.Value.obj()
+    p.set("body", ba_shape.Value.str("A"))
+    p.set(key, move val)
+    p
+}
+
+priv fn tx_geom(p: ba_shape.Value) -> ba_shape.Geometry {
+    let .Ok(g) = try geometry(p) else {
+        assert false
+        return ba_shape.Geometry.new()
+    }
+    g
+}
+
+priv fn tx_empty_report() -> ba_shape.topology.TopologyReport {
+    ba_shape.topology.TopologyReport {
+        object: "",
+        vertices: 0u64,
+        triangles: 0u64,
+        edges: 0u64,
+        boundary_edges: 0u64,
+        non_manifold_edges: 0u64,
+        watertight: false,
+        consistent_winding: false,
+        degenerate_triangles: 0u64,
+        duplicate_triangles: 0u64,
+        components: 0u64,
+        connected_components: 0u64,
+        euler: 0i64,
+        genus: .None,
+        signed_volume: .None,
+        surface_area: 0.0,
+        bounds_min: [0.0, 0.0, 0.0],
+        bounds_max: [0.0, 0.0, 0.0],
+    }
+}
+
+priv fn tx_inspect(p: ba_shape.Value) -> ba_shape.topology.TopologyReport {
+    let g = tx_geom(p)
+    let .Ok(report) = try ba_shape.topology.inspect_geometry(g) else {
+        assert false
+        return tx_empty_report()
+    }
+    report
+}
+
+priv fn tx_expect_fallback(p: ba_shape.Value) {
+    match try geometry(p) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert ba_shape.ShapeError.is_fallback(e)
+            assert std.text.contains(ba_shape.ShapeError.message(e), "FallbackRequired")
+        },
+    }
+}
+
+test "extruded text is watertight and keeps glyph holes" {
+    let cases: [(str, i64); 4] = [
+        ("O", 1i64),
+        ("A", 1i64),
+        ("B", 2i64),
+        ("8", 2i64),
+    ]
+    for c in cases {
+        let p = ba_shape.Value.obj()
+        p.set("body", ba_shape.Value.str(c.0))
+        p.set("extrude", ba_shape.Value.float(0.1))
+        let report = tx_inspect(p)
+        assert report.watertight
+        let .Some(genus) = report.genus else {
+            assert false
+            continue
+        }
+        assert genus == c.1
+        assert report.triangles > 12u64
+    }
+    let p = ba_shape.Value.obj()
+    p.set("body", ba_shape.Value.str("Hello, 3D!"))
+    p.set("extrude", ba_shape.Value.float(0.25))
+    let report = tx_inspect(p)
+    assert report.watertight
+    let .Some(genus) = report.genus else {
+        assert false
+        return
+    }
+    assert genus >= 1i64
+}
+
+test "every ascii glyph builds closed extruded surfaces" {
+    let body = ""
+    for cp in 32u32..=126u32 {
+        body.push(std.text.from_scalar(cp))
+    }
+    let p = ba_shape.Value.obj()
+    p.set("body", ba_shape.Value.str(body))
+    p.set("extrude", ba_shape.Value.float(0.1))
+    let report = tx_inspect(p)
+    assert report.watertight
+    assert report.triangles > 1000u64
+    for cp in 32u32..=126u32 {
+        assert txt_glyph(cp) is .Some(_)
+    }
+}
+
+test "size extrude alignment and spacing are applied" {
+    let p = ba_shape.Value.obj()
+    p.set("body", ba_shape.Value.str("AB"))
+    p.set("extrude", ba_shape.Value.float(0.25))
+    p.set("size", ba_shape.Value.float(1.0))
+    let g = tx_geom(p)
+    let (min, max) = tx_bounds(g)
+    assert std.f32.abs(min[0]) < 1e-5f32
+    assert std.f32.abs(max[1] - 1.0f32) < 1e-5f32
+    assert std.f32.abs(min[2] + 0.25f32) < 1e-5f32
+    assert std.f32.abs(max[2] - 0.25f32) < 1e-5f32
+
+    let p2 = ba_shape.Value.obj()
+    p2.set("body", ba_shape.Value.str("AB"))
+    p2.set("extrude", ba_shape.Value.float(0.25))
+    p2.set("size", ba_shape.Value.float(2.0))
+    let g2 = tx_geom(p2)
+    let (min2, max2) = tx_bounds(g2)
+    assert min2[0] >= min[0]
+    assert std.f32.abs(max2[0] - max[0] * 2.0f32) < 1e-4f32
+    assert std.f32.abs(max2[1] - max[1] * 2.0f32) < 1e-4f32
+
+    let pr = ba_shape.Value.obj()
+    pr.set("body", ba_shape.Value.str("AB"))
+    pr.set("align_x", ba_shape.Value.str("RIGHT"))
+    let right = tx_geom(pr)
+    let (_, rmax) = tx_bounds(right)
+    assert std.f32.abs(rmax[0]) < 1e-5f32
+    let pc = ba_shape.Value.obj()
+    pc.set("body", ba_shape.Value.str("AB"))
+    pc.set("align_x", ba_shape.Value.str("CENTER"))
+    let center = tx_geom(pc)
+    let (cmin, cmax) = tx_bounds(center)
+    assert std.f32.abs(cmin[0] + cmax[0]) < 1e-5f32
+
+    let pt = ba_shape.Value.obj()
+    pt.set("body", ba_shape.Value.str("AB"))
+    pt.set("align_y", ba_shape.Value.str("TOP"))
+    let top = tx_geom(pt)
+    let (_, tmax) = tx_bounds(top)
+    assert std.f32.abs(tmax[1]) < 1e-5f32
+    let pb = ba_shape.Value.obj()
+    pb.set("body", ba_shape.Value.str("AB"))
+    pb.set("align_y", ba_shape.Value.str("BOTTOM"))
+    let bottom = tx_geom(pb)
+    let (bmin, _) = tx_bounds(bottom)
+    assert std.f32.abs(bmin[1]) < 1e-5f32
+    let pv = ba_shape.Value.obj()
+    pv.set("body", ba_shape.Value.str("AB"))
+    pv.set("align_y", ba_shape.Value.str("CENTER"))
+    let vcenter = tx_geom(pv)
+    let (vmin, vmax) = tx_bounds(vcenter)
+    assert std.f32.abs(vmin[1] + vmax[1]) < 1e-5f32
+
+    let pn = ba_shape.Value.obj()
+    pn.set("body", ba_shape.Value.str("AB"))
+    pn.set("space_character", ba_shape.Value.float(0.5))
+    let narrow = tx_geom(pn)
+    let pw = ba_shape.Value.obj()
+    pw.set("body", ba_shape.Value.str("AB"))
+    pw.set("space_character", ba_shape.Value.float(2.0))
+    let wide = tx_geom(pw)
+    let (gmin, gmax) = tx_bounds(g)
+    let (wmin, wmax) = tx_bounds(wide)
+    let (nmin, nmax) = tx_bounds(narrow)
+    assert (wmax[0] - wmin[0]) > (gmax[0] - gmin[0])
+    assert (gmax[0] - gmin[0]) > (nmax[0] - nmin[0])
+}
+
+test "planar default empty and unsupported inputs fail closed" {
+    let p = ba_shape.Value.obj()
+    p.set("body", ba_shape.Value.str("Text"))
+    let flat = tx_geom(p)
+    assert flat.positions.len() > 0u64
+    for pos in flat.positions {
+        assert pos[2] == 0.0f32
+    }
+    let pe = ba_shape.Value.obj()
+    pe.set("body", ba_shape.Value.str("   "))
+    let empty = tx_geom(pe)
+    assert empty.positions.len() == 0u64
+    assert empty.indices.len() == 0u64
+    tx_expect_fallback(tx_case("font", ba_shape.Value.str("Bfont")))
+    tx_expect_fallback(tx_case("align_x", ba_shape.Value.str("JUSTIFY")))
+    tx_expect_fallback(tx_case("align_y", ba_shape.Value.str("MIDDLE")))
+    tx_expect_fallback(tx_case("body", ba_shape.Value.str("☃")))
+    tx_expect_fallback(tx_case("size", ba_shape.Value.float(0.0)))
+    tx_expect_fallback(tx_case("extrude", ba_shape.Value.float(-1.0)))
+    tx_expect_fallback(tx_case("space_character", ba_shape.Value.float(-1.0)))
+}

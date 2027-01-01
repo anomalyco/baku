@@ -1,0 +1,21 @@
+namespace ba_shape.gn
+
+// Evaluates a modifier stack sequentially on the CPU mesh representation.
+pub fn evaluate_stack(mesh: Mesh, stack: [Modifier]) -> Mesh fails { GnError } {
+    let current = mesh.clone()
+    let i = 0u64
+    while i < stack.len() {
+        let op = stack[i].clone()
+        let next = match op {
+            .Subsurf(cfg) => apply_subsurf(cfg, current)?
+            .Mirror(cfg) => apply_mirror(cfg, current)?
+            .Array(cfg) => apply_array(cfg, current)?
+            .Solidify(cfg) => apply_solidify(cfg, current)?
+            .Bevel(cfg) => apply_bevel(cfg, current)?
+            .Displace(cfg) => apply_displace(cfg, current)?
+        }
+        current = move next
+        i += 1u64
+    }
+    current
+}

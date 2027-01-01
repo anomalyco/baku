@@ -1,0 +1,374 @@
+namespace ufbx_write
+
+// FBX 7.x ASCII encoder.
+
+priv const ASC_B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+priv const ASC_BLOB_CHUNK: u64 = 3072u64
+priv const ASC_SCALARS_PER_LINE: u64 = 128u64
+
+priv fn asc_indent(mut out: str, depth: u64) {
+    let n: u64 = if depth > 64u64 { 64u64 } else { depth }
+    let i: u64 = 0u64
+    while i < n {
+        out.push("\t")
+        i += 1u64
+    }
+}
+
+priv fn asc_push_escaped(mut out: str, s: str) {
+    let i: u64 = 0u64
+    let run: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '"' {
+            if i > run {
+                out.push(s[run..i])
+            }
+            out.push("&quot;")
+            i += 1u64
+            run = i
+        } else {
+            i += 1u64
+        }
+    }
+    if run < s.len() {
+        out.push(s[run..s.len()])
+    }
+}
+
+priv fn asc_push_quoted(mut out: str, s: str) {
+    out.push("\"")
+    asc_push_escaped(mut out, s)
+    out.push("\"")
+}
+
+priv fn asc_push_obj_name(mut out: str, name: str, class_name: str) {
+    out.push("\"")
+    asc_push_escaped(mut out, class_name)
+    out.push("::")
+    asc_push_escaped(mut out, name)
+    out.push("\"")
+}
+
+priv fn asc_push_f32(mut out: str, v: f32) -> () fails { FbxError } {
+    if !std.f32.is_finite(v) {
+        fail FbxError.new("non-finite float in ASCII FBX output")
+    }
+    std.text.push_f32_shortest(mut out, v)
+}
+
+priv fn asc_push_f64(mut out: str, v: f64) -> () fails { FbxError } {
+    if !std.f64.is_finite(v) {
+        fail FbxError.new("non-finite double in ASCII FBX output")
+    }
+    std.text.push_f64_shortest_compact(mut out, v)
+}
+
+priv fn asc_is_string_prop(p: FbxProp) -> bool {
+    match p {
+        .Str(_) => true,
+        .ObjName { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn asc_is_array_prop(p: FbxProp) -> bool {
+    match p {
+        .BoolArr(_) => true,
+        .I32Arr(_) => true,
+        .I64Arr(_) => true,
+        .F32Arr(_) => true,
+        .F64Arr(_) => true,
+        _ => false,
+    }
+}
+
+priv fn asc_is_raw_prop(p: FbxProp) -> bool {
+    match p {
+        .Raw(_) => true,
+        _ => false,
+    }
+}
+
+priv fn asc_prop_block_only(p: FbxProp) -> bool {
+    if asc_is_array_prop(p) {
+        true
+    } else if asc_is_raw_prop(p) {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn asc_write_scalar_prop(mut out: str, p: FbxProp) -> () fails { FbxError } {
+    match p {
+        .Bool(v) => {
+            if v {
+                out.push("T")
+            } else {
+                out.push("F")
+            }
+        },
+        .Char(v) => {
+            if v < 128u8 {
+                out.push_byte(v)
+            } else {
+                fail FbxError.new("non-ASCII character scalar in ASCII FBX output")
+            }
+        },
+        .ObjName { name, class_name } => asc_push_obj_name(mut out, name, class_name),
+        .I16(v) => out.push_i64(v.to_i64()),
+        .I32(v) => out.push_i64(v.to_i64()),
+        .I64(v) => out.push_i64(v),
+        .F32(v) => asc_push_f32(mut out, v)?,
+        .F64(v) => asc_push_f64(mut out, v)?,
+        .Str(s) => asc_push_quoted(mut out, s),
+        _ => fail FbxError.new("block-only FBX property used as a scalar"),
+    }
+}
+
+priv fn asc_array_count(p: FbxProp) -> u64 {
+    match p {
+        .BoolArr(a) => a.len(),
+        .I32Arr(a) => a.len(),
+        .I64Arr(a) => a.len(),
+        .F32Arr(a) => a.len(),
+        .F64Arr(a) => a.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn asc_write_array_scalar(mut out: str, p: FbxProp, i: u64, key_attr_int: bool) -> () fails { FbxError } {
+    match p {
+        .BoolArr(a) => {
+            if a[i] {
+                out.push("1")
+            } else {
+                out.push("0")
+            }
+        },
+        .I32Arr(a) => out.push_i64(a[i].to_i64()),
+        .I64Arr(a) => out.push_i64(a[i]),
+        .F32Arr(a) => {
+            let v: f32 = a[i]
+            if key_attr_int {
+                let signed: i32 = std.u32.cast_signed(v.to_bits())
+                out.push_i64(signed.to_i64())
+            } else {
+                asc_push_f32(mut out, v)?
+            }
+        },
+        .F64Arr(a) => asc_push_f64(mut out, a[i])?,
+        _ => fail FbxError.new("expected an FBX array property"),
+    }
+}
+
+priv fn asc_write_array_node(mut out: str, name: str, p: FbxProp, depth: u64, version: u32) -> () fails { FbxError } {
+    let scalar_count: u64 = asc_array_count(p)
+    asc_indent(mut out, depth)
+    out.push(name)
+    out.push(": *")
+    out.push_u64(scalar_count)
+    out.push(" {\n")
+    asc_indent(mut out, depth + 1u64)
+    out.push("a: ")
+    let key_attr_int: bool = version >= FBX_VERSION_7200 && name == "KeyAttrDataFloat"
+    let i: u64 = 0u64
+    while i < scalar_count {
+        asc_write_array_scalar(mut out, p, i, key_attr_int)?
+        if i + 1u64 == scalar_count {
+            out.push("\n")
+        } else {
+            out.push(",")
+            if (i + 1u64) % ASC_SCALARS_PER_LINE == 0u64 {
+                out.push("\n")
+            }
+        }
+        i += 1u64
+    }
+    asc_indent(mut out, depth)
+    out.push("}\n")
+}
+
+priv fn asc_push_b64_index(mut out: str, index: u64) {
+    out.push(ASC_B64_CHARS[index..index + 1u64])
+}
+
+priv fn asc_push_base64(mut out: str, data: [u8]) {
+    let i: u64 = 0u64
+    while i + 3u64 <= data.len() {
+        let w: u64 = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64) | data[i + 2u64].to_u64()
+        asc_push_b64_index(mut out, (w >> 18u64) & 63u64)
+        asc_push_b64_index(mut out, (w >> 12u64) & 63u64)
+        asc_push_b64_index(mut out, (w >> 6u64) & 63u64)
+        asc_push_b64_index(mut out, w & 63u64)
+        i += 3u64
+    }
+    let remaining: u64 = data.len() - i
+    if remaining == 2u64 {
+        let w: u64 = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64)
+        asc_push_b64_index(mut out, (w >> 18u64) & 63u64)
+        asc_push_b64_index(mut out, (w >> 12u64) & 63u64)
+        asc_push_b64_index(mut out, (w >> 6u64) & 63u64)
+        out.push_byte('=')
+    } else if remaining == 1u64 {
+        let w: u64 = data[i].to_u64() << 16u64
+        asc_push_b64_index(mut out, (w >> 18u64) & 63u64)
+        asc_push_b64_index(mut out, (w >> 12u64) & 63u64)
+        out.push_byte('=')
+        out.push_byte('=')
+    }
+}
+
+priv fn asc_write_blob_node(mut out: str, name: str, p: FbxProp, depth: u64) -> () fails { FbxError } {
+    let bytes: [u8] = match p {
+        .Raw(b) => b.view_of(),
+        _ => {
+            fail FbxError.new("expected an FBX raw property")
+        },
+    }
+    asc_indent(mut out, depth)
+    out.push(name)
+    out.push(": ")
+    if bytes.len() == 0u64 {
+        out.push("\"\"\n")
+        return
+    }
+    out.push(",\n")
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        out.push(" \"")
+        let left: u64 = bytes.len() - off
+        let chunk_len: u64 = if left > ASC_BLOB_CHUNK { ASC_BLOB_CHUNK } else { left }
+        asc_push_base64(mut out, bytes[off..off + chunk_len])
+        off += chunk_len
+        if off < bytes.len() {
+            out.push("\",\n")
+        } else {
+            out.push("\"\n")
+        }
+    }
+}
+
+priv fn asc_write_node(mut out: str, node: FbxNode, depth: u64, version: u32) -> () fails { FbxError } {
+    if node.name.len() == 0u64 {
+        fail FbxError.new("FBX node name is empty")
+    }
+    let has_children: bool = node.children.len() > 0u64 || node.force_block
+    if node.props.len() == 1u64 && !has_children {
+        let p: FbxProp = node.props[0u64]
+        if asc_is_array_prop(p) {
+            asc_write_array_node(mut out, node.name, p, depth, version)?
+            return
+        }
+        if asc_is_raw_prop(p) {
+            asc_write_blob_node(mut out, node.name, p, depth)?
+            return
+        }
+    }
+    for p in node.props {
+        if asc_prop_block_only(p) {
+            fail FbxError.new("array or raw FBX property must be the sole property of its node")
+        }
+    }
+    asc_indent(mut out, depth)
+    out.push(node.name)
+    out.push(": ")
+    let i: u64 = 0u64
+    while i < node.props.len() {
+        if i > 0u64 {
+            if asc_is_string_prop(node.props[i]) {
+                out.push(", ")
+            } else {
+                out.push(",")
+            }
+        }
+        asc_write_scalar_prop(mut out, node.props[i])?
+        i += 1u64
+    }
+    if has_children {
+        out.push(" {")
+        out.push("\n")
+        for child in node.children {
+            asc_write_node(mut out, child, depth + 1u64, version)?
+        }
+        asc_indent(mut out, depth)
+        out.push("}\n")
+    } else {
+        out.push("\n")
+    }
+}
+
+priv fn asc_write_header_extension(mut out: str, version: u32, creator: str) {
+    out.push("FBXHeaderExtension:  {\n")
+    out.push("\tFBXHeaderVersion: 1003\n")
+    out.push("\tFBXVersion: ")
+    out.push_u64(version.to_u64())
+    out.push("\n")
+    out.push("\tCreator: ")
+    asc_push_quoted(mut out, creator)
+    out.push("\n")
+    out.push("}\n")
+}
+
+priv fn asc_push_section(mut out: str, title: str, dashes: u64) {
+    out.push("\n; ")
+    out.push(title)
+    out.push("\n;")
+    out.push(std.text.repeat("-", dashes))
+    out.push("\n\n")
+}
+
+priv fn asc_is_binary_only_top(name: str) -> bool {
+    name == "FileId" || name == "CreationTime" || name == "Creator"
+}
+
+pub fn encode_ascii(doc: FbxDoc, creator: str) -> Vec<u8> fails { FbxError } {
+    if doc.version < FBX_VERSION_7100 || doc.version > FBX_VERSION_7700 {
+        fail FbxError.new("unsupported FBX version")
+    }
+    let out: str = ""
+    let major: u64 = (doc.version / 1000u32 % 10u32).to_u64()
+    let minor: u64 = (doc.version / 100u32 % 10u32).to_u64()
+    let patch: u64 = (doc.version % 100u32).to_u64()
+    out.push("; FBX ")
+    out.push_u64(major)
+    out.push(".")
+    out.push_u64(minor)
+    out.push(".")
+    out.push_u64(patch)
+    out.push(" project file\n; ")
+    out.push(std.text.repeat("-", 52u64))
+    out.push("\n\n")
+    let has_header_ext: bool = false
+    for node in doc.nodes {
+        if node.name == "FBXHeaderExtension" {
+            has_header_ext = true
+        }
+    }
+    if !has_header_ext {
+        asc_write_header_extension(mut out, doc.version, creator)
+    }
+    for node in doc.nodes {
+        if asc_is_binary_only_top(node.name) {
+            continue
+        }
+        if node.name == "Documents" {
+            asc_push_section(mut out, "Documents Description", 66u64)
+        } else if node.name == "References" {
+            asc_push_section(mut out, "Document References", 66u64)
+        } else if node.name == "Definitions" {
+            asc_push_section(mut out, "Object definitions", 66u64)
+        } else if node.name == "Objects" {
+            asc_push_section(mut out, "Object properties", 66u64)
+        } else if node.name == "Connections" {
+            asc_push_section(mut out, "Object connections", 66u64)
+        } else if node.name == "Takes" {
+            out.push(";Takes section\n;")
+            out.push(std.text.repeat("-", 52u64))
+            out.push("\n\n")
+        }
+        asc_write_node(mut out, node, 0u64, doc.version)?
+    }
+    let text_bytes = std.text.into_bytes(move out)
+    std.bytes.Bytes.into_vec(move text_bytes)
+}

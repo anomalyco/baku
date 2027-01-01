@@ -1,0 +1,1283 @@
+/// 2D ear clipping, constrained Delaunay triangulation and polygon-with-holes triangulation.
+namespace ba_shape.csg
+
+/// A 2D polygon vertex carrying its original index through triangulation.
+@derive(Copy)
+pub struct PolyVert {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub idx: i32 = 0
+}
+
+priv fn ctr_vec2_eq(a: Vec2, b: Vec2) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+priv fn ctr_points_finite(points: [Vec2]) -> bool {
+    for p in points {
+        if !p.is_finite() { return false }
+    }
+    true
+}
+
+priv fn ctr_point_on_segment_xy(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> bool {
+    if orient2d_sign(Vec2.new(ax, ay), Vec2.new(bx, by), Vec2.new(px, py)) != 0 { return false }
+    let min_x = std.f64.min(ax, bx)
+    let max_x = std.f64.max(ax, bx)
+    let min_y = std.f64.min(ay, by)
+    let max_y = std.f64.max(ay, by)
+    px >= min_x && px <= max_x && py >= min_y && py <= max_y
+}
+
+priv fn ctr_point_on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    ctr_point_on_segment_xy(a.x, a.y, b.x, b.y, p.x, p.y)
+}
+
+priv fn ctr_point_strictly_between(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    if orient2d_sign(a, b, p) != 0 { return false }
+    if ctr_vec2_eq(p, a) || ctr_vec2_eq(p, b) { return false }
+    let min_x = std.f64.min(a.x, b.x)
+    let max_x = std.f64.max(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_y = std.f64.max(a.y, b.y)
+    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+}
+
+priv fn ctr_segments_intersect_xy(
+    ax: f64, ay: f64, bx: f64, by: f64,
+    cx: f64, cy: f64, dx: f64, dy: f64,
+) -> bool {
+    let a = Vec2.new(ax, ay)
+    let b = Vec2.new(bx, by)
+    let c = Vec2.new(cx, cy)
+    let d = Vec2.new(dx, dy)
+    let o1 = orient2d_sign(a, b, c)
+    let o2 = orient2d_sign(a, b, d)
+    let o3 = orient2d_sign(c, d, a)
+    let o4 = orient2d_sign(c, d, b)
+    if o1 == 0 && ctr_point_on_segment_xy(ax, ay, bx, by, cx, cy) { return true }
+    if o2 == 0 && ctr_point_on_segment_xy(ax, ay, bx, by, dx, dy) { return true }
+    if o3 == 0 && ctr_point_on_segment_xy(cx, cy, dx, dy, ax, ay) { return true }
+    if o4 == 0 && ctr_point_on_segment_xy(cx, cy, dx, dy, bx, by) { return true }
+    let ab_cross = (o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)
+    let cd_cross = (o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)
+    ab_cross && cd_cross
+}
+
+priv fn ctr_segments_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient2d_sign(a, b, c)
+    let o2 = orient2d_sign(a, b, d)
+    let o3 = orient2d_sign(c, d, a)
+    let o4 = orient2d_sign(c, d, b)
+    if o1 == 0 && ctr_point_on_segment(a, b, c) { return true }
+    if o2 == 0 && ctr_point_on_segment(a, b, d) { return true }
+    if o3 == 0 && ctr_point_on_segment(c, d, a) { return true }
+    if o4 == 0 && ctr_point_on_segment(c, d, b) { return true }
+    let ab_cross = (o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)
+    let cd_cross = (o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)
+    ab_cross && cd_cross
+}
+
+priv fn ctr_segments_properly_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient2d_sign(a, b, c)
+    let o2 = orient2d_sign(a, b, d)
+    let o3 = orient2d_sign(c, d, a)
+    let o4 = orient2d_sign(c, d, b)
+    ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+        ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+}
+
+priv fn ctr_constraints_overlap_collinear(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient2d_sign(a, b, c)
+    let o2 = orient2d_sign(a, b, d)
+    let o3 = orient2d_sign(c, d, a)
+    let o4 = orient2d_sign(c, d, b)
+    if o1 != 0 || o2 != 0 || o3 != 0 || o4 != 0 { return false }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if dx.abs() >= dy.abs() {
+        let lo1 = std.f64.min(a.x, b.x)
+        let hi1 = std.f64.max(a.x, b.x)
+        let lo2 = std.f64.min(c.x, d.x)
+        let hi2 = std.f64.max(c.x, d.x)
+        let lo = std.f64.max(lo1, lo2)
+        let hi = std.f64.min(hi1, hi2)
+        hi > lo
+    } else {
+        let lo1 = std.f64.min(a.y, b.y)
+        let hi1 = std.f64.max(a.y, b.y)
+        let lo2 = std.f64.min(c.y, d.y)
+        let hi2 = std.f64.max(c.y, d.y)
+        let lo = std.f64.max(lo1, lo2)
+        let hi = std.f64.min(hi1, hi2)
+        hi > lo
+    }
+}
+
+/// Triangulates the simple polygon points in input order (either winding) by ear clipping.
+pub fn triangulate_polygon(points: [Vec2]) -> Vec<[u32; 3]> fails { CsgError } {
+    let n = points.len()
+    if !ctr_points_finite(points) { fail CsgError.NonFinite }
+    if n < 3 { fail CsgError.InvalidPolygon }
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        if ctr_vec2_eq(a, b) { fail CsgError.InvalidPolygon }
+    }
+    let area2 = 0.0
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        area2 += a.x * b.y - a.y * b.x
+    }
+    if area2 == 0.0 || !std.f64.is_finite(area2) { fail CsgError.InvalidPolygon }
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        for j in (i + 1)..n {
+            if j == i + 1 || (i == 0 && j == n - 1) { continue }
+            let c = points[j]
+            let d = points[(j + 1) % n]
+            if ctr_segments_touch(a, b, c, d) { fail CsgError.InvalidPolygon }
+        }
+    }
+    let remaining: Vec<u32> = Vec.with_capacity(n)
+    if area2 > 0.0 {
+        for i in 0..n { remaining.push(i.to_u32()) }
+    } else {
+        for k in 0..n {
+            remaining.push((n - 1 - k).to_u32())
+        }
+    }
+    let out: Vec<[u32; 3]> = Vec.with_capacity(n - 2)
+    while remaining.len() > 3 {
+        let m = remaining.len()
+        let clipped = false
+        for phase in 0..2 {
+            if clipped { break }
+            let ear: Option<(u32, u32, u32, u64)> = for i in 0..m {
+                let ip = (i + m - 1) % m
+                let inx = (i + 1) % m
+                let ia = remaining[ip]
+                let ib = remaining[i]
+                let ic = remaining[inx]
+                let a = points[ia.to_u64()]
+                let b = points[ib.to_u64()]
+                let c = points[ic.to_u64()]
+                if orient2d_sign(a, b, c) <= 0 { continue }
+                let blocked = for j in 0..m {
+                    if j == ip || j == i || j == inx { continue }
+                    let p = points[remaining[j].to_u64()]
+                    let o0 = orient2d_sign(a, b, p)
+                    let o1 = orient2d_sign(b, c, p)
+                    let o2 = orient2d_sign(c, a, p)
+                    let inside = if phase == 0 {
+                        o0 >= 0 && o1 >= 0 && o2 >= 0
+                    } else {
+                        o0 > 0 && o1 > 0 && o2 > 0
+                    }
+                    if inside { break true }
+                } else { false }
+                if blocked { continue }
+                break .Some((ia, ib, ic, i))
+            } else { .None }
+            if ear is .Some(found) {
+                out.push([found.0, found.1, found.2])
+                let cut = found.3
+                let next_remaining: Vec<u32> = Vec.with_capacity(m - 1)
+                for k in 0..m {
+                    if k != cut { next_remaining.push(remaining[k]) }
+                }
+                remaining = next_remaining
+                clipped = true
+            }
+        }
+        if !clipped { fail CsgError.InvalidPolygon }
+    }
+    if remaining.len() != 3 { fail CsgError.InvalidPolygon }
+    let ia = remaining[0]
+    let ib = remaining[1]
+    let ic = remaining[2]
+    let a = points[ia.to_u64()]
+    let b = points[ib.to_u64()]
+    let c = points[ic.to_u64()]
+    if orient2d_sign(a, b, c) <= 0 { fail CsgError.InvalidPolygon }
+    out.push([ia, ib, ic])
+    out
+}
+
+priv fn ctr_has_edge(tris: Vec<[u32; 3]>, a: u32, b: u32) -> bool {
+    for i in 0..tris.len() {
+        let tri = tris[i]
+        if tri[0] == a && tri[1] == b { return true }
+        if tri[1] == a && tri[2] == b { return true }
+        if tri[2] == a && tri[0] == b { return true }
+        if tri[0] == b && tri[1] == a { return true }
+        if tri[1] == b && tri[2] == a { return true }
+        if tri[2] == b && tri[0] == a { return true }
+    }
+    false
+}
+
+priv fn ctr_find_containing(
+    points: [Vec2],
+    tris: Vec<[u32; 3]>,
+    p: Vec2,
+) -> Option<(u64, i32, i32, i32)> {
+    for t in 0..tris.len() {
+        let tri = tris[t]
+        let a = points[tri[0].to_u64()]
+        let b = points[tri[1].to_u64()]
+        let c = points[tri[2].to_u64()]
+        let o0 = orient2d_sign(a, b, p)
+        let o1 = orient2d_sign(b, c, p)
+        let o2 = orient2d_sign(c, a, p)
+        if o0 >= 0 && o1 >= 0 && o2 >= 0 {
+            return .Some((t, o0, o1, o2))
+        }
+    }
+    .None
+}
+
+priv fn ctr_neighbor_across(
+    tris: Vec<[u32; 3]>,
+    skip: u64,
+    u: u32,
+    v: u32,
+) -> Option<(u64, u32)> {
+    for t in 0..tris.len() {
+        if t == skip { continue }
+        let tr = tris[t]
+        let has_u = tr[0] == u || tr[1] == u || tr[2] == u
+        let has_v = tr[0] == v || tr[1] == v || tr[2] == v
+        if !has_u || !has_v { continue }
+        let third = if tr[0] != u && tr[0] != v {
+            tr[0]
+        } else if tr[1] != u && tr[1] != v {
+            tr[1]
+        } else {
+            tr[2]
+        }
+        return .Some((t, third))
+    }
+    .None
+}
+
+priv fn ctr_lex_less(a: Vec2, b: Vec2) -> bool {
+    if a.x != b.x { a.x < b.x } else { a.y < b.y }
+}
+
+priv fn ctr_hull_indices(points: [Vec2]) -> Vec<u32> {
+    let n = points.len()
+    let order: Vec<u32> = []
+    for i in 0..n { order.push(i.to_u32()) }
+    for i in 1..n {
+        let cur = order[i]
+        let cp = points[cur.to_u64()]
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            if !ctr_lex_less(cp, points[prev.to_u64()]) { break }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = cur
+    }
+    let lower: Vec<u32> = []
+    for k in 0..n {
+        let idx = order[k]
+        while lower.len() >= 2 {
+            let a = lower[lower.len() - 2]
+            let b = lower[lower.len() - 1]
+            if orient2d_sign(points[a.to_u64()], points[b.to_u64()], points[idx.to_u64()]) < 0 {
+                let _ = lower.pop() ?? 0u32
+            } else {
+                break
+            }
+        }
+        lower.push(idx)
+    }
+    let upper: Vec<u32> = []
+    let k = n
+    while k > 0 {
+        k -= 1
+        let idx = order[k]
+        while upper.len() >= 2 {
+            let a = upper[upper.len() - 2]
+            let b = upper[upper.len() - 1]
+            if orient2d_sign(points[a.to_u64()], points[b.to_u64()], points[idx.to_u64()]) < 0 {
+                let _ = upper.pop() ?? 0u32
+            } else {
+                break
+            }
+        }
+        upper.push(idx)
+    }
+    let hull: Vec<u32> = []
+    for i in 0..(lower.len() - 1) { hull.push(lower[i]) }
+    for i in 0..(upper.len() - 1) { hull.push(upper[i]) }
+    hull
+}
+
+priv fn ctr_hull_area2(points: [Vec2], hull: Vec<u32>) -> f64 {
+    let h = hull.len()
+    let area = 0.0
+    for i in 0..h {
+        let a = points[hull[i].to_u64()]
+        let b = points[hull[(i + 1) % h].to_u64()]
+        area += a.x * b.y - a.y * b.x
+    }
+    area
+}
+
+priv fn ctr_build_initial(points: [Vec2]) -> Vec<[u32; 3]> fails { CsgError } {
+    let n = points.len()
+    let hull = ctr_hull_indices(points)
+    if hull.len() < 3 { fail CsgError.TriangulationFailed }
+    let area2 = ctr_hull_area2(points, hull)
+    if !(area2 > 0.0) || !std.f64.is_finite(area2) { fail CsgError.TriangulationFailed }
+    let hull_mark = Vec.filled(n, 0u8)
+    for i in 0..hull.len() { hull_mark[hull[i].to_u64()] = 1 }
+    let tris: Vec<[u32; 3]> = []
+    let remaining = hull.clone()
+    while remaining.len() > 3 {
+        let m = remaining.len()
+        let ear: Option<(u32, u32, u32, u64)> = for i in 0..m {
+            let ip = (i + m - 1) % m
+            let inx = (i + 1) % m
+            let prev = remaining[ip]
+            let cur = remaining[i]
+            let next = remaining[inx]
+            let pa = points[prev.to_u64()]
+            let pb = points[cur.to_u64()]
+            let pc = points[next.to_u64()]
+            if orient2d_sign(pa, pb, pc) <= 0 { continue }
+            let blocked = for j in 0..m {
+                if j == ip || j == i || j == inx { continue }
+                let p = points[remaining[j].to_u64()]
+                let o0 = orient2d_sign(pa, pb, p)
+                let o1 = orient2d_sign(pb, pc, p)
+                let o2 = orient2d_sign(pc, pa, p)
+                if o0 >= 0 && o1 >= 0 && o2 >= 0 { break true }
+            } else { false }
+            if blocked { continue }
+            break .Some((prev, cur, next, i))
+        } else { .None }
+        let .Some(found) = ear else { fail CsgError.TriangulationFailed }
+        tris.push([found.0, found.1, found.2])
+        let next_remaining: Vec<u32> = Vec.with_capacity(m - 1)
+        for k in 0..m {
+            if k != found.3 { next_remaining.push(remaining[k]) }
+        }
+        remaining = next_remaining
+    }
+    let ra = remaining[0]
+    let rb = remaining[1]
+    let rc = remaining[2]
+    if orient2d_sign(points[ra.to_u64()], points[rb.to_u64()], points[rc.to_u64()]) <= 0 {
+        fail CsgError.TriangulationFailed
+    }
+    tris.push([ra, rb, rc])
+    for i in 0..n {
+        if hull_mark[i] != 0 { continue }
+        let p = points[i]
+        let pid = i.to_u32()
+        let containing = ctr_find_containing(points, tris, p)
+        let (tidx, o0, o1, o2) = containing ?? (std.u64.MAX, 0, 0, 0)
+        if tidx == std.u64.MAX { fail CsgError.TriangulationFailed }
+        let tri = tris[tidx]
+        let zeros = (if o0 == 0 { 1u64 } else { 0u64 }) +
+            (if o1 == 0 { 1u64 } else { 0u64 }) +
+            (if o2 == 0 { 1u64 } else { 0u64 })
+        if zeros >= 2 { fail CsgError.TriangulationFailed }
+        if zeros == 0 {
+            let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len() + 2)
+            for k in 0..tris.len() {
+                if k != tidx { next.push(tris[k]) }
+            }
+            next.push([tri[0], tri[1], pid])
+            next.push([tri[1], tri[2], pid])
+            next.push([tri[2], tri[0], pid])
+            tris = next
+        } else {
+            let u = if o0 == 0 { tri[0] } else if o1 == 0 { tri[1] } else { tri[2] }
+            let v = if o0 == 0 { tri[1] } else if o1 == 0 { tri[2] } else { tri[0] }
+            let w = if o0 == 0 { tri[2] } else if o1 == 0 { tri[0] } else { tri[1] }
+            let neighbor = ctr_neighbor_across(tris, tidx, u, v)
+            let found_nb = neighbor ?? (std.u64.MAX, u)
+            if found_nb.0 == std.u64.MAX { fail CsgError.TriangulationFailed }
+            let nidx = found_nb.0
+            let z = found_nb.1
+            let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len() + 2)
+            for k in 0..tris.len() {
+                if k != tidx && k != nidx { next.push(tris[k]) }
+            }
+            next.push([u, pid, w])
+            next.push([pid, v, w])
+            next.push([v, pid, z])
+            next.push([pid, u, z])
+            tris = next
+        }
+    }
+    tris
+}
+
+priv fn ctr_less_along(a: Vec2, b: Vec2, p: Vec2, q: Vec2) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if dx.abs() >= dy.abs() {
+        if dx >= 0.0 { p.x < q.x } else { p.x > q.x }
+    } else {
+        if dy >= 0.0 { p.y < q.y } else { p.y > q.y }
+    }
+}
+
+priv fn ctr_mix64(x: u64) -> u64 {
+    let y = x.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let z = (y ^ (y >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let w = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    w ^ (w >> 31u64)
+}
+
+priv fn ctr_sorted_tri(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let x = a
+    let y = b
+    let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    (x, y, z)
+}
+
+priv fn ctr_state_signature(tris: Vec<[u32; 3]>) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < tris.len() {
+        let tri = tris[i]
+        let (a, b, c) = ctr_sorted_tri(tri[0], tri[1], tri[2])
+        let h = a.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+            .wrapping_add(b.to_u64().wrapping_mul(0xbf58_476d_1ce4_e5b9u64))
+            .wrapping_add(c.to_u64().wrapping_mul(0x94d0_49bb_1331_11ebu64))
+        total = total.wrapping_add(ctr_mix64(h))
+        i += 1
+    }
+    total
+}
+
+priv fn ctr_recover_edge(
+    move tris_in: Vec<[u32; 3]>,
+    points: Vec<Vec2>,
+    a: u32,
+    b: u32,
+) -> Vec<[u32; 3]> fails { CsgError } {
+    let tris = tris_in
+    let seen: Set<u64> = Set.new()
+    let pa = points[a.to_u64()]
+    let pb = points[b.to_u64()]
+    while !ctr_has_edge(tris, a, b) {
+        let sig = ctr_state_signature(tris)
+        if seen.contains(sig) { fail CsgError.TriangulationFailed }
+        seen.insert(sig)
+        let found = false
+        let fu: u32 = 0
+        let fv: u32 = 0
+        let fw: u32 = 0
+        let fz: u32 = 0
+        let ft1: u64 = 0
+        let ft2: u64 = 0
+        for ti in 0..tris.len() {
+            let tri = tris[ti]
+            for e in 0..3 {
+                let u = tri[e]
+                let v = tri[(e + 1) % 3]
+                if u == a || v == a || u == b || v == b { continue }
+                let pu = points[u.to_u64()]
+                let pv = points[v.to_u64()]
+                let o1 = orient2d_sign(pa, pb, pu)
+                let o2 = orient2d_sign(pa, pb, pv)
+                let o3 = orient2d_sign(pu, pv, pa)
+                let o4 = orient2d_sign(pu, pv, pb)
+                let crosses = ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+                    ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+                if !crosses { continue }
+                let neighbor = ctr_neighbor_across(tris, ti, u, v)
+                let (nidx, z) = neighbor ?? (std.u64.MAX, u)
+                if nidx == std.u64.MAX { continue }
+                let w = tri[(e + 2) % 3]
+                let pw = points[w.to_u64()]
+                let pz = points[z.to_u64()]
+                if orient2d_sign(pw, pu, pz) > 0 && orient2d_sign(pw, pz, pv) > 0 {
+                    fu = u
+                    fv = v
+                    fw = w
+                    fz = z
+                    ft1 = ti
+                    ft2 = nidx
+                    found = true
+                    break
+                }
+            }
+            if found { break }
+        }
+        if !found { fail CsgError.TriangulationFailed }
+        let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len())
+        for k in 0..tris.len() {
+            if k != ft1 && k != ft2 { next.push(tris[k]) }
+        }
+        next.push([fw, fu, fz])
+        next.push([fw, fz, fv])
+        tris = next
+    }
+    tris
+}
+
+priv fn ctr_is_constraint(
+    constraints: Vec<(u32, u32)>,
+    a: u32,
+    b: u32,
+) -> bool {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    for i in 0..constraints.len() {
+        if constraints[i].0 == lo && constraints[i].1 == hi { return true }
+    }
+    false
+}
+
+priv fn ctr_delaunay_constrained(
+    move tris_in: Vec<[u32; 3]>,
+    points: Vec<Vec2>,
+    constraints: Vec<(u32, u32)>,
+) -> Vec<[u32; 3]> {
+    let tris = tris_in
+    let seen: Set<u64> = Set.new()
+    loop {
+        let sig = ctr_state_signature(tris)
+        if seen.contains(sig) { return tris }
+        seen.insert(sig)
+        let flipped = false
+        for ti in 0..tris.len() {
+            if flipped { break }
+            let tri = tris[ti]
+            for e in 0..3 {
+                let u = tri[e]
+                let v = tri[(e + 1) % 3]
+                let w = tri[(e + 2) % 3]
+                if ctr_is_constraint(constraints, u, v) { continue }
+                let neighbor = ctr_neighbor_across(tris, ti, u, v)
+                if neighbor is .Some(info) {
+                    let nidx = info.0
+                    let z = info.1
+                    let pu = points[u.to_u64()]
+                    let pv = points[v.to_u64()]
+                    let pw = points[w.to_u64()]
+                    let pz = points[z.to_u64()]
+                    let convex = orient2d_sign(pw, pu, pz) > 0 && orient2d_sign(pw, pz, pv) > 0
+                    if convex && incircle_sign(pu, pv, pw, pz) > 0 {
+                        let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len())
+                        for k in 0..tris.len() {
+                            if k != ti && k != nidx { next.push(tris[k]) }
+                        }
+                        next.push([w, u, z])
+                        next.push([w, z, v])
+                        tris = next
+                        flipped = true
+                        break
+                    }
+                }
+            }
+        }
+        if !flipped { return tris }
+    }
+}
+
+/// Constrained Delaunay triangulation of distinct points covering their convex hull.
+pub fn triangulate_convex(points: [Vec2], constraints: [(u32, u32)]) -> Vec<[u32; 3]> fails { CsgError } {
+    let n = points.len()
+    if !ctr_points_finite(points) { fail CsgError.NonFinite }
+    if n < 3 { fail CsgError.TriangulationFailed }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if ctr_vec2_eq(points[i], points[j]) { fail CsgError.TriangulationFailed }
+        }
+    }
+    let ccount = constraints.len()
+    for ci in 0..ccount {
+        let (a, b) = constraints[ci]
+        if a.to_u64() >= n || b.to_u64() >= n {
+            let bad = if a.to_u64() >= n { a } else { b }
+            fail CsgError.InvalidIndex { at: ci, index: bad }
+        }
+        if a == b { fail CsgError.TriangulationFailed }
+    }
+    for i in 0..ccount {
+        let (a, b) = constraints[i]
+        for j in (i + 1)..ccount {
+            let (c, d) = constraints[j]
+            if (a == c && b == d) || (a == d && b == c) { fail CsgError.TriangulationFailed }
+        }
+    }
+    let work: Vec<Vec2> = Vec.with_capacity(n)
+    for p in points { work.push(p) }
+    let initial = ctr_build_initial(points)?
+    let atomic: Vec<(u32, u32)> = []
+    for ci in 0..ccount {
+        let (a, b) = constraints[ci]
+        let pa = points[a.to_u64()]
+        let pb = points[b.to_u64()]
+        let mids: Vec<u32> = []
+        for k in 0..n {
+            let pk = points[k]
+            if ctr_point_strictly_between(pa, pb, pk) {
+                mids.push(k.to_u32())
+            }
+        }
+        for i in 1..mids.len() {
+            let cur = mids[i]
+            let cur_p = points[cur.to_u64()]
+            let j = i
+            while j > 0 {
+                let prev = mids[j - 1]
+                let prev_p = points[prev.to_u64()]
+                if !ctr_less_along(pa, pb, cur_p, prev_p) { break }
+                mids[j] = prev
+                j -= 1
+            }
+            mids[j] = cur
+        }
+        let prev = a
+        for m in 0..mids.len() {
+            let mid = mids[m]
+            ctr_push_atomic_constraint(mut atomic, prev, mid)
+            prev = mid
+        }
+        ctr_push_atomic_constraint(mut atomic, prev, b)
+    }
+    for i in 0..atomic.len() {
+        let (a, b) = atomic[i]
+        let pa = points[a.to_u64()]
+        let pb = points[b.to_u64()]
+        for j in (i + 1)..atomic.len() {
+            let (c, d) = atomic[j]
+            let pc = points[c.to_u64()]
+            let pd = points[d.to_u64()]
+            if ctr_segments_properly_cross(pa, pb, pc, pd) {
+                fail CsgError.TriangulationFailed
+            }
+            if ctr_constraints_overlap_collinear(pa, pb, pc, pd) {
+                fail CsgError.TriangulationFailed
+            }
+        }
+    }
+    let tris = initial
+    for i in 0..atomic.len() {
+        let (a, b) = atomic[i]
+        if ctr_has_edge(tris, a, b) { continue }
+        tris = ctr_recover_edge(move tris, work, a, b)?
+    }
+    ctr_delaunay_constrained(move tris, work, atomic)
+}
+
+priv fn ctr_push_atomic_constraint(mut cons: Vec<(u32, u32)>, a: u32, b: u32) {
+    if a == b { return }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    for i in 0..cons.len() {
+        if cons[i].0 == lo && cons[i].1 == hi { return }
+    }
+    cons.push((lo, hi))
+}
+
+priv fn ctr_cmp_rightmost(a: (f64, u64), b: (f64, u64)) -> std.Ordering {
+    if a.0 > b.0 { std.Ordering.Less }
+    else if a.0 < b.0 { std.Ordering.Greater }
+    else if a.1 < b.1 { std.Ordering.Less }
+    else if a.1 > b.1 { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn ctr_point_location_flat(
+    pts: [PolyVert],
+    ring: [u32],
+    start: u64,
+    n: u64,
+    px: f64,
+    py: f64,
+) -> i32 {
+    let inside = false
+    let i: u64 = 0
+    while i < n {
+        let ia = ring[start + i]
+        let ib = ring[start + ((i + 1) % n)]
+        let a = pts[ia.to_u64()]
+        let b = pts[ib.to_u64()]
+        let straddle = (a.y > py) != (b.y > py)
+        let within = px >= std.f64.min(a.x, b.x) && px <= std.f64.max(a.x, b.x) &&
+            py >= std.f64.min(a.y, b.y) && py <= std.f64.max(a.y, b.y)
+        if straddle || within {
+            let o = orient2d_sign(Vec2.new(a.x, a.y), Vec2.new(b.x, b.y), Vec2.new(px, py))
+            if within && o == 0 { return -1 }
+            if straddle {
+                if b.y > a.y {
+                    if o > 0 { inside = !inside }
+                } else {
+                    if o < 0 { inside = !inside }
+                }
+            }
+        }
+        i += 1
+    }
+    if inside { 1 } else { 0 }
+}
+
+priv fn ctr_bridge_edge_ok(
+    pts: [PolyVert],
+    a_id: u32,
+    b_id: u32,
+    m_id: u32,
+    o_id: u32,
+    mx: f64,
+    my: f64,
+    ox: f64,
+    oy: f64,
+) -> bool {
+    let sa = a_id == m_id || a_id == o_id
+    let sb = b_id == m_id || b_id == o_id
+    if sa && sb { return false }
+    let pa = pts[a_id.to_u64()]
+    let pb = pts[b_id.to_u64()]
+    if sa || sb {
+        let other = if sa { pb } else { pa }
+        let o = orient2d_sign(Vec2.new(mx, my), Vec2.new(ox, oy), Vec2.new(other.x, other.y))
+        if o == 0 && ctr_point_on_segment_xy(mx, my, ox, oy, other.x, other.y) {
+            return false
+        }
+        return true
+    }
+    if ctr_segments_intersect_xy(mx, my, ox, oy, pa.x, pa.y, pb.x, pb.y) {
+        return false
+    }
+    true
+}
+
+priv fn ctr_bridge_visible(
+    pts: [PolyVert],
+    active: [u32],
+    outer_ring: [u32],
+    hole_flat: [u32],
+    hole_offsets: [u64],
+    m_id: u32,
+    o_id: u32,
+) -> bool {
+    let pm = pts[m_id.to_u64()]
+    let po = pts[o_id.to_u64()]
+    let mx = pm.x
+    let my = pm.y
+    let ox = po.x
+    let oy = po.y
+    if mx == ox && my == oy { return false }
+    let k: u64 = 0
+    while k < active.len() {
+        let vid = active[k]
+        if vid != m_id && vid != o_id {
+            let p = pts[vid.to_u64()]
+            if ctr_point_on_segment_xy(mx, my, ox, oy, p.x, p.y) { return false }
+        }
+        k += 1
+    }
+    let k2: u64 = 0
+    while k2 < hole_flat.len() {
+        let vid = hole_flat[k2]
+        if vid != m_id && vid != o_id {
+            let p = pts[vid.to_u64()]
+            if ctr_point_on_segment_xy(mx, my, ox, oy, p.x, p.y) { return false }
+        }
+        k2 += 1
+    }
+    let an = active.len()
+    let ea: u64 = 0
+    while ea < an {
+        let a_id = active[ea]
+        let b_id = active[(ea + 1) % an]
+        if !ctr_bridge_edge_ok(pts, a_id, b_id, m_id, o_id, mx, my, ox, oy) {
+            return false
+        }
+        ea += 1
+    }
+    let hn = hole_offsets.len()
+    let hi: u64 = 0
+    while hi + 1 < hn {
+        let start = hole_offsets[hi]
+        let end = hole_offsets[hi + 1]
+        let n = end - start
+        let ek: u64 = 0
+        while ek < n {
+            let a_id = hole_flat[start + ek]
+            let b_id = hole_flat[start + ((ek + 1) % n)]
+            if !ctr_bridge_edge_ok(pts, a_id, b_id, m_id, o_id, mx, my, ox, oy) {
+                return false
+            }
+            ek += 1
+        }
+        hi += 1
+    }
+    let midx = mx * 0.5 + ox * 0.5
+    let midy = my * 0.5 + oy * 0.5
+    if ctr_point_location_flat(pts, outer_ring, 0, outer_ring.len(), midx, midy) != 1 {
+        return false
+    }
+    let hi2: u64 = 0
+    while hi2 + 1 < hn {
+        let start = hole_offsets[hi2]
+        let end = hole_offsets[hi2 + 1]
+        let n = end - start
+        if ctr_point_location_flat(pts, hole_flat, start, n, midx, midy) != 0 {
+            return false
+        }
+        hi2 += 1
+    }
+    true
+}
+
+priv fn ctr_wedge_contains(
+    pts: [PolyVert],
+    prev_id: u32,
+    cur_id: u32,
+    next_id: u32,
+    m_id: u32,
+) -> bool {
+    let pp = pts[prev_id.to_u64()]
+    let pc = pts[cur_id.to_u64()]
+    let pn = pts[next_id.to_u64()]
+    let pm = pts[m_id.to_u64()]
+    let vp = Vec2.new(pp.x, pp.y)
+    let vc = Vec2.new(pc.x, pc.y)
+    let vn = Vec2.new(pn.x, pn.y)
+    let vm = Vec2.new(pm.x, pm.y)
+    let t = orient2d_sign(vp, vc, vn)
+    let o1 = orient2d_sign(vp, vc, vm)
+    let o2 = orient2d_sign(vc, vn, vm)
+    if t > 0 { o1 >= 0 && o2 >= 0 }
+    else if t < 0 { o1 >= 0 || o2 >= 0 }
+    else { o1 >= 0 && o2 >= 0 }
+}
+
+priv fn ctr_find_bridge(
+    pts: [PolyVert],
+    active: [u32],
+    outer_ring: [u32],
+    hole_flat: [u32],
+    hole_offsets: [u64],
+    m_id: u32,
+) -> Option<u64> {
+    let pm = pts[m_id.to_u64()]
+    let best_pos = std.u64.MAX
+    let best_d2 = std.f64.INFINITY
+    let an = active.len()
+    let k: u64 = 0
+    while k < an {
+        let oid = active[k]
+        if oid != m_id {
+            let prev_id = active[(k + an - 1) % an]
+            let next_id = active[(k + 1) % an]
+            let wedge_ok = ctr_wedge_contains(pts, prev_id, oid, next_id, m_id)
+            if wedge_ok && ctr_bridge_visible(pts, active, outer_ring, hole_flat, hole_offsets, m_id, oid) {
+                let po = pts[oid.to_u64()]
+                let dx = po.x - pm.x
+                let dy = po.y - pm.y
+                let d2 = dx * dx + dy * dy
+                if best_pos == std.u64.MAX || d2 < best_d2 || (d2 == best_d2 && k < best_pos) {
+                    best_d2 = d2
+                    best_pos = k
+                }
+            }
+        }
+        k += 1
+    }
+    if best_pos == std.u64.MAX { .None } else { .Some(best_pos) }
+}
+
+priv fn ctr_segment_hits_edge(
+    pts: [PolyVert],
+    a_id: u32,
+    b_id: u32,
+    u_id: u32,
+    v_id: u32,
+) -> bool {
+    let shared_a = u_id == a_id || v_id == a_id
+    let shared_b = u_id == b_id || v_id == b_id
+    if shared_a && shared_b { return true }
+    let pa = pts[a_id.to_u64()]
+    let pb = pts[b_id.to_u64()]
+    if shared_a || shared_b {
+        let other_id = if shared_a {
+            if u_id == a_id { v_id } else { u_id }
+        } else {
+            if u_id == b_id { v_id } else { u_id }
+        }
+        let other = pts[other_id.to_u64()]
+        let o = orient2d_sign(Vec2.new(pa.x, pa.y), Vec2.new(pb.x, pb.y), Vec2.new(other.x, other.y))
+        if o == 0 && ctr_point_on_segment_xy(pa.x, pa.y, pb.x, pb.y, other.x, other.y) {
+            return true
+        }
+        return false
+    }
+    let pu = pts[u_id.to_u64()]
+    let pv = pts[v_id.to_u64()]
+    ctr_segments_intersect_xy(pa.x, pa.y, pb.x, pb.y, pu.x, pu.y, pv.x, pv.y)
+}
+
+priv fn ctr_find_ear(
+    pts: [PolyVert],
+    active: [u32],
+    phase: u64,
+) -> Option<(u32, u32, u32, u64)> {
+    let m = active.len()
+    let i: u64 = 0
+    while i < m {
+        let ip = (i + m - 1) % m
+        let inx = (i + 1) % m
+        let ia = active[ip]
+        let ib = active[i]
+        let ic = active[inx]
+        let pa = pts[ia.to_u64()]
+        let pb = pts[ib.to_u64()]
+        let pc = pts[ic.to_u64()]
+        let va = Vec2.new(pa.x, pa.y)
+        let vb = Vec2.new(pb.x, pb.y)
+        let vc = Vec2.new(pc.x, pc.y)
+        if orient2d_sign(va, vb, vc) > 0 {
+            let blocked = false
+            let j: u64 = 0
+            while j < m {
+                if j != ip && j != i && j != inx {
+                    let pid = active[j]
+                    let pp = pts[pid.to_u64()]
+                    let same_corner = (pp.x == pa.x && pp.y == pa.y) ||
+                        (pp.x == pb.x && pp.y == pb.y) ||
+                        (pp.x == pc.x && pp.y == pc.y)
+                    if !same_corner {
+                        let vp = Vec2.new(pp.x, pp.y)
+                        let o0 = orient2d_sign(va, vb, vp)
+                        let o1 = orient2d_sign(vb, vc, vp)
+                        let o2 = orient2d_sign(vc, va, vp)
+                        let inside = if phase == 0 {
+                            o0 >= 0 && o1 >= 0 && o2 >= 0
+                        } else {
+                            o0 > 0 && o1 > 0 && o2 > 0
+                        }
+                        if inside { blocked = true }
+                    }
+                }
+                j += 1
+            }
+            if !blocked {
+                let e: u64 = 0
+                while e < m {
+                    if e != ip && e != i {
+                        let u_id = active[e]
+                        let v_id = active[(e + 1) % m]
+                        if ctr_segment_hits_edge(pts, ia, ic, u_id, v_id) {
+                            blocked = true
+                        }
+                    }
+                    e += 1
+                }
+            }
+            if !blocked { return .Some((ia, ib, ic, i)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ctr_find_collinear_ear(pts: [PolyVert], active: [u32]) -> Option<(u32, u32, u32, u64)> {
+    let m = active.len()
+    let i: u64 = 0
+    while i < m {
+        let ip = (i + m - 1) % m
+        let inx = (i + 1) % m
+        let ia = active[ip]
+        let ib = active[i]
+        let ic = active[inx]
+        let pa = pts[ia.to_u64()]
+        let pb = pts[ib.to_u64()]
+        let pc = pts[ic.to_u64()]
+        let va = Vec2.new(pa.x, pa.y)
+        let vb = Vec2.new(pb.x, pb.y)
+        let vc = Vec2.new(pc.x, pc.y)
+        if orient2d_sign(va, vb, vc) == 0 {
+            let between = pb.x >= std.f64.min(pa.x, pc.x) && pb.x <= std.f64.max(pa.x, pc.x) &&
+                pb.y >= std.f64.min(pa.y, pc.y) && pb.y <= std.f64.max(pa.y, pc.y) &&
+                !((pb.x == pa.x && pb.y == pa.y) || (pb.x == pc.x && pb.y == pc.y))
+            if between {
+                let blocked = false
+                let j: u64 = 0
+                while j < m {
+                    if j != ip && j != i && j != inx {
+                        let pid = active[j]
+                        let pp = pts[pid.to_u64()]
+                        let same_corner = (pp.x == pa.x && pp.y == pa.y) ||
+                            (pp.x == pb.x && pp.y == pb.y) ||
+                            (pp.x == pc.x && pp.y == pc.y)
+                        if !same_corner {
+                            if ctr_point_on_segment_xy(pa.x, pa.y, pc.x, pc.y, pp.x, pp.y) {
+                                blocked = true
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                if !blocked {
+                    let e: u64 = 0
+                    while e < m {
+                        if e != ip && e != i {
+                            let u_id = active[e]
+                            let v_id = active[(e + 1) % m]
+                            if ctr_segment_hits_edge(pts, ia, ic, u_id, v_id) {
+                                blocked = true
+                            }
+                        }
+                        e += 1
+                    }
+                }
+                if !blocked { return .Some((ia, ib, ic, i)) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ctr_ear_clip(pts: [PolyVert], active_in: [u32]) -> Vec<[i32; 3]> fails { CsgError } {
+    let active: Vec<u32> = Vec.with_capacity(active_in.len())
+    let k: u64 = 0
+    while k < active_in.len() {
+        active.push(active_in[k])
+        k += 1
+    }
+    let cap = if active.len() >= 2 { active.len() - 2 } else { 0 }
+    let tris: Vec<[i32; 3]> = Vec.with_capacity(cap)
+    while active.len() > 3 {
+        let clip0 = ctr_find_ear(pts, active.view_of(), 0)
+        let clip1 = if clip0 is .None { ctr_find_ear(pts, active.view_of(), 1) } else { clip0 }
+        let clip2 = if clip1 is .None { ctr_find_collinear_ear(pts, active.view_of()) } else { clip1 }
+        let .Some(found) = clip2 else { fail CsgError.TriangulationFailed }
+        let pa = pts[found.0.to_u64()]
+        let pb = pts[found.1.to_u64()]
+        let pc = pts[found.2.to_u64()]
+        tris.push([pa.idx, pb.idx, pc.idx])
+        let _ = active.remove(found.3) ?? 0u32
+    }
+    if active.len() != 3 { fail CsgError.InvalidPolygon }
+    let pa = pts[active[0].to_u64()]
+    let pb = pts[active[1].to_u64()]
+    let pc = pts[active[2].to_u64()]
+    if orient2d_sign(Vec2.new(pa.x, pa.y), Vec2.new(pb.x, pb.y), Vec2.new(pc.x, pc.y)) <= 0 {
+        fail CsgError.TriangulationFailed
+    }
+    tris.push([pa.idx, pb.idx, pc.idx])
+    tris
+}
+
+/// Triangulates nested contours: outer CCW rings with CW holes.
+///
+/// Returns counter-clockwise triangles indexing each vertex original PolyVert.idx.
+pub fn triangulate_contours(contours: [Vec<PolyVert>]) -> Vec<[i32; 3]> fails { CsgError } {
+    let points: Vec<PolyVert> = Vec.new()
+    let rings: Vec<Vec<u32>> = Vec.new()
+    let areas: Vec<f64> = Vec.new()
+    let ci: u64 = 0
+    while ci < contours.len() {
+        let c = contours[ci]
+        let n = c.len()
+        if n < 3 { fail CsgError.InvalidPolygon }
+        let base = points.len()
+        let total = base.checked_add(n) ?? fail CsgError.InvalidPolygon
+        if total > std.u32.MAX.to_u64() { fail CsgError.InvalidPolygon }
+        let ring: Vec<u32> = Vec.with_capacity(n)
+        let k: u64 = 0
+        while k < n {
+            let v = c[k]
+            if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) { fail CsgError.NonFinite }
+            points.push(v)
+            ring.push((base + k).to_u32())
+            k += 1
+        }
+        let dup: u64 = 0
+        while dup < n {
+            let a = c[dup]
+            let b = c[(dup + 1) % n]
+            if a.x == b.x && a.y == b.y { fail CsgError.InvalidPolygon }
+            dup += 1
+        }
+        let p0 = c[0]
+        let area2 = 0.0
+        let ai: u64 = 0
+        while ai < n {
+            let a = c[ai]
+            let b = c[(ai + 1) % n]
+            let ax = a.x - p0.x
+            let ay = a.y - p0.y
+            let bx = b.x - p0.x
+            let by = b.y - p0.y
+            area2 += ax * by - ay * bx
+            ai += 1
+        }
+        if !std.f64.is_finite(area2) { fail CsgError.NonFinite }
+        if area2 == 0.0 { fail CsgError.InvalidPolygon }
+        rings.push(ring)
+        areas.push(area2)
+        ci += 1
+    }
+    let nrings = rings.len()
+    let pts = points.view_of()
+    let outer_indices: Vec<u64> = []
+    let hole_indices: Vec<u64> = []
+    let ri: u64 = 0
+    while ri < nrings {
+        if areas[ri] > 0.0 {
+            outer_indices.push(ri)
+        } else {
+            hole_indices.push(ri)
+        }
+        ri += 1
+    }
+    let owner: Vec<u64> = Vec.filled(nrings, std.u64.MAX)
+    let hi_loop: u64 = 0
+    while hi_loop < hole_indices.len() {
+        let h = hole_indices[hi_loop]
+        let hring = rings[h]
+        let hp = pts[hring[0].to_u64()]
+        let best = std.u64.MAX
+        let best_area = std.f64.INFINITY
+        let oi: u64 = 0
+        while oi < outer_indices.len() {
+            let o = outer_indices[oi]
+            let oring = rings[o]
+            let loc = ctr_point_location_flat(pts, oring.view_of(), 0, oring.len(), hp.x, hp.y)
+            if loc == 1 {
+                let a = areas[o]
+                if a < best_area {
+                    best_area = a
+                    best = o
+                }
+            } else if loc == -1 {
+                fail CsgError.InvalidPolygon
+            }
+            oi += 1
+        }
+        if best == std.u64.MAX { fail CsgError.InvalidPolygon }
+        owner[h] = best
+        hi_loop += 1
+    }
+    let out: Vec<[i32; 3]> = Vec.new()
+    let oi2: u64 = 0
+    while oi2 < outer_indices.len() {
+        let o = outer_indices[oi2]
+        let outer_orig: Vec<u32> = rings[o].clone()
+        let active: Vec<u32> = outer_orig.clone()
+        let comp_holes: Vec<u64> = []
+        let hj: u64 = 0
+        while hj < hole_indices.len() {
+            let h = hole_indices[hj]
+            if owner[h] == o { comp_holes.push(h) }
+            hj += 1
+        }
+        let hole_flat: Vec<u32> = []
+        let hole_offsets: Vec<u64> = []
+        hole_offsets.push(0u64)
+        let hk: u64 = 0
+        while hk < comp_holes.len() {
+            let hc = comp_holes[hk]
+            let hr = rings[hc]
+            let v: u64 = 0
+            while v < hr.len() {
+                hole_flat.push(hr[v])
+                v += 1
+            }
+            hole_offsets.push(hole_flat.len())
+            hk += 1
+        }
+        let keys: Vec<(f64, u64)> = []
+        let hk2: u64 = 0
+        while hk2 < comp_holes.len() {
+            let hc = comp_holes[hk2]
+            let hr = rings[hc]
+            let maxx = std.f64.NEG_INFINITY
+            let v2: u64 = 0
+            while v2 < hr.len() {
+                let p = pts[hr[v2].to_u64()]
+                if p.x > maxx { maxx = p.x }
+                v2 += 1
+            }
+            keys.push((maxx, hc))
+            hk2 += 1
+        }
+        keys.sort_by { a, b => ctr_cmp_rightmost(a, b) }
+        let bridged = active
+        let sk: u64 = 0
+        while sk < keys.len() {
+            let hc = keys[sk].1
+            let hr = rings[hc]
+            let nh = hr.len()
+            let hpos = 0u64
+            let best_x = std.f64.NEG_INFINITY
+            let best_y = std.f64.NEG_INFINITY
+            let vk: u64 = 0
+            while vk < nh {
+                let p = pts[hr[vk].to_u64()]
+                if p.x > best_x || (p.x == best_x && p.y > best_y) {
+                    best_x = p.x
+                    best_y = p.y
+                    hpos = vk
+                }
+                vk += 1
+            }
+            let hseq: Vec<u32> = Vec.with_capacity(nh)
+            let vk2: u64 = 0
+            while vk2 < nh {
+                hseq.push(hr[(hpos + vk2) % nh])
+                vk2 += 1
+            }
+            let m_id = hseq[0]
+            let found = ctr_find_bridge(
+                pts,
+                bridged.view_of(),
+                outer_orig.view_of(),
+                hole_flat.view_of(),
+                hole_offsets.view_of(),
+                m_id,
+            )
+            let .Some(bpos) = found else { fail CsgError.TriangulationFailed }
+            let next_active: Vec<u32> = Vec.with_capacity(bridged.len() + hseq.len() + 2)
+            let a0: u64 = 0
+            while a0 <= bpos {
+                next_active.push(bridged[a0])
+                a0 += 1
+            }
+            let b0: u64 = 0
+            while b0 < hseq.len() {
+                next_active.push(hseq[b0])
+                b0 += 1
+            }
+            next_active.push(m_id)
+            next_active.push(bridged[bpos])
+            let c0 = bpos + 1
+            while c0 < bridged.len() {
+                next_active.push(bridged[c0])
+                c0 += 1
+            }
+            bridged = next_active
+            sk += 1
+        }
+        let comp_tris = ctr_ear_clip(pts, bridged.view_of())?
+        let ti: u64 = 0
+        while ti < comp_tris.len() {
+            out.push(comp_tris[ti])
+            ti += 1
+        }
+        oi2 += 1
+    }
+    out
+}

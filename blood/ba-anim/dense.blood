@@ -1,0 +1,276 @@
+namespace ba_anim.dense
+
+// Direct sampling for dense, uniformly keyed motion-capture channels.
+// Store input keys in frame-major order and resolve RNA once at binding.
+// Every other action (including NLA and modifiers) uses the general evaluator.
+
+@derive(Copy)
+priv enum dn_channel {
+    Location { index: u64 },
+    Euler { index: u64 },
+    Quaternion { index: u64 },
+    Scale { index: u64 },
+}
+
+@derive(Copy)
+priv struct Bound {
+    priv bone: u64 = 0u64,
+    priv channel: dn_channel = dn_channel.Location { index: 0u64 },
+}
+
+pub struct DensePose {
+    priv first: f32 = 0.0f32,
+    priv rows: u64 = 0u64,
+    priv bindings: Vec<Bound> = []
+    priv samples: Vec<f32> = []
+}
+
+priv fn dn_bone_index(pose: ba_anim.pose.PosePlan, name: str) -> Option<u64> {
+    let names = ba_anim.pose.PosePlan.names(pose)
+    names.lookup(name)
+}
+
+priv fn dn_set_v3_component(v: math.Vec3, i: u64, value: f32) -> math.Vec3 {
+    let x = v.x
+    let y = v.y
+    let z = v.z
+    if i == 0u64 {
+        x = value
+    } else if i == 1u64 {
+        y = value
+    } else {
+        z = value
+    }
+    math.Vec3.new(x, y, z)
+}
+
+priv fn dn_set_quat_component(q: math.Quat, i: u64, value: f32) -> math.Quat {
+    let x = q.x
+    let y = q.y
+    let z = q.z
+    let w = q.w
+    if i == 0u64 {
+        x = value
+    } else if i == 1u64 {
+        y = value
+    } else if i == 2u64 {
+        z = value
+    } else {
+        w = value
+    }
+    math.Quat.from_xyzw(x, y, z, w)
+}
+
+pub fn DensePose.bind(
+    data: ba_anim.blend.AnimData,
+    actions: Vec<ba_anim.blend.Action>,
+    pose: ba_anim.pose.PosePlan,
+) -> Option<DensePose> {
+    if data.tracks.len() != 0u64
+        || data.action == 0u64
+        || data.flags != 0i32
+        || data.blend_mode != 0i32
+        || data.influence != 1.0f32
+    {
+        return .None
+    }
+    let action_opt: Option<ba_anim.blend.Action> = .None
+    let ai = 0u64
+    while ai < actions.len() {
+        let a = actions[ai]
+        if a.old == data.action {
+            action_opt = actions.get_cloned(ai)
+            break
+        }
+        ai = ai + 1u64
+    }
+    let .Some(action) = action_opt else {
+        return .None
+    }
+    if action.layers.len() != 1u64 {
+        return .None
+    }
+    let layer = action.layers[0]
+    if layer.strips.len() != 1u64 {
+        return .None
+    }
+    let strip = layer.strips[0]
+    if strip.channelbags.len() != 1u64 {
+        return .None
+    }
+    let bag = strip.channelbags[0]
+    if layer.mix_mode != 0i32
+        || layer.flags != 0i32
+        || layer.influence != 1.0f32
+        || strip.frame_offset != 0.0f32
+        || strip.strip_type != 0i8
+        || bag.slot_handle != data.slot_handle
+    {
+        return .None
+    }
+    if bag.fcurves.len() == 0u64 {
+        return .None
+    }
+    let first_curve = bag.fcurves[0]
+    let rows = first_curve.keyframes.len()
+    if rows == 0u64 {
+        return .None
+    }
+    let first = first_curve.keyframes[0].frame
+    if rows < 2u64
+        || !std.f32.is_finite(first)
+        || first.to_f64() < strip.frame_start.to_f64()
+        || first.to_f64() + (rows - 1u64).to_f64() > strip.frame_end.to_f64()
+    {
+        return .None
+    }
+    let cols = bag.fcurves.len()
+    let count_res = try std.u64.checked_mul(rows, cols)
+    let .Ok(count) = count_res else {
+        return .None
+    }
+    let bytes_res = try std.u64.checked_mul(count, 4u64)
+    let .Ok(bytes) = bytes_res else {
+        return .None
+    }
+    if bytes > std.i64.MAX.to_u64() {
+        return .None
+    }
+    let bindings = Vec.with_capacity<Bound>(cols)
+    let first_f64 = first.to_f64()
+    let col = 0u64
+    while col < cols {
+        let c = bag.fcurves[col]
+        let has_cycles = c.cycles is .Some(_)
+        if (c.flag & (-16i32)) != 0i32 || has_cycles || c.keyframes.len() != rows {
+            return .None
+        }
+        let stripped = try std.text.strip_prefix(c.rna_path, "pose.bones[\"")
+        let .Ok(after_prefix) = stripped else {
+            return .None
+        }
+        let split = try std.text.split_once(after_prefix, "\"].")
+        let .Ok(pair) = split else {
+            return .None
+        }
+        let name = pair.before
+        let prop = pair.after
+        if std.text.contains(name, "\\") {
+            return .None
+        }
+        let .Some(bone) = dn_bone_index(pose, name) else {
+            return .None
+        }
+        if c.array_index < 0i32 {
+            return .None
+        }
+        let component = c.array_index.to_u64()
+        let channel = if prop == "location" && component < 3u64 {
+            dn_channel.Location { index: component }
+        } else if prop == "rotation_euler" && component < 3u64 {
+            dn_channel.Euler { index: component }
+        } else if prop == "rotation_quaternion" && component < 4u64 {
+            dn_channel.Quaternion { index: (component + 3u64) % 4u64 }
+        } else if prop == "scale" && component < 3u64 {
+            dn_channel.Scale { index: component }
+        } else {
+            return .None
+        }
+        bindings.push(Bound { bone: bone, channel: channel })
+        let row = 0u64
+        let prev_frame = first_f64
+        while row < rows {
+            let k = c.keyframes[row]
+            let kf = k.frame.to_f64()
+            if !std.f32.is_finite(k.frame)
+                || k.frame.to_f64() != first_f64 + row.to_f64()
+                || (row > 0u64 && !(kf > prev_frame))
+                || k.interpolation != 1u8
+                || !std.f32.is_finite(k.value)
+            {
+                return .None
+            }
+            prev_frame = kf
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    let samples = Vec.filled(count, 0.0f32)
+    let fill_col = 0u64
+    while fill_col < cols {
+        let c = bag.fcurves[fill_col]
+        let row = 0u64
+        while row < rows {
+            let idx_res = try std.u64.checked_mul(row, cols)
+            let .Ok(offset) = idx_res else {
+                return .None
+            }
+            let idx = offset + fill_col
+            if idx >= samples.len() {
+                return .None
+            }
+            samples[idx] = c.keyframes[row].value
+            row = row + 1u64
+        }
+        fill_col = fill_col + 1u64
+    }
+    .Some(DensePose {
+        first: first,
+        rows: rows,
+        bindings: bindings,
+        samples: samples,
+    })
+}
+
+pub fn DensePose.sample(d: DensePose, time: f32, mut pose: Vec<ba_anim.armature.Transform>) -> bool {
+    if !std.f32.is_finite(time) {
+        return false
+    }
+    let offset = time.to_f64() - d.first.to_f64()
+    let max_offset = (d.rows - 1u64).to_f64()
+    if !(offset >= 0.0f64 && offset <= max_offset) {
+        return false
+    }
+    let lower = offset.to_u64()
+    if lower >= d.rows {
+        return false
+    }
+    let frac0 = (offset - lower.to_f64()).to_f32()
+    let frac = if frac0 <= 1e-4f32 {
+        0.0f32
+    } else if 1.0f32 - frac0 <= 1e-4f32 {
+        1.0f32
+    } else {
+        frac0
+    }
+    let cols = d.bindings.len()
+    let lo_start = lower * cols
+    let next_row = lower + 1u64
+    let hi_row = if next_row < d.rows { next_row } else { d.rows - 1u64 }
+    let hi_start = hi_row * cols
+    let i = 0u64
+    while i < cols {
+        let b = d.bindings[i]
+        let a = d.samples[lo_start + i]
+        let z = d.samples[hi_start + i]
+        let value = if frac == 0.0f32 { a } else { a + (z - a) * frac }
+        let t = pose[b.bone]
+        match b.channel {
+            dn_channel.Location { index: ci } => {
+                t.location = dn_set_v3_component(t.location, ci, value)
+            }
+            dn_channel.Euler { index: ci } => {
+                t.rotation_euler = dn_set_v3_component(t.rotation_euler, ci, value)
+            }
+            dn_channel.Quaternion { index: qi } => {
+                t.rotation_quaternion = dn_set_quat_component(t.rotation_quaternion, qi, value)
+            }
+            dn_channel.Scale { index: ci } => {
+                t.scale = dn_set_v3_component(t.scale, ci, value)
+            }
+        }
+        pose[b.bone] = t
+        i = i + 1u64
+    }
+    true
+}

@@ -1,0 +1,602 @@
+namespace ba_anim.key_author
+
+// Keyframe provenance (animator versus agent) and motion sparkline metadata.
+
+/// Schema identifier for Studio timeline metadata.
+pub const SCHEMA: str = "baku.anim-timeline/1"
+
+/// Who authored a keyframe.
+@derive(Copy, Eq, Show)
+pub enum KeyAuthor {
+    Animator
+    Agent
+}
+
+pub fn KeyAuthor.default() -> KeyAuthor {
+    KeyAuthor.Animator
+}
+
+/// Binary wire encoding: 0 = animator, 1 = agent.
+pub fn KeyAuthor.as_u8(a: KeyAuthor) -> u8 {
+    match a {
+        .Animator => 0u8
+        .Agent => 1u8
+    }
+}
+
+/// Decode the binary wire encoding.
+pub fn KeyAuthor.from_u8(v: u8) -> Option<KeyAuthor> {
+    match v {
+        0u8 => .Some(KeyAuthor.Animator)
+        1u8 => .Some(KeyAuthor.Agent)
+        _ => .None
+    }
+}
+
+pub fn KeyAuthor.as_str(a: KeyAuthor) -> str {
+    match a {
+        .Animator => "animator"
+        .Agent => "agent"
+    }
+}
+
+/// Interpolation ease on either side of a keyframe.
+@derive(Copy, Eq, Show)
+pub enum KeyEase {
+    Auto
+    Linear
+    Step
+    Ease
+}
+
+pub fn KeyEase.default() -> KeyEase {
+    KeyEase.Auto
+}
+
+/// Binary wire encoding: 0 = auto, 1 = linear, 2 = step, 3 = ease.
+pub fn KeyEase.as_u8(e: KeyEase) -> u8 {
+    match e {
+        .Auto => 0u8
+        .Linear => 1u8
+        .Step => 2u8
+        .Ease => 3u8
+    }
+}
+
+/// Decode the binary wire encoding.
+pub fn KeyEase.from_u8(v: u8) -> Option<KeyEase> {
+    match v {
+        0u8 => .Some(KeyEase.Auto)
+        1u8 => .Some(KeyEase.Linear)
+        2u8 => .Some(KeyEase.Step)
+        3u8 => .Some(KeyEase.Ease)
+        _ => .None
+    }
+}
+
+pub fn KeyEase.as_str(e: KeyEase) -> str {
+    match e {
+        .Auto => "auto"
+        .Linear => "linear"
+        .Step => "step"
+        .Ease => "ease"
+    }
+}
+
+/// A keyframe together with its provenance and ease settings.
+@derive(Copy, Eq, Show)
+pub struct AuthoredKey {
+    pub frame: i32
+    pub author: KeyAuthor
+    pub ease_in: KeyEase
+    pub ease_out: KeyEase
+}
+
+/// Per actor/clip timeline track metadata.
+@derive(Eq, Show)
+pub struct TrackClipMeta {
+    pub actor: str
+    pub clip: str
+    pub length: i32
+    pub fps: f32
+    pub looping: bool
+    pub keys: Vec<AuthoredKey>
+    pub sparkline: Vec<f32>
+}
+
+/// Studio timeline metadata persisted for the Anim Studio panel.
+@derive(Eq, Show)
+pub struct StudioTimelineMeta {
+    pub schema: str
+    pub active_clip: str
+    pub tracks: Vec<TrackClipMeta>
+}
+
+pub fn StudioTimelineMeta.default() -> StudioTimelineMeta {
+    StudioTimelineMeta {
+        schema: SCHEMA.clone(),
+        active_clip: "",
+        tracks: Vec.new<TrackClipMeta>(),
+    }
+}
+
+/// Errors produced by timeline key edits.
+@derive(Eq, Show)
+pub enum KeyLockError {
+    AnimatorLocked { actor: str, clip: str, frame: i32 }
+    InvalidInput { message: str }
+}
+
+pub fn KeyLockError.message(e: KeyLockError) -> str {
+    match e {
+        .AnimatorLocked { actor, clip, frame } => "keyframe $frame of $actor/$clip is locked by an animator"
+        .InvalidInput { message } => message.clone()
+    }
+}
+
+priv fn ka_validate_clip_len(length: i32) -> Result<(), KeyLockError> {
+    if length < 1i32 {
+        return .Err(KeyLockError.InvalidInput {
+            message: "clip length $length must be at least 1"
+        })
+    }
+    .Ok(())
+}
+
+priv fn ka_resolve_clip(meta: StudioTimelineMeta, clip: Option<str>) -> Result<str, KeyLockError> {
+    match clip {
+        .Some(c) => {
+            if c.trim().len() > 0u64 {
+                .Ok(c.clone())
+            } else {
+                .Err(KeyLockError.InvalidInput { message: "clip must not be empty" })
+            }
+        }
+        .None => {
+            if meta.active_clip.trim().len() == 0u64 {
+                .Ok("default")
+            } else {
+                .Ok(meta.active_clip.clone())
+            }
+        }
+    }
+}
+
+priv fn ka_find_key_pos(keys: Vec<AuthoredKey>, frame: i32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let f: i32 = keys[mid].frame
+        if f == frame {
+            return .Some(mid)
+        }
+        if f < frame {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn ka_insert_key_pos(keys: Vec<AuthoredKey>, frame: i32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if keys[mid].frame < frame {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn ka_find_track(meta: StudioTimelineMeta, actor: str, clip_name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < meta.tracks.len() {
+        if meta.tracks[i].actor == actor && meta.tracks[i].clip == clip_name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Insert or update a key, respecting animator locks when requested.
+pub fn StudioTimelineMeta.set_key(
+    mut meta: StudioTimelineMeta,
+    actor: str,
+    clip: Option<str>,
+    frame: i32,
+    author: KeyAuthor,
+    ease_in: Option<KeyEase>,
+    ease_out: Option<KeyEase>,
+    respect_animator_locks: bool,
+) -> Result<AuthoredKey, KeyLockError> {
+    if actor.trim().len() == 0u64 {
+        return .Err(KeyLockError.InvalidInput { message: "actor must not be empty" })
+    }
+    let clip_name = match ka_resolve_clip(meta, clip) {
+        .Ok(name) => name
+        .Err(err) => { return .Err(err.clone()) }
+    }
+    let track_idx: u64 = match ka_find_track(meta, actor, clip_name) {
+        .Some(pos) => pos
+        .None => {
+            meta.tracks.push(TrackClipMeta {
+                actor: actor.clone(),
+                clip: clip_name.clone(),
+                length: 120i32,
+                fps: 60.0f32,
+                looping: true,
+                keys: Vec.new<AuthoredKey>(),
+                sparkline: Vec.new<f32>(),
+            })
+            meta.tracks.len() - 1u64
+        }
+    }
+
+    let existing_pos = ka_find_key_pos(meta.tracks[track_idx].keys, frame)
+    let resolved_in: KeyEase = KeyEase.default()
+    let resolved_out: KeyEase = KeyEase.default()
+    match existing_pos {
+        .Some(pos) => {
+            let existing_author = meta.tracks[track_idx].keys[pos].author
+            let existing_in = meta.tracks[track_idx].keys[pos].ease_in
+            let existing_out = meta.tracks[track_idx].keys[pos].ease_out
+            if author == KeyAuthor.Agent
+                && respect_animator_locks
+                && existing_author == KeyAuthor.Animator {
+                return .Err(KeyLockError.AnimatorLocked {
+                    actor: meta.tracks[track_idx].actor.clone(),
+                    clip: meta.tracks[track_idx].clip.clone(),
+                    frame: frame,
+                })
+            }
+            resolved_in = match ease_in {
+                .Some(v) => v
+                .None => existing_in
+            }
+            resolved_out = match ease_out {
+                .Some(v) => v
+                .None => existing_out
+            }
+        }
+        .None => {
+            resolved_in = match ease_in {
+                .Some(v) => v
+                .None => KeyEase.default()
+            }
+            resolved_out = match ease_out {
+                .Some(v) => v
+                .None => KeyEase.default()
+            }
+        }
+    }
+    let key = AuthoredKey {
+        frame: frame,
+        author: author,
+        ease_in: resolved_in,
+        ease_out: resolved_out,
+    }
+    match existing_pos {
+        .Some(pos) => {
+            meta.tracks[track_idx].keys[pos] = key
+        }
+        .None => {
+            let pos = ka_insert_key_pos(meta.tracks[track_idx].keys, frame)
+            meta.tracks[track_idx].keys.insert(pos, key) ?? ()
+        }
+    }
+    .Ok(key)
+}
+
+/// Delete a key, refusing to remove an animator key for an agent caller.
+pub fn StudioTimelineMeta.delete_key(
+    mut meta: StudioTimelineMeta,
+    actor: str,
+    clip: Option<str>,
+    frame: i32,
+    caller: KeyAuthor,
+    respect_animator_locks: bool,
+) -> Result<bool, KeyLockError> {
+    if actor.trim().len() == 0u64 {
+        return .Err(KeyLockError.InvalidInput { message: "actor must not be empty" })
+    }
+    let clip_name = match ka_resolve_clip(meta, clip) {
+        .Ok(name) => name
+        .Err(err) => { return .Err(err.clone()) }
+    }
+    let track_idx = match ka_find_track(meta, actor, clip_name) {
+        .Some(pos) => pos
+        .None => { return .Ok(false) }
+    }
+    let pos = match ka_find_key_pos(meta.tracks[track_idx].keys, frame) {
+        .Some(p) => p
+        .None => { return .Ok(false) }
+    }
+    if caller == KeyAuthor.Agent
+        && respect_animator_locks
+        && meta.tracks[track_idx].keys[pos].author == KeyAuthor.Animator {
+        return .Err(KeyLockError.AnimatorLocked {
+            actor: meta.tracks[track_idx].actor.clone(),
+            clip: meta.tracks[track_idx].clip.clone(),
+            frame: frame,
+        })
+    }
+    let _removed: AuthoredKey = try {
+        meta.tracks[track_idx].keys.remove(pos)?
+    } catch { std.NotFound { .. } => {
+        return .Ok(false)
+    } }
+    let _ = _removed
+    .Ok(true)
+}
+
+/// Add a track or update an existing track's clip settings.
+pub fn StudioTimelineMeta.add_track(
+    mut meta: StudioTimelineMeta,
+    actor: str,
+    clip: Option<str>,
+    length: i32,
+    fps: f32,
+    looping: bool,
+) -> Result<TrackClipMeta, KeyLockError> {
+    if actor.trim().len() == 0u64 {
+        return .Err(KeyLockError.InvalidInput { message: "actor must not be empty" })
+    }
+    if !std.f32.is_finite(fps) || fps <= 0.0f32 {
+        return .Err(KeyLockError.InvalidInput {
+            message: "fps $fps must be finite and positive"
+        })
+    }
+    match ka_validate_clip_len(length) {
+        .Ok(()) => {}
+        .Err(err) => { return .Err(err.clone()) }
+    }
+    let clip_name = match ka_resolve_clip(meta, clip) {
+        .Ok(name) => name
+        .Err(err) => { return .Err(err.clone()) }
+    }
+    let idx: u64 = match ka_find_track(meta, actor, clip_name) {
+        .Some(pos) => {
+            meta.tracks[pos].length = length
+            meta.tracks[pos].fps = fps
+            meta.tracks[pos].looping = looping
+            pos
+        }
+        .None => {
+            meta.tracks.push(TrackClipMeta {
+                actor: actor.clone(),
+                clip: clip_name.clone(),
+                length: length,
+                fps: fps,
+                looping: looping,
+                keys: Vec.new<AuthoredKey>(),
+                sparkline: Vec.new<f32>(),
+            })
+            meta.tracks.len() - 1u64
+        }
+    }
+    .Ok(meta.tracks[idx].clone())
+}
+
+/// Set clip length on the selected clip, optionally scoped to one actor.
+pub fn StudioTimelineMeta.set_clip_length(
+    mut meta: StudioTimelineMeta,
+    actor: Option<str>,
+    clip: Option<str>,
+    length: i32,
+) -> Result<i32, KeyLockError> {
+    match ka_validate_clip_len(length) {
+        .Ok(()) => {}
+        .Err(err) => { return .Err(err.clone()) }
+    }
+    let clip_name = match ka_resolve_clip(meta, clip) {
+        .Ok(name) => name
+        .Err(err) => { return .Err(err.clone()) }
+    }
+    let scoped: Option<str> = match actor {
+        .Some(a) => {
+            if a.trim().len() > 0u64 { .Some(a.clone()) } else { .None }
+        }
+        .None => .None
+    }
+    let i: u64 = 0u64
+    while i < meta.tracks.len() {
+        if meta.tracks[i].clip == clip_name {
+            let matches = match scoped {
+                .Some(a) => meta.tracks[i].actor == a
+                .None => true
+            }
+            if matches {
+                meta.tracks[i].length = length
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(length)
+}
+
+/// Set the looping flag on the selected clip, optionally scoped to one actor.
+pub fn StudioTimelineMeta.set_clip_loop(
+    mut meta: StudioTimelineMeta,
+    actor: Option<str>,
+    clip: Option<str>,
+    looping: bool,
+) -> Result<bool, KeyLockError> {
+    let clip_name = match ka_resolve_clip(meta, clip) {
+        .Ok(name) => name
+        .Err(err) => { return .Err(err.clone()) }
+    }
+    let scoped: Option<str> = match actor {
+        .Some(a) => {
+            if a.trim().len() > 0u64 { .Some(a.clone()) } else { .None }
+        }
+        .None => .None
+    }
+    let i: u64 = 0u64
+    while i < meta.tracks.len() {
+        if meta.tracks[i].clip == clip_name {
+            let matches = match scoped {
+                .Some(a) => meta.tracks[i].actor == a
+                .None => true
+            }
+            if matches {
+                meta.tracks[i].looping = looping
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(looping)
+}
+
+priv fn ka_pose_at(sorted: [(i32, Vec<f32>)], frame: f32) -> Vec<f32> {
+    let first_frame: f32 = sorted[0u64].0.to_f32()
+    if frame <= first_frame {
+        return sorted[0u64].1.clone()
+    }
+    let last_idx: u64 = sorted.len() - 1u64
+    let last_frame: f32 = sorted[last_idx].0.to_f32()
+    if frame >= last_frame {
+        return sorted[last_idx].1.clone()
+    }
+    let mut_pos: u64 = 0u64
+    while mut_pos < sorted.len() && sorted[mut_pos].0.to_f32() <= frame {
+        mut_pos = mut_pos + 1u64
+    }
+    let pos: u64 = mut_pos
+    if pos == 0u64 {
+        return sorted[0u64].1.clone()
+    }
+    if pos >= sorted.len() {
+        return sorted[last_idx].1.clone()
+    }
+    let lo_frame: f32 = sorted[pos - 1u64].0.to_f32()
+    let hi_frame: f32 = sorted[pos].0.to_f32()
+    let span: f32 = hi_frame - lo_frame
+    if std.f32.abs(span) < 0.000001f32 {
+        return sorted[pos - 1u64].1.clone()
+    }
+    let raw_t: f32 = (frame - lo_frame) / span
+    let t: f32 = std.f32.clamp(raw_t, 0.0f32, 1.0f32)
+    let lo = sorted[pos - 1u64].1.clone()
+    let hi = sorted[pos].1.clone()
+    let dim: u64 = lo.len()
+    let blended = Vec.with_capacity<f32>(dim)
+    let i: u64 = 0u64
+    while i < dim {
+        let a = lo[i]
+        let b = hi[i]
+        blended.push(a + (b - a) * t)
+        i = i + 1u64
+    }
+    blended
+}
+
+priv fn ka_compute_sparkline_bins(length: i32, samples: [(i32, Vec<f32>)], out_len: u64) -> Vec<f32> {
+    let out = Vec.filled(out_len, 0.0f32)
+    let _ = length
+    if samples.len() == 0u64 {
+        return out
+    }
+    let mut_dim: u64 = 0u64
+    let di: u64 = 0u64
+    while di < samples.len() {
+        let l: u64 = samples[di].1.len()
+        if l > mut_dim {
+            mut_dim = l
+        }
+        di = di + 1u64
+    }
+    let dim: u64 = mut_dim
+    if dim == 0u64 {
+        return out
+    }
+    let sorted = Vec.with_capacity<(i32, Vec<f32>)>(samples.len())
+    let si: u64 = 0u64
+    while si < samples.len() {
+        let frame: i32 = samples[si].0
+        let values = samples[si].1.clone()
+        let sanitized = Vec.with_capacity<f32>(dim)
+        let i: u64 = 0u64
+        while i < dim {
+            let x: f32 = if i < values.len() { values[i] } else { 0.0f32 }
+            let y: f32 = if std.f32.is_finite(x) { x } else { 0.0f32 }
+            sanitized.push(y)
+            i = i + 1u64
+        }
+        sorted.push((frame, sanitized))
+        si = si + 1u64
+    }
+    let a: u64 = 1u64
+    while a < sorted.len() {
+        let mut_j: u64 = a
+        while mut_j > 0u64 && sorted[mut_j - 1u64].0 > sorted[mut_j].0 {
+            sorted.swap(mut_j - 1u64, mut_j)
+            mut_j = mut_j - 1u64
+        }
+        a = a + 1u64
+    }
+
+    let mut_previous = ka_pose_at(sorted.view_of(), 0.0f32)
+    let offset: u64 = 0u64
+    while offset < out.len() {
+        let frame: f32 = (offset + 1u64).to_f32()
+        let current = ka_pose_at(sorted.view_of(), frame)
+        let mut_vel_sq: f32 = 0.0f32
+        let i: u64 = 0u64
+        while i < current.len() && i < mut_previous.len() {
+            let delta: f32 = current[i] - mut_previous[i]
+            if std.f32.is_finite(delta) {
+                mut_vel_sq = mut_vel_sq + delta * delta
+            }
+            i = i + 1u64
+        }
+        let vel_sq: f32 = mut_vel_sq
+        let velocity: f32 = std.f32.sqrt(vel_sq)
+        out[offset] = if std.f32.is_finite(velocity) { velocity } else { 0.0f32 }
+        mut_previous = current
+        offset = offset + 1u64
+    }
+    let mut_peak: f32 = 0.0f32
+    let pi: u64 = 0u64
+    while pi < out.len() {
+        mut_peak = std.f32.max(mut_peak, out[pi])
+        pi = pi + 1u64
+    }
+    let peak: f32 = mut_peak
+    if peak > 0.000000001f32 && std.f32.is_finite(peak) {
+        let vi: u64 = 0u64
+        while vi < out.len() {
+            let raw: f32 = out[vi] / peak
+            let clamped: f32 = std.f32.clamp(raw, 0.0f32, 1.0f32)
+            out[vi] = if std.f32.is_finite(clamped) { clamped } else { 0.0f32 }
+            vi = vi + 1u64
+        }
+    }
+    out
+}
+
+/// Compute a normalized per-frame velocity sparkline for frames 1..=length.
+///
+/// Samples are pose float vectors keyed by frame and may be sparse. The output
+/// has `length.clamp(1, 512)` entries in `[0.0, 1.0]`, with all values finite.
+pub fn compute_sparkline(length: i32, samples: [(i32, Vec<f32>)]) -> Vec<f32> {
+    let out_len: u64 = if length < 512i32 {
+        if length < 1i32 { 1u64 } else { length.to_u64() }
+    } else {
+        512u64
+    }
+    ka_compute_sparkline_bins(length, samples, out_len)
+}
+
+/// Compute a normalized per-frame velocity sparkline for frames 1..=length
+/// with exactly `max(length, 1)` output bins and no UI downsampling.
+pub fn compute_sparkline_unbounded(length: i32, samples: [(i32, Vec<f32>)]) -> Vec<f32> {
+    let out_len: u64 = if length < 1i32 { 1u64 } else { length.to_u64() }
+    ka_compute_sparkline_bins(length, samples, out_len)
+}

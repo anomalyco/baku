@@ -10,6 +10,10 @@ Workspace {
         "blood/ba-remote-edit",
         "blood/ba-mcp",
         "blood/ba-farm",
+        "blood/ba-anim",
+        "blood/ba-links",
+        "blood/ba-shape",
+        "blood/ufbx-write",
         "blood/ba",
         "blood/ba-daemon",
     ]

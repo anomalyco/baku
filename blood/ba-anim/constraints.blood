@@ -1,0 +1,1739 @@
+namespace ba_anim.constraints
+
+// Constraint kind codes.
+priv const cs_KIND_NULL: i32 = 0i32
+priv const cs_KIND_CHILD_OF: i32 = 1i32
+priv const cs_KIND_TRACK_TO: i32 = 2i32
+priv const cs_KIND_LIMIT_ROTATION: i32 = 5i32
+priv const cs_KIND_LIMIT_LOCATION: i32 = 6i32
+priv const cs_KIND_LIMIT_SCALE: i32 = 7i32
+priv const cs_KIND_COPY_ROTATION: i32 = 8i32
+priv const cs_KIND_COPY_LOCATION: i32 = 9i32
+priv const cs_KIND_COPY_SCALE: i32 = 10i32
+priv const cs_KIND_DAMPED_TRACK: i32 = 21i32
+priv const cs_KIND_COPY_TRANSFORMS: i32 = 23i32
+
+// Constraint flags.
+priv const cs_CONSTRAINT_DISABLE: i32 = 4i32
+priv const cs_CONSTRAINT_OFF: i32 = 512i32
+
+// Copy Location.
+priv const cs_LOCLIKE_X: i32 = 1i32
+priv const cs_LOCLIKE_Y: i32 = 2i32
+priv const cs_LOCLIKE_Z: i32 = 4i32
+priv const cs_LOCLIKE_X_INVERT: i32 = 16i32
+priv const cs_LOCLIKE_Y_INVERT: i32 = 32i32
+priv const cs_LOCLIKE_Z_INVERT: i32 = 64i32
+priv const cs_LOCLIKE_OFFSET: i32 = 128i32
+priv const cs_LOCLIKE_AXIS: [i32; 3] = [1i32, 2i32, 4i32]
+priv const cs_LOCLIKE_INVERT: [i32; 3] = [16i32, 32i32, 64i32]
+
+// Copy Rotation.
+priv const cs_ROTLIKE_X: i32 = 1i32
+priv const cs_ROTLIKE_Y: i32 = 2i32
+priv const cs_ROTLIKE_Z: i32 = 4i32
+priv const cs_ROTLIKE_X_INVERT: i32 = 16i32
+priv const cs_ROTLIKE_Y_INVERT: i32 = 32i32
+priv const cs_ROTLIKE_Z_INVERT: i32 = 64i32
+priv const cs_ROTLIKE_MIX_REPLACE: i32 = 0i32
+priv const cs_ROTLIKE_MIX_OFFSET: i32 = 1i32
+priv const cs_ROTLIKE_MIX_ADD: i32 = 2i32
+priv const cs_ROTLIKE_MIX_BEFORE: i32 = 3i32
+priv const cs_ROTLIKE_MIX_AFTER: i32 = 4i32
+priv const cs_ROTLIKE_AXIS: [i32; 3] = [1i32, 2i32, 4i32]
+priv const cs_ROTLIKE_INVERT: [i32; 3] = [16i32, 32i32, 64i32]
+
+// Copy Scale.
+priv const cs_SIZELIKE_X: i32 = 1i32
+priv const cs_SIZELIKE_Y: i32 = 2i32
+priv const cs_SIZELIKE_Z: i32 = 4i32
+priv const cs_SIZELIKE_OFFSET: i32 = 8i32
+priv const cs_SIZELIKE_MULTIPLY: i32 = 16i32
+priv const cs_SIZELIKE_UNIFORM: i32 = 32i32
+priv const cs_AXIS_BITS: [i32; 3] = [1i32, 2i32, 4i32]
+
+// Copy Transforms.
+priv const cs_TRANSLIKE_REMOVE_TARGET_SHEAR: i32 = 1i32
+priv const cs_TRANSLIKE_MIX_REPLACE: i32 = 0i32
+priv const cs_TRANSLIKE_MIX_BEFORE: i32 = 1i32
+priv const cs_TRANSLIKE_MIX_AFTER: i32 = 2i32
+priv const cs_TRANSLIKE_MIX_BEFORE_SPLIT: i32 = 3i32
+priv const cs_TRANSLIKE_MIX_AFTER_SPLIT: i32 = 4i32
+priv const cs_TRANSLIKE_MIX_BEFORE_FULL: i32 = 5i32
+priv const cs_TRANSLIKE_MIX_AFTER_FULL: i32 = 6i32
+
+// Track To.
+priv const cs_TARGET_Z_UP: i32 = 1i32
+
+// Limit Location / Scale / Rotation flags.
+priv const cs_LIMIT_XMIN: i32 = 1i32
+priv const cs_LIMIT_XMAX: i32 = 2i32
+priv const cs_LIMIT_YMIN: i32 = 4i32
+priv const cs_LIMIT_YMAX: i32 = 8i32
+priv const cs_LIMIT_ZMIN: i32 = 16i32
+priv const cs_LIMIT_ZMAX: i32 = 32i32
+priv const cs_LIMIT_MIN: [i32; 3] = [1i32, 4i32, 16i32]
+priv const cs_LIMIT_MAX: [i32; 3] = [2i32, 8i32, 32i32]
+priv const cs_LIMIT_XROT: i32 = 1i32
+priv const cs_LIMIT_YROT: i32 = 2i32
+priv const cs_LIMIT_ZROT: i32 = 4i32
+priv const cs_LIMIT_ROT_LEGACY_BEHAVIOR: i32 = 8i32
+priv const cs_LIMIT_ROT: [i32; 3] = [1i32, 2i32, 4i32]
+
+// Child Of.
+priv const cs_CHILDOF_LOCX: i32 = 1i32
+priv const cs_CHILDOF_LOCY: i32 = 2i32
+priv const cs_CHILDOF_LOCZ: i32 = 4i32
+priv const cs_CHILDOF_ROTX: i32 = 8i32
+priv const cs_CHILDOF_ROTY: i32 = 16i32
+priv const cs_CHILDOF_ROTZ: i32 = 32i32
+priv const cs_CHILDOF_SIZEX: i32 = 64i32
+priv const cs_CHILDOF_SIZEY: i32 = 128i32
+priv const cs_CHILDOF_SIZEZ: i32 = 256i32
+priv const cs_CHILDOF_ALL: i32 = 511i32
+priv const cs_CHILDOF_SET_INVERSE: i32 = 512i32
+
+// Euler orders.
+priv const cs_EULER_ORDER_XYZ: i32 = 1i32
+priv const cs_EULER_ORDER_XZY: i32 = 2i32
+priv const cs_EULER_ORDER_YXZ: i32 = 3i32
+priv const cs_EULER_ORDER_YZX: i32 = 4i32
+priv const cs_EULER_ORDER_ZXY: i32 = 5i32
+priv const cs_EULER_ORDER_ZYX: i32 = 6i32
+
+priv const cs_TRANS_LOCATION: i32 = 0i32
+priv const cs_TRANS_ROTATION: i32 = 1i32
+priv const cs_TRANS_SCALE: i32 = 2i32
+
+priv const cs_EULER_HYPOT_EPSILON: f32 = 0.0000375f32
+
+priv const cs_TRACK_DIR_VECS: [[f32; 3]; 6] = [
+    [1.0f32, 0.0f32, 0.0f32],
+    [0.0f32, 1.0f32, 0.0f32],
+    [0.0f32, 0.0f32, 1.0f32],
+    [-1.0f32, 0.0f32, 0.0f32],
+    [0.0f32, -1.0f32, 0.0f32],
+    [0.0f32, 0.0f32, -1.0f32],
+]
+
+/// Read an owner's constraint stack.
+pub fn constraints(owner: ba_anim.blend.Value) -> Vec<ba_anim.blend.Constraint> fails { ba_anim.AnimError } {
+    match ba_anim.blend.pose_constraints(owner) {
+        .Ok(v) => return v
+        .Err(e) => fail ba_anim.err(ba_anim.blend.BlendError.format(e))
+    }
+}
+
+/// Read an object's pose channels and constraints, if it has a pose block.
+pub fn pose(object: ba_anim.blend.Value) -> Option<ba_anim.blend.Pose> fails { ba_anim.AnimError } {
+    match ba_anim.blend.pose_read(object) {
+        .Ok(v) => return v
+        .Err(e) => fail ba_anim.err(ba_anim.blend.BlendError.format(e))
+    }
+}
+
+/// Evaluate a single constraint, including Transformation (kind 19) with owner rotation order.
+pub fn apply_with_transform(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>, transform: Option<TransformConstraint>, owner_rotation_order: i32) -> math.Mat4 fails { ba_anim.AnimError } {
+    if !math.Mat4.is_finite(owner) {
+        fail ba_anim.err("non-finite owner transform")
+    }
+    if !(std.f32.is_finite(c.influence) && c.influence >= 0.0f32 && c.influence <= 1.0f32) {
+        fail ba_anim.err("constraint influence ${c.influence} is outside 0..=1")
+    }
+    if c.flags & (cs_CONSTRAINT_DISABLE | cs_CONSTRAINT_OFF) != 0i32 || c.influence == 0.0f32 {
+        return owner
+    }
+    let stretch_none: Option<StretchTo> = .None
+    let solution = evaluate_bone(c, owner, target, transform, stretch_none, owner_rotation_order)?
+    if !math.Mat4.is_finite(solution) {
+        fail ba_anim.err("constraint produced a non-finite transform")
+    }
+    if cs_m4_eq(solution, owner) {
+        return owner
+    }
+    let result = if c.influence < 1.0f32 {
+        interp_m4_m4m4(owner, solution, c.influence)
+    } else {
+        solution
+    }
+    if !math.Mat4.is_finite(result) {
+        fail ba_anim.err("constraint produced a non-finite transform")
+    }
+    return result
+}
+
+/// Evaluate a single constraint.
+pub fn apply(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    if !math.Mat4.is_finite(owner) {
+        fail ba_anim.err("non-finite owner transform")
+    }
+    if !(std.f32.is_finite(c.influence) && c.influence >= 0.0f32 && c.influence <= 1.0f32) {
+        fail ba_anim.err("constraint influence ${c.influence} is outside 0..=1")
+    }
+    if c.flags & (cs_CONSTRAINT_DISABLE | cs_CONSTRAINT_OFF) != 0i32 || c.influence == 0.0f32 {
+        return owner
+    }
+    let solution = evaluate(c, owner, target)?
+    if !math.Mat4.is_finite(solution) {
+        fail ba_anim.err("constraint produced a non-finite transform")
+    }
+    if cs_m4_eq(solution, owner) {
+        return owner
+    }
+    let result = if c.influence < 1.0f32 {
+        interp_m4_m4m4(owner, solution, c.influence)
+    } else {
+        solution
+    }
+    if !math.Mat4.is_finite(result) {
+        fail ba_anim.err("constraint produced a non-finite transform")
+    }
+    return result
+}
+
+pub fn evaluate(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    if c.kind == cs_KIND_NULL {
+        return owner
+    } else if c.kind == cs_KIND_COPY_LOCATION {
+        return cs_copy_location(c, owner, target)?
+    } else if c.kind == cs_KIND_COPY_ROTATION {
+        return cs_copy_rotation(c, owner, target)?
+    } else if c.kind == cs_KIND_COPY_SCALE {
+        return cs_copy_scale(c, owner, target)?
+    } else if c.kind == cs_KIND_COPY_TRANSFORMS {
+        return cs_copy_transforms(c, owner, target)?
+    } else if c.kind == cs_KIND_DAMPED_TRACK {
+        return cs_damped_track(c, owner, target)?
+    } else if c.kind == cs_KIND_TRACK_TO {
+        return cs_track_to(c, owner, target)?
+    } else if c.kind == cs_KIND_LIMIT_LOCATION {
+        return cs_limit_location(c, owner)?
+    } else if c.kind == cs_KIND_LIMIT_ROTATION {
+        return cs_limit_rotation(c, owner)?
+    } else if c.kind == cs_KIND_LIMIT_SCALE {
+        return cs_limit_scale(c, owner)?
+    } else if c.kind == cs_KIND_CHILD_OF {
+        return child_of(c, owner, target, math.Mat4.IDENTITY)?
+    } else if c.kind == STRETCH_TO_KIND {
+        fail ba_anim.err("Stretch To constraint requires decoded constraint data")
+    } else if c.kind == TRANSFORM_CONSTRAINT_KIND {
+        fail ba_anim.err("Transformation constraint requires decoded constraint data")
+    }
+    fail ba_anim.err("unsupported constraint kind ${c.kind}")
+}
+
+priv fn cs_checked_target(target: Option<math.Mat4>) -> Option<math.Mat4> fails { ba_anim.AnimError } {
+    let t = match target {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !math.Mat4.is_finite(t) {
+        fail ba_anim.err("non-finite target transform")
+    }
+    return .Some(t)
+}
+
+priv fn cs_axis(v: math.Vec3, i: u64) -> f32 {
+    if i == 0u64 {
+        return v.x
+    } else if i == 1u64 {
+        return v.y
+    }
+    return v.z
+}
+
+priv fn cs_set_axis(v: math.Vec3, i: u64, value: f32) -> math.Vec3 {
+    if i == 0u64 {
+        return math.Vec3.new(value, v.y, v.z)
+    } else if i == 1u64 {
+        return math.Vec3.new(v.x, value, v.z)
+    }
+    return math.Vec3.new(v.x, v.y, value)
+}
+
+priv fn cs_scale_column_xyz(m: math.Mat4, i: u64, factor: f32) -> math.Mat4 {
+    if i == 0u64 {
+        return math.Mat4.from_cols(cs_scale_vec4_xyz(m.x_axis, factor), m.y_axis, m.z_axis, m.w_axis)
+    } else if i == 1u64 {
+        return math.Mat4.from_cols(m.x_axis, cs_scale_vec4_xyz(m.y_axis, factor), m.z_axis, m.w_axis)
+    }
+    return math.Mat4.from_cols(m.x_axis, m.y_axis, cs_scale_vec4_xyz(m.z_axis, factor), m.w_axis)
+}
+
+priv fn cs_scale_vec4_xyz(v: math.Vec4, factor: f32) -> math.Vec4 {
+    return math.Vec4.new(v.x * factor, v.y * factor, v.z * factor, v.w)
+}
+
+priv fn cs_m4_eq(a: math.Mat4, b: math.Mat4) -> bool {
+    return cs_v4_eq(a.x_axis, b.x_axis)
+        && cs_v4_eq(a.y_axis, b.y_axis)
+        && cs_v4_eq(a.z_axis, b.z_axis)
+        && cs_v4_eq(a.w_axis, b.w_axis)
+}
+
+priv fn cs_v4_eq(a: math.Vec4, b: math.Vec4) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w
+}
+
+priv fn cs_mat3_of(m: math.Mat4) -> math.Mat3 {
+    return math.Mat3.from_cols(
+        math.Vec4.truncate(m.x_axis),
+        math.Vec4.truncate(m.y_axis),
+        math.Vec4.truncate(m.z_axis),
+    )
+}
+
+priv fn cs_mat3_array(m: math.Mat3) -> [[f32; 3]; 3] {
+    return [
+        [m.x_axis.x, m.x_axis.y, m.x_axis.z],
+        [m.y_axis.x, m.y_axis.y, m.y_axis.z],
+        [m.z_axis.x, m.z_axis.y, m.z_axis.z],
+    ]
+}
+
+priv fn cs_mat3_from_array(a: [[f32; 3]; 3]) -> math.Mat3 {
+    return math.Mat3.from_cols(
+        math.Vec3.new(a[0][0], a[0][1], a[0][2]),
+        math.Vec3.new(a[1][0], a[1][1], a[1][2]),
+        math.Vec3.new(a[2][0], a[2][1], a[2][2]),
+    )
+}
+
+priv fn cs_normalize_v3(v: math.Vec3) -> (math.Vec3, f32) {
+    let d = math.Vec3.length_sq(v)
+    if d > 1.0e-35f32 {
+        let len = std.f32.sqrt(d)
+        return (math.Vec3.scale(v, 1.0f32 / len), len)
+    }
+    return (math.Vec3.ZERO, 0.0f32)
+}
+
+priv fn cs_len_v3(v: math.Vec3) -> f32 {
+    return std.f32.sqrt(math.Vec3.length_sq(v))
+}
+
+priv fn cs_mat4_to_size(m: math.Mat4) -> math.Vec3 {
+    return math.Vec3.new(
+        cs_len_v3(math.Vec4.truncate(m.x_axis)),
+        cs_len_v3(math.Vec4.truncate(m.y_axis)),
+        cs_len_v3(math.Vec4.truncate(m.z_axis)),
+    )
+}
+
+priv fn cs_mat3_to_rot_size(m3: math.Mat3) -> (math.Mat3, math.Vec3) {
+    let a = cs_mat3_array(m3)
+    let cols = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let size = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let n = cs_normalize_v3(math.Vec3.new(a[i][0], a[i][1], a[i][2]))
+        cols[i] = n.0
+        size[i] = n.1
+    }
+    let rot = math.Mat3.from_cols(cols[0], cols[1], cols[2])
+    if math.Mat3.determinant(rot) < 0.0f32 {
+        let negrot = math.Mat3.from_cols(math.Vec3.neg(cols[0]), math.Vec3.neg(cols[1]), math.Vec3.neg(cols[2]))
+        return (negrot, math.Vec3.new(-size[0], -size[1], -size[2]))
+    }
+    return (rot, math.Vec3.new(size[0], size[1], size[2]))
+}
+
+priv fn cs_mat4_to_loc_rot_size(m: math.Mat4) -> (math.Vec3, math.Mat3, math.Vec3) {
+    let rs = cs_mat3_to_rot_size(cs_mat3_of(m))
+    return (math.Vec4.truncate(m.w_axis), rs.0, rs.1)
+}
+
+priv fn cs_loc_rot_size_to_mat4(loc: math.Vec3, rot: math.Mat3, size: math.Vec3) -> math.Mat4 {
+    return math.Mat4.from_cols(
+        math.Vec3.extend(math.Vec3.scale(rot.x_axis, size.x), 0.0f32),
+        math.Vec3.extend(math.Vec3.scale(rot.y_axis, size.y), 0.0f32),
+        math.Vec3.extend(math.Vec3.scale(rot.z_axis, size.z), 0.0f32),
+        math.Vec3.extend(loc, 1.0f32),
+    )
+}
+
+priv fn cs_loc_eul_size_to_mat4(loc: math.Vec3, eul: [f32; 3], size: math.Vec3, order: i32) -> math.Mat4 {
+    let rot = cs_eul_ordered_to_mat3(eul, order)
+    return cs_loc_rot_size_to_mat4(loc, rot, size)
+}
+
+priv fn cs_copy_location(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    let checked = cs_checked_target(target)?
+    let target_mat = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let flags = c.data_flags
+    let owner_loc = math.Vec4.truncate(owner.w_axis)
+    let target_loc = math.Vec4.truncate(target_mat.w_axis)
+    let offset = if flags & cs_LOCLIKE_OFFSET != 0i32 { owner_loc } else { math.Vec3.ZERO }
+    let out_loc = owner_loc
+    for i in 0u64..3u64 {
+        if flags & cs_LOCLIKE_AXIS[i] == 0i32 {
+            continue
+        }
+        let value0 = cs_axis(target_loc, i)
+        let value = if flags & cs_LOCLIKE_INVERT[i] != 0i32 { -value0 } else { value0 }
+        out_loc = cs_set_axis(out_loc, i, value + cs_axis(offset, i))
+    }
+    return math.Mat4.from_cols(owner.x_axis, owner.y_axis, owner.z_axis, math.Vec3.extend(out_loc, owner.w_axis.w))
+}
+
+priv fn cs_copy_rotation(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    if c.mix_mode < cs_ROTLIKE_MIX_REPLACE || c.mix_mode > cs_ROTLIKE_MIX_AFTER {
+        fail ba_anim.err("invalid Copy Rotation mix mode ${c.mix_mode}")
+    }
+    let order = cs_rotation_order(c.euler_order)?
+    let checked = cs_checked_target(target)?
+    let target_mat = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let lrs = cs_mat4_to_loc_rot_size(owner)
+    let loc = lrs.0
+    let oldrot = lrs.1
+    let size = lrs.2
+    let obeul = cs_mat4_to_eul_ordered(owner, order)
+    let mat = cs_orthogonalize_m4_stable(target_mat, 1u64, true)
+    let eul = cs_mat4_to_compatible_eul_ordered(mat, obeul, order)
+    let legacy_offset = c.mix_mode == cs_ROTLIKE_MIX_OFFSET
+    let defeul = if c.mix_mode == cs_ROTLIKE_MIX_REPLACE || legacy_offset {
+        obeul
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    for i in 0u64..3u64 {
+        if c.data_flags & cs_ROTLIKE_AXIS[i] == 0i32 {
+            eul[i] = defeul[i]
+        } else {
+            if legacy_offset {
+                eul = cs_rotate_eul_ordered(eul, order, i, obeul[i])
+            }
+            if c.data_flags & cs_ROTLIKE_INVERT[i] != 0i32 {
+                eul[i] = -eul[i]
+            }
+        }
+    }
+    if c.mix_mode == cs_ROTLIKE_MIX_ADD {
+        for i in 0u64..3u64 {
+            eul[i] = eul[i] + obeul[i]
+        }
+    }
+    let eul2 = cs_compatible_eul(eul, obeul)
+    let newrot = cs_eul_ordered_to_mat3(eul2, order)
+    if c.mix_mode == cs_ROTLIKE_MIX_BEFORE {
+        newrot = math.Mat3.mul(newrot, oldrot)
+    } else if c.mix_mode == cs_ROTLIKE_MIX_AFTER {
+        newrot = math.Mat3.mul(oldrot, newrot)
+    }
+    return cs_loc_rot_size_to_mat4(loc, newrot, size)
+}
+
+priv fn cs_copy_scale(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    let checked = cs_checked_target(target)?
+    let target_mat = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let flags = c.data_flags
+    let obsize_v = cs_mat4_to_size(owner)
+    let obsize = [obsize_v.x, obsize_v.y, obsize_v.z]
+    let size = if flags & cs_SIZELIKE_UNIFORM != 0i32 {
+        let all_axes = cs_SIZELIKE_X | cs_SIZELIKE_Y | cs_SIZELIKE_Z
+        let total = if flags & all_axes == all_axes {
+            std.f32.abs(math.Mat3.determinant(cs_mat3_of(target_mat)))
+        } else {
+            let tsize = cs_mat4_to_size(target_mat)
+            let total_mul = 1.0f32
+            for i in 0u64..3u64 {
+                if flags & cs_AXIS_BITS[i] != 0i32 {
+                    total_mul = total_mul * cs_axis(tsize, i)
+                }
+            }
+            total_mul
+        }
+        let uniform = std.f32.cbrt(total)
+        [uniform, uniform, uniform]
+    } else {
+        let ts = cs_mat4_to_size(target_mat)
+        [ts.x, ts.y, ts.z]
+    }
+    if !std.f32.is_finite(c.power) {
+        fail ba_anim.err("invalid copy scale power")
+    }
+    if c.power != 1.0f32 {
+        for i in 0u64..3u64 {
+            size[i] = std.f32.pow(size[i], c.power)
+        }
+    }
+    if flags & cs_SIZELIKE_OFFSET != 0i32 {
+        if flags & cs_SIZELIKE_MULTIPLY != 0i32 {
+            for i in 0u64..3u64 {
+                size[i] = size[i] * obsize[i]
+            }
+        } else {
+            for i in 0u64..3u64 {
+                size[i] = size[i] + obsize[i] - 1.0f32
+            }
+        }
+    }
+    let out = owner
+    for i in 0u64..3u64 {
+        if flags & (cs_AXIS_BITS[i] | cs_SIZELIKE_UNIFORM) != 0i32 && obsize[i] != 0.0f32 {
+            let factor = size[i] / obsize[i]
+            out = cs_scale_column_xyz(out, i, factor)
+        }
+    }
+    return out
+}
+
+priv fn cs_copy_transforms(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    if c.mix_mode < cs_TRANSLIKE_MIX_REPLACE || c.mix_mode > cs_TRANSLIKE_MIX_AFTER_FULL {
+        fail ba_anim.err("invalid Copy Transforms mix mode ${c.mix_mode}")
+    }
+    let checked = cs_checked_target(target)?
+    let target_mat0 = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let target_mat = if c.data_flags & cs_TRANSLIKE_REMOVE_TARGET_SHEAR != 0i32 {
+        cs_orthogonalize_m4_stable(target_mat0, 1u64, false)
+    } else {
+        target_mat0
+    }
+    if c.mix_mode == cs_TRANSLIKE_MIX_REPLACE {
+        return target_mat
+    } else if c.mix_mode == cs_TRANSLIKE_MIX_BEFORE {
+        return cs_mul_aligned_scale(target_mat, owner)
+    } else if c.mix_mode == cs_TRANSLIKE_MIX_AFTER {
+        return cs_mul_aligned_scale(owner, target_mat)
+    } else if c.mix_mode == cs_TRANSLIKE_MIX_BEFORE_SPLIT {
+        return cs_mul_split_channels(target_mat, owner)
+    } else if c.mix_mode == cs_TRANSLIKE_MIX_AFTER_SPLIT {
+        return cs_mul_split_channels(owner, target_mat)
+    } else if c.mix_mode == cs_TRANSLIKE_MIX_BEFORE_FULL {
+        return math.Mat4.mul(target_mat, owner)
+    }
+    return math.Mat4.mul(owner, target_mat)
+}
+
+priv fn cs_damped_track(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    cs_validate_track_axis(c.track_axis)?
+    let checked = cs_checked_target(target)?
+    let target_mat = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let tarvec = math.Vec3.sub(math.Vec4.truncate(target_mat.w_axis), math.Vec4.truncate(owner.w_axis))
+    return cs_damptrack_do_transform(owner, tarvec, c.track_axis)
+}
+
+priv fn cs_track_to(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>) -> math.Mat4 fails { ba_anim.AnimError } {
+    cs_validate_track_axis(c.track_axis)?
+    if c.up_axis < 0i32 || c.up_axis > 2i32 {
+        fail ba_anim.err("invalid up axis ${c.up_axis}")
+    }
+    let checked = cs_checked_target(target)?
+    let target_mat = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let size = cs_mat4_to_size(owner)
+    let cleared = math.Mat4.from_cols(
+        math.Vec4.new(size.x, 0.0f32, 0.0f32, owner.x_axis.w),
+        math.Vec4.new(0.0f32, size.y, 0.0f32, owner.y_axis.w),
+        math.Vec4.new(0.0f32, 0.0f32, size.z, owner.z_axis.w),
+        owner.w_axis,
+    )
+    let vec = math.Vec3.sub(math.Vec4.truncate(cleared.w_axis), math.Vec4.truncate(target_mat.w_axis))
+    let target_z_up = c.data_flags & cs_TARGET_Z_UP != 0i32
+    let totmat = cs_vectomat(vec, math.Vec4.truncate(target_mat.z_axis), c.track_axis, c.up_axis, target_z_up)
+    return math.Mat4.from_cols(
+        math.Vec3.extend(math.Vec3.scale(totmat.x_axis, size.x), cleared.x_axis.w),
+        math.Vec3.extend(math.Vec3.scale(totmat.y_axis, size.y), cleared.y_axis.w),
+        math.Vec3.extend(math.Vec3.scale(totmat.z_axis, size.z), cleared.z_axis.w),
+        cleared.w_axis,
+    )
+}
+
+priv fn cs_validate_track_axis(axis: i32) -> () fails { ba_anim.AnimError } {
+    if axis < 0i32 || axis > 5i32 {
+        fail ba_anim.err("invalid track axis ${axis}; expected 0..=5")
+    }
+    return ()
+}
+
+priv fn cs_validate_limit_flags(c: ba_anim.blend.Constraint, rotation: bool) -> () fails { ba_anim.AnimError } {
+    for i in 0u64..3u64 {
+        let min_on = false
+        let max_on = false
+        if rotation {
+            let on = c.data_flags & cs_LIMIT_ROT[i] != 0i32
+            min_on = on
+            max_on = on
+        } else {
+            min_on = c.data_flags & cs_LIMIT_MIN[i] != 0i32
+            max_on = c.data_flags & cs_LIMIT_MAX[i] != 0i32
+        }
+        if min_on {
+            if !std.f32.is_finite(c.min[i]) {
+                fail ba_anim.err("limit minimum for axis ${i} is not finite")
+            }
+        }
+        if max_on {
+            if !std.f32.is_finite(c.max[i]) {
+                fail ba_anim.err("limit maximum for axis ${i} is not finite")
+            }
+        }
+        if min_on && max_on {
+            if !(c.min[i] <= c.max[i]) {
+                fail ba_anim.err("limit minimum ${c.min[i]} exceeds maximum ${c.max[i]} for axis ${i}")
+            }
+        }
+    }
+    return ()
+}
+
+priv fn cs_limit_location(c: ba_anim.blend.Constraint, owner: math.Mat4) -> math.Mat4 fails { ba_anim.AnimError } {
+    cs_validate_limit_flags(c, false)?
+    let flags = c.data_flags
+    let loc = math.Vec4.truncate(owner.w_axis)
+    for i in 0u64..3u64 {
+        if flags & cs_LIMIT_MIN[i] != 0i32 {
+            let value = std.f32.max(cs_axis(loc, i), c.min[i])
+            loc = cs_set_axis(loc, i, value)
+        }
+        if flags & cs_LIMIT_MAX[i] != 0i32 {
+            let value = std.f32.min(cs_axis(loc, i), c.max[i])
+            loc = cs_set_axis(loc, i, value)
+        }
+    }
+    return math.Mat4.from_cols(owner.x_axis, owner.y_axis, owner.z_axis, math.Vec3.extend(loc, owner.w_axis.w))
+}
+
+priv fn cs_limit_scale(c: ba_anim.blend.Constraint, owner: math.Mat4) -> math.Mat4 fails { ba_anim.AnimError } {
+    cs_validate_limit_flags(c, false)?
+    let flags = c.data_flags
+    let obsize = cs_mat4_to_size(owner)
+    let size = obsize
+    for i in 0u64..3u64 {
+        if flags & cs_LIMIT_MIN[i] != 0i32 {
+            let value = std.f32.max(cs_axis(size, i), c.min[i])
+            size = cs_set_axis(size, i, value)
+        }
+        if flags & cs_LIMIT_MAX[i] != 0i32 {
+            let value = std.f32.min(cs_axis(size, i), c.max[i])
+            size = cs_set_axis(size, i, value)
+        }
+    }
+    let out = owner
+    for i in 0u64..3u64 {
+        let old = cs_axis(obsize, i)
+        if old != 0.0f32 {
+            out = cs_scale_column_xyz(out, i, cs_axis(size, i) / old)
+        }
+    }
+    return out
+}
+
+priv fn cs_limit_rotation(c: ba_anim.blend.Constraint, owner: math.Mat4) -> math.Mat4 fails { ba_anim.AnimError } {
+    let working = cs_orthogonalize_m4_stable(owner, 1u64, false)
+    let flags = c.data_flags
+    if flags & (cs_LIMIT_ROT[0] | cs_LIMIT_ROT[1] | cs_LIMIT_ROT[2]) == 0i32 {
+        return working
+    }
+    cs_validate_limit_flags(c, true)?
+    let order = cs_rotation_order_auto(c.euler_order)?
+    let loc = math.Vec4.truncate(working.w_axis)
+    let size = cs_mat4_to_size(working)
+    let eul = cs_mat4_to_eul_ordered(working, order)
+    let legacy = flags & cs_LIMIT_ROT_LEGACY_BEHAVIOR != 0i32
+    for i in 0u64..3u64 {
+        if flags & cs_LIMIT_ROT[i] == 0i32 {
+            continue
+        }
+        if legacy {
+            eul[i] = std.f32.clamp(eul[i], c.min[i], c.max[i])
+        } else {
+            eul[i] = cs_clamp_angle(eul[i], c.min[i], c.max[i])
+        }
+    }
+    return cs_loc_eul_size_to_mat4(loc, eul, size, order)
+}
+
+pub fn evaluate_bone(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>, transform: Option<TransformConstraint>, stretch: Option<StretchTo>, owner_rotation_order: i32) -> math.Mat4 fails { ba_anim.AnimError } {
+    if c.kind == TRANSFORM_CONSTRAINT_KIND {
+        let data = match transform {
+            .Some(v) => v
+            .None => fail ba_anim.err("missing decoded Transformation constraint data")
+        }
+        return cs_transform_constraint(c, owner, target, data, owner_rotation_order)?
+    }
+    if c.kind == STRETCH_TO_KIND {
+        let data = match stretch {
+            .Some(v) => v
+            .None => fail ba_anim.err("missing decoded Stretch To constraint data")
+        }
+        return evaluate_raw(owner, target, data)?
+    }
+    return evaluate(c, owner, target)?
+}
+
+priv fn cs_safe_asin(x: f32) -> f32 {
+    return std.f32.asin(std.f32.clamp(x, -1.0f32, 1.0f32))
+}
+
+/// Rotation columns normalized, made proper, then decomposed to a canonical
+/// unit quaternion with non-negative scalar part (w, x, y, z order).
+pub fn mat4_to_quat_blender(m: math.Mat4) -> [f32; 4] {
+    let a = cs_mat3_array(cs_mat3_of(m))
+    let cols = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    for i in 0u64..3u64 {
+        let n = cs_normalize_v3(math.Vec3.new(a[i][0], a[i][1], a[i][2]))
+        cols[i] = n.0
+    }
+    let rot = math.Mat3.from_cols(cols[0], cols[1], cols[2])
+    let det = math.Mat3.determinant(rot)
+    if !std.f32.is_finite(det) {
+        return [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    if det < 0.0f32 {
+        rot = math.Mat3.from_cols(math.Vec3.neg(rot.x_axis), math.Vec3.neg(rot.y_axis), math.Vec3.neg(rot.z_axis))
+    }
+    let q0 = ba_anim.q_from_mat3(rot)
+    let q = if q0.w < 0.0f32 { math.Quat.neg(q0) } else { q0 }
+    let len = math.Quat.length(q)
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        let inv = 1.0f32 / len
+        let qn = math.Quat.from_xyzw(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+        return [qn.w, qn.x, qn.y, qn.z]
+    }
+    return [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Rotation channel extraction for driver-style target matrices.
+pub fn driver_rotation_channels(mat: math.Mat4, auto_order: i32, mode: i32) -> [f32; 3] fails { ba_anim.AnimError } {
+    if mode == 0i32 {
+        let order = cs_rotation_order_auto(auto_order)?
+        return cs_mat4_to_eul_ordered(mat, order)
+    } else if mode >= 1i32 && mode <= 6i32 {
+        return cs_mat3_to_eul_ordered(cs_mat3_of(mat), mode)
+    } else if mode == 7i32 {
+        let q = mat4_to_quat_blender(mat)
+        return [
+            2.0f32 * cs_safe_asin(q[1]),
+            2.0f32 * cs_safe_asin(q[2]),
+            2.0f32 * cs_safe_asin(q[3]),
+        ]
+    } else if mode >= 8i32 && mode <= 10i32 {
+        let axis = (mode - 8i32).to_u64()
+        let q = mat4_to_quat_blender(mat)
+        if q[0] < 0.0f32 {
+            for j in 0u64..4u64 {
+                q[j] = -q[j]
+            }
+        }
+        let t = std.f32.atan2(q[axis + 1u64], q[0])
+        let sin_t = std.f32.sin(t)
+        let cos_t = std.f32.cos(t)
+        let twist_inv = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        twist_inv[0] = cos_t
+        twist_inv[axis + 1u64] = -sin_t
+        let qa = math.Quat.from_xyzw(q[1], q[2], q[3], q[0])
+        let qb = math.Quat.from_xyzw(twist_inv[1], twist_inv[2], twist_inv[3], twist_inv[0])
+        let swing = math.Quat.mul(qa, qb)
+        let out = [
+            2.0f32 * cs_safe_asin(swing.x),
+            2.0f32 * cs_safe_asin(swing.y),
+            2.0f32 * cs_safe_asin(swing.z),
+        ]
+        out[axis] = 2.0f32 * t
+        return out
+    }
+    fail ba_anim.err("invalid transform source rotation mode ${mode}")
+}
+
+priv fn cs_transform_constraint(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>, data: TransformConstraint, owner_rotation_order: i32) -> math.Mat4 fails { ba_anim.AnimError } {
+    if data.from < cs_TRANS_LOCATION || data.from > cs_TRANS_SCALE {
+        fail ba_anim.err("invalid transform from ${data.from}")
+    }
+    if data.to < cs_TRANS_LOCATION || data.to > cs_TRANS_SCALE {
+        fail ba_anim.err("invalid transform to ${data.to}")
+    }
+    for i in 0u64..3u64 {
+        if data.map[i] >= 3u64 {
+            fail ba_anim.err("invalid transform axis map")
+        }
+    }
+    if data.to_euler_order < 0i32 || data.to_euler_order > 6i32 {
+        fail ba_anim.err("invalid transform output euler order ${data.to_euler_order}")
+    }
+    if data.mix_mode_loc < 0i32 || data.mix_mode_loc > 1i32 {
+        fail ba_anim.err("invalid transform location mix mode ${data.mix_mode_loc}")
+    }
+    if data.mix_mode_rot < 0i32 || data.mix_mode_rot > 3i32 {
+        fail ba_anim.err("invalid transform rotation mix mode ${data.mix_mode_rot}")
+    }
+    if data.mix_mode_scale < 0i32 || data.mix_mode_scale > 1i32 {
+        fail ba_anim.err("invalid transform scale mix mode ${data.mix_mode_scale}")
+    }
+    let ranges = [
+        data.from_min,
+        data.from_max,
+        data.to_min,
+        data.to_max,
+        data.from_min_rot,
+        data.from_max_rot,
+        data.to_min_rot,
+        data.to_max_rot,
+        data.from_min_scale,
+        data.from_max_scale,
+        data.to_min_scale,
+        data.to_max_scale,
+    ]
+    for ri in 0u64..12u64 {
+        for vi in 0u64..3u64 {
+            if !std.f32.is_finite(ranges[ri][vi]) {
+                fail ba_anim.err("non-finite transform constraint range")
+            }
+        }
+    }
+    let owner_order = cs_rotation_order_auto(owner_rotation_order)?
+    let checked = cs_checked_target(target)?
+    let target_mat = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let rot_order = if data.to == cs_TRANS_ROTATION && data.to_euler_order != 0i32 {
+        cs_rotation_order_auto(data.to_euler_order)?
+    } else {
+        owner_order
+    }
+    let dvec = [0.0f32, 0.0f32, 0.0f32]
+    let from_min = [0.0f32, 0.0f32, 0.0f32]
+    let from_max = [0.0f32, 0.0f32, 0.0f32]
+    if data.from == cs_TRANS_SCALE {
+        let sz = cs_mat4_to_size(target_mat)
+        let size = if math.Mat3.determinant(cs_mat3_of(target_mat)) < 0.0f32 {
+            math.Vec3.neg(sz)
+        } else {
+            sz
+        }
+        dvec[0] = size.x
+        dvec[1] = size.y
+        dvec[2] = size.z
+        from_min[0] = data.from_min_scale[0]
+        from_min[1] = data.from_min_scale[1]
+        from_min[2] = data.from_min_scale[2]
+        from_max[0] = data.from_max_scale[0]
+        from_max[1] = data.from_max_scale[1]
+        from_max[2] = data.from_max_scale[2]
+    } else if data.from == cs_TRANS_ROTATION {
+        let rot_ch = driver_rotation_channels(target_mat, owner_order, data.from_rotation_mode)?
+        dvec[0] = rot_ch[0]
+        dvec[1] = rot_ch[1]
+        dvec[2] = rot_ch[2]
+        from_min[0] = data.from_min_rot[0]
+        from_min[1] = data.from_min_rot[1]
+        from_min[2] = data.from_min_rot[2]
+        from_max[0] = data.from_max_rot[0]
+        from_max[1] = data.from_max_rot[1]
+        from_max[2] = data.from_max_rot[2]
+    } else if data.from == cs_TRANS_LOCATION {
+        let tw = math.Vec4.truncate(target_mat.w_axis)
+        dvec[0] = tw.x
+        dvec[1] = tw.y
+        dvec[2] = tw.z
+        from_min[0] = data.from_min[0]
+        from_min[1] = data.from_min[1]
+        from_min[2] = data.from_min[2]
+        from_max[0] = data.from_max[0]
+        from_max[1] = data.from_max[1]
+        from_max[2] = data.from_max[2]
+    } else {
+        fail ba_anim.err("invalid transform from ${data.from}")
+    }
+    let lrs = cs_mat4_to_loc_rot_size(owner)
+    let loc = lrs.0
+    let rot = lrs.1
+    let size = lrs.2
+    let sval = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let min = from_min[i]
+        let max = from_max[i]
+        let value = if data.expo {
+            dvec[i]
+        } else if dvec[i] < min {
+            min
+        } else if dvec[i] > max {
+            max
+        } else {
+            dvec[i]
+        }
+        let diff = max - min
+        sval[i] = if diff != 0.0f32 { (value - min) / diff } else { 0.0f32 }
+    }
+    if data.to == cs_TRANS_SCALE {
+        let newsize = [0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..3u64 {
+            let min = data.to_min_scale[i]
+            let max = data.to_max_scale[i]
+            newsize[i] = min + sval[data.map[i]] * (max - min)
+        }
+        let nv = math.Vec3.new(newsize[0], newsize[1], newsize[2])
+        if data.mix_mode_scale == 1i32 {
+            size = math.Vec3.mul(size, nv)
+        } else {
+            size = nv
+        }
+    } else if data.to == cs_TRANS_ROTATION {
+        let neweul = [0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..3u64 {
+            let min = data.to_min_rot[i]
+            let max = data.to_max_rot[i]
+            neweul[i] = min + sval[data.map[i]] * (max - min)
+        }
+        if data.mix_mode_rot == 1i32 {
+            rot = cs_eul_ordered_to_mat3(neweul, rot_order)
+        } else if data.mix_mode_rot == 2i32 {
+            let newrot = cs_eul_ordered_to_mat3(neweul, rot_order)
+            rot = math.Mat3.mul(newrot, rot)
+        } else if data.mix_mode_rot == 3i32 {
+            let newrot = cs_eul_ordered_to_mat3(neweul, rot_order)
+            rot = math.Mat3.mul(rot, newrot)
+        } else if data.mix_mode_rot == 0i32 {
+            let oldeul = cs_mat3_to_eul_ordered(rot, rot_order)
+            for i in 0u64..3u64 {
+                neweul[i] = neweul[i] + oldeul[i]
+            }
+            rot = cs_eul_ordered_to_mat3(neweul, rot_order)
+        } else {
+            fail ba_anim.err("invalid transform rotation mix mode ${data.mix_mode_rot}")
+        }
+    } else if data.to == cs_TRANS_LOCATION {
+        let newloc = [0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..3u64 {
+            let min = data.to_min[i]
+            let max = data.to_max[i]
+            newloc[i] = min + sval[data.map[i]] * (max - min)
+        }
+        let nl = math.Vec3.new(newloc[0], newloc[1], newloc[2])
+        if data.mix_mode_loc == 1i32 {
+            loc = nl
+        } else {
+            loc = math.Vec3.add(loc, nl)
+        }
+    } else {
+        fail ba_anim.err("invalid transform to ${data.to}")
+    }
+    return cs_loc_rot_size_to_mat4(loc, rot, size)
+}
+
+pub fn child_of(c: ba_anim.blend.Constraint, owner: math.Mat4, target: Option<math.Mat4>, world: math.Mat4) -> math.Mat4 fails { ba_anim.AnimError } {
+    let checked = cs_checked_target(target)?
+    let target_mat = match checked {
+        .Some(v) => v
+        .None => return owner
+    }
+    let flags = c.data_flags
+    let all = flags & cs_CHILDOF_ALL == cs_CHILDOF_ALL
+    let parmat = math.Mat4.IDENTITY
+    let inverse_matrix = math.Mat4.IDENTITY
+    if all {
+        parmat = target_mat
+        inverse_matrix = ba_anim.m4_from_cols_2d(c.inverse)
+        if !math.Mat4.is_finite(inverse_matrix) {
+            fail ba_anim.err("non-finite Child Of inverse matrix")
+        }
+    } else {
+        let inverse_input = ba_anim.m4_from_cols_2d(c.inverse)
+        if !math.Mat4.is_finite(inverse_input) {
+            fail ba_anim.err("non-finite Child Of inverse matrix")
+        }
+        let order = cs_EULER_ORDER_XYZ
+        let loc_t = math.Vec4.truncate(target_mat.w_axis)
+        let eul_t = cs_mat4_to_eul_ordered(target_mat, order)
+        let size_t = cs_mat4_to_size(target_mat)
+        let loc_i = math.Vec4.truncate(inverse_input.w_axis)
+        let eul_i = cs_mat4_to_eul_ordered(inverse_input, order)
+        let size_i = cs_mat4_to_size(inverse_input)
+        if flags & cs_CHILDOF_LOCX == 0i32 {
+            loc_t = cs_set_axis(loc_t, 0u64, 0.0f32)
+            loc_i = cs_set_axis(loc_i, 0u64, 0.0f32)
+        }
+        if flags & cs_CHILDOF_LOCY == 0i32 {
+            loc_t = cs_set_axis(loc_t, 1u64, 0.0f32)
+            loc_i = cs_set_axis(loc_i, 1u64, 0.0f32)
+        }
+        if flags & cs_CHILDOF_LOCZ == 0i32 {
+            loc_t = cs_set_axis(loc_t, 2u64, 0.0f32)
+            loc_i = cs_set_axis(loc_i, 2u64, 0.0f32)
+        }
+        if flags & cs_CHILDOF_ROTX == 0i32 {
+            eul_t[0] = 0.0f32
+            eul_i[0] = 0.0f32
+        }
+        if flags & cs_CHILDOF_ROTY == 0i32 {
+            eul_t[1] = 0.0f32
+            eul_i[1] = 0.0f32
+        }
+        if flags & cs_CHILDOF_ROTZ == 0i32 {
+            eul_t[2] = 0.0f32
+            eul_i[2] = 0.0f32
+        }
+        if flags & cs_CHILDOF_SIZEX == 0i32 {
+            size_t = cs_set_axis(size_t, 0u64, 1.0f32)
+            size_i = cs_set_axis(size_i, 0u64, 1.0f32)
+        }
+        if flags & cs_CHILDOF_SIZEY == 0i32 {
+            size_t = cs_set_axis(size_t, 1u64, 1.0f32)
+            size_i = cs_set_axis(size_i, 1u64, 1.0f32)
+        }
+        if flags & cs_CHILDOF_SIZEZ == 0i32 {
+            size_t = cs_set_axis(size_t, 2u64, 1.0f32)
+            size_i = cs_set_axis(size_i, 2u64, 1.0f32)
+        }
+        parmat = cs_loc_eul_size_to_mat4(loc_t, eul_t, size_t, order)
+        inverse_matrix = cs_loc_eul_size_to_mat4(loc_i, eul_i, size_i, order)
+    }
+    if flags & cs_CHILDOF_SET_INVERSE != 0i32 {
+        let det = math.Mat4.determinant(parmat)
+        if !(std.f32.is_finite(det) && det != 0.0f32) {
+            fail ba_anim.err("singular Child Of parent matrix")
+        }
+        let inv_opt = math.Mat4.try_inverse(parmat)
+        let inv = match inv_opt {
+            .Some(v) => v
+            .None => fail ba_anim.err("singular Child Of parent matrix")
+        }
+        inverse_matrix = math.Mat4.mul(inv, world)
+    }
+    let out0 = math.Mat4.mul(math.Mat4.mul(parmat, inverse_matrix), owner)
+    let ox = if flags & cs_CHILDOF_LOCX == 0i32 { owner.w_axis.x } else { out0.w_axis.x }
+    let oy = if flags & cs_CHILDOF_LOCY == 0i32 { owner.w_axis.y } else { out0.w_axis.y }
+    let oz = if flags & cs_CHILDOF_LOCZ == 0i32 { owner.w_axis.z } else { out0.w_axis.z }
+    return math.Mat4.from_cols(out0.x_axis, out0.y_axis, out0.z_axis, math.Vec4.new(ox, oy, oz, out0.w_axis.w))
+}
+priv fn cs_rotation_order_info(order: i32) -> ([u64; 3], bool) {
+    if order == cs_EULER_ORDER_XYZ {
+        return ([0u64, 1u64, 2u64], false)
+    } else if order == cs_EULER_ORDER_XZY {
+        return ([0u64, 2u64, 1u64], true)
+    } else if order == cs_EULER_ORDER_YXZ {
+        return ([1u64, 0u64, 2u64], true)
+    } else if order == cs_EULER_ORDER_YZX {
+        return ([1u64, 2u64, 0u64], false)
+    } else if order == cs_EULER_ORDER_ZXY {
+        return ([2u64, 0u64, 1u64], false)
+    }
+    return ([2u64, 1u64, 0u64], true)
+}
+
+priv fn cs_rotation_order(order: i32) -> i32 fails { ba_anim.AnimError } {
+    if order < 0i32 || order > 6i32 {
+        fail ba_anim.err("invalid euler rotation order ${order}; expected 0..=6")
+    }
+    if order == 0i32 {
+        return cs_EULER_ORDER_XYZ
+    }
+    return order
+}
+
+priv fn cs_rotation_order_auto(order: i32) -> i32 fails { ba_anim.AnimError } {
+    return cs_rotation_order(order)?
+}
+
+priv fn cs_eul_ordered_to_mat3(e: [f32; 3], order: i32) -> math.Mat3 {
+    let info = cs_rotation_order_info(order)
+    let ax = info.0
+    let parity = info.1
+    let i = ax[0]
+    let j = ax[1]
+    let k = ax[2]
+    let ti = if parity { -e[i].to_f64() } else { e[i].to_f64() }
+    let tj = if parity { -e[j].to_f64() } else { e[j].to_f64() }
+    let th = if parity { -e[k].to_f64() } else { e[k].to_f64() }
+    let ci = std.f64.cos(ti)
+    let cj = std.f64.cos(tj)
+    let ch = std.f64.cos(th)
+    let si = std.f64.sin(ti)
+    let sj = std.f64.sin(tj)
+    let sh = std.f64.sin(th)
+    let cc = ci * ch
+    let cs = ci * sh
+    let sc = si * ch
+    let ss = si * sh
+    let m = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    m[i][i] = (cj * ch).to_f32()
+    m[j][i] = (sj * sc - cs).to_f32()
+    m[k][i] = (sj * cc + ss).to_f32()
+    m[i][j] = (cj * sh).to_f32()
+    m[j][j] = (sj * ss + cc).to_f32()
+    m[k][j] = (sj * cs - sc).to_f32()
+    m[i][k] = (-sj).to_f32()
+    m[j][k] = (cj * si).to_f32()
+    m[k][k] = (cj * ci).to_f32()
+    return cs_mat3_from_array(m)
+}
+
+priv fn cs_normalize_m3(m: math.Mat3) -> math.Mat3 {
+    let a = cs_mat3_array(m)
+    let out = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    for i in 0u64..3u64 {
+        let n = cs_normalize_v3(math.Vec3.new(a[i][0], a[i][1], a[i][2]))
+        out[i][0] = n.0.x
+        out[i][1] = n.0.y
+        out[i][2] = n.0.z
+    }
+    return cs_mat3_from_array(out)
+}
+
+priv fn cs_mat3_normalized_to_eulo2(a: [[f32; 3]; 3], order: i32) -> ([f32; 3], [f32; 3]) {
+    let info = cs_rotation_order_info(order)
+    let ax = info.0
+    let parity = info.1
+    let i = ax[0]
+    let j = ax[1]
+    let k = ax[2]
+    let e1 = [0.0f32, 0.0f32, 0.0f32]
+    let e2 = [0.0f32, 0.0f32, 0.0f32]
+    let cy = std.f32.hypot(a[i][i], a[i][j])
+    if cy > cs_EULER_HYPOT_EPSILON {
+        e1[i] = std.f32.atan2(a[j][k], a[k][k])
+        e1[j] = std.f32.atan2(-a[i][k], cy)
+        e1[k] = std.f32.atan2(a[i][j], a[i][i])
+        e2[i] = std.f32.atan2(-a[j][k], -a[k][k])
+        e2[j] = std.f32.atan2(-a[i][k], -cy)
+        e2[k] = std.f32.atan2(-a[i][j], -a[i][i])
+    } else {
+        e1[i] = std.f32.atan2(-a[k][j], a[j][j])
+        e1[j] = std.f32.atan2(-a[i][k], cy)
+        e1[k] = 0.0f32
+        e2[0] = e1[0]
+        e2[1] = e1[1]
+        e2[2] = e1[2]
+    }
+    if parity {
+        for x in 0u64..3u64 {
+            e1[x] = -e1[x]
+        }
+        for x in 0u64..3u64 {
+            e2[x] = -e2[x]
+        }
+    }
+    return (e1, e2)
+}
+
+priv fn cs_mat3_normalized_to_eul_ordered(m: math.Mat3, order: i32) -> [f32; 3] {
+    let ee = cs_mat3_normalized_to_eulo2(cs_mat3_array(m), order)
+    let e1 = ee.0
+    let e2 = ee.1
+    let d1 = std.f32.abs(e1[0]) + std.f32.abs(e1[1]) + std.f32.abs(e1[2])
+    let d2 = std.f32.abs(e2[0]) + std.f32.abs(e2[1]) + std.f32.abs(e2[2])
+    if d1 > d2 {
+        return e2
+    }
+    return e1
+}
+
+priv fn cs_mat3_normalized_to_compatible_eul_ordered(m: math.Mat3, old: [f32; 3], order: i32) -> [f32; 3] {
+    let ee = cs_mat3_normalized_to_eulo2(cs_mat3_array(m), order)
+    let e1 = cs_compatible_eul(ee.0, old)
+    let e2 = cs_compatible_eul(ee.1, old)
+    let d1 = std.f32.abs(e1[0] - old[0]) + std.f32.abs(e1[1] - old[1]) + std.f32.abs(e1[2] - old[2])
+    let d2 = std.f32.abs(e2[0] - old[0]) + std.f32.abs(e2[1] - old[1]) + std.f32.abs(e2[2] - old[2])
+    if d1 > d2 {
+        return e2
+    }
+    return e1
+}
+
+priv fn cs_mat3_to_eul_ordered(m: math.Mat3, order: i32) -> [f32; 3] {
+    return cs_mat3_normalized_to_eul_ordered(cs_normalize_m3(m), order)
+}
+
+priv fn cs_mat4_to_eul_ordered(m: math.Mat4, order: i32) -> [f32; 3] {
+    return cs_mat3_to_eul_ordered(cs_mat3_of(m), order)
+}
+
+priv fn cs_mat4_to_compatible_eul_ordered(m: math.Mat4, old: [f32; 3], order: i32) -> [f32; 3] {
+    return cs_mat3_normalized_to_compatible_eul_ordered(cs_normalize_m3(cs_mat3_of(m)), old, order)
+}
+
+priv fn cs_compatible_eul(eul_in: [f32; 3], oldrot: [f32; 3]) -> [f32; 3] {
+    let eul = [eul_in[0], eul_in[1], eul_in[2]]
+    let pi_thresh = std.f32.PI
+    let pi_x2 = 2.0f32 * std.f32.PI
+    let deul = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        deul[i] = eul[i] - oldrot[i]
+        if deul[i] > pi_thresh {
+            eul[i] = eul[i] - std.f32.floor((deul[i] / pi_x2) + 0.5f32) * pi_x2
+            deul[i] = eul[i] - oldrot[i]
+        } else if deul[i] < -pi_thresh {
+            eul[i] = eul[i] + std.f32.floor(((-deul[i]) / pi_x2) + 0.5f32) * pi_x2
+            deul[i] = eul[i] - oldrot[i]
+        }
+    }
+    let triples = [(0u64, 1u64, 2u64), (1u64, 2u64, 0u64), (2u64, 0u64, 1u64)]
+    for t in 0u64..3u64 {
+        let i = triples[t].0
+        let j = triples[t].1
+        let k = triples[t].2
+        if std.f32.abs(deul[i]) > pi_thresh
+            && std.f32.abs(deul[j]) < std.f32.HALF_PI
+            && std.f32.abs(deul[k]) < std.f32.HALF_PI
+        {
+            if deul[i] > 0.0f32 {
+                eul[i] = eul[i] - pi_x2
+            } else {
+                eul[i] = eul[i] + pi_x2
+            }
+        }
+    }
+    return eul
+}
+
+priv fn cs_rotate_eul_ordered(beul: [f32; 3], order: i32, axis_index: u64, angle: f32) -> [f32; 3] {
+    let eul = [0.0f32, 0.0f32, 0.0f32]
+    eul[axis_index] = angle
+    let mat1 = cs_eul_ordered_to_mat3(eul, order)
+    let mat2 = cs_eul_ordered_to_mat3(beul, order)
+    return cs_mat3_to_eul_ordered(math.Mat3.mul(mat2, mat1), order)
+}
+
+priv fn cs_wrap_rad_angle(angle: f32) -> f32 {
+    let b = (angle.to_f64() * (0.5f64 / std.f64.PI) + 0.5f64).to_f32()
+    let inner = (b - std.f32.floor(b)).to_f64()
+    return ((inner - 0.5f64) * (2.0f64 * std.f64.PI)).to_f32()
+}
+
+priv fn cs_clamp_angle(angle: f32, min: f32, max: f32) -> f32 {
+    if (max - min).to_f64() >= 2.0f64 * std.f64.PI {
+        return angle
+    }
+    if max <= min {
+        return min
+    }
+    let min_wrapped = cs_wrap_rad_angle(min - angle)
+    let max_wrapped = cs_wrap_rad_angle(max - angle)
+    if min_wrapped < max_wrapped {
+        return angle + std.f32.clamp(0.0f32, min_wrapped, max_wrapped)
+    }
+    if max_wrapped >= 0.0f32 || min_wrapped <= 0.0f32 {
+        return angle
+    }
+    if std.f32.abs(max_wrapped) < std.f32.abs(min_wrapped) {
+        return angle + max_wrapped
+    }
+    return angle + min_wrapped
+}
+
+priv fn cs_track_dir_vec(axis: i32) -> math.Vec3 {
+    let a = cs_TRACK_DIR_VECS[axis.to_u64()]
+    return math.Vec3.new(a[0], a[1], a[2])
+}
+
+priv fn cs_cross_high_precision(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    let az = a.z.to_f64()
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let bz = b.z.to_f64()
+    return math.Vec3.new(
+        (ay * bz - az * by).to_f32(),
+        (az * bx - ax * bz).to_f32(),
+        (ax * by - ay * bx).to_f32(),
+    )
+}
+
+priv fn cs_axis_angle_normalized_to_mat3(axis: math.Vec3, angle: f32) -> math.Mat3 {
+    let s = std.f32.sin(angle)
+    let c = std.f32.cos(angle)
+    let ico = 1.0f32 - c
+    let x = axis.x
+    let y = axis.y
+    let z = axis.z
+    let nsi0 = x * s
+    let nsi1 = y * s
+    let nsi2 = z * s
+    let n00 = x * x * ico
+    let n01 = x * y * ico
+    let n11 = y * y * ico
+    let n02 = x * z * ico
+    let n12 = y * z * ico
+    let n22 = z * z * ico
+    let m = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    m[0][0] = n00 + c
+    m[0][1] = n01 + nsi2
+    m[0][2] = n02 - nsi1
+    m[1][0] = n01 - nsi2
+    m[1][1] = n11 + c
+    m[1][2] = n12 + nsi0
+    m[2][0] = n02 + nsi1
+    m[2][1] = n12 - nsi0
+    m[2][2] = n22 + c
+    return cs_mat3_from_array(m)
+}
+
+priv fn cs_damptrack_do_transform(matrix: math.Mat4, tarvec_in: math.Vec3, track_axis: i32) -> math.Mat4 {
+    let norm_tar = cs_normalize_v3(tarvec_in)
+    let tarvec = norm_tar.0
+    let tar_len = norm_tar.1
+    if tar_len == 0.0f32 {
+        return matrix
+    }
+    let track = cs_track_dir_vec(track_axis)
+    let obvec0 = math.Mat3.mul_vec3(cs_mat3_of(matrix), track)
+    let norm_ob = cs_normalize_v3(obvec0)
+    let obvec = if norm_ob.1 == 0.0f32 { track } else { norm_ob.0 }
+    let obloc = math.Vec4.truncate(matrix.w_axis)
+    let raxis0 = cs_cross_high_precision(obvec, tarvec)
+    let rangle = std.f32.acos(std.f32.clamp(math.Vec3.dot(obvec, tarvec), -1.0f32, 1.0f32))
+    let norm_raxis = cs_normalize_v3(raxis0)
+    let raxis_norm = norm_raxis.0
+    let norm = norm_raxis.1
+    if norm < std.f32.EPSILON {
+        if std.f32.abs(rangle) < std.f32.PI - 0.01f32 {
+            return matrix
+        }
+        rangle = std.f32.PI
+        let tmpvec = cs_track_dir_vec((track_axis + 1i32) % 6i32)
+        let tmp = math.Mat3.mul_vec3(cs_mat3_of(matrix), tmpvec)
+        let raxis = math.Vec3.cross(obvec, tmp)
+        let norm_axis = cs_normalize_v3(raxis)
+        if norm_axis.1 == 0.0f32 {
+            return matrix
+        }
+        let rmat = cs_axis_angle_normalized_to_mat3(norm_axis.0, rangle)
+        let rot = math.Mat3.mul(rmat, cs_mat3_of(matrix))
+        return math.Mat4.from_cols(
+            math.Vec3.extend(rot.x_axis, 0.0f32),
+            math.Vec3.extend(rot.y_axis, 0.0f32),
+            math.Vec3.extend(rot.z_axis, 0.0f32),
+            math.Vec3.extend(obloc, 1.0f32),
+        )
+    }
+    if norm < 0.1f32 {
+        if rangle > std.f32.HALF_PI {
+            rangle = std.f32.PI - std.f32.asin(norm)
+        } else {
+            rangle = std.f32.asin(norm)
+        }
+    }
+    let rmat = cs_axis_angle_normalized_to_mat3(raxis_norm, rangle)
+    let rot = math.Mat3.mul(rmat, cs_mat3_of(matrix))
+    return math.Mat4.from_cols(
+        math.Vec3.extend(rot.x_axis, 0.0f32),
+        math.Vec3.extend(rot.y_axis, 0.0f32),
+        math.Vec3.extend(rot.z_axis, 0.0f32),
+        math.Vec3.extend(obloc, 1.0f32),
+    )
+}
+
+priv fn cs_basis_cross(n: i32, m: i32) -> i32 {
+    let d = n - m
+    if d == 1i32 || d == -2i32 {
+        return 1i32
+    } else if d == -1i32 || d == 2i32 {
+        return -1i32
+    }
+    return 0i32
+}
+
+priv fn cs_vectomat(vec: math.Vec3, target_up: math.Vec3, axis_in: i32, upflag: i32, target_z_up: bool) -> math.Mat3 {
+    let norm_vec = cs_normalize_v3(vec)
+    let n0 = norm_vec.0
+    let len = norm_vec.1
+    let n = if len == 0.0f32 { math.Vec3.Z } else { n0 }
+    let axis = axis_in
+    if axis > 2i32 {
+        axis = axis - 3i32
+    } else {
+        n = math.Vec3.neg(n)
+    }
+    let u = if target_z_up { target_up } else { math.Vec3.Z }
+    let denom = math.Vec3.dot(n, n)
+    let parallel = if denom == 0.0f32 {
+        math.Vec3.ZERO
+    } else {
+        math.Vec3.scale(n, math.Vec3.dot(u, n) / denom)
+    }
+    let proj0 = math.Vec3.sub(u, parallel)
+    let norm_proj = cs_normalize_v3(proj0)
+    let proj = if norm_proj.1 == 0.0f32 { math.Vec3.Y } else { norm_proj.0 }
+    let right0 = math.Vec3.cross(proj, n)
+    let right = cs_normalize_v3(right0).0
+    if axis != upflag {
+        let right_index = (3i32 - axis - upflag).to_u64()
+        let neg = cs_basis_cross(axis, upflag).to_f32()
+        let arr = [
+            [0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32],
+        ]
+        arr[right_index] = [neg * right.x, neg * right.y, neg * right.z]
+        arr[upflag.to_u64()] = [proj.x, proj.y, proj.z]
+        arr[axis.to_u64()] = [n.x, n.y, n.z]
+        return cs_mat3_from_array(arr)
+    }
+    return math.Mat3.IDENTITY
+}
+
+priv fn cs_polar_to_row_major(m: math.Mat3) -> [[f64; 3]; 3] {
+    return [
+        [m.x_axis.x.to_f64(), m.y_axis.x.to_f64(), m.z_axis.x.to_f64()],
+        [m.x_axis.y.to_f64(), m.y_axis.y.to_f64(), m.z_axis.y.to_f64()],
+        [m.x_axis.z.to_f64(), m.y_axis.z.to_f64(), m.z_axis.z.to_f64()],
+    ]
+}
+
+priv fn cs_polar_from_row_major(a: [[f64; 3]; 3]) -> math.Mat3 {
+    return math.Mat3.from_cols(
+        math.Vec3.new(a[0][0].to_f32(), a[1][0].to_f32(), a[2][0].to_f32()),
+        math.Vec3.new(a[0][1].to_f32(), a[1][1].to_f32(), a[2][1].to_f32()),
+        math.Vec3.new(a[0][2].to_f32(), a[1][2].to_f32(), a[2][2].to_f32()),
+    )
+}
+
+priv fn cs_polar_decompose(m: math.Mat3) -> (math.Mat3, math.Mat3) {
+    let a = cs_polar_to_row_major(m)
+    let b = [
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+    ]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            b[r][c] = a[0][r] * a[0][c] + a[1][r] * a[1][c] + a[2][r] * a[2][c]
+        }
+    }
+    let v = [
+        [1.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 1.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 1.0f64],
+    ]
+    let iter = 0u64
+    while iter < 48u64 {
+        let off = std.f64.abs(b[0][1]) + std.f64.abs(b[0][2]) + std.f64.abs(b[1][2])
+        if off < 1.0e-28f64 {
+            break
+        }
+        let pairs = [(0u64, 1u64), (0u64, 2u64), (1u64, 2u64)]
+        let pi = 0u64
+        while pi < 3u64 {
+            let p = pairs[pi].0
+            let q = pairs[pi].1
+            let apq = b[p][q]
+            if std.f64.abs(apq) < 1.0e-30f64 {
+                pi = pi + 1u64
+                continue
+            }
+            let app = b[p][p]
+            let aqq = b[q][q]
+            let tau = (aqq - app) / (2.0f64 * apq)
+            let t = if tau >= 0.0f64 {
+                1.0f64 / (tau + std.f64.sqrt(1.0f64 + tau * tau))
+            } else {
+                -1.0f64 / (-tau + std.f64.sqrt(1.0f64 + tau * tau))
+            }
+            let c = 1.0f64 / std.f64.sqrt(1.0f64 + t * t)
+            let s = t * c
+            let i = 3u64 - p - q
+            let aip = b[i][p]
+            let aiq = b[i][q]
+            let nip = c * aip - s * aiq
+            let niq = s * aip + c * aiq
+            b[i][p] = nip
+            b[p][i] = nip
+            b[i][q] = niq
+            b[q][i] = niq
+            b[p][p] = app - t * apq
+            b[q][q] = aqq + t * apq
+            b[p][q] = 0.0f64
+            b[q][p] = 0.0f64
+            for row in 0u64..3u64 {
+                let vip = v[row][p]
+                let viq = v[row][q]
+                v[row][p] = c * vip - s * viq
+                v[row][q] = s * vip + c * viq
+            }
+            pi = pi + 1u64
+        }
+        iter = iter + 1u64
+    }
+    let s = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0u64..3u64 {
+        s[i] = std.f64.sqrt(std.f64.max(b[i][i], 0.0f64))
+    }
+    let max_s = std.f64.max(std.f64.max(s[0], s[1]), s[2])
+    let w = [
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+    ]
+    let assigned = [false, false, false]
+    for i in 0u64..3u64 {
+        if s[i] > max_s * 1.0e-12f64 && s[i] > 1.0e-30f64 {
+            let col = [0.0f64, 0.0f64, 0.0f64]
+            for r in 0u64..3u64 {
+                col[r] = (a[r][0] * v[0][i] + a[r][1] * v[1][i] + a[r][2] * v[2][i]) / s[i]
+            }
+            let len = std.f64.sqrt(col[0] * col[0] + col[1] * col[1] + col[2] * col[2])
+            if len > 0.0f64 {
+                for r in 0u64..3u64 {
+                    w[r][i] = col[r] / len
+                }
+                assigned[i] = true
+                continue
+            }
+        }
+    }
+    for i in 0u64..3u64 {
+        if assigned[i] {
+            continue
+        }
+        let best = [0.0f64, 0.0f64, 0.0f64]
+        let best_len = -1.0f64
+        for k in 0u64..3u64 {
+            let cand = [0.0f64, 0.0f64, 0.0f64]
+            cand[k] = 1.0f64
+            for j in 0u64..3u64 {
+                if j == i || !assigned[j] {
+                    continue
+                }
+                let dot = w[0][j] * cand[0] + w[1][j] * cand[1] + w[2][j] * cand[2]
+                for r in 0u64..3u64 {
+                    cand[r] = cand[r] - dot * w[r][j]
+                }
+            }
+            let len = std.f64.sqrt(cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2])
+            if len > best_len {
+                best_len = len
+                best[0] = cand[0]
+                best[1] = cand[1]
+                best[2] = cand[2]
+            }
+        }
+        if best_len > 1.0e-30f64 {
+            for r in 0u64..3u64 {
+                w[r][i] = best[r] / best_len
+            }
+        } else {
+            w[i][i] = 1.0f64
+        }
+        assigned[i] = true
+    }
+    let p = [
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+    ]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            let sum = 0.0f64
+            for k in 0u64..3u64 {
+                sum = sum + v[r][k] * s[k] * v[c][k]
+            }
+            p[r][c] = sum
+        }
+    }
+    let u = [
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+    ]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            u[r][c] = w[r][0] * v[c][0] + w[r][1] * v[c][1] + w[r][2] * v[c][2]
+        }
+    }
+    return (cs_polar_from_row_major(u), cs_polar_from_row_major(p))
+}
+
+priv fn cs_interp_qt_qtqt(a: math.Quat, b: math.Quat, t: f32) -> math.Quat {
+    let cosom = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let aa = if cosom < 0.0f32 {
+        cosom = -cosom
+        math.Quat.neg(a)
+    } else {
+        a
+    }
+    let w0 = 0.0f32
+    let w1 = 0.0f32
+    if cosom < 1.0f32 - 1.0e-4f32 {
+        let omega = std.f32.acos(std.f32.clamp(cosom, -1.0f32, 1.0f32))
+        let sinom = std.f32.sin(omega)
+        w0 = std.f32.sin((1.0f32 - t) * omega) / sinom
+        w1 = std.f32.sin(t * omega) / sinom
+    } else {
+        w0 = 1.0f32 - t
+        w1 = t
+    }
+    return math.Quat.from_xyzw(
+        w0 * aa.x + w1 * b.x,
+        w0 * aa.y + w1 * b.y,
+        w0 * aa.z + w1 * b.z,
+        w0 * aa.w + w1 * b.w,
+    )
+}
+
+priv fn cs_interp_m3_m3m3(a: math.Mat3, b: math.Mat3, t: f32) -> math.Mat3 {
+    let pa = cs_polar_decompose(a)
+    let pb = cs_polar_decompose(b)
+    let u_a = pa.0
+    let p_a = pa.1
+    let u_b = pb.0
+    let p_b = pb.1
+    if math.Mat3.determinant(u_a) < 0.0f32 {
+        u_a = math.Mat3.from_cols(math.Vec3.neg(u_a.x_axis), math.Vec3.neg(u_a.y_axis), math.Vec3.neg(u_a.z_axis))
+        p_a = math.Mat3.from_cols(math.Vec3.neg(p_a.x_axis), math.Vec3.neg(p_a.y_axis), math.Vec3.neg(p_a.z_axis))
+    }
+    if math.Mat3.determinant(u_b) < 0.0f32 {
+        u_b = math.Mat3.from_cols(math.Vec3.neg(u_b.x_axis), math.Vec3.neg(u_b.y_axis), math.Vec3.neg(u_b.z_axis))
+        p_b = math.Mat3.from_cols(math.Vec3.neg(p_b.x_axis), math.Vec3.neg(p_b.y_axis), math.Vec3.neg(p_b.z_axis))
+    }
+    let qa = math.Quat.normalize_or_identity(ba_anim.q_from_mat3(u_a))
+    let qb = math.Quat.normalize_or_identity(ba_anim.q_from_mat3(u_b))
+    let q = cs_interp_qt_qtqt(qa, qb, t)
+    let u = math.Mat3.from_quat(q)
+    let p = math.Mat3.from_cols(
+        math.Vec3.lerp(p_a.x_axis, p_b.x_axis, t),
+        math.Vec3.lerp(p_a.y_axis, p_b.y_axis, t),
+        math.Vec3.lerp(p_a.z_axis, p_b.z_axis, t),
+    )
+    return math.Mat3.mul(u, p)
+}
+
+pub fn interp_m4_m4m4(a: math.Mat4, b: math.Mat4, t: f32) -> math.Mat4 {
+    let loc_a = math.Vec4.truncate(a.w_axis)
+    let loc_b = math.Vec4.truncate(b.w_axis)
+    let loc = math.Vec3.lerp(loc_a, loc_b, t)
+    let r3 = cs_interp_m3_m3m3(cs_mat3_of(a), cs_mat3_of(b), t)
+    return cs_loc_rot_size_to_mat4(loc, r3, math.Vec3.ONE)
+}
+
+priv fn cs_mul_aligned_scale(a: math.Mat4, b: math.Mat4) -> math.Mat4 {
+    let la = cs_mat4_to_loc_rot_size(a)
+    let lb = cs_mat4_to_loc_rot_size(b)
+    let size_a = la.2
+    let rot_a = la.1
+    let loc_b = lb.0
+    let rot_b = lb.1
+    let size_b = lb.2
+    let loc_r = math.Mat4.transform_point3(a, loc_b)
+    let rot_r = math.Mat3.mul(rot_a, rot_b)
+    let size_r = math.Vec3.new(size_a.x * size_b.x, size_a.y * size_b.y, size_a.z * size_b.z)
+    return cs_loc_rot_size_to_mat4(loc_r, rot_r, size_r)
+}
+
+priv fn cs_mul_split_channels(a: math.Mat4, b: math.Mat4) -> math.Mat4 {
+    let la = cs_mat4_to_loc_rot_size(a)
+    let lb = cs_mat4_to_loc_rot_size(b)
+    let loc_r = math.Vec3.add(la.0, lb.0)
+    let rot_r = math.Mat3.mul(la.1, lb.1)
+    let size_r = math.Vec3.new(la.2.x * lb.2.x, la.2.y * lb.2.y, la.2.z * lb.2.z)
+    return cs_loc_rot_size_to_mat4(loc_r, rot_r, size_r)
+}
+
+priv fn cs_orthogonalize_stable(v1_in: math.Vec3, v2_in: math.Vec3, v3_in: math.Vec3, normalize: bool) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let v1 = v1_in
+    let v2 = v2_in
+    let v3 = v3_in
+    let len_sq_v1 = math.Vec3.length_sq(v1)
+    if len_sq_v1 > 0.0f32 {
+        v2 = math.Vec3.sub(v2, math.Vec3.scale(v1, math.Vec3.dot(v2, v1) / len_sq_v1))
+        v3 = math.Vec3.sub(v3, math.Vec3.scale(v1, math.Vec3.dot(v3, v1) / len_sq_v1))
+        if normalize {
+            v1 = math.Vec3.scale(v1, 1.0f32 / std.f32.sqrt(len_sq_v1))
+        }
+    }
+    let nv2r = cs_normalize_v3(v2)
+    let nv3r = cs_normalize_v3(v3)
+    let norm_v2 = nv2r.0
+    let length_v2 = nv2r.1
+    let norm_v3 = nv3r.0
+    let length_v3 = nv3r.1
+    let cos_angle = math.Vec3.dot(norm_v2, norm_v3)
+    let abs_cos_angle = std.f32.abs(cos_angle)
+    if abs_cos_angle > 1.0e-4f32 && abs_cos_angle < 1.0f32 - std.f32.EPSILON {
+        let angle = std.f32.acos(cos_angle)
+        let target_angle = angle + (std.f32.HALF_PI - angle) / 2.0f32
+        norm_v2 = math.Vec3.add(norm_v2, math.Vec3.scale(norm_v3, -cos_angle))
+        let len = cs_len_v3(norm_v2)
+        norm_v2 = math.Vec3.scale(norm_v2, std.f32.sin(target_angle) / len)
+        norm_v2 = math.Vec3.add(norm_v2, math.Vec3.scale(norm_v3, std.f32.cos(target_angle)))
+        let tmp = math.Vec3.cross(norm_v2, norm_v3)
+        norm_v3 = math.Vec3.cross(tmp, norm_v2)
+        norm_v3 = cs_normalize_v3(norm_v3).0
+        if !normalize {
+            let scale_fac = std.f32.sqrt(std.f32.sin(angle))
+            v2 = math.Vec3.scale(norm_v2, length_v2 * scale_fac)
+            v3 = math.Vec3.scale(norm_v3, length_v3 * scale_fac)
+        }
+    }
+    if normalize {
+        v2 = norm_v2
+        v3 = norm_v3
+    }
+    return (v1, v2, v3)
+}
+
+priv fn cs_orthogonalize_m4_stable(m: math.Mat4, axis_index: u64, normalize: bool) -> math.Mat4 {
+    let cols = [
+        math.Vec4.truncate(m.x_axis),
+        math.Vec4.truncate(m.y_axis),
+        math.Vec4.truncate(m.z_axis),
+    ]
+    let ai = 0u64
+    let bi = 1u64
+    let ci = 2u64
+    if axis_index == 0u64 {
+        ai = 0u64
+        bi = 1u64
+        ci = 2u64
+    } else if axis_index == 1u64 {
+        ai = 1u64
+        bi = 0u64
+        ci = 2u64
+    } else if axis_index == 2u64 {
+        ai = 2u64
+        bi = 0u64
+        ci = 1u64
+    }
+    let out = cs_orthogonalize_stable(cols[ai], cols[bi], cols[ci], normalize)
+    cols[ai] = out.0
+    cols[bi] = out.1
+    cols[ci] = out.2
+    return math.Mat4.from_cols(
+        math.Vec4.new(cols[0].x, cols[0].y, cols[0].z, m.x_axis.w),
+        math.Vec4.new(cols[1].x, cols[1].y, cols[1].z, m.y_axis.w),
+        math.Vec4.new(cols[2].x, cols[2].y, cols[2].z, m.z_axis.w),
+        m.w_axis,
+    )
+}
+
+priv fn cs_rescale_m4(matrix: math.Mat4, size: math.Vec3) -> math.Mat4 {
+    let x = math.Vec4.truncate(matrix.x_axis)
+    let y = math.Vec4.truncate(matrix.y_axis)
+    let z = math.Vec4.truncate(matrix.z_axis)
+    return math.Mat4.from_cols(
+        math.Vec3.extend(math.Vec3.scale(x, size.x), matrix.x_axis.w),
+        math.Vec3.extend(math.Vec3.scale(y, size.y), matrix.y_axis.w),
+        math.Vec3.extend(math.Vec3.scale(z, size.z), matrix.z_axis.w),
+        matrix.w_axis,
+    )
+}
+

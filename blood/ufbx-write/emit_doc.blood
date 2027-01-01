@@ -1,0 +1,372 @@
+namespace ufbx_write
+
+// Top-level FBX document assembly (header extension, timestamp, SceneInfo,
+// GlobalSettings, documents, references) and public save entry points.
+// Mirrors crates/ufbx-write/vendor/ufbx_write.c save_root/save_memory/save_file.
+
+priv const ED_DEFAULT_CREATOR: str = "ufbx_write v0.6.0"
+
+priv struct EdBuilt {
+    priv doc: FbxDoc
+    priv time_str: str
+    priv creator: str
+}
+
+priv fn ed_has_nul(value: str) -> bool {
+    let i: u64 = 0u64
+    while i < value.len() {
+        if value.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ed_resolve_creator(creator: Option<str>) -> str fails { FbxError } {
+    match creator {
+        .Some(c) => {
+            if ed_has_nul(c) {
+                fail FbxError.new("creator string contains NUL")
+            }
+            if c.len() == 0u64 {
+                ED_DEFAULT_CREATOR.clone()
+            } else {
+                c.clone()
+            }
+        }
+        .None => ED_DEFAULT_CREATOR.clone()
+    }
+}
+
+priv fn ed_push_padded(mut out: str, value: i32, width: u64) {
+    let neg = value < 0i32
+    let mag_i: i64 = if neg {
+        0i64 - value.to_i64()
+    } else {
+        value.to_i64()
+    }
+    let digits = "${mag_i}"
+    let sign_len: u64 = if neg { 1u64 } else { 0u64 }
+    let total = digits.len() + sign_len
+    if neg {
+        out.push("-")
+    }
+    let pad: u64 = if width > total { width - total } else { 0u64 }
+    let p: u64 = 0u64
+    while p < pad {
+        out.push("0")
+        p += 1u64
+    }
+    out.push(digits)
+}
+
+priv fn ed_format_creation_time(dt: FbxDateTime) -> str {
+    let out = ""
+    ed_push_padded(mut out, dt.year, 4u64)
+    out.push("-")
+    ed_push_padded(mut out, dt.month, 2u64)
+    out.push("-")
+    ed_push_padded(mut out, dt.day, 2u64)
+    out.push(" ")
+    ed_push_padded(mut out, dt.hour, 2u64)
+    out.push(":")
+    ed_push_padded(mut out, dt.minute, 2u64)
+    out.push(":")
+    ed_push_padded(mut out, dt.second, 2u64)
+    out.push(":")
+    ed_push_padded(mut out, dt.millisecond, 3u64)
+    out
+}
+
+priv fn ed_append_props70(mut node: FbxNode, props: PropList, conns: Vec<AnimConn>) {
+    let animated = eo_anim_names(conns)
+    if prop_props70_node(props, [], animated) is .Some(p70) {
+        node.push_child(move p70)
+    }
+}
+
+priv fn ed_emit_timestamp(mut parent: FbxNode, dt: FbxDateTime) {
+    let ts = FbxNode.new("CreationTimeStamp")
+    eo_add_i32_child(mut ts, "Version", 1000i32)
+    eo_add_i32_child(mut ts, "Year", dt.year)
+    eo_add_i32_child(mut ts, "Month", dt.month)
+    eo_add_i32_child(mut ts, "Day", dt.day)
+    eo_add_i32_child(mut ts, "Hour", dt.hour)
+    eo_add_i32_child(mut ts, "Minute", dt.minute)
+    eo_add_i32_child(mut ts, "Second", dt.second)
+    eo_add_i32_child(mut ts, "Millisecond", dt.millisecond)
+    parent.push_child(move ts)
+}
+
+priv fn ed_emit_scene_info(mut parent: FbxNode, scene: Scene, idx: u64) {
+    let info = FbxNode.new("SceneInfo")
+    info.p_obj_name(scene.scene_infos[idx].name, "SceneInfo")
+    info.p_str("UserData")
+    info.force_block = true
+    eo_add_str_child(mut info, "Type", "UserData")
+    eo_add_i32_child(mut info, "Version", 100i32)
+    let meta = FbxNode.new("MetaData")
+    eo_add_i32_child(mut meta, "Version", 100i32)
+    eo_add_str_child(mut meta, "Title", "")
+    eo_add_str_child(mut meta, "Subject", "")
+    eo_add_str_child(mut meta, "Author", "")
+    eo_add_str_child(mut meta, "Keywords", "")
+    eo_add_str_child(mut meta, "Revision", "")
+    eo_add_str_child(mut meta, "Comment", "")
+    info.push_child(move meta)
+    ed_append_props70(
+        mut info,
+        scene.scene_infos[idx].props,
+        scene.scene_infos[idx].anim_props,
+    )
+    parent.push_child(move info)
+}
+
+priv fn ed_emit_header_extension(
+    scene: Scene,
+    version: u32,
+    creator: str,
+    timestamp: FbxDateTime,
+) -> FbxNode {
+    let root = FbxNode.new("FBXHeaderExtension")
+    root.force_block = true
+    eo_add_i32_child(mut root, "FBXHeaderVersion", 1003i32)
+    eo_add_i32_child(mut root, "FBXVersion", version.to_i32())
+    ed_emit_timestamp(mut root, timestamp)
+    eo_add_str_child(mut root, "Creator", creator)
+    match ss_find_scene_info(scene, scene.scene_info_id) {
+        .Some(si) => { ed_emit_scene_info(mut root, scene, si) }
+        .None => {}
+    }
+    root
+}
+
+priv fn ed_emit_global_settings(scene: Scene) -> Option<FbxNode> {
+    match ss_find_global_settings(scene, scene.global_settings_id) {
+        .Some(gi) => {
+            let node = FbxNode.new("GlobalSettings")
+            node.force_block = true
+            eo_add_i32_child(mut node, "Version", 1000i32)
+            ed_append_props70(
+                mut node,
+                scene.global_settings[gi].props,
+                scene.global_settings[gi].anim_props,
+            )
+            .Some(node)
+        }
+        .None => .None
+    }
+}
+
+priv fn ed_emit_documents(scene: Scene) -> FbxNode {
+    let root = FbxNode.new("Documents")
+    root.force_block = true
+    let count: u64 = scene.documents.len()
+    eo_add_i32_child(mut root, "Count", count.to_i32())
+    let i: u64 = 0u64
+    while i < scene.order.len() {
+        let er = scene.order[i]
+        if er.kind == .Document {
+            let di = er.index
+            let node = FbxNode.new("Document")
+            node.force_block = true
+            node.p_i64(scene.documents[di].id.to_i64())
+            node.p_str("")
+            node.p_str("Scene")
+            ed_append_props70(
+                mut node,
+                scene.documents[di].props,
+                scene.documents[di].anim_props,
+            )
+            eo_add_i64_child(mut node, "RootNode", scene.documents[di].root_node.to_i64())
+            root.push_child(move node)
+        }
+        i += 1u64
+    }
+    root
+}
+
+priv fn ed_emit_references() -> FbxNode {
+    let root = FbxNode.new("References")
+    root.force_block = true
+    root
+}
+
+priv fn ed_parse_digits(value: str, at: u64, count: u64) -> i32 fails { FbxError } {
+    let out: i64 = 0i64
+    let i: u64 = 0u64
+    while i < count {
+        let b = value.byte(at + i)
+        if b < '0' || b > '9' {
+            fail FbxError.new("invalid creation time")
+        }
+        out = out * 10i64 + (b - '0').to_i64()
+        i += 1u64
+    }
+    out.to_i32()
+}
+
+priv fn ed_parse_creation_time(value: str) -> FbxDateTime fails { FbxError } {
+    if value.len() != 23u64 {
+        fail FbxError.new("invalid creation time")
+    }
+    if value.byte(4u64) != '-' || value.byte(7u64) != '-' || value.byte(10u64) != ' ' ||
+        value.byte(13u64) != ':' || value.byte(16u64) != ':' || value.byte(19u64) != ':' {
+        fail FbxError.new("invalid creation time")
+    }
+    FbxDateTime {
+        year: ed_parse_digits(value, 0u64, 4u64)?,
+        month: ed_parse_digits(value, 5u64, 2u64)?,
+        day: ed_parse_digits(value, 8u64, 2u64)?,
+        hour: ed_parse_digits(value, 11u64, 2u64)?,
+        minute: ed_parse_digits(value, 14u64, 2u64)?,
+        second: ed_parse_digits(value, 17u64, 2u64)?,
+        millisecond: ed_parse_digits(value, 20u64, 3u64)?,
+    }
+}
+
+priv fn ed_build_doc(
+    mut s: Scene,
+    version: u32,
+    creator: Option<str>,
+    creation_time: Option<str>,
+) -> EdBuilt fails { FbxError } {
+    let resolved_version: u32 = if version == 0u32 { FBX_VERSION_7500 } else { version }
+    if resolved_version < FBX_VERSION_7100 || resolved_version > FBX_VERSION_7700 {
+        fail FbxError.new("unsupported FBX version ${resolved_version}")
+    }
+    let resolved_creator = ed_resolve_creator(creator)?
+    match s.fatal_error() {
+        .Some(msg) => { fail FbxError.new(msg) }
+        .None => {}
+    }
+    let timestamp: FbxDateTime = match creation_time {
+        .Some(t) => ed_parse_creation_time(t)?
+        .None => s.save_info.date_time_utc
+    }
+    let time_str = ed_format_creation_time(timestamp)
+
+    let doc = FbxDoc.new(resolved_version)
+    doc.push_node(ed_emit_header_extension(s, resolved_version, resolved_creator, timestamp))
+
+    let file_id = FbxNode.new("FileId")
+    let id_bytes: Vec<u8> = std.slice.to_vec(fbx_compute_file_id(time_str))
+    file_id.p_raw(move id_bytes)
+    doc.push_node(move file_id)
+
+    let creation = FbxNode.new("CreationTime")
+    creation.p_str(time_str)
+    doc.push_node(move creation)
+
+    let creator_node = FbxNode.new("Creator")
+    creator_node.p_str(resolved_creator)
+    doc.push_node(move creator_node)
+
+    if ed_emit_global_settings(s) is .Some(gs) {
+        doc.push_node(move gs)
+    }
+    doc.push_node(ed_emit_documents(s))
+    doc.push_node(ed_emit_references())
+    doc.push_node(eo_emit_definitions(s, resolved_version))
+    doc.push_node(eo_emit_objects(s, resolved_version)?)
+    doc.push_node(eo_emit_connections(s))
+    doc.push_node(eo_emit_takes(s))
+
+    EdBuilt {
+        doc: doc,
+        time_str: time_str,
+        creator: resolved_creator,
+    }
+}
+
+pub fn Scene.to_doc(mut s: Scene, version: u32, creator: Option<str>) -> FbxDoc fails { FbxError } {
+    let built = ed_build_doc(mut s, version, creator, .None)?
+    built.doc
+}
+
+pub fn Scene.save_memory_with(mut s: Scene, opts: SaveOptions) -> Vec<u8> fails { FbxError } {
+    let built = ed_build_doc(mut s, opts.version, opts.creator, opts.creation_time)?
+    let doc = built.doc
+    let time_str = built.time_str
+    let creator = built.creator
+    match opts.format {
+        .Binary => {
+            let file_id: [u8; 16] = fbx_compute_file_id(time_str)
+            encode_binary(doc, opts.compress, file_id, time_str)?
+        }
+        .Ascii => encode_ascii(doc, creator)?
+    }
+}
+
+pub fn Scene.save_memory(
+    mut s: Scene,
+    version: u32,
+    disable_compression: bool,
+    creator: Option<str>,
+) -> Vec<u8> fails { FbxError } {
+    let opts = SaveOptions {
+        version: version,
+        format: .Binary,
+        compress: !disable_compression,
+        creator: creator.clone(),
+    }
+    s.save_memory_with(opts)?
+}
+
+pub fn Scene.save_ascii(
+    mut s: Scene,
+    version: u32,
+    creator: Option<str>,
+) -> Vec<u8> fails { FbxError } {
+    let opts = SaveOptions {
+        version: version,
+        format: .Ascii,
+        compress: false,
+        creator: creator.clone(),
+    }
+    s.save_memory_with(opts)?
+}
+
+priv fn ed_write_file(path: str, bytes: Vec<u8>) -> u64 needs { std.sys.Fs } fails { FbxError } {
+    if ed_has_nul(path) {
+        fail FbxError.new("FBX output path contains NUL")
+    }
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail FbxError.new("ufbx_write save failed: could not write file")
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail FbxError.new("ufbx_write save failed: could not stat written file")
+    }
+    st.len
+}
+
+pub fn Scene.save_file_with(
+    mut s: Scene,
+    path: str,
+    opts: SaveOptions,
+) -> u64 needs { std.sys.Fs } fails { FbxError } {
+    if ed_has_nul(path) {
+        fail FbxError.new("FBX output path contains NUL")
+    }
+    let bytes = s.save_memory_with(opts)?
+    ed_write_file(path, bytes)?
+}
+
+pub fn Scene.save_file(
+    mut s: Scene,
+    path: str,
+    version: u32,
+    disable_compression: bool,
+    creator: Option<str>,
+) -> u64 needs { std.sys.Fs } fails { FbxError } {
+    if ed_has_nul(path) {
+        fail FbxError.new("FBX output path contains NUL")
+    }
+    let bytes = s.save_memory(version, disable_compression, creator)?
+    ed_write_file(path, bytes)?
+}

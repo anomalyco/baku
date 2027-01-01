@@ -1,0 +1,3243 @@
+namespace ba_anim.driver
+
+// Driver evaluation for Blender 5.3: variable resolution, RNA/IDProperty
+// lookups, self paths, custom properties, NodeTree sockets, driver curve
+// modifiers and Python expression fallback to the stored curval.
+
+priv const DR_FCURVE_MUTED: i64 = 16i64
+priv const DR_FCURVE_DISABLED: i64 = 1024i64
+priv const DR_FCURVE_INT_VALUES: i64 = 2048i64
+priv const DR_DRIVER_FLAG_USE_SELF: i64 = 64i64
+
+priv const DR_CONSTRAINT_OFF: i64 = 512i64
+priv const DR_KEYBLOCK_MUTE: i64 = 1i64
+priv const DR_MODIFIER_MODE_REALTIME: i64 = 1i64
+priv const DR_MODIFIER_MODE_RENDER: i64 = 2i64
+priv const DR_MODIFIER_MODE_EDITMODE: i64 = 4i64
+priv const DR_OB_HIDE_VIEWPORT: i64 = 1i64
+priv const DR_OB_HIDE_RENDER: i64 = 4i64
+priv const DR_VIEW_LAYER_RENDER: i64 = 1i64
+
+priv const DR_IDP_INT: i32 = 1i32
+priv const DR_IDP_FLOAT: i32 = 2i32
+priv const DR_IDP_ARRAY: i32 = 5i32
+priv const DR_IDP_GROUP: i32 = 6i32
+priv const DR_IDP_DOUBLE: i32 = 8i32
+priv const DR_IDP_IDPARRAY: i32 = 9i32
+priv const DR_IDP_BOOLEAN: i32 = 10i32
+
+priv const DR_DTAR_OPTION_USE_FALLBACK: i64 = 1i64
+
+pub struct DriverGuard {
+    priv owners: Set<u64>,
+    priv rigs: Set<u64>,
+}
+
+pub fn DriverGuard.new() -> DriverGuard {
+    return DriverGuard { owners: Set.new<u64>(), rigs: Set.new<u64>() }
+}
+
+pub fn DriverGuard.owners_insert(mut g: DriverGuard, old: u64) -> bool {
+    return g.owners.insert(old)
+}
+
+pub fn DriverGuard.owners_remove(mut g: DriverGuard, old: u64) {
+    let _ = g.owners.remove(old)
+}
+
+pub fn DriverGuard.owners_contains(g: DriverGuard, old: u64) -> bool {
+    return g.owners.contains(old)
+}
+
+pub fn DriverGuard.rig_insert(mut g: DriverGuard, old: u64) -> bool {
+    return g.rigs.insert(old)
+}
+
+pub fn DriverGuard.rig_remove(mut g: DriverGuard, old: u64) {
+    let _ = g.rigs.remove(old)
+}
+
+@derive(Copy, Eq, Show)
+priv enum DrDriverKind {
+    Average
+    Python
+    Sum
+    Min
+    Max
+    Stored(f32)
+}
+
+priv struct DrTwist {
+    priv channel: u64
+    priv variable: u64
+    priv bone: str
+    priv axis: u64
+    priv constrained_space: bool
+}
+
+priv struct DrGuard {
+    priv path: str
+    priv index: i32
+    priv read: f32
+}
+
+priv struct DrDriver {
+    priv path: str
+    priv index: i32
+    priv remap: Option<ba_anim.blend.FCurve>
+    priv modifiers: Option<DriverModifiers>
+    priv kind: DrDriverKind
+    priv vars: Vec<f64>
+    priv self_vals: Vec<f64>
+    priv expr: Option<ba_anim.driver_vm.CompiledExpr>
+}
+
+/// All driver channels owned by one ID.
+pub struct Drivers {
+    priv drivers: Vec<DrDriver>
+    priv twists: Vec<DrTwist>
+    priv guards: Vec<DrGuard>
+    priv warnings: Vec<str>
+    priv rng: u64
+}
+
+priv fn dr_empty_drivers() -> Drivers {
+    return Drivers {
+        drivers: Vec.new<DrDriver>(),
+        twists: Vec.new<DrTwist>(),
+        guards: Vec.new<DrGuard>(),
+        warnings: Vec.new<str>(),
+        rng: ba_anim.driver_noise.DEFAULT_RNG_SEED
+    }
+}
+
+pub fn Drivers.read(owner: ba_anim.blend.Value) -> Drivers fails { ba_anim.AnimError } {
+    let visited = DriverGuard.new()
+    return dr_read_inner(owner, .None, mut visited)?
+}
+
+pub fn Drivers.read_guarded(
+    owner: ba_anim.blend.Value,
+    mut visited: DriverGuard
+) -> Drivers fails { ba_anim.AnimError } {
+    return dr_read_inner(owner, .None, mut visited)?
+}
+
+pub fn Drivers.read_at(
+    owner: ba_anim.blend.Value,
+    frame: f32
+) -> Drivers fails { ba_anim.AnimError } {
+    let visited = DriverGuard.new()
+    return dr_read_inner(owner, .Some(frame), mut visited)?
+}
+
+pub fn Drivers.read_at_guarded(
+    owner: ba_anim.blend.Value,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Drivers fails { ba_anim.AnimError } {
+    return dr_read_inner(owner, .Some(frame), mut visited)?
+}
+
+pub fn Drivers.warnings(d: Drivers) -> [str] from { d } {
+    return d.warnings.view_of()
+}
+
+pub fn Drivers.driven_channels(d: Drivers) -> Vec<(str, i32)> {
+    let out = Vec.with_capacity<(str, i32)>(d.drivers.len())
+    for driver in d.drivers {
+        out.push((driver.path.clone(), driver.index))
+    }
+    return out
+}
+
+pub fn Drivers.needs_pose(d: Drivers) -> bool {
+    return d.twists.len() != 0u64
+}
+
+pub fn Drivers.reads_animation(d: Drivers) -> bool {
+    return d.guards.len() != 0u64
+}
+
+pub fn Drivers.evaluate(
+    mut d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values
+) -> () fails { ba_anim.AnimError } {
+    let rng = d.rng
+    let guard = DriverGuard.new()
+    dr_evaluate_core_plain(d, frame, mut values, mut rng, guard)?
+    d.rng = rng
+}
+
+pub fn Drivers.evaluate_guarded(
+    mut d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    guard: DriverGuard
+) -> () fails { ba_anim.AnimError } {
+    let rng = d.rng
+    dr_evaluate_core_plain(d, frame, mut values, mut rng, guard)?
+    d.rng = rng
+}
+
+pub fn Drivers.evaluate_with_rng(
+    d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    mut rng: u64
+) -> () fails { ba_anim.AnimError } {
+    let guard = DriverGuard.new()
+    dr_evaluate_core_plain(d, frame, mut values, mut rng, guard)?
+}
+
+pub fn Drivers.evaluate_with_pose(
+    mut d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    plan: ba_anim.pose.PosePlan,
+    channels: [ba_anim.armature.Transform]
+) -> () fails { ba_anim.AnimError } {
+    let rng = d.rng
+    let guard = DriverGuard.new()
+    dr_evaluate_core_pose(d, frame, mut values, mut rng, plan, channels, guard)?
+    d.rng = rng
+}
+
+pub fn Drivers.evaluate_with_pose_rng(
+    d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    plan: ba_anim.pose.PosePlan,
+    channels: [ba_anim.armature.Transform],
+    mut rng: u64
+) -> () fails { ba_anim.AnimError } {
+    let guard = DriverGuard.new()
+    dr_evaluate_core_pose(d, frame, mut values, mut rng, plan, channels, guard)?
+}
+
+pub fn Drivers.evaluate_with_pose_guarded(
+    mut d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    plan: ba_anim.pose.PosePlan,
+    channels: [ba_anim.armature.Transform],
+    guard: DriverGuard
+) -> () fails { ba_anim.AnimError } {
+    let rng = d.rng
+    dr_evaluate_core_pose(d, frame, mut values, mut rng, plan, channels, guard)?
+    d.rng = rng
+}
+
+pub fn Drivers.evaluate_with_pose_rng_guarded(
+    d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    plan: ba_anim.pose.PosePlan,
+    channels: [ba_anim.armature.Transform],
+    mut rng: u64,
+    guard: DriverGuard
+) -> () fails { ba_anim.AnimError } {
+    dr_evaluate_core_pose(d, frame, mut values, mut rng, plan, channels, guard)?
+}
+
+priv fn dr_check_guards(d: Drivers, values: ba_anim.action.Values) -> () fails { ba_anim.AnimError } {
+    for g in d.guards {
+        if values.get(g.path, g.index) is .Some(value) {
+            let tol = 1e-4f32 * std.f32.max(std.f32.abs(g.read), 1.0f32)
+            if std.f32.abs(value - g.read) > tol {
+                fail ba_anim.err("driver variable reads the animated pose bone property ${g.path}")
+            }
+        }
+    }
+}
+
+priv fn dr_store_driver(
+    drv: DrDriver,
+    frame: f32,
+    vars: [f64],
+    mut rng: u64,
+    mut values: ba_anim.action.Values
+) -> () fails { ba_anim.AnimError } {
+    let input = dr_driver_evaluate(drv, frame, vars, mut rng)
+    let value = if drv.modifiers is .Some(mods) {
+        DriverModifiers.evaluate_driver_curve(mods, input, drv.remap)?
+    } else if drv.remap is .Some(remap) {
+        ba_anim.fcurve.evaluate(remap, input)?
+    } else {
+        input
+    }
+    if !std.f32.is_finite(value) {
+        fail ba_anim.err("nonfinite driver result")
+    }
+    values.insert(drv.path, drv.index, value)
+}
+
+priv fn dr_evaluate_core_plain(
+    d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    mut rng: u64,
+    _guard: DriverGuard
+) -> () fails { ba_anim.AnimError } {
+    dr_check_guards(d, values)?
+    let i = 0u64
+    while i < d.drivers.len() {
+        let drv = d.drivers[i]
+        dr_store_driver(drv, frame, drv.vars.view_of(), mut rng, mut values)?
+        i += 1u64
+    }
+}
+
+priv fn dr_evaluate_core_pose(
+    d: Drivers,
+    frame: f32,
+    mut values: ba_anim.action.Values,
+    mut rng: u64,
+    plan: ba_anim.pose.PosePlan,
+    channels: [ba_anim.armature.Transform],
+    _guard: DriverGuard
+) -> () fails { ba_anim.AnimError } {
+    dr_check_guards(d, values)?
+    let ti = 0u64
+    let i = 0u64
+    while i < d.drivers.len() {
+        let drv = d.drivers[i]
+        let vars = drv.vars.clone()
+        while ti < d.twists.len() && d.twists[ti].channel < i {
+            ti += 1u64
+        }
+        while ti < d.twists.len() && d.twists[ti].channel == i {
+            let t = d.twists[ti]
+            let names = ba_anim.pose.PosePlan.names(plan)
+            if names.lookup(t.bone) is .Some(bone_idx) {
+                let allowed = if t.constrained_space {
+                    ba_anim.pose.PosePlan.unconstrained(plan, bone_idx)
+                } else {
+                    true
+                }
+                if allowed && bone_idx < channels.len() && t.variable < vars.len() && t.axis < 3u64 {
+                    let transform = channels[bone_idx]
+                    let matrix_res = try ba_anim.armature.Transform.matrix(transform)
+                    let .Ok(matrix) = matrix_res else {
+                        fail ba_anim.err("invalid twist bone matrix")
+                    }
+                    let mode = 8i32 + t.axis.to_i32()
+                    let angles_res = try ba_anim.constraints.driver_rotation_channels(
+                        matrix,
+                        transform.rotation_mode,
+                        mode
+                    )
+                    let .Ok(angles) = angles_res else {
+                        fail ba_anim.err("invalid twist rotation mode")
+                    }
+                    vars[t.variable] = angles[t.axis].to_f64()
+                }
+            }
+            ti += 1u64
+        }
+        dr_store_driver(drv, frame, vars.view_of(), mut rng, mut values)?
+        i += 1u64
+    }
+}
+
+priv fn dr_driver_evaluate(
+    drv: DrDriver,
+    frame: f32,
+    vars: [f64],
+    mut rng: u64
+) -> f32 {
+    match drv.kind {
+        .Python => {
+            if drv.expr is .Some(expr) {
+                return expr.eval_f32_frame_rng(
+                    frame.to_f64(),
+                    vars,
+                    drv.self_vals.view_of(),
+                    mut rng
+                )
+            }
+            return 0.0f32
+        }
+        .Average => return dr_mode_sum(vars, true)
+        .Sum => return dr_mode_sum(vars, false)
+        .Min => return dr_mode_min_max(vars, false)
+        .Max => return dr_mode_min_max(vars, true)
+        .Stored(value) => return value
+    }
+}
+
+priv fn dr_f32_partial_cmp(a: f32, b: f32) -> Option<Ordering> {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) { return .None }
+    if a < b { return .Some(.Less) }
+    if a > b { return .Some(.Greater) }
+    return .Some(.Equal)
+}
+
+priv fn dr_mode_sum(vars: [f64], average: bool) -> f32 {
+    if vars.len() == 1u64 {
+        return vars[0].to_f32()
+    }
+    let value = 0.0f32
+    let total = 0u32
+    for item in vars {
+        value = value + item.to_f32()
+        total = total.saturating_add(1u32)
+    }
+    if average {
+        if total == 0u32 { return 0.0f32 }
+        return value / total.to_f32()
+    }
+    return value
+}
+
+priv fn dr_mode_min_max(vars: [f64], maximum: bool) -> f32 {
+    if vars.len() == 0u64 { return 0.0f32 }
+    let value = vars[0].to_f32()
+    let i = 1u64
+    while i < vars.len() {
+        let temp = vars[i].to_f32()
+        if maximum {
+            let cmp = dr_f32_partial_cmp(temp, value)
+            if cmp != .Some(.Less) { value = temp }
+        } else {
+            let cmp = dr_f32_partial_cmp(value, temp)
+            if cmp != .Some(.Less) { value = temp }
+        }
+        i += 1u64
+    }
+    return value
+}
+
+priv fn dr_i64_to_i32_opt(x: i64) -> Option<i32> {
+    if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() { return .None }
+    return .Some(x.to_i32())
+}
+
+priv fn dr_i64_to_u64_opt(x: i64) -> Option<u64> {
+    if x < 0i64 { return .None }
+    return .Some(x.to_u64())
+}
+
+priv fn dr_strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if std.text.starts_with(s, prefix) {
+        return .Some(s[prefix.len()..].clone())
+    }
+    return .None
+}
+
+priv fn dr_field_string(value: ba_anim.blend.Value, fields: [str]) -> str {
+    for field in fields {
+        if value.field(field) is .Some(_) {
+            return value.string(field).clone()
+        }
+    }
+    return ""
+}
+
+priv fn dr_list_first(
+    owner: ba_anim.blend.Value,
+    list: str
+) -> Option<ba_anim.blend.Value> from { owner } {
+    let first = "${list}.first"
+    if owner.field(first) is .Some(_) {
+        let old = owner.ptr(first)
+        if old == 0u64 { return .None }
+        let target = match owner.get(old) {
+            .Some(t) => t,
+            .None => { return .None }
+        }
+        return .Some(target)
+    }
+    let first_alt = "${list}.first_"
+    if owner.field(first_alt) is .Some(_) {
+        let old2 = owner.ptr(first_alt)
+        if old2 != 0u64 {
+            let target = match owner.get(old2) {
+                .Some(t) => t,
+                .None => { return .None }
+            }
+            return .Some(target)
+        }
+    }
+    return .None
+}
+
+priv fn dr_has_list_field(owner: ba_anim.blend.Value, list: str) -> bool {
+    let first = "${list}.first"
+    if owner.field(first) is .Some(_) { return true }
+    let first_alt = "${list}.first_"
+    return owner.field(first_alt) is .Some(_)
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct dr_ValueKey {
+    priv old: u64
+    priv offset: u64
+}
+
+priv fn dr_list_values(
+    owner: ba_anim.blend.Value,
+    list: str
+) -> Vec<ba_anim.blend.Value> from { owner } fails { ba_anim.AnimError } {
+    let out = Vec.new<ba_anim.blend.Value>()
+    let seen = Set.new<dr_ValueKey>()
+    let current = dr_list_first(owner, list)
+    while current is .Some(item) {
+        let key = dr_ValueKey { old: item.old, offset: item.offset }
+        if !seen.insert(key) {
+            fail ba_anim.err("cyclic list in ${list}")
+        }
+        let next_opt: Option<ba_anim.blend.Value> = .None
+        if item.ptr("next") != 0u64 {
+            let next_old = item.ptr("next")
+            let link = owner.get(next_old)
+            let .Some(next_item) = link else {
+                fail ba_anim.err("invalid list link")
+            }
+            next_opt = .Some(next_item)
+        }
+        out.push(item)
+        current = next_opt
+    }
+    return out
+}
+
+priv fn dr_read_u32_endian(
+    bytes: [u8],
+    off: u64,
+    endian: ba_anim.blend.Endian
+) -> Option<u32> {
+    if off > bytes.len() || bytes.len() - off < 4u64 { return .None }
+    let raw: [u8; 4] = [
+        bytes[off],
+        bytes[off + 1u64],
+        bytes[off + 2u64],
+        bytes[off + 3u64]
+    ]
+    return .Some(endian.u32(raw))
+}
+
+priv fn dr_read_u64_endian(
+    bytes: [u8],
+    off: u64,
+    endian: ba_anim.blend.Endian
+) -> Option<u64> {
+    if off > bytes.len() || bytes.len() - off < 8u64 { return .None }
+    let raw: [u8; 8] = [
+        bytes[off],
+        bytes[off + 1u64],
+        bytes[off + 2u64],
+        bytes[off + 3u64],
+        bytes[off + 4u64],
+        bytes[off + 5u64],
+        bytes[off + 6u64],
+        bytes[off + 7u64]
+    ]
+    return .Some(endian.u64(raw))
+}
+
+priv fn dr_pointer_at(
+    bytes: [u8],
+    index: u64,
+    pointer_size: u64,
+    endian: ba_anim.blend.Endian
+) -> Option<u64> {
+    if pointer_size != 0u64 && index > std.u64.MAX / pointer_size { return .None }
+    let start = index * pointer_size
+    if pointer_size == 4u64 {
+        let raw = dr_read_u32_endian(bytes, start, endian)
+        let .Some(v) = raw else { return .None }
+        return .Some(v.to_u64())
+    }
+    return dr_read_u64_endian(bytes, start, endian)
+}
+
+priv fn dr_prop_type(prop: ba_anim.blend.Value) -> i32 {
+    return dr_i64_to_i32_opt(prop.int("type")).unwrap_or(-1i32)
+}
+
+priv fn dr_scalar_double(prop: ba_anim.blend.Value) -> Option<f64> {
+    let data_opt = prop.field("data")
+    let .Some(data) = data_opt else { return .None }
+    let val_opt = data.field("val")
+    let .Some(val) = val_opt else { return .None }
+    if val.offset < data.offset { return .None }
+    let offset = val.offset - data.offset
+    let bytes = data.bytes()
+    let raw_opt = dr_read_u64_endian(bytes, offset, prop.header().endian)
+    let .Some(raw) = raw_opt else { return .None }
+    return .Some(std.f64.from_bits(raw))
+}
+
+priv fn dr_property_number(prop: ba_anim.blend.Value) -> Option<f64> {
+    if !prop.ty_eq("IDProperty") { return .None }
+    let ty = dr_prop_type(prop)
+    if ty == DR_IDP_INT {
+        return .Some(prop.int("data.val").to_i32().to_f32().to_f64())
+    }
+    if ty == DR_IDP_FLOAT {
+        return .Some(prop.float("data.val").to_f64())
+    }
+    if ty == DR_IDP_DOUBLE {
+        let d_opt = dr_scalar_double(prop)
+        let .Some(value) = d_opt else { return .None }
+        return .Some(value.to_f32().to_f64())
+    }
+    if ty == DR_IDP_BOOLEAN {
+        if prop.int("data.val") != 0i64 { return .Some(1.0f64) }
+        return .Some(0.0f64)
+    }
+    return .None
+}
+
+priv fn dr_array_len(prop: ba_anim.blend.Value) -> Option<u64> {
+    let len = prop.int("len")
+    if len < 0i64 { return .None }
+    return .Some(len.to_u64())
+}
+
+priv fn dr_scalar_array_element(
+    prop: ba_anim.blend.Value,
+    index: u64
+) -> Option<Option<f64>> {
+    let len_opt = dr_array_len(prop)
+    let .Some(len) = len_opt else { return .None }
+    if index >= len { return .None }
+    let subtype = dr_i64_to_i32_opt(prop.int("subtype")).unwrap_or(-1i32)
+    let element_size: u64 = if subtype == DR_IDP_INT || subtype == DR_IDP_FLOAT {
+        4u64
+    } else if subtype == DR_IDP_DOUBLE {
+        8u64
+    } else if subtype == DR_IDP_BOOLEAN {
+        1u64
+    } else {
+        return .Some(.None)
+    }
+    let data_opt = prop.data_bytes("data.pointer")
+    let .Some(data) = data_opt else { return .None }
+    if index > std.u64.MAX / element_size { return .None }
+    let start = index * element_size
+    if start > data.len() || data.len() - start < element_size { return .None }
+    let endian = prop.header().endian
+    let value: f64 = 0.0f64
+    if subtype == DR_IDP_INT {
+        let raw_opt = dr_read_u32_endian(data, start, endian)
+        let .Some(raw) = raw_opt else { return .None }
+        value = raw.to_i32().to_f32().to_f64()
+    } else if subtype == DR_IDP_FLOAT {
+        let raw_opt = dr_read_u32_endian(data, start, endian)
+        let .Some(raw) = raw_opt else { return .None }
+        value = std.f32.from_bits(raw).to_f64()
+    } else if subtype == DR_IDP_DOUBLE {
+        let raw_opt = dr_read_u64_endian(data, start, endian)
+        let .Some(raw) = raw_opt else { return .None }
+        value = std.f64.from_bits(raw).to_f32().to_f64()
+    } else if subtype == DR_IDP_BOOLEAN {
+        if data[start] != 0u8 {
+            value = 1.0f64
+        } else {
+            value = 0.0f64
+        }
+    } else {
+        return .Some(.None)
+    }
+    return .Some(.Some(value))
+}
+
+priv fn dr_id_array_group_item(
+    prop: ba_anim.blend.Value,
+    index: u64
+) -> Option<Option<ba_anim.blend.Value>> {
+    let len_opt = dr_array_len(prop)
+    let .Some(len) = len_opt else { return .None }
+    if index >= len { return .None }
+    let data_opt = prop.data_bytes("data.pointer")
+    let .Some(bytes) = data_opt else { return .None }
+    let header = prop.header()
+    let old_opt = dr_pointer_at(bytes, index, header.pointer_size, header.endian)
+    let .Some(old) = old_opt else { return .None }
+    if old == 0u64 { return .Some(.None) }
+    let child_opt = prop.get(old)
+    let .Some(child) = child_opt else { return .None }
+    if !child.ty_eq("IDProperty") { return .None }
+    return .Some(.Some(child))
+}
+
+priv fn dr_idparray_item(
+    prop: ba_anim.blend.Value,
+    index: u64
+) -> Option<Option<ba_anim.blend.Value>> {
+    let len_opt = dr_array_len(prop)
+    let .Some(len) = len_opt else { return .None }
+    if index >= len { return .None }
+    let items = prop.array("data.pointer")
+    if index >= items.len() { return .None }
+    let child = items[index]
+    if !child.ty_eq("IDProperty") { return .None }
+    return .Some(.Some(child))
+}
+
+priv fn dr_packed_group_child(
+    group: ba_anim.blend.Value,
+    name: str
+) -> Option<ba_anim.blend.Value> from { group } {
+    let declared = group.int("len")
+    if declared > 0i64 {
+        if group.ptr("data.pointer") != 0u64 {
+            let data_opt = group.data_bytes("data.pointer")
+            if data_opt is .Some(bytes) {
+                let pointer_size = group.header().pointer_size
+                if pointer_size != 0u64 {
+                    let available = bytes.len() / pointer_size
+                    let requested = declared.to_u64()
+                    let count = if requested < available { requested } else { available }
+                    let index = 0u64
+                    while index < count {
+                        let old_opt = dr_pointer_at(bytes, index, pointer_size, group.header().endian)
+                        let .Some(old) = old_opt else { break }
+                        if old != 0u64 {
+                            let child_opt = group.get(old)
+                            if child_opt is .Some(child) {
+                                if child.ty_eq("IDProperty") && child.string("name") == name {
+                                    return .Some(child)
+                                }
+                            }
+                        }
+                        index += 1u64
+                    }
+                }
+            }
+        }
+    }
+    let limit = if declared > 0i64 { declared.to_u64() } else { std.u64.MAX }
+    let children = group.array("data.pointer")
+    let i = 0u64
+    while i < children.len() && i < limit {
+        let child = children[i]
+        if child.ty_eq("IDProperty") && child.string("name") == name {
+            return .Some(child)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn dr_find_group_child(
+    group: ba_anim.blend.Value,
+    name: str
+) -> Option<ba_anim.blend.Value> from { group } {
+    if !group.ty_eq("IDProperty") || dr_prop_type(group) != DR_IDP_GROUP {
+        return .None
+    }
+    if dr_has_list_field(group, "data.group") {
+        let first_opt = dr_list_first(group, "data.group")
+        if first_opt is .Some(first) {
+            let seen = Set.new<dr_ValueKey>()
+            let current = first
+            while true {
+                let key = dr_ValueKey { old: current.old, offset: current.offset }
+                if !seen.insert(key) { return .None }
+                if current.ty_eq("IDProperty") && current.string("name") == name {
+                    return .Some(current)
+                }
+                if current.ptr("next") == 0u64 { break }
+                let next_old = current.ptr("next")
+                let next_opt = group.get(next_old)
+                let .Some(next) = next_opt else { break }
+                current = next
+            }
+            return .None
+        }
+        if group.int("len") <= 0i64 { return .None }
+    }
+    return dr_packed_group_child(group, name)
+}
+
+@derive(Eq, Show)
+priv enum dr_PathSegment {
+    Key(str)
+    Index(i64)
+    Member(str)
+}
+
+priv fn dr_unescape_key_span(s: str, start: u64, end: u64) -> str {
+    let out = Vec.new<u8>()
+    let index = start
+    while index < end {
+        let byte = s.byte(index)
+        if byte == 92u8 && index + 1u64 < end {
+            let next = s.byte(index + 1u64)
+            let mapped: Option<u8> = .None
+            if next == 34u8 { mapped = .Some(34u8) }
+            else if next == 92u8 { mapped = .Some(92u8) }
+            else if next == 116u8 { mapped = .Some(9u8) }
+            else if next == 110u8 { mapped = .Some(10u8) }
+            else if next == 114u8 { mapped = .Some(13u8) }
+            else if next == 97u8 { mapped = .Some(7u8) }
+            else if next == 98u8 { mapped = .Some(8u8) }
+            else if next == 102u8 { mapped = .Some(12u8) }
+            else { mapped = .None }
+            if mapped is .Some(value) {
+                out.push(value)
+                index += 2u64
+                continue
+            }
+        }
+        out.push(byte)
+        index += 1u64
+    }
+    return std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+priv fn dr_parse_atoi_i64(text: str) -> i64 {
+    let bytes_len = text.len()
+    let index = 0u64
+    while index < bytes_len {
+        let b = text.byte(index)
+        if !(b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8) {
+            break
+        }
+        index += 1u64
+    }
+    let negative = false
+    if index < bytes_len {
+        let b = text.byte(index)
+        if b == 43u8 || b == 45u8 {
+            negative = b == 45u8
+            index += 1u64
+        }
+    }
+    let value = 0i64
+    while index < bytes_len {
+        let b = text.byte(index)
+        if !(b >= 48u8 && b <= 57u8) { break }
+        let digit = (b - 48u8).to_i64()
+        value = value.saturating_mul(10i64).saturating_add(digit)
+        index += 1u64
+    }
+    if negative {
+        if value == std.i64.MIN { return std.i64.MAX }
+        return -value
+    }
+    return value
+}
+
+priv fn dr_parse_rna_path(path: str) -> Option<Vec<dr_PathSegment>> {
+    let len = path.len()
+    if len == 0u64 { return .None }
+    let pos = 0u64
+    let out = Vec.new<dr_PathSegment>()
+    while pos < len {
+        let b = path.byte(pos)
+        if b == 91u8 {
+            pos += 1u64
+            if pos >= len { return .None }
+            let qb = path.byte(pos)
+            if qb == 34u8 || qb == 39u8 {
+                let quote = qb
+                pos += 1u64
+                let start = pos
+                let escaped = false
+                let end_opt: Option<u64> = .None
+                while pos < len {
+                    let byte = path.byte(pos)
+                    if escaped {
+                        escaped = false
+                        pos += 1u64
+                    } else if byte == 92u8 {
+                        escaped = true
+                        pos += 1u64
+                    } else if byte == quote {
+                        end_opt = .Some(pos)
+                        pos += 1u64
+                        break
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                let .Some(end) = end_opt else { return .None }
+                if pos >= len || path.byte(pos) != 93u8 { return .None }
+                pos += 1u64
+                let key = dr_unescape_key_span(path, start, end)
+                out.push(dr_PathSegment.Key(key))
+            } else {
+                let start = pos
+                while pos < len && path.byte(pos) != 93u8 { pos += 1u64 }
+                if pos >= len || pos == start { return .None }
+                let text = path[start..pos].clone()
+                pos += 1u64
+                let index = dr_parse_atoi_i64(text)
+                if index == 0i64 && text != "0" { return .None }
+                out.push(dr_PathSegment.Index(index))
+            }
+            if pos < len && path.byte(pos) == 46u8 { pos += 1u64 }
+        } else {
+            let start = pos
+            while pos < len && path.byte(pos) != 46u8 && path.byte(pos) != 91u8 {
+                pos += 1u64
+            }
+            if pos == start { return .None }
+            let text = path[start..pos].clone()
+            out.push(dr_PathSegment.Member(text))
+            if pos < len && path.byte(pos) == 46u8 { pos += 1u64 }
+        }
+    }
+    if out.len() == 0u64 { return .None }
+    return .Some(out)
+}
+
+@derive(Copy, Eq, Show)
+priv enum dr_PropValue {
+    Number(f64)
+    NonNumeric
+}
+
+priv fn dr_member_index(name: str, len: u64) -> Option<u64> {
+    if name.len() != 1u64 { return .None }
+    let b = name.byte(0u64)
+    let index: u64 = 0u64
+    if b == 120u8 || b == 114u8 { index = 0u64 }
+    else if b == 121u8 || b == 103u8 { index = 1u64 }
+    else if b == 122u8 || b == 98u8 { index = 2u64 }
+    else if b == 119u8 || b == 97u8 { index = 3u64 }
+    else { return .None }
+    if index < len { return .Some(index) }
+    return .None
+}
+
+priv fn dr_seg_member(seg: dr_PathSegment, name: str) -> bool {
+    match seg {
+        .Member(m) => m == name
+        _ => false
+    }
+}
+
+priv fn dr_seg_key(seg: dr_PathSegment) -> Option<str> {
+    match seg {
+        .Key(k) => .Some(k.clone())
+        _ => .None
+    }
+}
+
+priv fn dr_pose_bone_property(
+    segments: [dr_PathSegment]
+) -> Option<(str, str)> {
+    if segments.len() < 4u64 { return .None }
+    if !dr_seg_member(segments[0u64].clone(), "pose") { return .None }
+    if !dr_seg_member(segments[1u64].clone(), "bones") { return .None }
+    let bone_opt = dr_seg_key(segments[2u64].clone())
+    let .Some(bone) = bone_opt else { return .None }
+    let key_opt = dr_seg_key(segments[3u64].clone())
+    let .Some(key) = key_opt else { return .None }
+    return .Some((bone, key))
+}
+
+priv fn dr_resolve_array_member(
+    prop: ba_anim.blend.Value,
+    index: u64
+) -> Option<dr_PropValue> {
+    let kind = dr_prop_type(prop)
+    if kind == DR_IDP_IDPARRAY {
+        let child_opt = dr_idparray_item(prop, index)?
+        let .Some(child) = child_opt else { return .None }
+        let ct = dr_prop_type(child)
+        if ct == DR_IDP_ARRAY || ct == DR_IDP_IDPARRAY { return .None }
+        let num_opt = dr_property_number(child)
+        if num_opt is .Some(v) { return .Some(dr_PropValue.Number(v)) }
+        return .Some(dr_PropValue.NonNumeric)
+    }
+    let subtype = dr_i64_to_i32_opt(prop.int("subtype")).unwrap_or(-1i32)
+    if subtype == DR_IDP_GROUP {
+        let child_opt = dr_id_array_group_item(prop, index)?
+        let .Some(child) = child_opt else { return .None }
+        let ct = dr_prop_type(child)
+        if ct == DR_IDP_ARRAY || ct == DR_IDP_IDPARRAY { return .None }
+        let num_opt = dr_property_number(child)
+        if num_opt is .Some(v) { return .Some(dr_PropValue.Number(v)) }
+        return .Some(dr_PropValue.NonNumeric)
+    }
+    let elem_opt = dr_scalar_array_element(prop, index)?
+    match elem_opt {
+        .Some(value) => return .Some(dr_PropValue.Number(value)),
+        .None => return .Some(dr_PropValue.NonNumeric)
+    }
+}
+
+@derive(Eq, Hash, Show)
+priv struct dr_Property {
+    priv bone: str
+    priv key: str
+}
+
+priv struct dr_ActionCurves {
+    priv animated: Map<dr_Property, Vec<str>>
+    priv unsupported: Set<dr_Property>
+}
+
+priv struct dr_PoseProperties {
+    priv groups: Map<str, u64>
+    priv actions: Vec<u64>
+    priv guarded: Set<dr_Property>
+    priv unsupported: Set<dr_Property>
+}
+
+priv struct dr_Budget {
+    priv poses: Map<u64, Option<dr_PoseProperties>>
+    priv actions: Map<u64, dr_ActionCurves>
+}
+
+priv fn dr_budget_new() -> dr_Budget {
+    return dr_Budget {
+        poses: Map.new<u64, Option<dr_PoseProperties>>(),
+        actions: Map.new<u64, dr_ActionCurves>()
+    }
+}
+
+priv fn dr_action_curves_new() -> dr_ActionCurves {
+    return dr_ActionCurves {
+        animated: Map.new<dr_Property, Vec<str>>(),
+        unsupported: Set.new<dr_Property>()
+    }
+}
+
+priv fn dr_pose_properties_new() -> dr_PoseProperties {
+    return dr_PoseProperties {
+        groups: Map.new<str, u64>(),
+        actions: Vec.new<u64>(),
+        guarded: Set.new<dr_Property>(),
+        unsupported: Set.new<dr_Property>()
+    }
+}
+
+priv fn dr_sorted_insert_unique(mut items: Vec<str>, value: str) {
+    let pos = items.len()
+    let lo = 0u64
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = items[mid]
+        let cmp = ba_anim.str_cmp(cur, value)
+        if cmp == .Equal { return }
+        if cmp == .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    pos = lo
+    items.insert(pos, value.clone()) ?? ()
+}
+
+priv fn dr_written_property(path: str) -> Option<(dr_Property, bool)> {
+    let segs_opt = dr_parse_rna_path(path)
+    let .Some(segs) = segs_opt else { return .None }
+    let pair_opt = dr_pose_bone_property(segs.view_of())
+    let .Some(pair) = pair_opt else { return .None }
+    return .Some((
+        dr_Property { bone: pair.0, key: pair.1 },
+        segs.len() == 4u64
+    ))
+}
+
+priv fn dr_resolve_custom_property(
+    id: ba_anim.blend.Value,
+    path: str,
+    mut budget: dr_Budget
+) -> Option<dr_PropValue> {
+    let segs_opt = dr_parse_rna_path(path)
+    let .Some(segments) = segs_opt else { return .None }
+    let root = id
+    let skip = 0u64
+    let pose_pair = dr_pose_bone_property(segments.view_of())
+    if pose_pair is .Some(pair) {
+        let budget_key = id.old
+        let props_opt = budget.poses.get_cloned(budget_key)
+        let .Some(opt_props) = props_opt else { return .None }
+        let .Some(properties) = opt_props else { return .None }
+        let group_opt = properties.groups.lookup_str(pair.0)
+        let .Some(group_old) = group_opt else { return .None }
+        let root_opt = id.file.get(group_old)
+        let .Some(root_val) = root_opt else { return .None }
+        root = root_val
+        skip = 3u64
+    } else {
+        if segments.len() < 1u64 { return .None }
+        let seg0 = segments[0u64].clone()
+        match seg0 {
+            .Key(_) => {
+                let opt1 = id.follow("id.properties")
+                if opt1 is .Some(root_val) {
+                    root = root_val
+                } else {
+                    let opt2 = id.follow("properties")
+                    let .Some(root_val2) = opt2 else { return .None }
+                    root = root_val2
+                }
+                skip = 0u64
+            }
+            _ => return .None
+        }
+    }
+    if skip >= segments.len() { return .None }
+    let first_opt = dr_seg_key(segments[skip].clone())
+    let .Some(first) = first_opt else { return .None }
+    if dr_prop_type(root) != DR_IDP_GROUP { return .None }
+    let child_opt = dr_find_group_child(root, first)
+    let .Some(child0) = child_opt else { return .None }
+    return dr_custom_walk(child0, segments.view_of(), skip + 1u64)
+}
+
+priv fn dr_custom_walk(
+    prop: ba_anim.blend.Value,
+    segs: [dr_PathSegment],
+    position: u64
+) -> Option<dr_PropValue> {
+    if position >= segs.len() {
+        let ptype = dr_prop_type(prop)
+        if ptype == DR_IDP_ARRAY || ptype == DR_IDP_IDPARRAY { return .None }
+        let num_opt = dr_property_number(prop)
+        if num_opt is .Some(v) { return .Some(dr_PropValue.Number(v)) }
+        return .Some(dr_PropValue.NonNumeric)
+    }
+    let segment = segs[position].clone()
+    let next_pos = position + 1u64
+    match segment {
+        .Key(key) => {
+            if dr_prop_type(prop) != DR_IDP_GROUP { return .None }
+            let child_opt = dr_find_group_child(prop, key)
+            let .Some(child) = child_opt else { return .None }
+            return dr_custom_walk(child, segs, next_pos)
+        }
+        .Member(name) => {
+            let kind = dr_prop_type(prop)
+            if kind == DR_IDP_GROUP {
+                let child_opt = dr_find_group_child(prop, name)
+                let .Some(child) = child_opt else { return .None }
+                return dr_custom_walk(child, segs, next_pos)
+            }
+            if kind == DR_IDP_ARRAY || kind == DR_IDP_IDPARRAY {
+                let len_opt = dr_array_len(prop)
+                let .Some(len) = len_opt else { return .None }
+                let index_opt = dr_member_index(name, len)
+                let .Some(index) = index_opt else { return .None }
+                if next_pos != segs.len() { return .None }
+                return dr_resolve_array_member(prop, index)
+            }
+            return .None
+        }
+        .Index(raw) => {
+            let idx_opt = dr_i64_to_u64_opt(raw)
+            let .Some(index) = idx_opt else { return .None }
+            let kind = dr_prop_type(prop)
+            if kind == DR_IDP_ARRAY {
+                let subtype = dr_i64_to_i32_opt(prop.int("subtype")).unwrap_or(-1i32)
+                if subtype == DR_IDP_GROUP {
+                    let child_opt = dr_id_array_group_item(prop, index)
+                    let .Some(opt_child) = child_opt else { return .None }
+                    let .Some(child) = opt_child else { return .None }
+                    return dr_custom_walk(child, segs, next_pos)
+                }
+                if next_pos != segs.len() { return .None }
+                let elem_opt = dr_scalar_array_element(prop, index)
+                let outer = match elem_opt {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                if outer is .Some(value) {
+                    return .Some(dr_PropValue.Number(value))
+                }
+                return .Some(dr_PropValue.NonNumeric)
+            }
+            if kind == DR_IDP_IDPARRAY {
+                let child_opt = dr_idparray_item(prop, index)
+                let .Some(opt_child) = child_opt else { return .None }
+                let .Some(child) = opt_child else { return .None }
+                return dr_custom_walk(child, segs, next_pos)
+            }
+            return .None
+        }
+    }
+}
+
+priv fn dr_read_pose_properties(
+    mut budget: dr_Budget,
+    id: ba_anim.blend.Value
+) -> Option<dr_PoseProperties> fails { ba_anim.AnimError } {
+    let pose_opt = id.follow("pose")
+    let .Some(pose) = pose_opt else { return .None }
+    let properties = dr_pose_properties_new()
+    let channels = dr_list_values(pose, "chanbase")?
+    for channel in channels {
+        let name = channel.string("name").clone()
+        if !properties.groups.contains_str(name) {
+            properties.groups.insert(name, channel.ptr("prop"))
+        }
+    }
+    let adt_opt = id.follow("adt")
+    let .Some(adt) = adt_opt else { return .Some(properties) }
+    let drivers = dr_list_values(adt, "drivers")?
+    for curve in drivers {
+        let path = dr_field_string(curve, ["rna_path", "rna_path_ptr"])
+        let written_opt = dr_written_property(path)
+        if written_opt is .Some(pair) {
+            let _ = properties.unsupported.insert(pair.0)
+        }
+    }
+    let data_opt = ba_anim.blend.rig_anim_data(adt)
+    let .Some(data) = data_opt else {
+        fail ba_anim.err("invalid animation data")
+    }
+    let action_olds = Vec.new<u64>()
+    if data.action != 0u64 { action_olds.push(data.action) }
+    let tmpact = adt.ptr("tmpact")
+    if tmpact != 0u64 { action_olds.push(tmpact) }
+    for track in data.tracks {
+        for strip in track.strips {
+            if strip.action != 0u64 { action_olds.push(strip.action) }
+        }
+    }
+    let seen = Set.new<u64>()
+    for old_ptr in action_olds {
+        if old_ptr == 0u64 { continue }
+        let source_opt = id.file.get(old_ptr)
+        let .Some(source) = source_opt else {
+            fail ba_anim.err("missing action of a driver target")
+        }
+        if !seen.insert(source.old) { continue }
+        properties.actions.push(source.old)
+        if !budget.actions.contains(source.old) {
+            let action_opt = ba_anim.blend.rig_action(source)
+            let .Some(action) = action_opt else {
+                fail ba_anim.err("unreadable action of a driver target")
+            }
+            let curves = dr_action_curves_new()
+            let fcurves = action.all_fcurves()
+            for curve in fcurves {
+                let path = curve.rna_path
+                let written_opt = dr_written_property(path)
+                if written_opt is .Some(pair) {
+                    if pair.1 && curve.array_index == 0i32 {
+                        let prop = pair.0
+                        let old_paths_opt = curves.animated.get_cloned(prop.clone())
+                        let paths = match old_paths_opt {
+                            .Some(v) => v,
+                            .None => Vec.new<str>()
+                        }
+                        dr_sorted_insert_unique(mut paths, path)
+                        curves.animated.insert(prop, paths)
+                    } else {
+                        let _ = curves.unsupported.insert(pair.0)
+                    }
+                }
+            }
+            budget.actions.insert(source.old, curves)
+        }
+    }
+    return .Some(properties)
+}
+
+priv fn dr_budget_ensure_pose(
+    mut budget: dr_Budget,
+    id: ba_anim.blend.Value
+) -> Option<dr_PoseProperties> fails { ba_anim.AnimError } {
+    if !budget.poses.contains(id.old) {
+        let res = dr_read_pose_properties(mut budget, id)?
+        budget.poses.insert(id.old, res.clone())
+        return res
+    }
+    let existing = budget.poses.get_cloned(id.old)
+    let .Some(opt_props) = existing else { return .None }
+    return opt_props
+}
+
+priv fn dr_budget_animation_unsupported(
+    budget: dr_Budget,
+    target_old: u64,
+    property: dr_Property
+) -> bool {
+    let pose_opt = budget.poses.get_cloned(target_old)
+    let .Some(opt_props) = pose_opt else { return false }
+    let .Some(properties) = opt_props else { return false }
+    if properties.unsupported.contains(property) { return true }
+    for action_old in properties.actions {
+        let curves_opt = budget.actions.get_cloned(action_old)
+        if curves_opt is .Some(curves) {
+            if curves.unsupported.contains(property) { return true }
+        }
+    }
+    return false
+}
+
+priv fn dr_budget_animation_paths(
+    budget: dr_Budget,
+    target_old: u64,
+    property: dr_Property
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let pose_opt = budget.poses.get_cloned(target_old)
+    let .Some(opt_props) = pose_opt else { return out }
+    let .Some(properties) = opt_props else { return out }
+    for action_old in properties.actions {
+        let curves_opt = budget.actions.get_cloned(action_old)
+        if curves_opt is .Some(curves) {
+            let list_opt = curves.animated.get_view(property)
+            if list_opt is .Some(paths) {
+                for path in paths {
+                    dr_sorted_insert_unique(mut out, path.clone())
+                }
+            }
+        }
+    }
+    return out
+}
+
+priv fn dr_budget_guard_property(
+    mut budget: dr_Budget,
+    id_old: u64,
+    property: dr_Property,
+    animates: bool
+) -> Option<bool> {
+    let existing = budget.poses.get_cloned(id_old)
+    let .Some(opt_props) = existing else { return .None }
+    let .Some(properties) = opt_props else { return .None }
+    if animates {
+        if properties.guarded.contains(property.clone()) { return .Some(false) }
+        let _ = properties.guarded.insert(property.clone())
+        budget.poses.insert(id_old, .Some(properties))
+        return .Some(true)
+    }
+    return .Some(false)
+}
+
+priv fn dr_channel_comp(
+    v: ba_anim.blend.Value,
+    field: str,
+    idx: u64,
+    prefix: str
+) -> Option<(f64, Option<(str, i32)>)> {
+    let val: f32 = 0.0f32
+    if field == "location" {
+        let arr = v.floats3("loc")
+        if idx >= 3u64 { return .None }
+        val = arr[idx]
+    } else if field == "rotation_euler" {
+        let name = if prefix.len() == 0u64 { "rot" } else { "eul" }
+        let arr = v.floats3(name)
+        if idx >= 3u64 { return .None }
+        val = arr[idx]
+    } else if field == "rotation_quaternion" {
+        let arr = v.floats4("quat")
+        if idx >= 4u64 { return .None }
+        val = arr[idx]
+    } else if field == "rotation_axis_angle" {
+        let ax = v.floats3("rotAxis")
+        let arr: [f32; 4] = [v.float("rotAngle"), ax[0], ax[1], ax[2]]
+        if idx >= 4u64 { return .None }
+        val = arr[idx]
+    } else if field == "scale" {
+        let arr = v.floats3("size")
+        if idx >= 3u64 { return .None }
+        val = arr[idx]
+    } else {
+        return .None
+    }
+    let key_path = if prefix.len() == 0u64 {
+        field.clone()
+    } else {
+        "${prefix}.${field}"
+    }
+    return .Some((val.to_f64(), .Some((key_path, idx.to_i32()))))
+}
+
+priv fn dr_resolve_builtin_rna(
+    id: ba_anim.blend.Value,
+    path: str
+) -> Option<(f64, Option<(str, i32)>)> {
+    let segs_opt = dr_parse_rna_path(path)
+    let .Some(segments) = segs_opt else { return .None }
+    let len = segments.len()
+    if len == 2u64 && id.ty_eq("Object") {
+        let field_opt: Option<str> = match segments[0u64].clone() {
+            .Member(m) => .Some(m),
+            _ => .None
+        }
+        let .Some(field) = field_opt else { return .None }
+        let max = if std.text.starts_with(field, "rotation_q") || std.text.starts_with(field, "rotation_a") {
+            4u64
+        } else {
+            3u64
+        }
+        let idx_opt: Option<u64> = match segments[1u64].clone() {
+            .Index(i) => if i >= 0i64 && i.to_u64() < max { .Some(i.to_u64()) } else { .None },
+            .Member(m) => dr_member_index(m, max),
+            _ => .None
+        }
+        let .Some(idx) = idx_opt else { return .None }
+        return dr_channel_comp(id, field, idx, "")
+    }
+    if len == 5u64 {
+        let m0 = dr_seg_member(segments[0u64].clone(), "pose")
+        let m1 = dr_seg_member(segments[1u64].clone(), "bones")
+        let bone_opt = dr_seg_key(segments[2u64].clone())
+        let field_opt: Option<str> = match segments[3u64].clone() {
+            .Member(m) => .Some(m),
+            _ => .None
+        }
+        if m0 && m1 && bone_opt is .Some(bone_name) && field_opt is .Some(field) {
+            let pose_opt = id.follow("pose")
+            let .Some(pose) = pose_opt else { return .None }
+            let channels_res = try dr_list_values(pose, "chanbase")
+            let .Ok(channels) = channels_res else { return .None }
+            let chan_opt = dr_find_channel(channels.view_of(), bone_name)
+            let .Some(chan) = chan_opt else { return .None }
+            let max = if std.text.starts_with(field, "rotation_q") || std.text.starts_with(field, "rotation_a") {
+                4u64
+            } else {
+                3u64
+            }
+            let idx_opt: Option<u64> = match segments[4u64].clone() {
+                .Index(i) => if i >= 0i64 && i.to_u64() < max { .Some(i.to_u64()) } else { .None },
+                .Member(m) => dr_member_index(m, max),
+                _ => .None
+            }
+            let .Some(idx) = idx_opt else { return .None }
+            let escaped = std.text.replace(
+                std.text.replace(bone_name, "\\", "\\\\"),
+                "\"",
+                "\\\""
+            )
+            let prefix = "pose.bones[\"${escaped}\"]"
+            return dr_channel_comp(chan, field, idx, prefix)
+        }
+    }
+    return .None
+}
+
+priv fn dr_find_channel(
+    channels: [ba_anim.blend.Value],
+    name: str
+) -> Option<ba_anim.blend.Value> from { channels } {
+    for chan in channels {
+        if chan.string("name") == name {
+            return .Some(chan)
+        }
+    }
+    return .None
+}
+
+priv fn dr_parse_i32_strict(text: str) -> Option<i32> {
+    let len = text.len()
+    if len == 0u64 { return .None }
+    let pos = 0u64
+    let negative = false
+    let b0 = text.byte(0u64)
+    if b0 == 43u8 || b0 == 45u8 {
+        negative = b0 == 45u8
+        pos = 1u64
+    }
+    if pos >= len { return .None }
+    let value = 0i64
+    while pos < len {
+        let b = text.byte(pos)
+        if !(b >= 48u8 && b <= 57u8) { return .None }
+        let digit = (b - 48u8).to_i64()
+        if value > (std.i64.MAX - digit) / 10i64 { return .None }
+        value = value * 10i64 + digit
+        pos += 1u64
+    }
+    if negative { value = -value }
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() { return .None }
+    return .Some(value.to_i32())
+}
+
+priv fn dr_split_trailing_component(path: str) -> (str, Option<i32>) {
+    let rfind_res = try std.text.rfind(path, "[")
+    if rfind_res is .Ok(open_idx) && std.text.ends_with(path, "]") {
+        if open_idx + 1u64 < path.len() {
+            let inner = path[open_idx + 1u64..path.len() - 1u64].clone()
+            let parsed = dr_parse_i32_strict(inner)
+            if parsed is .Some(idx) && idx >= 0i32 {
+                return (path[0u64..open_idx].clone(), .Some(idx))
+            }
+        }
+    }
+    let rsplit_res = try std.text.rsplit_once(path, ".")
+    if rsplit_res is .Ok(pair) {
+        let base = pair.before
+        let tail = pair.after
+        let idx_opt = dr_member_index(tail, 4u64)
+        if idx_opt is .Some(idx) {
+            return (base.clone(), .Some(idx.to_i32()))
+        }
+    }
+    return (path.clone(), .None)
+}
+
+priv fn dr_resolve_node_tree_value(
+    tree_val: ba_anim.blend.Value,
+    rel_path: str,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Option<f64> {
+    let split = dr_split_trailing_component(rel_path)
+    let socket_path = split.0
+    let comp = split.1
+    let parsed_res = ba_anim.binding.parse_node_socket_default_path(socket_path)
+    let .Ok(parsed_opt) = parsed_res else { return .None }
+    let .Some(parsed) = parsed_opt else { return .None }
+    let node_name = parsed.0
+    let is_output = parsed.1
+    let selector = parsed.2
+    let tree = ba_anim.blend.NodeTree.from_value(tree_val)
+    let sampled = dr_sample_datablock_at(tree_val, frame, mut visited)
+    for e in sampled.sorted_entries() {
+        let _ = ba_anim.binding.apply_node_tree(mut tree, e.path, e.index, e.value)
+    }
+    let node_opt = dr_find_node(tree.nodes.view_of(), node_name)
+    let .Some(node) = node_opt else { return .None }
+    let sockets = if is_output { node.outputs } else { node.inputs }
+    let sock_opt: Option<ba_anim.blend.Socket> = .None
+    match selector {
+        .Index(i) => { sock_opt = sockets.get_cloned(i) }
+        .Name(name) => { sock_opt = dr_find_socket(sockets.view_of(), name) }
+    }
+    let .Some(sock) = sock_opt else { return .None }
+    let idx_opt: Option<u64> = match comp {
+        .Some(v) => if v >= 0i32 { .Some(v.to_u64()) } else { .None },
+        .None => .Some(0u64)
+    }
+    let comp_zero = match comp {
+        .Some(v) => v == 0i32,
+        .None => true
+    }
+    match sock.default {
+        .Float(v) => if comp_zero { return .Some(v.to_f64()) } else { return .None },
+        .Int(v) => if comp_zero { return .Some(v.to_f64()) } else { return .None },
+        .Menu(v) => if comp_zero { return .Some(v.to_f64()) } else { return .None },
+        .Bool(v) => if comp_zero {
+            if v { return .Some(1.0f64) }
+            return .Some(0.0f64)
+        } else {
+            return .None
+        },
+        .Color(c) => {
+            let .Some(idx) = idx_opt else { return .None }
+            if idx >= 4u64 { return .None }
+            return .Some(c[idx].to_f64())
+        },
+        .Vector(vec4) => {
+            let .Some(idx) = idx_opt else { return .None }
+            if idx >= 3u64 || idx >= 4u64 { return .None }
+            return .Some(vec4[idx].to_f64())
+        },
+        _ => return .None
+    }
+}
+
+priv fn dr_find_node(
+    nodes: [ba_anim.blend.Node],
+    name: str
+) -> Option<ba_anim.blend.Node> {
+    for node in nodes {
+        if node.name == name || node.label == name {
+            return .Some(node.clone())
+        }
+    }
+    return .None
+}
+
+priv fn dr_find_socket(
+    sockets: [ba_anim.blend.Socket],
+    name: str
+) -> Option<ba_anim.blend.Socket> {
+    for sock in sockets {
+        if sock.identifier == name {
+            return .Some(sock.clone())
+        }
+    }
+    for sock in sockets {
+        if sock.name == name {
+            return .Some(sock.clone())
+        }
+    }
+    return .None
+}
+
+priv fn dr_matrix_ok(t: ba_anim.armature.Transform) -> Option<math.Mat4> {
+    let res = try ba_anim.armature.Transform.matrix(t)
+    let .Ok(m) = res else { return .None }
+    return .Some(m)
+}
+
+priv fn dr_object_local_transform_at(
+    ob: ba_anim.blend.Value,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Option<(ba_anim.armature.Transform, math.Mat4)> {
+    let qarr = ob.floats4("quat")
+    let t = ba_anim.armature.Transform {
+        location: ba_anim.v3_from_arr(ob.floats3("loc")),
+        rotation_mode: ob.int("rotmode").to_i32(),
+        rotation_euler: ba_anim.v3_from_arr(ob.floats3("rot")),
+        rotation_quaternion: math.Quat.from_xyzw(qarr[1], qarr[2], qarr[3], qarr[0]),
+        axis: ba_anim.v3_from_arr(ob.floats3("rotAxis")),
+        angle: ob.float("rotAngle"),
+        scale: ba_anim.v3_from_arr(ob.floats3("size"))
+    }
+    let sampled = dr_sample_datablock_at(ob, frame, mut visited)
+    for e in sampled.sorted_entries() {
+        let _ = ba_anim.binding.apply_transform(mut t, e.path, e.index, e.value)
+    }
+    let dqarr = ob.floats4("dquat")
+    let delta = ba_anim.armature.Transform.default()
+    delta.rotation_mode = t.rotation_mode
+    delta.rotation_euler = ba_anim.v3_from_arr(ob.floats3("drot"))
+    delta.rotation_quaternion = math.Quat.from_xyzw(dqarr[1], dqarr[2], dqarr[3], dqarr[0])
+    delta.axis = ba_anim.v3_from_arr(ob.floats3("drotAxis"))
+    delta.angle = ob.float("drotAngle")
+    let full = t
+    full.location = math.Vec3.add(full.location, ba_anim.v3_from_arr(ob.floats3("dloc")))
+    if ob.field("dscale") is .Some(_) {
+        full.scale = math.Vec3.mul(full.scale, ba_anim.v3_from_arr(ob.floats3("dscale")))
+    }
+    let m_opt = dr_matrix_ok(full)
+    let .Some(m) = m_opt else { return .None }
+    let dm_opt = dr_matrix_ok(delta)
+    let .Some(dm) = dm_opt else { return .None }
+    let prod = math.Mat4.mul(dm, m)
+    let local = math.Mat4 {
+        x_axis: prod.x_axis,
+        y_axis: prod.y_axis,
+        z_axis: prod.z_axis,
+        w_axis: m.w_axis
+    }
+    return .Some((t, local))
+}
+
+priv fn dr_object_world_matrix_at(
+    ob: ba_anim.blend.Value,
+    frame: f32,
+    mut visited: DriverGuard,
+    mut chain: Set<u64>
+) -> Option<math.Mat4> {
+    if !chain.insert(ob.old) { return .None }
+    let tf_opt = dr_object_local_transform_at(ob, frame, mut visited)
+    let .Some(tf) = tf_opt else {
+        let _ = chain.remove(ob.old)
+        return .None
+    }
+    let local = tf.1
+    let parent_opt = ob.follow("parent")
+    let out: math.Mat4 = math.Mat4.IDENTITY
+    if parent_opt is .Some(parent) && parent.ty_eq("Object") {
+        let inv = ob.floats16("parentinv")
+        let inv_zero = true
+        for val in inv {
+            if val != 0.0f32 {
+                inv_zero = false
+                break
+            }
+        }
+        let with_inv = if !inv_zero {
+            let inv_mat = ba_anim.m4_from_cols_arr(inv)
+            math.Mat4.mul(inv_mat, local)
+        } else {
+            local
+        }
+        let parent_world_opt = dr_object_world_matrix_at(parent, frame, mut visited, mut chain)
+        let .Some(parent_world) = parent_world_opt else {
+            let _ = chain.remove(ob.old)
+            return .None
+        }
+        out = math.Mat4.mul(parent_world, with_inv)
+    } else {
+        out = local
+    }
+    let _ = chain.remove(ob.old)
+    return .Some(out)
+}
+
+
+priv fn dr_bone_local_transform_at(
+    ob: ba_anim.blend.Value,
+    bone_name: str,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Option<ba_anim.armature.Transform> {
+    let pose_opt = ob.follow("pose")
+    let .Some(pose) = pose_opt else { return .None }
+    let ch_res = try dr_list_values(pose, "chanbase")
+    let .Ok(channels) = ch_res else { return .None }
+    let chan_opt = dr_find_channel(channels.view_of(), bone_name)
+    let .Some(chan) = chan_opt else { return .None }
+    let qarr = chan.floats4("quat")
+    let t = ba_anim.armature.Transform {
+        location: ba_anim.v3_from_arr(chan.floats3("loc")),
+        rotation_mode: chan.int("rotmode").to_i32(),
+        rotation_euler: ba_anim.v3_from_arr(chan.floats3("eul")),
+        rotation_quaternion: math.Quat.from_xyzw(qarr[1], qarr[2], qarr[3], qarr[0]),
+        axis: ba_anim.v3_from_arr(chan.floats3("rotAxis")),
+        angle: chan.float("rotAngle"),
+        scale: ba_anim.v3_from_arr(chan.floats3("size"))
+    }
+    let sampled = dr_sample_datablock_at(ob, frame, mut visited)
+    let escaped = std.text.replace(
+        std.text.replace(bone_name, "\\", "\\\\"),
+        "\"",
+        "\\\""
+    )
+    let prefix_dq = "pose.bones[\"${escaped}\"]"
+    let prefix_sq = "pose.bones['${bone_name}']"
+    for e in sampled.sorted_entries() {
+        let prop_opt: Option<str> = .None
+        let dq_rest = dr_strip_prefix_opt(e.path, prefix_dq)
+        if dq_rest is .Some(rest) {
+            let inner = dr_strip_prefix_opt(rest, ".")
+            if inner is .Some(prop) { prop_opt = .Some(prop) }
+        } else {
+            let sq_rest = dr_strip_prefix_opt(e.path, prefix_sq)
+            if sq_rest is .Some(rest) {
+                let inner = dr_strip_prefix_opt(rest, ".")
+                if inner is .Some(prop) { prop_opt = .Some(prop) }
+            }
+        }
+        if prop_opt is .Some(prop) {
+            let _ = ba_anim.binding.apply_transform(mut t, prop, e.index, e.value)
+        }
+    }
+    return .Some(t)
+}
+
+priv fn dr_rig_posed_pair(
+    mut rig: ba_anim.rig.Rig,
+    bone_name: str,
+    frame: f32,
+    mut guard: DriverGuard
+) -> Option<(math.Mat4, math.Mat4)> {
+    let rotations = Vec.new<(u64, math.Quat)>()
+    let eval_res = try ba_anim.rig.Rig.evaluate_pose_guarded(mut rig, frame, rotations, mut guard)
+    let .Ok(eval) = eval_res else { return .None }
+    let names = ba_anim.pose.PosePlan.names(ba_anim.rig.Rig.pose(rig))
+    let .Some(bone_idx) = names.lookup(bone_name) else { return .None }
+    if bone_idx >= eval.bones.len() { return .None }
+    return .Some((eval.world, eval.bones[bone_idx]))
+}
+
+priv fn dr_armature_posed_matrix(
+    id: ba_anim.blend.Value,
+    bone_name: str,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Option<(math.Mat4, math.Mat4)> {
+    let data_opt = id.follow("data")
+    let .Some(data) = data_opt else { return .None }
+    if !data.ty_eq("bArmature") { return .None }
+    if id.id_name().len() == 0u64 { return .None }
+    if !DriverGuard.rig_insert(mut visited, id.old) { return .None }
+    let bind_res = try ba_anim.rig.Rig.bind_resolved_guarded(
+        id.file,
+        id.id_name(),
+        [],
+        { v => .Ok(v) },
+        true,
+        mut visited
+    )
+    let out: Option<(math.Mat4, math.Mat4)> = match bind_res {
+        .Ok(rig) => dr_rig_posed_pair(mut rig, bone_name, frame, mut visited),
+        .Err(_) => .None
+    }
+    DriverGuard.rig_remove(mut visited, id.old)
+    return out
+}
+
+priv fn dr_target_matrix_and_trs_at(
+    target: ba_anim.blend.Value,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Option<(math.Mat4, ba_anim.armature.Transform, bool)> {
+    let id_opt = target.follow("id")
+    let .Some(id) = id_opt else { return .None }
+    if !id.ty_eq("Object") { return .None }
+    let flag = target.int("flag")
+    let local_space = flag & 4i64 != 0i64
+    let transform_space = local_space && (flag & 8i64 == 0i64)
+    let bone_name = target.string("pchan_name").clone()
+    if bone_name.len() != 0u64 {
+        let bt_opt = dr_bone_local_transform_at(id, bone_name, frame, mut visited)
+        let .Some(bt) = bt_opt else { return .None }
+        let bm_opt = dr_matrix_ok(bt)
+        let .Some(bm) = bm_opt else { return .None }
+        if local_space {
+            return .Some((bm, bt, transform_space))
+        }
+        let ob_world_opt = dr_object_world_matrix_at(id, frame, mut visited, mut Set.new<u64>())
+        let .Some(ob_world) = ob_world_opt else { return .None }
+        let data_opt = id.follow("data")
+        let is_arm = match data_opt {
+            .Some(d) => d.ty_eq("bArmature"),
+            .None => false
+        }
+        if is_arm && id.id_name().len() != 0u64 {
+            let pose_opt = dr_armature_posed_matrix(id, bone_name, frame, mut visited)
+            if pose_opt is .Some(pair) {
+                return .Some((math.Mat4.mul(pair.0, pair.1), bt, false))
+            }
+        }
+        return .Some((math.Mat4.mul(ob_world, bm), bt, false))
+    }
+    let tf_opt = dr_object_local_transform_at(id, frame, mut visited)
+    let .Some(tf) = tf_opt else { return .None }
+    let trs = tf.0
+    let local = tf.1
+    if local_space {
+        return .Some((local, trs, transform_space))
+    }
+    let world_opt = dr_object_world_matrix_at(id, frame, mut visited, mut Set.new<u64>())
+    let .Some(world) = world_opt else { return .None }
+    return .Some((world, trs, false))
+}
+
+priv fn dr_compatible_eul(eul_in: [f32; 3], oldrot: [f32; 3]) -> [f32; 3] {
+    let eul = eul_in
+    let pi = std.f32.PI
+    let tau = 2.0f32 * pi
+    let i = 0u64
+    while i < 3u64 {
+        let deul = eul[i] - oldrot[i]
+        if deul > pi {
+            eul[i] = eul[i] - std.f32.floor((deul + pi) / tau) * tau
+        } else if deul < -pi {
+            eul[i] = eul[i] + std.f32.floor((-deul + pi) / tau) * tau
+        }
+        i += 1u64
+    }
+    let dx = std.f32.abs(eul[0] - oldrot[0])
+    let dy = std.f32.abs(eul[1] - oldrot[1])
+    let dz = std.f32.abs(eul[2] - oldrot[2])
+    if dx > pi / 2.0f32 && dy > pi / 2.0f32 && dz > pi / 2.0f32 {
+        let alt = [eul[0] + pi, pi - eul[1], eul[2] + pi]
+        let j = 0u64
+        while j < 3u64 {
+            let deul = alt[j] - oldrot[j]
+            if deul > pi {
+                alt[j] = alt[j] - std.f32.floor((deul + pi) / tau) * tau
+            } else if deul < -pi {
+                alt[j] = alt[j] + std.f32.floor((-deul + pi) / tau) * tau
+            }
+            j += 1u64
+        }
+        let adx = std.f32.abs(alt[0] - oldrot[0])
+        let ady = std.f32.abs(alt[1] - oldrot[1])
+        let adz = std.f32.abs(alt[2] - oldrot[2])
+        if adx + ady + adz < dx + dy + dz {
+            eul[0] = alt[0]
+            eul[1] = alt[1]
+            eul[2] = alt[2]
+        }
+    }
+    return eul
+}
+
+priv fn dr_vec3_axis(v: math.Vec3, idx: u64) -> f32 {
+    if idx == 0u64 { return v.x }
+    if idx == 1u64 { return v.y }
+    return v.z
+}
+
+priv fn dr_eval_transform_var_at(
+    variable: ba_anim.blend.Value,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Option<f64> {
+    let targets_opt = variable.field("targets")
+    let .Some(targets) = targets_opt else { return .None }
+    let target_opt = targets.at(0u64)
+    let .Some(target) = target_opt else { return .None }
+    let pair_opt = dr_target_matrix_and_trs_at(target, frame, mut visited)
+    let .Some(pair) = pair_opt else { return .None }
+    let mat = pair.0
+    let trs = pair.1
+    let chan_opt = dr_i64_to_i32_opt(target.int("transChan"))
+    let .Some(chan) = chan_opt else { return .None }
+    let rot_mode = dr_i64_to_i32_opt(target.int("rotation_mode")).unwrap_or(0i32)
+    if chan >= 0i32 && chan <= 2i32 {
+        let v = math.Vec4.truncate(mat.w_axis)
+        return .Some(dr_vec3_axis(v, chan.to_u64()).to_f64())
+    }
+    if chan >= 6i32 && chan <= 8i32 {
+        let col4: math.Vec4 = mat.x_axis
+        if chan == 6i32 { col4 = mat.x_axis }
+        else if chan == 7i32 { col4 = mat.y_axis }
+        else { col4 = mat.z_axis }
+        return .Some(math.Vec3.length(math.Vec4.truncate(col4)).to_f64())
+    }
+    if chan == 9i32 {
+        let m3 = math.Mat3.from_cols(
+            math.Vec4.truncate(mat.x_axis),
+            math.Vec4.truncate(mat.y_axis),
+            math.Vec4.truncate(mat.z_axis)
+        )
+        let det = std.f32.abs(math.Mat3.determinant(m3))
+        return .Some(std.f32.cbrt(det).to_f64())
+    }
+    if (chan >= 3i32 && chan <= 5i32) || chan == 10i32 {
+        if rot_mode == 7i32 {
+            let q = ba_anim.constraints.mat4_to_quat_blender(mat)
+            let idx = if chan == 10i32 { 0u64 } else { (chan - 2i32).to_u64() }
+            if idx >= 4u64 { return .None }
+            return .Some(q[idx].to_f64())
+        }
+        if rot_mode >= 8i32 && rot_mode <= 10i32 {
+            let axis = (rot_mode - 8i32).to_u64()
+            let q = ba_anim.constraints.mat4_to_quat_blender(mat)
+            if q[0] < 0.0f32 {
+                let qi = 0u64
+                while qi < 4u64 {
+                    q[qi] = -q[qi]
+                    qi += 1u64
+                }
+            }
+            let t = std.f32.atan2(q[axis + 1u64], q[0])
+            if chan != 10i32 && (chan - 3i32).to_u64() == axis {
+                return .Some((2.0f32 * t).to_f64())
+            }
+            let sc = std.f32.sin_cos(t)
+            let sin_t = sc.0
+            let cos_t = sc.1
+            let twist_inv: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            twist_inv[0] = cos_t
+            twist_inv[axis + 1u64] = -sin_t
+            let qa = math.Quat.from_xyzw(q[1], q[2], q[3], q[0])
+            let qb = math.Quat.from_xyzw(twist_inv[1], twist_inv[2], twist_inv[3], twist_inv[0])
+            let swing = math.Quat.mul(qa, qb)
+            if chan == 10i32 {
+                let c = std.f32.clamp(swing.w, -1.0f32, 1.0f32)
+                return .Some((2.0f32 * std.f32.acos(c)).to_f64())
+            }
+            let comp: f32 = 0.0f32
+            if chan == 3i32 { comp = swing.x }
+            else if chan == 4i32 { comp = swing.y }
+            else { comp = swing.z }
+            let c = std.f32.clamp(comp, -1.0f32, 1.0f32)
+            return .Some((2.0f32 * std.f32.asin(c)).to_f64())
+        }
+        if chan == 10i32 { return .Some(0.0f64) }
+        let ang_res = try ba_anim.constraints.driver_rotation_channels(
+            mat,
+            trs.rotation_mode,
+            rot_mode
+        )
+        let .Ok(angles0) = ang_res else { return .None }
+        let angles = if rot_mode == 0i32 && trs.rotation_mode > 0i32 {
+            dr_compatible_eul(
+                angles0,
+                [trs.rotation_euler.x, trs.rotation_euler.y, trs.rotation_euler.z]
+            )
+        } else {
+            angles0
+        }
+        let aidx = (chan - 3i32).to_u64()
+        if aidx >= 3u64 { return .None }
+        return .Some(angles[aidx].to_f64())
+    }
+    return .None
+}
+
+priv fn dr_target_rotdiff_matrix_at(
+    target: ba_anim.blend.Value,
+    frame: f32,
+    mut visited: DriverGuard
+) -> Option<math.Mat4> {
+    let id_opt = target.follow("id")
+    let .Some(id) = id_opt else { return .None }
+    if !id.ty_eq("Object") { return .None }
+    let bone_name = target.string("pchan_name").clone()
+    if bone_name.len() != 0u64 {
+        let data_opt = id.follow("data")
+        let is_arm = match data_opt {
+            .Some(d) => d.ty_eq("bArmature"),
+            .None => false
+        }
+        if is_arm && id.id_name().len() != 0u64 && !DriverGuard.owners_contains(visited, id.old) {
+            let helper_opt = dr_armature_posed_matrix(id, bone_name, frame, mut visited)
+            if helper_opt is .Some(pair) {
+                return .Some(pair.1)
+            }
+        }
+        let pose_opt = id.follow("pose")
+        if pose_opt is .Some(pose) {
+            let ch_res = try dr_list_values(pose, "chanbase")
+            if ch_res is .Ok(channels) {
+                let chan_opt = dr_find_channel(channels.view_of(), bone_name)
+                if chan_opt is .Some(chan) {
+                    let pm = chan.floats16("pose_mat")
+                    let pm_zero = true
+                    for val in pm {
+                        if val != 0.0f32 {
+                            pm_zero = false
+                            break
+                        }
+                    }
+                    if !pm_zero {
+                        return .Some(ba_anim.m4_from_cols_arr(pm))
+                    }
+                }
+            }
+        }
+        let bt_opt = dr_bone_local_transform_at(id, bone_name, frame, mut visited)
+        let .Some(bt) = bt_opt else { return .None }
+        return dr_matrix_ok(bt)
+    }
+    return dr_object_world_matrix_at(id, frame, mut visited, mut Set.new<u64>())
+}
+
+priv fn dr_read_sdna_scalar(
+    owner: ba_anim.blend.Value,
+    field_name: str,
+    idx: u64
+) -> Option<f64> {
+    let f_opt = owner.field(field_name)
+    let .Some(field) = f_opt else { return .None }
+    let elem_opt = field.at(idx)
+    let .Some(elem) = elem_opt else { return .None }
+    if elem.ty_eq("float") && elem.bytes().len() == 4u64 {
+        return .Some(elem.float("").to_f64())
+    }
+    if elem.ty_eq("double") && elem.bytes().len() == 8u64 {
+        let raw_opt = dr_read_u64_endian(elem.bytes(), 0u64, owner.header().endian)
+        let .Some(raw) = raw_opt else { return .None }
+        return .Some(std.f64.from_bits(raw))
+    }
+    if elem.ty_eq("int") || elem.ty_eq("short") || elem.ty_eq("char")
+        || elem.ty_eq("uchar") || elem.ty_eq("ushort") || elem.ty_eq("uint")
+        || elem.ty_eq("int8_t") || elem.ty_eq("uint8_t") || elem.ty_eq("int16_t")
+        || elem.ty_eq("uint16_t") || elem.ty_eq("int32_t") || elem.ty_eq("uint32_t")
+        || elem.ty_eq("bool")
+    {
+        return .Some(elem.int("").to_f64())
+    }
+    return .None
+}
+
+priv fn dr_resolve_constraint_prop(
+    con: ba_anim.blend.Value,
+    segs: [dr_PathSegment],
+    start: u64
+) -> Option<f64> {
+    if start > segs.len() { return .None }
+    let rest_len = segs.len() - start
+    if rest_len == 1u64 {
+        let seg = segs[start].clone()
+        match seg {
+            .Member(name) => {
+                if name == "influence" {
+                    return .Some(con.float("enforce").to_f64())
+                }
+                if name == "mute" {
+                    if con.int("flag") & DR_CONSTRAINT_OFF != 0i64 { return .Some(1.0f64) }
+                    return .Some(0.0f64)
+                }
+                if name == "enabled" {
+                    if con.int("flag") & DR_CONSTRAINT_OFF == 0i64 { return .Some(1.0f64) }
+                    return .Some(0.0f64)
+                }
+                let data_opt = con.follow("data")
+                if data_opt is .Some(d) {
+                    let v_opt = dr_read_sdna_scalar(d, name, 0u64)
+                    if v_opt is .Some(v) { return .Some(v) }
+                }
+                return dr_read_sdna_scalar(con, name, 0u64)
+            }
+            _ => return .None
+        }
+    }
+    if rest_len == 2u64 {
+        let seg0 = segs[start].clone()
+        let name_opt: Option<str> = match seg0 {
+            .Member(name) => .Some(name),
+            _ => .None
+        }
+        let .Some(name) = name_opt else { return .None }
+        let last = segs[start + 1u64].clone()
+        let idx_opt: Option<u64> = match last {
+            .Index(i) => dr_i64_to_u64_opt(i),
+            .Member(m) => dr_member_index(m, 4u64),
+            _ => .None
+        }
+        let .Some(idx) = idx_opt else { return .None }
+        let data_opt = con.follow("data")
+        if data_opt is .Some(d) {
+            let v_opt = dr_read_sdna_scalar(d, name, idx)
+            if v_opt is .Some(v) { return .Some(v) }
+        }
+        return dr_read_sdna_scalar(con, name, idx)
+    }
+    return .None
+}
+
+priv fn dr_modifier_property_group(md: ba_anim.blend.Value) -> Option<ba_anim.blend.Value> {
+    let opt1 = md.follow("settings.properties")
+    if opt1 is .Some(g) { return .Some(g) }
+    let opt2 = md.follow("settings_legacy.properties")
+    if opt2 is .Some(g) { return .Some(g) }
+    return md.follow("properties")
+}
+
+priv fn dr_resolve_modifier_prop(
+    md: ba_anim.blend.Value,
+    segs: [dr_PathSegment],
+    start: u64
+) -> Option<f64> {
+    if start > segs.len() { return .None }
+    let rest_len = segs.len() - start
+    if rest_len == 1u64 {
+        let seg = segs[start].clone()
+        match seg {
+            .Key(key) => {
+                let group_opt = dr_modifier_property_group(md)
+                let .Some(group) = group_opt else { return .None }
+                let child_opt = dr_find_group_child(group, key)
+                let .Some(child) = child_opt else { return .None }
+                return dr_property_number(child)
+            }
+            .Member(name) => {
+                let mode = if md.field("modifier.mode") is .Some(_) {
+                    md.int("modifier.mode")
+                } else {
+                    md.int("mode")
+                }
+                if name == "show_viewport" {
+                    if mode & DR_MODIFIER_MODE_REALTIME != 0i64 { return .Some(1.0f64) }
+                    return .Some(0.0f64)
+                }
+                if name == "show_render" {
+                    if mode & DR_MODIFIER_MODE_RENDER != 0i64 { return .Some(1.0f64) }
+                    return .Some(0.0f64)
+                }
+                if name == "show_in_editmode" {
+                    if mode & DR_MODIFIER_MODE_EDITMODE != 0i64 { return .Some(1.0f64) }
+                    return .Some(0.0f64)
+                }
+                let alias = if name == "render_levels" { "renderLevels" }
+                else if name == "thickness" && md.field("offset") is .Some(_) && md.ty_eq("SolidifyModifierData") { "offset" }
+                else if name == "offset" && md.ty_eq("SolidifyModifierData") { "offset_fac" }
+                else if name == "width" && md.ty_eq("BevelModifierData") { "value" }
+                else if name == "segments" && md.ty_eq("BevelModifierData") { "res" }
+                else if name == "angle_limit" && md.ty_eq("BevelModifierData") { "bevel_angle" }
+                else if name == "ratio" && md.ty_eq("DecimateModifierData") { "percent" }
+                else if name == "mid_level" && md.ty_eq("DisplaceModifierData") { "midlevel" }
+                else { name.clone() }
+                let v1 = dr_read_sdna_scalar(md, alias, 0u64)
+                if v1 is .Some(v) { return .Some(v) }
+                return dr_read_sdna_scalar(md, name, 0u64)
+            }
+            _ => return .None
+        }
+    }
+    if rest_len == 2u64 {
+        let seg0 = segs[start].clone()
+        let last = segs[start + 1u64].clone()
+        match seg0 {
+            .Key(key) => {
+                let idx_opt: Option<u64> = match last {
+                    .Index(i) => dr_i64_to_u64_opt(i),
+                    _ => .None
+                }
+                let .Some(idx) = idx_opt else { return .None }
+                let group_opt = dr_modifier_property_group(md)
+                let .Some(group) = group_opt else { return .None }
+                let child_opt = dr_find_group_child(group, key)
+                let .Some(child) = child_opt else { return .None }
+                let member_opt = dr_resolve_array_member(child, idx)
+                let .Some(member) = member_opt else { return .None }
+                match member {
+                    .Number(v) => return .Some(v),
+                    .NonNumeric => return .Some(0.0f64)
+                }
+            }
+            .Member(name) => {
+                let idx_opt: Option<u64> = match last {
+                    .Index(i) => dr_i64_to_u64_opt(i),
+                    .Member(m) => dr_member_index(m, 4u64),
+                    _ => .None
+                }
+                let .Some(idx) = idx_opt else { return .None }
+                return dr_read_sdna_scalar(md, name, idx)
+            }
+            _ => return .None
+        }
+    }
+    return .None
+}
+
+priv fn dr_resolve_key_block_prop(
+    key: ba_anim.blend.Value,
+    selector: dr_PathSegment,
+    segs: [dr_PathSegment],
+    start: u64
+) -> Option<f64> {
+    let blocks_res = try dr_list_values(key, "block")
+    let .Ok(blocks) = blocks_res else { return .None }
+    let kb_opt: Option<ba_anim.blend.Value> = match selector {
+        .Key(name) => {
+            let found: Option<ba_anim.blend.Value> = .None
+            for b in blocks {
+                if b.string("name") == name {
+                    found = .Some(b)
+                    break
+                }
+            }
+            found
+        }
+        .Index(i) => {
+            if i < 0i64 { .None } else {
+                let idx = i.to_u64()
+                if idx < blocks.len() { .Some(blocks[idx]) } else { .None }
+            }
+        }
+        _ => .None
+    }
+    let .Some(kb) = kb_opt else { return .None }
+    if start > segs.len() { return .None }
+    let rest_len = segs.len() - start
+    if rest_len == 1u64 {
+        let seg = segs[start].clone()
+        match seg {
+            .Member(name) => {
+                if name == "value" { return .Some(kb.float("curval").to_f64()) }
+                if name == "slider_min" { return .Some(kb.float("slidermin").to_f64()) }
+                if name == "slider_max" { return .Some(kb.float("slidermax").to_f64()) }
+                if name == "mute" {
+                    if kb.int("flag") & DR_KEYBLOCK_MUTE != 0i64 { return .Some(1.0f64) }
+                    return .Some(0.0f64)
+                }
+                return dr_read_sdna_scalar(kb, name, 0u64)
+            }
+            _ => return .None
+        }
+    }
+    return .None
+}
+
+priv fn dr_resolve_view_layer_prop(
+    vl: ba_anim.blend.Value,
+    path: str
+) -> Option<f64> {
+    let segs_opt = dr_parse_rna_path(path)
+    let .Some(segments) = segs_opt else { return .None }
+    if segments.len() != 1u64 { return .None }
+    let seg = segments[0u64].clone()
+    match seg {
+        .Key(key) => {
+            let group_opt = vl.follow("id_properties")
+            let .Some(group) = group_opt else { return .None }
+            let child_opt = dr_find_group_child(group, key)
+            let .Some(child) = child_opt else { return .None }
+            return dr_property_number(child)
+        }
+        .Member(name) => {
+            if name == "use" {
+                if vl.int("flag") & DR_VIEW_LAYER_RENDER != 0i64 { return .Some(1.0f64) }
+                return .Some(0.0f64)
+            }
+            if name == "samples" { return dr_read_sdna_scalar(vl, "samples", 0u64) }
+            if name == "pass_alpha_threshold" {
+                let v1 = dr_read_sdna_scalar(vl, "passalpha", 0u64)
+                if v1 is .Some(v) { return .Some(v) }
+                return dr_read_sdna_scalar(vl, "pass_alpha_threshold", 0u64)
+            }
+            return dr_read_sdna_scalar(vl, name, 0u64)
+        }
+        _ => return .None
+    }
+}
+
+priv fn dr_active_scene_old(file: ba_anim.blend.Blend) -> Option<u64> {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let g = globs[0u64]
+        let cur_opt = g.follow("curscene")
+        if cur_opt is .Some(scene) && scene.ty_eq("Scene") {
+            return .Some(scene.old)
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        return .Some(scenes[0u64].old)
+    }
+    return .None
+}
+
+priv fn dr_active_view_layer_old(
+    file: ba_anim.blend.Blend,
+    scene: ba_anim.blend.Value
+) -> Option<u64> {
+    let layers_res = try dr_list_values(scene, "view_layers")
+    let .Ok(layers) = layers_res else { return .None }
+    let wms = file.ids("WM")
+    if wms.len() > 0u64 {
+        let wm = wms[0u64]
+        let win_res = try dr_list_values(wm, "windows")
+        if win_res is .Ok(windows) {
+            for win in windows {
+                let name = win.string("view_layer_name")
+                if name.len() != 0u64 {
+                    for vl in layers.view_of() {
+                        if vl.string("name") == name {
+                            return .Some(vl.old)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if layers.len() > 0u64 {
+        return .Some(layers[0u64].old)
+    }
+    return .None
+}
+
+priv fn dr_arr3_get(a: [f32; 3], idx: u64) -> Option<f32> {
+    if idx >= 3u64 { return .None }
+    return .Some(a[idx])
+}
+
+priv fn dr_arr4_get(a: [f32; 4], idx: u64) -> Option<f32> {
+    if idx >= 4u64 { return .None }
+    return .Some(a[idx])
+}
+
+priv fn dr_seg_member_at(segs: [dr_PathSegment], i: u64) -> Option<str> {
+    if i >= segs.len() { return .None }
+    match segs[i].clone() {
+        .Member(m) => return .Some(m.clone()),
+        _ => return .None
+    }
+}
+
+priv fn dr_seg_key_at(segs: [dr_PathSegment], i: u64) -> Option<str> {
+    if i >= segs.len() { return .None }
+    match segs[i].clone() {
+        .Key(k) => return .Some(k.clone()),
+        _ => return .None
+    }
+}
+
+priv fn dr_resolve_static_rna(
+    id: ba_anim.blend.Value,
+    path: str
+) -> Option<f64> {
+    let segs_opt = dr_parse_rna_path(path)
+    let .Some(segments) = segs_opt else { return .None }
+    let sv = segments.view_of()
+    let len = segments.len()
+    if len >= 2u64 {
+        let m0_opt = dr_seg_member_at(sv, 0u64)
+        if m0_opt is .Some(m0) && m0 == "key_blocks" && id.ty_eq("Key") {
+            return dr_resolve_key_block_prop(id, segments[1u64].clone(), sv, 2u64)
+        }
+    }
+    if len >= 2u64 && id.ty_eq("Object") {
+        let m0_opt = dr_seg_member_at(sv, 0u64)
+        if m0_opt is .Some(m0) && m0 == "modifiers" {
+            if dr_seg_key_at(sv, 1u64) is .Some(md_name) {
+                let md_opt: Option<ba_anim.blend.Value> = .None
+                for md in id.list("modifiers") {
+                    let n = if md.field("modifier.name") is .Some(_) {
+                        md.string("modifier.name")
+                    } else {
+                        md.string("name")
+                    }
+                    if n == md_name {
+                        md_opt = .Some(md)
+                        break
+                    }
+                }
+                let .Some(md) = md_opt else { return .None }
+                return dr_resolve_modifier_prop(md, sv, 2u64)
+            }
+        }
+    }
+    if len >= 2u64 && id.ty_eq("Object") {
+        let m0_opt = dr_seg_member_at(sv, 0u64)
+        if m0_opt is .Some(m0) && m0 == "constraints" {
+            if dr_seg_key_at(sv, 1u64) is .Some(con_name) {
+                let clist_res = try dr_list_values(id, "constraints")
+                let .Ok(clist) = clist_res else { return .None }
+                let con_opt: Option<ba_anim.blend.Value> = .None
+                for con in clist {
+                    if con.string("name") == con_name {
+                        con_opt = .Some(con)
+                        break
+                    }
+                }
+                let .Some(con) = con_opt else { return .None }
+                return dr_resolve_constraint_prop(con, sv, 2u64)
+            }
+        }
+    }
+    if len >= 5u64 {
+        let m0 = dr_seg_member_at(sv, 0u64)
+        let m1 = dr_seg_member_at(sv, 1u64)
+        let bone_opt = dr_seg_key_at(sv, 2u64)
+        let m3 = dr_seg_member_at(sv, 3u64)
+        let con_opt = dr_seg_key_at(sv, 4u64)
+        if m0 is .Some("pose") && m1 is .Some("bones")
+            && m3 is .Some("constraints") && con_opt is .Some(con_name)
+            && bone_opt is .Some(bone_name)
+        {
+            let pose_opt = id.follow("pose")
+            let .Some(pose) = pose_opt else { return .None }
+            let ch_res = try dr_list_values(pose, "chanbase")
+            let .Ok(channels) = ch_res else { return .None }
+            let chan_opt = dr_find_channel(channels.view_of(), bone_name)
+            let .Some(chan) = chan_opt else { return .None }
+            let con_res = try dr_list_values(chan, "constraints")
+            let .Ok(cons) = con_res else { return .None }
+            let c_opt: Option<ba_anim.blend.Value> = .None
+            for c in cons {
+                if c.string("name") == con_name {
+                    c_opt = .Some(c)
+                    break
+                }
+            }
+            let .Some(c) = c_opt else { return .None }
+            return dr_resolve_constraint_prop(c, sv, 5u64)
+        }
+    }
+    if len == 4u64 {
+        let m0 = dr_seg_member_at(sv, 0u64)
+        let m1 = dr_seg_member_at(sv, 1u64)
+        let bone_opt = dr_seg_key_at(sv, 2u64)
+        let field_opt = dr_seg_member_at(sv, 3u64)
+        if m0 is .Some("pose") && m1 is .Some("bones")
+            && bone_opt is .Some(bone_name) && field_opt is .Some(field)
+        {
+            let pose_opt = id.follow("pose")
+            let .Some(pose) = pose_opt else { return .None }
+            let ch_res = try dr_list_values(pose, "chanbase")
+            let .Ok(channels) = ch_res else { return .None }
+            let chan_opt = dr_find_channel(channels.view_of(), bone_name)
+            let .Some(chan) = chan_opt else { return .None }
+            if field == "rotation_mode" {
+                return .Some(chan.int("rotmode").to_f64())
+            }
+            return dr_read_sdna_scalar(chan, field, 0u64)
+        }
+    }
+    if len >= 2u64 && id.ty_eq("Scene") {
+        let m0_opt = dr_seg_member_at(sv, 0u64)
+        if m0_opt is .Some(m0) && m0 == "view_layers" {
+            if dr_seg_key_at(sv, 1u64) is .Some(vl_name) {
+                let vl_res = try dr_list_values(id, "view_layers")
+                let .Ok(layers) = vl_res else { return .None }
+                let vl_opt: Option<ba_anim.blend.Value> = .None
+                for vl in layers {
+                    if vl.string("name") == vl_name {
+                        vl_opt = .Some(vl)
+                        break
+                    }
+                }
+                let .Some(vl) = vl_opt else { return .None }
+                let fidx_res = try std.text.find(path, "]")
+                let .Ok(fi) = fidx_res else { return .None }
+                let after = fi + 1u64
+                if after > path.len() { return .None }
+                let tail_src = path[after..].clone()
+                let tail_opt = dr_strip_prefix_opt(tail_src, ".")
+                let tail = match tail_opt {
+                    .Some(t) => t,
+                    .None => tail_src
+                }
+                return dr_resolve_view_layer_prop(vl, tail)
+            }
+        }
+    }
+    let split = dr_split_trailing_component(path)
+    let base_path = split.0
+    let comp = split.1
+    let comp_none = match comp {
+        .Some(_) => false,
+        .None => true
+    }
+    let idx_opt: Option<u64> = match comp {
+        .Some(v) => if v >= 0i32 { .Some(v.to_u64()) } else { .None },
+        .None => .Some(0u64)
+    }
+    if id.ty_eq("Material") {
+        if base_path == "diffuse_color" {
+            let .Some(idx) = idx_opt else { return .None }
+            let rgba: [f32; 4] = [id.float("r"), id.float("g"), id.float("b"), id.float("a")]
+            let v_opt = dr_arr4_get(rgba, idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "metallic" && comp_none { return .Some(id.float("metallic").to_f64()) }
+        if base_path == "roughness" && comp_none { return .Some(id.float("roughness").to_f64()) }
+        if base_path == "specular_intensity" && comp_none { return .Some(id.float("spec").to_f64()) }
+        if base_path == "pass_index" && comp_none { return .Some(id.int("index").to_f64()) }
+    }
+    if id.ty_eq("World") && base_path == "color" {
+        let .Some(idx) = idx_opt else { return .None }
+        let rgb: [f32; 3] = [id.float("horr"), id.float("horg"), id.float("horb")]
+        let v_opt = dr_arr3_get(rgb, idx)
+        let .Some(v) = v_opt else { return .None }
+        return .Some(v.to_f64())
+    }
+    if id.ty_eq("Camera") {
+        if base_path == "lens" && comp_none { return .Some(id.float("lens").to_f64()) }
+        if base_path == "ortho_scale" && comp_none { return .Some(id.float("ortho_scale").to_f64()) }
+        if base_path == "clip_start" && comp_none { return .Some(id.float("clipsta").to_f64()) }
+        if base_path == "clip_end" && comp_none { return .Some(id.float("clipend").to_f64()) }
+        if base_path == "shift_x" && comp_none { return .Some(id.float("shiftx").to_f64()) }
+        if base_path == "shift_y" && comp_none { return .Some(id.float("shifty").to_f64()) }
+        if base_path == "sensor_width" && comp_none { return .Some(id.float("sensor_x").to_f64()) }
+        if base_path == "sensor_height" && comp_none { return .Some(id.float("sensor_y").to_f64()) }
+        if base_path == "dof.focus_distance" && comp_none { return .Some(id.float("dof.focus_distance").to_f64()) }
+        if base_path == "dof.aperture_fstop" && comp_none { return .Some(id.float("dof.aperture_fstop").to_f64()) }
+    }
+    if id.ty_eq("Lamp") {
+        if base_path == "energy" && comp_none {
+            let field = if id.field("energy_new") is .Some(_) { "energy_new" } else { "energy" }
+            return .Some(id.float(field).to_f64())
+        }
+        if base_path == "color" {
+            let .Some(idx) = idx_opt else { return .None }
+            let rgb: [f32; 3] = [id.float("r"), id.float("g"), id.float("b")]
+            let v_opt = dr_arr3_get(rgb, idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "shadow_soft_size" && comp_none { return .Some(id.float("radius").to_f64()) }
+        if base_path == "spot_size" && comp_none { return .Some(id.float("spotsize").to_f64()) }
+        if base_path == "spot_blend" && comp_none { return .Some(id.float("spotblend").to_f64()) }
+        if base_path == "size" && comp_none { return .Some(id.float("area_size").to_f64()) }
+        if base_path == "size_y" && comp_none { return .Some(id.float("area_sizey").to_f64()) }
+        if base_path == "angle" && comp_none { return .Some(id.float("sun_angle").to_f64()) }
+    }
+    if id.ty_eq("Object") {
+        if base_path == "delta_location" {
+            let .Some(idx) = idx_opt else { return .None }
+            let v_opt = dr_arr3_get(id.floats3("dloc"), idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "delta_rotation_euler" {
+            let .Some(idx) = idx_opt else { return .None }
+            let v_opt = dr_arr3_get(id.floats3("drot"), idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "delta_rotation_quaternion" {
+            let .Some(idx) = idx_opt else { return .None }
+            let v_opt = dr_arr4_get(id.floats4("dquat"), idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "delta_scale" && id.field("dscale") is .Some(_) {
+            let .Some(idx) = idx_opt else { return .None }
+            let v_opt = dr_arr3_get(id.floats3("dscale"), idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "color" && id.field("color") is .Some(_) {
+            let .Some(idx) = idx_opt else { return .None }
+            let v_opt = dr_arr4_get(id.floats4("color"), idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "hide_viewport" && comp_none {
+            if id.int("visibility_flag") & DR_OB_HIDE_VIEWPORT != 0i64 { return .Some(1.0f64) }
+            return .Some(0.0f64)
+        }
+        if base_path == "hide_render" && comp_none {
+            if id.int("visibility_flag") & DR_OB_HIDE_RENDER != 0i64 { return .Some(1.0f64) }
+            return .Some(0.0f64)
+        }
+        if base_path == "pass_index" && comp_none { return .Some(id.int("index").to_f64()) }
+        if base_path == "rotation_mode" && comp_none { return .Some(id.int("rotmode").to_f64()) }
+    }
+    if id.ty_eq("Scene") {
+        if base_path == "gravity" {
+            let .Some(idx) = idx_opt else { return .None }
+            let v_opt = dr_arr3_get(id.floats3("physics_settings.gravity"), idx)
+            let .Some(v) = v_opt else { return .None }
+            return .Some(v.to_f64())
+        }
+        if base_path == "view_settings.exposure" && comp_none {
+            return .Some(id.float("view_settings.exposure").to_f64())
+        }
+        if base_path == "view_settings.gamma" && comp_none {
+            return .Some(id.float("view_settings.gamma").to_f64())
+        }
+    }
+    let sdna_idx = match comp {
+        .None => 0u64,
+        .Some(v) => if v >= 0i32 { v.to_u64() } else { std.u64.MAX }
+    }
+    return dr_read_sdna_scalar(id, base_path, sdna_idx)
+}
+
+priv fn dr_resolve_single_prop_at(
+    id: ba_anim.blend.Value,
+    path: str,
+    frame: f32,
+    mut budget: dr_Budget,
+    mut visited: DriverGuard
+) -> Option<f64> {
+    if path.len() == 0u64 { return .None }
+    if id.ty_eq("ViewLayer") {
+        return dr_resolve_view_layer_prop(id, path)
+    }
+    if id.ty_eq("bNodeTree") && std.text.starts_with(path, "nodes[") {
+        return dr_resolve_node_tree_value(id, path, frame, mut visited)
+    }
+    let nt_rest: Option<str> = .None
+    let nt1 = dr_strip_prefix_opt(path, "node_tree.")
+    if nt1 is .Some(rest) {
+        nt_rest = .Some(rest)
+    } else {
+        let nt2 = dr_strip_prefix_opt(path, "nodetree.")
+        if nt2 is .Some(rest) { nt_rest = .Some(rest) }
+    }
+    if nt_rest is .Some(rest) {
+        let tree_opt = id.follow("nodetree")
+        if tree_opt is .Some(tree) && tree.ty_eq("bNodeTree") {
+            return dr_resolve_node_tree_value(tree, rest, frame, mut visited)
+        }
+    }
+    if id.ty_eq("Object") {
+        let d1 = dr_strip_prefix_opt(path, "data.")
+        if d1 is .Some(rest) {
+            let data_opt = id.follow("data")
+            if data_opt is .Some(data) {
+                return dr_resolve_single_prop_at(data, rest, frame, mut budget, mut visited)
+            }
+        }
+        let d2 = dr_strip_prefix_opt(path, "data[")
+        if d2 is .Some(rest) {
+            let data_opt = id.follow("data")
+            if data_opt is .Some(data) {
+                let newpath = "[${rest}"
+                return dr_resolve_single_prop_at(data, newpath, frame, mut budget, mut visited)
+            }
+        }
+    }
+    if id.ty_eq("Mesh") || id.ty_eq("Curve") || id.ty_eq("Lattice") {
+        let sk = dr_strip_prefix_opt(path, "shape_keys.")
+        if sk is .Some(rest) {
+            let key_opt = id.follow("key")
+            if key_opt is .Some(key) && key.ty_eq("Key") {
+                return dr_resolve_single_prop_at(key, rest, frame, mut budget, mut visited)
+            }
+        }
+    }
+    if id.ty_eq("Scene") {
+        let w = dr_strip_prefix_opt(path, "world.")
+        if w is .Some(rest) {
+            let world_opt = id.follow("world")
+            if world_opt is .Some(world) {
+                return dr_resolve_single_prop_at(world, rest, frame, mut budget, mut visited)
+            }
+        }
+        let c = dr_strip_prefix_opt(path, "camera.")
+        if c is .Some(rest) {
+            let cam_opt = id.follow("camera")
+            if cam_opt is .Some(cam) {
+                return dr_resolve_single_prop_at(cam, rest, frame, mut budget, mut visited)
+            }
+        }
+        if path == "frame_current" { return .Some(std.f32.floor(frame).to_f64()) }
+        if path == "frame_subframe" { return .Some((frame - std.f32.floor(frame)).to_f64()) }
+        if path == "frame_float" { return .Some(frame.to_f64()) }
+        if path == "frame_start" { return .Some(id.int("r.sfra").to_f64()) }
+        if path == "frame_end" { return .Some(id.int("r.efra").to_f64()) }
+        if path == "render.fps" { return .Some(id.int("r.frs_sec").to_f64()) }
+        if path == "render.fps_base" { return .Some(id.float("r.frs_sec_base").to_f64()) }
+        if path == "render.resolution_x" { return .Some(id.int("r.xsch").to_f64()) }
+        if path == "render.resolution_y" { return .Some(id.int("r.ysch").to_f64()) }
+        if path == "render.dither_intensity" && id.field("r.dither_intensity") is .Some(_) {
+            return .Some(id.float("r.dither_intensity").to_f64())
+        }
+    }
+    let sampled = dr_sample_datablock_at(id, frame, mut visited)
+    if sampled.get(path, 0i32) is .Some(v) { return .Some(v.to_f64()) }
+    let split = dr_split_trailing_component(path)
+    let base_path = split.0
+    let comp = split.1
+    if comp is .Some(idx) {
+        if sampled.get(base_path, idx) is .Some(v) { return .Some(v.to_f64()) }
+    }
+    let segs_opt = dr_parse_rna_path(path)
+    if segs_opt is .Some(segments) && dr_pose_bone_property(segments.view_of()) is .Some(_) {
+        let _ignored = dr_budget_ensure_pose(mut budget, id) ?? .None
+    }
+    let prop_res = dr_resolve_custom_property(id, path, mut budget)
+    if prop_res is .Some(dr_PropValue.Number(v)) { return .Some(v) }
+    if prop_res is .Some(dr_PropValue.NonNumeric) { return .Some(0.0f64) }
+    let br = dr_resolve_builtin_rna(id, path)
+    if br is .Some(pair) {
+        if pair.1 is .Some(g) {
+            if sampled.get(g.0, g.1) is .Some(anim_val) {
+                return .Some(anim_val.to_f64())
+            }
+        }
+        return .Some(pair.0)
+    }
+    return dr_resolve_static_rna(id, path)
+}
+
+priv fn dr_sample_datablock_at(
+    target: ba_anim.blend.Value,
+    frame: f32,
+    mut visited: DriverGuard
+) -> ba_anim.action.Values {
+    let out = ba_anim.action.Values.new()
+    let file = target.file
+    let anim_opt = ba_anim.action.anim_data(target)
+    if anim_opt is .Some(data) && (data.action != 0u64 || data.tracks.len() != 0u64) {
+        let actions = file.actions()
+        let stacks = ba_anim.fmodifier.stacks(file, actions.view_of())
+        let eval_res = try ba_anim.action.evaluate_with(
+            data,
+            actions,
+            frame,
+            ba_anim.action.Values.new(),
+            stacks
+        )
+        let sampled_opt: Option<ba_anim.action.Values> = match eval_res {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None
+        }
+        if sampled_opt is .Some(sampled) { out = sampled }
+    }
+    let adt_opt = target.follow("adt")
+    let has_drivers = match adt_opt {
+        .Some(adt) => adt.ptr("drivers.first") != 0u64,
+        .None => false
+    }
+    if has_drivers && DriverGuard.owners_insert(mut visited, target.old) {
+        let read_res = try dr_read_inner(target, .Some(frame), mut visited)
+        let drivers_opt: Option<Drivers> = match read_res {
+            .Ok(d) => .Some(d),
+            .Err(_) => .None
+        }
+        if drivers_opt is .Some(drivers0) {
+            let driven = out.clone()
+            let rng0 = drivers0.rng
+            let eval_res = try dr_evaluate_core_plain(drivers0, frame, mut driven, mut rng0, visited)
+            let eval_ok = match eval_res {
+                .Ok(_) => true,
+                .Err(_) => false
+            }
+            if eval_ok { out = driven }
+        }
+        DriverGuard.owners_remove(mut visited, target.old)
+    }
+    return out
+}
+
+priv fn dr_self_owner_prefix(driven_path: str) -> str {
+    let n = driven_path.len()
+    let in_quote: Option<u8> = .None
+    let escaped = false
+    let last_dot: Option<u64> = .None
+    let last_bracket: Option<u64> = .None
+    let i = 0u64
+    while i < n {
+        let b = driven_path.byte(i)
+        if in_quote is .Some(q) {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == q {
+                in_quote = .None
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            in_quote = .Some(b)
+        } else if b == 46u8 {
+            last_dot = .Some(i)
+        } else if b == 91u8 {
+            last_bracket = .Some(i)
+        }
+        i += 1u64
+    }
+    if std.text.ends_with(driven_path, "]") {
+        if last_bracket is .Some(lb) {
+            let use_bracket = match last_dot {
+                .None => true,
+                .Some(d) => lb > d
+            }
+            if use_bracket {
+                return driven_path[0u64..lb].clone()
+            }
+        }
+    }
+    match last_dot {
+        .Some(d) => return driven_path[0u64..d].clone(),
+        .None => return ""
+    }
+}
+
+priv fn dr_join_self_path(prefix: str, rel: str) -> str {
+    if prefix.len() == 0u64 {
+        return rel.clone()
+    }
+    if std.text.starts_with(rel, "[") {
+        return "${prefix}${rel}"
+    }
+    return "${prefix}.${rel}"
+}
+
+priv fn dr_resolve_self_prop(
+    owner: ba_anim.blend.Value,
+    full_path: str,
+    frame: Option<f32>,
+    mut budget: dr_Budget,
+    mut visited: DriverGuard
+) -> f64 {
+    if frame is .Some(f) {
+        let res = dr_resolve_single_prop_at(owner, full_path, f, mut budget, mut visited)
+        match res {
+            .Some(v) => return v,
+            .None => return 0.0f64
+        }
+    }
+    let segs_opt = dr_parse_rna_path(full_path)
+    if segs_opt is .Some(segments) && dr_pose_bone_property(segments.view_of()) is .Some(_) {
+        let _ignored = dr_budget_ensure_pose(mut budget, owner) ?? .None
+    }
+    let prop_res = dr_resolve_custom_property(owner, full_path, mut budget)
+    let num_opt: Option<f64> = match prop_res {
+        .Some(dr_PropValue.Number(v)) => .Some(v),
+        _ => .None
+    }
+    if num_opt is .Some(v) { return v }
+    let br = dr_resolve_builtin_rna(owner, full_path)
+    if br is .Some(pair) { return pair.0 }
+    match dr_resolve_static_rna(owner, full_path) {
+        .Some(v) => return v,
+        .None => return 0.0f64
+    }
+}
+
+priv fn dr_read_variable(
+    variable: ba_anim.blend.Value,
+    owner_val: ba_anim.blend.Value,
+    frame: Option<f32>,
+    mut budget: dr_Budget,
+    mut animated: Vec<str>,
+    mut indexed_guard: Option<(str, i32)>,
+    mut visited: DriverGuard
+) -> f64 fails { ba_anim.AnimError } {
+    let owner = owner_val.old
+    let kind = dr_i64_to_i32_opt(variable.int("type")).unwrap_or(-1i32)
+    if frame is .Some(f) {
+        if kind == 0i32 {
+            let targets_opt = variable.field("targets")
+            let .Some(targets) = targets_opt else { return 0.0f64 }
+            let target_opt = targets.at(0u64)
+            let .Some(target) = target_opt else { return 0.0f64 }
+            let fallback = target.float("fallback_value").to_f64()
+            let use_fallback = target.int("options") & DR_DTAR_OPTION_USE_FALLBACK != 0i64
+            let id_opt = target.follow("id")
+            let .Some(id) = id_opt else {
+                if use_fallback { return fallback }
+                return 0.0f64
+            }
+            let path = dr_field_string(target, ["rna_path", "rna_path_ptr"])
+            let res = dr_resolve_single_prop_at(id, path, f, mut budget, mut visited)
+            match res {
+                .Some(v) => return v,
+                .None => {
+                    if use_fallback { return fallback }
+                    return 0.0f64
+                }
+            }
+        }
+        if kind == 1i32 {
+            let targets_opt = variable.field("targets")
+            let .Some(targets) = targets_opt else { return 0.0f64 }
+            let t0_opt = targets.at(0u64)
+            let t1_opt = targets.at(1u64)
+            let .Some(t0) = t0_opt else { return 0.0f64 }
+            let .Some(t1) = t1_opt else { return 0.0f64 }
+            let m0_opt = dr_target_rotdiff_matrix_at(t0, f, mut visited)
+            let m1_opt = dr_target_rotdiff_matrix_at(t1, f, mut visited)
+            let .Some(m0) = m0_opt else { return 0.0f64 }
+            let .Some(m1) = m1_opt else { return 0.0f64 }
+            let q0 = ba_anim.constraints.mat4_to_quat_blender(m0)
+            let q1 = ba_anim.constraints.mat4_to_quat_blender(m1)
+            let dot = std.f32.abs(
+                q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3]
+            )
+            let c = std.f32.clamp(dot, 0.0f32, 1.0f32)
+            return (2.0f32 * std.f32.acos(c)).to_f64()
+        }
+        if kind == 2i32 {
+            let targets_opt = variable.field("targets")
+            let .Some(targets) = targets_opt else { return 0.0f64 }
+            let t0_opt = targets.at(0u64)
+            let t1_opt = targets.at(1u64)
+            let .Some(t0) = t0_opt else { return 0.0f64 }
+            let .Some(t1) = t1_opt else { return 0.0f64 }
+            let p0_opt = dr_target_matrix_and_trs_at(t0, f, mut visited)
+            let p1_opt = dr_target_matrix_and_trs_at(t1, f, mut visited)
+            let .Some(p0) = p0_opt else { return 0.0f64 }
+            let .Some(p1) = p1_opt else { return 0.0f64 }
+            let pt0 = if p0.2 { p0.1.location } else { math.Vec4.truncate(p0.0.w_axis) }
+            let pt1 = if p1.2 { p1.1.location } else { math.Vec4.truncate(p1.0.w_axis) }
+            let diff = math.Vec3.sub(pt0, pt1)
+            return math.Vec3.length(diff).to_f64()
+        }
+        if kind == 3i32 {
+            let res = dr_eval_transform_var_at(variable, f, mut visited)
+            match res {
+                .Some(v) => return v,
+                .None => return 0.0f64
+            }
+        }
+        if kind == 4i32 {
+            let targets_opt = variable.field("targets")
+            let .Some(targets) = targets_opt else { return 0.0f64 }
+            let target_opt = targets.at(0u64)
+            let .Some(target) = target_opt else { return 0.0f64 }
+            let fallback = target.float("fallback_value").to_f64()
+            let use_fallback = target.int("options") & DR_DTAR_OPTION_USE_FALLBACK != 0i64
+            let file = owner_val.file
+            let path = dr_field_string(target, ["rna_path", "rna_path_ptr"])
+            let sc_old_opt = dr_active_scene_old(file)
+            if sc_old_opt is .Some(sc_old) {
+              let sc_get = file.get(sc_old)
+              if sc_get is .Some(sc) {
+                let cprop = target.int("context_property")
+                if cprop == 0i64 {
+                    let res = dr_resolve_single_prop_at(sc, path, f, mut budget, mut visited)
+                    match res {
+                        .Some(v) => return v,
+                        .None => {
+                            if use_fallback { return fallback }
+                            return 0.0f64
+                        }
+                    }
+                }
+                if cprop == 1i64 {
+                    let vl_old_opt = dr_active_view_layer_old(file, sc)
+                    if vl_old_opt is .Some(vl_old) {
+                        let vl_get = sc.get(vl_old)
+                        if vl_get is .Some(vl) {
+                            let res = dr_resolve_view_layer_prop(vl, path)
+                            match res {
+                                .Some(v) => return v,
+                                .None => {
+                                    if use_fallback { return fallback }
+                                    return 0.0f64
+                                }
+                            }
+                        }
+                    }
+                }
+              }
+            }
+            if use_fallback { return fallback }
+            return 0.0f64
+        }
+        return 0.0f64
+    }
+    if kind != 0i32 {
+        return 0.0f64
+    }
+    let targets_opt = variable.field("targets")
+    let .Some(targets) = targets_opt else { return 0.0f64 }
+    let target_opt = targets.at(0u64)
+    let .Some(target) = target_opt else { return 0.0f64 }
+    let fallback = target.float("fallback_value").to_f64()
+    let use_fallback = target.int("options") & DR_DTAR_OPTION_USE_FALLBACK != 0i64
+    let id_opt = target.follow("id")
+    let .Some(id) = id_opt else {
+        if use_fallback { return fallback }
+        return 0.0f64
+    }
+    let path = dr_field_string(target, ["rna_path", "rna_path_ptr"])
+    let segs_opt = dr_parse_rna_path(path)
+    if segs_opt is .Some(segments) {
+        let pair_opt = dr_pose_bone_property(segments.view_of())
+        if pair_opt is .Some(pair) {
+            let props_opt = dr_budget_ensure_pose(mut budget, id)?
+            if props_opt is .Some(_) {
+                let property = dr_Property { bone: pair.0, key: pair.1 }
+                let target_key = id.old
+                let unsupported = dr_budget_animation_unsupported(budget, target_key, property)
+                let anim_paths = dr_budget_animation_paths(budget, target_key, property)
+                let animates = anim_paths.len() != 0u64
+                if unsupported || (animates && (target_key != owner || segments.len() != 4u64)) {
+                    fail ba_anim.err("driver variable reads the animated pose bone property ${path}")
+                }
+                let first_opt = dr_budget_guard_property(
+                    mut budget,
+                    id.old,
+                    property,
+                    animates
+                )
+                let is_first = match first_opt {
+                    .Some(v) => v,
+                    .None => false
+                }
+                if is_first && animates {
+                    for p in dr_budget_animation_paths(budget, target_key, property) {
+                        animated.push(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    let prop_res = dr_resolve_custom_property(id, path, mut budget)
+    let num_opt: Option<f64> = match prop_res {
+        .Some(dr_PropValue.Number(v)) => .Some(v),
+        _ => .None
+    }
+    if num_opt is .Some(v) { return v }
+    if animated.len() != 0u64 {
+        fail ba_anim.err("driver variable reads the animated pose bone property ${path}")
+    }
+    let nonnumeric = match prop_res {
+        .Some(dr_PropValue.NonNumeric) => true,
+        _ => false
+    }
+    if nonnumeric { return 0.0f64 }
+    let br = dr_resolve_builtin_rna(id, path)
+    if br is .Some(pair) {
+        if id.old == owner {
+            indexed_guard = pair.1.clone()
+        }
+        return pair.0
+    }
+    if use_fallback { return fallback }
+    return 0.0f64
+}
+
+priv fn dr_read_inner_body(
+    owner: ba_anim.blend.Value,
+    adt: ba_anim.blend.Value,
+    frame: Option<f32>,
+    mut visited: DriverGuard
+) -> Drivers fails { ba_anim.AnimError } {
+    let curves = dr_list_values(adt, "drivers")?
+    let drivers = Vec.new<DrDriver>()
+    let twists = Vec.new<DrTwist>()
+    let guards = Vec.new<DrGuard>()
+    let warnings = Vec.new<str>()
+    let budget = dr_budget_new()
+    for curve in curves {
+        let flags = curve.int("flag")
+        if flags & (DR_FCURVE_MUTED | DR_FCURVE_DISABLED) != 0i64 { continue }
+        let driver_opt = curve.follow("driver")
+        let .Some(driver) = driver_opt else {
+            fail ba_anim.err("driver FCurve is missing its ChannelDriver")
+        }
+        if !driver.ty_eq("ChannelDriver") {
+            fail ba_anim.err("driver FCurve references an invalid ChannelDriver")
+        }
+        let path = dr_field_string(curve, ["rna_path", "rna_path_ptr"])
+        if path.len() == 0u64 { continue }
+        let variables = dr_list_values(driver, "variables")?
+        let names = Vec.with_capacity<str>(variables.len() + 1u64)
+        names.push("frame")
+        let vars = Vec.with_capacity<f64>(variables.len())
+        for variable in variables {
+            names.push(variable.string("name").clone())
+            if variable.int("type") == 3i64 {
+                let tgts_opt = variable.field("targets")
+                let tgt_opt: Option<ba_anim.blend.Value> = match tgts_opt {
+                    .Some(tgts) => tgts.at(0u64),
+                    .None => .None
+                }
+                if tgt_opt is .Some(target) {
+                    let rotmode = target.int("rotation_mode")
+                    if target.ptr("id") == owner.old
+                        && target.int("flag") & 4i64 != 0i64
+                        && rotmode >= 8i64 && rotmode <= 10i64
+                        && target.int("transChan") == rotmode - 5i64
+                        && target.string("pchan_name").len() != 0u64
+                    {
+                        twists.push(DrTwist {
+                            channel: drivers.len(),
+                            variable: vars.len(),
+                            bone: target.string("pchan_name").clone(),
+                            axis: (rotmode - 8i64).to_u64(),
+                            constrained_space: target.int("flag") & 8i64 != 0i64
+                        })
+                    }
+                }
+            }
+            let animated = Vec.new<str>()
+            let indexed_guard: Option<(str, i32)> = .None
+            let value = dr_read_variable(
+                variable,
+                owner,
+                frame,
+                mut budget,
+                mut animated,
+                mut indexed_guard,
+                mut visited
+            )?
+            for apath in animated {
+                guards.push(DrGuard {
+                    path: apath.clone(),
+                    index: 0i32,
+                    read: value.to_f32()
+                })
+            }
+            if indexed_guard is .Some(g) {
+                guards.push(DrGuard {
+                    path: g.0.clone(),
+                    index: g.1,
+                    read: value.to_f32()
+                })
+            }
+            vars.push(value)
+        }
+        let dtype = driver.int("type")
+        let kind: DrDriverKind = DrDriverKind.Average
+        if dtype == 0i64 { kind = DrDriverKind.Average }
+        else if dtype == 1i64 { kind = DrDriverKind.Python }
+        else if dtype == 2i64 { kind = DrDriverKind.Sum }
+        else if dtype == 3i64 { kind = DrDriverKind.Min }
+        else if dtype == 4i64 { kind = DrDriverKind.Max }
+        else { kind = DrDriverKind.Stored(driver.float("curval")) }
+        let use_self = driver.int("flag") & DR_DRIVER_FLAG_USE_SELF != 0i64
+        let self_vals = Vec.new<f64>()
+        let expression: Option<ba_anim.driver_vm.CompiledExpr> = .None
+        if kind is .Python {
+            let text = driver.string("expression").clone()
+            if text.len() != 0u64 {
+                if text.len() > ba_anim.driver_vm.MAX_EXPRESSION_BYTES {
+                    fail ba_anim.err("driver expression exceeds the supported length")
+                }
+                let compiled_res = try ba_anim.driver_vm.CompiledExpr.compile_with_self(
+                    text,
+                    names.view_of(),
+                    use_self
+                )
+                match compiled_res {
+                    .Ok(compiled) => {
+                        if use_self && compiled.self_paths().len() != 0u64 {
+                            let prefix = dr_self_owner_prefix(path)
+                            let si = 0u64
+                            while si < compiled.self_paths().len() {
+                                let rel = compiled.self_paths()[si].clone()
+                                let full = dr_join_self_path(prefix, rel)
+                                let sv = dr_resolve_self_prop(
+                                    owner,
+                                    full,
+                                    frame,
+                                    mut budget,
+                                    mut visited
+                                )
+                                self_vals.push(sv)
+                                si += 1u64
+                            }
+                        }
+                        expression = .Some(compiled.clone())
+                    }
+                    .Err(err) => {
+                        match err {
+                            .RequiresPython(reason) => {
+                                warnings.push(
+                                    "driver on '${path}' requires Python (${reason}); using stored value"
+                                )
+                                kind = DrDriverKind.Stored(driver.float("curval"))
+                                expression = .None
+                            }
+                            .Syntax(message) => {
+                                fail ba_anim.err(
+                                    "invalid simple driver expression: ${text}: ${message}"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let index = dr_i64_to_i32_opt(curve.int("array_index")).unwrap_or(0i32)
+        let modifiers = DriverModifiers.read(curve)
+        let remap: Option<ba_anim.blend.FCurve> = .None
+        if curve.int("totvert") > 0i64 {
+            let rc_opt = ba_anim.blend.rig_driver_curve(curve)
+            let .Some(rc) = rc_opt else {
+                fail ba_anim.err("invalid driver remapping curve")
+            }
+            let remap_val = rc
+            let has_mods = match modifiers {
+                .Some(_) => true,
+                .None => false
+            }
+            if has_mods {
+                let clear_mask = 0i32.wrapping_sub(DR_FCURVE_INT_VALUES.to_i32()).wrapping_sub(1i32)
+                remap_val.flag = remap_val.flag & clear_mask
+                remap_val.cycles = .None
+            }
+            remap = .Some(remap_val)
+        }
+        drivers.push(DrDriver {
+            path: path.clone(),
+            index: index,
+            remap: remap,
+            modifiers: modifiers,
+            kind: kind,
+            vars: vars,
+            self_vals: self_vals,
+            expr: expression
+        })
+    }
+    let driven = Set.new<str>()
+    for d in drivers {
+        let parsed_res = ba_anim.binding.parse_named(d.path, "pose.bones")
+        let parsed_opt: Option<(str, str)> = match parsed_res {
+            .Ok(v) => v,
+            .Err(_) => .None
+        }
+        if parsed_opt is .Some(pair) {
+            let _ = driven.insert(pair.0)
+        }
+    }
+    let kept = Vec.new<DrTwist>()
+    for t in twists {
+        if !driven.contains_str(t.bone) {
+            kept.push(t.clone())
+        }
+    }
+    return Drivers {
+        drivers: drivers,
+        twists: kept,
+        guards: guards,
+        warnings: warnings,
+        rng: ba_anim.driver_noise.DEFAULT_RNG_SEED
+    }
+}
+
+priv fn dr_read_inner(
+    owner: ba_anim.blend.Value,
+    frame: Option<f32>,
+    mut visited: DriverGuard
+) -> Drivers fails { ba_anim.AnimError } {
+    let adt_opt = owner.follow("adt")
+    let .Some(adt) = adt_opt else { return dr_empty_drivers() }
+    let inserted_owner = false
+    if frame is .Some(_) {
+        inserted_owner = DriverGuard.owners_insert(mut visited, owner.old)
+    }
+    let result_res = try dr_read_inner_body(owner, adt, frame, mut visited)
+    if inserted_owner {
+        DriverGuard.owners_remove(mut visited, owner.old)
+    }
+    match result_res {
+        .Ok(v) => return v,
+        .Err(e) => fail e
+    }
+}

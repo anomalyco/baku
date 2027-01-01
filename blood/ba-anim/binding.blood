@@ -1,0 +1,1301 @@
+namespace ba_anim.binding
+
+// Map evaluated animation values onto typed rig, shape-key, material,
+// camera and light structures. Values are keyed by RNA paths; quoted path
+// components use backslash escaping so names containing quotes or
+// backslashes address their datablocks correctly.
+
+/// Socket selector parsed from a node-tree RNA path (`inputs[1]` or `inputs["Strength"]`).
+@derive(Eq, Show)
+pub enum SocketSelector {
+    /// Zero-based index into the node's input or output socket list.
+    Index(u64)
+    /// Socket identifier or UI name.
+    Name(str)
+}
+
+/// Types that can receive animated material or shader-node channels.
+pub trait MaterialTarget {
+    fn node_tree_apply(
+        mut m: Self,
+        property: str,
+        index: i32,
+        value: f32,
+    ) -> Result<bool, ba_anim.AnimError>
+    fn apply_direct(
+        mut m: Self,
+        property: str,
+        index: i32,
+        value: f32,
+    ) -> Result<bool, ba_anim.AnimError> {
+        let _ = m
+        let _ = property
+        let _ = index
+        let _ = value
+        .Ok(false)
+    }
+}
+
+pub fn SocketSelector.eq(a: SocketSelector, b: SocketSelector) -> bool {
+    match a {
+        .Index(ai) => match b {
+            .Index(bi) => ai == bi
+            _ => false
+        }
+        .Name(an) => match b {
+            .Name(bn) => an == bn
+            _ => false
+        }
+    }
+}
+
+priv fn bn_strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if std.text.starts_with(s, prefix) {
+        .Some(s[prefix.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn bn_strip_datablock_prefix(path: str, prefixes: [str]) -> str {
+    let i = 0u64
+    while i < prefixes.len() {
+        if bn_strip_prefix_opt(path, prefixes[i]) is .Some(rest) {
+            return rest
+        }
+        i = i + 1u64
+    }
+    path.clone()
+}
+
+priv fn bn_strip_data_prefix(property: str) -> str {
+    if bn_strip_prefix_opt(property, "data.") is .Some(rest) {
+        rest
+    } else {
+        property.clone()
+    }
+}
+
+priv fn bn_set_vec3(
+    v: math.Vec3,
+    index: i32,
+    value: f32,
+    property: str,
+) -> Result<math.Vec3, ba_anim.AnimError> {
+    if !(index >= 0i32 && index < 3i32) {
+        return .Err(ba_anim.AnimError.new("invalid $property component ${index}"))
+    }
+    if !std.f32.is_finite(value) {
+        return .Err(ba_anim.AnimError.new("non-finite $property[${index}] animation value"))
+    }
+    let x = v.x
+    let y = v.y
+    let z = v.z
+    if index == 0i32 {
+        x = value
+    } else if index == 1i32 {
+        y = value
+    } else {
+        z = value
+    }
+    .Ok(math.Vec3.new(x, y, z))
+}
+
+priv fn bn_check_scalar(index: i32, value: f32, property: str) -> Result<f32, ba_anim.AnimError> {
+    if !(index == 0i32 || index == -1i32) {
+        return .Err(ba_anim.AnimError.new("invalid $property component ${index}"))
+    }
+    if !std.f32.is_finite(value) {
+        return .Err(ba_anim.AnimError.new("non-finite $property[${index}] animation value"))
+    }
+    .Ok(value)
+}
+
+priv fn bn_is_transform_property(property: str) -> bool {
+    property == "location"
+        || property == "rotation_euler"
+        || property == "rotation_quaternion"
+        || property == "rotation_axis_angle"
+        || property == "rotation_mode"
+        || property == "scale"
+}
+
+/// Set one scalar component of an animated object or bone transform.
+pub fn apply_transform(
+    mut transform: ba_anim.armature.Transform,
+    property: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    if property == "location" {
+        transform.location = bn_set_vec3(transform.location, index, value, property)?
+        return .Ok(true)
+    }
+    if property == "rotation_euler" {
+        transform.rotation_euler = bn_set_vec3(transform.rotation_euler, index, value, property)?
+        return .Ok(true)
+    }
+    if property == "rotation_quaternion" {
+        if !(index >= 0i32 && index < 4i32) {
+            return .Err(ba_anim.AnimError.new("invalid rotation_quaternion component ${index}"))
+        }
+        if !std.f32.is_finite(value) {
+            return .Err(ba_anim.AnimError.new("non-finite rotation_quaternion[${index}] animation value"))
+        }
+        let q = transform.rotation_quaternion
+        let x = q.x
+        let y = q.y
+        let z = q.z
+        let w = q.w
+        if index == 0i32 {
+            w = value
+        } else if index == 1i32 {
+            x = value
+        } else if index == 2i32 {
+            y = value
+        } else {
+            z = value
+        }
+        transform.rotation_quaternion = math.Quat.from_xyzw(x, y, z, w)
+        return .Ok(true)
+    }
+    if property == "rotation_axis_angle" {
+        if !(index >= 0i32 && index < 4i32) {
+            return .Err(ba_anim.AnimError.new("invalid rotation_axis_angle component ${index}"))
+        }
+        if !std.f32.is_finite(value) {
+            return .Err(ba_anim.AnimError.new("non-finite rotation_axis_angle[${index}] animation value"))
+        }
+        if index == 0i32 {
+            transform.angle = value
+        } else if index == 1i32 {
+            let axis = transform.axis
+            transform.axis = math.Vec3.new(value, axis.y, axis.z)
+        } else if index == 2i32 {
+            let axis = transform.axis
+            transform.axis = math.Vec3.new(axis.x, value, axis.z)
+        } else {
+            let axis = transform.axis
+            transform.axis = math.Vec3.new(axis.x, axis.y, value)
+        }
+        return .Ok(true)
+    }
+    if property == "scale" {
+        transform.scale = bn_set_vec3(transform.scale, index, value, property)?
+        return .Ok(true)
+    }
+    if property == "rotation_mode" {
+        if !(index == 0i32 || index == -1i32) {
+            return .Err(ba_anim.AnimError.new("invalid rotation_mode component ${index}"))
+        }
+        if !std.f32.is_finite(value) {
+            return .Err(ba_anim.AnimError.new("non-finite rotation_mode animation value"))
+        }
+        transform.rotation_mode = std.f32.to_i32_sat(std.f32.round(value))
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Parse `head["quoted name"]rest` and return the unescaped name and `rest`.
+pub fn parse_named(path: str, head: str) -> Result<Option<(str, str)>, ba_anim.AnimError> {
+    let rest_opt = bn_strip_prefix_opt(path, head)
+    let .Some(rest) = rest_opt else {
+        return .Ok(.None)
+    }
+    let after_opt = bn_strip_prefix_opt(rest, "[")
+    let .Some(after_bracket) = after_opt else {
+        return .Ok(.None)
+    }
+    if after_bracket.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let d0 = std.text.decode_char(after_bracket, 0u64)
+    let q = d0.c
+    if !(q == 34u32 || q == 39u32) {
+        return .Ok(.None)
+    }
+    let input = after_bracket[d0.len..]
+    let name = ""
+    let i = 0u64
+    while true {
+        if i >= input.len() {
+            return .Err(ba_anim.AnimError.new("unterminated quoted name in RNA path $path"))
+        }
+        let d = std.text.decode_char(input, i)
+        let ch = d.c
+        let chlen = d.len
+        if ch == 92u32 {
+            let next_at = i + chlen
+            if next_at >= input.len() {
+                return .Err(ba_anim.AnimError.new("trailing escape in RNA path $path"))
+            }
+            let d2 = std.text.decode_char(input, next_at)
+            name.push_char(d2.c)
+            i = next_at + d2.len
+        } else if ch == q {
+            let after = input[i + chlen..]
+            if !std.text.starts_with(after, "]") {
+                return .Err(ba_anim.AnimError.new("missing closing bracket in RNA path $path"))
+            }
+            let tail = after[1u64..].clone()
+            return .Ok(.Some((name.clone(), tail)))
+        } else {
+            name.push_char(ch)
+            i = i + chlen
+        }
+    }
+    .Ok(.None)
+}
+
+/// Apply an action's object-level transform channels onto `base`.
+pub fn object_transform(
+    values: ba_anim.action.Values,
+    base: ba_anim.armature.Transform,
+) -> Result<ba_anim.armature.Transform, ba_anim.AnimError> {
+    let transform = base
+    let entries = values.sorted_entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        i = i + 1u64
+        let _ = apply_transform(mut transform, e.path, e.index, e.value)?
+    }
+    .Ok(transform)
+}
+
+/// Apply all pose-bone transform channels in `values` to the local pose.
+pub fn apply_pose(
+    values: ba_anim.action.Values,
+    names: Map<str, u64>,
+    mut local: Vec<ba_anim.armature.Transform>,
+) -> Result<(), ba_anim.AnimError> {
+    let entries = values.sorted_entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        i = i + 1u64
+        let path = e.path
+        if !std.text.starts_with(path, "pose.bones[") {
+            continue
+        }
+        let parsed = parse_named(path, "pose.bones")?
+        let .Some(pair) = parsed else {
+            return .Err(ba_anim.AnimError.new("invalid pose bone RNA path $path"))
+        }
+        let name = pair.0
+        let rest = pair.1
+        let prop_opt = bn_strip_prefix_opt(rest, ".")
+        let .Some(property) = prop_opt else {
+            continue
+        }
+        if !bn_is_transform_property(property) {
+            continue
+        }
+        let bone_opt = names.lookup_str(name)
+        let .Some(bone) = bone_opt else {
+            continue
+        }
+        if bone >= local.len() {
+            return .Err(ba_anim.AnimError.new("pose bone index $bone out of range for $name"))
+        }
+        let transform = local[bone]
+        let applied = apply_transform(mut transform, property, e.index, e.value)?
+        if !applied {
+            return .Err(ba_anim.AnimError.new("unhandled pose bone property $property in $path"))
+        }
+        local[bone] = transform
+    }
+    .Ok(())
+}
+
+priv fn bn_all_ascii_digits(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn bn_find_block_index(blocks: [ba_anim.blend.KeyBlock], name: str) -> Option<u64> {
+    let i = 0u64
+    while i < blocks.len() {
+        if blocks[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Apply shape-key influence and evaluation-time channels in `values`.
+pub fn apply_shapes(
+    values: ba_anim.action.Values,
+    keys: ba_anim.blend.ShapeKeys,
+    mut weights: Vec<f32>,
+    mut time: f32,
+) -> Result<(), ba_anim.AnimError> {
+    let blocks_len = keys.blocks.len()
+    if weights.len() != blocks_len {
+        return .Err(ba_anim.AnimError.new("shape key weight count mismatch: ${weights.len()} weights for $blocks_len blocks"))
+    }
+    let entries = values.sorted_entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        i = i + 1u64
+        let path = bn_strip_datablock_prefix(e.path, ["shape_keys.", "data.shape_keys."])
+        if path == "eval_time" || path == "time" || path == "ctime" || path == "frame" {
+            if !(e.index == 0i32 || e.index == -1i32) {
+                return .Err(ba_anim.AnimError.new("invalid shape key evaluation time component ${e.index}"))
+            }
+            if !std.f32.is_finite(e.value) {
+                return .Err(ba_anim.AnimError.new("non-finite shape key evaluation time animation value"))
+            }
+            time = e.value
+            continue
+        }
+        if !std.text.starts_with(path, "key_blocks[") {
+            continue
+        }
+        let block_opt: Option<u64> = .None
+        let parsed = parse_named(path, "key_blocks")?
+        if parsed is .Some(pair) {
+            let name = pair.0
+            let rest = pair.1
+            if rest != ".value" {
+                continue
+            }
+            if !(e.index == 0i32 || e.index == -1i32) {
+                return .Err(ba_anim.AnimError.new("invalid shape key value component ${e.index}"))
+            }
+            if !std.f32.is_finite(e.value) {
+                return .Err(ba_anim.AnimError.new("non-finite shape key $name animation value"))
+            }
+            let found = bn_find_block_index(keys.blocks, name)
+            let .Some(block) = found else {
+                continue
+            }
+            block_opt = .Some(block)
+        } else {
+            let inner_opt = bn_strip_prefix_opt(path, "key_blocks[")
+            let .Some(inner) = inner_opt else {
+                return .Err(ba_anim.AnimError.new("invalid shape key RNA path $path"))
+            }
+            let close_opt: Option<u64> = try std.text.find(inner, "]")
+            let .Some(close) = close_opt else {
+                return .Err(ba_anim.AnimError.new("invalid shape key RNA path $path"))
+            }
+            let digits = inner[..close].clone()
+            let rest = inner[close + 1u64..]
+            if digits.len() == 0u64 || !bn_all_ascii_digits(digits) {
+                return .Err(ba_anim.AnimError.new("invalid shape key RNA path $path"))
+            }
+            if rest != ".value" {
+                continue
+            }
+            if !(e.index == 0i32 || e.index == -1i32) {
+                return .Err(ba_anim.AnimError.new("invalid shape key value component ${e.index}"))
+            }
+            if !std.f32.is_finite(e.value) {
+                return .Err(ba_anim.AnimError.new("non-finite shape key [${digits}] animation value"))
+            }
+            let parsed_idx: Option<u64> = try std.text.parse_u64(digits)
+            let .Some(idx) = parsed_idx else {
+                continue
+            }
+            if idx >= blocks_len {
+                continue
+            }
+            block_opt = .Some(idx)
+        }
+        if block_opt is .Some(block) {
+            if block < weights.len() {
+                weights[block] = e.value
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn bn_check_value(value: f32, property: str, index: i32) -> Result<f32, ba_anim.AnimError> {
+    if !std.f32.is_finite(value) {
+        return .Err(ba_anim.AnimError.new("non-finite $property[${index}] animation value"))
+    }
+    .Ok(value)
+}
+
+/// Set one animated camera-data property such as `lens`, `shift_x`,
+/// `clip_start` or `dof.focus_distance`.
+pub fn apply_camera(
+    mut camera: ba_anim.blend.Camera,
+    property: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    let prop = bn_strip_data_prefix(property)
+    let val = bn_check_value(value, prop, index)?
+    if prop == "lens" {
+        camera.lens = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "sensor_x" || prop == "sensor_width" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.sensor_x = v
+        camera.sensor_width = v
+        return .Ok(true)
+    }
+    if prop == "sensor_y" || prop == "sensor_height" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.sensor_y = v
+        camera.sensor_height = v
+        return .Ok(true)
+    }
+    if prop == "shift_x" || prop == "shiftx" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.shift_x = v
+        camera.shiftx = v
+        return .Ok(true)
+    }
+    if prop == "shift_y" || prop == "shifty" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.shift_y = v
+        camera.shifty = v
+        return .Ok(true)
+    }
+    if prop == "clip_start" || prop == "clipsta" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.clip_start = v
+        camera.clipsta = v
+        return .Ok(true)
+    }
+    if prop == "clip_end" || prop == "clipend" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.clip_end = v
+        camera.clipend = v
+        return .Ok(true)
+    }
+    if prop == "ortho_scale" {
+        camera.ortho_scale = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "focus_distance" || prop == "dof.focus_distance" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.focus_distance = v
+        let dof = camera.dof.clone()
+        dof.focus_distance = v
+        camera.dof = dof
+        return .Ok(true)
+    }
+    if prop == "aperture_fstop" || prop == "dof.aperture_fstop" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.aperture_fstop = v
+        let dof = camera.dof.clone()
+        dof.aperture_fstop = v
+        camera.dof = dof
+        return .Ok(true)
+    }
+    if prop == "aperture_rotation" || prop == "dof.aperture_rotation" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.aperture_rotation = v
+        let dof = camera.dof.clone()
+        dof.aperture_rotation = v
+        camera.dof = dof
+        return .Ok(true)
+    }
+    if prop == "aperture_ratio" || prop == "dof.aperture_ratio" {
+        let v = bn_check_scalar(index, val, prop)?
+        camera.aperture_ratio = v
+        let dof = camera.dof.clone()
+        dof.aperture_ratio = v
+        camera.dof = dof
+        return .Ok(true)
+    }
+    if prop == "aperture_blades" || prop == "dof.aperture_blades" {
+        if !(index == 0i32 || index == -1i32) {
+            return .Err(ba_anim.AnimError.new("invalid $prop component ${index}"))
+        }
+        let blades = std.f32.to_i32_sat(std.f32.round(val))
+        camera.aperture_blades = blades
+        let dof = camera.dof.clone()
+        dof.aperture_blades = blades
+        camera.dof = dof
+        return .Ok(true)
+    }
+    if prop == "use_dof" || prop == "dof.use_dof" {
+        if !(index == 0i32 || index == -1i32) {
+            return .Err(ba_anim.AnimError.new("invalid $prop component ${index}"))
+        }
+        let enabled = val != 0.0f32
+        camera.use_dof = enabled
+        let dof = camera.dof.clone()
+        dof.enabled = enabled
+        camera.dof = dof
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Apply all camera-data channels in `values`.
+pub fn apply_camera_values(
+    mut camera: ba_anim.blend.Camera,
+    values: ba_anim.action.Values,
+) -> Result<(), ba_anim.AnimError> {
+    let entries = values.sorted_entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        i = i + 1u64
+        let _ = apply_camera(mut camera, e.path, e.index, e.value)?
+    }
+    .Ok(())
+}
+
+priv fn bn_set_or_clear_bit(mode: u32, bit: u32, set: bool) -> u32 {
+    let mask = 1u32 << bit
+    if set {
+        mode | mask
+    } else {
+        mode & (std.u32.MAX ^ mask)
+    }
+}
+
+/// Set one animated light-data property such as `energy`, `color`,
+/// `spot_size`, `shadow_soft_size` or `size`.
+pub fn apply_light(
+    mut light: ba_anim.blend.Light,
+    property: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    let prop = bn_strip_data_prefix(property)
+    let val = bn_check_value(value, prop, index)?
+    if prop == "energy" || prop == "energy_new" {
+        light.energy = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "exposure" {
+        light.exposure = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "temperature" {
+        light.temperature = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "radius" || prop == "shadow_soft_size" {
+        light.radius = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "spot_size" || prop == "spotsize" {
+        let v = bn_check_scalar(index, val, prop)?
+        light.spot_size = v
+        light.spotsize = v
+        return .Ok(true)
+    }
+    if prop == "spot_blend" || prop == "spotblend" {
+        let v = bn_check_scalar(index, val, prop)?
+        light.spot_blend = v
+        light.spotblend = v
+        return .Ok(true)
+    }
+    if prop == "sun_angle" || prop == "angle" {
+        light.sun_angle = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "size" || prop == "area_size" {
+        let v = bn_check_scalar(index, val, prop)?
+        light.area_size = v
+        light.area_size_x = v
+        return .Ok(true)
+    }
+    if prop == "size_y" || prop == "area_sizey" || prop == "area_size_y" {
+        light.area_size_y = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "size_z" || prop == "area_sizez" || prop == "area_size_z" {
+        light.area_size_z = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "spread" || prop == "area_spread" {
+        light.area_spread = bn_check_scalar(index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "color" {
+        if !(index >= 0i32 && index < 3i32) {
+            return .Err(ba_anim.AnimError.new("invalid color component ${index}"))
+        }
+        let channel = index.to_u64()
+        let color = light.color
+        let rgb = light.rgb
+        color[channel] = val
+        rgb[channel] = val
+        light.color = color
+        light.rgb = rgb
+        if index == 0i32 {
+            light.r = val
+        } else if index == 1i32 {
+            light.g = val
+        } else {
+            light.b = val
+        }
+        return .Ok(true)
+    }
+    if prop == "r" {
+        let v = bn_check_scalar(index, val, prop)?
+        light.r = v
+        let color = light.color
+        let rgb = light.rgb
+        color[0] = v
+        rgb[0] = v
+        light.color = color
+        light.rgb = rgb
+        return .Ok(true)
+    }
+    if prop == "g" {
+        let v = bn_check_scalar(index, val, prop)?
+        light.g = v
+        let color = light.color
+        let rgb = light.rgb
+        color[1] = v
+        rgb[1] = v
+        light.color = color
+        light.rgb = rgb
+        return .Ok(true)
+    }
+    if prop == "b" {
+        let v = bn_check_scalar(index, val, prop)?
+        light.b = v
+        let color = light.color
+        let rgb = light.rgb
+        color[2] = v
+        rgb[2] = v
+        light.color = color
+        light.rgb = rgb
+        return .Ok(true)
+    }
+    if prop == "use_shadow" {
+        if !(index == 0i32 || index == -1i32) {
+            return .Err(ba_anim.AnimError.new("invalid $prop component ${index}"))
+        }
+        let enabled = val != 0.0f32
+        light.use_shadow = enabled
+        light.mode = bn_set_or_clear_bit(light.mode, 0u32, enabled)
+        return .Ok(true)
+    }
+    if prop == "use_soft_falloff" {
+        if !(index == 0i32 || index == -1i32) {
+            return .Err(ba_anim.AnimError.new("invalid $prop component ${index}"))
+        }
+        let enabled = val != 0.0f32
+        light.use_soft_falloff = enabled
+        light.mode = bn_set_or_clear_bit(light.mode, 21u32, enabled)
+        return .Ok(true)
+    }
+    if prop == "use_temperature" {
+        if !(index == 0i32 || index == -1i32) {
+            return .Err(ba_anim.AnimError.new("invalid $prop component ${index}"))
+        }
+        let enabled = val != 0.0f32
+        light.use_temperature = enabled
+        light.mode = bn_set_or_clear_bit(light.mode, 24u32, enabled)
+        return .Ok(true)
+    }
+    if prop == "normalize" || prop == "use_normalize" || prop == "normalized" {
+        if !(index == 0i32 || index == -1i32) {
+            return .Err(ba_anim.AnimError.new("invalid $prop component ${index}"))
+        }
+        let enabled = val != 0.0f32
+        light.normalized = enabled
+        light.mode = bn_set_or_clear_bit(light.mode, 25u32, !enabled)
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Apply all light-data channels in `values`.
+pub fn apply_light_values(
+    mut light: ba_anim.blend.Light,
+    values: ba_anim.action.Values,
+) -> Result<(), ba_anim.AnimError> {
+    let entries = values.sorted_entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        i = i + 1u64
+        let _ = apply_light(mut light, e.path, e.index, e.value)?
+    }
+    .Ok(())
+}
+
+/// Alias for `apply_light` using the legacy Lamp name.
+pub fn apply_lamp(
+    mut light: ba_anim.blend.Light,
+    property: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    apply_light(mut light, property, index, value)
+}
+
+/// Alias for `apply_light_values`.
+pub fn apply_lamp_values(
+    mut light: ba_anim.blend.Light,
+    values: ba_anim.action.Values,
+) -> Result<(), ba_anim.AnimError> {
+    apply_light_values(mut light, values)
+}
+
+impl MaterialTarget for ba_anim.blend.NodeTree {
+    fn node_tree_apply(
+        mut m: ba_anim.blend.NodeTree,
+        property: str,
+        index: i32,
+        value: f32,
+    ) -> Result<bool, ba_anim.AnimError> {
+        bn_apply_socket_path(mut m, property, index, value)
+    }
+}
+
+impl MaterialTarget for ba_anim.blend.Material {
+    fn node_tree_apply(
+        mut m: ba_anim.blend.Material,
+        property: str,
+        index: i32,
+        value: f32,
+    ) -> Result<bool, ba_anim.AnimError> {
+        let tree_opt = m.node_tree.clone()
+        let .Some(tree) = tree_opt else {
+            return .Ok(false)
+        }
+        let tree = tree
+        let result = bn_apply_socket_path(mut tree, property, index, value)?
+        m.node_tree = .Some(tree)
+        .Ok(result)
+    }
+
+    fn apply_direct(
+        mut m: ba_anim.blend.Material,
+        property: str,
+        index: i32,
+        value: f32,
+    ) -> Result<bool, ba_anim.AnimError> {
+        if property == "diffuse_color" || property == "base_color" {
+            if !(index >= 0i32 && index < 4i32) {
+                return .Err(ba_anim.AnimError.new("invalid $property component ${index}"))
+            }
+            let idx = index.to_u64()
+            let base = m.base_color
+            base[idx] = value
+            m.base_color = base
+            if index == 0i32 {
+                m.r = value
+            } else if index == 1i32 {
+                m.g = value
+            } else if index == 2i32 {
+                m.b = value
+            } else {
+                m.a = value
+            }
+            return .Ok(true)
+        }
+        if property == "r" {
+            let v = bn_check_scalar(index, value, property)?
+            m.r = v
+            let base = m.base_color
+            base[0] = v
+            m.base_color = base
+            return .Ok(true)
+        }
+        if property == "g" {
+            let v = bn_check_scalar(index, value, property)?
+            m.g = v
+            let base = m.base_color
+            base[1] = v
+            m.base_color = base
+            return .Ok(true)
+        }
+        if property == "b" {
+            let v = bn_check_scalar(index, value, property)?
+            m.b = v
+            let base = m.base_color
+            base[2] = v
+            m.base_color = base
+            return .Ok(true)
+        }
+        if property == "a" || property == "alpha" {
+            let v = bn_check_scalar(index, value, property)?
+            m.a = v
+            let base = m.base_color
+            base[3] = v
+            m.base_color = base
+            return .Ok(true)
+        }
+        if property == "metallic" {
+            m.metallic = bn_check_scalar(index, value, property)?
+            return .Ok(true)
+        }
+        if property == "roughness" {
+            m.roughness = bn_check_scalar(index, value, property)?
+            return .Ok(true)
+        }
+        .Ok(false)
+    }
+}
+
+priv fn bn_parse_socket_selector(
+    input: str,
+    path: str,
+) -> Result<(SocketSelector, str), ba_anim.AnimError> {
+    if input.len() > 0u64 {
+        let d0 = std.text.decode_char(input, 0u64)
+        let q = d0.c
+        if q == 34u32 || q == 39u32 {
+            let remaining = input[d0.len..]
+            let name = ""
+            let i = 0u64
+            while true {
+                if i >= remaining.len() {
+                    return .Err(ba_anim.AnimError.new("unterminated quoted socket name in RNA path $path"))
+                }
+                let d = std.text.decode_char(remaining, i)
+                let ch = d.c
+                let chlen = d.len
+                if ch == 92u32 {
+                    let next_at = i + chlen
+                    if next_at >= remaining.len() {
+                        return .Err(ba_anim.AnimError.new("trailing escape in RNA path $path"))
+                    }
+                    let d2 = std.text.decode_char(remaining, next_at)
+                    name.push_char(d2.c)
+                    i = next_at + d2.len
+                } else if ch == q {
+                    let after = remaining[i + chlen..]
+                    if !std.text.starts_with(after, "]") {
+                        return .Err(ba_anim.AnimError.new("missing closing socket bracket in RNA path $path"))
+                    }
+                    let tail = after[1u64..].clone()
+                    return .Ok((ba_anim.binding.SocketSelector.Name(name.clone()), tail))
+                } else {
+                    name.push_char(ch)
+                    i = i + chlen
+                }
+            }
+        }
+    }
+    let close_opt: Option<u64> = try std.text.find(input, "]")
+    let .Some(close) = close_opt else {
+        return .Err(ba_anim.AnimError.new("missing closing socket bracket in RNA path $path"))
+    }
+    let digits = input[..close]
+    let parsed: Option<u64> = try std.text.parse_u64(digits)
+    let .Some(index) = parsed else {
+        return .Err(ba_anim.AnimError.new("invalid socket index in RNA path $path"))
+    }
+    .Ok((ba_anim.binding.SocketSelector.Index(index), input[close + 1u64..].clone()))
+}
+
+priv fn bn_find_socket(
+    sockets: [ba_anim.blend.Socket],
+    selector: SocketSelector,
+) -> Option<u64> {
+    match selector {
+        .Index(index) => {
+            if index < sockets.len() {
+                .Some(index)
+            } else {
+                .None
+            }
+        }
+        .Name(wanted) => {
+            let i = 0u64
+            while i < sockets.len() {
+                if sockets[i].identifier == wanted {
+                    return .Some(i)
+                }
+                i = i + 1u64
+            }
+            let j = 0u64
+            while j < sockets.len() {
+                if sockets[j].name == wanted {
+                    return .Some(j)
+                }
+                j = j + 1u64
+            }
+            .None
+        }
+    }
+}
+
+/// Parse a node-tree socket `default_value` RNA path into `(node_name, is_output, selector)`.
+pub fn parse_node_socket_default_path(
+    path: str,
+) -> Result<Option<(str, bool, SocketSelector)>, ba_anim.AnimError> {
+    let pth = bn_strip_data_prefix(path)
+    let pth = bn_strip_datablock_prefix(pth, ["node_tree.", "nodetree."])
+    if !std.text.starts_with(pth, "nodes[") {
+        return .Ok(.None)
+    }
+    let parsed_name = parse_named(pth, "nodes")?
+    let .Some(named) = parsed_name else {
+        return .Err(ba_anim.AnimError.new("invalid node RNA pth $pth"))
+    }
+    let node_name = named.0
+    let rest = named.1
+    let is_output = false
+    let rest2 = ""
+    let in_opt = bn_strip_prefix_opt(rest, ".inputs[")
+    if in_opt is .Some(r) {
+        rest2 = r
+    } else {
+        let out_opt = bn_strip_prefix_opt(rest, ".outputs[")
+        if out_opt is .Some(r) {
+            is_output = true
+            rest2 = r
+        } else {
+            return .Ok(.None)
+        }
+    }
+    let selector_res = bn_parse_socket_selector(rest2, pth)?
+    let selector = selector_res.0
+    let tail = selector_res.1
+    if tail != ".default_value" {
+        return .Ok(.None)
+    }
+    .Ok(.Some((node_name, is_output, selector)))
+}
+
+priv fn bn_set_socket_value(
+    mut socket: ba_anim.blend.Socket,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    match socket.default.clone() {
+        .Float(current) => {
+            let v = bn_check_scalar(index, value, "socket default_value")?
+            socket.default = ba_anim.blend.SocketValue.Float(v)
+            .Ok(true)
+        }
+        .Color(color) => {
+            if !(index >= 0i32 && index < 4i32) {
+                return .Err(ba_anim.AnimError.new("invalid color socket component ${index}"))
+            }
+            if !std.f32.is_finite(value) {
+                return .Err(ba_anim.AnimError.new("non-finite color socket animation value"))
+            }
+            let idx = index.to_u64()
+            let updated = color
+            updated[idx] = value
+            socket.default = ba_anim.blend.SocketValue.Color(updated)
+            .Ok(true)
+        }
+        .Vector(vector) => {
+            if !(index >= 0i32 && index < 3i32) {
+                return .Err(ba_anim.AnimError.new("invalid vector socket component ${index}"))
+            }
+            if !std.f32.is_finite(value) {
+                return .Err(ba_anim.AnimError.new("non-finite vector socket animation value"))
+            }
+            let idx = index.to_u64()
+            let updated = vector
+            updated[idx] = value
+            socket.default = ba_anim.blend.SocketValue.Vector(updated)
+            .Ok(true)
+        }
+        .Int(current) => {
+            if !(index == 0i32 || index == -1i32) {
+                return .Err(ba_anim.AnimError.new("invalid integer socket component ${index}"))
+            }
+            if !std.f32.is_finite(value) {
+                return .Err(ba_anim.AnimError.new("non-finite integer socket value"))
+            }
+            let rounded = std.f32.to_i32_sat(std.f32.round(value))
+            socket.default = ba_anim.blend.SocketValue.Int(rounded)
+            .Ok(true)
+        }
+        .Menu(current) => {
+            if !(index == 0i32 || index == -1i32) {
+                return .Err(ba_anim.AnimError.new("invalid menu socket component ${index}"))
+            }
+            if !std.f32.is_finite(value) {
+                return .Err(ba_anim.AnimError.new("non-finite menu socket value"))
+            }
+            let rounded = std.f32.to_i32_sat(std.f32.round(value))
+            socket.default = ba_anim.blend.SocketValue.Menu(rounded)
+            .Ok(true)
+        }
+        .Bool(current) => {
+            if !(index == 0i32 || index == -1i32) {
+                return .Err(ba_anim.AnimError.new("invalid boolean socket component ${index}"))
+            }
+            if !std.f32.is_finite(value) {
+                return .Err(ba_anim.AnimError.new("non-finite boolean socket value"))
+            }
+            socket.default = ba_anim.blend.SocketValue.Bool(value != 0.0f32)
+            .Ok(true)
+        }
+        _ => .Ok(false)
+    }
+}
+
+priv fn bn_find_named_input(
+    inputs: [ba_anim.blend.Socket],
+    wanted: str,
+) -> Option<ba_anim.blend.Socket> {
+    let i = 0u64
+    while i < inputs.len() {
+        if inputs[i].identifier == wanted || inputs[i].name == wanted {
+            return .Some(inputs[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bn_sync_typed_node(mut node: ba_anim.blend.Node, socket_index: u64) {
+    if socket_index >= node.inputs.len() {
+        return
+    }
+    let updated = node.inputs[socket_index].clone()
+    let principled_opt = node.principled.clone()
+    if principled_opt is .Some(p0) {
+        let p = p0.clone()
+        if socket_index < p.inputs.len() {
+            p.inputs[socket_index] = updated
+        }
+        if bn_find_named_input(p.inputs, "Base Color") is .Some(s) {
+            p.base_color = s.color()
+        }
+        if bn_find_named_input(p.inputs, "Metallic") is .Some(s) {
+            p.metallic = s.float()
+        }
+        if bn_find_named_input(p.inputs, "Roughness") is .Some(s) {
+            p.roughness = s.float()
+        }
+        if bn_find_named_input(p.inputs, "IOR") is .Some(s) {
+            p.ior = s.float()
+        }
+        if bn_find_named_input(p.inputs, "Alpha") is .Some(s) {
+            p.alpha = s.float()
+        }
+        if bn_find_named_input(p.inputs, "Normal") is .Some(s) {
+            p.normal = s.vector()
+        }
+        if bn_find_named_input(p.inputs, "Emission Color") is .Some(s) {
+            p.emission_color = s.color()
+        }
+        if bn_find_named_input(p.inputs, "Emission Strength") is .Some(s) {
+            p.emission_strength = s.float()
+        }
+        node.principled = .Some(p)
+    }
+    let socket = node.inputs[socket_index].clone()
+    let name = socket.identifier.clone()
+    if node.noise is .Some(n0) {
+        let n = n0.clone()
+        if name == "Vector" {
+            n.vector = socket.vector()
+        } else if name == "Scale" {
+            n.scale = socket.float()
+        } else if name == "Detail" {
+            n.detail = socket.float()
+        } else if name == "Roughness" {
+            n.roughness = socket.float()
+        } else if name == "Lacunarity" {
+            n.lacunarity = socket.float()
+        } else if name == "Offset" {
+            n.offset = socket.float()
+        } else if name == "Gain" {
+            n.gain = socket.float()
+        } else if name == "Distortion" {
+            n.distortion = socket.float()
+        }
+        node.noise = .Some(n)
+    }
+    if node.wave is .Some(w0) {
+        let w = w0.clone()
+        if name == "Scale" {
+            w.scale = socket.float()
+        } else if name == "Distortion" {
+            w.distortion = socket.float()
+        } else if name == "Detail" {
+            w.detail = socket.float()
+        } else if name == "Detail Scale" {
+            w.detail_scale = socket.float()
+        } else if name == "Detail Roughness" {
+            w.detail_roughness = socket.float()
+        } else if name == "Phase Offset" {
+            w.phase_offset = socket.float()
+        }
+        node.wave = .Some(w)
+    }
+    if node.bump is .Some(b0) {
+        let b = b0.clone()
+        if name == "Strength" {
+            b.strength = socket.float()
+        } else if name == "Distance" {
+            b.distance = socket.float()
+        } else if name == "Filter Width" {
+            b.filter_width = socket.float()
+        } else if name == "Height" {
+            b.height = socket.float()
+        } else if name == "Normal" {
+            b.normal = socket.vector()
+        }
+        node.bump = .Some(b)
+    }
+    if node.mix is .Some(m0) {
+        let m = m0.clone()
+        if name == "Fac" || name == "Factor_Float" {
+            m.factor = socket.float()
+        } else if name == "Factor_Vector" {
+            m.factor_vector = socket.vector()
+        } else if name == "A_Float" {
+            m.a_float = socket.float()
+        } else if name == "B_Float" {
+            m.b_float = socket.float()
+        } else if name == "A_Vector" {
+            m.a_vector = socket.vector()
+        } else if name == "B_Vector" {
+            m.b_vector = socket.vector()
+        } else if name == "A_Color" || name == "Color1" {
+            m.a_color = socket.color()
+        } else if name == "B_Color" || name == "Color2" {
+            m.b_color = socket.color()
+        }
+        node.mix = .Some(m)
+    }
+}
+
+priv fn bn_apply_socket_path(
+    mut tree: ba_anim.blend.NodeTree,
+    path: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    let parsed = parse_node_socket_default_path(path)?
+    let .Some(info) = parsed else {
+        return .Ok(false)
+    }
+    let node_name = info.0
+    let is_output = info.1
+    let selector = info.2
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].name == node_name || tree.nodes[i].label == node_name {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(ni) = found else {
+        return .Err(ba_anim.AnimError.new("missing shader node $node_name"))
+    }
+    let node = tree.nodes[ni].clone()
+    if is_output {
+        let sock_opt = bn_find_socket(node.outputs, selector)
+        let .Some(socket_index) = sock_opt else {
+            return .Err(ba_anim.AnimError.new("missing output socket on shader node $node_name"))
+        }
+        let sock = node.outputs[socket_index].clone()
+        let changed = bn_set_socket_value(mut sock, index, value)?
+        node.outputs[socket_index] = sock
+        tree.nodes[ni] = node
+        return .Ok(changed)
+    }
+    let sock_opt = bn_find_socket(node.inputs, selector)
+    let .Some(socket_index) = sock_opt else {
+        return .Err(ba_anim.AnimError.new("missing input socket on shader node $node_name"))
+    }
+    let sock = node.inputs[socket_index].clone()
+    let changed = bn_set_socket_value(mut sock, index, value)?
+    node.inputs[socket_index] = sock
+    if changed {
+        bn_sync_typed_node(mut node, socket_index)
+    }
+    tree.nodes[ni] = node
+    .Ok(changed)
+}
+
+/// Set one animated material or shader-input property.
+pub fn apply_material<T: MaterialTarget>(
+    mut material: T,
+    property: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    let prop = bn_strip_data_prefix(property)
+    if !std.f32.is_finite(value) {
+        return .Err(ba_anim.AnimError.new("non-finite $prop[${index}] animation value"))
+    }
+    let node_path = std.text.starts_with(prop, "nodes[")
+        || std.text.starts_with(prop, "node_tree.nodes[")
+        || std.text.starts_with(prop, "nodetree.nodes[")
+    if node_path {
+        return material.node_tree_apply(prop, index, value)
+    }
+    material.apply_direct(prop, index, value)
+}
+
+/// Alias for `apply_material` targeting a node tree directly.
+pub fn apply_node_tree(
+    mut tree: ba_anim.blend.NodeTree,
+    property: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    apply_material(mut tree, property, index, value)
+}
+
+/// Apply all material and shader-input channels in `values`.
+pub fn apply_material_values<T: MaterialTarget>(
+    mut material: T,
+    values: ba_anim.action.Values,
+) -> Result<(), ba_anim.AnimError> {
+    let entries = values.sorted_entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        i = i + 1u64
+        let _ = apply_material(mut material, e.path, e.index, e.value)?
+    }
+    .Ok(())
+}
+
+/// Alias for applying a single shader input socket channel.
+pub fn apply_shader_input(
+    mut tree: ba_anim.blend.NodeTree,
+    property: str,
+    index: i32,
+    value: f32,
+) -> Result<bool, ba_anim.AnimError> {
+    apply_material(mut tree, property, index, value)
+}
+
+/// Alias for applying all entries of a value map to a camera.
+pub fn camera_values(
+    mut camera: ba_anim.blend.Camera,
+    values: ba_anim.action.Values,
+) -> Result<(), ba_anim.AnimError> {
+    apply_camera_values(mut camera, values)
+}
+
+/// Alias for applying all entries of a value map to a light.
+pub fn light_values(
+    mut light: ba_anim.blend.Light,
+    values: ba_anim.action.Values,
+) -> Result<(), ba_anim.AnimError> {
+    apply_light_values(mut light, values)
+}
+
+/// Alias for applying all entries of a value map to a material target.
+pub fn material_values<T: MaterialTarget>(
+    mut material: T,
+    values: ba_anim.action.Values,
+) -> Result<(), ba_anim.AnimError> {
+    apply_material_values(mut material, values)
+}

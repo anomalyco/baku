@@ -1,0 +1,2099 @@
+namespace ba_anim.blend
+
+// Pure typed snapshots for armature, action, pose, shape-key, material,
+// camera, light, mesh and linked-library data. No file decoding lives here.
+
+// Blender constraint type codes.
+pub const CHILD_OF: i32 = 1i32
+pub const TRACK_TO: i32 = 2i32
+pub const IK: i32 = 3i32
+pub const LIMIT_ROTATION: i32 = 5i32
+pub const LIMIT_LOCATION: i32 = 6i32
+pub const LIMIT_SCALE: i32 = 7i32
+pub const COPY_ROTATION: i32 = 8i32
+pub const COPY_LOCATION: i32 = 9i32
+pub const COPY_SCALE: i32 = 10i32
+pub const DAMPED_TRACK: i32 = 21i32
+pub const COPY_TRANSFORMS: i32 = 23i32
+
+// Shader socket type codes.
+pub const SOCK_FLOAT: i32 = 0i32
+pub const SOCK_VECTOR: i32 = 1i32
+pub const SOCK_RGBA: i32 = 2i32
+pub const SOCK_BOOLEAN: i32 = 4i32
+
+// Linked-library constants.
+pub const LIBRARY_FLAG_IS_ARCHIVE: u16 = 1u16
+pub const LIBRARY_FLAG_IS_EXTERNAL: u16 = 2u16
+pub const DEFAULT_MAX_DEPTH: u64 = std.u64.MAX
+pub const DEFAULT_MAX_FILES: u64 = std.u64.MAX
+pub const OVERRIDE_OP_NOOP: i16 = 0i16
+pub const OVERRIDE_OP_REPLACE: i16 = 1i16
+pub const OVERRIDE_OP_ADD: i16 = 2i16
+pub const OVERRIDE_OP_SUBTRACT: i16 = 3i16
+pub const OVERRIDE_OP_MULTIPLY: i16 = 4i16
+pub const OVERRIDE_OP_INSERT_AFTER: i16 = 5i16
+pub const OVERRIDE_OP_INSERT_BEFORE: i16 = 6i16
+pub const OVERRIDE_OP_MOVE: i16 = 7i16
+pub const OVERRIDE_OP_REMOVE: i16 = 8i16
+pub const OVERRIDE_OPERATION_NOOP: i16 = 0i16
+pub const OVERRIDE_OPERATION_REPLACE: i16 = 1i16
+pub const OVERRIDE_OPERATION_ADD: i16 = 2i16
+pub const OVERRIDE_OPERATION_SUBTRACT: i16 = 3i16
+pub const OVERRIDE_OPERATION_MULTIPLY: i16 = 4i16
+pub const OVERRIDE_OPERATION_INSERT_AFTER: i16 = 5i16
+pub const OVERRIDE_OPERATION_INSERT_BEFORE: i16 = 6i16
+pub const OVERRIDE_OPERATION_MOVE: i16 = 7i16
+pub const OVERRIDE_OPERATION_REMOVE: i16 = 8i16
+
+// ---------------------------------------------------------------- rig data
+
+@derive(Copy, Eq, Show)
+pub struct Cycles {
+    pub before_mode: i32 = 0i32
+    pub after_mode: i32 = 0i32
+    pub before_cycles: i32 = 0i32
+    pub after_cycles: i32 = 0i32
+    pub flag: i32 = 0i32
+    pub influence: f32 = 0.0f32
+    pub sfra: f32 = 0.0f32
+    pub efra: f32 = 0.0f32
+    pub blendin: f32 = 0.0f32
+    pub blendout: f32 = 0.0f32
+}
+
+pub fn Cycles.default() -> Cycles {
+    return Cycles {}
+}
+
+pub fn Cycles.eq(a: Cycles, b: Cycles) -> bool {
+    a.before_mode == b.before_mode &&
+        a.after_mode == b.after_mode &&
+        a.before_cycles == b.before_cycles &&
+        a.after_cycles == b.after_cycles &&
+        a.flag == b.flag &&
+        a.influence == b.influence &&
+        a.sfra == b.sfra &&
+        a.efra == b.efra &&
+        a.blendin == b.blendin &&
+        a.blendout == b.blendout
+}
+
+@derive(Copy, Eq, Show)
+pub struct Keyframe {
+    pub frame: f32 = 0.0f32
+    pub value: f32 = 0.0f32
+    pub co: [f32; 2] = [0.0f32, 0.0f32]
+    pub handle_left: [f32; 2] = [0.0f32, 0.0f32]
+    pub handle_right: [f32; 2] = [0.0f32, 0.0f32]
+    pub interpolation: u8 = 0u8
+    pub handle_left_type: u8 = 0u8
+    pub handle_right_type: u8 = 0u8
+    pub easing: u8 = 0u8
+    pub back: f32 = 0.0f32
+    pub amplitude: f32 = 0.0f32
+    pub period: f32 = 0.0f32
+    pub sampled: bool = false
+}
+
+pub fn Keyframe.default() -> Keyframe {
+    return Keyframe {}
+}
+
+@derive(Eq, Show)
+pub struct FCurve {
+    pub old: u64 = 0u64
+    pub rna_path: str = ""
+    pub array_index: i32 = 0i32
+    pub group: str = ""
+    pub flag: i32 = 0i32
+    pub extend: i32 = 0i32
+    pub cycles: Option<Cycles> = .None
+    pub keyframes: Vec<Keyframe> = []
+}
+
+pub fn FCurve.default() -> FCurve {
+    return FCurve {}
+}
+
+pub fn FCurve.keys(k: FCurve) -> Vec<Keyframe> {
+    let out = Vec.with_capacity<Keyframe>(k.keyframes.len())
+    let i = 0u64
+    while i < k.keyframes.len() {
+        if k.keyframes.get_cloned(i) is .Some(kf) {
+            out.push(kf)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn FCurve.path(k: FCurve) -> str {
+    return k.rna_path.clone()
+}
+
+@derive(Eq, Show)
+pub struct ActionGroup {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub fcurve_range_start: i32 = 0i32
+    pub fcurve_range_length: i32 = 0i32
+}
+
+pub fn ActionGroup.default() -> ActionGroup {
+    return ActionGroup {}
+}
+
+@derive(Eq, Show)
+pub struct ActionChannelBag {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub slot_handle: i32 = 0i32
+    pub groups: Vec<ActionGroup> = []
+    pub fcurves: Vec<FCurve> = []
+}
+
+pub fn ActionChannelBag.default() -> ActionChannelBag {
+    return ActionChannelBag {}
+}
+
+@derive(Eq, Show)
+pub struct ActionStrip {
+    pub old: u64 = 0u64
+    pub strip_type: i8 = 0i8
+    pub data_index: i32 = 0i32
+    pub frame_start: f32 = 0.0f32
+    pub frame_end: f32 = 0.0f32
+    pub frame_offset: f32 = 0.0f32
+    pub channelbags: Vec<ActionChannelBag> = []
+}
+
+pub fn ActionStrip.default() -> ActionStrip {
+    return ActionStrip {}
+}
+
+@derive(Eq, Show)
+pub struct ActionLayer {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub influence: f32 = 0.0f32
+    pub flags: i32 = 0i32
+    pub mix_mode: i32 = 0i32
+    pub strips: Vec<ActionStrip> = []
+}
+
+pub fn ActionLayer.default() -> ActionLayer {
+    return ActionLayer {}
+}
+
+@derive(Eq, Show)
+pub struct ActionSlot {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub idtype: i16 = 0i16
+    pub handle: i32 = 0i32
+    pub flag: i32 = 0i32
+}
+
+pub fn ActionSlot.default() -> ActionSlot {
+    return ActionSlot {}
+}
+
+pub fn ActionSlot.identifier(s: ActionSlot) -> str {
+    return s.name.clone()
+}
+
+pub fn ActionSlot.channels(s: ActionSlot, action: Action) -> Vec<FCurve> {
+    return Action.slot_fcurves(action, s.handle)
+}
+
+@derive(Eq, Show)
+pub struct Action {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub frame_start: f32 = 0.0f32
+    pub frame_end: f32 = 0.0f32
+    pub idroot: i32 = 0i32
+    pub fcurves: Vec<FCurve> = []
+    pub slots: Vec<ActionSlot> = []
+    pub layers: Vec<ActionLayer> = []
+}
+
+pub fn Action.default() -> Action {
+    return Action {}
+}
+
+pub fn Action.slot(a: Action, handle: i32) -> Option<ActionSlot> {
+    let i = 0u64
+    while i < a.slots.len() {
+        if a.slots[i].handle == handle {
+            return a.slots.get_cloned(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Action.slot_named(a: Action, name: str) -> Option<ActionSlot> {
+    let i = 0u64
+    while i < a.slots.len() {
+        if a.slots[i].name == name {
+            return a.slots.get_cloned(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Action.channelbags(a: Action) -> Vec<ActionChannelBag> {
+    let out = Vec.new<ActionChannelBag>()
+    let li = 0u64
+    while li < a.layers.len() {
+        if a.layers.get_view(li) is .Some(layer) {
+            let si = 0u64
+            while si < layer.strips.len() {
+                if layer.strips.get_view(si) is .Some(strip) {
+                    let bi = 0u64
+                    while bi < strip.channelbags.len() {
+                        if strip.channelbags.get_cloned(bi) is .Some(bag) {
+                            out.push(bag)
+                        }
+                        bi += 1u64
+                    }
+                }
+                si += 1u64
+            }
+        }
+        li += 1u64
+    }
+    out
+}
+
+pub fn Action.slot_fcurves(a: Action, handle: i32) -> Vec<FCurve> {
+    let out = Vec.new<FCurve>()
+    let li = 0u64
+    while li < a.layers.len() {
+        if a.layers.get_view(li) is .Some(layer) {
+            let si = 0u64
+            while si < layer.strips.len() {
+                if layer.strips.get_view(si) is .Some(strip) {
+                    let bi = 0u64
+                    while bi < strip.channelbags.len() {
+                        if strip.channelbags.get_view(bi) is .Some(bag) {
+                            if bag.slot_handle == handle {
+                                let fi = 0u64
+                                while fi < bag.fcurves.len() {
+                                    if bag.fcurves.get_cloned(fi) is .Some(fc) {
+                                        out.push(fc)
+                                    }
+                                    fi += 1u64
+                                }
+                            }
+                        }
+                        bi += 1u64
+                    }
+                }
+                si += 1u64
+            }
+        }
+        li += 1u64
+    }
+    out
+}
+
+pub fn Action.all_fcurves(a: Action) -> Vec<FCurve> {
+    let out = Vec.new<FCurve>()
+    let i = 0u64
+    while i < a.fcurves.len() {
+        if a.fcurves.get_cloned(i) is .Some(fc) {
+            out.push(fc)
+        }
+        i += 1u64
+    }
+    let li = 0u64
+    while li < a.layers.len() {
+        if a.layers.get_view(li) is .Some(layer) {
+            let si = 0u64
+            while si < layer.strips.len() {
+                if layer.strips.get_view(si) is .Some(strip) {
+                    let bi = 0u64
+                    while bi < strip.channelbags.len() {
+                        if strip.channelbags.get_view(bi) is .Some(bag) {
+                            let fi = 0u64
+                            while fi < bag.fcurves.len() {
+                                if bag.fcurves.get_cloned(fi) is .Some(fc) {
+                                    out.push(fc)
+                                }
+                                fi += 1u64
+                            }
+                        }
+                        bi += 1u64
+                    }
+                }
+                si += 1u64
+            }
+        }
+        li += 1u64
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Bone {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub parent: Option<u64> = .None
+    pub parent_old: u64 = 0u64
+    pub children: Vec<u64> = []
+    pub head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub tail: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub roll: f32 = 0.0f32
+    pub arm_head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub arm_tail: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub arm_roll: f32 = 0.0f32
+    pub rest: [[f32; 4]; 4] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32]]
+    pub bone_mat: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+    pub length: f32 = 0.0f32
+    pub flag: i32 = 0i32
+    pub segments: i16 = 0i16
+    pub inherit_scale_mode: i32 = 0i32
+}
+
+pub fn Bone.default() -> Bone {
+    return Bone {}
+}
+
+pub fn Bone.rest_matrix(b: Bone) -> [[f32; 4]; 4] {
+    return b.rest
+}
+
+pub fn Bone.parent_bone(b: Bone, armature: Armature) -> Option<Bone> {
+    if b.parent is .Some(pi) {
+        return armature.bones.get_cloned(pi)
+    }
+    .None
+}
+
+pub fn Bone.child_bones(b: Bone, armature: Armature) -> Vec<Bone> {
+    let out = Vec.with_capacity<Bone>(b.children.len())
+    let i = 0u64
+    while i < b.children.len() {
+        let ci = b.children[i]
+        if armature.bones.get_cloned(ci) is .Some(cb) {
+            out.push(cb)
+        }
+        i += 1u64
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Armature {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub flag: i32 = 0i32
+    pub bones: Vec<Bone> = []
+    pub roots: Vec<u64> = []
+}
+
+pub fn Armature.default() -> Armature {
+    return Armature {}
+}
+
+pub fn Armature.bone(a: Armature, name: str) -> Option<Bone> {
+    let i = 0u64
+    while i < a.bones.len() {
+        if a.bones[i].name == name {
+            return a.bones.get_cloned(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Armature.root_bones(a: Armature) -> Vec<Bone> {
+    let out = Vec.with_capacity<Bone>(a.roots.len())
+    let i = 0u64
+    while i < a.roots.len() {
+        let ri = a.roots[i]
+        if a.bones.get_cloned(ri) is .Some(b) {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct NlaStrip {
+    pub action: u64 = 0u64
+    pub slot_handle: i32 = 0i32
+    pub start: f32 = 0.0f32
+    pub end: f32 = 0.0f32
+    pub actstart: f32 = 0.0f32
+    pub actend: f32 = 0.0f32
+    pub repeat: f32 = 0.0f32
+    pub scale: f32 = 0.0f32
+    pub influence: f32 = 0.0f32
+    pub blend_mode: i32 = 0i32
+    pub extend_mode: i32 = 0i32
+    pub flags: i32 = 0i32
+    pub blend_in: f32 = 0.0f32
+    pub blend_out: f32 = 0.0f32
+}
+
+pub fn NlaStrip.default() -> NlaStrip {
+    return NlaStrip {}
+}
+
+@derive(Eq, Show)
+pub struct NlaTrack {
+    pub flags: i32 = 0i32
+    pub strips: Vec<NlaStrip> = []
+}
+
+pub fn NlaTrack.default() -> NlaTrack {
+    return NlaTrack {}
+}
+
+@derive(Eq, Show)
+pub struct AnimData {
+    pub action: u64 = 0u64
+    pub slot_handle: i32 = 0i32
+    pub influence: f32 = 0.0f32
+    pub blend_mode: i32 = 0i32
+    pub extend_mode: i32 = 0i32
+    pub flags: i32 = 0i32
+    pub tracks: Vec<NlaTrack> = []
+}
+
+pub fn AnimData.default() -> AnimData {
+    return AnimData {}
+}
+
+// --------------------------------------------------------------- pose data
+
+@derive(Eq, Show)
+pub struct Pose {
+    pub channels: Vec<PoseChannel> = []
+}
+
+pub fn Pose.default() -> Pose {
+    return Pose {}
+}
+
+@derive(Eq, Show)
+pub struct PoseChannel {
+    pub name: str = ""
+    pub location: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation_euler: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation_quaternion: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub axis: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub angle: f32 = 0.0f32
+    pub rotation_mode: i32 = 0i32
+    pub scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub constraints: Vec<Constraint> = []
+}
+
+pub fn PoseChannel.default() -> PoseChannel {
+    return PoseChannel {}
+}
+
+@derive(Eq, Show)
+pub struct Constraint {
+    pub name: str = ""
+    pub kind: i32 = 0i32
+    pub flags: i32 = 0i32
+    pub influence: f32 = 1.0f32
+    pub owner_space: i32 = 0i32
+    pub target_space: i32 = 0i32
+    pub target: u64 = 0u64
+    pub subtarget: str = ""
+    pub head_tail: f32 = 0.0f32
+    pub data_flags: i32 = 0i32
+    pub inverse: [[f32; 4]; 4] = [[1.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]]
+    pub min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub track_axis: i32 = 0i32
+    pub up_axis: i32 = 0i32
+    pub pole_target: u64 = 0u64
+    pub pole_subtarget: str = ""
+    pub pole_angle: f32 = 0.0f32
+    pub chain_length: u64 = 0u64
+    pub iterations: u64 = 0u64
+    pub mix_mode: i32 = 0i32
+    pub euler_order: i32 = 0i32
+    pub power: f32 = 1.0f32
+}
+
+pub fn Constraint.default() -> Constraint {
+    return Constraint {}
+}
+
+pub fn Pose.channel(p: Pose, name: str) -> Option<view PoseChannel> from { p } {
+    let i = 0u64
+    while i < p.channels.len() {
+        if p.channels.get_view(i) is .Some(ch) {
+            if ch.name == name {
+                return .Some(ch)
+            }
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+// ------------------------------------------------------------- shape keys
+
+@derive(Eq)
+pub struct ShapeKeys {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub relative: bool = false
+    pub time: f32 = 0.0f32
+    pub basis: u64 = 0u64
+    pub blocks: Vec<KeyBlock> = []
+}
+
+
+pub fn ShapeKeys.default() -> ShapeKeys {
+    return ShapeKeys {}
+}
+
+@derive(Eq)
+pub struct KeyBlock {
+    pub name: str = ""
+    pub positions: Vec<[f32; 3]> = []
+    pub relative: u64 = 0u64
+    pub value: f32 = 0.0f32
+    pub slider_min: f32 = 0.0f32
+    pub slider_max: f32 = 1.0f32
+    pub position: f32 = 0.0f32
+    pub interpolation: i32 = 0i32
+    pub muted: bool = false
+    pub vertex_group: str = ""
+}
+
+pub fn KeyBlock.default() -> KeyBlock {
+    return KeyBlock {}
+}
+
+// ------------------------------------------------------------- material data
+
+@derive(Eq, Show)
+pub enum SocketValue {
+    None
+    Float(f32)
+    Vector([f32; 4])
+    Color([f32; 4])
+    Int(i32)
+    Bool(bool)
+    String(str)
+    Image(u64)
+    Object(u64)
+    Material(u64)
+    Texture(u64)
+    Menu(i32)
+}
+
+pub fn SocketValue.default() -> SocketValue {
+    return SocketValue.None
+}
+
+pub fn SocketValue.as_f32(v: SocketValue) -> Option<f32> {
+    match v.clone() {
+        .Float(x) => .Some(x)
+        _ => .None
+    }
+}
+
+pub fn SocketValue.as_color(v: SocketValue) -> Option<[f32; 4]> {
+    match v.clone() {
+        .Color(x) => .Some(x)
+        .Vector(x) => .Some(x)
+        _ => .None
+    }
+}
+
+pub fn SocketValue.as_vector(v: SocketValue) -> Option<[f32; 3]> {
+    match SocketValue.as_color(v) {
+        .Some(c) => .Some([c[0], c[1], c[2]])
+        .None => .None
+    }
+}
+
+pub fn SocketValue.as_int(v: SocketValue) -> Option<i64> {
+    match v.clone() {
+        .Int(x) => .Some(x.to_i64())
+        .Menu(x) => .Some(x.to_i64())
+        .Bool(b) => .Some(if b { 1i64 } else { 0i64 })
+        .Float(f) => .Some(f.to_i64())
+        _ => .None
+    }
+}
+
+pub fn SocketValue.as_str(v: SocketValue) -> Option<str> {
+    match v.clone() {
+        .String(s) => .Some(s)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Socket {
+    pub old: u64 = 0u64
+    pub identifier: str = ""
+    pub name: str = ""
+    pub idname: str = ""
+    pub type_code: i32 = 0i32
+    pub flag: i32 = 0i32
+    pub in_out: i32 = 0i32
+    pub is_input: bool = false
+    pub is_output: bool = false
+    pub linked: bool = false
+    pub default: SocketValue = .None
+}
+
+pub fn Socket.default() -> Socket {
+    return Socket {}
+}
+
+priv fn bt_socket_type_name(code: i32) -> str {
+    if code == 0i32 { return "FLOAT" }
+    if code == 1i32 { return "VECTOR" }
+    if code == 2i32 { return "RGBA" }
+    if code == 3i32 { return "SHADER" }
+    if code == 4i32 { return "BOOLEAN" }
+    if code == 6i32 { return "INT" }
+    if code == 7i32 { return "STRING" }
+    if code == 8i32 { return "OBJECT" }
+    if code == 9i32 { return "IMAGE" }
+    if code == 10i32 { return "GEOMETRY" }
+    if code == 11i32 { return "COLLECTION" }
+    if code == 12i32 { return "TEXTURE" }
+    if code == 13i32 { return "MATERIAL" }
+    if code == 14i32 { return "ROTATION" }
+    if code == 15i32 { return "MENU" }
+    if code == 16i32 { return "MATRIX" }
+    if code == 17i32 { return "BUNDLE" }
+    if code == 18i32 { return "CLOSURE" }
+    return "CUSTOM"
+}
+
+pub fn Socket.type_name(s: Socket) -> str {
+    return bt_socket_type_name(s.type_code)
+}
+
+pub fn Socket.value(s: Socket) -> SocketValue {
+    return s.default.clone()
+}
+
+pub fn Socket.default_value(s: Socket) -> SocketValue {
+    return s.default.clone()
+}
+
+pub fn Socket.float(s: Socket) -> f32 {
+    match s.default.clone() {
+        .Float(v) => v
+        .Int(v) => v.to_f32()
+        .Bool(v) => if v { 1.0f32 } else { 0.0f32 }
+        .Vector(v) => v[0]
+        .Color(v) => v[0]
+        _ => 0.0f32
+    }
+}
+
+pub fn Socket.color(s: Socket) -> [f32; 4] {
+    match s.default.clone() {
+        .Color(v) => v
+        .Vector(v) => v
+        .Float(v) => [v, v, v, 1.0f32]
+        _ => [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn Socket.rgba(s: Socket) -> [f32; 4] {
+    return Socket.color(s)
+}
+
+pub fn Socket.vector(s: Socket) -> [f32; 3] {
+    let c = Socket.color(s)
+    return [c[0], c[1], c[2]]
+}
+
+pub fn Socket.int(s: Socket) -> i64 {
+    match SocketValue.as_int(s.default) {
+        .Some(v) => v
+        .None => 0i64
+    }
+}
+
+pub fn Socket.bool_value(s: Socket) -> bool {
+    match s.default.clone() {
+        .Bool(v) => v
+        .Int(v) => v != 0i32
+        .Menu(v) => v != 0i32
+        .Float(v) => v != 0.0f32
+        _ => false
+    }
+}
+
+pub fn Socket.string(s: Socket) -> str {
+    match SocketValue.as_str(s.default) {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+pub fn Socket.is_linked(s: Socket) -> bool {
+    return s.linked
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    pub old: u64 = 0u64
+    pub from_node: u64 = 0u64
+    pub to_node: u64 = 0u64
+    pub from_socket: u64 = 0u64
+    pub to_socket: u64 = 0u64
+    pub from_node_name: str = ""
+    pub to_node_name: str = ""
+    pub from_socket_name: str = ""
+    pub to_socket_name: str = ""
+    pub from_socket_identifier: str = ""
+    pub to_socket_identifier: str = ""
+    pub flag: i32 = 0i32
+    pub multi_input_index: i32 = 0i32
+    pub muted: bool = false
+}
+
+pub fn Link.default() -> Link {
+    return Link {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct RampStop {
+    pub position: f32 = 0.0f32
+    pub pos: f32 = 0.0f32
+    pub color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+pub fn RampStop.default() -> RampStop {
+    return RampStop {}
+}
+
+@derive(Eq, Show)
+pub struct ColorRamp {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub storage_old: u64 = 0u64
+    pub interpolation: u8 = 0u8
+    pub hue_interpolation: u8 = 0u8
+    pub color_mode: u8 = 0u8
+    pub active: u64 = 0u64
+    pub stops: Vec<RampStop> = []
+}
+
+pub fn ColorRamp.default() -> ColorRamp {
+    return ColorRamp {}
+}
+
+@derive(Eq, Show)
+pub struct PrincipledBsdf {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub base_color: [f32; 4] = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+    pub metallic: f32 = 0.0f32
+    pub roughness: f32 = 0.0f32
+    pub ior: f32 = 0.0f32
+    pub alpha: f32 = 0.0f32
+    pub normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub weight: f32 = 0.0f32
+    pub diffuse_roughness: f32 = 0.0f32
+    pub subsurface_weight: f32 = 0.0f32
+    pub subsurface_radius: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub subsurface_scale: f32 = 0.0f32
+    pub subsurface_ior: f32 = 0.0f32
+    pub subsurface_anisotropy: f32 = 0.0f32
+    pub specular_ior_level: f32 = 0.0f32
+    pub specular_tint: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub anisotropic: f32 = 0.0f32
+    pub anisotropic_rotation: f32 = 0.0f32
+    pub tangent: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub transmission_weight: f32 = 0.0f32
+    pub transmission_dispersion: f32 = 0.0f32
+    pub transmission_dispersion_scale: f32 = 0.0f32
+    pub transmission_dispersion_abbe_number: f32 = 0.0f32
+    pub coat_weight: f32 = 0.0f32
+    pub coat_roughness: f32 = 0.0f32
+    pub coat_ior: f32 = 0.0f32
+    pub coat_tint: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub coat_normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub sheen_weight: f32 = 0.0f32
+    pub sheen_roughness: f32 = 0.0f32
+    pub sheen_tint: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub emission_color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub emission_strength: f32 = 0.0f32
+    pub thin_wall: bool = false
+    pub thin_film_thickness: f32 = 0.0f32
+    pub thin_film_ior: f32 = 0.0f32
+    pub inputs: Vec<Socket> = []
+}
+
+pub fn PrincipledBsdf.default() -> PrincipledBsdf {
+    return PrincipledBsdf {}
+}
+
+@derive(Eq, Show)
+pub struct Noise {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub dimensions: i32 = 0i32
+    pub noise_type: u8 = 0u8
+    pub normalize: bool = false
+    pub vector: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub scale: f32 = 0.0f32
+    pub detail: f32 = 0.0f32
+    pub roughness: f32 = 0.0f32
+    pub lacunarity: f32 = 0.0f32
+    pub offset: f32 = 0.0f32
+    pub gain: f32 = 0.0f32
+    pub distortion: f32 = 0.0f32
+}
+
+pub fn Noise.default() -> Noise {
+    return Noise {}
+}
+
+@derive(Eq, Show)
+pub struct Wave {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub wave_type: i32 = 0i32
+    pub bands_direction: i32 = 0i32
+    pub rings_direction: i32 = 0i32
+    pub wave_profile: i32 = 0i32
+    pub scale: f32 = 0.0f32
+    pub distortion: f32 = 0.0f32
+    pub detail: f32 = 0.0f32
+    pub detail_scale: f32 = 0.0f32
+    pub detail_roughness: f32 = 0.0f32
+    pub phase_offset: f32 = 0.0f32
+}
+
+pub fn Wave.default() -> Wave {
+    return Wave {}
+}
+
+@derive(Eq, Show)
+pub struct ImageTexture {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub image_name: Option<str> = .None
+    pub image: Option<str> = .None
+    pub image_old: u64 = 0u64
+    pub projection: i32 = 0i32
+    pub interpolation: i32 = 0i32
+    pub extension: i32 = 0i32
+    pub projection_blend: f32 = 0.0f32
+    pub color_space: i32 = 0i32
+}
+
+pub fn ImageTexture.default() -> ImageTexture {
+    return ImageTexture {}
+}
+
+@derive(Eq, Show)
+pub struct Bump {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub invert: bool = false
+    pub strength: f32 = 0.0f32
+    pub distance: f32 = 0.0f32
+    pub filter_width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn Bump.default() -> Bump {
+    return Bump {}
+}
+
+@derive(Eq, Show)
+pub struct Mix {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub data_type: i32 = 0i32
+    pub factor_mode: i32 = 0i32
+    pub clamp_factor: bool = false
+    pub clamp_result: bool = false
+    pub blend_type: i32 = 0i32
+    pub factor: f32 = 0.0f32
+    pub factor_vector: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub a_float: f32 = 0.0f32
+    pub b_float: f32 = 0.0f32
+    pub a_vector: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub b_vector: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub a_color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub b_color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn Mix.default() -> Mix {
+    return Mix {}
+}
+
+@derive(Eq, Show)
+pub struct Mapping {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub mapping_type: i32 = 0i32
+    pub vector: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub location: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub scale: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn Mapping.default() -> Mapping {
+    return Mapping {}
+}
+
+@derive(Eq, Show)
+pub struct TexCoord {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub object: Option<u64> = .None
+    pub object_name: Option<str> = .None
+    pub from_instancer: bool = false
+}
+
+pub fn TexCoord.default() -> TexCoord {
+    return TexCoord {}
+}
+
+@derive(Eq, Show)
+pub struct Node {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub idname: str = ""
+    pub label: str = ""
+    pub node_type: i16 = 0i16
+    pub identifier: i32 = 0i32
+    pub flag: i32 = 0i32
+    pub location: [f32; 2] = [0.0f32, 0.0f32]
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub custom1: i16 = 0i16
+    pub custom2: i16 = 0i16
+    pub custom3: f32 = 0.0f32
+    pub custom4: f32 = 0.0f32
+    pub id: u64 = 0u64
+    pub inputs: Vec<Socket> = []
+    pub outputs: Vec<Socket> = []
+    pub principled: Option<PrincipledBsdf> = .None
+    pub noise: Option<Noise> = .None
+    pub wave: Option<Wave> = .None
+    pub image: Option<ImageTexture> = .None
+    pub color_ramp: Option<ColorRamp> = .None
+    pub bump: Option<Bump> = .None
+    pub mix: Option<Mix> = .None
+    pub mapping: Option<Mapping> = .None
+    pub tex_coord: Option<TexCoord> = .None
+}
+
+pub fn Node.default() -> Node {
+    return Node {}
+}
+
+priv fn bt_find_socket(sockets: [Socket], name: str) -> Option<view Socket> from { sockets } {
+    let i = 0u64
+    while i < sockets.len() {
+        if sockets[i].identifier == name {
+            return .Some(sockets[i])
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < sockets.len() {
+        if sockets[j].name == name {
+            return .Some(sockets[j])
+        }
+        j += 1u64
+    }
+    let k = 0u64
+    while k < sockets.len() {
+        if sockets[k].idname == name {
+            return .Some(sockets[k])
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn bt_find_socket_first2(sockets: [Socket], first: str, second: str) -> Option<view Socket> from { sockets } {
+    if bt_find_socket(sockets, first) is .Some(s) {
+        return .Some(s)
+    }
+    bt_find_socket(sockets, second)
+}
+
+pub fn Node.input(n: Node, name: str) -> Option<view Socket> from { n } {
+    return bt_find_socket(n.inputs.view_of(), name)
+}
+
+pub fn Node.output(n: Node, name: str) -> Option<view Socket> from { n } {
+    return bt_find_socket(n.outputs.view_of(), name)
+}
+
+pub fn Node.socket(n: Node, name: str) -> Option<view Socket> from { n } {
+    if Node.input(n, name) is .Some(s) {
+        return .Some(s)
+    }
+    Node.output(n, name)
+}
+
+pub fn Node.legacy_type(n: Node) -> i16 {
+    return n.node_type
+}
+
+pub fn Node.label_or_name(n: Node) -> str {
+    if n.label.is_empty() {
+        return n.name.clone()
+    }
+    n.label.clone()
+}
+
+pub fn Node.get_principled(n: Node) -> Option<view PrincipledBsdf> from { n } {
+    if n.principled is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_noise(n: Node) -> Option<view Noise> from { n } {
+    if n.noise is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_wave(n: Node) -> Option<view Wave> from { n } {
+    if n.wave is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_image(n: Node) -> Option<view ImageTexture> from { n } {
+    if n.image is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_color_ramp(n: Node) -> Option<view ColorRamp> from { n } {
+    if n.color_ramp is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.ramp(n: Node) -> Option<view ColorRamp> from { n } {
+    Node.get_color_ramp(n)
+}
+
+pub fn Node.get_bump(n: Node) -> Option<view Bump> from { n } {
+    if n.bump is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_mix(n: Node) -> Option<view Mix> from { n } {
+    if n.mix is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_mapping(n: Node) -> Option<view Mapping> from { n } {
+    if n.mapping is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_tex_coord(n: Node) -> Option<view TexCoord> from { n } {
+    if n.tex_coord is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn Node.get_stops(n: Node) -> Option<Vec<RampStop>> {
+    if Node.get_color_ramp(n) is .Some(r) {
+        return .Some(r.stops.clone())
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct NodeTree {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub idname: str = ""
+    pub description: str = ""
+    pub tree_type: i32 = 0i32
+    pub owner_id: u64 = 0u64
+    pub nodes: Vec<Node> = []
+    pub links: Vec<Link> = []
+}
+
+pub fn NodeTree.default() -> NodeTree {
+    return NodeTree {}
+}
+
+pub fn NodeTree.node(t: NodeTree, name: str) -> Option<view Node> from { t } {
+    let i = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].name == name || t.nodes[i].label == name {
+            return .Some(t.nodes[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn NodeTree.node_by_idname(t: NodeTree, idname: str) -> Option<view Node> from { t } {
+    let i = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].idname == idname {
+            return .Some(t.nodes[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn NodeTree.nodes_of(t: NodeTree, idname: str) -> Vec<Node> {
+    let out = Vec.new<Node>()
+    let i = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].idname == idname {
+            out.push(t.nodes[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn NodeTree.principled(t: NodeTree) -> Option<view Node> from { t } {
+    let outputs = Set.new<u64>()
+    let i = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].idname == "ShaderNodeOutputMaterial" {
+            outputs.insert(t.nodes[i].old)
+        }
+        i += 1u64
+    }
+    let connected = Set.new<u64>()
+    let li = 0u64
+    while li < t.links.len() {
+        if outputs.contains(t.links[li].to_node) {
+            connected.insert(t.links[li].from_node)
+        }
+        li += 1u64
+    }
+    let ni = 0u64
+    while ni < t.nodes.len() {
+        if t.nodes[ni].idname == "ShaderNodeBsdfPrincipled" && connected.contains(t.nodes[ni].old) && bt_find_socket(t.nodes[ni].inputs.view_of(), "Base Color") is .Some(_) {
+            return .Some(t.nodes[ni])
+        }
+        ni += 1u64
+    }
+    let fi = 0u64
+    while fi < t.nodes.len() {
+        if t.nodes[fi].idname == "ShaderNodeBsdfPrincipled" {
+            return .Some(t.nodes[fi])
+        }
+        fi += 1u64
+    }
+    .None
+}
+
+pub fn NodeTree.principled_bsdf(t: NodeTree) -> Option<view PrincipledBsdf> from { t } {
+    if NodeTree.principled(t) is .Some(node) {
+        if Node.get_principled(node) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+pub fn NodeTree.bsdf(t: NodeTree) -> Option<view PrincipledBsdf> from { t } {
+    NodeTree.principled_bsdf(t)
+}
+
+pub fn NodeTree.output(t: NodeTree) -> Option<view Node> from { t } {
+    NodeTree.node_by_idname(t, "ShaderNodeOutputMaterial")
+}
+
+pub fn NodeTree.input(t: NodeTree, node: str, socket: str) -> Option<view Socket> from { t } {
+    if NodeTree.node(t, node) is .Some(n) {
+        return Node.input(n, socket)
+    }
+    .None
+}
+
+pub fn NodeTree.output_socket(t: NodeTree, node: str, socket: str) -> Option<view Socket> from { t } {
+    if NodeTree.node(t, node) is .Some(n) {
+        return Node.output(n, socket)
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Material {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub r: f32 = 0.0f32
+    pub g: f32 = 0.0f32
+    pub b: f32 = 0.0f32
+    pub a: f32 = 1.0f32
+    pub base_color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub metallic: f32 = 0.0f32
+    pub roughness: f32 = 0.0f32
+    pub use_nodes: bool = false
+    pub node_tree: Option<NodeTree> = .None
+}
+
+pub fn Material.default() -> Material {
+    return Material {}
+}
+
+pub fn Material.nodetree(m: Material) -> Option<view NodeTree> from { m } {
+    if m.node_tree is .Some(t) {
+        return .Some(t)
+    }
+    .None
+}
+
+pub fn Material.get_node_tree(m: Material) -> Option<view NodeTree> from { m } {
+    if m.node_tree is .Some(t) {
+        return .Some(t)
+    }
+    .None
+}
+
+pub fn Material.bsdf(m: Material) -> Option<PrincipledBsdf> {
+    if m.node_tree is .Some(t) {
+        if NodeTree.bsdf(t) is .Some(b) {
+            return .Some(b.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn Material.principled(m: Material) -> Option<PrincipledBsdf> {
+    Material.bsdf(m)
+}
+
+pub fn Material.get_base_color(m: Material) -> [f32; 4] {
+    return m.base_color
+}
+
+// ---------------------------------------------------------- scene data
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SensorFit {
+    Auto
+    Horizontal
+    Vertical
+}
+
+pub fn SensorFit.default() -> SensorFit {
+    return SensorFit.Auto
+}
+
+pub fn SensorFit.from_raw(raw: i64) -> SensorFit {
+    if raw == 1i64 {
+        return SensorFit.Horizontal
+    }
+    if raw == 2i64 {
+        return SensorFit.Vertical
+    }
+    return SensorFit.Auto
+}
+
+pub fn SensorFit.as_str(s: SensorFit) -> str {
+    match s {
+        .Auto => "AUTO"
+        .Horizontal => "HORIZONTAL"
+        .Vertical => "VERTICAL"
+    }
+}
+
+pub fn SensorFit.matches_name(s: SensorFit, other: str) -> bool {
+    return std.text.eq_ignore_ascii_case(s.as_str(), other)
+}
+
+@derive(Eq, Show)
+pub struct DofSettings {
+    pub enabled: bool = false
+    pub focus_object: Option<u64> = .None
+    pub focus_object_name: Option<str> = .None
+    pub focus_subtarget: str = ""
+    pub focus_distance: f32 = 10.0f32
+    pub aperture_fstop: f32 = 2.8f32
+    pub aperture_rotation: f32 = 0.0f32
+    pub aperture_ratio: f32 = 1.0f32
+    pub aperture_blades: i32 = 0i32
+}
+
+pub fn DofSettings.default() -> DofSettings {
+    return DofSettings {}
+}
+
+@derive(Eq, Show)
+pub struct Camera {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub kind: str = "PERSP"
+    pub ty: str = "PERSP"
+    pub camera_type: i32 = 0i32
+    pub lens: f32 = 50.0f32
+    pub sensor_x: f32 = 36.0f32
+    pub sensor_y: f32 = 24.0f32
+    pub sensor_width: f32 = 36.0f32
+    pub sensor_height: f32 = 24.0f32
+    pub sensor_fit: SensorFit = .Auto
+    pub shift_x: f32 = 0.0f32
+    pub shift_y: f32 = 0.0f32
+    pub shiftx: f32 = 0.0f32
+    pub shifty: f32 = 0.0f32
+    pub clip_start: f32 = 0.1f32
+    pub clip_end: f32 = 100.0f32
+    pub clipsta: f32 = 0.1f32
+    pub clipend: f32 = 100.0f32
+    pub ortho_scale: f32 = 6.0f32
+    pub use_dof: bool = false
+    pub focus_object: Option<u64> = .None
+    pub focus_object_name: Option<str> = .None
+    pub focus_subtarget: str = ""
+    pub focus_distance: f32 = 10.0f32
+    pub aperture_fstop: f32 = 2.8f32
+    pub aperture_rotation: f32 = 0.0f32
+    pub aperture_ratio: f32 = 1.0f32
+    pub aperture_blades: i32 = 0i32
+    pub dof: DofSettings = DofSettings {}
+}
+
+pub fn Camera.default() -> Camera {
+    return Camera {}
+}
+
+pub fn Camera.is_ortho(c: Camera) -> bool {
+    return c.camera_type == 1i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LightType {
+    Point
+    Sun
+    Spot
+    Area
+    Other(i32)
+}
+
+pub fn LightType.default() -> LightType {
+    return LightType.Point
+}
+
+pub fn LightType.from_raw(raw: i32) -> LightType {
+    match raw {
+        0i32 => LightType.Point
+        1i32 => LightType.Sun
+        2i32 => LightType.Spot
+        4i32 => LightType.Area
+        other => LightType.Other(other)
+    }
+}
+
+pub fn LightType.as_str(t: LightType) -> str {
+    match t {
+        .Point => "POINT"
+        .Sun => "SUN"
+        .Spot => "SPOT"
+        .Area => "AREA"
+        .Other(_) => "OTHER"
+    }
+}
+
+pub fn LightType.raw(t: LightType) -> i32 {
+    match t {
+        .Point => 0i32
+        .Sun => 1i32
+        .Spot => 2i32
+        .Area => 4i32
+        .Other(v) => v
+    }
+}
+
+pub fn LightType.matches_name(t: LightType, other: str) -> bool {
+    if std.text.eq_ignore_ascii_case(t.as_str(), other) {
+        return true
+    }
+    match t {
+        .Point => return std.text.eq_ignore_ascii_case(other, "local"),
+        .Area => return std.text.eq_ignore_ascii_case(other, "rect"),
+        .Sun => return std.text.eq_ignore_ascii_case(other, "directional"),
+        _ => return false
+    }
+}
+
+@derive(Eq, Show)
+pub struct Light {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub kind: str = "POINT"
+    pub ty: LightType = .Point
+    pub light_type: i32 = 0i32
+    pub energy: f32 = 0.0f32
+    pub exposure: f32 = 0.0f32
+    pub temperature: f32 = 6500.0f32
+    pub color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub rgb: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub r: f32 = 1.0f32
+    pub g: f32 = 1.0f32
+    pub b: f32 = 1.0f32
+    pub radius: f32 = 0.0f32
+    pub spot_size: f32 = 0.78539816f32
+    pub spot_blend: f32 = 0.15f32
+    pub spotsize: f32 = 0.78539816f32
+    pub spotblend: f32 = 0.15f32
+    pub sun_angle: f32 = 0.009180433f32
+    pub area_shape: str = "OTHER"
+    pub area_shape_id: i32 = 0i32
+    pub area_size: f32 = 0.25f32
+    pub area_size_x: f32 = 0.25f32
+    pub area_size_y: f32 = 0.25f32
+    pub area_size_z: f32 = 0.25f32
+    pub area_spread: f32 = 3.1415927f32
+    pub use_shadow: bool = false
+    pub use_soft_falloff: bool = false
+    pub use_temperature: bool = false
+    pub normalized: bool = true
+    pub use_nodes: bool = false
+    pub mode: u32 = 0u32
+}
+
+pub fn Light.default() -> Light {
+    return Light {}
+}
+
+pub fn Light.is_point(l: Light) -> bool {
+    return l.light_type == 0i32
+}
+
+pub fn Light.is_sun(l: Light) -> bool {
+    return l.light_type == 1i32
+}
+
+pub fn Light.is_spot(l: Light) -> bool {
+    return l.light_type == 2i32
+}
+
+// ------------------------------------------------------------- mesh data
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MeshDomain {
+    Point
+    Edge
+    Face
+    Corner
+    Other
+}
+
+pub fn MeshDomain.default() -> MeshDomain {
+    return MeshDomain.Point
+}
+
+pub fn MeshDomain.as_str(d: MeshDomain) -> str {
+    match d {
+        .Point => "POINT"
+        .Edge => "EDGE"
+        .Face => "FACE"
+        .Corner => "CORNER"
+        .Other => "OTHER"
+    }
+}
+
+@derive(Eq)
+pub enum AttributeValues {
+    Bool { values: Vec<bool> }
+    Int { values: Vec<i32> }
+    Float { values: Vec<f32> }
+    Vector { values: Vec<[f32; 3]> }
+}
+
+pub fn AttributeValues.default() -> AttributeValues {
+    return AttributeValues.Bool { values: [] }
+}
+
+@derive(Eq)
+pub struct GenericAttribute {
+    pub name: str = ""
+    pub domain: MeshDomain = .Point
+    pub values: AttributeValues = .Bool { values: [] }
+    pub single: bool = false
+}
+
+pub fn GenericAttribute.default() -> GenericAttribute {
+    return GenericAttribute {}
+}
+
+@derive(Eq)
+pub struct Float2Attribute {
+    pub name: str = ""
+    pub domain: MeshDomain = MeshDomain.Point
+    pub values: Vec<[f32; 2]> = []
+}
+
+pub fn Float2Attribute.default() -> Float2Attribute {
+    return Float2Attribute {}
+}
+
+@derive(Eq)
+pub struct ColorAttribute {
+    pub name: str = ""
+    pub domain: MeshDomain = MeshDomain.Point
+    pub values: Vec<[f32; 4]> = []
+}
+
+pub fn ColorAttribute.default() -> ColorAttribute {
+    return ColorAttribute {}
+}
+
+@derive(Eq)
+pub enum CustomNormals {
+    Float { domain: MeshDomain, values: Vec<[f32; 3]> }
+    Encoded { domain: MeshDomain, values: Vec<[i16; 2]> }
+}
+
+pub fn CustomNormals.default() -> CustomNormals {
+    return CustomNormals.Float { domain: MeshDomain.Point, values: [] }
+}
+
+@derive(Eq)
+pub struct Mesh {
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub positions: Vec<[f32; 3]> = []
+    pub edges: Vec<[i32; 2]> = []
+    pub corner_verts: Vec<i32> = []
+    pub corner_edges: Vec<i32> = []
+    pub face_offsets: Vec<i32> = []
+    pub uvs: Vec<[f32; 2]> = []
+    pub active_uv_index: Option<u64> = .None
+    pub uv_maps: Vec<Float2Attribute> = []
+    pub float2_attributes: Vec<Float2Attribute> = []
+    pub material_indices: Vec<i32> = []
+    pub sharp_face: Vec<bool> = []
+    pub sharp_edge: Vec<bool> = []
+    pub vertex_groups: Vec<str> = []
+    pub weights: Vec<Vec<(u32, f32)>> = []
+    pub custom_normals: Option<CustomNormals> = .None
+    pub normals: Vec<[f32; 3]> = []
+    pub colors: Vec<ColorAttribute> = []
+}
+
+pub fn Mesh.default() -> Mesh {
+    return Mesh {}
+}
+
+pub fn Mesh.empty() -> Mesh {
+    return Mesh {}
+}
+
+pub fn Mesh.uv_map(m: Mesh, name: str) -> Option<view Float2Attribute> from { m } {
+    let i = 0u64
+    while i < m.uv_maps.len() {
+        if m.uv_maps[i].name == name {
+            return m.uv_maps.get_view(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Mesh.face_count(m: Mesh) -> u64 {
+    if m.face_offsets.len() == 0u64 {
+        return 0u64
+    }
+    m.face_offsets.len() - 1u64
+}
+
+/// Vertex indices of one face, or None when the face index or offsets are invalid.
+pub fn Mesh.face_verts(m: Mesh, face: u64) -> Option<Vec<u32>> {
+    let .Some(start_i) = m.face_offsets.get_cloned(face) else {
+        return .None
+    }
+    let .Some(next_i) = m.face_offsets.get_cloned(face + 1u64) else {
+        return .None
+    }
+    if start_i < 0i32 || next_i < 0i32 {
+        return .None
+    }
+    let start = start_i.to_u64()
+    let end = next_i.to_u64()
+    if end < start || end > m.corner_verts.len() {
+        return .None
+    }
+    let out = Vec.with_capacity<u32>(end - start)
+    let i = start
+    while i < end {
+        let v = m.corner_verts[i]
+        if v < 0i32 {
+            return .None
+        }
+        out.push(v.to_u32())
+        i += 1u64
+    }
+    .Some(out)
+}
+
+// --------------------------------------------------------- linked data
+
+@derive(Eq, Hash, Show)
+pub struct IdKey {
+    pub code: str = ""
+    pub name: str = ""
+}
+
+pub fn IdKey.default() -> IdKey {
+    return IdKey {}
+}
+
+pub fn IdKey.new(code: str, name: str) -> IdKey {
+    return IdKey { code: code.clone(), name: name.clone() }
+}
+
+pub fn IdKey.to_str(k: IdKey) -> str {
+    return "${k.code}${k.name}"
+}
+
+@derive(Eq, Show)
+pub struct IdLocation {
+    pub file: u64 = 0u64
+    pub old: u64 = 0u64
+    pub key: IdKey = IdKey {}
+}
+
+pub fn IdLocation.default() -> IdLocation {
+    return IdLocation {}
+}
+
+@derive(Eq, Show)
+pub struct IdPointer {
+    pub pointer: u64 = 0u64
+    pub id: Option<IdLocation> = .None
+    pub original: Option<IdLocation> = .None
+}
+
+pub fn IdPointer.default() -> IdPointer {
+    return IdPointer {}
+}
+
+pub fn IdPointer.is_null(p: IdPointer) -> bool {
+    return p.pointer == 0u64
+}
+
+@derive(Eq, Show)
+pub struct OverrideOperation {
+    pub operation: i16 = 0i16
+    pub flag: i16 = 0i16
+    pub tag: i16 = 0i16
+    pub subitem_reference_name: Option<str> = .None
+    pub subitem_local_name: Option<str> = .None
+    pub subitem_reference_index: i32 = -1i32
+    pub subitem_local_index: i32 = -1i32
+    pub subitem_reference_id: IdPointer = IdPointer {}
+    pub subitem_local_id: IdPointer = IdPointer {}
+    pub label: Option<str> = .None
+    pub tooltip: Option<str> = .None
+}
+
+pub fn OverrideOperation.default() -> OverrideOperation {
+    return OverrideOperation {}
+}
+
+pub fn OverrideOperation.is_insert(op: OverrideOperation) -> bool {
+    return op.operation == OVERRIDE_OP_INSERT_AFTER || op.operation == OVERRIDE_OP_INSERT_BEFORE
+}
+
+pub fn OverrideOperation.is_remove(op: OverrideOperation) -> bool {
+    return op.operation == OVERRIDE_OP_REMOVE
+}
+
+@derive(Eq, Show)
+pub struct OverrideProperty {
+    pub rna_path: str = ""
+    pub rna_prop_type: i32 = 0i32
+    pub tag: i16 = 0i16
+    pub operations: Vec<OverrideOperation> = []
+    pub operations_truncated: bool = false
+}
+
+pub fn OverrideProperty.default() -> OverrideProperty {
+    return OverrideProperty {}
+}
+
+@derive(Eq, Show)
+pub struct IdOverride {
+    pub reference: IdPointer = IdPointer {}
+    pub hierarchy_root: IdPointer = IdPointer {}
+    pub flag: i32 = 0i32
+    pub properties: Vec<OverrideProperty> = []
+    pub properties_truncated: bool = false
+}
+
+pub fn IdOverride.default() -> IdOverride {
+    return IdOverride {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnresolvedReason {
+    BadLibrary
+    MissingLibrary
+    LimitedLibrary
+    UnavailableLibrary
+    NotFound
+    Cycle
+}
+
+pub fn UnresolvedReason.default() -> UnresolvedReason {
+    return UnresolvedReason.BadLibrary
+}
+
+@derive(Copy, Eq, Show)
+pub enum IdResolution {
+    Local
+    Resolved
+    Embedded
+    Unresolved(UnresolvedReason)
+}
+
+pub fn IdResolution.default() -> IdResolution {
+    return IdResolution.Local
+}
+
+@derive(Eq, Show)
+pub struct LinkedIdInfo {
+    pub old: u64 = 0u64
+    pub key: IdKey = IdKey {}
+    pub local: bool = false
+    pub library: u64 = 0u64
+    pub resolution: IdResolution = .Local
+    pub original: Option<IdLocation> = .None
+    pub orig_id: IdPointer = IdPointer {}
+    pub override_library: Option<IdOverride> = .None
+}
+
+pub fn LinkedIdInfo.default() -> LinkedIdInfo {
+    return LinkedIdInfo {}
+}
+
+pub fn LinkedIdInfo.is_local_override(info: LinkedIdInfo) -> bool {
+    if !info.local {
+        return false
+    }
+    return info.override_library is .Some(_)
+}
+
+pub fn LinkedIdInfo.is_resolved(info: LinkedIdInfo) -> bool {
+    return match info.resolution {
+        .Unresolved(_) => false,
+        _ => true
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LibraryStatus {
+    Loaded(u64)
+    Cycle(u64)
+    Virtual
+    Missing
+    EmptyPath
+    DepthLimited
+    FileLimit
+    InvalidPacked
+}
+
+pub fn LibraryStatus.default() -> LibraryStatus {
+    return LibraryStatus.Virtual
+}
+
+pub fn LibraryStatus.target(s: LibraryStatus) -> Option<u64> {
+    return match s {
+        .Loaded(target) => .Some(target)
+        .Cycle(target) => .Some(target)
+        _ => .None
+    }
+}
+
+pub fn LibraryStatus.is_available(s: LibraryStatus) -> bool {
+    return match s {
+        .Loaded(_) => true
+        .Cycle(_) => true
+        .Virtual => true
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub struct LibraryLink {
+    pub file: u64 = 0u64
+    pub old: u64 = 0u64
+    pub name: str = ""
+    pub raw_path: str = ""
+    pub resolved_path: str = ""
+    pub flag: u16 = 0u16
+    pub archive_parent: u64 = 0u64
+    pub packed: bool = false
+    pub status: LibraryStatus = .Virtual
+}
+
+pub fn LibraryLink.default() -> LibraryLink {
+    return LibraryLink {}
+}
+
+pub fn LibraryLink.is_archive(link: LibraryLink) -> bool {
+    return (link.flag & LIBRARY_FLAG_IS_ARCHIVE) != 0u16 || link.archive_parent != 0u64
+}
+
+pub fn LibraryLink.is_external(link: LibraryLink) -> bool {
+    return (link.flag & LIBRARY_FLAG_IS_EXTERNAL) != 0u16
+}
+
+pub fn LibraryLink.target(link: LibraryLink) -> Option<u64> {
+    return LibraryStatus.target(link.status)
+}
+
+@derive(Eq, Show)
+pub enum LinkedWarningKind {
+    Cycle { path: str, target: u64 }
+    DepthLimit { path: str, limit: u64 }
+    FileLimit { path: str, limit: u64 }
+    MissingLibrary { path: str }
+    EmptyLibraryPath
+    InvalidPackedLibrary { path: str }
+    UnresolvedId { key: IdKey, reason: UnresolvedReason }
+    InvalidIdName { name: str }
+    DuplicateId { key: IdKey }
+    InvalidOverridePointer { pointer: u64 }
+    InvalidListEntry { expected: str, found: str }
+    CyclicList { list: str }
+    DanglingIdPointer { pointer: u64, context: str }
+    DanglingListLink { pointer: u64 }
+}
+
+pub fn LinkedWarningKind.default() -> LinkedWarningKind {
+    return LinkedWarningKind.EmptyLibraryPath
+}
+
+@derive(Eq, Show)
+pub struct LinkedWarning {
+    pub file: u64 = 0u64
+    pub id: Option<IdKey> = .None
+    pub kind: LinkedWarningKind = .EmptyLibraryPath
+}
+
+pub fn LinkedWarning.default() -> LinkedWarning {
+    return LinkedWarning {}
+}
+
+@derive(Eq, Show)
+pub struct LinkedFile {
+    pub id: u64 = 0u64
+    pub path: str = ""
+    pub parent: Option<u64> = .None
+    pub depth: u64 = 0u64
+    pub libraries: Vec<LibraryLink> = []
+    pub ids: Vec<LinkedIdInfo> = []
+    /// Distinct non-zero identity token assigned per graph slot.
+    pub source_id: u64 = 0u64
+}
+
+pub fn LinkedFile.default() -> LinkedFile {
+    return LinkedFile {}
+}
+
+@derive(Eq, Show)
+pub struct LibraryRequest {
+    pub from_file: u64 = 0u64
+    pub from_path: Option<str> = .None
+    pub raw_path: str = ""
+    pub resolved_path: str = ""
+    pub depth: u64 = 0u64
+    pub library_old: u64 = 0u64
+    pub flag: u16 = 0u16
+}
+
+pub fn LibraryRequest.default() -> LibraryRequest {
+    return LibraryRequest {}
+}
+
+@derive(Eq, Show)
+pub struct ResolveOptions {
+    pub root_path: Option<str> = .None
+    pub max_depth: u64 = std.u64.MAX
+    pub max_files: u64 = std.u64.MAX
+}
+
+pub fn ResolveOptions.default() -> ResolveOptions {
+    return ResolveOptions {}
+}
+
+pub fn ResolveOptions.with_root(root_path: str) -> ResolveOptions {
+    return ResolveOptions {
+        root_path: .Some(root_path.clone()),
+        max_depth: std.u64.MAX,
+        max_files: std.u64.MAX
+    }
+}
+
+pub struct LinkedGraph {
+    pub files: Vec<LinkedFile> = []
+    pub warnings: Vec<LinkedWarning> = []
+    priv old_maps: Vec<Map<u64, u64>> = []
+    priv key_maps: Vec<Map<IdKey, u64>> = []
+}
+
+pub fn LinkedGraph.default() -> LinkedGraph {
+    return LinkedGraph {}
+}
+
+pub fn linked_graph_empty() -> LinkedGraph {
+    return LinkedGraph {}
+}
+
+pub fn LinkedGraph.from_files(files: Vec<LinkedFile>, warnings: Vec<LinkedWarning>) -> LinkedGraph {
+    let old_maps = Vec.with_capacity<Map<u64, u64>>(files.len())
+    let key_maps = Vec.with_capacity<Map<IdKey, u64>>(files.len())
+    let tagged = Vec.with_capacity<LinkedFile>(files.len())
+    let fi = 0u64
+    while fi < files.len() {
+        let old_map = Map.new<u64, u64>()
+        let key_map = Map.new<IdKey, u64>()
+        let ii = 0u64
+        while ii < files[fi].ids.len() {
+            old_map.insert(files[fi].ids[ii].old, ii)
+            key_map.insert(files[fi].ids[ii].key.clone(), ii)
+            ii += 1u64
+        }
+        old_maps.push(old_map)
+        key_maps.push(key_map)
+        let entry = files[fi].clone()
+        entry.source_id = fi + 1u64
+        tagged.push(entry)
+        fi += 1u64
+    }
+    return LinkedGraph {
+        files: tagged,
+        warnings: warnings.clone(),
+        old_maps: old_maps,
+        key_maps: key_maps
+    }
+}
+
+pub fn LinkedGraph.root(g: LinkedGraph) -> Option<LinkedFile> {
+    return g.files.get_cloned(0u64)
+}
+
+pub fn LinkedGraph.file(g: LinkedGraph, file: u64) -> Option<LinkedFile> {
+    return g.files.get_cloned(file)
+}
+
+pub fn LinkedGraph.id(g: LinkedGraph, file: u64, old: u64) -> Option<LinkedIdInfo> {
+    if file >= g.old_maps.len() {
+        return .None
+    }
+    let .Some(index) = g.old_maps[file].lookup(old) else {
+        return .None
+    }
+    if file >= g.files.len() {
+        return .None
+    }
+    return g.files[file].ids.get_cloned(index)
+}
+
+pub fn LinkedGraph.find_id(g: LinkedGraph, file: u64, key: IdKey) -> Option<LinkedIdInfo> {
+    if file >= g.key_maps.len() {
+        return .None
+    }
+    let .Some(index) = g.key_maps[file].lookup(key) else {
+        return .None
+    }
+    if file >= g.files.len() {
+        return .None
+    }
+    return g.files[file].ids.get_cloned(index)
+}
+
+pub fn LinkedGraph.ids_for_key(g: LinkedGraph, file: u64, key: IdKey) -> Vec<LinkedIdInfo> {
+    let out = Vec.new<LinkedIdInfo>()
+    if file >= g.files.len() {
+        return out
+    }
+    let ids = g.files[file].ids
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i].key == key {
+            out.push(ids[i].clone())
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn LinkedGraph.find_id_by_name(g: LinkedGraph, file: u64, code: str, name: str) -> Option<LinkedIdInfo> {
+    let key = IdKey.new(code, name)
+    return LinkedGraph.find_id(g, file, key)
+}
+
+pub fn LinkedGraph.id_at(g: LinkedGraph, location: IdLocation) -> Option<LinkedIdInfo> {
+    let .Some(id) = LinkedGraph.id(g, location.file, location.old) else {
+        return .None
+    }
+    if id.key != location.key || id.old != location.old {
+        return .None
+    }
+    return .Some(id)
+}
+
+pub fn LinkedGraph.local_overrides(g: LinkedGraph, file: u64) -> Vec<LinkedIdInfo> {
+    let out = Vec.new<LinkedIdInfo>()
+    if file >= g.files.len() {
+        return out
+    }
+    let ids = g.files[file].ids
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i].local && ids[i].override_library is .Some(_) {
+            out.push(ids[i].clone())
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn LinkedGraph.warnings_for(g: LinkedGraph, file: u64) -> Vec<LinkedWarning> {
+    let out = Vec.new<LinkedWarning>()
+    let i = 0u64
+    while i < g.warnings.len() {
+        if g.warnings[i].file == file {
+            out.push(g.warnings[i].clone())
+        }
+        i += 1u64
+    }
+    return out
+}

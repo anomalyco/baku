@@ -1,0 +1,2817 @@
+namespace ba_links
+
+// Comprehensive tests for the pure-Blood ba_links solver package.
+
+priv fn lkt_v3(x: f32, y: f32, z: f32) -> math.Vec3 {
+    math.Vec3.new(x, y, z)
+}
+
+priv fn lkt_dv3(x: f64, y: f64, z: f64) -> math.DVec3 {
+    math.DVec3.new(x, y, z)
+}
+
+priv fn lkt_f32_finite(x: f32) -> bool {
+    std.f32.is_finite(x)
+}
+
+priv fn lkt_f32x3_finite(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2])
+}
+
+priv fn lkt_f32x7_finite(a: [f32; 7]) -> bool {
+    std.f32.is_finite(a[0])
+        && std.f32.is_finite(a[1])
+        && std.f32.is_finite(a[2])
+        && std.f32.is_finite(a[3])
+        && std.f32.is_finite(a[4])
+        && std.f32.is_finite(a[5])
+        && std.f32.is_finite(a[6])
+}
+
+priv fn lkt_plane_vertices() -> Vec<[f32; 3]> {
+    let v = Vec.with_capacity<[f32; 3]>(4u64)
+    v.push([-2.0f32, -2.0f32, 0.0f32])
+    v.push([2.0f32, -2.0f32, 0.0f32])
+    v.push([2.0f32, 2.0f32, 0.0f32])
+    v.push([-2.0f32, 2.0f32, 0.0f32])
+    v
+}
+
+priv fn lkt_plane_tris() -> Vec<[u32; 3]> {
+    let t = Vec.with_capacity<[u32; 3]>(2u64)
+    t.push([0u32, 1u32, 2u32])
+    t.push([0u32, 2u32, 3u32])
+    t
+}
+
+priv fn lkt_plane_collider(layer: i32) -> LinksCollider {
+    LinksCollider {
+        first_vertex: 0u32,
+        vertex_count: 4u32,
+        first_triangle: 0u32,
+        triangle_count: 2u32,
+        group: 1u32,
+        layer: layer,
+        thickness: 0.001f32,
+        friction: 0.6f32,
+        depth: 0.03f32,
+        face_groups: std.u32.MAX,
+    }
+}
+
+priv fn lkt_step(dt: f32, substeps: u32, gravity: [f32; 3]) -> LinksStep {
+    let s = LinksStep.default()
+    s.struct_size = 40u32
+    s.substeps = substeps
+    s.settle = 0u32
+    s.dt = dt
+    s.gravity = gravity
+    s.wind = [0.0f32, 0.0f32, 0.0f32]
+    s
+}
+
+priv fn lkt_read_poses(sim: Links) -> Vec<[f32; 7]> {
+    sim.poses()
+}
+
+priv fn lkt_quat_from_xyzw(x: f32, y: f32, z: f32, w: f32) -> math.Quat {
+    let q = math.Quat.from_xyzw(x, y, z, w)
+    math.Quat.normalize_or_identity(q)
+}
+
+priv fn lkt_quat_norm(q: math.Quat) -> f32 {
+    let l2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    std.f32.sqrt(l2)
+}
+
+priv fn lkt_quat_finite_unit(q: math.Quat, tol: f32) -> bool {
+    math.Quat.is_finite(q) && std.f32.abs(lkt_quat_norm(q) - 1.0f32) <= tol
+}
+
+priv fn lkt_quat_angle_identity(q: math.Quat) -> f32 {
+    let w = std.f32.min(1.0f32, std.f32.abs(q.w))
+    2.0f32 * std.f32.acos(w)
+}
+
+priv fn lkt_pose_quat(p: [f32; 7]) -> math.Quat {
+    lkt_quat_from_xyzw(p[3], p[4], p[5], p[6])
+}
+
+priv fn lkt_body(
+    mass: f32,
+    com: [f32; 3],
+    ix: f32,
+    iy: f32,
+    iz: f32,
+) -> LinksBody {
+    let b = LinksBody.default()
+    b.mass = mass
+    b.com = com
+    b.inertia = [ix, iy, iz, 0.0f32, 0.0f32, 0.0f32]
+    b.first_point = 0u32
+    b.point_count = 0u32
+    b.collide = 0u32
+    b.layer = 0i32
+    b.friction = [0.5f32, 0.5f32]
+    b.damping = [0.0f32, 0.0f32]
+    b.radius = 0.1f32
+    b.kinematic = 0u32
+    b
+}
+
+priv fn lkt_ball_body(mass: f32, radius: f32, damping: [f32; 2], collide: u32) -> LinksBody {
+    let b = LinksBody.default()
+    b.mass = mass
+    b.com = [0.0f32, 0.0f32, 0.0f32]
+    let i_val = 0.4f32 * mass * radius * radius
+    b.inertia = [i_val, i_val, i_val, 0.0f32, 0.0f32, 0.0f32]
+    b.first_point = 0u32
+    b.point_count = 1u32
+    b.collide = collide
+    b.layer = 0i32
+    b.friction = [0.8f32, 0.8f32]
+    b.damping = damping
+    b.radius = radius
+    b.kinematic = 0u32
+    b
+}
+
+priv fn lkt_rod(first: u32, count: u32, closed: u32) -> LinksRod {
+    let r = LinksRod.default()
+    r.first = first
+    r.count = count
+    r.closed = closed
+    r.collide = 0u32
+    r.radius = 0.03f32
+    r.half_width = 0.0f32
+    r.bridge = 0.0f32
+    r.kg_m = 1.0f32
+    r.stretch_n = 1000.0f32
+    r.bend = 0.0f32
+    r.bend_flat = 0.0f32
+    r.twist = 0.0f32
+    r.friction = [0.5f32, 0.4f32]
+    r.damping = 0.05f32
+    r.layer = 0i32
+    r
+}
+
+priv fn lkt_pose7(x: f32, y: f32, z: f32, q: math.Quat) -> [f32; 7] {
+    [x, y, z, q.x, q.y, q.z, q.w]
+}
+
+priv fn lkt_mat3x4_tx(tx: f32, ty: f32, tz: f32) -> [f32; 12] {
+    [1.0f32, 0.0f32, 0.0f32, tx, 0.0f32, 1.0f32, 0.0f32, ty, 0.0f32, 0.0f32, 1.0f32, tz]
+}
+
+priv fn lkt_mat3x4_rot_y(angle: f32, tx: f32, ty: f32, tz: f32) -> [f32; 12] {
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    [c, 0.0f32, s, tx, 0.0f32, 1.0f32, 0.0f32, ty, -s, 0.0f32, c, tz]
+}
+
+priv fn lkt_all_finite_poses(poses: [ [f32; 7] ]) -> bool {
+    for p in poses {
+        if !lkt_f32x7_finite(p) {
+            return false
+        }
+        if !lkt_quat_finite_unit(lkt_pose_quat(p), 2e-4f32) {
+            return false
+        }
+    }
+    true
+}
+
+test "links layout sizes and defaults" {
+    assert std.mem.size_of<LinksRod>() == 64u64
+    assert std.mem.size_of<LinksBody>() == 80u64
+    assert std.mem.size_of<LinksJoint>() == 84u64
+    assert std.mem.size_of<LinksPair>() == 16u64
+    assert std.mem.size_of<LinksCollider>() == 40u64
+    assert std.mem.size_of<LinksStep>() == 40u64
+    assert std.mem.size_of<LinksStats>() == 32u64
+
+    let r = LinksRod.default()
+    assert r.first == 0u32 && r.count == 0u32 && r.closed == 0u32 && r.collide == 0u32
+    assert r.radius == 0.0f32 && r.half_width == 0.0f32 && r.bridge == 0.0f32
+    assert r.kg_m == 0.0f32 && r.stretch_n == 0.0f32 && r.bend == 0.0f32
+    assert r.bend_flat == 0.0f32 && r.twist == 0.0f32
+    assert r.friction[0u64] == 0.0f32 && r.friction[1u64] == 0.0f32
+    assert r.damping == 0.0f32 && r.layer == 0i32
+
+    let b = LinksBody.default()
+    assert b.mass == 0.0f32
+    assert b.com[0u64] == 0.0f32 && b.com[1u64] == 0.0f32 && b.com[2u64] == 0.0f32
+    for v in b.inertia { assert v == 0.0f32 }
+    assert b.first_point == 0u32 && b.point_count == 0u32 && b.collide == 0u32
+    assert b.layer == 0i32 && b.friction[0u64] == 0.0f32 && b.friction[1u64] == 0.0f32
+    assert b.damping[0u64] == 0.0f32 && b.damping[1u64] == 0.0f32
+    assert b.radius == 0.0f32 && b.kinematic == 0u32
+
+    let j = LinksJoint.default()
+    assert j.kind == 0u32 && j.a_kind == 0u32 && j.a == 0u32
+    assert j.b_kind == 0u32 && j.b == 0u32
+    assert j.a_at[0u64] == 0.0f32 && j.b_at[2u64] == 0.0f32
+    assert j.a_axis[0u64] == 0.0f32 && j.b_axis[0u64] == 0.0f32
+    assert j.limit[0u64] == 0.0f32 && j.limit[1u64] == 0.0f32
+    assert j.compliance == 0.0f32 && j.damping == 0.0f32
+
+    let c = LinksCollider.default()
+    assert c.first_vertex == 0u32 && c.vertex_count == 0u32
+    assert c.first_triangle == 0u32 && c.triangle_count == 0u32
+    assert c.group == 0u32 && c.layer == 0i32
+    assert c.thickness == 0.0f32 && c.friction == 0.0f32 && c.depth == 0.0f32
+    assert c.face_groups == 0u32
+
+    let s = LinksStep.default()
+    assert s.struct_size == 40u32
+    assert s.substeps == 12u32 && s.settle == 0u32
+    assert std.f32.abs(s.dt - 1.0f32 / 24.0f32) < 1e-7f32
+    assert s.gravity[0u64] == 0.0f32 && s.gravity[1u64] == 0.0f32
+    assert s.gravity[2u64] == -9.81f32
+    assert s.wind[0u64] == 0.0f32 && s.wind[1u64] == 0.0f32 && s.wind[2u64] == 0.0f32
+
+    let st = LinksStats.default()
+    assert st.struct_size == 0u32 && st.substeps == 0u32 && st.solves == 0u32
+    assert st.contacts == 0u32 && st.stretch == 0.0f32 && st.penetration == 0.0f32
+    assert st.speed == 0.0f32 && st.ms == 0.0f32
+
+    let p = LinksPair { a: 1u32, b: 2u32, friction: [0.3f32, 0.2f32] }
+    assert p.a == 1u32 && p.b == 2u32 && p.friction[0u64] == 0.3f32
+    assert LINK_WORLD == 0u32 && LINK_NODE == 1u32 && LINK_BODY == 2u32
+    assert LINK_SURFACE == 3u32
+    assert JOINT_POINT == 0u32 && JOINT_HINGE == 1u32 && JOINT_WELD == 2u32
+    assert JOINT_CONE == 3u32
+}
+
+priv fn lkt_band_solve(n: u64, bw: u64) -> Vec<f64> {
+    let a = BandMatrix.new()
+    a.reset(n, bw)
+    let dense = Vec.filled<f64>(n * n, 0.0f64)
+    let i = 0u64
+    while i < n {
+        let d = 10.0f64 + i.to_f64()
+        a.add(i, i, d)
+        dense[i * n + i] = d
+        let mk = 1u64
+        while mk <= bw && mk <= i {
+            let v = -0.5f64 / mk.to_f64()
+            a.add(i, i - mk, v)
+            dense[i * n + (i - mk)] = v
+            dense[(i - mk) * n + i] = v
+            mk += 1u64
+        }
+        i += 1u64
+    }
+    let x_true = Vec.with_capacity<f64>(n)
+    let j = 0u64
+    while j < n {
+        x_true.push(std.f64.sin(j.to_f64() * 0.7f64))
+        j += 1u64
+    }
+    let rhs = Vec.filled<f64>(n, 0.0f64)
+    let r = 0u64
+    while r < n {
+        let acc = 0.0f64
+        let c = 0u64
+        while c < n {
+            acc += dense[r * n + c] * x_true[c]
+            c += 1u64
+        }
+        rhs[r] = acc
+        r += 1u64
+    }
+    let ok = a.factor_and_solve(mut rhs)
+    assert ok
+    let out = Vec.with_capacity<f64>(n)
+    let e = 0u64
+    while e < n {
+        out.push(rhs[e])
+        e += 1u64
+    }
+    out
+}
+
+test "band solves banded spd" {
+    let n = 15u64
+    let bw = 4u64
+    let x = lkt_band_solve(n, bw)
+    let i = 0u64
+    while i < n {
+        let xt = std.f64.sin(i.to_f64() * 0.7f64)
+        assert std.f64.abs(x[i] - xt) < 1e-12f64
+        i += 1u64
+    }
+}
+
+test "band bq 5 8 11 14 specializations" {
+    let widths: [u64; 4] = [5u64, 8u64, 11u64, 14u64]
+    for bw in widths {
+        let n = 32u64
+        let x = lkt_band_solve(n, bw)
+        let i = 0u64
+        while i < n {
+            let xt = std.f64.sin(i.to_f64() * 0.7f64)
+            assert std.f64.abs(x[i] - xt) < 1e-10f64
+            i += 1u64
+        }
+    }
+}
+
+test "band rejects non spd matrices" {
+    let a = BandMatrix.new()
+    a.reset(2u64, 1u64)
+    a.add(0u64, 0u64, 1.0f64)
+    a.add(1u64, 0u64, 2.0f64)
+    a.add(1u64, 1u64, 1.0f64)
+    let rhs = [1.0f64, 1.0f64]
+    let ok = a.factor_and_solve(mut rhs)
+    assert !ok
+
+    let b = BandMatrix.new()
+    b.reset(3u64, 2u64)
+    b.add(0u64, 0u64, -1.0f64)
+    b.add(1u64, 1u64, 1.0f64)
+    b.add(2u64, 2u64, 1.0f64)
+    let rhs2 = [1.0f64, 1.0f64, 1.0f64]
+    let ok2 = b.factor_and_solve(mut rhs2)
+    assert !ok2
+
+    let c = BandMatrix.new()
+    c.reset(3u64, 1u64)
+    c.add(0u64, 0u64, std.f64.NAN)
+    c.add(1u64, 1u64, 1.0f64)
+    let rhs3 = [1.0f64, 1.0f64, 1.0f64]
+    let ok3 = c.factor_and_solve(mut rhs3)
+    assert !ok3
+
+    let d = BandMatrix.new()
+    d.reset(0u64, 0u64)
+    let empty = Vec.new<f64>()
+    assert d.factor_and_solve(mut empty)
+}
+
+priv fn lkt_cube_verts() -> Vec<math.Vec3> {
+    let v = Vec.with_capacity<math.Vec3>(8u64)
+    v.push(lkt_v3(-0.5f32, -0.5f32, -0.5f32))
+    v.push(lkt_v3(0.5f32, -0.5f32, -0.5f32))
+    v.push(lkt_v3(0.5f32, 0.5f32, -0.5f32))
+    v.push(lkt_v3(-0.5f32, 0.5f32, -0.5f32))
+    v.push(lkt_v3(-0.5f32, -0.5f32, 0.5f32))
+    v.push(lkt_v3(0.5f32, -0.5f32, 0.5f32))
+    v.push(lkt_v3(0.5f32, 0.5f32, 0.5f32))
+    v.push(lkt_v3(-0.5f32, 0.5f32, 0.5f32))
+    v
+}
+
+priv fn lkt_cube_faces() -> Vec<[u32; 3]> {
+    let f = Vec.with_capacity<[u32; 3]>(12u64)
+    // bottom (-z): 0,2,1 / 0,3,2
+    f.push([0u32, 2u32, 1u32])
+    f.push([0u32, 3u32, 2u32])
+    // top (+z): 4,5,6 / 4,6,7
+    f.push([4u32, 5u32, 6u32])
+    f.push([4u32, 6u32, 7u32])
+    // front (-y): 0,1,5 / 0,5,4
+    f.push([0u32, 1u32, 5u32])
+    f.push([0u32, 5u32, 4u32])
+    // back (+y): 2,3,7 / 2,7,6
+    f.push([2u32, 3u32, 7u32])
+    f.push([2u32, 7u32, 6u32])
+    // left (-x): 3,0,4 / 3,4,7
+    f.push([3u32, 0u32, 4u32])
+    f.push([3u32, 4u32, 7u32])
+    // right (+x): 1,2,6 / 1,6,5
+    f.push([1u32, 2u32, 6u32])
+    f.push([1u32, 6u32, 5u32])
+    f
+}
+
+test "solid unit cube props" {
+    let verts = lkt_cube_verts()
+    let faces = lkt_cube_faces()
+    let vol = signed_volume(verts.view_of(), faces.view_of())
+    assert std.f64.abs(vol - 1.0f64) < 1e-5f64
+    let p = solid_props(verts.view_of(), faces.view_of(), 2.0f32, true)?
+    assert math.Vec3.length(p.com) < 1e-5f32
+    assert std.f32.abs(p.bounding - 0.8660254f32) < 1e-4f32
+    let i_exp = 2.0f32 / 6.0f32
+    assert std.f32.abs(p.inertia[0u64] - i_exp) < 1e-4f32
+    assert std.f32.abs(p.inertia[1u64] - i_exp) < 1e-4f32
+    assert std.f32.abs(p.inertia[2u64] - i_exp) < 1e-4f32
+    assert std.f32.abs(p.inertia[3u64]) < 1e-5f32
+    assert std.f32.abs(p.inertia[4u64]) < 1e-5f32
+    assert std.f32.abs(p.inertia[5u64]) < 1e-5f32
+    assert std.f32.abs(p.inv_inertia[0u64][0u64] - 3.0f32) < 1e-3f32
+    assert std.f32.abs(p.inv_inertia[1u64][1u64] - 3.0f32) < 1e-3f32
+    assert std.f32.abs(p.inv_inertia[2u64][2u64] - 3.0f32) < 1e-3f32
+}
+
+test "solid scaled box and offset centroid" {
+    let verts = Vec.with_capacity<math.Vec3>(8u64)
+    let off = lkt_v3(1.0f32, 2.0f32, 3.0f32)
+    verts.push(math.Vec3.add(lkt_v3(-1.0f32, -0.5f32, -0.25f32), off))
+    verts.push(math.Vec3.add(lkt_v3(1.0f32, -0.5f32, -0.25f32), off))
+    verts.push(math.Vec3.add(lkt_v3(1.0f32, 0.5f32, -0.25f32), off))
+    verts.push(math.Vec3.add(lkt_v3(-1.0f32, 0.5f32, -0.25f32), off))
+    verts.push(math.Vec3.add(lkt_v3(-1.0f32, -0.5f32, 0.25f32), off))
+    verts.push(math.Vec3.add(lkt_v3(1.0f32, -0.5f32, 0.25f32), off))
+    verts.push(math.Vec3.add(lkt_v3(1.0f32, 0.5f32, 0.25f32), off))
+    verts.push(math.Vec3.add(lkt_v3(-1.0f32, 0.5f32, 0.25f32), off))
+    let faces = lkt_cube_faces()
+    let vol = signed_volume(verts.view_of(), faces.view_of())
+    assert std.f64.abs(vol - 1.0f64) < 1e-4f64
+    let p = solid_props(verts.view_of(), faces.view_of(), 3.0f32, true)?
+    assert math.Vec3.length(math.Vec3.sub(p.com, lkt_v3(1.0f32, 2.0f32, 3.0f32))) < 1e-4f32
+    assert std.f32.abs(p.inertia[0u64] - 0.3125f32) < 1e-4f32
+    assert std.f32.abs(p.inertia[1u64] - 1.0625f32) < 1e-4f32
+    assert std.f32.abs(p.inertia[2u64] - 1.25f32) < 1e-4f32
+    let bound_exp = std.f32.sqrt(1.0f32 + 0.25f32 + 0.0625f32)
+    assert std.f32.abs(p.bounding - bound_exp) < 1e-4f32
+}
+
+test "solid tetrahedron and degenerate rejection" {
+    let verts = Vec.with_capacity<math.Vec3>(4u64)
+    verts.push(lkt_v3(0.0f32, 0.0f32, 0.0f32))
+    verts.push(lkt_v3(1.0f32, 0.0f32, 0.0f32))
+    verts.push(lkt_v3(0.0f32, 1.0f32, 0.0f32))
+    verts.push(lkt_v3(0.0f32, 0.0f32, 1.0f32))
+    let faces = Vec.with_capacity<[u32; 3]>(4u64)
+    faces.push([1u32, 2u32, 3u32])
+    faces.push([0u32, 2u32, 1u32])
+    faces.push([0u32, 1u32, 3u32])
+    faces.push([0u32, 3u32, 2u32])
+    let vol = signed_volume(verts.view_of(), faces.view_of())
+    assert std.f64.abs(vol - 1.0f64 / 6.0f64) < 1e-6f64
+    let p = solid_props(verts.view_of(), faces.view_of(), 1.0f32, true)?
+    assert math.Vec3.length(math.Vec3.sub(p.com, lkt_v3(0.25f32, 0.25f32, 0.25f32))) < 1e-4f32
+    for k in 0u64..3u64 {
+        assert p.inertia[k] > 0.0f32
+    }
+
+    // Inverted winding must be rejected for a closed dynamic mesh.
+    let inv = Vec.with_capacity<[u32; 3]>(4u64)
+    for f in faces {
+        inv.push([f[0], f[2], f[1]])
+    }
+    let neg_vol = signed_volume(verts.view_of(), inv.view_of())
+    assert neg_vol < 0.0f64
+    let r_inv = try solid_props(verts.view_of(), inv.view_of(), 1.0f32, true)
+    assert r_inv is .Err(_)
+
+    // Open mesh: dynamic (mass > 0) rejected, kinematic (mass == 0) accepted.
+    let r_open_dyn = try solid_props(verts.view_of(), faces.view_of(), 1.0f32, false)
+    assert r_open_dyn is .Err(_)
+    let open_kin = solid_props(verts.view_of(), faces.view_of(), 0.0f32, false)?
+    assert open_kin.inertia[0u64] == 0.0f32
+
+    // Zero-mass closed mesh: centroid and bounding radius, zero inertia.
+    let kin = solid_props(verts.view_of(), faces.view_of(), 0.0f32, true)?
+    assert math.Vec3.length(math.Vec3.sub(kin.com, lkt_v3(0.25f32, 0.25f32, 0.25f32))) < 1e-4f32
+    assert kin.inertia[0u64] == 0.0f32 && kin.bounding > 0.0f32
+
+    // Out-of-bounds face index.
+    let bad = Vec.with_capacity<[u32; 3]>(1u64)
+    bad.push([0u32, 1u32, 99u32])
+    let nan_vol = signed_volume(verts.view_of(), bad.view_of())
+    assert std.f64.is_nan(nan_vol)
+    let r_oob = try solid_props(verts.view_of(), bad.view_of(), 1.0f32, true)
+    assert r_oob is .Err(_)
+
+    // Singular and indefinite inertia matrices.
+    let sing = [[1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64]]
+    let r_sing = try invert_symmetric_3x3(sing)
+    assert r_sing is .Err(_)
+    let indef = [[1.0f64, 2.0f64, 0.0f64], [2.0f64, 1.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64]]
+    let r_indef = try invert_symmetric_3x3(indef)
+    assert r_indef is .Err(_)
+    let zero_mat = [[0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64]]
+    let r_zero = try invert_symmetric_3x3(zero_mat)
+    assert r_zero is .Err(_)
+}
+
+priv fn lkt_zero_pairs_positions(call_empty: bool) -> Vec<[f32; 7]> fails { LinksError } {
+    let body = LinksBody.default()
+    body.mass = 1.0f32
+    body.com = [0.0f32, 0.0f32, 0.0f32]
+    body.inertia = [0.004f32, 0.004f32, 0.004f32, 0.0f32, 0.0f32, 0.0f32]
+    body.first_point = 0u32
+    body.point_count = 1u32
+    body.collide = 1u32
+    body.layer = 0i32
+    body.friction = [0.5f32, 0.5f32]
+    body.damping = [0.1f32, 0.1f32]
+    body.radius = 0.1f32
+    body.kinematic = 0u32
+    let col = lkt_plane_collider(0i32)
+    let tris = lkt_plane_tris()
+    let pts = Vec.with_capacity<[f32; 3]>(1u64)
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    let bodies = Vec.with_capacity<LinksBody>(1u64)
+    bodies.push(body)
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(col)
+    let sim = Links.new([], [], bodies.view_of(), pts.view_of(), [], cols.view_of(), tris.view_of(), [])?
+    if call_empty {
+        sim.set_pairs([])?
+    }
+    let q = math.Quat.from_rotation_z(0.1f32)
+    let poses = Vec.with_capacity<[f32; 7]>(1u64)
+    poses.push([0.05f32, 0.0f32, 0.5f32, q.x, q.y, q.z, q.w])
+    sim.pose([], poses.view_of())?
+    let verts = lkt_plane_vertices()
+    let positions = Vec.new<[f32; 7]>()
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, -9.81f32])
+    let f = 0u64
+    while f < 24u64 {
+        let _st = sim.step(cfg, verts.view_of(), [])?
+        let ps = sim.poses()
+        for p in ps {
+            positions.push(p)
+        }
+        f += 1u64
+    }
+    positions
+}
+
+test "speed moves body and pose resets rest" {
+    let body = LinksBody.default()
+    body.mass = 2.0f32
+    body.com = [0.1f32, -0.2f32, 0.3f32]
+    body.inertia = [0.05f32, 0.05f32, 0.05f32, 0.0f32, 0.0f32, 0.0f32]
+    body.collide = 0u32
+    body.damping = [0.0f32, 0.0f32]
+    body.radius = 0.1f32
+    let bodies = Vec.with_capacity<LinksBody>(1u64)
+    bodies.push(body)
+    let sim = Links.new([], [], bodies.view_of(), [], [], [], [], [])?
+    let q0 = math.Quat.from_rotation_y(0.35f32)
+    let poses = Vec.with_capacity<[f32; 7]>(1u64)
+    poses.push([0.2f32, -0.1f32, 0.0f32, q0.x, q0.y, q0.z, q0.w])
+    sim.pose([], poses.view_of())?
+    let v = lkt_v3(1.2f32, -0.7f32, 0.5f32)
+    let w = lkt_v3(0.0f32, 0.8f32, 0.0f32)
+    let speeds = Vec.with_capacity<[f32; 6]>(1u64)
+    speeds.push([v.x, v.y, v.z, w.x, w.y, w.z])
+    sim.speed(speeds.view_of())?
+    let cfg = lkt_step(1.0f32, 16u32, [0.0f32, 0.0f32, 0.0f32])
+    let _st = sim.step(cfg, [], [])?
+    let p = lkt_read_poses(sim)[0u64]
+    let q1 = math.Quat.from_xyzw(p[3], p[4], p[5], p[6])
+    let angle = math.Vec3.length(w)
+    let q_exp = math.Quat.mul(
+        math.Quat.from_axis_angle(math.Vec3.scale(w, 1.0f32 / angle), angle),
+        q0,
+    )
+    let com = lkt_v3(body.com[0], body.com[1], body.com[2])
+    let com0 = math.Vec3.add(
+        lkt_v3(0.2f32, -0.1f32, 0.0f32),
+        math.Quat.mul_vec3(q0, com),
+    )
+    let com1 = math.Vec3.add(com0, v)
+    let origin_exp = math.Vec3.sub(com1, math.Quat.mul_vec3(q_exp, com))
+    let pos = lkt_v3(p[0], p[1], p[2])
+    assert math.Vec3.length(math.Vec3.sub(pos, origin_exp)) < 2e-4f32
+    let dot = std.f32.min(1.0f32, std.f32.abs(math.Quat.dot(q1, q_exp)))
+    let err = 2.0f32 * std.f32.acos(dot)
+    assert err < 2e-4f32
+
+    let p0 = Vec.with_capacity<[f32; 7]>(1u64)
+    p0.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], p0.view_of())?
+    let cfg2 = lkt_step(1.0f32, 8u32, [0.0f32, 0.0f32, 0.0f32])
+    let _st2 = sim.step(cfg2, [], [])?
+    let p2 = lkt_read_poses(sim)[0u64]
+    assert math.Vec3.length(lkt_v3(p2[0], p2[1], p2[2])) < 1e-5f32
+    let q2 = math.Quat.from_xyzw(p2[3], p2[4], p2[5], p2[6])
+    assert std.f32.abs(lkt_quat_angle_identity(q2)) < 1e-5f32
+}
+
+test "hinged bodies conserve momentum" {
+    let bodies = Vec.with_capacity<LinksBody>(2u64)
+    bodies.push(lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.02f32, 0.02f32, 0.02f32))
+    bodies.push(lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.02f32, 0.02f32, 0.02f32))
+    let joint = LinksJoint.default()
+    joint.kind = JOINT_HINGE
+    joint.a_kind = LINK_BODY
+    joint.a = 0u32
+    joint.b_kind = LINK_BODY
+    joint.b = 1u32
+    joint.a_at = [0.5f32, 0.0f32, 0.0f32]
+    joint.b_at = [-0.5f32, 0.0f32, 0.0f32]
+    joint.a_axis = [0.0f32, 1.0f32, 0.0f32]
+    joint.b_axis = [0.0f32, 1.0f32, 0.0f32]
+    let joints = Vec.with_capacity<LinksJoint>(1u64)
+    joints.push(joint)
+    let sim = Links.new([], [], bodies.view_of(), [], joints.view_of(), [], [], [])?
+    let poses = Vec.with_capacity<[f32; 7]>(2u64)
+    poses.push([-0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    poses.push([0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let speeds = Vec.with_capacity<[f32; 6]>(2u64)
+    speeds.push([1.0f32, 0.2f32, 0.0f32, 0.0f32, 1.5f32, 0.0f32])
+    speeds.push([-0.5f32, 0.4f32, 0.0f32, 0.0f32, -0.5f32, 0.0f32])
+    sim.speed(speeds.view_of())?
+    let p_total = lkt_v3(1.0f32 - 0.5f32, 0.2f32 + 0.4f32, 0.0f32)
+    let total_t = 1.0f32
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, 0.0f32])
+    let f = 0u64
+    while f < 24u64 {
+        let _st = sim.step(cfg, [], [])?
+        f += 1u64
+    }
+    let ps = lkt_read_poses(sim)
+    let c0 = lkt_v3(ps[0u64][0], ps[0u64][1], ps[0u64][2])
+    let c1 = lkt_v3(ps[1u64][0], ps[1u64][1], ps[1u64][2])
+    let com = math.Vec3.scale(math.Vec3.add(c0, c1), 0.5f32)
+    let expected = math.Vec3.scale(
+        p_total,
+        0.5f32 * total_t,
+    )
+    assert math.Vec3.length(math.Vec3.sub(com, expected)) < 5e-3f32
+}
+
+test "pair balls conserve momentum" {
+    let bodies = Vec.with_capacity<LinksBody>(2u64)
+    let b0 = lkt_ball_body(1.0f32, 0.1f32, [0.0f32, 0.0f32], 0u32)
+    b0.friction = [0.0f32, 0.0f32]
+    let b1 = lkt_ball_body(2.0f32, 0.1f32, [0.0f32, 0.0f32], 0u32)
+    b1.friction = [0.0f32, 0.0f32]
+    bodies.push(b0)
+    bodies.push(b1)
+    let pts = Vec.with_capacity<[f32; 3]>(2u64)
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    let sim = Links.new([], [], bodies.view_of(), pts.view_of(), [], [], [], [])?
+    let poses = Vec.with_capacity<[f32; 7]>(2u64)
+    poses.push([-0.15f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    poses.push([0.15f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let pairs = Vec.with_capacity<LinksPair>(1u64)
+    pairs.push(LinksPair { a: 0u32, b: 1u32, friction: [0.0f32, 0.0f32] })
+    sim.set_pairs(pairs.view_of())?
+    let speeds = Vec.with_capacity<[f32; 6]>(2u64)
+    speeds.push([1.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    speeds.push([-0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    sim.speed(speeds.view_of())?
+    let t = 0.25f32
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, 0.0f32])
+    let f = 0u64
+    while f < 6u64 {
+        let _st = sim.step(cfg, [], [])?
+        f += 1u64
+    }
+    let ps = lkt_read_poses(sim)
+    let com = math.Vec3.scale(
+        math.Vec3.add(
+            lkt_v3(ps[0u64][0], ps[0u64][1], ps[0u64][2]),
+            math.Vec3.scale(lkt_v3(ps[1u64][0], ps[1u64][1], ps[1u64][2]), 2.0f32),
+        ),
+        1.0f32 / 3.0f32,
+    )
+    let p_total = 1.0f32 * 1.5f32 + 2.0f32 * -0.5f32
+    let com0 = lkt_v3(0.05f32, 0.0f32, 0.0f32)
+    let expected = math.Vec3.add(com0, math.Vec3.scale(lkt_v3(p_total / 3.0f32, 0.0f32, 0.0f32), t))
+    assert math.Vec3.length(math.Vec3.sub(com, expected)) < 2e-3f32
+    let d = math.Vec3.length(
+        math.Vec3.sub(
+            lkt_v3(ps[1u64][0], ps[1u64][1], ps[1u64][2]),
+            lkt_v3(ps[0u64][0], ps[0u64][1], ps[0u64][2]),
+        ),
+    )
+    assert d > 0.19f32
+}
+
+test "pair rod rests across rod within tenth mm" {
+    let lower = LinksBody.default()
+    lower.mass = 0.0f32
+    lower.first_point = 0u32
+    lower.point_count = 2u32
+    lower.collide = 0u32
+    lower.friction = [0.5f32, 0.5f32]
+    lower.radius = 0.05f32
+    lower.kinematic = 1u32
+    let upper = LinksBody.default()
+    upper.mass = 1.0f32
+    upper.inertia = [0.05f32, 0.05f32, 0.05f32, 0.0f32, 0.0f32, 0.0f32]
+    upper.first_point = 2u32
+    upper.point_count = 2u32
+    upper.collide = 0u32
+    upper.friction = [0.5f32, 0.5f32]
+    upper.damping = [2.0f32, 2.0f32]
+    upper.radius = 0.05f32
+    let pts = Vec.with_capacity<[f32; 3]>(4u64)
+    pts.push([-0.5f32, 0.0f32, 0.0f32])
+    pts.push([0.5f32, 0.0f32, 0.0f32])
+    pts.push([0.0f32, -0.5f32, 0.0f32])
+    pts.push([0.0f32, 0.5f32, 0.0f32])
+    let bodies = Vec.with_capacity<LinksBody>(2u64)
+    bodies.push(lower)
+    bodies.push(upper)
+    let sim = Links.new([], [], bodies.view_of(), pts.view_of(), [], [], [], [])?
+    let pairs = Vec.with_capacity<LinksPair>(1u64)
+    pairs.push(LinksPair { a: 0u32, b: 1u32, friction: [0.8f32, 0.8f32] })
+    sim.set_pairs(pairs.view_of())?
+    let poses = Vec.with_capacity<[f32; 7]>(2u64)
+    poses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    poses.push([0.0f32, 0.0f32, 0.25f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    let f = 0u64
+    while f < 72u64 {
+        let _st = sim.step(cfg, [], [])?
+        f += 1u64
+    }
+    let ps = lkt_read_poses(sim)
+    let z = ps[1u64][2].to_f64()
+    let gap = z - 0.1f64
+    assert std.f64.abs(gap) < 1e-4f64
+}
+
+test "pair stack of three lies still" {
+    let bodies = Vec.with_capacity<LinksBody>(3u64)
+    let mk = lkt_ball_body(1.0f32, 0.1f32, [2.0f32, 2.0f32], 1u32)
+    bodies.push(mk)
+    bodies.push(mk)
+    bodies.push(mk)
+    let pts = Vec.with_capacity<[f32; 3]>(3u64)
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(lkt_plane_collider(0i32))
+    let tris = lkt_plane_tris()
+    let sim = Links.new([], [], bodies.view_of(), pts.view_of(), [], cols.view_of(), tris.view_of(), [])?
+    let pairs = Vec.with_capacity<LinksPair>(2u64)
+    pairs.push(LinksPair { a: 0u32, b: 1u32, friction: [0.8f32, 0.8f32] })
+    pairs.push(LinksPair { a: 1u32, b: 2u32, friction: [0.8f32, 0.8f32] })
+    sim.set_pairs(pairs.view_of())?
+    let poses = Vec.with_capacity<[f32; 7]>(3u64)
+    poses.push([0.0f32, 0.0f32, 0.1f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    poses.push([0.0f32, 0.0f32, 0.3f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    poses.push([0.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let verts = lkt_plane_vertices()
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    let f = 0u64
+    while f < 120u64 {
+        let _st = sim.step(cfg, verts.view_of(), [])?
+        f += 1u64
+    }
+    let p0 = lkt_read_poses(sim)
+    let f2 = 0u64
+    while f2 < 12u64 {
+        let _st = sim.step(cfg, verts.view_of(), [])?
+        f2 += 1u64
+    }
+    let p1 = lkt_read_poses(sim)
+    let max_move = 0.0f32
+    for i in 0u64..3u64 {
+        let a = lkt_v3(p0[i][0], p0[i][1], p0[i][2])
+        let b = lkt_v3(p1[i][0], p1[i][1], p1[i][2])
+        let d = math.Vec3.length(math.Vec3.sub(b, a))
+        if d > max_move {
+            max_move = d
+        }
+    }
+    assert max_move < 0.01f32
+    let zs: [f32; 3] = [p1[0u64][2], p1[1u64][2], p1[2u64][2]]
+    let gaps: [f32; 3] = [zs[1] - zs[0] - 0.2f32, zs[2] - zs[1] - 0.2f32, zs[0] - 0.1f32]
+    for g in gaps {
+        assert std.f32.abs(g) < 1e-3f32
+    }
+    assert std.f32.abs(p1[0u64][0]) < 1e-3f32
+    assert std.f32.abs(p1[1u64][0]) < 1e-3f32
+    assert std.f32.abs(p1[2u64][0]) < 1e-3f32
+}
+
+test "zero pairs is bit identical" {
+    let a = lkt_zero_pairs_positions(false)?
+    let b = lkt_zero_pairs_positions(true)?
+    assert a.len() == b.len()
+    assert a.len() == 24u64 * 1u64
+    let i = 0u64
+    while i < a.len() {
+        let pa = a[i]
+        let pb = b[i]
+        let k = 0u64
+        while k < 7u64 {
+            assert std.f32.to_bits(pa[k]) == std.f32.to_bits(pb[k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn lkt_cone_twist(q_in: math.Quat) -> f32 {
+    let q = math.Quat.normalize_or_identity(q_in)
+    let w = if q.w < 0.0f32 { -q.w } else { q.w }
+    let z = if q.w < 0.0f32 { -q.z } else { q.z }
+    2.0f32 * std.f32.atan2(z, w)
+}
+
+test "cone limits hold under gravity and twist" {
+    let body = LinksBody.default()
+    body.mass = 1.0f32
+    body.com = [0.12f32, 0.0f32, 0.0f32]
+    body.inertia = [0.01f32, 0.01f32, 0.01f32, 0.0f32, 0.0f32, 0.0f32]
+    body.collide = 0u32
+    body.damping = [0.2f32, 0.2f32]
+    body.radius = 0.05f32
+    let max_swing = 0.35f32
+    let max_twist = 0.25f32
+    let joint = LinksJoint.default()
+    joint.kind = JOINT_CONE
+    joint.a_kind = LINK_WORLD
+    joint.a = std.u32.MAX
+    joint.b_kind = LINK_BODY
+    joint.b = 0u32
+    joint.a_axis = [0.0f32, 0.0f32, 1.0f32]
+    joint.b_axis = [0.0f32, 0.0f32, 1.0f32]
+    joint.limit = [max_swing, max_twist]
+    let bodies = Vec.with_capacity<LinksBody>(1u64)
+    bodies.push(body)
+    let joints = Vec.with_capacity<LinksJoint>(1u64)
+    joints.push(joint)
+    let sim = Links.new([], [], bodies.view_of(), [], joints.view_of(), [], [], [])?
+    let poses = Vec.with_capacity<[f32; 7]>(1u64)
+    poses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let speeds = Vec.with_capacity<[f32; 6]>(1u64)
+    speeds.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 6.0f32])
+    sim.speed(speeds.view_of())?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    let max_seen_swing = 0.0f32
+    let max_seen_twist = 0.0f32
+    let f = 0u64
+    while f < 48u64 {
+        let _st = sim.step(cfg, [], [])?
+        let p = lkt_read_poses(sim)[0u64]
+        let q = math.Quat.normalize_or_identity(math.Quat.from_xyzw(p[3], p[4], p[5], p[6]))
+        let ub = math.Quat.mul_vec3(q, math.Vec3.Z)
+        let swing = std.f32.acos(std.f32.min(1.0f32, std.f32.max(-1.0f32, ub.z)))
+        let twist = std.f32.abs(lkt_cone_twist(q))
+        if swing > max_seen_swing { max_seen_swing = swing }
+        if twist > max_seen_twist { max_seen_twist = twist }
+        assert swing <= max_swing + 0.03f32
+        assert twist <= max_twist + 0.03f32
+        for k in 0u64..7u64 {
+            assert lkt_f32_finite(p[k])
+        }
+        f += 1u64
+    }
+    assert max_seen_swing > max_swing * 0.75f32
+    assert max_seen_twist > max_twist * 0.75f32
+
+    let locked_joint = joint
+    locked_joint.limit = [0.0f32, 0.0f32]
+    let lj = Vec.with_capacity<LinksJoint>(1u64)
+    lj.push(locked_joint)
+    let locked = Links.new([], [], bodies.view_of(), [], lj.view_of(), [], [], [])?
+    locked.pose([], poses.view_of())?
+    let lspeed = Vec.with_capacity<[f32; 6]>(1u64)
+    lspeed.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 4.0f32])
+    locked.speed(lspeed.view_of())?
+    let fl = 0u64
+    while fl < 12u64 {
+        let _st = locked.step(cfg, [], [])?
+        fl += 1u64
+    }
+    let pl = lkt_read_poses(locked)[0u64]
+    let ql = lkt_quat_from_xyzw(pl[3], pl[4], pl[5], pl[6])
+    assert std.f32.abs(lkt_quat_angle_identity(ql)) < 0.05f32
+
+    let free_joint = joint
+    free_joint.limit = [std.f32.PI, std.f32.PI]
+    let fj = Vec.with_capacity<LinksJoint>(1u64)
+    fj.push(free_joint)
+    let free = Links.new([], [], bodies.view_of(), [], fj.view_of(), [], [], [])?
+    free.pose([], poses.view_of())?
+    let max_free_swing = 0.0f32
+    let ff = 0u64
+    while ff < 24u64 {
+        let _st = free.step(cfg, [], [])?
+        let p = lkt_read_poses(free)[0u64]
+        let q = math.Quat.normalize_or_identity(math.Quat.from_xyzw(p[3], p[4], p[5], p[6]))
+        let ub = math.Quat.mul_vec3(q, math.Vec3.Z)
+        let swing = std.f32.acos(std.f32.min(1.0f32, std.f32.max(-1.0f32, ub.z)))
+        if swing > max_free_swing { max_free_swing = swing }
+        ff += 1u64
+    }
+    assert max_free_swing > 0.5f32
+
+    let zero_body = LinksBody.default()
+    zero_body.mass = 1.0f32
+    zero_body.inertia = [0.01f32, 0.01f32, 0.01f32, 0.0f32, 0.0f32, 0.0f32]
+    zero_body.collide = 0u32
+    zero_body.damping = [0.5f32, 0.5f32]
+    zero_body.radius = 0.05f32
+    let rest_joint = LinksJoint.default()
+    rest_joint.kind = JOINT_CONE
+    rest_joint.a_kind = LINK_WORLD
+    rest_joint.a = std.u32.MAX
+    rest_joint.b_kind = LINK_BODY
+    rest_joint.b = 0u32
+    rest_joint.a_axis = [0.0f32, 0.0f32, 1.0f32]
+    rest_joint.b_axis = [0.0f32, 0.0f32, 1.0f32]
+    rest_joint.limit = [0.5f32, std.f32.PI]
+    let zb = Vec.with_capacity<LinksBody>(1u64)
+    zb.push(zero_body)
+    let rj = Vec.with_capacity<LinksJoint>(1u64)
+    rj.push(rest_joint)
+    let rest_sim = Links.new([], [], zb.view_of(), [], rj.view_of(), [], [], [])?
+    let q1 = math.Quat.from_rotation_y(1.0f32)
+    let rposes = Vec.with_capacity<[f32; 7]>(1u64)
+    rposes.push([0.0f32, 0.0f32, 0.0f32, q1.x, q1.y, q1.z, q1.w])
+    rest_sim.pose([], rposes.view_of())?
+    let zero_cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, 0.0f32])
+    let fr = 0u64
+    while fr < 36u64 {
+        let _st = rest_sim.step(zero_cfg, [], [])?
+        fr += 1u64
+    }
+    let pr = lkt_read_poses(rest_sim)[0u64]
+    let qr = math.Quat.normalize_or_identity(math.Quat.from_xyzw(pr[3], pr[4], pr[5], pr[6]))
+    let ubr = math.Quat.mul_vec3(qr, math.Vec3.Z)
+    let swing_r = std.f32.acos(std.f32.min(1.0f32, std.f32.max(-1.0f32, ubr.z)))
+    assert std.f32.abs(swing_r - 0.5f32) < 0.03f32
+}
+
+priv fn lkt_push_capsule(
+    mut pts: Vec<[f32; 3]>,
+    mut bodies: Vec<LinksBody>,
+    a: [f32; 3],
+    b: [f32; 3],
+    radius: f32,
+    mass: f32,
+    damping: [f32; 2],
+) -> u64 {
+    let center = [
+        0.5f32 * (a[0] + b[0]),
+        0.5f32 * (a[1] + b[1]),
+        0.5f32 * (a[2] + b[2]),
+    ]
+    let first = pts.len().to_u32()
+    pts.push([a[0] - center[0], a[1] - center[1], a[2] - center[2]])
+    pts.push([b[0] - center[0], b[1] - center[1], b[2] - center[2]])
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let dz = b[2] - a[2]
+    let len2 = dx * dx + dy * dy + dz * dz
+    let i_val = std.f32.max(mass * (len2 / 12.0f32 + radius * radius / 4.0f32), 1e-4f32)
+    let bd = LinksBody.default()
+    bd.mass = mass
+    bd.com = [0.0f32, 0.0f32, 0.0f32]
+    bd.inertia = [i_val, i_val, i_val, 0.0f32, 0.0f32, 0.0f32]
+    bd.first_point = first
+    bd.point_count = 2u32
+    bd.collide = 1u32
+    bd.layer = 0i32
+    bd.friction = [0.5f32, 0.4f32]
+    bd.damping = damping
+    bd.radius = radius
+    bd.kinematic = 0u32
+    bodies.push(bd)
+    bodies.len() - 1u64
+}
+
+priv fn lkt_rag_add(
+    mut pts: Vec<[f32; 3]>,
+    mut bodies: Vec<LinksBody>,
+    mut centers: Vec<[f32; 3]>,
+    a: [f32; 3],
+    b: [f32; 3],
+    r: f32,
+    m: f32,
+) -> u32 {
+    let lift = 0.35f32
+    let aa = [a[0], a[1], a[2] + lift]
+    let bb = [b[0], b[1], b[2] + lift]
+    let idx = lkt_push_capsule(mut pts, mut bodies, aa, bb, r, m, [1.5f32, 1.5f32])
+    centers.push([
+        0.5f32 * (aa[0] + bb[0]),
+        0.5f32 * (aa[1] + bb[1]),
+        0.5f32 * (aa[2] + bb[2]),
+    ])
+    idx.to_u32()
+}
+
+priv fn lkt_rag_cone(
+    anchor: [f32; 3],
+    centers: [[f32; 3]],
+    a: u32,
+    b: u32,
+    axis: [f32; 3],
+    limit: [f32; 2],
+) -> LinksJoint {
+    let j = LinksJoint.default()
+    j.kind = JOINT_CONE
+    j.a_kind = LINK_BODY
+    j.a = a
+    j.b_kind = LINK_BODY
+    j.b = b
+    let ca = centers[a.to_u64()]
+    let cb = centers[b.to_u64()]
+    j.a_at = [anchor[0] - ca[0], anchor[1] - ca[1], anchor[2] - ca[2]]
+    j.b_at = [anchor[0] - cb[0], anchor[1] - cb[1], anchor[2] - cb[2]]
+    j.a_axis = axis
+    j.b_axis = axis
+    j.limit = limit
+    j
+}
+
+priv fn lkt_rag_hinge(
+    anchor: [f32; 3],
+    centers: [[f32; 3]],
+    a: u32,
+    b: u32,
+    axis: [f32; 3],
+    limit: [f32; 2],
+) -> LinksJoint {
+    let j = lkt_rag_cone(anchor, centers, a, b, axis, limit)
+    j.kind = JOINT_HINGE
+    j
+}
+
+priv fn lkt_rag_p_at(x: f32, y: f32, z: f32) -> [f32; 3] {
+    [x, y, z + 0.35f32]
+}
+
+test "articulated 15 body falls and rests on ground" {
+    let pts = Vec.new<[f32; 3]>()
+    let bodies = Vec.new<LinksBody>()
+    let centers = Vec.new<[f32; 3]>()
+    let pelvis = lkt_rag_add(mut pts, mut bodies, mut centers, [0.0, 0.0, 0.90], [0.0, 0.0, 1.02], 0.06, 8.0)
+    let torso = lkt_rag_add(mut pts, mut bodies, mut centers, [0.0, 0.0, 1.02], [0.0, 0.0, 1.36], 0.07, 12.0)
+    let head = lkt_rag_add(mut pts, mut bodies, mut centers, [0.0, 0.0, 1.36], [0.0, 0.0, 1.56], 0.055, 4.0)
+    let lu = lkt_rag_add(mut pts, mut bodies, mut centers, [-0.20, 0.0, 1.30], [-0.32, 0.0, 1.02], 0.04, 2.0)
+    let lf = lkt_rag_add(mut pts, mut bodies, mut centers, [-0.32, 0.0, 1.02], [-0.36, 0.0, 0.76], 0.035, 1.5)
+    let lh = lkt_rag_add(mut pts, mut bodies, mut centers, [-0.36, 0.0, 0.76], [-0.38, 0.0, 0.64], 0.03, 0.8)
+    let ru = lkt_rag_add(mut pts, mut bodies, mut centers, [0.20, 0.0, 1.30], [0.32, 0.0, 1.02], 0.04, 2.0)
+    let rf = lkt_rag_add(mut pts, mut bodies, mut centers, [0.32, 0.0, 1.02], [0.36, 0.0, 0.76], 0.035, 1.5)
+    let rh = lkt_rag_add(mut pts, mut bodies, mut centers, [0.36, 0.0, 0.76], [0.38, 0.0, 0.64], 0.03, 0.8)
+    let lt = lkt_rag_add(mut pts, mut bodies, mut centers, [-0.10, 0.0, 0.90], [-0.11, 0.0, 0.52], 0.05, 4.0)
+    let ls = lkt_rag_add(mut pts, mut bodies, mut centers, [-0.11, 0.0, 0.52], [-0.12, 0.0, 0.14], 0.045, 3.0)
+    let lfoot = lkt_rag_add(mut pts, mut bodies, mut centers, [-0.12, 0.0, 0.14], [-0.12, 0.12, 0.14], 0.04, 1.0)
+    let rt = lkt_rag_add(mut pts, mut bodies, mut centers, [0.10, 0.0, 0.90], [0.11, 0.0, 0.52], 0.05, 4.0)
+    let rs = lkt_rag_add(mut pts, mut bodies, mut centers, [0.11, 0.0, 0.52], [0.12, 0.0, 0.14], 0.045, 3.0)
+    let rfoot = lkt_rag_add(mut pts, mut bodies, mut centers, [0.12, 0.0, 0.14], [0.12, 0.12, 0.14], 0.04, 1.0)
+    assert bodies.len() == 15u64
+    let joints = Vec.with_capacity<LinksJoint>(14u64)
+    let axis_z = [0.0f32, 0.0f32, 1.0f32]
+    let axis_x = [1.0f32, 0.0f32, 0.0f32]
+    let axis_l_arm = [-0.12f32, 0.0f32, -0.28f32]
+    let axis_r_arm = [0.12f32, 0.0f32, -0.28f32]
+    let axis_l_leg = [-0.01f32, 0.0f32, -0.38f32]
+    let axis_r_leg = [0.01f32, 0.0f32, -0.38f32]
+    let cv = centers.view_of()
+    joints.push(lkt_rag_cone(lkt_rag_p_at(0.0, 0.0, 1.02), cv, pelvis, torso, axis_z, [0.35, 0.6]))
+    joints.push(lkt_rag_cone(lkt_rag_p_at(0.0, 0.0, 1.36), cv, torso, head, axis_z, [0.5, 0.8]))
+    joints.push(lkt_rag_cone(lkt_rag_p_at(-0.20, 0.0, 1.30), cv, torso, lu, axis_l_arm, [0.7, 0.5]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(-0.32, 0.0, 1.02), cv, lu, lf, axis_x, [-1.5, 0.2]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(-0.36, 0.0, 0.76), cv, lf, lh, axis_x, [-0.6, 0.6]))
+    joints.push(lkt_rag_cone(lkt_rag_p_at(0.20, 0.0, 1.30), cv, torso, ru, axis_r_arm, [0.7, 0.5]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(0.32, 0.0, 1.02), cv, ru, rf, axis_x, [-1.5, 0.2]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(0.36, 0.0, 0.76), cv, rf, rh, axis_x, [-0.6, 0.6]))
+    joints.push(lkt_rag_cone(lkt_rag_p_at(-0.10, 0.0, 0.90), cv, pelvis, lt, axis_l_leg, [0.6, 0.4]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(-0.11, 0.0, 0.52), cv, lt, ls, axis_x, [-2.0, 0.1]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(-0.12, 0.0, 0.14), cv, ls, lfoot, axis_x, [-0.6, 0.6]))
+    joints.push(lkt_rag_cone(lkt_rag_p_at(0.10, 0.0, 0.90), cv, pelvis, rt, axis_r_leg, [0.6, 0.4]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(0.11, 0.0, 0.52), cv, rt, rs, axis_x, [-2.0, 0.1]))
+    joints.push(lkt_rag_hinge(lkt_rag_p_at(0.12, 0.0, 0.14), cv, rs, rfoot, axis_x, [-0.6, 0.6]))
+    let pairs = Vec.with_capacity<LinksPair>(8u64)
+    let pdef = [
+        [lt, rt], [ls, rs], [lfoot, rfoot], [lu, torso],
+        [ru, torso], [lf, lt], [rf, rt], [lu, ru],
+    ]
+    for pd in pdef {
+        pairs.push(LinksPair { a: pd[0], b: pd[1], friction: [0.5f32, 0.4f32] })
+    }
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(lkt_plane_collider(0i32))
+    let tris = lkt_plane_tris()
+    let sim = Links.new([], [], bodies.view_of(), pts.view_of(), joints.view_of(), cols.view_of(), tris.view_of(), [])?
+    sim.set_pairs(pairs.view_of())?
+    let poses = Vec.with_capacity<[f32; 7]>(15u64)
+    for c in centers {
+        poses.push([c[0], c[1], c[2], 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    sim.pose([], poses.view_of())?
+    let speeds = Vec.filled<[f32; 6]>(15u64, [0.15f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    sim.speed(speeds.view_of())?
+    let verts = lkt_plane_vertices()
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    let max_speed = 0.0f32
+    let f = 0u64
+    while f < 120u64 {
+        let st = sim.step(cfg, verts.view_of(), [])?
+        if st.speed > max_speed { max_speed = st.speed }
+        assert std.f32.is_finite(st.speed)
+        assert std.f32.is_finite(st.penetration)
+        assert std.f32.is_finite(st.stretch)
+        for p in sim.poses() {
+            assert lkt_f32x7_finite(p)
+        }
+        f += 1u64
+    }
+    assert max_speed < 30.0f32
+    let final_poses = sim.poses()
+    let min_clearance = std.f32.INFINITY
+    for bi in 0u64..15u64 {
+        let p = final_poses[bi]
+        let q = lkt_quat_from_xyzw(p[3], p[4], p[5], p[6])
+        let origin = lkt_v3(p[0], p[1], p[2])
+        let b = bodies[bi]
+        let fp = b.first_point.to_u64()
+        let k = 0u64
+        while k < b.point_count.to_u64() {
+            let lp = pts[fp + k]
+            let wp = math.Vec3.add(origin, math.Quat.mul_vec3(q, lkt_v3(lp[0], lp[1], lp[2])))
+            let cl = wp.z - b.radius
+            if cl < min_clearance { min_clearance = cl }
+            k += 1u64
+        }
+        assert origin.z > -0.1f32 && origin.z < 3.0f32
+        assert std.f32.abs(origin.x) < 5.0f32 && std.f32.abs(origin.y) < 5.0f32
+    }
+    assert min_clearance > -0.002f32
+    let last = sim.step(cfg, verts.view_of(), [])?
+    assert last.penetration < 0.002f32
+    assert min_clearance < 0.03f32
+}
+
+test "links validation rejects invalid inputs" {
+    let good_nodes = Vec.with_capacity<[f32; 3]>(2u64)
+    good_nodes.push([0.0f32, 0.0f32, 0.0f32])
+    good_nodes.push([1.0f32, 0.0f32, 0.0f32])
+    let good_rods = Vec.with_capacity<LinksRod>(1u64)
+    good_rods.push(lkt_rod(0u32, 2u32, 0u32))
+
+    let bad_nodes = Vec.with_capacity<[f32; 3]>(2u64)
+    bad_nodes.push([0.0f32, 0.0f32, 0.0f32])
+    bad_nodes.push([std.f32.NAN, 0.0f32, 0.0f32])
+    let r1 = try Links.new(bad_nodes.view_of(), good_rods.view_of(), [], [], [], [], [], [])
+    assert r1 is .Err(_)
+
+    let r2 = try Links.new(good_nodes.view_of(), [lkt_rod(0u32, 1u32, 0u32)], [], [], [], [], [], [])
+    assert r2 is .Err(_)
+    let r3 = try Links.new(
+        [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]],
+        [lkt_rod(0u32, 2u32, 1u32)],
+        [], [], [], [], [], [],
+    )
+    assert r3 is .Err(_)
+    let r4 = try Links.new(good_nodes.view_of(), [lkt_rod(1u32, 2u32, 0u32)], [], [], [], [], [], [])
+    assert r4 is .Err(_)
+    let r5 = try Links.new(good_nodes.view_of(), [lkt_rod(0u32, 2u32, 0u32), lkt_rod(0u32, 2u32, 0u32)], [], [], [], [], [], [])
+    assert r5 is .Err(_)
+    let three = Vec.with_capacity<[f32; 3]>(3u64)
+    three.push([0.0f32, 0.0f32, 0.0f32])
+    three.push([1.0f32, 0.0f32, 0.0f32])
+    three.push([2.0f32, 0.0f32, 0.0f32])
+    let r6 = try Links.new(three.view_of(), good_rods.view_of(), [], [], [], [], [], [])
+    assert r6 is .Err(_)
+    let zero_len = Vec.with_capacity<[f32; 3]>(2u64)
+    zero_len.push([1.0f32, 2.0f32, 3.0f32])
+    zero_len.push([1.0f32, 2.0f32, 3.0f32])
+    let r7 = try Links.new(zero_len.view_of(), good_rods.view_of(), [], [], [], [], [], [])
+    assert r7 is .Err(_)
+
+    let bad_rod = lkt_rod(0u32, 2u32, 0u32)
+    bad_rod.kg_m = 0.0f32
+    let r8 = try Links.new(good_nodes.view_of(), [bad_rod], [], [], [], [], [], [])
+    assert r8 is .Err(_)
+    let bad_rod2 = lkt_rod(0u32, 2u32, 0u32)
+    bad_rod2.stretch_n = 0.0f32
+    let r9 = try Links.new(good_nodes.view_of(), [bad_rod2], [], [], [], [], [], [])
+    assert r9 is .Err(_)
+    let bad_rod3 = lkt_rod(0u32, 2u32, 0u32)
+    bad_rod3.friction = [-0.1f32, 0.0f32]
+    let r10 = try Links.new(good_nodes.view_of(), [bad_rod3], [], [], [], [], [], [])
+    assert r10 is .Err(_)
+    let bad_rod4 = lkt_rod(0u32, 2u32, 0u32)
+    bad_rod4.damping = std.f32.INFINITY
+    let r11 = try Links.new(good_nodes.view_of(), [bad_rod4], [], [], [], [], [], [])
+    assert r11 is .Err(_)
+    let bad_rod5 = lkt_rod(0u32, 2u32, 0u32)
+    bad_rod5.radius = -0.1f32
+    let r12 = try Links.new(good_nodes.view_of(), [bad_rod5], [], [], [], [], [], [])
+    assert r12 is .Err(_)
+
+    let bad_body = lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.1f32, 0.1f32, 0.1f32)
+    bad_body.mass = -1.0f32
+    let r13 = try Links.new([], [], [bad_body], [], [], [], [], [])
+    assert r13 is .Err(_)
+    let bad_body2 = lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32, 1.0f32, 1.0f32)
+    bad_body2.inertia = [1.0f32, 1.0f32, 1.0f32, 2.0f32, 2.0f32, 2.0f32]
+    let r14 = try Links.new([], [], [bad_body2], [], [], [], [], [])
+    assert r14 is .Err(_)
+    let bad_body3 = lkt_ball_body(1.0f32, 0.1f32, [0.0f32, 0.0f32], 0u32)
+    bad_body3.point_count = 1u32
+    bad_body3.first_point = 0u32
+    let r15 = try Links.new([], [], [bad_body3], [], [], [], [], [])
+    assert r15 is .Err(_)
+    let bad_body4 = lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.1f32, 0.1f32, 0.1f32)
+    bad_body4.damping = [-0.5f32, 0.0f32]
+    let r16 = try Links.new([], [], [bad_body4], [], [], [], [], [])
+    assert r16 is .Err(_)
+
+    // Zero-mass and kinematic bodies accept arbitrary inertia and are fixed.
+    let kin = lkt_body(2.0f32, [0.0f32, 0.0f32, 0.0f32], -1.0f32, -1.0f32, -1.0f32)
+    kin.kinematic = 1u32
+    let km = Links.new([], [], [kin], [], [], [], [], [])?
+    assert km.bodies[0u64].kinematic
+    let zero_mass = lkt_body(0.0f32, [0.0f32, 0.0f32, 0.0f32], 0.0f32, 0.0f32, 0.0f32)
+    let zm = Links.new([], [], [zero_mass], [], [], [], [], [])?
+    assert zm.bodies[0u64].kinematic
+    // Positive mass with all-zero inertia falls back to an isotropic sphere.
+    let iso = lkt_ball_body(2.0f32, 0.5f32, [0.0f32, 0.0f32], 0u32)
+    iso.inertia = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let im = Links.new([], [], [iso], [[0.0f32, 0.0f32, 0.0f32]], [], [], [], [])?
+    let iv = math.DVec3.new(0.4f64 * 2.0f64 * 0.25f64, 0.0f64, 0.0f64)
+    assert std.f64.abs(im.bodies[0u64].inertia_local.x_axis.x - iv.x) < 1e-12f64
+
+    let tris = lkt_plane_tris()
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    let c1 = lkt_plane_collider(0i32)
+    c1.thickness = -0.001f32
+    cols.push(c1)
+    let r17 = try Links.new([], [], [], [], [], cols.view_of(), tris.view_of(), [])
+    assert r17 is .Err(_)
+    let cols2 = Vec.with_capacity<LinksCollider>(1u64)
+    let c2 = lkt_plane_collider(0i32)
+    c2.triangle_count = 3u32
+    cols2.push(c2)
+    let r18 = try Links.new([], [], [], [], [], cols2.view_of(), tris.view_of(), [])
+    assert r18 is .Err(_)
+    let bad_tris = Vec.with_capacity<[u32; 3]>(1u64)
+    bad_tris.push([0u32, 1u32, 9u32])
+    let cols3 = Vec.with_capacity<LinksCollider>(1u64)
+    let c3 = lkt_plane_collider(0i32)
+    c3.triangle_count = 1u32
+    cols3.push(c3)
+    let r19 = try Links.new([], [], [], [], [], cols3.view_of(), bad_tris.view_of(), [])
+    assert r19 is .Err(_)
+    let cols4 = Vec.with_capacity<LinksCollider>(1u64)
+    let c4 = lkt_plane_collider(0i32)
+    c4.face_groups = 0u32
+    cols4.push(c4)
+    let r20 = try Links.new([], [], [], [], [], cols4.view_of(), tris.view_of(), [])
+    assert r20 is .Err(_)
+    let fgs = Vec.with_capacity<u32>(2u64)
+    fgs.push(1u32)
+    fgs.push(1u32)
+    let ok_col = Links.new([], [], [], [], [], cols4.view_of(), tris.view_of(), fgs.view_of())?
+    assert ok_col.colliders.len() == 1u64
+
+    let bad_joint = LinksJoint.default()
+    bad_joint.kind = 9u32
+    let r21 = try Links.new(good_nodes.view_of(), good_rods.view_of(), [], [], [bad_joint], [], [], [])
+    assert r21 is .Err(_)
+    let bad_joint2 = LinksJoint.default()
+    bad_joint2.kind = JOINT_CONE
+    bad_joint2.a_kind = LINK_WORLD
+    bad_joint2.b_kind = LINK_WORLD
+    bad_joint2.limit = [-0.1f32, 0.2f32]
+    let r22 = try Links.new([], [], [], [], [bad_joint2], [], [], [])
+    assert r22 is .Err(_)
+    let bad_joint3 = LinksJoint.default()
+    bad_joint3.a_kind = LINK_NODE
+    bad_joint3.a = 5u32
+    let r23 = try Links.new(good_nodes.view_of(), good_rods.view_of(), [], [], [bad_joint3], [], [], [])
+    assert r23 is .Err(_)
+    let bad_joint4 = LinksJoint.default()
+    bad_joint4.a_kind = LINK_BODY
+    bad_joint4.a = 0u32
+    let r24 = try Links.new([], [], [], [], [bad_joint4], [], [], [])
+    assert r24 is .Err(_)
+    let bad_joint5 = LinksJoint.default()
+    bad_joint5.a_kind = 7u32
+    let r25 = try Links.new([], [], [], [], [bad_joint5], [], [], [])
+    assert r25 is .Err(_)
+    let bad_joint6 = LinksJoint.default()
+    bad_joint6.a_kind = LINK_WORLD
+    bad_joint6.b_kind = LINK_SURFACE
+    bad_joint6.b = 4u32
+    let r26 = try Links.new([], [], [], [], [bad_joint6], [], tris.view_of(), [])
+    assert r26 is .Err(_)
+
+    // set_pairs / pose / speed / read validation.
+    let b0 = lkt_ball_body(1.0f32, 0.1f32, [0.0f32, 0.0f32], 0u32)
+    let b1 = lkt_ball_body(1.0f32, 0.1f32, [0.0f32, 0.0f32], 0u32)
+    let bv = Vec.with_capacity<LinksBody>(2u64)
+    bv.push(b0)
+    bv.push(b1)
+    let pt = Vec.with_capacity<[f32; 3]>(2u64)
+    pt.push([0.0f32, 0.0f32, 0.0f32])
+    pt.push([0.0f32, 0.0f32, 0.0f32])
+    let sim = Links.new([], [], bv.view_of(), pt.view_of(), [], [], [], [])?
+    let bad_pairs = Vec.with_capacity<LinksPair>(1u64)
+    bad_pairs.push(LinksPair { a: 0u32, b: 0u32, friction: [0.5f32, 0.5f32] })
+    let p1r = try sim.set_pairs(bad_pairs.view_of())
+    assert p1r is .Err(_)
+    let bad_pairs2 = Vec.with_capacity<LinksPair>(1u64)
+    bad_pairs2.push(LinksPair { a: 0u32, b: 2u32, friction: [0.5f32, 0.5f32] })
+    let p2r = try sim.set_pairs(bad_pairs2.view_of())
+    assert p2r is .Err(_)
+    let bad_pairs3 = Vec.with_capacity<LinksPair>(1u64)
+    bad_pairs3.push(LinksPair { a: 0u32, b: 1u32, friction: [-0.1f32, 0.5f32] })
+    let p3r = try sim.set_pairs(bad_pairs3.view_of())
+    assert p3r is .Err(_)
+    let dup_pairs = Vec.with_capacity<LinksPair>(2u64)
+    dup_pairs.push(LinksPair { a: 0u32, b: 1u32, friction: [0.5f32, 0.5f32] })
+    dup_pairs.push(LinksPair { a: 1u32, b: 0u32, friction: [0.5f32, 0.5f32] })
+    let p4r = try sim.set_pairs(dup_pairs.view_of())
+    assert p4r is .Err(_)
+
+    let bad_pose = Vec.with_capacity<[f32; 7]>(1u64)
+    bad_pose.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let pose1r = try sim.pose([], bad_pose.view_of())
+    assert pose1r is .Err(_)
+    let pzero = Vec.with_capacity<[f32; 7]>(2u64)
+    pzero.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    pzero.push([1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let pose2r = try sim.pose([], pzero.view_of())
+    assert pose2r is .Err(_)
+    let pnan = Vec.with_capacity<[f32; 7]>(2u64)
+    pnan.push([std.f32.NAN, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    pnan.push([1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let pose3r = try sim.pose([], pnan.view_of())
+    assert pose3r is .Err(_)
+
+    let bspd = Vec.with_capacity<[f32; 6]>(1u64)
+    bspd.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let spd1r = try sim.speed(bspd.view_of())
+    assert spd1r is .Err(_)
+    let bnspd = Vec.with_capacity<[f32; 6]>(2u64)
+    bnspd.push([std.f32.NAN, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    bnspd.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let spd2r = try sim.speed(bnspd.view_of())
+    assert spd2r is .Err(_)
+
+    let out_bad: [[f32; 7]; 1] = [[0.0f32; 7]]
+    let read1r = try sim.read_poses(mut out_bad)
+    assert read1r is .Err(_)
+    let out_ok: [[f32; 7]; 2] = [[0.0f32; 7], [0.0f32; 7]]
+    sim.read_poses(mut out_ok)?
+}
+
+test "step validation rejects bad config and inputs" {
+    let body = lkt_ball_body(1.0f32, 0.1f32, [0.0f32, 0.0f32], 1u32)
+    let pts = Vec.with_capacity<[f32; 3]>(1u64)
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(lkt_plane_collider(0i32))
+    let tris = lkt_plane_tris()
+    let sim = Links.new([], [], [body], pts.view_of(), [], cols.view_of(), tris.view_of(), [])?
+    let verts = lkt_plane_vertices()
+    let good = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, -9.81f32])
+
+    let cfg0 = good
+    cfg0.dt = 0.0f32
+    let r0 = try sim.step(cfg0, verts.view_of(), [])
+    assert r0 is .Err(_)
+    let cfgneg = good
+    cfgneg.dt = -1.0f32
+    let r1 = try sim.step(cfgneg, verts.view_of(), [])
+    assert r1 is .Err(_)
+    let cfgnan = good
+    cfgnan.dt = std.f32.NAN
+    let r2 = try sim.step(cfgnan, verts.view_of(), [])
+    assert r2 is .Err(_)
+    let cfgg = good
+    cfgg.gravity = [0.0f32, std.f32.NAN, 0.0f32]
+    let r3 = try sim.step(cfgg, verts.view_of(), [])
+    assert r3 is .Err(_)
+    let cfgw = good
+    cfgw.wind = [std.f32.INFINITY, 0.0f32, 0.0f32]
+    let r4 = try sim.step(cfgw, verts.view_of(), [])
+    assert r4 is .Err(_)
+    let short = Vec.with_capacity<[f32; 3]>(3u64)
+    short.push([-2.0f32, -2.0f32, 0.0f32])
+    short.push([2.0f32, -2.0f32, 0.0f32])
+    short.push([2.0f32, 2.0f32, 0.0f32])
+    let r5 = try sim.step(good, short.view_of(), [])
+    assert r5 is .Err(_)
+    let badverts = lkt_plane_vertices()
+    badverts[1u64] = [std.f32.NAN, 0.0f32, 0.0f32]
+    let r6 = try sim.step(good, badverts.view_of(), [])
+    assert r6 is .Err(_)
+    let badtgt = Vec.with_capacity<[f32; 12]>(1u64)
+    let m = lkt_mat3x4_tx(0.0f32, 0.0f32, 0.0f32)
+    m[3u64] = std.f32.NAN
+    badtgt.push(m)
+    let r7 = try sim.step(good, verts.view_of(), badtgt.view_of())
+    assert r7 is .Err(_)
+
+    let wj = LinksJoint.default()
+    wj.kind = JOINT_POINT
+    wj.a_kind = LINK_WORLD
+    wj.a = 3u32
+    wj.b_kind = LINK_BODY
+    wj.b = 0u32
+    let b2 = lkt_ball_body(1.0f32, 0.1f32, [0.0f32, 0.0f32], 0u32)
+    let simw = Links.new([], [], [b2], pts.view_of(), [wj], [], [], [])?
+    let tg = Vec.with_capacity<[f32; 12]>(1u64)
+    tg.push(lkt_mat3x4_tx(0.0f32, 0.0f32, 0.0f32))
+    let r8 = try simw.step(good, verts.view_of(), tg.view_of())
+    assert r8 is .Err(_)
+    let wok = LinksJoint.default()
+    wok.kind = JOINT_POINT
+    wok.a_kind = LINK_WORLD
+    wok.a = 0u32
+    wok.b_kind = LINK_BODY
+    wok.b = 0u32
+    let simw2 = Links.new([], [], [b2], pts.view_of(), [wok], [], [], [])?
+    let cfgs = good
+    cfgs.substeps = 0u32
+    let st = simw2.step(cfgs, verts.view_of(), tg.view_of())?
+    assert st.substeps == 12u32
+}
+
+test "surface joint anchors body to triangle barycentric point" {
+    let verts = Vec.with_capacity<[f32; 3]>(3u64)
+    verts.push([0.0f32, 0.0f32, 1.0f32])
+    verts.push([1.0f32, 0.0f32, 1.0f32])
+    verts.push([0.0f32, 1.0f32, 1.0f32])
+    let tris = Vec.with_capacity<[u32; 3]>(1u64)
+    tris.push([0u32, 1u32, 2u32])
+    let body = lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.05f32, 0.05f32, 0.05f32)
+    let j = LinksJoint.default()
+    j.kind = JOINT_POINT
+    j.a_kind = LINK_BODY
+    j.a = 0u32
+    j.b_kind = LINK_SURFACE
+    j.b = 0u32
+    j.b_at = [1.0f32 / 3.0f32, 1.0f32 / 3.0f32, 1.0f32 / 3.0f32]
+    let sim = Links.new([], [], [body], [], [j], [], tris.view_of(), [])?
+    let anchor = lkt_v3(1.0f32 / 3.0f32, 1.0f32 / 3.0f32, 1.0f32)
+    let poses = Vec.with_capacity<[f32; 7]>(1u64)
+    poses.push([anchor.x, anchor.y, anchor.z - 0.05f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, -9.81f32])
+    for f in 0u64..48u64 {
+        let st = sim.step(cfg, verts.view_of(), [])?
+        assert std.f32.is_finite(st.speed)
+    }
+    let p = lkt_read_poses(sim)[0u64]
+    let d = math.Vec3.length(math.Vec3.sub(lkt_v3(p[0], p[1], p[2]), anchor))
+    assert d < 0.05f32
+    assert lkt_f32x7_finite(p)
+}
+
+test "weld tangent pin keeps cantilever direction" {
+    let nodes = Vec.with_capacity<[f32; 3]>(4u64)
+    for i in 0u64..4u64 {
+        nodes.push([i.to_f32() * 0.2f32, 0.0f32, 0.0f32])
+    }
+    let rod = lkt_rod(0u32, 4u32, 0u32)
+    rod.bend = 0.2f32
+    rod.stretch_n = 5000.0f32
+    let j = LinksJoint.default()
+    j.kind = JOINT_WELD
+    j.a_kind = LINK_WORLD
+    j.a = std.u32.MAX
+    j.b_kind = LINK_NODE
+    j.b = 0u32
+    j.a_axis = [1.0f32, 0.0f32, 0.0f32]
+    let sim = Links.new(nodes.view_of(), [rod], [], [], [j], [], [], [])?
+    assert sim.joints[0u64].node_tangent_nb is .Some(_)
+    let nb = sim.joints[0u64].node_tangent_nb ?? (0u64, 0.0)
+    assert nb.0 == 1u64
+    sim.pose(nodes.view_of(), [])?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, -9.81f32])
+    for f in 0u64..36u64 {
+        let st = sim.step(cfg, [], [])?
+        assert std.f32.is_finite(st.speed)
+    }
+    let out = sim.nodes()
+    let n0 = lkt_v3(out[0u64][0], out[0u64][1], out[0u64][2])
+    let n1 = lkt_v3(out[1u64][0], out[1u64][1], out[1u64][2])
+    assert math.Vec3.length(n0) < 0.01f32
+    let d = math.Vec3.sub(n1, n0)
+    assert d.x > 0.14f32
+    for p in out {
+        assert lkt_f32x3_finite(p)
+    }
+}
+
+priv fn lkt_world_target_joint(rot: bool) -> LinksJoint {
+    let j = LinksJoint.default()
+    if rot {
+        j.kind = JOINT_WELD
+    } else {
+        j.kind = JOINT_POINT
+    }
+    j.a_kind = LINK_WORLD
+    j.a = 0u32
+    j.b_kind = LINK_BODY
+    j.b = 0u32
+    if rot {
+        j.a_axis = [0.0f32, 0.0f32, 1.0f32]
+        j.b_axis = [0.0f32, 0.0f32, 1.0f32]
+    }
+    j
+}
+
+test "moving 3x4 target follows translation and rotation" {
+    let body = lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.05f32, 0.05f32, 0.05f32)
+    body.damping = [0.2f32, 0.2f32]
+    let j = lkt_world_target_joint(false)
+    let sim = Links.new([], [], [body], [], [j], [], [], [])?
+    let poses = Vec.with_capacity<[f32; 7]>(1u64)
+    poses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, 0.0f32])
+    let f = 0u64
+    while f < 24u64 {
+        let t = f.to_f32() / 23.0f32
+        let tg = Vec.with_capacity<[f32; 12]>(1u64)
+        tg.push(lkt_mat3x4_rot_y(t * 1.2f32, t * 2.0f32, t * 0.5f32, 0.1f32))
+        let st = sim.step(cfg, [], tg.view_of())?
+        assert std.f32.is_finite(st.speed)
+        f += 1u64
+    }
+    let p = lkt_read_poses(sim)[0u64]
+    assert math.Vec3.length(math.Vec3.sub(lkt_v3(p[0], p[1], p[2]), lkt_v3(2.0f32, 0.5f32, 0.1f32))) < 0.05f32
+
+    let body2 = lkt_body(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.05f32, 0.05f32, 0.05f32)
+    let j2 = lkt_world_target_joint(true)
+    let sim2 = Links.new([], [], [body2], [], [j2], [], [], [])?
+    sim2.pose([], poses.view_of())?
+    let f2 = 0u64
+    while f2 < 24u64 {
+        let t = f2.to_f32() / 23.0f32
+        let tg = Vec.with_capacity<[f32; 12]>(1u64)
+        tg.push(lkt_mat3x4_rot_y(t * 0.8f32, 0.0f32, 0.0f32, 0.0f32))
+        let st = sim2.step(cfg, [], tg.view_of())?
+        assert std.f32.is_finite(st.speed)
+        f2 += 1u64
+    }
+    let p2 = lkt_read_poses(sim2)[0u64]
+    let qgot = lkt_pose_quat(p2)
+    let qexp = math.Quat.from_rotation_y(0.8f32)
+    let dot = std.f32.abs(math.Quat.dot(qgot, qexp))
+    assert dot > 0.99f32
+    assert math.Vec3.length(lkt_v3(p2[0], p2[1], p2[2])) < 0.05f32
+}
+
+test "closed rod stays intact and finite" {
+    let nodes = Vec.with_capacity<[f32; 3]>(8u64)
+    for i in 0u64..8u64 {
+        let a = i.to_f32() * (2.0f32 * std.f32.PI / 8.0f32)
+        nodes.push([0.5f32 * std.f32.cos(a), 0.5f32 * std.f32.sin(a), 0.0f32])
+    }
+    let rod = lkt_rod(0u32, 8u32, 1u32)
+    rod.bend = 0.0f32
+    rod.damping = 0.0f32
+    let sim = Links.new(nodes.view_of(), [rod], [], [], [], [], [], [])?
+    sim.pose(nodes.view_of(), [])?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 8u32, [0.0f32, 0.0f32, 0.0f32])
+    let f = 0u64
+    while f < 12u64 {
+        let st = sim.step(cfg, [], [])?
+        assert std.f32.is_finite(st.speed)
+        f += 1u64
+    }
+    let out = sim.nodes()
+    let max_d = 0.0f32
+    for i in 0u64..8u64 {
+        let a = nodes[i]
+        let b = out[i]
+        let d = math.Vec3.length(lkt_v3(b[0] - a[0], b[1] - a[1], b[2] - a[2]))
+        if d > max_d { max_d = d }
+    }
+    assert max_d < 2e-3f32
+    let qs = sim.node_quats()
+    for q in qs {
+        let qq = math.Quat.from_xyzw(q[0], q[1], q[2], q[3])
+        assert lkt_quat_finite_unit(qq, 2e-4f32)
+    }
+    let rod2 = lkt_rod(0u32, 8u32, 1u32)
+    rod2.collide = 1u32
+    rod2.radius = 0.04f32
+    rod2.bend = 0.5f32
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(lkt_plane_collider(0i32))
+    let tris = lkt_plane_tris()
+    let sim2 = Links.new(nodes.view_of(), [rod2], [], [], [], cols.view_of(), tris.view_of(), [])?
+    let pn = Vec.with_capacity<[f32; 3]>(8u64)
+    for n in nodes {
+        pn.push([n[0], n[1], n[2] + 0.4f32])
+    }
+    sim2.pose(pn.view_of(), [])?
+    let verts = lkt_plane_vertices()
+    let cfg2 = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    for f2 in 0u64..60u64 {
+        let st = sim2.step(cfg2, verts.view_of(), [])?
+        assert std.f32.is_finite(st.speed)
+        assert std.f32.is_finite(st.penetration)
+    }
+    let out2 = sim2.nodes()
+    for p in out2 {
+        assert lkt_f32x3_finite(p)
+        assert p[2] > -0.05f32 && p[2] < 2.0f32
+    }
+}
+
+test "ribbon half width bend flat and twist fields" {
+    let nodes = Vec.with_capacity<[f32; 3]>(5u64)
+    for i in 0u64..5u64 {
+        nodes.push([i.to_f32() * 0.2f32, 0.0f32, 0.0f32])
+    }
+    let rod = lkt_rod(0u32, 5u32, 0u32)
+    rod.radius = 0.005f32
+    rod.half_width = 0.08f32
+    rod.bend = 0.2f32
+    rod.bend_flat = 5.0f32
+    rod.twist = 0.05f32
+    rod.collide = 1u32
+    rod.friction = [0.5f32, 0.4f32]
+    rod.damping = 0.2f32
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(lkt_plane_collider(0i32))
+    let tris = lkt_plane_tris()
+    let sim = Links.new(nodes.view_of(), [rod], [], [], [], cols.view_of(), tris.view_of(), [])?
+    let pn = Vec.with_capacity<[f32; 3]>(5u64)
+    for n in nodes {
+        pn.push([n[0], n[1], n[2] + 0.3f32])
+    }
+    sim.pose(pn.view_of(), [])?
+    let verts = lkt_plane_vertices()
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    let saw_contact = false
+    for f in 0u64..90u64 {
+        let st = sim.step(cfg, verts.view_of(), [])?
+        assert std.f32.is_finite(st.speed)
+        if st.contacts > 0u32 {
+            saw_contact = true
+        }
+        for p in sim.nodes() {
+            assert lkt_f32x3_finite(p)
+        }
+        for q in sim.node_quats() {
+            let qq = math.Quat.from_xyzw(q[0], q[1], q[2], q[3])
+            assert lkt_quat_finite_unit(qq, 2e-4f32)
+        }
+    }
+    let out = sim.nodes()
+    let mut_min_z = 1000.0f32
+    for p in out {
+        if p[2] < mut_min_z { mut_min_z = p[2] }
+    }
+    assert mut_min_z > -0.05f32
+    assert saw_contact
+
+    let kink = Vec.with_capacity<[f32; 3]>(3u64)
+    kink.push([0.0f32, 0.0f32, 0.0f32])
+    kink.push([1.0f32, 0.0f32, 0.2f32])
+    kink.push([2.0f32, 0.0f32, 0.0f32])
+    let rod_low = lkt_rod(0u32, 3u32, 0u32)
+    rod_low.bend = 0.001f32
+    rod_low.bend_flat = 0.001f32
+    rod_low.damping = 0.0f32
+    let rod_high = lkt_rod(0u32, 3u32, 0u32)
+    rod_high.bend = 0.001f32
+    rod_high.bend_flat = 500.0f32
+    rod_high.damping = 0.0f32
+    let sim_low = Links.new(kink.view_of(), [rod_low], [], [], [], [], [], [])?
+    let sim_high = Links.new(kink.view_of(), [rod_high], [], [], [], [], [], [])?
+    sim_low.pose(kink.view_of(), [])?
+    sim_high.pose(kink.view_of(), [])?
+    let cfgk = lkt_step(1.0f32 / 24.0f32, 8u32, [0.0f32, 0.0f32, 0.0f32])
+    for f in 0u64..8u64 {
+        let _ = sim_low.step(cfgk, [], [])?
+        let _ = sim_high.step(cfgk, [], [])?
+    }
+    let zl = sim_low.nodes()[1u64][2]
+    let zh = sim_high.nodes()[1u64][2]
+    assert zh < zl
+}
+
+test "bridge sphere supports rod across slit" {
+    let verts = Vec.with_capacity<[f32; 3]>(8u64)
+    verts.push([-2.0f32, -2.0f32, 0.0f32])
+    verts.push([-0.05f32, -2.0f32, 0.0f32])
+    verts.push([-0.05f32, 2.0f32, 0.0f32])
+    verts.push([-2.0f32, 2.0f32, 0.0f32])
+    verts.push([0.05f32, -2.0f32, 0.0f32])
+    verts.push([2.0f32, -2.0f32, 0.0f32])
+    verts.push([2.0f32, 2.0f32, 0.0f32])
+    verts.push([0.05f32, 2.0f32, 0.0f32])
+    let tris = Vec.with_capacity<[u32; 3]>(4u64)
+    tris.push([0u32, 1u32, 2u32])
+    tris.push([0u32, 2u32, 3u32])
+    tris.push([4u32, 5u32, 6u32])
+    tris.push([4u32, 6u32, 7u32])
+    let col = lkt_plane_collider(0i32)
+    col.vertex_count = 8u32
+    col.triangle_count = 4u32
+    let nodes = Vec.with_capacity<[f32; 3]>(5u64)
+    for i in 0u64..5u64 {
+        nodes.push([(i.to_f32() - 2.0f32) * 0.1f32, 0.0f32, 0.25f32])
+    }
+    let rod = lkt_rod(0u32, 5u32, 0u32)
+    rod.collide = 1u32
+    rod.radius = 0.02f32
+    rod.bridge = 0.08f32
+    rod.bend = 0.1f32
+    rod.damping = 0.5f32
+    let sim = Links.new(nodes.view_of(), [rod], [], [], [], [col], tris.view_of(), [])?
+    sim.pose(nodes.view_of(), [])?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    for f in 0u64..120u64 {
+        let st = sim.step(cfg, verts.view_of(), [])?
+        assert std.f32.is_finite(st.speed)
+        assert std.f32.is_finite(st.penetration)
+    }
+    let out = sim.nodes()
+    let center_z = out[2u64][2]
+    assert center_z > -0.02f32
+    for p in out {
+        assert lkt_f32x3_finite(p)
+    }
+}
+
+test "settle reaches rest and is history free" {
+    let body = lkt_ball_body(1.0f32, 0.1f32, [0.0f32, 0.0f32], 1u32)
+    let pts = Vec.with_capacity<[f32; 3]>(1u64)
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(lkt_plane_collider(0i32))
+    let tris = lkt_plane_tris()
+    let sim = Links.new([], [], [body], pts.view_of(), [], cols.view_of(), tris.view_of(), [])?
+    let poses = Vec.with_capacity<[f32; 7]>(1u64)
+    poses.push([0.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.pose([], poses.view_of())?
+    let verts = lkt_plane_vertices()
+    let cfg = lkt_step(1.0f32 / 24.0f32, 24u32, [0.0f32, 0.0f32, -9.81f32])
+    cfg.settle = 1u32
+    let st = sim.step(cfg, verts.view_of(), [])?
+    assert st.substeps > 0u32 && st.substeps <= 120u32
+    assert std.f32.is_finite(st.speed)
+    assert std.f32.is_finite(st.penetration)
+    let p1 = lkt_read_poses(sim)[0u64]
+    assert std.f32.abs(p1[2] - 0.1f32) < 0.01f32
+    let st2 = sim.step(cfg, verts.view_of(), [])?
+    assert std.f32.is_finite(st2.speed)
+    let p2 = lkt_read_poses(sim)[0u64]
+    assert std.f32.abs(p2[2] - p1[2]) < 2e-3f32
+}
+
+test "wind pushes rod nodes" {
+    let nodes = Vec.with_capacity<[f32; 3]>(3u64)
+    nodes.push([0.0f32, 0.0f32, 0.0f32])
+    nodes.push([0.5f32, 0.0f32, 0.0f32])
+    nodes.push([1.0f32, 0.0f32, 0.0f32])
+    let rod = lkt_rod(0u32, 3u32, 0u32)
+    rod.radius = 0.05f32
+    rod.kg_m = 0.5f32
+    rod.damping = 0.0f32
+    let sim = Links.new(nodes.view_of(), [rod], [], [], [], [], [], [])?
+    sim.pose(nodes.view_of(), [])?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, 0.0f32])
+    cfg.wind = [8.0f32, 0.0f32, 0.0f32]
+    for f in 0u64..24u64 {
+        let st = sim.step(cfg, [], [])?
+        assert std.f32.is_finite(st.speed)
+    }
+    let out = sim.nodes()
+    let mean_x = (out[0u64][0] + out[1u64][0] + out[2u64][0]) / 3.0f32
+    assert mean_x > 0.08f32
+    for p in out {
+        assert lkt_f32x3_finite(p)
+        assert std.f32.abs(p[0]) < 50.0f32
+    }
+}
+
+test "layered collider flips side by layer" {
+    let nodes = Vec.with_capacity<[f32; 3]>(2u64)
+    nodes.push([0.0f32, 0.0f32, 0.0f32])
+    nodes.push([0.5f32, 0.0f32, 0.0f32])
+    let rod = lkt_rod(0u32, 2u32, 0u32)
+    rod.collide = 1u32
+    rod.radius = 0.05f32
+    rod.layer = 0i32
+    rod.damping = 0.5f32
+    let tris = lkt_plane_tris()
+    let verts = lkt_plane_vertices()
+    let pn = Vec.with_capacity<[f32; 3]>(2u64)
+    pn.push([0.0f32, 0.0f32, 0.3f32])
+    pn.push([0.5f32, 0.0f32, 0.3f32])
+
+    let cols_floor = Vec.with_capacity<LinksCollider>(1u64)
+    cols_floor.push(lkt_plane_collider(0i32))
+    let sim_floor = Links.new(nodes.view_of(), [rod], [], [], [], cols_floor.view_of(), tris.view_of(), [])?
+    sim_floor.pose(pn.view_of(), [])?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, -9.81f32])
+    for f in 0u64..24u64 {
+        let st = sim_floor.step(cfg, verts.view_of(), [])?
+        assert std.f32.is_finite(st.speed)
+    }
+    let out_floor = sim_floor.nodes()
+    assert out_floor[0u64][2] > 0.01f32 && out_floor[1u64][2] > 0.01f32
+
+    let cols_ceil = Vec.with_capacity<LinksCollider>(1u64)
+    cols_ceil.push(lkt_plane_collider(1i32))
+    let sim_ceil = Links.new(nodes.view_of(), [rod], [], [], [], cols_ceil.view_of(), tris.view_of(), [])?
+    sim_ceil.pose(pn.view_of(), [])?
+    for f in 0u64..24u64 {
+        let st = sim_ceil.step(cfg, verts.view_of(), [])?
+        assert std.f32.is_finite(st.speed)
+    }
+    let out_ceil = sim_ceil.nodes()
+    assert out_ceil[0u64][2] < -0.001f32 && out_ceil[1u64][2] < -0.001f32
+}
+
+priv struct LktRng {
+    priv state: u64
+}
+
+priv fn lkt_rng_new(seed: u64) -> LktRng {
+    LktRng {
+        state: seed.wrapping_mul(0x9E3779B97F4A7C15u64).wrapping_add(0xD1B54A32AF15F5C7u64),
+    }
+}
+
+priv fn lkt_rng_next(mut r: LktRng) -> u64 {
+    r.state = r.state.wrapping_add(0x9E3779B97F4A7C15u64)
+    let z = r.state
+    let z1 = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94D049BBE7F1FAD1u64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn lkt_rng_f64(mut r: LktRng) -> f64 {
+    let u = lkt_rng_next(mut r) >> 11u64
+    u.to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+priv fn lkt_rng_range(mut r: LktRng, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * lkt_rng_f64(mut r)
+}
+
+priv fn lkt_rng_pow10(mut r: LktRng, lo_exp: f64, hi_exp: f64) -> f32 {
+    std.f64.pow(10.0f64, lkt_rng_range(mut r, lo_exp, hi_exp)).to_f32()
+}
+
+priv fn lkt_pbt_random_rod(
+    mut rng: LktRng,
+    first: u32,
+    count: u32,
+    closed: u32,
+    ribbon: bool,
+) -> LinksRod {
+    let r = lkt_rod(first, count, closed)
+    r.radius = lkt_rng_range(mut rng, 0.005f64, 0.06f64).to_f32()
+    r.kg_m = lkt_rng_pow10(mut rng, -6.0f64, 2.0f64)
+    r.stretch_n = lkt_rng_pow10(mut rng, -2.0f64, 7.0f64)
+    let bc = lkt_rng_next(mut rng) % 3u64
+    r.bend = if bc == 0u64 { 0.0f32 } else { lkt_rng_pow10(mut rng, -3.0f64, 3.0f64) }
+    let fc = lkt_rng_next(mut rng) % 3u64
+    r.bend_flat = if fc == 0u64 { 0.0f32 } else { lkt_rng_pow10(mut rng, -3.0f64, 3.0f64) }
+    let tc = lkt_rng_next(mut rng) % 2u64
+    r.twist = if tc == 0u64 { 0.0f32 } else { lkt_rng_range(mut rng, 0.0f64, 2.0f64).to_f32() }
+    if ribbon {
+        r.half_width = lkt_rng_range(mut rng, 0.01f64, 0.12f64).to_f32()
+        r.bend_flat = lkt_rng_pow10(mut rng, -2.0f64, 3.0f64)
+        r.twist = lkt_rng_range(mut rng, 0.0f64, 1.0f64).to_f32()
+    } else if lkt_rng_next(mut rng) % 3u64 == 0u64 {
+        r.half_width = lkt_rng_range(mut rng, 0.005f64, 0.08f64).to_f32()
+    }
+    if lkt_rng_next(mut rng) % 3u64 == 0u64 {
+        r.bridge = r.radius * lkt_rng_range(mut rng, 1.5f64, 3.0f64).to_f32()
+    }
+    r.friction = [
+        lkt_rng_range(mut rng, 0.0f64, 1.0f64).to_f32(),
+        lkt_rng_range(mut rng, 0.0f64, 1.0f64).to_f32(),
+    ]
+    r.damping = lkt_rng_range(mut rng, 0.0f64, 4.0f64).to_f32()
+    r.collide = if lkt_rng_next(mut rng) % 2u64 == 0u64 { 1u32 } else { 0u32 }
+    r.layer = if lkt_rng_next(mut rng) % 2u64 == 0u64 { 0i32 } else { 1i32 }
+    r
+}
+
+priv fn lkt_pbt_checksum(sim: Links, stats: LinksStats) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for p in sim.nodes() {
+        for k in 0u64..3u64 {
+            out.push(std.f32.to_bits(p[k]).to_u64())
+        }
+    }
+    for q in sim.node_quats() {
+        for k in 0u64..4u64 {
+            out.push(std.f32.to_bits(q[k]).to_u64())
+        }
+    }
+    for p in sim.poses() {
+        for k in 0u64..7u64 {
+            out.push(std.f32.to_bits(p[k]).to_u64())
+        }
+    }
+    out.push(std.f32.to_bits(stats.stretch).to_u64())
+    out.push(std.f32.to_bits(stats.penetration).to_u64())
+    out.push(std.f32.to_bits(stats.speed).to_u64())
+    out
+}
+
+priv fn lkt_pbt_check_state(sim: Links, stats: LinksStats, adv: bool) {
+    assert std.f32.is_finite(stats.speed)
+    assert std.f32.is_finite(stats.penetration)
+    assert std.f32.is_finite(stats.stretch)
+    let tol = if adv { 2e-3f32 } else { 3e-4f32 }
+    for p in sim.nodes() {
+        assert lkt_f32x3_finite(p)
+        if !adv {
+            assert std.f32.abs(p[0]) < 100.0f32
+            assert std.f32.abs(p[1]) < 100.0f32
+            assert std.f32.abs(p[2]) < 100.0f32
+        }
+    }
+    for q in sim.node_quats() {
+        assert lkt_f32_finite(q[0]) && lkt_f32_finite(q[1])
+        assert lkt_f32_finite(q[2]) && lkt_f32_finite(q[3])
+        let qq = math.Quat.from_xyzw(q[0], q[1], q[2], q[3])
+        assert lkt_quat_finite_unit(qq, tol)
+    }
+    for p in sim.poses() {
+        assert lkt_f32x7_finite(p)
+        assert lkt_quat_finite_unit(lkt_pose_quat(p), tol)
+        if !adv {
+            assert std.f32.abs(p[0]) < 100.0f32
+            assert std.f32.abs(p[1]) < 100.0f32
+            assert std.f32.abs(p[2]) < 100.0f32
+        }
+    }
+    for bi in 0u64..sim.bodies.len() {
+        let b = sim.bodies[bi]
+        assert math.DVec3.is_finite(b.vel)
+        assert math.DVec3.is_finite(b.omega)
+        assert math.DVec3.is_finite(b.com_pos)
+        assert math.DQuat.is_finite(b.rot)
+        if !adv {
+            assert std.f64.abs(b.vel.x) < 1e4f64
+            assert std.f64.abs(b.vel.y) < 1e4f64
+            assert std.f64.abs(b.vel.z) < 1e4f64
+            assert std.f64.abs(b.omega.x) < 1e5f64
+            assert std.f64.abs(b.omega.y) < 1e5f64
+            assert std.f64.abs(b.omega.z) < 1e5f64
+        }
+    }
+    for ni in 0u64..sim.node_vel.len() {
+        let v = sim.node_vel[ni]
+        assert math.DVec3.is_finite(v)
+        if !adv {
+            assert std.f64.abs(v.x) < 1e4f64
+            assert std.f64.abs(v.y) < 1e4f64
+            assert std.f64.abs(v.z) < 1e4f64
+        }
+    }
+    if !adv {
+        assert stats.speed < 1e4f32
+    }
+}
+
+priv fn lkt_pbt_run(seed: u64, adv: bool) -> Vec<u64> fails { LinksError } {
+    let align_body0 = !adv
+    lkt_pbt_run_impl(seed, adv, align_body0)?
+}
+
+priv fn lkt_pbt_run_impl(seed: u64, adv: bool, align_body0: bool) -> Vec<u64> fails { LinksError } {
+    let rng = lkt_rng_new(seed)
+    let kind = lkt_rng_next(mut rng) % 5u64
+    let substeps = (1u64 + lkt_rng_next(mut rng) % 16u64).to_u32()
+    let dt = if adv {
+        if (lkt_rng_next(mut rng) & 1u64) == 0u64 { 1e-12f32 } else { 10.0f32 }
+    } else {
+        std.f64.pow(10.0f64, lkt_rng_range(mut rng, -4.0f64, -1.0f64)).to_f32()
+    }
+    let frames = if adv { 1u64 } else { 2u64 + lkt_rng_next(mut rng) % 3u64 }
+
+    let nodes = Vec.new<[f32; 3]>()
+    let rods = Vec.new<LinksRod>()
+    let bodies = Vec.new<LinksBody>()
+    let bpts = Vec.new<[f32; 3]>()
+    let joints = Vec.new<LinksJoint>()
+    let cols = Vec.new<LinksCollider>()
+    let tris = Vec.new<[u32; 3]>()
+    let fgs = Vec.new<u32>()
+    let pose_body0_node: Option<u32> = Option.None
+    let pose_body0_joint: u64 = 0u64
+
+    let floor_on = (lkt_rng_next(mut rng) % 2u64) == 0u64
+    if floor_on {
+        cols.push(lkt_plane_collider(0i32))
+        for t in lkt_plane_tris() {
+            tris.push(t)
+        }
+    }
+
+    let primary_count = 0u64
+    if kind == 0u64 || kind == 3u64 || kind == 4u64 {
+        primary_count = if kind == 0u64 {
+            2u64 + lkt_rng_next(mut rng) % 39u64
+        } else {
+            3u64 + lkt_rng_next(mut rng) % 7u64
+        }
+        let spacing = lkt_rng_range(mut rng, 0.08f64, 0.45f64).to_f32()
+        let z0 = lkt_rng_range(mut rng, -0.5f64, 0.8f64).to_f32()
+        let x0 = lkt_rng_range(mut rng, -1.5f64, 1.5f64).to_f32()
+        let mut_x = x0
+        let i = 0u64
+        while i < primary_count {
+            nodes.push([mut_x, 0.0f32, z0])
+            mut_x += spacing
+            i += 1u64
+        }
+        let pr = lkt_pbt_random_rod(mut rng, 0u32, primary_count.to_u32(), 0u32, false)
+        rods.push(pr)
+    } else if kind == 1u64 {
+        primary_count = 3u64 + lkt_rng_next(mut rng) % 38u64
+        let rad = lkt_rng_range(mut rng, 0.2f64, 1.2f64).to_f32()
+        let zc = lkt_rng_range(mut rng, -0.2f64, 0.8f64).to_f32()
+        let i = 0u64
+        while i < primary_count {
+            let a = i.to_f32() * (2.0f32 * std.f32.PI / primary_count.to_f32())
+            nodes.push([rad * std.f32.cos(a), rad * std.f32.sin(a), zc])
+            i += 1u64
+        }
+        let pr = lkt_pbt_random_rod(mut rng, 0u32, primary_count.to_u32(), 1u32, false)
+        rods.push(pr)
+    } else {
+        primary_count = 3u64 + lkt_rng_next(mut rng) % 13u64
+        let spacing = lkt_rng_range(mut rng, 0.08f64, 0.35f64).to_f32()
+        let z0 = lkt_rng_range(mut rng, 0.05f64, 0.6f64).to_f32()
+        let i = 0u64
+        while i < primary_count {
+            nodes.push([i.to_f32() * spacing, 0.0f32, z0])
+            i += 1u64
+        }
+        let pr = lkt_pbt_random_rod(mut rng, 0u32, primary_count.to_u32(), 0u32, true)
+        rods.push(pr)
+    }
+
+    if kind == 0u64 {
+        let pin = lkt_rng_next(mut rng) % 3u64
+        if pin == 1u64 {
+            let j = LinksJoint.default()
+            j.kind = JOINT_POINT
+            j.a_kind = LINK_WORLD
+            j.a = std.u32.MAX
+            j.b_kind = LINK_NODE
+            j.b = 0u32
+            j.compliance = 0.0f32
+            j.damping = lkt_rng_range(mut rng, 0.0f64, 0.5f64).to_f32()
+            joints.push(j)
+        } else if pin == 2u64 {
+            let j = LinksJoint.default()
+            j.kind = JOINT_WELD
+            j.a_kind = LINK_WORLD
+            j.a = std.u32.MAX
+            j.b_kind = LINK_NODE
+            j.b = 0u32
+            j.a_axis = [1.0f32, 0.0f32, 0.0f32]
+            j.damping = lkt_rng_range(mut rng, 0.0f64, 0.5f64).to_f32()
+            joints.push(j)
+        }
+    } else if kind == 3u64 {
+        // Second rod and attached rigid bodies with point/hinge/cone/weld joints + pair.
+        let c2 = 3u64 + lkt_rng_next(mut rng) % 6u64
+        let first2 = nodes.len().to_u32()
+        let spacing2 = lkt_rng_range(mut rng, 0.1f64, 0.4f64).to_f32()
+        let z2 = lkt_rng_range(mut rng, 0.2f64, 1.0f64).to_f32()
+        let y2 = lkt_rng_range(mut rng, -0.5f64, 0.5f64).to_f32()
+        let i2 = 0u64
+        while i2 < c2 {
+            nodes.push([i2.to_f32() * spacing2, y2, z2])
+            i2 += 1u64
+        }
+        rods.push(lkt_pbt_random_rod(mut rng, first2, c2.to_u32(), 0u32, false))
+        let nb = 1u64 + lkt_rng_next(mut rng) % 2u64
+        let bi = 0u64
+        while bi < nb {
+            bpts.push([0.0f32, 0.0f32, 0.0f32])
+            let mass = if adv && bi == 1u64 { 1e4f32 } else if adv { 1e-4f32 } else { lkt_rng_pow10(mut rng, -2.0f64, 2.0f64) }
+            let bd = lkt_ball_body(mass, lkt_rng_range(mut rng, 0.03f64, 0.12f64).to_f32(), [lkt_rng_range(mut rng, 0.0f64, 1.0f64).to_f32(), 0.0f32], if floor_on { 1u32 } else { 0u32 })
+            bd.first_point = bi.to_u32()
+            bd.point_count = 1u32
+            bd.layer = 0i32
+            bd.friction = [lkt_rng_range(mut rng, 0.0f64, 1.0f64).to_f32(), 0.0f32]
+            bodies.push(bd)
+            bi += 1u64
+        }
+        let jk = lkt_rng_next(mut rng) % 4u64
+        let j = LinksJoint.default()
+        j.kind = if jk == 0u64 { JOINT_POINT } else if jk == 1u64 { JOINT_HINGE } else if jk == 2u64 { JOINT_CONE } else { JOINT_WELD }
+        j.a_kind = LINK_BODY
+        j.a = 0u32
+        j.b_kind = LINK_NODE
+        j.b = lkt_rng_next(mut rng).to_u32() % primary_count.to_u32()
+        if j.kind == JOINT_HINGE {
+            j.a_axis = [0.0f32, 0.0f32, 1.0f32]
+            j.b_axis = [0.0f32, 0.0f32, 1.0f32]
+            j.limit = [-1.5f32, 1.5f32]
+        } else if j.kind == JOINT_CONE {
+            j.a_axis = [0.0f32, 0.0f32, 1.0f32]
+            j.b_axis = [0.0f32, 0.0f32, 1.0f32]
+            j.limit = [0.4f32, 0.6f32]
+        } else if j.kind == JOINT_WELD {
+            j.a_axis = [1.0f32, 0.0f32, 0.0f32]
+        }
+        j.compliance = if lkt_rng_next(mut rng) % 4u64 == 0u64 { lkt_rng_range(mut rng, 0.0f64, 1e-3f64).to_f32() } else { 0.0f32 }
+        j.damping = lkt_rng_range(mut rng, 0.0f64, 1.0f64).to_f32()
+        if j.a_kind == LINK_BODY && j.a == 0u32 && j.b_kind == LINK_NODE {
+            pose_body0_node = Option.Some(j.b)
+            pose_body0_joint = joints.len()
+        }
+        joints.push(j)
+    } else if kind == 4u64 {
+        // Moving world target for a body (or primary node).
+        bpts.push([0.0f32, 0.0f32, 0.0f32])
+        let bd = lkt_ball_body(lkt_rng_pow10(mut rng, -2.0f64, 2.0f64), 0.05f32, [0.1f32, 0.1f32], if floor_on { 1u32 } else { 0u32 })
+        bd.first_point = 0u32
+        bd.point_count = 1u32
+        bodies.push(bd)
+        let j = LinksJoint.default()
+        j.kind = if lkt_rng_next(mut rng) % 2u64 == 0u64 { JOINT_POINT } else { JOINT_WELD }
+        j.a_kind = LINK_WORLD
+        j.a = 0u32
+        j.b_kind = LINK_BODY
+        j.b = 0u32
+        j.a_axis = [0.0f32, 0.0f32, 1.0f32]
+        j.b_axis = [0.0f32, 0.0f32, 1.0f32]
+        j.damping = lkt_rng_range(mut rng, 0.0f64, 0.5f64).to_f32()
+        joints.push(j)
+    }
+
+    let sim = Links.new(
+        nodes.view_of(),
+        rods.view_of(),
+        bodies.view_of(),
+        bpts.view_of(),
+        joints.view_of(),
+        cols.view_of(),
+        tris.view_of(),
+        fgs.view_of(),
+    )?
+    if kind == 3u64 && bodies.len() == 2u64 {
+        if (lkt_rng_next(mut rng) % 2u64) == 0u64 {
+            let pair = LinksPair { a: 0u32, b: 1u32, friction: [0.5f32, 0.4f32] }
+            sim.set_pairs([pair])?
+        }
+    }
+
+    let poses = Vec.new<[f32; 7]>()
+    for i in 0u64..bodies.len() {
+        let bi = i
+        let px = if nodes.len() > 0u64 { nodes[bi % nodes.len()][0] } else { 0.0f32 }
+        let py = if nodes.len() > 0u64 { nodes[bi % nodes.len()][1] } else { 0.0f32 }
+        let pz = if nodes.len() > 0u64 { nodes[bi % nodes.len()][2] + 0.25f32 } else { 0.25f32 }
+        let q = math.Quat.from_rotation_z(lkt_rng_range(mut rng, -0.5f64, 0.5f64).to_f32())
+        poses.push([px, py, pz, q.x, q.y, q.z, q.w])
+    }
+    if align_body0 && nodes.len() > 0u64 {
+        match pose_body0_node {
+            .Some(pose_ni) => {
+                let p0 = poses[0u64]
+                let origin = math.DVec3.new(
+                    p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64(),
+                )
+                let q0 = math.DQuat.from_xyzw(
+                    p0[3].to_f64(), p0[4].to_f64(), p0[5].to_f64(), p0[6].to_f64(),
+                )
+                let qn = match math.DQuat.try_normalize(q0) {
+                    .Some(v) => v,
+                    .None => math.DQuat.IDENTITY,
+                }
+                let node_p = nodes[pose_ni.to_u64()]
+                let target = math.DVec3.new(
+                    node_p[0].to_f64(), node_p[1].to_f64(), node_p[2].to_f64(),
+                )
+                let local = math.DQuat.mul_vec3(
+                    math.DQuat.conjugate(qn),
+                    math.DVec3.sub(target, origin),
+                )
+                let jd = sim.joints[pose_body0_joint]
+                jd.desc.a_at = [local.x.to_f32(), local.y.to_f32(), local.z.to_f32()]
+                sim.joints[pose_body0_joint] = jd
+            },
+            .None => {}
+        }
+    }
+
+    let collapse = (seed % 13u64) == 0u64
+    if nodes.len() > 0u64 {
+        if collapse {
+            let pnodes = Vec.new<[f32; 3]>()
+            let cx = lkt_rng_range(mut rng, -0.5f64, 0.5f64).to_f32()
+            let cy = lkt_rng_range(mut rng, -0.5f64, 0.5f64).to_f32()
+            let cz = lkt_rng_range(mut rng, 0.1f64, 0.5f64).to_f32()
+            for i in 0u64..nodes.len() {
+                if (i % 2u64) == 0u64 {
+                    pnodes.push([cx, cy, cz])
+                } else {
+                    pnodes.push([cx + 0.01f32, cy, cz])
+                }
+            }
+            sim.pose(pnodes.view_of(), poses.view_of())?
+        } else {
+            sim.pose(nodes.view_of(), poses.view_of())?
+        }
+    } else if bodies.len() > 0u64 {
+        sim.pose([], poses.view_of())?
+    }
+
+    let verts = lkt_plane_vertices()
+    let cfg = lkt_step(dt, substeps, [0.0f32, 0.0f32, -9.81f32])
+    let grav_choice = lkt_rng_next(mut rng) % 4u64
+    if grav_choice == 0u64 {
+        cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    } else if grav_choice == 1u64 {
+        cfg.gravity = [
+            lkt_rng_range(mut rng, -8.0f64, 8.0f64).to_f32(),
+            lkt_rng_range(mut rng, -8.0f64, 8.0f64).to_f32(),
+            lkt_rng_range(mut rng, -12.0f64, 0.0f64).to_f32(),
+        ]
+    }
+    if (lkt_rng_next(mut rng) % 3u64) == 0u64 {
+        cfg.wind = [
+            lkt_rng_range(mut rng, -12.0f64, 12.0f64).to_f32(),
+            lkt_rng_range(mut rng, -12.0f64, 12.0f64).to_f32(),
+            lkt_rng_range(mut rng, -8.0f64, 8.0f64).to_f32(),
+        ]
+    }
+
+    let mut_stats = LinksStats.default()
+    let f = 0u64
+    while f < frames {
+        let st = if kind == 4u64 {
+            let tg = Vec.with_capacity<[f32; 12]>(1u64)
+            let a = f.to_f32() * 0.3f32
+            let b = lkt_rng_range(mut rng, -0.2f64, 0.2f64).to_f32()
+            let c = lkt_rng_range(mut rng, -0.2f64, 0.2f64).to_f32()
+            tg.push(lkt_mat3x4_rot_y(a, a, b, c))
+            sim.step(cfg, verts.view_of(), tg.view_of())?
+        } else {
+            sim.step(cfg, verts.view_of(), [])?
+        }
+        lkt_pbt_check_state(sim, st, adv || !align_body0)
+        mut_stats = st
+        f += 1u64
+    }
+    lkt_pbt_checksum(sim, mut_stats)
+}
+
+priv fn lkt_pbt_verify_range(start: u64, count: u64, adv: bool) fails { LinksError } {
+    let s = 0u64
+    while s < count {
+        let seed = start + s
+        let a = lkt_pbt_run(seed, adv)?
+        let b = lkt_pbt_run(seed, adv)?
+        assert a.len() == b.len()
+        let i = 0u64
+        while i < a.len() {
+            assert a[i] == b[i]
+            i += 1u64
+        }
+        s += 1u64
+    }
+}
+
+test "pbt rod chain stability seeds 0 55" {
+    lkt_pbt_verify_range(0u64, 56u64, false)?
+}
+
+test "pbt rod chain stability seeds 56 111" {
+    lkt_pbt_verify_range(56u64, 56u64, false)?
+}
+
+test "pbt rod chain stability seeds 112 167" {
+    lkt_pbt_verify_range(112u64, 56u64, false)?
+}
+
+test "pbt rod chain stability seeds 168 223" {
+    lkt_pbt_verify_range(168u64, 56u64, false)?
+}
+
+test "pbt adversarial dt and mass ratio seeds" {
+    lkt_pbt_verify_range(10000u64, 48u64, true)?
+}
+
+test "pbt unaligned seed 719 finite and deterministic" {
+    let a = lkt_pbt_run_impl(719u64, false, false)?
+    let b = lkt_pbt_run_impl(719u64, false, false)?
+    assert a.len() == b.len()
+    let i = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+    assert a.len() > 0u64
+}
+
+priv fn lkt_guard_body_sim() -> Links fails { LinksError } {
+    let b = LinksBody.default()
+    b.mass = 1.0f32
+    b.radius = 0.1f32
+    Links.new([], [], [b], [], [], [], [], [])?
+}
+
+priv fn lkt_guard_rod_sim() -> Links fails { LinksError } {
+    let nodes = Vec.with_capacity<[f32; 3]>(2u64)
+    nodes.push([0.0f32, 0.0f32, 0.3f32])
+    nodes.push([1.0f32, 0.0f32, 0.3f32])
+    let rod = lkt_rod(0u32, 2u32, 0u32)
+    rod.collide = 1u32
+    rod.radius = 0.05f32
+    rod.damping = 0.5f32
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(lkt_plane_collider(0i32))
+    let tris = lkt_plane_tris()
+    let sim = Links.new(
+        nodes.view_of(), [rod], [], [], [], cols.view_of(), tris.view_of(), [],
+    )?
+    sim.pose(nodes.view_of(), [])?
+    sim
+}
+
+test "wind explicit threshold matches rust and explicit entry" {
+    let r = LinksRod.default()
+    r.count = 2u32
+    r.radius = 0.01f32
+    r.kg_m = 0.01f32
+    r.stretch_n = 1000.0f32
+    let nodes = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let sim = Links.new(nodes, [r], [], [], [], [], [], [])?
+    let s = LinksStep.default()
+    s.substeps = 1u32
+    s.dt = 0.1f32
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    s.wind = [0.0f32, 5.0f32, 0.0f32]
+    let st = sim.step(s, [], [])?
+    let out = sim.nodes()
+    assert std.f32.abs(out[0u64][1] - 0.30625f32) < 1e-6f32
+    assert std.f32.abs(st.speed - 3.0625f32) < 1e-6f32
+    assert st.solves == 2u32
+
+    let sim2 = Links.new(nodes, [r], [], [], [], [], [], [])?
+    let st2 = sim2.step_explicit_wind(s, [], [])?
+    let out2 = sim2.nodes()
+    assert std.f32.to_bits(out2[0u64][1]) == std.f32.to_bits(out[0u64][1])
+    assert std.f32.to_bits(st2.speed) == std.f32.to_bits(st.speed)
+    assert st2.solves == st.solves
+}
+
+test "half turn target keeps positive z trajectory" {
+    let m0 = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let m1 = [0.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32]
+    let b = LinksBody.default()
+    b.mass = 1.0f32
+    b.radius = 0.1f32
+    let j = LinksJoint.default()
+    j.a_kind = LINK_WORLD
+    j.a = 0u32
+    j.b_kind = LINK_BODY
+    j.b = 0u32
+    j.a_at = [1.0f32, 0.0f32, 0.0f32]
+    j.compliance = 0.01f32
+    let sim = Links.new([], [], [b], [], [j], [], [], [])?
+    sim.pose([], [[1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]])?
+    let s = LinksStep.default()
+    s.substeps = 2u32
+    s.dt = 0.2f32
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let st0 = sim.step(s, [], [m0])?
+    assert std.f32.abs(st0.speed) < 1e-5f32
+    let st = sim.step(s, [], [m1])?
+    let p = sim.poses()[0u64]
+    assert std.f32.abs(p[0u64] - 0.24999999f32) < 1e-4f32
+    assert std.f32.abs(p[1u64] - (-0.75f32)) < 1e-4f32
+    assert std.f32.abs(p[2u64] - 0.35355338f32) < 1e-4f32
+    assert std.f32.abs(st.speed - 7.071068f32) < 1e-3f32
+    assert p[2u64] > 0.3f32
+}
+
+test "folded rod node frame uses shared arc and stays fixed" {
+    let r = lkt_rod(0u32, 3u32, 0u32)
+    r.kg_m = 1.0f32
+    r.stretch_n = 1000.0f32
+    let nodes = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [-1.0f32, 0.0f32, 0.0f32]]
+    let sim = Links.new(nodes, [r], [], [], [], [], [], [])?
+    let q0 = sim.node_quats()[1u64]
+    let dot0 = q0[0] * 0.5f32 + q0[1] * 0.5f32 + q0[2] * (-0.5f32) + q0[3] * (-0.5f32)
+    assert std.f32.abs(dot0) > 0.999999f32
+    let s = LinksStep.default()
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let st = sim.step(s, [], [])?
+    assert st.speed == 0.0f32
+    let q1 = sim.node_quats()[1u64]
+    let dot1 = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3]
+    assert std.f32.abs(dot1) > 0.999999f32
+    let dotr = q1[0] * 0.5f32 + q1[1] * 0.5f32 + q1[2] * (-0.5f32) + q1[3] * (-0.5f32)
+    assert dotr > 0.999999f32
+}
+
+test "timed step measures monotonic clock and pure step is zero" {
+    let r = lkt_rod(0u32, 2u32, 0u32)
+    let nodes = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let sim = Links.new(nodes, [r], [], [], [], [], [], [])?
+    let s = LinksStep.default()
+    let st0 = sim.step(s, [], [])?
+    assert st0.ms == 0.0f32
+    provide { std.sys.Host } {
+        let st1 = sim.step_timed(s, [], [])?
+        assert std.f32.is_finite(st1.ms) && st1.ms >= 0.0f32
+        assert st1.substeps == st0.substeps
+    }
+}
+
+test "collapsed edge keeps its stretch energy and moves" {
+    let r = lkt_rod(0u32, 3u32, 0u32)
+    r.kg_m = 1.0f32
+    r.stretch_n = 1000.0f32
+    let nodes = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32]]
+    let sim = Links.new(nodes, [r], [], [], [], [], [], [])?
+    let posed = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [1.5f32, 0.0f32, 0.0f32]]
+    sim.pose(posed, [])?
+    let s = LinksStep.default()
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let st0 = sim.step(s, [], [])?
+    let x0 = sim.nodes()
+    assert x0[2u64][0] < 1.45f32
+    assert st0.solves > 0u32
+    let st1 = sim.step(s, [], [])?
+    assert std.f32.is_finite(st1.speed)
+    let st2 = sim.step(s, [], [])?
+    assert st2.stretch < 1e-5f32
+}
+
+test "cone antiparallel swing and pure pi twist recover" {
+    let b = LinksBody.default()
+    b.mass = 1.0f32
+    b.radius = 0.1f32
+    let j = LinksJoint.default()
+    j.a_kind = LINK_WORLD
+    j.a = std.u32.MAX
+    j.b_kind = LINK_BODY
+    j.b = 0u32
+    j.kind = JOINT_CONE
+    j.a_axis = [0.0f32, 0.0f32, 1.0f32]
+    j.b_axis = [0.0f32, 0.0f32, 1.0f32]
+    j.limit = [0.25f32, 0.3f32]
+    let s = LinksStep.default()
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+
+    let sim = Links.new([], [], [b], [], [j], [], [], [])?
+    sim.pose([], [[0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]])?
+    let f = 0u64
+    while f < 5u64 {
+        let st = sim.step(s, [], [])?
+        assert st.solves > 0u32
+        f += 1u64
+    }
+    let p = sim.poses()[0u64]
+    assert std.f32.abs(p[3u64] - (-0.124653436f32)) < 1e-4f32
+    assert std.f32.abs(p[4u64]) < 1e-5f32
+    assert std.f32.abs(p[5u64]) < 1e-5f32
+    assert std.f32.abs(p[6u64] - 0.9922003f32) < 1e-4f32
+
+    let j2 = LinksJoint.default()
+    j2.a_kind = LINK_WORLD
+    j2.a = std.u32.MAX
+    j2.b_kind = LINK_BODY
+    j2.b = 0u32
+    j2.kind = JOINT_CONE
+    j2.a_axis = [0.0f32, 0.0f32, 1.0f32]
+    j2.b_axis = [0.0f32, 0.0f32, 1.0f32]
+    j2.limit = [0.5f32, 0.3f32]
+    let sim2 = Links.new([], [], [b], [], [j2], [], [], [])?
+    sim2.pose([], [[0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]])?
+    let f2 = 0u64
+    while f2 < 10u64 {
+        let st2 = sim2.step(s, [], [])?
+        assert std.f32.is_finite(st2.speed)
+        f2 += 1u64
+    }
+    let p2 = sim2.poses()[0u64]
+    assert lkt_f32x7_finite(p2)
+    assert std.f32.abs(p2[3u64]) < 1e-4f32
+    assert std.f32.abs(p2[4u64]) < 1e-4f32
+    let twist = 2.0f32 * std.f32.atan2(std.f32.abs(p2[5u64]), std.f32.abs(p2[6u64]))
+    assert twist <= 0.3f32 + 1e-3f32
+}
+
+test "non-finite f32 step rejected and state restored" {
+    let sim = lkt_guard_body_sim()?
+    let s = LinksStep.default()
+    s.substeps = 1u32
+    s.dt = 1e20f32
+    let poses0 = sim.poses()
+    let z0 = sim.bodies[0u64].com_pos.z
+    let r = try sim.step(s, [], [])
+    assert r is .Err(_)
+    let poses1 = sim.poses()
+    assert poses1.len() == poses0.len()
+    let i = 0u64
+    while i < poses0.len() {
+        let k = 0u64
+        while k < 7u64 {
+            assert std.f32.to_bits(poses1[i][k]) == std.f32.to_bits(poses0[i][k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+    assert sim.bodies[0u64].com_pos.z == z0
+
+    let control = lkt_guard_rod_sim()?
+    let victim = lkt_guard_rod_sim()?
+    let cfg = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, -9.81f32])
+    let verts = lkt_plane_vertices()
+    let _ = control.step(cfg, verts.view_of(), [])?
+    let _ = victim.step(cfg, verts.view_of(), [])?
+    let bad = lkt_step(1.0f32 / 24.0f32, 12u32, [0.0f32, 0.0f32, -9.81f32])
+    bad.dt = std.f32.MAX
+    let bn = victim.nodes()
+    let bq = victim.node_quats()
+    let bp = victim.poses()
+    let rb = try victim.step(bad, verts.view_of(), [])
+    assert rb is .Err(_)
+    let an = victim.nodes()
+    assert an.len() == bn.len()
+    let n = 0u64
+    while n < bn.len() {
+        assert std.f32.to_bits(an[n][0u64]) == std.f32.to_bits(bn[n][0u64])
+        assert std.f32.to_bits(an[n][1u64]) == std.f32.to_bits(bn[n][1u64])
+        assert std.f32.to_bits(an[n][2u64]) == std.f32.to_bits(bn[n][2u64])
+        n += 1u64
+    }
+    let aq = victim.node_quats()
+    assert aq.len() == bq.len()
+    let qn = 0u64
+    while qn < bq.len() {
+        let k = 0u64
+        while k < 4u64 {
+            assert std.f32.to_bits(aq[qn][k]) == std.f32.to_bits(bq[qn][k])
+            k += 1u64
+        }
+        qn += 1u64
+    }
+    let ap = victim.poses()
+    assert ap.len() == bp.len()
+    let cst = control.step(cfg, verts.view_of(), [])?
+    let vst = victim.step(cfg, verts.view_of(), [])?
+    let ca = lkt_pbt_checksum(control, cst)
+    let va = lkt_pbt_checksum(victim, vst)
+    assert ca.len() == va.len()
+    let ci = 0u64
+    while ci < ca.len() {
+        assert ca[ci] == va[ci]
+        ci += 1u64
+    }
+}
+
+test "solid positive determinant indefinite and nonfinite inertia rejected" {
+    let pos_indef = [[1.0f64, 2.0f64, 2.0f64], [2.0f64, 1.0f64, 2.0f64], [2.0f64, 2.0f64, 1.0f64]]
+    let r_pos = try invert_symmetric_3x3(pos_indef)
+    assert r_pos is .Err(_)
+    let v = lkt_cube_verts()
+    let i = 0u64
+    while i < v.len() {
+        v[i] = math.Vec3.scale(v[i], 4.0f32)
+        i += 1u64
+    }
+    let faces = lkt_cube_faces()
+    let r_big = try solid_props(v.view_of(), faces.view_of(), std.f32.MAX, true)
+    assert r_big is .Err(_)
+}
+
+test "bridge emits five rim contacts independent of face order" {
+    let vs = Vec.new<[f32; 3]>()
+    let ts = Vec.new<[u32; 3]>()
+    for axis in [0u64, 1u64, 2u64] {
+        for sign in [-1.0f32, 1.0f32] {
+            if !(axis == 2u64 && sign > 0.0f32) {
+                let start = vs.len().to_u32()
+                for xy in [[-2.0f32, -2.0f32], [2.0f32, -2.0f32], [0.0f32, 2.0f32]] {
+                    let vv = [0.0f32, 0.0f32, 0.0f32]
+                    vv[axis] = sign * 0.5f32
+                    vv[(axis + 1u64) % 3u64] = xy[0]
+                    vv[(axis + 2u64) % 3u64] = xy[1]
+                    vs.push(vv)
+                }
+                if sign < 0.0f32 {
+                    ts.push([start, start + 1u32, start + 2u32])
+                } else {
+                    ts.push([start, start + 2u32, start + 1u32])
+                }
+            }
+        }
+    }
+    let ts2 = Vec.with_capacity<[u32; 3]>(ts.len())
+    let ti = 0u64
+    while ti < ts.len() {
+        ts2.push(ts[ti])
+        ti += 1u64
+    }
+    let tmp = ts2[0u64]
+    ts2[0u64] = ts2[4u64]
+    ts2[4u64] = tmp
+    for test_tris in [ts, ts2] {
+        let bvh = ColliderBvh.new(0u64, vs.len(), test_tris.view_of(), 1u32, Option.None)
+        bvh.build(vs.view_of())
+        let q = ContactQuery {
+            x: math.DVec3.new(0.0, 0.0, -1.0),
+            x_prev: math.DVec3.new(0.0, 0.0, -1.0),
+            radius: 0.25,
+            bridge: 1.25,
+            layer: 0i32,
+            collide_mask: 1u32,
+            friction: [0.0f32, 0.0f32],
+            stiffness: 1.0,
+            alpha0: 1.0f32,
+            alpha1: 1.0f32,
+            margin: 0.0,
+        }
+        let hints = [std.u32.MAX]
+        let dirs = [math.DVec3.Z]
+        let safe = [0.0f64]
+        let prev = [0.0f64]
+        let hits = Vec.new<ClosestHit>()
+        let out = Vec.new<Contact>()
+        let cols = Vec.with_capacity<LinksCollider>(1u64)
+        cols.push(LinksCollider.default())
+        let bvhs = Vec.with_capacity<ColliderBvh>(1u64)
+        bvhs.push(bvh)
+        query_point_contacts(
+            q, cols.view_of(), bvhs.view_of(), vs.view_of(), vs.view_of(),
+            mut hints, mut dirs, mut safe, prev, mut hits, mut out,
+        )
+        assert out.len() == 5u64
+        let nx = 0u64
+        let px = 0u64
+        let ny = 0u64
+        let py = 0u64
+        let pz = 0u64
+        for c in out {
+            if c.normal.x > 0.99 { nx += 1u64 }
+            if c.normal.x < -0.99 { px += 1u64 }
+            if c.normal.y > 0.99 { ny += 1u64 }
+            if c.normal.y < -0.99 { py += 1u64 }
+            if c.normal.z > 0.99 { pz += 1u64 }
+        }
+        assert nx == 1u64 && px == 1u64 && ny == 1u64 && py == 1u64 && pz == 1u64
+    }
+}
+
+test "empty collider allocation and disabled contact slots stay bounded" {
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    let col = LinksCollider.default()
+    col.vertex_count = 1_000_000u32
+    cols.push(col)
+    let before = std.perf.heap_bytes()
+    let sim_empty = Links.new([], [], [], [], [], cols.view_of(), [], [])?
+    let after = std.perf.heap_bytes()
+    assert after - before < 100_000u64
+    assert sim_empty.required_verts == 1_000_000u64
+
+    let b = LinksBody.default()
+    b.mass = 1.0f32
+    b.point_count = 1000u32
+    b.collide = 0u32
+    let pts = Vec.filled<[f32; 3]>(1000u64, [0.0f32, 0.0f32, 0.0f32])
+    let cols2 = Vec.filled<LinksCollider>(100u64, LinksCollider.default())
+    let sim_body = Links.new([], [], [b], pts.view_of(), [], cols2.view_of(), [], [])?
+    assert sim_body.islands[0u64].body_hints.len() == 0u64
+    assert sim_body.islands[0u64].body_safe.len() == 0u64
+    assert sim_body.islands[0u64].node_hints.len() == 0u64
+    assert sim_body.islands[0u64].node_safe.len() == 0u64
+
+    let nodes = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32]]
+    let rod = lkt_rod(0u32, 3u32, 0u32)
+    rod.collide = 0u32
+    let sim_rod = Links.new(nodes, [rod], [], [], [], cols2.view_of(), [], [])?
+    assert sim_rod.islands[0u64].node_hints.len() == 0u64
+    assert sim_rod.islands[0u64].node_safe.len() == 0u64
+}
+
+test "band reset guards sizing and reuses storage" {
+    let a = BandMatrix.new()
+    assert a.reset(3u64, 2u64)
+    assert !a.reset(1u64 << 63u64, 1u64)
+    assert !a.reset(1u64 << 61u64, 0u64)
+    assert a.reset(2000u64, 8u64)
+    let before = std.perf.heap_bytes()
+    assert a.reset(2000u64, 8u64)
+    let after = std.perf.heap_bytes()
+    assert after == before
+    assert a.reset(0u64, 0u64)
+    assert a.reset(3u64, 0u64)
+    a.add_diag3(0u64, math.DMat3.IDENTITY)
+    let rhs0 = [1.0f64, 2.0f64, 3.0f64]
+    let ok0 = a.factor_and_solve(mut rhs0)
+    assert ok0
+    assert rhs0[0u64] == 1.0f64 && rhs0[1u64] == 2.0f64 && rhs0[2u64] == 3.0f64
+    let b = BandMatrix.new()
+    assert b.reset(3u64, 1u64)
+    b.add_diag3(0u64, math.DMat3.IDENTITY)
+    let rhs1 = [1.0f64, 2.0f64, 3.0f64]
+    let ok1 = b.factor_and_solve(mut rhs1)
+    assert ok1
+    assert rhs1[0u64] == 1.0f64 && rhs1[1u64] == 2.0f64 && rhs1[2u64] == 3.0f64
+    let c = BandMatrix.new()
+    assert c.reset(3u64, 2u64)
+    c.add_block3(std.u64.MAX, 0u64, math.DMat3.IDENTITY)
+    c.add_block3(0u64, std.u64.MAX, math.DMat3.IDENTITY)
+}
+
+test "internal helpers reject or guard unchecked inputs" {
+    let r = LinksRod.default()
+    r.closed = 1u32
+    let rods = Vec.with_capacity<LinksRod>(1u64)
+    rods.push(r)
+    let frames = compute_initial_frames([], rods.view_of())
+    assert frames.len() == 0u64
+
+    let b1 = ColliderBvh.new(1u64, 3u64, [[0u32, 1u32, 2u32]], 1u32, Option.None)
+    assert b1.tris.len() == 1u64
+
+    let empty_groups = Vec.new<u32>()
+    let vs = Vec.with_capacity<[f32; 3]>(3u64)
+    vs.push([0.0f32, 0.0f32, 0.0f32])
+    vs.push([1.0f32, 0.0f32, 0.0f32])
+    vs.push([0.0f32, 1.0f32, 0.0f32])
+    let b2 = ColliderBvh.new(0u64, 3u64, [[0u32, 1u32, 2u32]], 1u32, Option.Some(empty_groups.view_of()))
+    b2.build(vs.view_of())
+    assert b2.built && b2.groups.len() == 1u64
+    let q = ContactQuery {
+        x: math.DVec3.new(0.25, 0.25, 0.01),
+        x_prev: math.DVec3.new(0.25, 0.25, 0.01),
+        radius: 0.1,
+        bridge: 0.1,
+        layer: 0i32,
+        collide_mask: 1u32,
+        friction: [0.0f32, 0.0f32],
+        stiffness: 1.0,
+        alpha0: 1.0f32,
+        alpha1: 1.0f32,
+        margin: 0.0,
+    }
+    let hints = [std.u32.MAX]
+    let dirs = [math.DVec3.Z]
+    let safe = [0.0f64]
+    let hits = Vec.new<ClosestHit>()
+    let out = Vec.new<Contact>()
+    let cols = Vec.with_capacity<LinksCollider>(1u64)
+    cols.push(LinksCollider.default())
+    let bvhs = Vec.with_capacity<ColliderBvh>(1u64)
+    bvhs.push(b2)
+    query_point_contacts(
+        q, cols.view_of(), bvhs.view_of(), vs.view_of(), vs.view_of(),
+        mut hints, mut dirs, mut safe, [], mut hits, mut out,
+    )
+    assert out.len() == 1u64
+}
+
+test "bvh closest and sphere queries allocate no traversal heap" {
+    let vs = Vec.with_capacity<[f32; 3]>(3u64)
+    vs.push([0.0f32, 0.0f32, 0.0f32])
+    vs.push([1.0f32, 0.0f32, 0.0f32])
+    vs.push([0.0f32, 1.0f32, 0.0f32])
+    let bvh = ColliderBvh.new(0u64, 3u64, [[0u32, 1u32, 2u32]], 1u32, Option.None)
+    bvh.build(vs.view_of())
+    let p = math.Vec3.new(0.25f32, 0.25f32, 0.01f32)
+    let hits = Vec.with_capacity<ClosestHit>(8u64)
+    let sum = 0u64
+    let before = std.perf.heap_bytes()
+    let i = 0u64
+    while i < 100u64 {
+        let .Some(h) = bvh.closest_point(
+            p, 0.1f32, 1u32, 1.0f32, vs.view_of(), vs.view_of(), std.u32.MAX,
+        ) else {
+            assert false
+            return
+        }
+        sum += h.tri.to_u64()
+        hits.clear()
+        bvh.query_sphere(p, 0.1f32, 1u32, 1.0f32, vs.view_of(), vs.view_of(), mut hits)
+        sum += hits.len()
+        i += 1u64
+    }
+    let after = std.perf.heap_bytes()
+    assert sum == 100u64
+    assert after == before
+}
+
+test "diagnostic counters accumulate across substeps" {
+    let b = LinksBody.default()
+    b.mass = 1.0f32
+    b.radius = 0.1f32
+    let sim = Links.new([], [], [b, b], [], [], [], [], [])?
+    let s = LinksStep.default()
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    s.substeps = 1024u32
+    let st = sim.step(s, [], [])?
+    assert st.substeps == 1024u32
+    assert st.solves == 2048u32
+}
+

@@ -1,0 +1,464 @@
+namespace ba_shape.topology
+
+// Unit tests for topology inspection and inline buffer decoding.
+
+priv fn tpt_field(v: ba_shape.Value, key: str) -> ba_shape.Value {
+    match v.get(key) {
+        .Some(x) => x,
+        .None => ba_shape.Value.null(),
+    }
+}
+
+priv fn tpt_close(actual: ba_shape.Value, expected: f64) {
+    let got = match actual.as_f64() {
+        .Some(x) => x,
+        .None => 1.0e300f64,
+    }
+    assert std.f64.abs(got - expected) < 1e-4f64
+}
+
+priv fn tpt_close3(actual: ba_shape.Value, expected: [f64; 3]) {
+    let values = match actual {
+        .Array(xs) => xs,
+        _ => [],
+    }
+    for i in 0u64..3u64 {
+        tpt_close(values[i], expected[i])
+    }
+}
+
+priv fn tpt_cube() -> ba_shape.Object {
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    positions.push([-0.5f32, -0.5f32, -0.5f32])
+    positions.push([0.5f32, -0.5f32, -0.5f32])
+    positions.push([0.5f32, 0.5f32, -0.5f32])
+    positions.push([-0.5f32, 0.5f32, -0.5f32])
+    positions.push([-0.5f32, -0.5f32, 0.5f32])
+    positions.push([0.5f32, -0.5f32, 0.5f32])
+    positions.push([0.5f32, 0.5f32, 0.5f32])
+    positions.push([-0.5f32, 0.5f32, 0.5f32])
+    let indices = Vec.with_capacity<[u32; 3]>(12u64)
+    indices.push([0u32, 3u32, 2u32])
+    indices.push([0u32, 2u32, 1u32])
+    indices.push([4u32, 5u32, 6u32])
+    indices.push([4u32, 6u32, 7u32])
+    indices.push([0u32, 1u32, 5u32])
+    indices.push([0u32, 5u32, 4u32])
+    indices.push([1u32, 2u32, 6u32])
+    indices.push([1u32, 6u32, 5u32])
+    indices.push([2u32, 3u32, 7u32])
+    indices.push([2u32, 7u32, 6u32])
+    indices.push([3u32, 0u32, 4u32])
+    indices.push([3u32, 4u32, 7u32])
+    ba_shape.Object {
+        name: "Cube",
+        transform: ba_shape.Transform.default(),
+        geometry: ba_shape.Geometry { positions: positions.clone(), indices: indices.clone() },
+        material: .None,
+    }
+}
+
+priv fn tpt_object(positions: Vec<[f32; 3]>, indices: Vec<[u32; 3]>) -> ba_shape.Object {
+    ba_shape.Object {
+        name: "Test",
+        transform: ba_shape.Transform.default(),
+        geometry: ba_shape.Geometry { positions: positions.clone(), indices: indices.clone() },
+        material: .None,
+    }
+}
+
+priv fn tpt_nums(xs: [f64]) -> ba_shape.Value {
+    let out = Vec.with_capacity<ba_shape.Value>(xs.len())
+    for x in xs {
+        out.push(ba_shape.Value.float(x))
+    }
+    ba_shape.Value.arr(move out)
+}
+
+priv fn tpt_triples(ts: [[f64; 3]]) -> ba_shape.Value {
+    let out = Vec.with_capacity<ba_shape.Value>(ts.len())
+    for t in ts {
+        out.push(ba_shape.Value.dvec3(t))
+    }
+    ba_shape.Value.arr(move out)
+}
+
+priv fn tpt_quads(ts: [[f64; 4]]) -> ba_shape.Value {
+    let out = Vec.with_capacity<ba_shape.Value>(ts.len())
+    for t in ts {
+        let q = Vec.with_capacity<ba_shape.Value>(4u64)
+        q.push(ba_shape.Value.float(t[0]))
+        q.push(ba_shape.Value.float(t[1]))
+        q.push(ba_shape.Value.float(t[2]))
+        q.push(ba_shape.Value.float(t[3]))
+        out.push(ba_shape.Value.arr(move q))
+    }
+    ba_shape.Value.arr(move out)
+}
+
+priv fn tpt_points(ts: [[f64; 3]]) -> ba_shape.Value {
+    let out = Vec.with_capacity<ba_shape.Value>(ts.len())
+    for t in ts {
+        let p = ba_shape.Value.obj()
+        p.set("x", ba_shape.Value.float(t[0]))
+        p.set("y", ba_shape.Value.float(t[1]))
+        p.set("z", ba_shape.Value.float(t[2]))
+        out.push(p)
+    }
+    ba_shape.Value.arr(move out)
+}
+
+priv fn tpt_payload() -> ba_shape.Value {
+    ba_shape.Value.obj()
+}
+
+test "topology_inspect_cube_in_world_space_matches_schema" {
+    let obj = tpt_cube()
+    obj.transform.location = [10.0f32, -2.0f32, 3.0f32]
+    obj.transform.scale = [2.0f32, 2.0f32, 2.0f32]
+    let .Ok(value) = try inspect(obj) else { assert false; return }
+    for key in [
+        "object",
+        "vertices",
+        "triangles",
+        "watertight",
+        "non_manifold_edges",
+        "boundary_edges",
+        "connected_components",
+        "genus",
+        "signed_volume",
+        "bbox",
+    ] {
+        assert value.get(key) is .Some(_)
+    }
+    assert tpt_field(value, "object") == ba_shape.Value.str("Cube")
+    assert tpt_field(value, "vertices") == ba_shape.Value.uint(8u64)
+    assert tpt_field(value, "triangles") == ba_shape.Value.uint(12u64)
+    assert tpt_field(value, "watertight") == ba_shape.Value.bool(true)
+    assert tpt_field(value, "non_manifold_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value, "boundary_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value, "connected_components") == ba_shape.Value.uint(1u64)
+    assert tpt_field(value, "genus") == ba_shape.Value.int(0i64)
+    tpt_close(tpt_field(value, "signed_volume"), 8.0f64)
+    let bbox = tpt_field(value, "bbox")
+    tpt_close3(tpt_field(bbox, "min"), [9.0f64, -3.0f64, 2.0f64])
+    tpt_close3(tpt_field(bbox, "max"), [11.0f64, -1.0f64, 4.0f64])
+}
+
+test "topology_inspect_reports_open_and_non_manifold_edges" {
+    let open_positions = Vec.with_capacity<[f32; 3]>(3u64)
+    open_positions.push([0.0f32, 0.0f32, 0.0f32])
+    open_positions.push([1.0f32, 0.0f32, 0.0f32])
+    open_positions.push([0.0f32, 1.0f32, 0.0f32])
+    let open_indices = Vec.with_capacity<[u32; 3]>(1u64)
+    open_indices.push([0u32, 1u32, 2u32])
+    let open = tpt_object(open_positions, open_indices)
+    let .Ok(value) = try inspect(open) else { assert false; return }
+    assert tpt_field(value, "watertight") == ba_shape.Value.bool(false)
+    assert tpt_field(value, "boundary_edges") == ba_shape.Value.uint(3u64)
+    assert tpt_field(value, "non_manifold_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value, "connected_components") == ba_shape.Value.uint(1u64)
+    assert tpt_field(value, "genus") == ba_shape.Value.null()
+    tpt_close(tpt_field(value, "signed_volume"), 0.0f64)
+
+    let nm_positions = Vec.with_capacity<[f32; 3]>(5u64)
+    nm_positions.push([0.0f32, 0.0f32, 0.0f32])
+    nm_positions.push([1.0f32, 0.0f32, 0.0f32])
+    nm_positions.push([0.0f32, 1.0f32, 0.0f32])
+    nm_positions.push([0.0f32, -1.0f32, 0.0f32])
+    nm_positions.push([0.0f32, 0.0f32, 1.0f32])
+    let nm_indices = Vec.with_capacity<[u32; 3]>(3u64)
+    nm_indices.push([0u32, 1u32, 2u32])
+    nm_indices.push([0u32, 1u32, 3u32])
+    nm_indices.push([0u32, 1u32, 4u32])
+    let non_manifold = tpt_object(nm_positions, nm_indices)
+    let .Ok(value2) = try inspect(non_manifold) else { assert false; return }
+    assert tpt_field(value2, "watertight") == ba_shape.Value.bool(false)
+    assert tpt_field(value2, "non_manifold_edges") == ba_shape.Value.uint(1u64)
+    assert tpt_field(value2, "boundary_edges") == ba_shape.Value.uint(6u64)
+    assert tpt_field(value2, "connected_components") == ba_shape.Value.uint(1u64)
+}
+
+test "topology_inspect_detects_winding_degeneracy_and_pinched_vertices" {
+    let flipped_positions = Vec.with_capacity<[f32; 3]>(4u64)
+    flipped_positions.push([0.0f32, 0.0f32, 0.0f32])
+    flipped_positions.push([1.0f32, 0.0f32, 0.0f32])
+    flipped_positions.push([0.0f32, 1.0f32, 0.0f32])
+    flipped_positions.push([0.0f32, 0.0f32, 1.0f32])
+    let flipped_indices = Vec.with_capacity<[u32; 3]>(4u64)
+    flipped_indices.push([0u32, 1u32, 2u32])
+    flipped_indices.push([0u32, 1u32, 3u32])
+    flipped_indices.push([0u32, 3u32, 2u32])
+    flipped_indices.push([1u32, 2u32, 3u32])
+    let flipped = tpt_object(flipped_positions, flipped_indices)
+    let .Ok(value) = try inspect(flipped) else { assert false; return }
+    assert tpt_field(value, "boundary_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value, "non_manifold_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value, "watertight") == ba_shape.Value.bool(false)
+    assert tpt_field(value, "genus") == ba_shape.Value.null()
+
+    let deg_positions = Vec.with_capacity<[f32; 3]>(3u64)
+    deg_positions.push([0.0f32, 0.0f32, 0.0f32])
+    deg_positions.push([1.0f32, 0.0f32, 0.0f32])
+    deg_positions.push([2.0f32, 0.0f32, 0.0f32])
+    let deg_indices = Vec.with_capacity<[u32; 3]>(1u64)
+    deg_indices.push([0u32, 1u32, 2u32])
+    let degenerate = tpt_object(deg_positions, deg_indices)
+    let .Ok(value2) = try inspect(degenerate) else { assert false; return }
+    assert tpt_field(value2, "watertight") == ba_shape.Value.bool(false)
+    tpt_close(tpt_field(value2, "signed_volume"), 0.0f64)
+
+    let pinched_positions = Vec.with_capacity<[f32; 3]>(7u64)
+    pinched_positions.push([0.0f32, 0.0f32, 0.0f32])
+    pinched_positions.push([1.0f32, 0.0f32, 0.0f32])
+    pinched_positions.push([0.0f32, 1.0f32, 0.0f32])
+    pinched_positions.push([0.0f32, 0.0f32, 1.0f32])
+    pinched_positions.push([-1.0f32, 0.0f32, 0.0f32])
+    pinched_positions.push([0.0f32, -1.0f32, 0.0f32])
+    pinched_positions.push([0.0f32, 0.0f32, -1.0f32])
+    let pinched_indices = Vec.with_capacity<[u32; 3]>(8u64)
+    pinched_indices.push([0u32, 2u32, 1u32])
+    pinched_indices.push([0u32, 1u32, 3u32])
+    pinched_indices.push([0u32, 3u32, 2u32])
+    pinched_indices.push([1u32, 2u32, 3u32])
+    pinched_indices.push([0u32, 4u32, 5u32])
+    pinched_indices.push([0u32, 6u32, 4u32])
+    pinched_indices.push([0u32, 5u32, 6u32])
+    pinched_indices.push([4u32, 6u32, 5u32])
+    let pinched = tpt_object(pinched_positions, pinched_indices)
+    let .Ok(value3) = try inspect(pinched) else { assert false; return }
+    assert tpt_field(value3, "boundary_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value3, "non_manifold_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value3, "connected_components") == ba_shape.Value.uint(1u64)
+    assert tpt_field(value3, "watertight") == ba_shape.Value.bool(false)
+    assert tpt_field(value3, "genus") == ba_shape.Value.null()
+}
+
+test "topology_inspect_handles_empty_unused_and_invalid_geometry" {
+    let empty_obj = ba_shape.Object.new()
+    let .Ok(empty) = try inspect(empty_obj) else { assert false; return }
+    assert tpt_field(empty, "vertices") == ba_shape.Value.uint(0u64)
+    assert tpt_field(empty, "triangles") == ba_shape.Value.uint(0u64)
+    assert tpt_field(empty, "watertight") == ba_shape.Value.bool(false)
+    assert tpt_field(empty, "connected_components") == ba_shape.Value.uint(0u64)
+    assert tpt_field(empty, "genus") == ba_shape.Value.null()
+    let empty_bbox = tpt_field(empty, "bbox")
+    tpt_close3(tpt_field(empty_bbox, "min"), [0.0f64, 0.0f64, 0.0f64])
+    tpt_close3(tpt_field(empty_bbox, "max"), [0.0f64, 0.0f64, 0.0f64])
+
+    let unused = tpt_cube()
+    unused.geometry.positions.push([0.0f32, 0.0f32, 0.0f32])
+    let .Ok(value) = try inspect(unused) else { assert false; return }
+    assert tpt_field(value, "vertices") == ba_shape.Value.uint(9u64)
+    assert tpt_field(value, "boundary_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value, "watertight") == ba_shape.Value.bool(false)
+
+    let inv_positions = Vec.with_capacity<[f32; 3]>(3u64)
+    inv_positions.push([0.0f32, 0.0f32, 0.0f32])
+    inv_positions.push([1.0f32, 0.0f32, 0.0f32])
+    inv_positions.push([0.0f32, 1.0f32, 0.0f32])
+    let inv_indices = Vec.with_capacity<[u32; 3]>(1u64)
+    inv_indices.push([0u32, 1u32, 3u32])
+    let invalid = tpt_object(inv_positions, inv_indices)
+    let .Ok(value2) = try inspect(invalid) else { assert false; return }
+    assert tpt_field(value2, "triangles") == ba_shape.Value.uint(1u64)
+    assert tpt_field(value2, "connected_components") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value2, "boundary_edges") == ba_shape.Value.uint(0u64)
+    assert tpt_field(value2, "watertight") == ba_shape.Value.bool(false)
+}
+
+test "topology_from_buffers_accepts_flat_and_nested_buffers" {
+    let expected_positions = Vec.with_capacity<[f32; 3]>(3u64)
+    expected_positions.push([0.0f32, 0.0f32, 0.0f32])
+    expected_positions.push([1.0f32, 0.0f32, 0.0f32])
+    expected_positions.push([0.0f32, 1.0f32, 0.0f32])
+    let expected_indices = Vec.with_capacity<[u32; 3]>(1u64)
+    expected_indices.push([0u32, 1u32, 2u32])
+
+    let flat_payload = tpt_payload()
+    flat_payload.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    let .Ok(flat) = try from_buffers(flat_payload) else { assert false; return }
+    assert flat.positions == expected_positions
+    assert flat.indices == expected_indices
+
+    let mixed_payload = tpt_payload()
+    mixed_payload.set("positions", tpt_triples([[0.0f64, 0.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]]))
+    mixed_payload.set("indices", tpt_nums([0.0f64, 1.0f64, 2.0f64]))
+    let .Ok(mixed) = try from_buffers(mixed_payload) else { assert false; return }
+    assert mixed.positions == expected_positions
+    assert mixed.indices == expected_indices
+
+    let nested_payload = tpt_payload()
+    nested_payload.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    nested_payload.set("indices", tpt_triples([[0.0f64, 1.0f64, 2.0f64]]))
+    let .Ok(nested) = try from_buffers(nested_payload) else { assert false; return }
+    assert nested.positions == expected_positions
+    assert nested.indices == expected_indices
+}
+
+priv fn tpt_assert_quad(payload: ba_shape.Value) {
+    let .Ok(geometry) = try from_buffers(payload) else { assert false; return }
+    assert geometry.positions.len() == 4u64
+    assert geometry.indices.len() == 2u64
+    assert geometry.indices[0] == [0u32, 1u32, 2u32]
+    assert geometry.indices[1] == [0u32, 2u32, 3u32]
+}
+
+test "topology_from_buffers_accepts_vertices_faces_triangles_and_polygons" {
+    let p1 = tpt_payload()
+    p1.set("vertices", tpt_triples([[0.0f64, 0.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64], [1.0f64, 1.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]]))
+    p1.set("faces", tpt_quads([[0.0f64, 1.0f64, 2.0f64, 3.0f64]]))
+    tpt_assert_quad(p1)
+
+    let p2 = tpt_payload()
+    p2.set("vertices", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    p2.set("faces", tpt_nums([0.0f64, 1.0f64, 2.0f64, 0.0f64, 2.0f64, 3.0f64]))
+    tpt_assert_quad(p2)
+
+    let p3 = tpt_payload()
+    p3.set("positions", tpt_triples([[0.0f64, 0.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64], [1.0f64, 1.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]]))
+    p3.set("triangles", tpt_triples([[0.0f64, 1.0f64, 2.0f64], [0.0f64, 2.0f64, 3.0f64]]))
+    tpt_assert_quad(p3)
+
+    let p4 = tpt_payload()
+    p4.set("positions", tpt_triples([[0.5f64, 1.5f64, 2.5f64], [1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]]))
+    p4.set("indices", tpt_triples([[0.0f64, 1.0f64, 2.0f64]]))
+    let .Ok(objects) = try from_buffers(p4) else { assert false; return }
+    assert objects.positions[0] == [0.5f32, 1.5f32, 2.5f32]
+
+    let obj_positions = tpt_points([[0.5f64, 1.5f64, 2.5f64], [1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]])
+    let p5 = tpt_payload()
+    p5.set("positions", obj_positions)
+    p5.set("indices", tpt_triples([[0.0f64, 1.0f64, 2.0f64]]))
+    let .Ok(points) = try from_buffers(p5) else { assert false; return }
+    assert points.positions[0] == [0.5f32, 1.5f32, 2.5f32]
+}
+
+test "topology_from_buffers_rotates_y_up_and_validates_inputs" {
+    let rotated_payload = tpt_payload()
+    rotated_payload.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    rotated_payload.set("indices", tpt_triples([[0.0f64, 1.0f64, 2.0f64]]))
+    rotated_payload.set("up_axis", ba_shape.Value.str("Y"))
+    let .Ok(rotated) = try from_buffers(rotated_payload) else { assert false; return }
+    assert rotated.positions[0] == [0.0f32, 0.0f32, 0.0f32]
+    assert rotated.positions[1] == [1.0f32, -3.0f32, 2.0f32]
+    assert rotated.positions[2] == [0.0f32, 0.0f32, 1.0f32]
+
+    let bad_payloads = Vec.new<ba_shape.Value>()
+    let b1 = tpt_payload()
+    b1.set("positions", tpt_nums([]))
+    bad_payloads.push(b1)
+    let b2 = tpt_payload()
+    b2.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    bad_payloads.push(b2)
+    let b3 = tpt_payload()
+    b3.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    b3.set("indices", tpt_nums([]))
+    bad_payloads.push(b3)
+    let b4 = tpt_payload()
+    b4.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    b4.set("indices", tpt_nums([0.0f64, 1.0f64, 3.0f64]))
+    bad_payloads.push(b4)
+    let b5 = tpt_payload()
+    b5.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    b5.set("indices", tpt_nums([0.0f64, 1.0f64, 1.0f64]))
+    bad_payloads.push(b5)
+    let b6 = tpt_payload()
+    b6.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    b6.set("indices", tpt_nums([0.0f64, 1.0f64, 1.5f64]))
+    bad_payloads.push(b6)
+    let b7 = tpt_payload()
+    b7.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    b7.set("indices", tpt_nums([0.0f64, 1.0f64, -1.0f64]))
+    bad_payloads.push(b7)
+    let b8 = tpt_payload()
+    b8.set("positions", tpt_nums([1.0e300f64, 0.0f64, 0.0f64]))
+    bad_payloads.push(b8)
+    let b9 = tpt_payload()
+    b9.set("positions", tpt_nums([0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64]))
+    b9.set("up_axis", ba_shape.Value.str("X"))
+    bad_payloads.push(b9)
+    let b10 = tpt_payload()
+    b10.set("vertices", tpt_triples([[0.0f64, 0.0f64, 0.0f64]]))
+    b10.set("faces", tpt_triples([[0.0f64, 0.0f64, 0.0f64]]))
+    bad_payloads.push(b10)
+
+    for bad in bad_payloads {
+        let result = try from_buffers(bad)
+        assert result is .Err(_)
+    }
+}
+
+test "topology_from_buffers_reports_fallback_for_unsupported_options" {
+    let extras = Vec.new<ba_shape.Value>()
+    let e1 = tpt_payload()
+    e1.set("uvs", tpt_triples([[0.0f64, 0.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]]))
+    extras.push(e1)
+    let e2 = tpt_payload()
+    e2.set("normals", tpt_nums([0.0f64, 0.0f64, 1.0f64]))
+    extras.push(e2)
+    let e3 = tpt_payload()
+    e3.set("colors", tpt_nums([1.0f64, 1.0f64, 1.0f64]))
+    extras.push(e3)
+    let e4 = tpt_payload()
+    e4.set("attributes", ba_shape.Value.obj())
+    extras.push(e4)
+    let e5 = tpt_payload()
+    e5.set("weights", tpt_nums([1.0f64, 1.0f64, 1.0f64]))
+    extras.push(e5)
+    let e6 = tpt_payload()
+    let mats = Vec.new<ba_shape.Value>()
+    mats.push(ba_shape.Value.str("skin"))
+    e6.set("materials", ba_shape.Value.arr(move mats))
+    extras.push(e6)
+    let e7 = tpt_payload()
+    e7.set("future_option", ba_shape.Value.bool(true))
+    extras.push(e7)
+
+    for extra in extras {
+        let payload = tpt_payload()
+        payload.set("positions", tpt_triples([[0.0f64, 0.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]]))
+        payload.set("indices", tpt_triples([[0.0f64, 1.0f64, 2.0f64]]))
+        match extra {
+            .Object(es) => {
+                for e in es {
+                    payload.set(e.key, e.value.clone())
+                }
+            }
+            _ => {}
+        }
+        let result = try from_buffers(payload)
+        match result {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.is_fallback(),
+        }
+    }
+}
+
+test "topology_typed_report_and_geometry_inspection" {
+    let cube = tpt_cube()
+    let .Ok(report) = try inspect_typed(cube) else { assert false; return }
+    assert report.vertices == 8u64
+    assert report.triangles == 12u64
+    assert report.edges == 18u64
+    assert report.boundary_edges == 0u64
+    assert report.non_manifold_edges == 0u64
+    assert report.watertight
+    assert report.consistent_winding
+    assert report.degenerate_triangles == 0u64
+    assert report.duplicate_triangles == 0u64
+    assert report.components == 1u64
+    assert report.connected_components == 1u64
+    assert report.euler == 2i64
+    assert report.genus == .Some(0i64)
+    let volume = report.signed_volume ?? 0.0f64
+    assert std.f64.abs(volume - 1.0f64) < 1e-4f64
+    assert std.f64.abs(report.surface_area - 6.0f64) < 1e-4f64
+    assert report.bounds_min == [-0.5f64, -0.5f64, -0.5f64]
+    assert report.bounds_max == [0.5f64, 0.5f64, 0.5f64]
+
+    let .Ok(geo_report) = try inspect_geometry(cube.geometry) else { assert false; return }
+    assert geo_report.watertight
+    assert geo_report.triangles == 12u64
+    assert geo_report.genus == .Some(0i64)
+}

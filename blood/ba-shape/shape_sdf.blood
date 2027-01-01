@@ -1,0 +1,507 @@
+// Signed-distance primitives sampled on a uniform grid and extracted as a solid isosurface.
+namespace ba_shape.sdf
+
+priv const sd_DEFAULT_RES: u64 = 48u64
+priv const sd_MIN_RES: u64 = 4u64
+priv const sd_MIN_LEN: f64 = 0.000001
+
+@derive(Copy, Eq)
+priv enum SdKind {
+    Union
+    Subtract
+    Intersect
+}
+
+@derive(Copy)
+priv enum SdPrim {
+    Sphere { c: math.DVec3, r: f64 }
+    Capsule { a: math.DVec3, b: math.DVec3, r: f64 }
+    BoxShape { c: math.DVec3, half: math.DVec3 }
+    Ellipsoid { c: math.DVec3, radii: math.DVec3 }
+    Torus { c: math.DVec3, major: f64, minor: f64 }
+}
+
+priv struct SdItem {
+    priv prim: SdPrim
+    priv kind: SdKind
+    priv k: f64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SdPosKey {
+    priv bx: u32 = 0u32
+    priv by: u32 = 0u32
+    priv bz: u32 = 0u32
+}
+
+priv fn sd_min_elem(v: math.DVec3) -> f64 {
+    std.f64.min(v.x, std.f64.min(v.y, v.z))
+}
+
+priv fn sd_prim_bounds(prim: SdPrim) -> (math.DVec3, math.DVec3) {
+    match prim {
+        .Sphere { c, r } => {
+            let rv = math.DVec3.splat(r)
+            (math.DVec3.sub(c, rv), math.DVec3.add(c, rv))
+        }
+        .Capsule { a, b, r } => {
+            let rv = math.DVec3.splat(r)
+            (
+                math.DVec3.sub(math.DVec3.min(a, b), rv),
+                math.DVec3.add(math.DVec3.max(a, b), rv),
+            )
+        }
+        .BoxShape { c, half } => (math.DVec3.sub(c, half), math.DVec3.add(c, half)),
+        .Ellipsoid { c, radii } => (math.DVec3.sub(c, radii), math.DVec3.add(c, radii)),
+        .Torus { c, major, minor } => {
+            let rv = math.DVec3.new(major + minor, major + minor, minor)
+            (math.DVec3.sub(c, rv), math.DVec3.add(c, rv))
+        }
+    }
+}
+
+priv fn sd_prim_dist(prim: SdPrim, p: math.DVec3) -> f64 {
+    match prim {
+        .Sphere { c, r } => math.DVec3.length(math.DVec3.sub(p, c)) - r,
+        .Capsule { a, b, r } => {
+            let pa = math.DVec3.sub(p, a)
+            let ba = math.DVec3.sub(b, a)
+            let den = math.DVec3.length_sq(ba)
+            let h = if den > 0.0f64 {
+                let raw = math.DVec3.dot(pa, ba) / den
+                if raw < 0.0f64 {
+                    0.0f64
+                } else if raw > 1.0f64 {
+                    1.0f64
+                } else {
+                    raw
+                }
+            } else {
+                0.0f64
+            }
+            math.DVec3.length(math.DVec3.sub(pa, math.DVec3.scale(ba, h))) - r
+        }
+        .BoxShape { c, half } => {
+            let q = math.DVec3.sub(math.DVec3.abs(math.DVec3.sub(p, c)), half)
+            let qmax = math.DVec3.max(q, math.DVec3.ZERO)
+            let outside_len = math.DVec3.length(qmax)
+            let inner = std.f64.min(std.f64.max(q.x, std.f64.max(q.y, q.z)), 0.0f64)
+            outside_len + inner
+        }
+        .Ellipsoid { c, radii } => {
+            let q = math.DVec3.div(math.DVec3.sub(p, c), radii)
+            let k0 = math.DVec3.length(q)
+            if k0 < 1e-12f64 {
+                -sd_min_elem(radii)
+            } else {
+                let k1 = math.DVec3.length(math.DVec3.div(q, radii))
+                if k1 > 1e-300f64 {
+                    k0 * (k0 - 1.0f64) / k1
+                } else {
+                    -sd_min_elem(radii)
+                }
+            }
+        }
+        .Torus { c, major, minor } => {
+            let q = math.DVec3.sub(p, c)
+            let ring = std.f64.sqrt(q.x * q.x + q.y * q.y) - major
+            std.f64.sqrt(ring * ring + q.z * q.z) - minor
+        }
+    }
+}
+
+priv fn sd_point(v: ba_shape.Value, label: str) -> math.DVec3 fails { ba_shape.ShapeError } {
+    let p = ba_shape.shape.point(v, label)?
+    let d = math.DVec3.new(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    if !math.DVec3.is_finite(d) {
+        fail ba_shape.err("sdf $label must be finite")
+    }
+    d
+}
+
+priv fn sd_field_num(op: ba_shape.Value, key: str, i: u64) -> f64 fails { ba_shape.ShapeError } {
+    let label = "ops[$i].$key"
+    let v = match ba_shape.Value.get(op, key) {
+        .Some(x) => x,
+        .None => fail ba_shape.err("sdf $label is required"),
+    }
+    let x = ba_shape.shape.num(v, label)?.to_f64()
+    if !std.f64.is_finite(x) {
+        fail ba_shape.err("sdf $label must be finite")
+    }
+    x
+}
+
+priv fn sd_field_len(op: ba_shape.Value, key: str, i: u64) -> f64 fails { ba_shape.ShapeError } {
+    let x = sd_field_num(op, key, i)?
+    if !(std.f64.is_finite(x) && x >= sd_MIN_LEN) {
+        fail ba_shape.err("sdf ops[$i].$key must be at least 1e-6")
+    }
+    x
+}
+
+priv fn sd_field_point(op: ba_shape.Value, key: str, i: u64) -> math.DVec3 fails { ba_shape.ShapeError } {
+    let label = "ops[$i].$key"
+    let v = match ba_shape.Value.get(op, key) {
+        .Some(x) => x,
+        .None => fail ba_shape.err("sdf $label is required"),
+    }
+    let p = sd_point(v, label)?
+    p
+}
+
+priv fn sd_optional_at(op: ba_shape.Value, i: u64) -> math.DVec3 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(op, "at") {
+        .None => math.DVec3.ZERO,
+        .Some(av) => {
+            if ba_shape.Value.is_null(av) {
+                math.DVec3.ZERO
+            } else {
+                sd_point(av, "ops[$i].at")?
+            }
+        }
+    }
+}
+
+priv fn sd_fields_list(ty: str) -> str {
+    if ty == "sphere" || ty == "ellipsoid" {
+        return "r"
+    }
+    if ty == "capsule" {
+        return "a, b, r"
+    }
+    if ty == "torus" {
+        return "R, r"
+    }
+    "size"
+}
+
+priv fn sd_field_key_allowed(ty: str, key: str) -> bool {
+    if ty == "sphere" || ty == "ellipsoid" {
+        return key == "r"
+    }
+    if ty == "capsule" {
+        return key == "a" || key == "b" || key == "r"
+    }
+    if ty == "torus" {
+        return key == "R" || key == "r"
+    }
+    if ty == "box" {
+        return key == "size"
+    }
+    false
+}
+
+priv fn sd_parse_item(v: ba_shape.Value, i: u64) -> SdItem fails { ba_shape.ShapeError } {
+    if !ba_shape.Value.is_object(v) {
+        fail ba_shape.err("sdf ops[$i] must be an object")
+    }
+    let ty = match ba_shape.Value.get(v, "type") {
+        .Some(tv) => match ba_shape.Value.as_str(tv) {
+            .Some(s) => s,
+            .None => fail ba_shape.err("sdf ops[$i].type must be a string"),
+        },
+        .None => fail ba_shape.err("sdf ops[$i].type must be a string"),
+    }
+    if !(ty == "sphere" || ty == "ellipsoid" || ty == "capsule" || ty == "torus" || ty == "box") {
+        fail ba_shape.err("sdf ops[$i].type must be sphere, capsule, box, ellipsoid, or torus")
+    }
+    let keys = ba_shape.Value.keys(v)
+    for ki in 0u64..keys.len() {
+        let key = keys[ki]
+        let allowed = key == "type" || key == "op" || key == "at" || key == "k" || sd_field_key_allowed(ty, key)
+        if !allowed {
+            let list = sd_fields_list(ty)
+            fail ba_shape.err("sdf ops[$i]: unknown $key; use type, op, at, k and $list")
+        }
+    }
+    let kind = match ba_shape.Value.get(v, "op") {
+        .None => SdKind.Union,
+        .Some(opv) => {
+            if ba_shape.Value.is_null(opv) {
+                SdKind.Union
+            } else {
+                match ba_shape.Value.as_str(opv) {
+                    .Some(s) => {
+                        if s == "union" {
+                            SdKind.Union
+                        } else if s == "subtract" {
+                            SdKind.Subtract
+                        } else if s == "intersect" {
+                            SdKind.Intersect
+                        } else {
+                            fail ba_shape.err("sdf ops[$i].op must be union, subtract, or intersect")
+                        }
+                    }
+                    .None => fail ba_shape.err("sdf ops[$i].op must be union, subtract, or intersect"),
+                }
+            }
+        }
+    }
+    if !(i > 0u64 || kind == SdKind.Union) {
+        fail ba_shape.err("sdf ops[0] must be a union (the first primitive is the base)")
+    }
+    let at = sd_optional_at(v, i)?
+    let prim = if ty == "sphere" {
+        let r = sd_field_len(v, "r", i)?
+        SdPrim.Sphere { c: at, r: r }
+    } else if ty == "capsule" {
+        let a = sd_field_point(v, "a", i)?
+        let b = sd_field_point(v, "b", i)?
+        let r = sd_field_len(v, "r", i)?
+        SdPrim.Capsule { a: math.DVec3.add(a, at), b: math.DVec3.add(b, at), r: r }
+    } else if ty == "box" {
+        let size = sd_field_point(v, "size", i)?
+        if !(size.x >= sd_MIN_LEN && size.y >= sd_MIN_LEN && size.z >= sd_MIN_LEN) {
+            fail ba_shape.err("sdf ops[$i].size axes must each be at least 1e-6")
+        }
+        SdPrim.BoxShape { c: at, half: math.DVec3.scale(size, 0.5f64) }
+    } else if ty == "ellipsoid" {
+        let radii = sd_field_point(v, "r", i)?
+        if !(radii.x >= sd_MIN_LEN && radii.y >= sd_MIN_LEN && radii.z >= sd_MIN_LEN) {
+            fail ba_shape.err("sdf ops[$i].r axes must each be at least 1e-6")
+        }
+        SdPrim.Ellipsoid { c: at, radii: radii }
+    } else {
+        let major = sd_field_len(v, "R", i)?
+        let minor = sd_field_len(v, "r", i)?
+        if !(major > minor) {
+            fail ba_shape.err("sdf ops[$i] torus requires R > r")
+        }
+        SdPrim.Torus { c: at, major: major, minor: minor }
+    }
+    let k = match ba_shape.Value.get(v, "k") {
+        .None => 0.0f64,
+        .Some(kv) => {
+            if ba_shape.Value.is_null(kv) {
+                0.0f64
+            } else {
+                let kv_num = sd_field_num(v, "k", i)?
+                if !(kv_num >= 0.0f64) {
+                    fail ba_shape.err("sdf ops[$i].k must be non-negative")
+                }
+                kv_num
+            }
+        }
+    }
+    SdItem { prim: prim, kind: kind, k: k }
+}
+
+priv fn sd_smin(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 0.0f64 {
+        return std.f64.min(a, b)
+    }
+    let h = std.f64.max(k - std.f64.abs(a - b), 0.0f64) / k
+    std.f64.min(a, b) - h * h * k * 0.25f64
+}
+
+priv fn sd_smax(a: f64, b: f64, k: f64) -> f64 {
+    -sd_smin(-a, -b, k)
+}
+
+priv fn sd_field(items: [SdItem], p: math.DVec3) -> f64 {
+    let d = sd_prim_dist(items[0].prim, p)
+    for i in 1u64..items.len() {
+        let other = sd_prim_dist(items[i].prim, p)
+        if items[i].kind == SdKind.Union {
+            d = sd_smin(d, other, items[i].k)
+        } else if items[i].kind == SdKind.Subtract {
+            d = sd_smax(d, -other, items[i].k)
+        } else {
+            d = sd_smax(d, other, items[i].k)
+        }
+    }
+    d
+}
+
+pub fn build(a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if !(ba_shape.Value.is_object(o) || ba_shape.Value.is_null(o)) {
+        fail ba_shape.err("sdf options must be an object")
+    }
+    let res = match ba_shape.Value.get(o, "res") {
+        .Some(v) => ba_shape.shape.count(v, sd_DEFAULT_RES, sd_MIN_RES, std.u64.MAX, "res")?,
+        .None => sd_DEFAULT_RES,
+    }
+    let explicit: Option<(math.DVec3, math.DVec3)> = match ba_shape.Value.get(o, "bounds") {
+        .None => .None,
+        .Some(v) => {
+            if ba_shape.Value.is_null(v) {
+                .None
+            } else {
+                if !ba_shape.Value.is_array(v) || ba_shape.Value.len(v) != 2u64 {
+                    fail ba_shape.err("sdf bounds must be [minXYZ, maxXYZ]")
+                }
+                let lo = sd_point(ba_shape.Value.at_or_null(v, 0u64), "bounds[0]")?
+                let hi = sd_point(ba_shape.Value.at_or_null(v, 1u64), "bounds[1]")?
+                let span = math.DVec3.sub(hi, lo)
+                if !(span.x > 0.0f64 && span.y > 0.0f64 && span.z > 0.0f64) {
+                    fail ba_shape.err("sdf bounds max must be greater than min on every axis")
+                }
+                .Some((lo, hi))
+            }
+        }
+    }
+    if a.len() == 0u64 {
+        fail ba_shape.err("sdf expects an ops array as its first argument")
+    }
+    if !ba_shape.Value.is_array(a[0]) {
+        fail ba_shape.err("sdf ops must be an array of primitives")
+    }
+    let arr_len = ba_shape.Value.len(a[0])
+    if arr_len == 0u64 {
+        fail ba_shape.err("sdf ops needs at least one primitive")
+    }
+    let res2 = res.checked_mul(res) ?? fail ba_shape.err("sdf grid size overflow")
+    let res3 = res2.checked_mul(res) ?? fail ba_shape.err("sdf grid size overflow")
+    let _ = res3.checked_mul(arr_len) ?? fail ba_shape.err("sdf grid size overflow")
+    let items = Vec.with_capacity<SdItem>(arr_len)
+    for i in 0u64..arr_len {
+        let v = ba_shape.Value.at_or_null(a[0], i)
+        items.push(sd_parse_item(v, i)?)
+    }
+
+    let first_pair = sd_prim_bounds(items[0].prim)
+    let lo = first_pair.0
+    let hi = first_pair.1
+    // Subtractions and intersections cannot grow the occupied domain.
+    // Huge or distant cutters must not reduce the sampling density.
+    for i in 1u64..items.len() {
+        if items[i].kind == SdKind.Union {
+            let pair = sd_prim_bounds(items[i].prim)
+            lo = math.DVec3.min(lo, pair.0)
+            hi = math.DVec3.max(hi, pair.1)
+        }
+    }
+    let k_sum = 0.0f64
+    for i in 1u64..items.len() {
+        if items[i].kind == SdKind.Union {
+            k_sum = k_sum + items[i].k
+        }
+    }
+    let blend = k_sum * 0.45f64
+    if !std.f64.is_finite(blend) {
+        fail ba_shape.err("sdf blend k sum is too large")
+    }
+    lo = math.DVec3.sub(lo, math.DVec3.splat(blend))
+    hi = math.DVec3.add(hi, math.DVec3.splat(blend))
+    if explicit is .Some(pair) {
+        lo = pair.0
+        hi = pair.1
+    } else {
+        if !(math.DVec3.is_finite(lo) && math.DVec3.is_finite(hi)) {
+            fail ba_shape.err("sdf bounds must be finite")
+        }
+    }
+    let span = math.DVec3.sub(hi, lo)
+    let max_span = std.f64.max(std.f64.max(span.x, span.y), span.z)
+    let rmax = if res > 5u64 {
+        res
+    } else {
+        5u64
+    }
+    let pad = max_span * (0.02f64 + 2.0f64 / (rmax.to_f64() - 4.0f64))
+    if explicit is .None {
+        lo = math.DVec3.sub(lo, math.DVec3.splat(pad))
+        hi = math.DVec3.add(hi, math.DVec3.splat(pad))
+    }
+    let span2 = math.DVec3.sub(hi, lo)
+    let edge = std.f64.max(std.f64.max(span2.x, span2.y), span2.z) / res.to_f64()
+    if !(std.f64.is_finite(edge) && edge > 0.0f64) {
+        fail ba_shape.err("sdf bounds are too small for res")
+    }
+
+    let min_pt = [lo.x, lo.y, lo.z]
+    let max_pt = [hi.x, hi.y, hi.z]
+    let lm_res = try ba_shape.levelset.extract_level_set(
+        min_pt,
+        max_pt,
+        edge,
+        0.0f64,
+        { p => -sd_field(items.view_of(), math.DVec3.new(p[0], p[1], p[2])) },
+    )
+    let gl = match lm_res {
+        .Ok(m) => m,
+        .Err(e) => fail ba_shape.err(e.message),
+    }
+    let num_vert = gl.positions.len()
+    let num_tri = gl.triangles.len()
+    if !(num_tri > 0u64) {
+        fail ba_shape.err("sdf produced no surface; increase res or widen bounds")
+    }
+    ba_shape.shape.check_size(num_vert, num_tri)?
+
+    let ids: Map<SdPosKey, u32> = Map.new<SdPosKey, u32>()
+    let raw_pos = Vec.with_capacity<[f32; 3]>(num_vert)
+    let remap = Vec.with_capacity<u32>(num_vert)
+    for i in 0u64..num_vert {
+        let q = gl.positions[i]
+        let p = [q[0].to_f32(), q[1].to_f32(), q[2].to_f32()]
+        if !(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])) {
+            fail ba_shape.err("sdf produced non-finite vertices; reduce coordinates")
+        }
+        let key = SdPosKey {
+            bx: std.f32.to_bits(p[0]),
+            by: std.f32.to_bits(p[1]),
+            bz: std.f32.to_bits(p[2]),
+        }
+        let existing = ids.lookup(key)
+        let id: u32 = 0u32
+        if existing is .Some(found) {
+            id = found
+        } else {
+            id = raw_pos.len().to_u32()
+            raw_pos.push(p)
+            ids.insert(key, id)
+        }
+        remap.push(id)
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(num_tri)
+    for i in 0u64..num_tri {
+        let t = gl.triangles[i]
+        if t[0].to_u64() >= remap.len() || t[1].to_u64() >= remap.len() || t[2].to_u64() >= remap.len() {
+            fail ba_shape.err("sdf produced an invalid triangle index")
+        }
+        let ta = remap[t[0].to_u64()]
+        let tb = remap[t[1].to_u64()]
+        let tc = remap[t[2].to_u64()]
+        if ta == tb || tb == tc || ta == tc {
+            continue
+        }
+        let p0 = ba_shape.v3_from_arr(raw_pos[ta.to_u64()])
+        let p1 = ba_shape.v3_from_arr(raw_pos[tb.to_u64()])
+        let p2 = ba_shape.v3_from_arr(raw_pos[tc.to_u64()])
+        let cross = math.Vec3.cross(math.Vec3.sub(p1, p0), math.Vec3.sub(p2, p0))
+        if math.Vec3.length_sq(cross) == 0.0f32 {
+            continue
+        }
+        tris.push([ta, tb, tc])
+    }
+    let out_id = Vec.filled<u32>(raw_pos.len(), std.u32.MAX)
+    let positions = Vec.with_capacity<[f32; 3]>(raw_pos.len())
+    let indices = Vec.with_capacity<[u32; 3]>(tris.len())
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let tri: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0u64..3u64 {
+            let old = t[k]
+            let old_i = old.to_u64()
+            let slot = out_id[old_i]
+            if slot == std.u32.MAX {
+                let new_id = positions.len().to_u32()
+                out_id[old_i] = new_id
+                positions.push(raw_pos[old_i])
+                tri[k] = new_id
+            } else {
+                tri[k] = slot
+            }
+        }
+        indices.push(tri)
+    }
+    if indices.is_empty() {
+        fail ba_shape.err("sdf produced only degenerate triangles; increase res")
+    }
+    let g = ba_shape.Geometry { positions: positions, indices: indices }
+    ba_shape.shape.orient(mut g)
+    let solid = ba_shape.shape.require_solid(g, "adjust SDF bounds or resolution")?
+    solid
+}

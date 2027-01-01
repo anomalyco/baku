@@ -1,0 +1,153 @@
+namespace ba_shape.gn
+
+// Jenkins lookup3 finalization. The 3-component vector hashes fold each
+// coordinate into the initial value before consuming the keys.
+pub fn gnn_finalize(a_in: u32, b_in: u32, c_in: u32) -> u32 {
+    let a: u32 = a_in
+    let b: u32 = b_in
+    let c: u32 = c_in
+    c = (c ^ b).wrapping_sub(b.rotate_left(14u32))
+    a = (a ^ c).wrapping_sub(c.rotate_left(11u32))
+    b = (b ^ a).wrapping_sub(a.rotate_left(25u32))
+    c = (c ^ b).wrapping_sub(b.rotate_left(16u32))
+    a = (a ^ c).wrapping_sub(c.rotate_left(4u32))
+    b = (b ^ a).wrapping_sub(a.rotate_left(14u32))
+    (c ^ b).wrapping_sub(b.rotate_left(24u32))
+}
+
+priv fn gnn_hash_keys(k0: u32, k1: u32, k2: u32, has_extra: bool, extra: u32) -> u32 {
+    let base: u32 = if has_extra { 0xdeadbf0cu32 } else { 0xdeadbf08u32 }
+    let a: u32 = base.wrapping_add(k0)
+    let b: u32 = base.wrapping_add(k1)
+    let c: u32 = base.wrapping_add(k2)
+    if has_extra {
+        a = (a.wrapping_sub(c)) ^ c.rotate_left(4u32)
+        c = c.wrapping_add(b)
+        b = (b.wrapping_sub(a)) ^ a.rotate_left(6u32)
+        a = a.wrapping_add(c)
+        c = (c.wrapping_sub(b)) ^ b.rotate_left(8u32)
+        b = b.wrapping_add(a)
+        a = (a.wrapping_sub(c)) ^ c.rotate_left(16u32)
+        c = c.wrapping_add(b)
+        b = (b.wrapping_sub(a)) ^ a.rotate_left(19u32)
+        a = a.wrapping_add(c)
+        c = (c.wrapping_sub(b)) ^ b.rotate_left(4u32)
+        b = b.wrapping_add(a)
+        a = a.wrapping_add(extra)
+    }
+    gnn_finalize(a, b, c)
+}
+
+priv fn gnn_wrap(v: f32) -> f32 {
+    let offset: f32 = if v.abs() >= 1000000.0f32 { 0.5f32 } else { 0.0f32 }
+    (v % 100000.0f32) + offset
+}
+
+priv fn gnn_coord_bits(v: f32) -> u32 {
+    std.f32.to_i32_sat(v).to_u32()
+}
+
+priv fn gnn_corner(base: math.Vec3, f: math.Vec3, x: f32, y: f32, z: f32) -> f32 {
+    let off = math.Vec3.new(x, y, z)
+    let cell = math.Vec3.add(base, off)
+    let k0 = gnn_coord_bits(cell.x)
+    let k1 = gnn_coord_bits(cell.y)
+    let k2 = gnn_coord_bits(cell.z)
+    let h: u32 = gnn_hash_keys(k0, k1, k2, false, 0u32) & 15u32
+    let d = math.Vec3.sub(f, off)
+    let u: f32 = if h < 8u32 { d.x } else { d.y }
+    let v: f32 = if h <= 3u32 {
+        d.y
+    } else if h == 12u32 || h == 14u32 {
+        d.x
+    } else {
+        d.z
+    }
+    let su: f32 = if (h & 1u32) == 0u32 { u } else { -u }
+    let sv: f32 = if (h & 2u32) == 0u32 { v } else { -v }
+    su + sv
+}
+
+priv fn gnn_mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn gnn_perlin(p: math.Vec3) -> f32 {
+    let q = math.Vec3.new(gnn_wrap(p.x), gnn_wrap(p.y), gnn_wrap(p.z))
+    let base = math.Vec3.floor(q)
+    let f = math.Vec3.sub(q, base)
+    let fade_x = f.x * f.x * f.x * (f.x * (f.x * 6.0f32 - 15.0f32) + 10.0f32)
+    let fade_y = f.y * f.y * f.y * (f.y * (f.y * 6.0f32 - 15.0f32) + 10.0f32)
+    let fade_z = f.z * f.z * f.z * (f.z * (f.z * 6.0f32 - 15.0f32) + 10.0f32)
+    let row00 = gnn_mix(
+        gnn_corner(base, f, 0.0f32, 0.0f32, 0.0f32),
+        gnn_corner(base, f, 1.0f32, 0.0f32, 0.0f32),
+        fade_x,
+    )
+    let row10 = gnn_mix(
+        gnn_corner(base, f, 0.0f32, 1.0f32, 0.0f32),
+        gnn_corner(base, f, 1.0f32, 1.0f32, 0.0f32),
+        fade_x,
+    )
+    let row01 = gnn_mix(
+        gnn_corner(base, f, 0.0f32, 0.0f32, 1.0f32),
+        gnn_corner(base, f, 1.0f32, 0.0f32, 1.0f32),
+        fade_x,
+    )
+    let row11 = gnn_mix(
+        gnn_corner(base, f, 0.0f32, 1.0f32, 1.0f32),
+        gnn_corner(base, f, 1.0f32, 1.0f32, 1.0f32),
+        fade_x,
+    )
+    let plane0 = gnn_mix(row00, row10, fade_y)
+    let plane1 = gnn_mix(row01, row11, fade_y)
+    gnn_mix(plane0, plane1, fade_z) * 0.982f32
+}
+
+pub fn noise3d(p: math.Vec3, detail: u32, roughness: f32) -> f32 {
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    let amp: f32 = 1.0f32
+    let freq: f32 = 1.0f32
+    let d: u64 = detail.to_u64()
+    let i: u64 = 0u64
+    while i <= d {
+        let scaled = math.Vec3.scale(p, freq)
+        sum += gnn_perlin(scaled) * amp
+        norm += amp
+        amp *= roughness
+        freq *= 2.0f32
+        i += 1u64
+    }
+    0.5f32 * sum / norm + 0.5f32
+}
+
+pub fn voronoi3d(p: math.Vec3) -> f32 {
+    let cell = math.Vec3.floor(p)
+    let local = math.Vec3.sub(p, cell)
+    let best: f32 = std.f32.MAX
+    let denom: f32 = std.u32.MAX.to_f32()
+    for zi in 0u32..3u32 {
+        for yi in 0u32..3u32 {
+            for xi in 0u32..3u32 {
+                let off = math.Vec3.new(
+                    xi.to_i32().to_f32() - 1.0f32,
+                    yi.to_i32().to_f32() - 1.0f32,
+                    zi.to_i32().to_f32() - 1.0f32,
+                )
+                let c = math.Vec3.add(cell, off)
+                let k0 = c.x.to_bits()
+                let k1 = c.y.to_bits()
+                let k2 = c.z.to_bits()
+                let jx = gnn_hash_keys(k0, k1, k2, false, 0u32).to_f32() / denom
+                // Extra keys are the bit patterns of 1.0f32 and 2.0f32.
+                let jy = gnn_hash_keys(k0, k1, k2, true, 0x3f800000u32).to_f32() / denom
+                let jz = gnn_hash_keys(k0, k1, k2, true, 0x40000000u32).to_f32() / denom
+                let target = math.Vec3.add(off, math.Vec3.new(jx, jy, jz))
+                let dist = math.Vec3.distance_sq(local, target)
+                best = std.f32.min(best, dist)
+            }
+        }
+    }
+    std.f32.sqrt(best)
+}

@@ -1,0 +1,550 @@
+namespace ba_anim.fullbody_ik
+
+// Full-body humanoid IK shared types, anatomical limits, rig state and FK helpers.
+// All positions are Z-up world metres and all quaternions are [x, y, z, w].
+
+priv const FLOOR_EPS: f32 = 0.08
+
+/// Maximum anatomical elbow flexion (1-DOF hinge: 0..145 degrees).
+pub const ELBOW_MAX_FLEX_RAD: f32 = 145.0 * std.f32.PI / 180.0
+/// Maximum anatomical knee flexion (1-DOF hinge: 0..150 degrees).
+pub const KNEE_MAX_FLEX_RAD: f32 = 150.0 * std.f32.PI / 180.0
+/// Wrist flexion/extension bounds (-60..+70 degrees).
+pub const WRIST_MIN_FLEX_RAD: f32 = -60.0 * std.f32.PI / 180.0
+pub const WRIST_MAX_FLEX_RAD: f32 = 70.0 * std.f32.PI / 180.0
+/// Wrist radial/ulnar deviation bounds (-25..+30 degrees).
+pub const WRIST_MIN_DEV_RAD: f32 = -25.0 * std.f32.PI / 180.0
+pub const WRIST_MAX_DEV_RAD: f32 = 30.0 * std.f32.PI / 180.0
+/// Local carpal axial roll bounds (-15..+15 degrees).
+pub const WRIST_MAX_LOCAL_ROLL_RAD: f32 = 15.0 * std.f32.PI / 180.0
+/// Maximum forearm pronation/supination distributed across twist helpers (-75..+75 degrees).
+pub const FOREARM_MAX_TWIST_RAD: f32 = 75.0 * std.f32.PI / 180.0
+
+priv fn default_iters() -> u64 {
+    10u64
+}
+
+priv fn deg(d: f32) -> f32 {
+    d * (std.f32.PI / 180.0)
+}
+
+/// Semantic humanoid joint role independent of the source rig's naming scheme.
+@derive(Copy, Eq, Hash, Show)
+pub enum HumanoidRole {
+    Pelvis,
+    Spine,
+    Spine1,
+    Chest,
+    Neck,
+    Head,
+    LShoulder,
+    LUpperArm,
+    LForearm,
+    LHand,
+    RShoulder,
+    RUpperArm,
+    RForearm,
+    RHand,
+    LThigh,
+    LShin,
+    LFoot,
+    LToe,
+    RThigh,
+    RShin,
+    RFoot,
+    RToe,
+}
+
+priv fn normalize_bone_token(name: str) -> str {
+    let s0 = std.text.ascii_lower_str(std.text.trim(name))
+    let s1 = try { std.text.rsplit_once(s0, ":")?.after.clone() } catch {
+        std.NotFound { .. } => s0.clone(),
+    }
+    let s2 = try { std.text.rsplit_once(s1, "|")?.after.clone() } catch {
+        std.NotFound { .. } => s1.clone(),
+    }
+    let s3 = std.text.replace(s2, " ", "_")
+    std.text.replace(s3, "-", "_")
+}
+
+/// Recognize MHR, Mixamo, UE Manny/Quinn and generic humanoid bone names.
+pub fn HumanoidRole.from_bone_name(name: str) -> Option<HumanoidRole> {
+    let s = normalize_bone_token(name)
+    match s {
+        "pelvis" | "hips" | "hip" | "c_hip" | "c_pelvis" | "root" | "body_world" => {
+            .Some(HumanoidRole.Pelvis)
+        }
+
+        "spine" | "spine_0" | "spine_01" | "c_spine0" => .Some(HumanoidRole.Spine),
+        "spine1" | "spine_1" | "spine_02" | "c_spine1" => .Some(HumanoidRole.Spine1),
+        "spine2" | "spine_2" | "spine_03" | "spine3" | "chest" | "c_spine2" | "c_spine3" => {
+            .Some(HumanoidRole.Chest)
+        }
+        "neck" | "neck_01" | "c_neck" => .Some(HumanoidRole.Neck),
+        "head" | "head_01" | "c_head" => .Some(HumanoidRole.Head),
+
+        "l_clavicle" | "clavicle_l" | "l_shoulder" | "leftshoulder" | "left_shoulder"
+        | "shoulder_l" => .Some(HumanoidRole.LShoulder),
+        "l_uparm" | "upperarm_l" | "leftarm" | "left_arm" | "l_arm" | "l_upper_arm"
+        | "l_upperarm" | "upper_arm_l" => .Some(HumanoidRole.LUpperArm),
+        "l_lowarm" | "lowerarm_l" | "leftforearm" | "left_forearm" | "l_forearm"
+        | "l_lower_arm" | "l_lowerarm" | "forearm_l" => .Some(HumanoidRole.LForearm),
+        "l_wrist" | "hand_l" | "lefthand" | "left_hand" | "l_hand" | "wrist_l" => {
+            .Some(HumanoidRole.LHand)
+        }
+
+        "r_clavicle" | "clavicle_r" | "r_shoulder" | "rightshoulder" | "right_shoulder"
+        | "shoulder_r" => .Some(HumanoidRole.RShoulder),
+        "r_uparm" | "upperarm_r" | "rightarm" | "right_arm" | "r_arm" | "r_upper_arm"
+        | "r_upperarm" | "upper_arm_r" => .Some(HumanoidRole.RUpperArm),
+        "r_lowarm" | "lowerarm_r" | "rightforearm" | "right_forearm" | "r_forearm"
+        | "r_lower_arm" | "r_lowerarm" | "forearm_r" => .Some(HumanoidRole.RForearm),
+        "r_wrist" | "hand_r" | "righthand" | "right_hand" | "r_hand" | "wrist_r" => {
+            .Some(HumanoidRole.RHand)
+        }
+
+        "l_upleg" | "thigh_l" | "leftupleg" | "left_thigh" | "left_upleg" | "l_thigh"
+        | "l_upper_leg" | "upperleg_l" => .Some(HumanoidRole.LThigh),
+        "l_lowleg" | "calf_l" | "leftleg" | "left_leg" | "left_shin" | "l_shin"
+        | "l_lower_leg" | "shin_l" | "lowerleg_l" => .Some(HumanoidRole.LShin),
+        "l_ankle" | "foot_l" | "leftfoot" | "left_foot" | "l_foot" | "ankle_l" => {
+            .Some(HumanoidRole.LFoot)
+        }
+        "l_ball" | "ball_l" | "lefttoebase" | "left_toe_base" | "lefttoe_end"
+        | "left_toe_end" | "l_toe" | "toe_l" | "l_toebase" | "toebase_l" => {
+            .Some(HumanoidRole.LToe)
+        }
+
+        "r_upleg" | "thigh_r" | "rightupleg" | "right_thigh" | "right_upleg" | "r_thigh"
+        | "r_upper_leg" | "upperleg_r" => .Some(HumanoidRole.RThigh),
+        "r_lowleg" | "calf_r" | "rightleg" | "right_leg" | "right_shin" | "r_shin"
+        | "r_lower_leg" | "shin_r" | "lowerleg_r" => .Some(HumanoidRole.RShin),
+        "r_ankle" | "foot_r" | "rightfoot" | "right_foot" | "r_foot" | "ankle_r" => {
+            .Some(HumanoidRole.RFoot)
+        }
+        "r_ball" | "ball_r" | "righttoebase" | "right_toe_base" | "righttoe_end"
+        | "right_toe_end" | "r_toe" | "toe_r" | "r_toebase" | "toebase_r" => {
+            .Some(HumanoidRole.RToe)
+        }
+
+        _ => .None,
+    }
+}
+
+pub fn HumanoidRole.as_str(r: HumanoidRole) -> str {
+    match r {
+        .Pelvis => "pelvis",
+        .Spine => "spine",
+        .Spine1 => "spine1",
+        .Chest => "chest",
+        .Neck => "neck",
+        .Head => "head",
+        .LShoulder => "l_shoulder",
+        .LUpperArm => "l_upper_arm",
+        .LForearm => "l_forearm",
+        .LHand => "l_hand",
+        .RShoulder => "r_shoulder",
+        .RUpperArm => "r_upper_arm",
+        .RForearm => "r_forearm",
+        .RHand => "r_hand",
+        .LThigh => "l_thigh",
+        .LShin => "l_shin",
+        .LFoot => "l_foot",
+        .LToe => "l_toe",
+        .RThigh => "r_thigh",
+        .RShin => "r_shin",
+        .RFoot => "r_foot",
+        .RToe => "r_toe",
+    }
+}
+
+/// One input joint with its parent-relative transform and optional rest-pose transform.
+pub struct JointInput {
+    pub id: str,
+    pub parent: Option<str>,
+    pub role: Option<HumanoidRole>,
+    pub local_pos: [f32; 3],
+    pub local_rot: [f32; 4],
+    /// Optional bind/rest parent-relative translation; defaults to local_pos.
+    pub rest_local_pos: Option<[f32; 3]>,
+    /// Optional bind/rest parent-relative quaternion; defaults to local_rot.
+    pub rest_local_rot: Option<[f32; 4]>,
+}
+
+pub fn JointInput.default() -> JointInput {
+    JointInput {
+        id: "",
+        parent: .None,
+        role: .None,
+        local_pos: [0.0f32, 0.0, 0.0],
+        local_rot: [0.0f32, 0.0, 0.0, 1.0],
+        rest_local_pos: .None,
+        rest_local_rot: .None,
+    }
+}
+
+/// How a pinned joint is allowed to move.
+@derive(Copy, Eq, Hash, Show)
+pub enum PinMode {
+    Floor,
+    World,
+}
+
+pub fn PinMode.default() -> PinMode {
+    .Floor
+}
+
+/// A world-space constraint that keeps a joint on the floor or at a fixed point.
+pub struct PinConstraint {
+    pub joint_id: str,
+    pub mode: PinMode,
+    pub target_pos: [f32; 3],
+    pub target_rot: Option<[f32; 4]>,
+}
+
+pub fn PinConstraint.default() -> PinConstraint {
+    PinConstraint {
+        joint_id: "",
+        mode: PinMode.Floor,
+        target_pos: [0.0f32, 0.0, 0.0],
+        target_rot: .None,
+    }
+}
+
+/// Interactive drag handle mode.
+@derive(Copy, Eq, Hash, Show)
+pub enum DragMode {
+    Pull,
+    Rotate,
+}
+
+pub fn DragMode.default() -> DragMode {
+    .Pull
+}
+
+/// The joint currently dragged by the viewport gizmo.
+pub struct DragTarget {
+    pub joint_id: str,
+    pub mode: DragMode,
+    pub target_pos: Option<[f32; 3]>,
+    pub target_rot: Option<[f32; 4]>,
+}
+
+pub fn DragTarget.default() -> DragTarget {
+    DragTarget {
+        joint_id: "",
+        mode: DragMode.Pull,
+        target_pos: .None,
+        target_rot: .None,
+    }
+}
+
+/// Full-body IK solve request.
+pub struct FullBodyIkRequest {
+    pub joints: Vec<JointInput>,
+    pub drag: Option<DragTarget>,
+    pub pins: Vec<PinConstraint>,
+    pub balance: bool,
+    pub floor_z: f32,
+    pub iterations: u64,
+}
+
+pub fn FullBodyIkRequest.default() -> FullBodyIkRequest {
+    FullBodyIkRequest {
+        joints: Vec.new<JointInput>(),
+        drag: .None,
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+}
+
+/// One solved joint in both local and world space.
+pub struct SolvedJoint {
+    pub id: str,
+    pub local_pos: [f32; 3],
+    pub local_rot: [f32; 4],
+    pub world_pos: [f32; 3],
+    pub world_rot: [f32; 4],
+}
+
+/// Full-body IK solve result.
+pub struct FullBodyIkResult {
+    pub joints: Vec<SolvedJoint>,
+    pub com: [f32; 3],
+    pub support_distance: f32,
+    pub max_pin_error: f32,
+    pub solve_us: u64,
+}
+
+@derive(Copy)
+priv struct HingeSpec {
+    priv mid: u64,
+    /// Unit 1-DOF hinge axis in rest-world coordinates (+theta = anatomical flexion).
+    priv h_rest: math.Vec3,
+    /// Unit hinge axis expressed in root's local bone frame.
+    priv h_in_root: math.Vec3,
+    /// Distal bone unit vector projected into the plane perpendicular to h_rest.
+    priv f_plane: math.Vec3,
+    /// Rest-pose pre-bend flexion angle in [0, max_flex].
+    priv theta_rest: f32,
+    /// Maximum anatomical flexion angle (145 deg elbow, 150 deg knee).
+    priv max_flex: f32,
+}
+
+@derive(Copy)
+priv struct SwingTwistSpec {
+    priv e_twist: math.Vec3,
+    priv e_swing1: math.Vec3,
+    priv e_swing2: math.Vec3,
+    priv min_swing1: f32,
+    priv max_swing1: f32,
+    priv min_swing2: f32,
+    priv max_swing2: f32,
+    priv min_twist: f32,
+    priv max_twist: f32,
+}
+
+@derive(Copy)
+priv struct TwistHelper {
+    priv idx: u64,
+    priv alpha: f32,
+}
+
+priv struct ForearmChain {
+    priv fore: u64,
+    priv hand: u64,
+    priv wrist_spec: SwingTwistSpec,
+    /// Helpers sorted in topological parent-before-child order: (parent_helper_pos, TwistHelper).
+    priv helpers: Vec<(Option<u64>, TwistHelper)>,
+    /// True when at least one twist helper is an ancestor of hand.
+    priv serial_to_hand: bool,
+}
+
+@derive(Copy)
+priv struct ClavicleCoupling {
+    priv clav: u64,
+    priv upper: u64,
+    priv fore: u64,
+    /// Rest-world axis that elevates the distal clavicle upward (+Z).
+    priv elev_axis_rest: math.Vec3,
+}
+
+priv struct BiomechanicalModel {
+    priv hinges: Vec<HingeSpec>,
+    priv hinge_by_mid: Vec<Option<u64>>,
+    priv swing_twist: Vec<(u64, SwingTwistSpec)>,
+    priv forearms: Vec<ForearmChain>,
+    priv clavicles: Vec<ClavicleCoupling>,
+}
+
+priv fn biomechanical_model_default() -> BiomechanicalModel {
+    BiomechanicalModel {
+        hinges: Vec.new<HingeSpec>(),
+        hinge_by_mid: Vec.new<Option<u64>>(),
+        swing_twist: Vec.new<(u64, SwingTwistSpec)>(),
+        forearms: Vec.new<ForearmChain>(),
+        clavicles: Vec.new<ClavicleCoupling>(),
+    }
+}
+
+priv struct Rig {
+    priv tokens: Vec<str>,
+    priv roles: Vec<Option<HumanoidRole>>,
+    priv parent: Vec<Option<u64>>,
+    priv order: Vec<u64>,
+    priv active_order: Vec<u64>,
+    priv active_mask: Vec<bool>,
+    priv order_pos: Vec<u64>,
+    priv subtree_end: Vec<u64>,
+    priv local_pos: Vec<math.Vec3>,
+    priv local_rot: Vec<math.Quat>,
+    priv rest_local_pos: Vec<math.Vec3>,
+    priv rest_local_rot: Vec<math.Quat>,
+    priv world_pos: Vec<math.Vec3>,
+    priv world_rot: Vec<math.Quat>,
+    priv rest_world_pos: Vec<math.Vec3>,
+    priv rest_world_rot: Vec<math.Quat>,
+}
+
+/// Recompute world transforms from local transforms over the hierarchy order.
+priv fn rig_update_world(mut rig: Rig) {
+    for k in 0u64..rig.order.len() {
+        let i = rig.order[k]
+        match rig.parent[i] {
+            .Some(p) => {
+                let wrot = math.Quat.normalize_or_identity(rig.world_rot[p].mul(rig.local_rot[i]))
+                let wpos = rig.world_pos[p].add(rig.world_rot[p].mul_vec3(rig.local_pos[i]))
+                rig.world_rot[i] = wrot
+                rig.world_pos[i] = wpos
+            }
+            .None => {
+                rig.world_rot[i] = math.Quat.normalize_or_identity(rig.local_rot[i])
+                rig.world_pos[i] = rig.local_pos[i]
+            }
+        }
+    }
+}
+
+priv fn rig_fk(mut rig: Rig) {
+    rig_update_world(mut rig)
+}
+
+priv fn rig_compute_rest_fk(mut rig: Rig) {
+    let n = rig.order.len()
+    rig.rest_world_pos = Vec.filled(n, math.Vec3.ZERO)
+    rig.rest_world_rot = Vec.filled(n, math.Quat.IDENTITY)
+    for k in 0u64..n {
+        let i = rig.order[k]
+        match rig.parent[i] {
+            .Some(p) => {
+                let wrot = math.Quat.normalize_or_identity(rig.rest_world_rot[p].mul(rig.rest_local_rot[i]))
+                let wpos = rig.rest_world_pos[p].add(rig.rest_world_rot[p].mul_vec3(rig.rest_local_pos[i]))
+                rig.rest_world_rot[i] = wrot
+                rig.rest_world_pos[i] = wpos
+            }
+            .None => {
+                rig.rest_world_rot[i] = math.Quat.normalize_or_identity(rig.rest_local_rot[i])
+                rig.rest_world_pos[i] = rig.rest_local_pos[i]
+            }
+        }
+    }
+}
+
+priv fn rig_fk_active(mut rig: Rig) {
+    if rig.active_order.is_empty() {
+        rig_fk(mut rig)
+        return
+    }
+    for k in 0u64..rig.active_order.len() {
+        let i = rig.active_order[k]
+        match rig.parent[i] {
+            .Some(p) => {
+                let wrot = rig.world_rot[p].mul(rig.local_rot[i])
+                let wpos = rig.world_pos[p].add(rig.world_rot[p].mul_vec3(rig.local_pos[i]))
+                rig.world_rot[i] = wrot
+                rig.world_pos[i] = wpos
+            }
+            .None => {
+                rig.world_rot[i] = rig.local_rot[i]
+                rig.world_pos[i] = rig.local_pos[i]
+            }
+        }
+    }
+}
+
+priv fn rig_fk_subtree(mut rig: Rig, idx: u64) {
+    let start = rig.order_pos[idx]
+    let end = rig.subtree_end[idx]
+    let filter = !rig.active_mask.is_empty()
+    for k in start..end {
+        let i = rig.order[k]
+        if filter && !rig.active_mask[i] {
+            continue
+        }
+        match rig.parent[i] {
+            .Some(p) => {
+                let wrot = rig.world_rot[p].mul(rig.local_rot[i])
+                let wpos = rig.world_pos[p].add(rig.world_rot[p].mul_vec3(rig.local_pos[i]))
+                rig.world_rot[i] = wrot
+                rig.world_pos[i] = wpos
+            }
+            .None => {
+                rig.world_rot[i] = rig.local_rot[i]
+                rig.world_pos[i] = rig.local_pos[i]
+            }
+        }
+    }
+}
+
+priv fn rig_role_idx(rig: Rig, role: HumanoidRole) -> Option<u64> {
+    for i in 0u64..rig.roles.len() {
+        if rig.roles[i] == Option.Some(role) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rig_is_ancestor(rig: Rig, ancestor: u64, mut node: u64) -> bool {
+    loop {
+        match rig.parent[node] {
+            .Some(p) => {
+                if p == ancestor {
+                    return true
+                }
+                node = p
+            }
+            .None => return false,
+        }
+    }
+}
+
+priv fn rig_parent_rest_world_rot(rig: Rig, idx: u64) -> math.Quat {
+    match rig.parent[idx] {
+        .Some(p) => rig.rest_world_rot[p],
+        .None => math.Quat.IDENTITY,
+    }
+}
+
+/// Joint rotation relative to rest expressed in rest-world anatomical coordinates.
+priv fn rig_anatomical_delta(rig: Rig, idx: u64) -> math.Quat {
+    let r_p = rig_parent_rest_world_rot(rig, idx)
+    let q_rel = rig.local_rot[idx].mul(rig.rest_local_rot[idx].inverse())
+    canonical_quat(math.Quat.normalize_or_identity(r_p.mul(q_rel).mul(r_p.inverse())))
+}
+
+/// Write a rest-world anatomical delta onto local_rot[idx] without running subtree FK.
+priv fn rig_set_anatomical_delta_no_fk(mut rig: Rig, idx: u64, delta_anatomical: math.Quat) {
+    let r_p = rig_parent_rest_world_rot(rig, idx)
+    let normalized_delta = math.Quat.normalize_or_identity(delta_anatomical)
+    let q_rel = r_p.inverse().mul(normalized_delta).mul(r_p)
+    let new_rot = math.Quat.normalize_or_identity(q_rel.mul(rig.rest_local_rot[idx]))
+    rig.local_rot[idx] = new_rot
+}
+
+/// Write a rest-world anatomical delta back onto local_rot[idx] and refresh subtree FK.
+priv fn rig_set_anatomical_delta(mut rig: Rig, idx: u64, delta_anatomical: math.Quat) {
+    rig_set_anatomical_delta_no_fk(mut rig, idx, delta_anatomical)
+    rig_fk_subtree(mut rig, idx)
+}
+
+priv fn rig_translate_world(mut rig: Rig, idx: u64, delta: math.Vec3) {
+    match rig.parent[idx] {
+        .Some(p) => {
+            let local_delta = rig.world_rot[p].inverse().mul_vec3(delta)
+            rig.local_pos[idx] = rig.local_pos[idx].add(local_delta)
+        }
+        .None => rig.local_pos[idx] = rig.local_pos[idx].add(delta),
+    }
+    rig_fk_subtree(mut rig, idx)
+}
+
+priv fn rig_set_world_rot(mut rig: Rig, idx: u64, rot: math.Quat) {
+    let nrot = math.Quat.normalize_or_identity(rot)
+    match rig.parent[idx] {
+        .Some(p) => {
+            rig.local_rot[idx] = math.Quat.normalize_or_identity(rig.world_rot[p].inverse().mul(nrot))
+        }
+        .None => rig.local_rot[idx] = nrot,
+    }
+    rig_fk_subtree(mut rig, idx)
+}
+
+priv fn rig_rotate_world(mut rig: Rig, idx: u64, delta: math.Quat) {
+    let rot = delta.mul(rig.world_rot[idx])
+    rig_set_world_rot(mut rig, idx, rot)
+}
+
+priv fn rig_segment_len(rig: Rig, parent: u64, child: u64) -> f32 {
+    rig.rest_world_pos[parent].distance(rig.rest_world_pos[child])
+}
+
+priv fn canonical_quat(q: math.Quat) -> math.Quat {
+    if q.w < 0.0 {
+        q.neg()
+    } else {
+        q
+    }
+}

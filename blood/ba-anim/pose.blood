@@ -1,0 +1,1109 @@
+namespace ba_anim.pose
+
+// Compile bone, target and IK dependencies once, independently of frame time.
+
+priv const ps_IK: i32 = 3i32
+priv const ps_DISABLED: i32 = 516i32
+priv const ps_CONNECTED: i32 = 16i32
+priv const ps_SETTLED: f32 = 1e-4f32
+priv const ps_CYCLIC: str = "cyclic pose constraints"
+priv const ps_CHAIN: str = "unsupported IK chain"
+priv const ps_RELATIONS: str = "unsupported pose relations"
+
+priv fn ps_err(msg: str) -> ba_anim.AnimError {
+    return ba_anim.err(msg)
+}
+
+priv fn ps_ctx(e: ba_anim.AnimError, bone: str, constraint: str) -> ba_anim.AnimError {
+    return ba_anim.err("${bone}: ${constraint}: ${e.message}")
+}
+
+/// Whether an evaluated matrix still is the saved one.
+priv fn ps_settled(now: math.Mat4, before: math.Mat4) -> bool {
+    let na = ba_anim.m4_to_cols_arr(now)
+    let ba = ba_anim.m4_to_cols_arr(before)
+    let size = 1.0f32
+    let i = 0u64
+    while i < 16u64 {
+        size = std.f32.max(size, std.f32.abs(ba[i]))
+        i += 1u64
+    }
+    let j = 0u64
+    while j < 16u64 {
+        if std.f32.abs(na[j] - ba[j]) > ps_SETTLED * size {
+            return false
+        }
+        j += 1u64
+    }
+    return true
+}
+
+priv fn ps_inverse(m: math.Mat4) -> math.Mat4 fails { ba_anim.AnimError } {
+    if !(math.Mat4.is_finite(m) && std.f32.abs(math.Mat4.determinant(m)) > 1e-20f32) {
+        fail ps_err("singular transform")
+    }
+    match math.Mat4.try_inverse(m) {
+        .Some(v) => return v
+        .None => return math.Mat4.ZERO
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ps_Target {
+    Bone(u64)
+    Object(u64)
+}
+
+priv struct ps_Operation {
+    slot: u64
+    path: str
+    constraint: ba_anim.blend.Constraint
+    target: Option<ps_Target>
+    transform: Option<ba_anim.constraints.TransformConstraint>
+    stretch: Option<ba_anim.constraints.StretchTo>
+    extra: Option<ba_anim.constraints.Data>
+}
+
+priv struct ps_Chain {
+    path: str
+    bones: Vec<u64>
+    target: ps_Target
+    pole: Option<ps_Target>
+    angle: f32
+    head_tail: f32
+    influence: f32
+    iterations: u64
+}
+
+/// Decoded Action, Floor, Limit Distance and Locked Track constraint data
+/// aligned with the pose channels, and the actions it refers to.
+pub struct Extras {
+    pub data: Vec<Vec<Option<ba_anim.constraints.Data>>> = []
+    pub actions: Vec<ba_anim.blend.Action> = []
+}
+
+pub fn Extras.default() -> Extras {
+    return Extras {}
+}
+
+/// Input object transforms. Local is relative to the parent, without parent inverse.
+@derive(Copy)
+pub struct ObjectSpace {
+    pub world: math.Mat4
+    pub local: math.Mat4
+}
+
+/// Validated dependency schedule. IK runs after its chain's channels, before
+/// reading any affected bone from another branch.
+pub struct PosePlan {
+    priv armature: ba_anim.blend.Armature
+    priv names: Map<str, u64>
+    priv local: Vec<ba_anim.armature.Transform>
+    priv ops: Vec<Vec<ps_Operation>>
+    priv chains: Vec<ps_Chain>
+    priv schedule: Vec<u64>
+    priv saved: Vec<math.Mat4>
+    priv racy: Vec<(u64, u64)>
+    priv cyclic: bool
+    priv settled: Option<Vec<bool>>
+    priv actions: Vec<ba_anim.blend.Action>
+    priv has_saved: bool
+    priv saved_only: bool
+}
+
+priv fn ps_hex_low(n: u64) -> str {
+    let table = "0123456789abcdef"
+    let out = ""
+    if n < 16u64 {
+        out.push(table[n..n + 1u64])
+    } else {
+        let hi = n / 16u64
+        let lo = n - hi * 16u64
+        out.push(table[hi..hi + 1u64])
+        out.push(table[lo..lo + 1u64])
+    }
+    return out
+}
+
+priv fn ps_debug_quoted(s: str) -> str {
+    let out = ""
+    out.push("\"")
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+            i += 1u64
+        } else if b == 92u8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == 9u8 {
+            out.push("\\t")
+            i += 1u64
+        } else if b == 13u8 {
+            out.push("\\r")
+            i += 1u64
+        } else if b == 10u8 {
+            out.push("\\n")
+            i += 1u64
+        } else if b == 0u8 {
+            out.push("\\0")
+            i += 1u64
+        } else if b < 32u8 || b == 127u8 {
+            out.push("\\u{")
+            out.push(ps_hex_low(b.to_u64()))
+            out.push("}")
+            i += 1u64
+        } else if b < 128u8 {
+            out.push(s[i..i + 1u64])
+            i += 1u64
+        } else {
+            let n = if (b & 240u8) == 240u8 {
+                4u64
+            } else if (b & 224u8) == 224u8 {
+                3u64
+            } else if (b & 192u8) == 192u8 {
+                2u64
+            } else {
+                1u64
+            }
+            out.push(s[i..i + n])
+            i += n
+        }
+    }
+    out.push("\"")
+    return out
+}
+
+priv fn ps_target(
+    id: u64,
+    name: str,
+    object: u64,
+    names: Map<str, u64>,
+) -> Option<ps_Target> fails { ba_anim.AnimError } {
+    if id == 0u64 {
+        return .None
+    }
+    if name.is_empty() {
+        return .Some(ps_Target.Object(id))
+    }
+    if id != object {
+        fail ps_err("external armature target ${name} requires a separate pose")
+    }
+    let .Some(j) = names.lookup(name) else {
+        fail ps_err("missing target bone ${name}")
+    }
+    return .Some(ps_Target.Bone(j))
+}
+
+priv fn ps_edge(
+    mut edges: Vec<Vec<u64>>,
+    mut incoming: Vec<u64>,
+    from: u64,
+    to: u64,
+) {
+    edges[from].push(to)
+    incoming[to] += 1u64
+}
+
+pub fn PosePlan.new(
+    armature: ba_anim.blend.Armature,
+    object: u64,
+    pose: ba_anim.blend.Pose,
+) -> PosePlan fails { ba_anim.AnimError } {
+    let transforms = Vec.new<Vec<Option<ba_anim.constraints.TransformConstraint>>>()
+    let stretches = Vec.new<Vec<Option<ba_anim.constraints.StretchTo>>>()
+    return PosePlan.new_with_decoded(armature, object, pose, transforms, stretches, .None, .None)?
+}
+
+/// Build a plan with decoded Transformation constraint data aligned with
+/// `pose.channels` and each channel's constraint list.
+pub fn PosePlan.new_with_transforms(
+    armature: ba_anim.blend.Armature,
+    object: u64,
+    pose: ba_anim.blend.Pose,
+    transforms: Vec<Vec<Option<ba_anim.constraints.TransformConstraint>>>,
+) -> PosePlan fails { ba_anim.AnimError } {
+    let stretches = Vec.new<Vec<Option<ba_anim.constraints.StretchTo>>>()
+    return PosePlan.new_with_decoded(armature, object, pose, transforms, stretches, .None, .None)?
+}
+
+/// Build a plan that may evaluate a cyclic pose where it still is the
+/// one `saved` in the file.
+pub fn PosePlan.new_with_saved(
+    armature: ba_anim.blend.Armature,
+    object: u64,
+    pose: ba_anim.blend.Pose,
+    extras: Extras,
+    saved: ba_anim.pose_order.Saved,
+) -> PosePlan fails { ba_anim.AnimError } {
+    let transforms = Vec.new<Vec<Option<ba_anim.constraints.TransformConstraint>>>()
+    let stretches = Vec.new<Vec<Option<ba_anim.constraints.StretchTo>>>()
+    return PosePlan.new_with_decoded(
+        armature,
+        object,
+        pose,
+        transforms,
+        stretches,
+        .Some(extras.clone()),
+        .Some(saved.clone()),
+    )?
+}
+
+/// Build a plan with decoded Transformation and Stretch To constraint data.
+/// `saved` lets a cyclic pose evaluate where it is settled.
+pub fn PosePlan.new_with_decoded(
+    armature: ba_anim.blend.Armature,
+    object: u64,
+    pose: ba_anim.blend.Pose,
+    transforms: Vec<Vec<Option<ba_anim.constraints.TransformConstraint>>>,
+    stretches: Vec<Vec<Option<ba_anim.constraints.StretchTo>>>,
+    extras: Option<Extras>,
+    saved: Option<ba_anim.pose_order.Saved>,
+) -> PosePlan fails { ba_anim.AnimError } {
+    let extras_rows = Vec.new<Vec<Option<ba_anim.constraints.Data>>>()
+    let actions = Vec.new<ba_anim.blend.Action>()
+    if extras is .Some(e) {
+        let e_val = e.clone()
+        extras_rows = e_val.data
+        actions = e_val.actions
+    }
+    if !(extras_rows.len() == 0u64 || extras_rows.len() == pose.channels.len()) {
+        fail ps_err("constraint channel count mismatch")
+    }
+    if !(transforms.len() == 0u64 || transforms.len() == pose.channels.len()) {
+        fail ps_err("transform constraint channel count mismatch")
+    }
+    if !(stretches.len() == 0u64 || stretches.len() == pose.channels.len()) {
+        fail ps_err("stretch constraint channel count mismatch")
+    }
+    let n = armature.bones.len()
+    let names = Map.new<str, u64>()
+    let bi = 0u64
+    while bi < n {
+        let bone = armature.bones[bi]
+        if bone.parent is .Some(p) {
+            if !(p < bi) {
+                fail ps_err("invalid bone parent")
+            }
+        }
+        if names.contains(bone.name) {
+            fail ps_err("duplicate bone")
+        }
+        names.insert(bone.name.clone(), bi)
+        let _ = ps_inverse(ba_anim.m4_from_cols_2d(bone.rest))?
+        if !(std.f32.is_finite(bone.length) && bone.length >= 0.0f32) {
+            fail ps_err("invalid bone length")
+        }
+        bi += 1u64
+    }
+    let local = Vec.with_capacity<ba_anim.armature.Transform>(n)
+    let li = 0u64
+    while li < n {
+        local.push(ba_anim.armature.Transform.default())
+        li += 1u64
+    }
+    let seen = Vec.filled<bool>(n, false)
+    let ops = Vec.with_capacity<Vec<ps_Operation>>(n)
+    let oi = 0u64
+    while oi < n {
+        ops.push(Vec.new<ps_Operation>())
+        oi += 1u64
+    }
+    let chains = Vec.new<ps_Chain>()
+    let solved_by = Vec.filled<Option<u64>>(n, .None)
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        let channel = pose.channels[ci]
+        let .Some(i) = names.lookup(channel.name) else {
+            fail ps_err("missing bone ${channel.name}")
+        }
+        if seen[i] {
+            fail ps_err("duplicate pose channel")
+        }
+        seen[i] = true
+        local[i] = ba_anim.armature.Transform.from_channel(channel)
+        let has_transform_row = transforms.len() != 0u64
+        if has_transform_row {
+            if transforms[ci].len() != channel.constraints.len() {
+                fail ps_err("transform constraint count mismatch")
+            }
+        }
+        let has_stretch_row = stretches.len() != 0u64
+        if has_stretch_row {
+            if stretches[ci].len() != channel.constraints.len() {
+                fail ps_err("stretch constraint count mismatch")
+            }
+        }
+        let cj = 0u64
+        while cj < channel.constraints.len() {
+            let c = channel.constraints[cj]
+            if (c.flags & ps_DISABLED) != 0i32 {
+                cj += 1u64
+                continue
+            }
+            if !(c.influence >= 0.0f32 && c.influence <= 1.0f32) {
+                fail ps_err("invalid influence")
+            }
+            let t = ps_target(c.target, c.subtarget, object, names)?
+            let quoted_channel = ps_debug_quoted(channel.name)
+            let quoted_constraint = ps_debug_quoted(c.name)
+            let path = "pose.bones[${quoted_channel}].constraints[${quoted_constraint}].influence"
+            if c.kind != ps_IK {
+                let transform_opt: Option<ba_anim.constraints.TransformConstraint> = .None
+                if has_transform_row {
+                    transform_opt = transforms[ci][cj].clone()
+                }
+                if c.kind == ba_anim.constraints.TRANSFORM_CONSTRAINT_KIND && transform_opt is .None {
+                    fail ps_err("missing decoded Transformation constraint data")
+                }
+                let stretch_opt: Option<ba_anim.constraints.StretchTo> = .None
+                if has_stretch_row {
+                    stretch_opt = stretches[ci][cj]
+                }
+                if c.kind == ba_anim.constraints.STRETCH_TO_KIND && stretch_opt is .None {
+                    fail ps_err("missing decoded Stretch To constraint data")
+                }
+                let extra_opt: Option<ba_anim.constraints.Data> = .None
+                if extras_rows.len() != 0u64 && ci < extras_rows.len() && cj < extras_rows[ci].len() {
+                    extra_opt = extras_rows[ci][cj]
+                }
+                ops[i].push(ps_Operation {
+                    slot: cj,
+                    path: path,
+                    constraint: c.clone(),
+                    target: t,
+                    transform: transform_opt,
+                    stretch: stretch_opt,
+                    extra: extra_opt,
+                })
+                cj += 1u64
+                continue
+            }
+            let next: Option<u64> = if (c.data_flags & 1i32) != 0i32 {
+                .Some(i)
+            } else {
+                armature.bones[i].parent
+            }
+            let start_next = next
+            let cur = start_next
+            let chain_bones = Vec.new<u64>()
+            while cur is .Some(j) {
+                chain_bones.push(j)
+                if chain_bones.len() == c.chain_length {
+                    break
+                }
+                cur = armature.bones[j].parent
+            }
+            if chain_bones.len() == 0u64 {
+                cj += 1u64
+                continue
+            }
+            let .Some(ik_target) = t else {
+                cj += 1u64
+                continue
+            }
+            let pole = ps_target(c.pole_target, c.pole_subtarget, object, names)?
+            let slot_val = n + chains.len()
+            let bi_chk = 0u64
+            while bi_chk < chain_bones.len() {
+                let j = chain_bones[bi_chk]
+                if solved_by[j] is .Some(_) {
+                    fail ps_err("overlapping IK chains")
+                }
+                bi_chk += 1u64
+            }
+            let bi_set = 0u64
+            while bi_set < chain_bones.len() {
+                solved_by[chain_bones[bi_set]] = .Some(slot_val)
+                bi_set += 1u64
+            }
+            chain_bones.reverse()
+            chains.push(ps_Chain {
+                path: path,
+                bones: chain_bones,
+                target: ik_target,
+                pole: pole,
+                angle: c.pole_angle,
+                head_tail: c.head_tail,
+                influence: c.influence,
+                iterations: c.iterations,
+            })
+            cj += 1u64
+        }
+        ci += 1u64
+    }
+    let count = n + chains.len()
+    let edges = Vec.with_capacity<Vec<u64>>(count)
+    let ei = 0u64
+    while ei < count {
+        edges.push(Vec.new<u64>())
+        ei += 1u64
+    }
+    let incoming = Vec.filled<u64>(count, 0u64)
+    let ai = 0u64
+    while ai < n {
+        let bone = armature.bones[ai]
+        if bone.parent is .Some(p) {
+            let from = if solved_by[ai] == solved_by[p] {
+                p
+            } else {
+                match solved_by[p] {
+                    .Some(v) => v
+                    .None => p
+                }
+            }
+            ps_edge(mut edges, mut incoming, from, ai)
+        }
+        let opi = 0u64
+        while opi < ops[ai].len() {
+            let op = ops[ai][opi]
+            if op.target is .Some(ot) {
+                if ot is .Bone(j) {
+                    let from = if solved_by[ai] == solved_by[j] {
+                        j
+                    } else {
+                        match solved_by[j] {
+                            .Some(v) => v
+                            .None => j
+                        }
+                    }
+                    ps_edge(mut edges, mut incoming, from, ai)
+                }
+            }
+            opi += 1u64
+        }
+        ai += 1u64
+    }
+    let chi = 0u64
+    while chi < chains.len() {
+        let chain = chains[chi]
+        if chain.bones.len() == 0u64 {
+            fail ps_err("missing IK tip")
+        }
+        let tip = chain.bones[chain.bones.len() - 1u64]
+        ps_edge(mut edges, mut incoming, tip, n + chi)
+        if chain.target is .Bone(j) {
+            let from = match solved_by[j] {
+                .Some(v) => v
+                .None => j
+            }
+            ps_edge(mut edges, mut incoming, from, n + chi)
+        }
+        if chain.pole is .Some(pole_t) {
+            if pole_t is .Bone(j) {
+                let from = match solved_by[j] {
+                    .Some(v) => v
+                    .None => j
+                }
+                ps_edge(mut edges, mut incoming, from, n + chi)
+            }
+        }
+        chi += 1u64
+    }
+    let ready = Vec.new<u64>()
+    let ri = 0u64
+    while ri < count {
+        if incoming[ri] == 0u64 {
+            ready.push(ri)
+        }
+        ri += 1u64
+    }
+    let schedule = Vec.with_capacity<u64>(count)
+    let head = 0u64
+    while head < ready.len() {
+        let idx = ready[head]
+        head += 1u64
+        schedule.push(idx)
+        let edi = 0u64
+        while edi < edges[idx].len() {
+            let j = edges[idx][edi]
+            incoming[j] -= 1u64
+            if incoming[j] == 0u64 {
+                ready.push(j)
+            }
+            edi += 1u64
+        }
+    }
+    let racy = Vec.new<(u64, u64)>()
+    let settled: Option<Vec<bool>> = .Some(Vec.new<bool>())
+    let cyclic = schedule.len() != count
+    let has_extra = false
+    let hoi = 0u64
+    while hoi < ops.len() {
+        let hoj = 0u64
+        while hoj < ops[hoi].len() {
+            if ops[hoi][hoj].extra is .Some(_) {
+                has_extra = true
+            }
+            hoj += 1u64
+        }
+        hoi += 1u64
+    }
+    if cyclic || has_extra {
+        let saved_opt = saved.clone()
+        let schedule_res: Result<ba_anim.pose_order.Order, ba_anim.AnimError> = if saved_opt is .Some(sv) {
+            try ba_anim.pose_order.schedule(armature, pose, names, sv)
+        } else {
+            .Err(ps_err(ps_CYCLIC))
+        }
+        match schedule_res {
+            .Ok(order) => {
+                if cyclic {
+                    schedule = order.steps.clone()
+                    racy = order.racy.clone()
+                }
+                settled = .Some(order.settled.clone())
+            }
+            .Err(error) => {
+                if cyclic {
+                    fail ps_err(error.message)
+                }
+                settled = .None
+            }
+        }
+    }
+    let has_saved = saved is .Some(_)
+    let saved_matrices = Vec.filled<math.Mat4>(n, math.Mat4.IDENTITY)
+    let saved_clone = saved.clone()
+    if saved_clone is .Some(sv) {
+        let si = 0u64
+        while si < pose.channels.len() && si < sv.matrices.len() {
+            let ch = pose.channels[si]
+            if names.lookup(ch.name) is .Some(idx) {
+                saved_matrices[idx] = sv.matrices[si]
+            }
+            si += 1u64
+        }
+    }
+    return PosePlan {
+        armature: armature.clone(),
+        names: names,
+        local: local,
+        ops: ops,
+        chains: chains,
+        schedule: schedule,
+        saved: saved_matrices,
+        racy: racy,
+        cyclic: cyclic,
+        settled: settled,
+        actions: actions,
+        has_saved: has_saved,
+        saved_only: false,
+    }
+}
+
+/// Plan whose pose is the pose saved in the file. Constraint data is not
+/// needed: Blender keeps those matrices for the channels it cannot
+/// re-evaluate before their writer runs, and at the frame the file was
+/// saved they are the pose itself.
+pub fn PosePlan.from_saved(
+    armature: ba_anim.blend.Armature,
+    pose: ba_anim.blend.Pose,
+    saved: ba_anim.pose_order.Saved,
+) -> PosePlan fails { ba_anim.AnimError } {
+    let n = armature.bones.len()
+    let names = Map.new<str, u64>()
+    let bi = 0u64
+    while bi < n {
+        let bone = armature.bones[bi]
+        if bone.parent is .Some(p) {
+            if !(p < bi) {
+                fail ps_err("invalid bone parent")
+            }
+        }
+        if names.contains(bone.name) {
+            fail ps_err("duplicate bone")
+        }
+        names.insert(bone.name.clone(), bi)
+        let _ = ps_inverse(ba_anim.m4_from_cols_2d(bone.rest))?
+        if !(std.f32.is_finite(bone.length) && bone.length >= 0.0f32) {
+            fail ps_err("invalid bone length")
+        }
+        bi += 1u64
+    }
+    if pose.channels.len() != saved.matrices.len() {
+        fail ps_err("pose channel list mismatch")
+    }
+    let local = Vec.with_capacity<ba_anim.armature.Transform>(n)
+    let matrices = Vec.with_capacity<math.Mat4>(n)
+    let mi = 0u64
+    while mi < n {
+        local.push(ba_anim.armature.Transform.default())
+        matrices.push(math.Mat4.IDENTITY)
+        mi += 1u64
+    }
+    let seen = Vec.filled<bool>(n, false)
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        let channel = pose.channels[ci]
+        let .Some(i) = names.lookup(channel.name) else {
+            fail ps_err("missing bone")
+        }
+        if seen[i] {
+            fail ps_err("duplicate pose channel")
+        }
+        seen[i] = true
+        local[i] = ba_anim.armature.Transform.from_channel(channel)
+        let m = saved.matrices[ci]
+        if !math.Mat4.is_finite(m) {
+            fail ps_err("non-finite saved pose channel")
+        }
+        matrices[i] = m
+        ci += 1u64
+    }
+    let ops = Vec.with_capacity<Vec<ps_Operation>>(n)
+    let oi = 0u64
+    while oi < n {
+        ops.push(Vec.new<ps_Operation>())
+        oi += 1u64
+    }
+    return PosePlan {
+        armature: armature.clone(),
+        names: names,
+        local: local,
+        ops: ops,
+        chains: Vec.new<ps_Chain>(),
+        schedule: Vec.new<u64>(),
+        saved: matrices,
+        racy: Vec.new<(u64, u64)>(),
+        cyclic: false,
+        settled: .None,
+        actions: Vec.new<ba_anim.blend.Action>(),
+        has_saved: true,
+        saved_only: true,
+    }
+}
+
+pub fn PosePlan.saved_only(plan: PosePlan) -> bool {
+    return plan.saved_only
+}
+
+pub fn PosePlan.saved_matrices(plan: PosePlan) -> Option<Vec<math.Mat4>> {
+    if plan.has_saved {
+        return .Some(plan.saved.clone())
+    }
+    return .None
+}
+
+pub fn PosePlan.armature(plan: PosePlan) -> view ba_anim.blend.Armature from { plan } {
+    return plan.armature
+}
+
+pub fn PosePlan.names(plan: PosePlan) -> view Map<str, u64> from { plan } {
+    return plan.names
+}
+
+pub fn PosePlan.unconstrained(plan: PosePlan, bone: u64) -> bool {
+    if plan.ops[bone].len() != 0u64 {
+        return false
+    }
+    let ci = 0u64
+    while ci < plan.chains.len() {
+        let chain = plan.chains[ci]
+        let bi = 0u64
+        while bi < chain.bones.len() {
+            if chain.bones[bi] == bone {
+                return false
+            }
+            bi += 1u64
+        }
+        ci += 1u64
+    }
+    return true
+}
+
+pub fn PosePlan.channels(plan: PosePlan) -> [ba_anim.armature.Transform] from { plan } {
+    return plan.local
+}
+
+/// Matrix that maps a constraint-space value back to pose space.
+priv fn ps_basis(
+    plan: PosePlan,
+    i: u64,
+    space: i32,
+    world_inv: math.Mat4,
+) -> math.Mat4 fails { ba_anim.AnimError } {
+    let bone = plan.armature.bones[i]
+    if space == 0i32 {
+        return world_inv
+    }
+    if space == 2i32 {
+        return math.Mat4.IDENTITY
+    }
+    if space == 3i32 {
+        return ba_anim.m4_from_cols_2d(bone.rest)
+    }
+    fail ps_err("unsupported constraint space ${space}")
+}
+
+priv fn ps_to_space(
+    plan: PosePlan,
+    i: u64,
+    space: i32,
+    m: math.Mat4,
+    pose: [math.Mat4],
+    world_inv: math.Mat4,
+) -> math.Mat4 fails { ba_anim.AnimError } {
+    if space == 1i32 {
+        return ba_anim.armature.convert_local(plan.armature, i, pose, m, true)?
+    }
+    return math.Mat4.mul(ps_inverse(ps_basis(plan, i, space, world_inv)?)?, m)
+}
+
+priv fn ps_object(
+    objects: Map<u64, ObjectSpace>,
+    id: u64,
+) -> ObjectSpace fails { ba_anim.AnimError } {
+    let .Some(o) = objects.lookup(id) else {
+        fail ps_err("missing constraint target object")
+    }
+    return o
+}
+
+priv fn ps_point(
+    target: ps_Target,
+    head_tail: f32,
+    pose: [math.Mat4],
+    bones: [ba_anim.blend.Bone],
+    world_inv: math.Mat4,
+    objects: Map<u64, ObjectSpace>,
+) -> math.Vec3 fails { ba_anim.AnimError } {
+    let m = match target {
+        .Bone(j) => {
+            let t = pose[j]
+            let offset = math.Vec4.scale(t.y_axis, bones[j].length * head_tail)
+            let out = t
+            out.w_axis = math.Vec4.add(t.w_axis, offset)
+            out
+        }
+        .Object(id) => math.Mat4.mul(world_inv, ps_object(objects, id)?.world)
+    }
+    return math.Vec4.truncate(m.w_axis)
+}
+
+/// Evaluate in armature space. `objects` contains evaluated object targets,
+/// including the armature itself when targeted without a bone name.
+pub fn PosePlan.evaluate(
+    plan: PosePlan,
+    local: [ba_anim.armature.Transform],
+    world: math.Mat4,
+    objects: Map<u64, ObjectSpace>,
+    values: ba_anim.action.Values,
+) -> Vec<math.Mat4> fails { ba_anim.AnimError } {
+    let bones = plan.armature.bones
+    if local.len() != bones.len() {
+        fail ps_err("pose channel count")
+    }
+    let world_inv = ps_inverse(world)?
+    let pose = plan.saved.clone()
+    let ported = plan.cyclic
+    if !ported {
+        let pi = 0u64
+        while pi < plan.ops.len() {
+            let pj = 0u64
+            while pj < plan.ops[pi].len() {
+                let op = plan.ops[pi][pj]
+                if op.extra is .Some(_) {
+                    let influence = match values.get(op.path, 0i32) {
+                        .Some(v) => v
+                        .None => op.constraint.influence
+                    }
+                    if influence > 0.0f32 {
+                        ported = true
+                    }
+                }
+                pj += 1u64
+            }
+            pi += 1u64
+        }
+    }
+    let settled_bones = Vec.new<bool>()
+    if ported {
+        match plan.settled.clone() {
+            .Some(sb) => settled_bones = sb
+            .None => fail ps_err(ps_RELATIONS)
+        }
+    }
+    let si = 0u64
+    while si < plan.schedule.len() {
+        let i = plan.schedule[si]
+        si += 1u64
+        if i >= bones.len() {
+            let chain = plan.chains[i - bones.len()]
+            let influence_raw = match values.get(chain.path, 0i32) {
+                .Some(v) => v
+                .None => chain.influence
+            }
+            let influence = ba_anim.safe_clamp_f32(influence_raw, 0.0f32, 1.0f32)
+            if influence == 0.0f32 {
+                continue
+            }
+            if ported {
+                fail ps_err(ps_CHAIN)
+            }
+            let pole: Option<(math.Vec3, f32)> = .None
+            if chain.pole is .Some(pt) {
+                pole = .Some((ps_point(pt, 0.0f32, pose, bones, world_inv, objects)?, chain.angle))
+            }
+            let target = ps_point(chain.target, chain.head_tail, pose, bones, world_inv, objects)?
+            let mats = Vec.with_capacity<math.Mat4>(chain.bones.len())
+            let original = Vec.with_capacity<math.Mat4>(chain.bones.len())
+            let lengths = Vec.with_capacity<f32>(chain.bones.len())
+            let ci = 0u64
+            while ci < chain.bones.len() {
+                let j = chain.bones[ci]
+                let pm = pose[j]
+                mats.push(pm)
+                original.push(pm)
+                lengths.push(bones[j].length * math.Vec4.length(pm.y_axis))
+                ci += 1u64
+            }
+            let disconnected = false
+            let di = 0u64
+            while di + 1u64 < mats.len() {
+                let pair0 = mats[di]
+                let pair1 = mats[di + 1u64]
+                let length = lengths[di]
+                let tail = math.Vec3.add(
+                    math.Vec4.truncate(pair0.w_axis),
+                    math.Vec3.scale(
+                        math.Vec3.normalize_or_zero(math.Vec4.truncate(pair0.y_axis)),
+                        length,
+                    ),
+                )
+                if math.Vec3.distance(tail, math.Vec4.truncate(pair1.w_axis)) > 1e-5f32 {
+                    disconnected = true
+                    break
+                }
+                di += 1u64
+            }
+            if pole is .None && influence < 1.0f32 {
+                let tip = mats.len() - 1u64
+                let end = math.Vec3.add(
+                    math.Vec4.truncate(mats[tip].w_axis),
+                    math.Vec3.scale(
+                        math.Vec3.normalize_or_zero(math.Vec4.truncate(mats[tip].y_axis)),
+                        lengths[tip],
+                    ),
+                )
+                target = math.Vec3.lerp(end, target, influence)
+            }
+            let planar_ok = false
+            if !disconnected {
+                planar_ok = ba_anim.planar.solve(mut mats, lengths, target, pole, chain.iterations)
+            }
+            if disconnected || !planar_ok {
+                ba_anim.ik.solve_saved(mut mats, lengths, target, pole, chain.iterations)?
+            }
+            let ki = 0u64
+            while ki < chain.bones.len() {
+                let j = chain.bones[ki]
+                if influence == 1.0f32 || pole is .None {
+                    pose[j] = mats[ki]
+                } else {
+                    let base: math.Mat4 = if ki == 0u64 {
+                        original[ki]
+                    } else {
+                        math.Mat4.mul(ps_inverse(original[ki - 1u64])?, original[ki])
+                    }
+                    let solved: math.Mat4 = if ki == 0u64 {
+                        mats[ki]
+                    } else {
+                        math.Mat4.mul(ps_inverse(mats[ki - 1u64])?, mats[ki])
+                    }
+                    let parent: math.Mat4 = if ki == 0u64 {
+                        math.Mat4.IDENTITY
+                    } else {
+                        pose[chain.bones[ki - 1u64]]
+                    }
+                    let delta = math.Mat4.mul(ps_inverse(base)?, solved)
+                    delta.w_axis = math.Vec4.W
+                    let blended = ba_anim.constraints.interp_m4_m4m4(
+                        math.Mat4.IDENTITY,
+                        delta,
+                        influence,
+                    )
+                    pose[j] = math.Mat4.mul(math.Mat4.mul(parent, base), blended)
+                }
+                if !math.Mat4.is_finite(pose[j]) {
+                    fail ps_err("invalid IK result")
+                }
+                ki += 1u64
+            }
+            continue
+        }
+        let b = bones[i]
+        let parent_pose: Option<math.Mat4> = .None
+        if b.parent is .Some(p) {
+            parent_pose = .Some(pose[p])
+        }
+        let m = ba_anim.armature.solve_bone(plan.armature, i, local[i], parent_pose)?
+        let cyclic = i < settled_bones.len() && settled_bones[i]
+        if cyclic && !ps_settled(m, plan.saved[i]) {
+            fail ps_err(ps_CYCLIC)
+        }
+        let head = m.w_axis
+        pose[i] = m
+        let opi = 0u64
+        while opi < plan.ops[i].len() {
+            let op = plan.ops[i][opi]
+            let c_base = match values.get(op.path, 0i32) {
+                .Some(value) => ba_anim.blend.Constraint {
+                    influence: ba_anim.safe_clamp_f32(value, 0.0f32, 1.0f32),
+                    ..op.constraint.clone()
+                },
+                .None => op.constraint.clone(),
+            }
+            let c = if c_base.euler_order == 0i32
+                && (c_base.kind == 5i32 || c_base.kind == 8i32)
+                && local[i].rotation_mode >= 1i32
+                && local[i].rotation_mode <= 6i32
+            {
+                ba_anim.blend.Constraint {
+                    euler_order: local[i].rotation_mode,
+                    ..c_base.clone()
+                }
+            } else {
+                c_base
+            }
+            if c.influence == 0.0f32 {
+                opi += 1u64
+                continue
+            }
+            let racy = false
+            let rj = 0u64
+            while rj < plan.racy.len() {
+                let pair = plan.racy[rj]
+                if pair.0 == i && pair.1 == op.slot {
+                    racy = true
+                    break
+                }
+                rj += 1u64
+            }
+            if racy {
+                fail ps_err("cyclic pose constraints")
+            }
+            let target: Option<math.Mat4> = match op.target {
+                .None => .None
+                .Some(t) => match t {
+                    .Object(id) => {
+                        let obj = ps_object(objects, id)?
+                        let chosen = if c.target_space == 0i32 {
+                            obj.world
+                        } else if c.target_space == 1i32 {
+                            obj.local
+                        } else if c.target_space == 2i32 {
+                            obj.world
+                        } else {
+                            fail ps_err("invalid object target space")
+                        }
+                        .Some(chosen)
+                    }
+                    .Bone(j) => {
+                        let t = pose[j]
+                        let offset = math.Vec4.scale(t.y_axis, c.head_tail * bones[j].length)
+                        t.w_axis = math.Vec4.add(t.w_axis, offset)
+                        if c.target_space == 6i32 {
+                            let rest_b = ba_anim.m4_from_cols_2d(bones[i].rest)
+                            let rest_j = ba_anim.m4_from_cols_2d(bones[j].rest)
+                            let diff = math.Mat4.mul(ps_inverse(rest_b)?, rest_j)
+                            diff.w_axis = math.Vec4.W
+                            let sp = ps_to_space(plan, j, 1i32, t, pose, world_inv)?
+                            let right = math.Mat4.mul(math.Mat4.mul(diff, sp), ps_inverse(diff)?)
+                            .Some(right)
+                        } else {
+                            .Some(ps_to_space(plan, j, c.target_space, t, pose, world_inv)?)
+                        }
+                    }
+                }
+            }
+            let owner = ps_to_space(plan, i, c.owner_space, m, pose, world_inv)?
+            let owner_rotation_order = if local[i].rotation_mode >= 1i32
+                && local[i].rotation_mode <= 6i32
+            {
+                local[i].rotation_mode
+            } else {
+                1i32
+            }
+            let solution: math.Mat4 = if op.extra is .Some(extra) {
+                let owner_info = ba_anim.constraints.Owner {
+                    name: b.name.clone(),
+                    rotation_mode: local[i].rotation_mode,
+                    connected: (b.flag & ps_CONNECTED) != 0i32,
+                }
+                let solved = match try ba_anim.constraints.Data.evaluate(
+                    extra,
+                    plan.actions,
+                    owner_info,
+                    owner,
+                    target,
+                ) {
+                    .Ok(v) => v
+                    .Err(e) => fail ps_ctx(e, b.name, c.name),
+                }
+                if c.owner_space == 1i32 {
+                    ba_anim.armature.convert_local(plan.armature, i, pose, solved, false)?
+                } else {
+                    math.Mat4.mul(ps_basis(plan, i, c.owner_space, world_inv)?, solved)
+                }
+            } else if c.kind == ba_anim.blend.CHILD_OF && target is .Some(_) {
+                let child = match try ba_anim.constraints.child_of(c, owner, target, world) {
+                    .Ok(v) => v
+                    .Err(e) => fail ps_ctx(e, b.name, c.name),
+                }
+                math.Mat4.mul(world_inv, child)
+            } else {
+                let solved = match try ba_anim.constraints.evaluate_bone(
+                    c,
+                    owner,
+                    target,
+                    op.transform.clone(),
+                    op.stretch,
+                    owner_rotation_order,
+                ) {
+                    .Ok(v) => v
+                    .Err(e) => fail ps_ctx(e, b.name, c.name),
+                }
+                if c.owner_space == 1i32 {
+                    ba_anim.armature.convert_local(plan.armature, i, pose, solved, false)?
+                } else {
+                    math.Mat4.mul(ps_basis(plan, i, c.owner_space, world_inv)?, solved)
+                }
+            }
+            if c.influence < 1.0f32 {
+                m = math.Mat4.mul(
+                    world_inv,
+                    ba_anim.constraints.interp_m4_m4m4(
+                        math.Mat4.mul(world, m),
+                        math.Mat4.mul(world, solution),
+                        c.influence,
+                    ),
+                )
+            } else {
+                m = solution
+            }
+            opi += 1u64
+        }
+        if (b.flag & ps_CONNECTED) != 0i32 {
+            m.w_axis = head
+        }
+        if !math.Mat4.is_finite(m) {
+            fail ps_err("invalid pose matrix")
+        }
+        if cyclic && !ps_settled(m, plan.saved[i]) {
+            fail ps_err(ps_CYCLIC)
+        }
+        pose[i] = m
+    }
+    let fi = 0u64
+    while fi < settled_bones.len() {
+        if settled_bones[fi] && fi < pose.len() {
+            if !ps_settled(pose[fi], plan.saved[fi]) {
+                fail ps_err(ps_CYCLIC)
+            }
+        }
+        fi += 1u64
+    }
+    return pose
+}

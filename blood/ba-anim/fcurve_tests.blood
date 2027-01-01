@@ -1,0 +1,459 @@
+namespace ba_anim.fcurve
+
+priv fn fct_key(frame: f32, value: f32, interpolation: u8) -> ba_anim.blend.Keyframe {
+    return ba_anim.blend.Keyframe {
+        frame: frame,
+        value: value,
+        co: [frame, value],
+        handle_left: [frame, value],
+        handle_right: [frame, value],
+        interpolation: interpolation,
+        handle_left_type: 0u8,
+        handle_right_type: 0u8,
+        easing: 0u8,
+        back: 0.0f32,
+        amplitude: 0.0f32,
+        period: 0.0f32,
+        sampled: false
+    }
+}
+
+priv fn fct_curve(keys: Vec<ba_anim.blend.Keyframe>) -> ba_anim.blend.FCurve {
+    let c = ba_anim.blend.FCurve.default()
+    c.keyframes = keys.clone()
+    return c
+}
+
+priv fn fct_sample(frame: f32, value: f32) -> ba_anim.blend.Keyframe {
+    let point = fct_key(frame, value, 0u8)
+    point.sampled = true
+    return point
+}
+
+priv fn fct_near(actual: f32, expected: f32, tol: f32) -> bool {
+    return std.f32.abs(actual - expected) <= tol
+}
+
+priv fn fct_close(actual: f32, expected: f32) -> bool {
+    return fct_near(actual, expected, 1.0e-4f32)
+}
+
+priv fn fct_eval_ok(curve: ba_anim.blend.FCurve, frame: f32) -> f32 {
+    let res = try evaluate(curve, frame)
+    match res {
+        .Ok(v) => return v,
+        .Err(_) => {
+            assert false
+            return 0.0f32
+        }
+    }
+}
+
+priv fn fct_eval_fails(curve: ba_anim.blend.FCurve, frame: f32) -> bool {
+    let res = try evaluate(curve, frame)
+    match res {
+        .Ok(_) => return false,
+        .Err(_) => return true,
+    }
+}
+
+priv fn fct_cycles(
+    before_mode: i32,
+    after_mode: i32,
+    before_cycles: i32,
+    after_cycles: i32
+) -> ba_anim.blend.Cycles {
+    let c = ba_anim.blend.Cycles.default()
+    c.before_mode = before_mode
+    c.after_mode = after_mode
+    c.before_cycles = before_cycles
+    c.after_cycles = after_cycles
+    return c
+}
+
+priv fn fct_lin_pair() -> Vec<ba_anim.blend.Keyframe> {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    keys.push(fct_key(0.0f32, 0.0f32, 1u8))
+    keys.push(fct_key(10.0f32, 10.0f32, 1u8))
+    return keys
+}
+
+priv fn fct_eval_ease(ipo: u8, easing: u8, frame: f32) -> f32 {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    let prev = fct_key(0.0f32, 0.0f32, ipo)
+    let next = fct_key(10.0f32, 10.0f32, ipo)
+    prev.easing = easing
+    prev.back = 2.0f32
+    next.easing = easing
+    next.back = 2.0f32
+    keys.push(prev)
+    keys.push(next)
+    return fct_eval_ok(fct_curve(keys), frame)
+}
+
+priv fn fct_crossing_curve(interpolation: u8, easing: u8) -> ba_anim.blend.FCurve {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    keys.push(ba_anim.blend.Keyframe {
+        frame: 1.0f32,
+        value: 0.0f32,
+        co: [1.0f32, 0.0f32],
+        handle_left: [0.0f32, 0.0f32],
+        handle_right: [9.0f32, 0.15f32],
+        interpolation: interpolation,
+        handle_left_type: 0u8,
+        handle_right_type: 0u8,
+        easing: easing,
+        back: 1.7f32,
+        amplitude: 1.3f32,
+        period: 3.4f32,
+        sampled: false
+    })
+    keys.push(ba_anim.blend.Keyframe {
+        frame: 11.0f32,
+        value: 1.0f32,
+        co: [11.0f32, 1.0f32],
+        handle_left: [2.0f32, 0.7f32],
+        handle_right: [0.0f32, 0.0f32],
+        interpolation: 0u8,
+        handle_left_type: 0u8,
+        handle_right_type: 0u8,
+        easing: 0u8,
+        back: 0.0f32,
+        amplitude: 0.0f32,
+        period: 0.0f32,
+        sampled: false
+    })
+    return fct_curve(keys)
+}
+
+priv fn fct_check_crossing(interpolation: u8, easing: u8, v0: f32, v1: f32, v2: f32) {
+    let values: [f32; 3] = [v0, v1, v2]
+    let frames: [f32; 3] = [2.5f32, 6.0f32, 8.5f32]
+    let i = 0u64
+    while i < 3u64 {
+        let value = fct_eval_ok(fct_crossing_curve(interpolation, easing), frames[i])
+        assert fct_near(value, values[i], 2.0e-6f32)
+        i = i + 1u64
+    }
+}
+
+test "fcurve empty curve matches blender zero value" {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    let fcu = fct_curve(keys)
+    assert fct_eval_ok(fcu, 3.0f32) == 0.0f32
+}
+
+test "fcurve linear interpolation and extrapolation" {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    keys.push(fct_key(0.0f32, 0.0f32, 1u8))
+    keys.push(fct_key(10.0f32, 20.0f32, 1u8))
+    let fcu = fct_curve(keys)
+    assert fct_close(fct_eval_ok(fcu, 5.0f32), 10.0f32)
+    assert fct_close(fct_eval_ok(fcu, -4.0f32), 0.0f32)
+    assert fct_close(fct_eval_ok(fcu, 14.0f32), 20.0f32)
+
+    fcu.extend = 1i32
+    assert fct_close(fct_eval_ok(fcu, -5.0f32), -10.0f32)
+    assert fct_close(fct_eval_ok(fcu, 15.0f32), 30.0f32)
+
+    let skeys = Vec.new<ba_anim.blend.Keyframe>()
+    skeys.push(fct_key(5.0f32, 7.0f32, 1u8))
+    let single = fct_curve(skeys)
+    single.extend = 1i32
+    assert fct_close(fct_eval_ok(single, -10.0f32), 7.0f32)
+    assert fct_close(fct_eval_ok(single, 20.0f32), 7.0f32)
+}
+
+test "fcurve bezier extrapolation uses endpoint handles" {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    let left = fct_key(0.0f32, 0.0f32, 2u8)
+    left.handle_left = [-2.0f32, -4.0f32]
+    left.handle_right = [2.0f32, 4.0f32]
+    let right = fct_key(10.0f32, 10.0f32, 2u8)
+    right.handle_left = [8.0f32, 6.0f32]
+    right.handle_right = [12.0f32, 14.0f32]
+    keys.push(left)
+    keys.push(right)
+    let fcu = fct_curve(keys)
+    fcu.extend = 1i32
+    assert fct_close(fct_eval_ok(fcu, -2.0f32), -4.0f32)
+    assert fct_close(fct_eval_ok(fcu, 12.0f32), 14.0f32)
+}
+
+test "fcurve bezier time solving flat handles and clamping" {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    let left = fct_key(0.0f32, 0.0f32, 2u8)
+    left.handle_right = [0.0f32, 10.0f32]
+    let right = fct_key(10.0f32, 10.0f32, 2u8)
+    right.handle_left = [0.0f32, 10.0f32]
+    keys.push(left)
+    keys.push(right)
+    let fcu = fct_curve(keys)
+    assert fct_close(fct_eval_ok(fcu, 1.25f32), 8.75f32)
+
+    let fkeys = Vec.new<ba_anim.blend.Keyframe>()
+    let flat_left = fct_key(0.0f32, 5.0f32, 2u8)
+    flat_left.handle_right = [3.0f32, 5.0f32]
+    let flat_right = fct_key(10.0f32, 5.0f32, 2u8)
+    flat_right.handle_left = [7.0f32, 5.0f32]
+    fkeys.push(flat_left)
+    fkeys.push(flat_right)
+    let flat = fct_curve(fkeys)
+    assert fct_close(fct_eval_ok(flat, 4.5f32), 5.0f32)
+
+    let okeys = Vec.new<ba_anim.blend.Keyframe>()
+    let overlap_left = fct_key(0.0f32, 0.0f32, 2u8)
+    overlap_left.handle_right = [20.0f32, 20.0f32]
+    let overlap_right = fct_key(10.0f32, 10.0f32, 2u8)
+    overlap_right.handle_left = [-10.0f32, -10.0f32]
+    okeys.push(overlap_left)
+    okeys.push(overlap_right)
+    let overlap = fct_curve(okeys)
+    assert fct_close(fct_eval_ok(overlap, 5.0f32), 5.0f32)
+}
+
+test "fcurve sampled points linearly interpolate and clamp" {
+    let ekeys = Vec.new<ba_anim.blend.Keyframe>()
+    ekeys.push(fct_sample(-1.0e20f32, 1.0f32))
+    ekeys.push(fct_sample(1.0f32, 2.0f32))
+    let extreme = fct_curve(ekeys)
+    assert fct_close(fct_eval_ok(extreme, 0.0f32), 2.0f32)
+
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    keys.push(fct_sample(0.0f32, 0.0f32))
+    keys.push(fct_sample(1.0f32, 10.0f32))
+    keys.push(fct_sample(2.0f32, 20.0f32))
+    let fcu = fct_curve(keys)
+    assert fct_close(fct_eval_ok(fcu, -1.0f32), 0.0f32)
+    assert fct_close(fct_eval_ok(fcu, 1.5f32), 15.0f32)
+    assert fct_close(fct_eval_ok(fcu, 5.0f32), 20.0f32)
+}
+
+test "fcurve cycles modifier modes and counts" {
+    let cyclic = fct_curve(fct_lin_pair())
+    cyclic.cycles = .Some(fct_cycles(1i32, 1i32, 0i32, 0i32))
+    assert fct_close(fct_eval_ok(cyclic, 15.0f32), 5.0f32)
+    assert fct_close(fct_eval_ok(cyclic, -3.0f32), 7.0f32)
+
+    let offset = fct_curve(fct_lin_pair())
+    offset.cycles = .Some(fct_cycles(2i32, 2i32, 0i32, 0i32))
+    assert fct_close(fct_eval_ok(offset, 15.0f32), 15.0f32)
+    assert fct_close(fct_eval_ok(offset, -3.0f32), -3.0f32)
+
+    let mirror = fct_curve(fct_lin_pair())
+    mirror.cycles = .Some(fct_cycles(3i32, 3i32, 0i32, 0i32))
+    assert fct_close(fct_eval_ok(mirror, 12.0f32), 8.0f32)
+    assert fct_close(fct_eval_ok(mirror, -3.0f32), 3.0f32)
+    assert fct_close(fct_eval_ok(mirror, -12.0f32), 8.0f32)
+
+    let limited = fct_curve(fct_lin_pair())
+    limited.cycles = .Some(fct_cycles(1i32, 1i32, 1i32, 1i32))
+    assert fct_close(fct_eval_ok(limited, 15.0f32), 5.0f32)
+    assert fct_close(fct_eval_ok(limited, 21.0f32), 10.0f32)
+
+    let skeys = Vec.new<ba_anim.blend.Keyframe>()
+    skeys.push(fct_sample(0.0f32, 0.0f32))
+    skeys.push(fct_sample(1.0f32, 10.0f32))
+    skeys.push(fct_sample(2.0f32, 20.0f32))
+    let sampled = fct_curve(skeys)
+    sampled.cycles = .Some(fct_cycles(0i32, 2i32, 0i32, 0i32))
+    assert fct_close(fct_eval_ok(sampled, 3.5f32), 35.0f32)
+    assert fct_close(fct_eval_ok(sampled, -1.0f32), 0.0f32)
+}
+
+test "fcurve modifier off flag disables cycles" {
+    let fcu = fct_curve(fct_lin_pair())
+    fcu.cycles = .Some(fct_cycles(1i32, 1i32, 0i32, 0i32))
+    assert fct_close(fct_eval_ok(fcu, 15.0f32), 5.0f32)
+    fcu.flag = 64i32
+    assert fct_close(fct_eval_ok(fcu, 15.0f32), 10.0f32)
+}
+
+test "fcurve easing types directions and parameters" {
+    assert fct_close(fct_eval_ease(9u8, 1u8, 5.0f32), 2.5f32)
+    assert fct_close(fct_eval_ease(9u8, 2u8, 5.0f32), 7.5f32)
+    assert fct_close(fct_eval_ease(9u8, 3u8, 5.0f32), 5.0f32)
+    assert fct_close(fct_eval_ease(6u8, 1u8, 5.0f32), 1.25f32)
+    assert fct_close(fct_eval_ease(6u8, 2u8, 5.0f32), 8.75f32)
+    assert fct_close(fct_eval_ease(10u8, 1u8, 5.0f32), 0.625f32)
+    assert fct_close(fct_eval_ease(11u8, 1u8, 5.0f32), 0.3125f32)
+    assert fct_close(fct_eval_ease(9u8, 1u8, 0.0f32), 0.0f32)
+    assert fct_close(fct_eval_ease(9u8, 2u8, 10.0f32), 10.0f32)
+    assert fct_close(
+        fct_eval_ease(12u8, 1u8, 5.0f32),
+        10.0f32 - 10.0f32 * std.f32.cos(std.f32.HALF_PI / 2.0f32)
+    )
+    assert fct_close(
+        fct_eval_ease(12u8, 2u8, 5.0f32),
+        10.0f32 * std.f32.sin(std.f32.HALF_PI / 2.0f32)
+    )
+    assert fct_close(
+        fct_eval_ease(5u8, 1u8, 5.0f32),
+        10.0f32 * (1.0f32 - std.f32.sqrt(1.0f32 - 0.25f32))
+    )
+    let pow_min = 0.0009765625f32
+    let pow_scale = 1.0f32 / (1.0f32 - 0.0009765625f32)
+    assert fct_close(
+        fct_eval_ease(8u8, 1u8, 5.0f32),
+        10.0f32 * (std.f32.pow(2.0f32, -5.0f32) - pow_min) * pow_scale
+    )
+    assert fct_close(
+        fct_eval_ease(8u8, 2u8, 5.0f32),
+        10.0f32 * (1.0f32 - (std.f32.pow(2.0f32, -5.0f32) - pow_min) * pow_scale)
+    )
+    assert fct_close(fct_eval_ease(3u8, 2u8, 5.0f32), 11.25f32)
+
+    let ipos = Vec.new<u8>()
+    ipos.push(3u8)
+    ipos.push(4u8)
+    ipos.push(5u8)
+    ipos.push(6u8)
+    ipos.push(7u8)
+    ipos.push(8u8)
+    ipos.push(9u8)
+    ipos.push(10u8)
+    ipos.push(11u8)
+    ipos.push(12u8)
+    for ipo in ipos {
+        let default_dir = if ipo == 3u8 || ipo == 4u8 || ipo == 7u8 {
+            2u8
+        } else {
+            1u8
+        }
+        assert fct_close(
+            fct_eval_ease(ipo, 0u8, 2.5f32),
+            fct_eval_ease(ipo, default_dir, 2.5f32)
+        )
+        let easings = Vec.new<u8>()
+        easings.push(1u8)
+        easings.push(2u8)
+        easings.push(3u8)
+        for easing in easings {
+            assert std.f32.is_finite(fct_eval_ease(ipo, easing, 2.5f32))
+            assert std.f32.is_finite(fct_eval_ease(ipo, easing, 7.5f32))
+        }
+    }
+
+    let ekeys = Vec.new<ba_anim.blend.Keyframe>()
+    ekeys.push(fct_key(0.0f32, 0.0f32, 7u8))
+    ekeys.push(fct_key(10.0f32, 10.0f32, 7u8))
+    let elastic = fct_curve(ekeys)
+    let i = 0u64
+    while i < 2u64 {
+        elastic.keyframes[i].amplitude = 15.0f32
+        elastic.keyframes[i].period = 7.0f32
+        i = i + 1u64
+    }
+    let frames = Vec.new<f32>()
+    frames.push(0.0f32)
+    frames.push(2.5f32)
+    frames.push(5.0f32)
+    frames.push(7.5f32)
+    frames.push(10.0f32)
+    for frame in frames {
+        assert std.f32.is_finite(fct_eval_ok(elastic, frame))
+    }
+    let easings = Vec.new<u8>()
+    easings.push(1u8)
+    easings.push(2u8)
+    easings.push(3u8)
+    for easing in easings {
+        let j = 0u64
+        while j < 2u64 {
+            elastic.keyframes[j].easing = easing
+            j = j + 1u64
+        }
+        assert std.f32.is_finite(fct_eval_ok(elastic, 4.0f32))
+    }
+}
+
+test "fcurve integer and discrete flags" {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    keys.push(fct_key(0.0f32, 1.0f32, 1u8))
+    keys.push(fct_key(10.0f32, 4.0f32, 1u8))
+    let fcu = fct_curve(keys)
+    fcu.flag = 2048i32
+    assert fct_close(fct_eval_ok(fcu, 5.0f32), 3.0f32)
+
+    let nkeys = Vec.new<ba_anim.blend.Keyframe>()
+    nkeys.push(fct_key(0.0f32, -1.2f32, 1u8))
+    nkeys.push(fct_key(10.0f32, -2.0f32, 1u8))
+    let negative = fct_curve(nkeys)
+    negative.flag = 2048i32
+    assert fct_close(fct_eval_ok(negative, 5.0f32), -2.0f32)
+
+    let dkeys = Vec.new<ba_anim.blend.Keyframe>()
+    dkeys.push(fct_key(0.0f32, 0.0f32, 2u8))
+    dkeys.push(fct_key(10.0f32, 10.0f32, 2u8))
+    let discrete = fct_curve(dkeys)
+    discrete.flag = 4096i32
+    assert fct_close(fct_eval_ok(discrete, 5.0f32), 0.0f32)
+    discrete.extend = 1i32
+    assert fct_close(fct_eval_ok(discrete, 15.0f32), 10.0f32)
+}
+
+test "fcurve rejects invalid inputs" {
+    let fcu = fct_curve(fct_lin_pair())
+    assert fct_eval_fails(fcu, std.f32.NAN)
+
+    let ukeys = Vec.new<ba_anim.blend.Keyframe>()
+    ukeys.push(fct_key(10.0f32, 0.0f32, 1u8))
+    ukeys.push(fct_key(0.0f32, 10.0f32, 1u8))
+    assert fct_eval_fails(fct_curve(ukeys), 5.0f32)
+
+    let bkeys = Vec.new<ba_anim.blend.Keyframe>()
+    let bad = fct_key(0.0f32, 0.0f32, 1u8)
+    bad.value = std.f32.INFINITY
+    bkeys.push(bad)
+    assert fct_eval_fails(fct_curve(bkeys), 0.0f32)
+}
+
+test "fcurve crossing handles and easing blender samples" {
+    fct_check_crossing(0u8, 0u8, 0.0f32, 0.0f32, 0.0f32)
+    fct_check_crossing(1u8, 0u8, 0.15f32, 0.5f32, 0.75f32)
+    fct_check_crossing(2u8, 0u8, 0.03816438f32, 0.5941323f32, 0.8886232f32)
+    fct_check_crossing(3u8, 0u8, 0.5701125f32, 1.0875f32, 1.064062f32)
+    fct_check_crossing(3u8, 1u8, -0.0291375f32, -0.08750001f32, 0.1828125f32)
+    fct_check_crossing(3u8, 2u8, 0.5701125f32, 1.0875f32, 1.064062f32)
+    fct_check_crossing(3u8, 3u8, -0.06816375f32, 0.5f32, 1.099531f32)
+    fct_check_crossing(4u8, 0u8, 0.1701563f32, 0.765625f32, 0.9726563f32)
+    fct_check_crossing(4u8, 1u8, 0.05484372f32, 0.234375f32, 0.5273438f32)
+    fct_check_crossing(4u8, 2u8, 0.1701563f32, 0.765625f32, 0.9726563f32)
+    fct_check_crossing(4u8, 3u8, 0.03468752f32, 0.5f32, 0.8828125f32)
+    fct_check_crossing(5u8, 0u8, 0.01131397f32, 0.1339746f32, 0.3385622f32)
+    fct_check_crossing(6u8, 0u8, 0.003375f32, 0.125f32, 0.421875f32)
+    fct_check_crossing(7u8, 0u8, 1.223588f32, 1.025948f32, 0.9940746f32)
+    fct_check_crossing(7u8, 1u8, -0.002762136f32, -0.0259481f32, -0.1625262f32)
+    fct_check_crossing(7u8, 2u8, 1.223588f32, 1.025948f32, 0.9940746f32)
+    fct_check_crossing(7u8, 3u8, 0.004814617f32, 0.5f32, 1.012974f32)
+    fct_check_crossing(8u8, 0u8, 0.001787319f32, 0.03030303f32, 0.175972f32)
+    fct_check_crossing(9u8, 0u8, 0.0225f32, 0.25f32, 0.5625f32)
+    fct_check_crossing(10u8, 0u8, 0.0005062501f32, 0.0625f32, 0.3164063f32)
+    fct_check_crossing(11u8, 0u8, 0.00007593751f32, 0.03125f32, 0.2373047f32)
+    fct_check_crossing(12u8, 0u8, 0.02763009f32, 0.2928932f32, 0.6173166f32)
+    assert fct_near(fct_eval_ok(fct_crossing_curve(1u8, 0u8), 6.0f32), 0.5f32, 2.0e-6f32)
+}
+
+test "fcurve repeat at huge time uses native remainder" {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    keys.push(fct_key(0.0f32, 0.0f32, 1u8))
+    keys.push(fct_key(3.0f32, 3.0f32, 1u8))
+    let fcu = fct_curve(keys)
+    fcu.cycles = .Some(fct_cycles(0i32, 1i32, 0i32, 0i32))
+    assert fct_near(fct_eval_ok(fcu, 1.0e20f32), 2.0f32, 1.0e-4f32)
+}
+
+test "core remainder asinh and euclid helpers" {
+    assert std.f32.abs(ba_anim.f32_rem(1.0f32, 0.1f32) - 0.099999986f32) < 1.0e-7f32
+    assert std.f64.abs(ba_anim.f64_rem(1.0e20f64, 3.0f64) - 1.0f64) < 1.0e-9f64
+    assert std.f32.is_nan(ba_anim.f32_rem(1.0f32, 0.0f32))
+    assert std.f64.is_nan(ba_anim.f64_rem(std.f64.INFINITY, 1.0f64))
+    let scaled = ba_anim.f64_asinh(1.0e-20f64) * 1.0e20f64
+    assert std.f64.abs(scaled - 1.0f64) < 1.0e-9f64
+    assert ba_anim.f64_asinh(-1.0e-20f64) < 0.0f64
+    assert ba_anim.i32_rem_euclid(std.i32.MIN, -1i32) == 0i32
+    assert ba_anim.i64_rem_euclid(std.i64.MIN, -1i64) == 0i64
+    assert ba_anim.i64_checked_div_euclid(std.i64.MIN, -1i64) is .None
+    assert ba_anim.i64_checked_div_euclid(1i64, 0i64) is .None
+    assert ba_anim.i64_checked_div_euclid(-7i64, 3i64) is .Some(-3i64)
+}
