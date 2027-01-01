@@ -2797,16 +2797,34 @@ priv fn home_swarm_cluster_of(st: BrokerState, peer: Hash32) -> str {
     }
 }
 
+priv fn home_swarm_cached_bytes(st: BrokerState, idx: u64, peer: Hash32) -> u64 {
+    let .Some(cm) = st.runs[idx].cached_manifest else { return 0u64 }
+    let .Some(mi) = broker_meta_idx(st, peer) else { return 0u64 }
+    if st.peer_meta[mi].cached_chunks.len() == 0u64 { return 0u64 }
+    let total: u64 = 0u64
+    for ch in cm.chunks {
+        let hit = false
+        for h0 in st.peer_meta[mi].cached_chunks {
+            if hash32_eq(h0, ch.blake3) { hit = true; break }
+        }
+        if hit { total = total.saturating_add(ch.len.to_u64()) }
+    }
+    total
+}
+
 priv fn home_swarm_pick_origin(st: BrokerState, idx: u64, participants: Vec<Hash32>, fallback: Hash32) -> Hash32 {
     // Match multi-cluster origin gateway order: first non-LAN cluster
-    // lexicographically (else LAN), then lexicographically smallest peer ID.
-    // Prefer a peer already rendering or staging this run over idle peers so a
-    // late joiner pulls the scene from the peer that already staged it.
+    // lexicographically (else LAN), then within the same cluster prefer a peer
+    // that already cached more of this run's chunks, then lexicographically
+    // smallest peer ID. Prefer a peer already rendering or staging this run
+    // over idle peers so a late joiner pulls the scene from the peer that
+    // already staged it.
     let have = false
     let best = fallback
     let best_tier: i32 = 99i32
     let best_is_lan = true
     let best_cluster = ""
+    let best_cached: u64 = 0u64
     let run_id = st.runs[idx].id
     for cand in participants {
         let pi_opt = home_peer_index(st, cand)
@@ -2830,6 +2848,7 @@ priv fn home_swarm_pick_origin(st: BrokerState, idx: u64, participants: Vec<Hash
         }
         let cl = home_swarm_cluster_of(st, cand)
         let is_lan = cl == LAN_CLUSTER
+        let cached = home_swarm_cached_bytes(st, idx, cand)
         let better = if !have {
             true
         } else if tier != best_tier {
@@ -2838,6 +2857,8 @@ priv fn home_swarm_pick_origin(st: BrokerState, idx: u64, participants: Vec<Hash
             !is_lan
         } else if cl != best_cluster {
             cl < best_cluster
+        } else if cached != best_cached {
+            cached > best_cached
         } else {
             hash32_cmp(cand, best) < 0i32
         }
@@ -2847,6 +2868,7 @@ priv fn home_swarm_pick_origin(st: BrokerState, idx: u64, participants: Vec<Hash
             best_tier = tier
             best_is_lan = is_lan
             best_cluster = cl
+            best_cached = cached
         }
     }
     best
@@ -4216,6 +4238,11 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
                 cache_hits_val = if plan.logical_bytes > scene_sent + peer_bytes_val { plan.logical_bytes - scene_sent - peer_bytes_val } else { 0u64 }
                 broker_peer_bytes_report(h, peer, home_sent, peer_bytes_val, cache_hits_val, activity)
                 broker_run_progress_report(h, plan.run, 0u64, 0u64, 0u64, cache_hits_val, plan.sample_bytes, 0u64, 0u64, 0u64)
+                let prep_hashes = Vec.with_capacity<Hash32>(plan.manifest.chunks.len())
+                for pch in plan.manifest.chunks {
+                    prep_hashes.push(pch.blake3)
+                }
+                broker_peer_chunks_add(h, peer, prep_hashes)
                 prepared = true
                 break
             }
