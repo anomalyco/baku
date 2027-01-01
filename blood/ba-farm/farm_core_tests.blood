@@ -1035,12 +1035,14 @@ test "cas_store shared volume, symlink root refusal, leftover tmp sweep and pin/
         assert !cas_has(h5, cq.hash)?
         let st5 = cas_stats(h5)?
         assert st5.chunks == 2u64 && st5.used_bytes == 3145728u64
+        assert st5.evictions == 1u64
         cas_unpin(h5, "keep", cp.hash)?
         let freed = cas_gc(h5, 1048576u64)?
         assert freed > 0u64
         assert !cas_has(h5, cp.hash)?
         assert !cas_has(h5, cr.hash)?
         assert cas_stats(h5)?.chunks == 0u64
+        assert cas_stats(h5)?.evictions == 3u64
     }
 }
 
@@ -2752,6 +2754,11 @@ test "benign supersession renew status is distinct from stale" {
         assert sched_commit(mut st, h, l5.attempt, 4u32, ftest_seed32(0x63u8), 1000u32, 2800u64)?
         assert sched_renew_status(mut st, s, hedge, .Some(4u32), 2900u64, false) == sched_RENEW_BENIGN
         assert sched_renew_status(mut st, s, hedge, .Some(4u32), 2900u64, true) == sched_RENEW_BENIGN
+        // Idle pruning drops benign records only once the peer has no live or hedge attempt.
+        assert !sched_peer_has_active(st, s.peer)
+        assert sched_prune_peer_benign(mut st, s.peer)
+        assert !sched_is_benign_superseded(st, hedge, 4u32)
+        assert sched_renew_status(mut st, s, hedge, .Some(4u32), 2900u64, false) == sched_RENEW_STALE
         let unknown = ftest_id16(0x64u8)
         assert sched_renew_status(mut st, s, unknown, .Some(4u32), 2900u64, false) == sched_RENEW_STALE
         // Hedge renew works for a live hedge before any winner commits.
@@ -3121,6 +3128,33 @@ test "broker seed retire removes outbox and readiness on explicit and dead paths
         }
         let gb = std.bytes.of_str("grant-bytes")
         let cb = std.bytes.of_str("chunk-list")
+        // A connected seeder that becomes unavailable or reconnecting abandons unsent requests immediately.
+        let down_seed = ftest_id16(0xA7u8)
+        broker_seed_queue_push(h, alive, down_seed, gb.view_of().to_vec(), cb.view_of().to_vec())
+        assert broker_seed_wait_state(h, alive, down_seed) == 0i32
+        h.with_mutex { mut st =>
+            match broker_peer_idx(st, alive) {
+                .Some(pi) => { st.peers[pi].state = .Unavailable },
+                .None => {},
+            }
+        }
+        assert broker_seed_wait_state(h, alive, down_seed) == -1i32
+        assert broker_seed_queue_take(h, alive).len() == 0u64
+        broker_seed_queue_push(h, alive, down_seed, gb.view_of().to_vec(), cb.view_of().to_vec())
+        h.with_mutex { mut st =>
+            match broker_peer_idx(st, alive) {
+                .Some(pi) => { st.peers[pi].state = .Reconnecting },
+                .None => {},
+            }
+        }
+        assert broker_seed_wait_state(h, alive, down_seed) == -1i32
+        assert broker_seed_queue_take(h, alive).len() == 0u64
+        h.with_mutex { mut st =>
+            match broker_peer_idx(st, alive) {
+                .Some(pi) => { st.peers[pi].state = .Idle },
+                .None => {},
+            }
+        }
         // Explicit retire removes both the queued outbox payload and readiness record.
         let seed1 = ftest_id16(0xA5u8)
         broker_seed_queue_push(h, alive, seed1, gb.view_of().to_vec(), cb.view_of().to_vec())
@@ -3405,6 +3439,12 @@ test "finalized pruning retains benign superseded commit and flush records until
         assert broker_retired_benign_has(h, owner, commit_run, commit_attempt, 1u32)
         assert broker_retired_benign_has(h, owner, flush_run, flush_attempt, 1u32)
         assert broker_retired_benign_has(h, owner, fence_run, fence_attempt, 1u32)
+        // Renewal and supersession checks classify pruned benign attempts correctly.
+        let prune_now = fos_now_ms()
+        assert home_renew_owner_attempt(h, commit_run, owner, commit_attempt, .Some(1u32), prune_now, false)? == home_RENEW_BENIGN
+        assert home_renew_owner_attempt(h, commit_run, owner, commit_attempt, .None, prune_now, false)? == home_RENEW_BENIGN
+        assert home_renew_owner_attempt(h, commit_run, owner, commit_attempt, .Some(9u32), prune_now, false)? == home_RENEW_STALE
+        assert home_is_superseded(h, commit_run, owner, commit_attempt, 1u32)
         let stale_before = h.with_mutex { st => st.stale_rejections }
         let lose = broker_commit(h, commit_run, owner, commit_attempt, 1u32, 2i32, rgba.view_of(), fos_now_ms())?
         assert lose.superseded
@@ -3418,8 +3458,29 @@ test "finalized pruning retains benign superseded commit and flush records until
         assert hash32_eq(flush_commit.sha256, ZERO_HASH32)
         assert h.with_mutex { st => st.stale_rejections } == stale_before
         assert !broker_retired_benign_has(h, owner, flush_run, flush_attempt, 1u32)
+        // Non-empty outbox retains retired benign records across an idle READY.
+        h.with_mutex { mut st =>
+            match broker_meta_idx(st, worker_id) {
+                .Some(mi) => { st.peer_meta[mi].outbox_frames = 1u32 },
+                .None => {},
+            }
+        }
+        broker_benign_clear_peer_idle(h, worker_id)
+        assert broker_retired_benign_has(h, owner, fence_run, fence_attempt, 1u32)
+        // Empty outbox clears the peer's retired benign records on idle READY.
+        h.with_mutex { mut st =>
+            match broker_meta_idx(st, worker_id) {
+                .Some(mi) => { st.peer_meta[mi].outbox_frames = 0u32 },
+                .None => {},
+            }
+        }
+        broker_benign_clear_peer_idle(h, worker_id)
+        assert !broker_retired_benign_has(h, owner, fence_run, fence_attempt, 1u32)
         // Fencing the owning peer drops retained benign records for that peer.
-        h.with_mutex { mut st => broker_fence_peer(mut st, worker_id, fos_now_ms(), "worker_offline") }
+        h.with_mutex { mut st =>
+            st.benign_retired.push(BrokerRetiredBenign { run_id: fence_run, owner: owner, attempt: fence_attempt, ordinal: 1u32 })
+            broker_fence_peer(mut st, worker_id, fos_now_ms(), "worker_offline")
+        }
         assert !broker_retired_benign_has(h, owner, fence_run, fence_attempt, 1u32)
         assert h.with_mutex { st => st.stale_rejections } == stale_before
     }
@@ -3537,8 +3598,9 @@ test "local extension preparation guard suppresses expiry past LEASE_MS and rene
 test "seed fallback follows actual transmission and seeder liveness" {
     provide { std.sys.Host } {
         let now: u64 = 1000000u64
+        // An unsent second request behind a stalled write is abandoned only when the seeder is absent.
         assert !home_seed_wait_fallback(.None, .Some(now - 1000u64), now)
-        assert home_seed_wait_fallback(.None, .Some(now - home_LIVENESS_MS - 1u64), now)
+        assert !home_seed_wait_fallback(.None, .Some(now - home_LIVENESS_MS - 1u64), now)
         assert home_seed_wait_fallback(.None, .None, now)
         assert !home_seed_wait_fallback(.Some(now - 1000u64), .None, now)
         assert !home_seed_wait_fallback(.Some(now - home_LIVENESS_MS + 100u64), .Some(now - 500u64), now)
@@ -3546,4 +3608,125 @@ test "seed fallback follows actual transmission and seeder liveness" {
         assert !home_seed_wait_fallback(.Some(now - home_LIVENESS_MS - 1u64), .Some(now - 500u64), now)
         assert home_seed_wait_fallback(.Some(now - TRANSFER_IDLE_MS - 1u64), .Some(now - 500u64), now)
     }
+}
+
+test "warm origin prefers last prepared peer and invalidates on eviction idle or fence" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b-warm-origin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (h, worker_id, _owner, grant) = ftest_broker_fix(td.path(), 0x61u8, 0x62u8)?
+        defer broker_release(move h)
+        let other_id = ftest_seed32(0x63u8)
+        let other_owner = Owner { peer: other_id, epoch: 1u64 }
+        let prof = ftest_seed32(0x64u8)
+        let abi = ftest_seed32(0x65u8)
+        h.with_mutex { mut st =>
+            st.peers.push(BrokerPeer {
+                id: other_id,
+                owner: other_owner,
+                device: .Cpu,
+                profile: prof,
+                abi: abi,
+                state: .Idle,
+                hostname: "other".clone(),
+                label: "cpu".clone(),
+                last_seen_ms: 1000u64,
+                grace_until_ms: Option.None,
+                target: "linux-x86_64".clone(),
+                has_blood: true,
+                extensions: Vec.new<InstalledExt>(),
+                swarm_addr: Option.None,
+                swarm_metered: true,
+            })
+            match broker_peer_idx(st, worker_id) {
+                .Some(pi) => { st.peers[pi].state = .Idle },
+                .None => {},
+            }
+        }
+        let frames = Vec.new<i32>()
+        frames.push(1i32)
+        let spec = RunSpec {
+            worker: .None,
+            calibration: .Default,
+            session: "warm-origin".clone(),
+            job: .None,
+            recipe: Recipe { product: .Sequence, device: .Cpu, width: 2u32, height: 2u32, percentage: 100u32, samples: 1u32 },
+            frames: frames,
+            chunk_size: 1u32,
+            extensions: ExtSpec.empty(),
+        }
+        let scene = Vec.new<u8>()
+        scene.push_bytes(b"BLENDER-TEST-SCENE-HEADER-BSNOW002-PAYLOAD")
+        let started = broker_start(h, spec, .Some(grant), .None, .None, .None, scene.view_of(), fos_now_ms())?
+        assert started.kind == 1u8
+        let .Some(run_id) = started.run_id else { assert false; return }
+        let run_idx = h.with_mutex { st => broker_run_idx(st, run_id) ?? 0u64 }
+        let manifest_opt: Option<ManManifest> = h.with_mutex { st =>
+            match st.runs[run_idx].cached_manifest {
+                .Some(cm) => .Some(cm.clone()),
+                .None => .None,
+            }
+        }
+        let .Some(manifest) = manifest_opt else { assert false; return }
+        let unique_chunks = swarm_manifest_chunks_unique(manifest.chunks.clone())
+        let unique_bytes: u64 = 0u64
+        for ch in unique_chunks {
+            unique_bytes = unique_bytes.saturating_add(ch.len.to_u64())
+        }
+        let warm_peer = if hash32_cmp(worker_id, other_id) > 0i32 { worker_id } else { other_id }
+        let cold_peer = if hash32_cmp(worker_id, other_id) > 0i32 { other_id } else { worker_id }
+        let participants = Vec.new<Hash32>()
+        participants.push(warm_peer)
+        participants.push(cold_peer)
+        let now_ms = fos_now_ms()
+        // A warm prepared peer wins over a lexicographically smaller cold peer.
+        broker_peer_cache_report(h, warm_peer, unique_bytes + 64u64, unique_bytes + 4096u64, 0u64, now_ms)
+        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes)
+        let picked1 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
+        assert hash32_eq(picked1, warm_peer)
+        // Both warm: lexicographic tie break selects the smaller peer.
+        broker_peer_cache_report(h, cold_peer, unique_bytes + 32u64, unique_bytes + 4096u64, 0u64, now_ms)
+        broker_peer_prepared_set(h, cold_peer, manifest.sha256, manifest.len, unique_bytes)
+        let picked2 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
+        assert hash32_eq(picked2, cold_peer)
+        // Eviction bump with identical used bytes clears the smaller peer's warm match.
+        broker_peer_cache_report(h, cold_peer, unique_bytes + 32u64, unique_bytes + 4096u64, 1u64, now_ms)
+        let picked3 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
+        assert hash32_eq(picked3, warm_peer)
+        // A zero-used report with unchanged eviction count also clears the warm match.
+        broker_peer_cache_report(h, warm_peer, 0u64, unique_bytes + 4096u64, 0u64, now_ms)
+        let picked4 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), warm_peer) }
+        assert hash32_eq(picked4, cold_peer)
+        // Preparing a new scene overwrites last_prepared_sha in O(1).
+        broker_peer_cache_report(h, warm_peer, unique_bytes + 64u64, unique_bytes + 4096u64, 0u64, now_ms)
+        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes)
+        let picked5 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
+        assert hash32_eq(picked5, warm_peer)
+        broker_peer_prepared_set(h, warm_peer, ftest_seed32(0x77u8), manifest.len, unique_bytes)
+        let picked6 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), warm_peer) }
+        assert hash32_eq(picked6, cold_peer)
+        // Fencing clears prepared metadata and drops the peer from origin selection.
+        broker_peer_cache_report(h, warm_peer, unique_bytes + 64u64, unique_bytes + 4096u64, 0u64, now_ms)
+        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes)
+        let picked7 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
+        assert hash32_eq(picked7, warm_peer)
+        h.with_mutex { mut st => broker_fence_peer(mut st, warm_peer, now_ms, "worker_offline") }
+        let cleared = h.with_mutex { st =>
+            match broker_meta_idx(st, warm_peer) {
+                .Some(mi) => st.peer_meta[mi].last_prepared_sha is .None,
+                .None => true,
+            }
+        }
+        assert cleared
+        let picked8 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
+        assert hash32_eq(picked8, cold_peer)
+    }
+}
+
+test "worker cache report tag 34 carries eviction counter" {
+    let msg = WorkerMsg { tag: 34u8, offer: ftest_id16(0x78u8), n1: 100u64, n2: 200u64, n3: 7u64, ..WorkerMsg.empty() }
+    let body = worker_msg_body(msg)
+    let back = worker_msg_decode(34u8, body)?
+    assert id16_eq(back.offer, msg.offer)
+    assert back.n1 == 100u64 && back.n2 == 200u64 && back.n3 == 7u64
 }

@@ -36,6 +36,7 @@ const cas_JOURNAL_BLOCK: u64 = 65536u64
     pub used_bytes: u64,
     pub budget_bytes: u64,
     pub chunks: u64,
+    pub evictions: u64,
 }
 
 @derive(Copy, Eq) pub struct CasEntry {
@@ -67,6 +68,7 @@ pub struct CasState {
     pub net_in_bytes: u64,
     pub net_out_bytes: u64,
     pub cache_hit_bytes: u64,
+    pub evictions: u64,
 }
 
 priv struct CasReplay {
@@ -739,6 +741,7 @@ pub fn CasState.cas_remove(mut st: CasState, hash: Hash32) -> Option<u32> {
             let _ = st.entries.try_remove(i)
             let _ = st.index.try_remove(i)
             st.used_bytes = st.used_bytes.saturating_sub(e.len.to_u64())
+            st.evictions = st.evictions.saturating_add(1u64)
             return .Some(e.len)
         }
         i = i + 1u64
@@ -1153,6 +1156,7 @@ pub fn cas_open(root: str, cfg: CasConfig) -> std.sync.Shared<std.sync.Mutex<Cas
         net_in_bytes: 0u64,
         net_out_bytes: 0u64,
         cache_hit_bytes: 0u64,
+        evictions: 0u64,
     }
     let h = std.sync.Shared.new_mutex(move state)
     let cerr: Option<FarmError> = try { cas_compact(h)?; .None } catch {
@@ -1552,6 +1556,7 @@ pub fn cas_stats(h: view std.sync.Shared<std.sync.Mutex<CasState>>) -> CasStats
         used_bytes: st.used_bytes,
         budget_bytes: st.budget_bytes,
         chunks: st.entries.len(),
+        evictions: st.evictions,
     } }
 }
 

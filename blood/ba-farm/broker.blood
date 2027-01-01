@@ -344,6 +344,10 @@ priv struct BrokerPeerMeta {
     dup_frames_dropped: u64,
     tx_full_count: u64,
     cached_chunks: Vec<Hash32>,
+    last_prepared_sha: Option<Hash32>,
+    last_prepared_len: u64,
+    last_prepared_evictions: u64,
+    meter_evictions: u64,
 }
 
 priv struct BrokerSeedMsg {
@@ -741,6 +745,10 @@ priv fn broker_meta_default(id: Hash32) -> BrokerPeerMeta {
         dup_frames_dropped: 0u64,
         tx_full_count: 0u64,
         cached_chunks: Vec.new<Hash32>(),
+        last_prepared_sha: Option<Hash32>.None,
+        last_prepared_len: 0u64,
+        last_prepared_evictions: 0u64,
+        meter_evictions: 0u64,
     }
 }
 
@@ -794,6 +802,10 @@ priv fn broker_meta_ensure(mut st: BrokerState, id: Hash32) -> u64 {
                 dup_frames_dropped: 0u64,
                 tx_full_count: 0u64,
                 cached_chunks: Vec.new<Hash32>(),
+                last_prepared_sha: Option<Hash32>.None,
+                last_prepared_len: 0u64,
+                last_prepared_evictions: 0u64,
+                meter_evictions: 0u64,
             })
             st.peer_meta.len() - 1u64
         },
@@ -901,6 +913,20 @@ pub fn broker_seed_sent_at(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             i = i + 1u64
         }
         .None
+    }
+}
+
+pub fn broker_peer_touch_seen(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, now_ms: u64) -> () needs {} {
+    h.with_mutex { mut st =>
+        match broker_peer_idx(st, peer) {
+            .Some(pi) => {
+                if now_ms > st.peers[pi].last_seen_ms {
+                    st.peers[pi].last_seen_ms = now_ms
+                }
+            },
+            .None => {},
+        }
     }
 }
 
@@ -3564,6 +3590,58 @@ pub fn broker_local_prep_end(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
     }
 }
 
+pub fn broker_benign_clear_peer_idle(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32) -> () needs {} {
+    h.with_mutex { mut st =>
+        let idle = match broker_meta_idx(st, peer) {
+            .Some(mi) => st.peer_meta[mi].outbox_frames == 0u32,
+            .None => true,
+        }
+        if !idle { return }
+        let changed = false
+        let kept_benign = Vec.new<BrokerRetiredBenign>()
+        let old_benign = std.mem.replace(mut st.benign_retired, Vec.new<BrokerRetiredBenign>())
+        for br in move old_benign {
+            if !hash32_eq(br.owner.peer, peer) {
+                kept_benign.push(br)
+            } else {
+                changed = true
+            }
+        }
+        st.benign_retired = kept_benign
+        let i: u64 = 0u64
+        while i < st.runs.len() {
+            if sched_prune_peer_benign(mut st.runs[i].scheduler, peer) {
+                changed = true
+            }
+            i = i + 1u64
+        }
+        if changed {
+            broker_bump(mut st)
+        }
+    }
+}
+
+pub fn broker_local_prep_abort(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  run_id: Id16, owner: Owner, attempt: Id16) -> () needs {} {
+    h.with_mutex { mut st =>
+        let had = false
+        let kept = Vec.new<(Id16, Owner, Id16)>()
+        let old = std.mem.replace(mut st.local_prep, Vec.new<(Id16, Owner, Id16)>())
+        for e in move old {
+            if id16_eq(e.0, run_id) && e.1 == owner && id16_eq(e.2, attempt) {
+                had = true
+            } else {
+                kept.push(e)
+            }
+        }
+        st.local_prep = kept
+        let Some(ri) = broker_run_idx(st.clone(), run_id) else { return }
+        sched_local_prep_drop(mut st.runs[ri].scheduler, owner, attempt)
+        if had { broker_bump(mut st) }
+    }
+}
+
 pub fn broker_retired_benign_has(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   owner: Owner, run_id: Id16, attempt: Id16, ordinal: u32) -> bool needs {} {
     h.with_mutex { st => broker_retired_benign_idx(st, owner, run_id, attempt, ordinal) is .Some(_) }
@@ -4934,6 +5012,14 @@ priv fn broker_fence_peer(mut st: BrokerState, peer: Hash32, now_ms: u64,
     }
     broker_fail_peer_seeds(mut st, peer)
     broker_local_prep_drop_peer_locked(mut st, peer)
+    match broker_meta_idx(st, peer) {
+        .Some(mi) => {
+            st.peer_meta[mi].last_prepared_sha = Option<Hash32>.None
+            st.peer_meta[mi].last_prepared_len = 0u64
+            st.peer_meta[mi].last_prepared_evictions = 0u64
+        },
+        .None => {},
+    }
     let kept_benign = Vec.new<BrokerRetiredBenign>()
     let old_benign = std.mem.replace(mut st.benign_retired, Vec.new<BrokerRetiredBenign>())
     for br in move old_benign {
@@ -5636,12 +5722,37 @@ pub fn broker_peer_set_health(h: view std.sync.Shared<std.sync.Mutex<BrokerState
 }
 
 pub fn broker_peer_cache_report(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  peer: Hash32, used_bytes: u64, budget_bytes: u64, now_ms: u64) -> () needs {} {
+  peer: Hash32, used_bytes: u64, budget_bytes: u64, evictions: u64, now_ms: u64) -> () needs {} {
     h.with_mutex { mut st =>
         let mi = broker_meta_ensure(mut st, peer)
+        let prev_used = st.peer_meta[mi].meter_used
+        let prev_evictions = st.peer_meta[mi].meter_evictions
+        if evictions != prev_evictions || used_bytes == 0u64 || used_bytes < prev_used {
+            st.peer_meta[mi].last_prepared_sha = Option<Hash32>.None
+            st.peer_meta[mi].last_prepared_len = 0u64
+            st.peer_meta[mi].last_prepared_evictions = 0u64
+        }
         st.peer_meta[mi].meter_used = used_bytes
         st.peer_meta[mi].meter_budget = budget_bytes
+        st.peer_meta[mi].meter_evictions = evictions
         let _ = now_ms
+        broker_bump(mut st)
+    }
+}
+
+pub fn broker_peer_prepared_set(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, sha256: Hash32, logical_len: u64, cached_need: u64) -> () needs {} {
+    h.with_mutex { mut st =>
+        let mi = broker_meta_ensure(mut st, peer)
+        if cached_need == 0u64 || st.peer_meta[mi].meter_used >= cached_need {
+            st.peer_meta[mi].last_prepared_sha = Option<Hash32>.Some(sha256)
+            st.peer_meta[mi].last_prepared_len = logical_len
+            st.peer_meta[mi].last_prepared_evictions = st.peer_meta[mi].meter_evictions
+        } else {
+            st.peer_meta[mi].last_prepared_sha = Option<Hash32>.None
+            st.peer_meta[mi].last_prepared_len = 0u64
+            st.peer_meta[mi].last_prepared_evictions = 0u64
+        }
         broker_bump(mut st)
     }
 }

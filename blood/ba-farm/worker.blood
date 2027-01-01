@@ -597,6 +597,7 @@ pub fn worker_msg_body(m: WorkerMsg) -> Vec<u8> {
             w.put_raw(m.offer.raw)
             w.put_var_u64(m.n1)
             w.put_var_u64(m.n2)
+            w.put_var_u64(m.n3)
         }
         35u8 => {
             w.put_raw(m.run.raw)
@@ -927,6 +928,7 @@ pub fn worker_msg_decode(tag: u8, body: [u8]) -> WorkerMsg fails { FarmError } {
             out.offer = x.id16(body)?
             out.n1 = x.u64v(body)?
             out.n2 = x.u64v(body)?
+            out.n3 = x.u64v(body)?
         }
         35u8 => {
             out.run = x.id16(body)?
@@ -1581,7 +1583,7 @@ pub fn worker_cache_root(cache: view std.sync.Shared<std.sync.Mutex<CasState>>) 
 pub fn worker_send_cache_report(mut link: WorkerLink, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, offer: Id16) -> () needs { FarmOs, FarmTransport } fails { FarmError } {
     if !link.metered { return }
     let st = cas_stats(cache)?
-    let cm = WorkerMsg { tag: 34u8, offer: offer, n1: st.used_bytes, n2: st.budget_bytes, ..WorkerMsg.empty() }
+    let cm = WorkerMsg { tag: 34u8, offer: offer, n1: st.used_bytes, n2: st.budget_bytes, n3: st.evictions, ..WorkerMsg.empty() }
     worker_link_send_msg(mut link, cm)?
 }
 
@@ -1709,7 +1711,10 @@ priv fn worker_accept_stream_keepalive(mut link: WorkerLink, mode: u32,
             },
         }
         match move res {
-            .Ok(.Some(acc)) => return acc,
+            .Ok(.Some(acc)) => {
+                link.last_recv_ms = worker_now_ms()
+                return acc
+            },
             .Ok(.None) => {
                 let now2 = worker_now_ms()
                 if now2.saturating_sub(last_io) > timeout_ms {
@@ -1770,6 +1775,7 @@ priv fn worker_bulk_read_keepalive(mut link: WorkerLink, stream: u64, len: u64,
             .Ok(.Some(n)) => {
                 done = done + n
                 last_io = worker_now_ms()
+                link.last_recv_ms = last_io
             },
             .Ok(.None) => {
                 let now2 = worker_now_ms()
@@ -2228,16 +2234,17 @@ pub fn worker_expect_release(mut link: WorkerLink, w: WorkerState, mut ss: Worke
     loop {
         if stop_is_set(stop) { return }
         if worker_conn_closed(link.conn) { fail farm_err(.Closed, "home connection closed while waiting for release") }
-        let now = worker_now_ms()
-        if now > link.last_recv_ms + 9000u64 { fail farm_err(.Closed, "home connection timed out while waiting for release") }
-        if now >= deadline { fail farm_err(.Timeout, "release deadline exceeded") }
-        if now >= link.last_ping_ms + HEARTBEAT_MS {
+        let pre = worker_now_ms()
+        if pre >= deadline { fail farm_err(.Timeout, "release deadline exceeded") }
+        if pre >= link.last_ping_ms + HEARTBEAT_MS {
             let active = Vec.new<Id16>()
             let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
             if !sent { fail farm_err(.Closed, "home connection closed while waiting for release") }
-            link.last_ping_ms = now
+            link.last_ping_ms = pre
         }
         let r = worker_link_recv(mut link, 250i64)?
+        let now = worker_now_ms()
+        if now > link.last_recv_ms + 9000u64 { fail farm_err(.Closed, "home connection timed out while waiting for release") }
         let .Some(m) = r else {
             if worker_conn_closed(link.conn) { fail farm_err(.Closed, "home connection closed while waiting for release") }
             continue
@@ -2630,7 +2637,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         let node_cluster = if w.cluster_id.len() > 0u64 { w.cluster_id.clone() } else { LAN_CLUSTER.clone() }
         let loc = WorkerMsg { tag: 54u8, s1: node_cluster, ..WorkerMsg.empty() }
         worker_connect_send(mut link, mut w, loc, conn, pairing, ephemeral, peer, stop)?
-        let cache_msg = WorkerMsg { tag: 34u8, offer: ZERO_ID16, n1: 0u64, n2: 0u64, ..WorkerMsg.empty() }
+        let cache_msg = WorkerMsg { tag: 34u8, offer: ZERO_ID16, n1: 0u64, n2: 0u64, n3: 0u64, ..WorkerMsg.empty() }
         worker_connect_send(mut link, mut w, cache_msg, conn, pairing, ephemeral, peer, stop)?
     }
     let ping_sent = try {
@@ -2946,6 +2953,15 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
     let rnd = worker_rand_hex(8u64)?
     let path = std.path.join(w.spool, "scene-${rnd}.blend")
     let fd = worker_fd_open_create(path)?
+    let cleanup_path = path.clone()
+    let stage_fd_open = true
+    let stage_keep = false
+    defer {
+        if !stage_keep {
+            if stage_fd_open { worker_fd_close(fd) }
+            worker_fs_remove(cleanup_path.clone())
+        }
+    }
     worker_fd_truncate(fd, logical)?
     let unique = Vec.new<WorkerUniqueChunk>()
     let cursor: u64 = 0u64
@@ -2969,7 +2985,6 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
         cursor = cursor.saturating_add(ch.len.to_u64())
     }
     if cursor != logical {
-        worker_stage_cleanup(fd, path)
         fail farm_err(.Invalid, "manifest length mismatch")
     }
     ss.staged_run = .Some(run)
@@ -2999,18 +3014,15 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
             continue
         }
         if stop_is_set(stop) {
-            worker_stage_cleanup(fd, path)
             fail farm_err(.Cancelled, "worker stop requested during staging")
         }
         worker_pump_control(mut link, mut w, mut ss, 0i64)?
         worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
         if worker_conn_closed(link.conn) {
-            worker_stage_cleanup(fd, path)
             fail farm_err(.Closed, "home closed during staging")
         }
         let busy = try { launch_pool_busy(pool)? } catch { _ => false }
         if busy {
-            worker_stage_cleanup(fd, path)
             let d = WorkerMsg { tag: 12u8, offer: offer, reason: Reason.code(.LocalPriority), ..WorkerMsg.empty() }
             worker_link_send_msg(mut link, d)?
             return .None
@@ -3074,7 +3086,6 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
             let local = hex_encode_32(trust_id(w.trust).raw)
             let detail = "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker ${local}"
             worker_stage_fail(mut link, offer, detail)?
-            worker_stage_cleanup(fd, path)
             return .None
         }
         let batch_window: u64 = if remote_parent { 1u64 } else { worker_INPUT_WINDOW }
@@ -3090,18 +3101,15 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
             let sch = unique[scan].chunk.clone()
             if scan > ui {
                 if stop_is_set(stop) {
-                    worker_stage_cleanup(fd, path)
                     fail farm_err(.Cancelled, "worker stop requested during staging")
                 }
                 worker_pump_control(mut link, mut w, mut ss, 0i64)?
                 worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
                 if worker_conn_closed(link.conn) {
-                    worker_stage_cleanup(fd, path)
                     fail farm_err(.Closed, "home closed during staging")
                 }
                 let busy_s = try { launch_pool_busy(pool)? } catch { _ => false }
                 if busy_s {
-                    worker_stage_cleanup(fd, path)
                     let d = WorkerMsg { tag: 12u8, offer: offer, reason: Reason.code(.LocalPriority), ..WorkerMsg.empty() }
                     worker_link_send_msg(mut link, d)?
                     return .None
@@ -3152,7 +3160,6 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                     let local = hex_encode_32(trust_id(w.trust).raw)
                     let detail = "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker ${local}"
                     worker_stage_fail(mut link, offer, detail)?
-                    worker_stage_cleanup(fd, path)
                     return .None
                 }
             }
@@ -3168,13 +3175,11 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
             worker_link_send_msg(mut link, need_input)?
             for bi in 0..need_list.len() {
                 if stop_is_set(stop) {
-                    worker_stage_cleanup(fd, path)
                     fail farm_err(.Cancelled, "worker stop requested during staging")
                 }
                 worker_pump_control(mut link, mut w, mut ss, 0i64)?
                 worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
                 if worker_conn_closed(link.conn) {
-                    worker_stage_cleanup(fd, path)
                     fail farm_err(.Closed, "home closed during staging")
                 }
                 let bidx = need_list[bi]
@@ -3182,7 +3187,6 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                 let bui = batch_ui[bi]
                 let got = worker_bulk_recv_expect(mut link, req, run, offer, .None, .None, 1u8, bidx, bch.sha256, .Some(bch.blake3), .Some(bch.len.to_u64()))?
                 if !man_chunk_check(bch.clone(), got.view_of()) {
-                    worker_stage_cleanup(fd, path)
                     fail farm_err(.Corrupt, "received chunk failed digest verification")
                 }
                 cas_put(cache, worker_cas_chunk(bch.clone()), got.view_of())?
@@ -3206,16 +3210,17 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
             ui = ui + 1u64
         }
     }
+    worker_pump_control(mut link, mut w, mut ss, 0i64)?
     worker_fd_fsync(fd)?
     let digest = worker_sha256_file_fd(fd, logical)?
     worker_fd_close(fd)
+    stage_fd_open = false
     if digest != manifest.sha256 {
-        worker_fs_remove(path)
         fail farm_err(.Corrupt, "assembled scene mismatch")
     }
     if link.metered {
         let st = cas_stats(cache)?
-        let cm = WorkerMsg { tag: 34u8, offer: offer, n1: st.used_bytes, n2: st.budget_bytes, ..WorkerMsg.empty() }
+        let cm = WorkerMsg { tag: 34u8, offer: offer, n1: st.used_bytes, n2: st.budget_bytes, n3: st.evictions, ..WorkerMsg.empty() }
         worker_link_send_msg(mut link, cm)?
     }
     if grant is .Some(_) || peer_bytes > 0u64 {
@@ -3229,7 +3234,6 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
     let .Some(stripped) = strip_res else {
         let detail = "worker failed to install offer extensions"
         worker_stage_fail(mut link, offer, detail)?
-        worker_fs_remove(path)
         return .None
     }
     for d in move stripped {
@@ -3252,6 +3256,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
     w.peer_bytes = w.peer_bytes.saturating_add(peer_bytes)
     w.cache_hit_bytes = w.cache_hit_bytes.saturating_add(hits)
     w.refusal_kind = ""
+    stage_keep = true
     .Some(WorkerWork { run: run, offer: offer, scene_path: path, recipe: manifest.recipe, manifest: manifest, home_has_input: home_has_input, ext_dirs: ext_dirs, sim_slice: .None, slice_gen: 0u64 })
 }
 
@@ -3322,6 +3327,15 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
         }
     }
     let fd = worker_fd_open_create(path)?
+    let cleanup_path = path.clone()
+    let stage_fd_open = true
+    let stage_keep = false
+    defer {
+        if !stage_keep {
+            if stage_fd_open { worker_fd_close(fd) }
+            worker_fs_remove(cleanup_path.clone())
+        }
+    }
     worker_fd_truncate(fd, manifest.len)?
     let cursor: u64 = 0u64
     let hits: u64 = 0u64
@@ -3329,13 +3343,11 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
     let home_bytes: u64 = 0u64
     for ci in 0..manifest.chunks.len() {
         if stop_is_set(stop) {
-            worker_stage_cleanup(fd, path)
             fail farm_err(.Cancelled, "worker stopped during scene fetch")
         }
         worker_pump_control(mut link, mut w, mut ss, 0i64)?
         worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
         if worker_conn_closed(link.conn) {
-            worker_stage_cleanup(fd, path)
             fail farm_err(.Closed, "home closed during scene fetch")
         }
         let ch = manifest.chunks[ci].clone()
@@ -3369,7 +3381,6 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
                 worker_fd_pwrite(fd, fbytes2.view_of(), cursor)?
                 peer_bytes = peer_bytes + ch.len.to_u64()
             } else if !home_has_input {
-                worker_stage_cleanup(fd, path)
                 let local = hex_encode_32(trust_id(w.trust).raw)
                 fail farm_err(.NotFound, "remote_seeder_unreachable: remote-seeded chunks are not available from the pinned seeder or shared CAS on worker ${local}")
             } else {
@@ -3380,7 +3391,6 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
             worker_link_send_msg(mut link, need)?
             let got = worker_bulk_recv_expect(mut link, req, run, offer, .None, .None, 1u8, ci.to_u32(), ch.sha256, .Some(ch.blake3), .Some(ch.len.to_u64()))?
             if !man_chunk_check(ch, got.view_of()) {
-                worker_stage_cleanup(fd, path)
                 fail farm_err(.Corrupt, "received chunk failed digest verification")
             }
             cas_put(cache, cc, got.view_of())?
@@ -3393,10 +3403,12 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
     worker_fd_fsync(fd)?
     let digest = worker_sha256_file_fd(fd, manifest.len)?
     worker_fd_close(fd)
+    stage_fd_open = false
     if cursor != manifest.len || digest != manifest.sha256 {
-        worker_fs_remove(path)
         fail farm_err(.Corrupt, "assembled scene mismatch")
     }
+    worker_send_cache_report(mut link, cache, offer)?
+    stage_keep = true
     (home_bytes, peer_bytes, hits)
 }
 
@@ -3563,6 +3575,7 @@ pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: 
     } catch {
         FarmError { message, .. } => {
             worker_cas_unpin_pins(cache, added_pins.clone())
+            let _ = try { worker_send_cache_report(mut link, cache, offer)?; true } catch { FarmError { .. } => false }
             let detail = "extension staging failed: ${message}"
             worker_send_failed(mut link, req_id, Reason.code(.Failed), detail)?
             .None
@@ -3733,12 +3746,14 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
             manifest_descriptor: descriptor.clone(), bundle_blake3: bundle.blake3, bundle_descriptor: bundle_desc.clone(),
         })
         w.peer_bytes = w.peer_bytes.saturating_add(peer_bytes)
+        worker_send_cache_report(mut link, cache, offer)?
         let staged = WorkerMsg { tag: 52u8, req_id: req_id, h1: blake, n1: peer_bytes, ..WorkerMsg.empty() }
         worker_link_send_msg(mut link, staged)?
         .Some(())
     } catch {
         FarmError { message, .. } => {
             worker_cas_unpin_pins(cache, added_pins.clone())
+            let _ = try { worker_send_cache_report(mut link, cache, offer)?; true } catch { FarmError { .. } => false }
             let detail = "extension staging failed: ${message}"
             worker_send_failed(mut link, req_id, Reason.code(.Failed), detail)?
             .None
@@ -3826,16 +3841,15 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
         if stop_is_set(stop) { return 2 }
         if worker_conn_closed(link.conn) { return 1 }
         worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
-        let now = worker_now_ms()
-        if now > link.last_recv_ms + 9000u64 { return 1 }
-        if now >= deadline { fail farm_err(.Timeout, "upload feedback deadline exceeded") }
-        if now >= link.last_ping_ms + HEARTBEAT_MS {
+        let pre = worker_now_ms()
+        if pre >= deadline { fail farm_err(.Timeout, "upload feedback deadline exceeded") }
+        if pre >= link.last_ping_ms + HEARTBEAT_MS {
             let active = Vec.new<Id16>()
             let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
             if !sent { return 1 }
-            link.last_ping_ms = now
+            link.last_ping_ms = pre
         }
-        let left = deadline - now
+        let left = deadline - pre
         let wait: i64 = if left > 250u64 { 250i64 } else { left.to_i64() }
         let r = try { worker_link_recv(mut link, wait)? } catch {
             FarmError { kind, message, where_at, fix } => {
@@ -3845,6 +3859,8 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
                 fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
             }
         }
+        let now = worker_now_ms()
+        if now > link.last_recv_ms + 9000u64 { return 1 }
         let .Some(m) = r else {
             if worker_conn_closed(link.conn) { return 1 }
             continue
@@ -4014,7 +4030,7 @@ pub fn worker_publish_status(mut w: WorkerState, cache: view std.sync.Shared<std
     let st = try {
         cas_stats(cache)?
     } catch {
-        FarmError { .. } => CasStats { used_bytes: 0u64, budget_bytes: 0u64, chunks: 0u64 },
+        FarmError { .. } => CasStats { used_bytes: 0u64, budget_bytes: 0u64, chunks: 0u64, evictions: 0u64 },
     }
     let jw = JsonWriter.new()
     jw.begin_obj()
@@ -4150,7 +4166,10 @@ priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<
                 let _ = try { swarm_session_serve(mut hub, cache, stream, stop, .Some(peer))?; true } catch { _ => false }
                 ss.swarm = .Some(move hub)
             },
-            .None => (),
+            .None => {
+                worker_tp_close_quiet(stream, 7u32)
+                return
+            },
         }
         let wait_deadline = worker_now_ms() + 500u64
         let next_opt: Option<(u64, bool)> = .None
@@ -4183,6 +4202,10 @@ priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<
             }
         }
         if closed || stop_is_set(stop) {
+            match next_opt {
+                .Some(acc) => worker_tp_close_quiet(acc.0, 7u32),
+                .None => {},
+            }
             serving = false
         } else {
             match next_opt {
@@ -4309,6 +4332,18 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
         return 1u8
     }
     worker_accept_poll(ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, runtime_root.clone())
+    let recv_ok = true
+    let msg_opt = try {
+        worker_link_recv(mut link, 0i64)?
+    } catch {
+        FarmError { .. } => {
+            recv_ok = false
+            Option<WorkerMsg>.None
+        },
+    }
+    if !recv_ok {
+        return 2u8
+    }
     let now = worker_now_ms()
     if now > link.last_recv_ms + 9000u64 {
         return 2u8
@@ -4329,18 +4364,6 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
         if !sent {
             return 2u8
         }
-    }
-    let recv_ok = true
-    let msg_opt = try {
-        worker_link_recv(mut link, 0i64)?
-    } catch {
-        FarmError { .. } => {
-            recv_ok = false
-            Option<WorkerMsg>.None
-        },
-    }
-    if !recv_ok {
-        return 2u8
     }
     let .Some(m) = msg_opt else {
         worker_publish_status(mut w, cache, runtime_root, false)
@@ -4426,14 +4449,8 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
         }
         worker_publish_status(mut w, cache, root.clone(), false)
         worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, root.clone())
-        let now = worker_now_ms()
-        if now > link.last_recv_ms + 9000u64 {
-            fail farm_err(.Timeout, "home connection timed out during offer")
-        }
-        if now >= link.last_ping_ms + HEARTBEAT_MS {
-            let active = Vec.new<Id16>()
-            worker_link_send_ping(mut link, active)?
-            link.last_ping_ms = now
+        if w.pending.len() > 0u64 {
+            worker_pump_control(mut link, mut w, mut ss, 0i64)?
         }
         let maybe_msg: Option<WorkerMsg> = .None
         if w.pending.len() > 0u64 {
@@ -4442,6 +4459,15 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             maybe_msg = .Some(pm)
         } else {
             maybe_msg = worker_link_recv(mut link, 250i64)?
+        }
+        let now = worker_now_ms()
+        if now > link.last_recv_ms + 9000u64 {
+            fail farm_err(.Timeout, "home connection timed out during offer")
+        }
+        if now >= link.last_ping_ms + HEARTBEAT_MS {
+            let active = Vec.new<Id16>()
+            worker_link_send_ping(mut link, active)?
+            link.last_ping_ms = now
         }
         if maybe_msg is .None {
             if worker_conn_closed(link.conn) {
@@ -4648,7 +4674,8 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             let table = man_manifest_encode(manifest.clone(), man_manifest_version(manifest.clone()))?
             let table_root = Hash32 { raw: sha256_bytes(table.view_of()) }
             let timing = worker_now_ms().saturating_sub(t0)
-            let stale_link = worker_conn_closed(link.conn) || worker_now_ms() > link.last_recv_ms + 9000u64
+            let pump_ok = try { worker_pump_control(mut link, mut w, mut ss, 0i64)?; true } catch { FarmError { .. } => false }
+            let stale_link = !pump_ok || worker_conn_closed(link.conn) || worker_now_ms() > link.last_recv_ms + 9000u64
             if stale_link {
                 let key = WorkerOutKey { run: work.run, offer: work.offer, attempt: m.attempt, recipe: work.recipe }
                 worker_enqueue_outbox(mut w, key, unit, profile, png.clone(), manifest.clone(), table_root, timing)?
@@ -4718,18 +4745,19 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
         while !done {
             if stop_is_set(stop) { return }
             if worker_conn_closed(link.conn) { fail farm_err(.Closed, "connection closed during outbox flush") }
-            let now = worker_now_ms()
-            if now > link.last_recv_ms + 9000u64 { fail farm_err(.Timeout, "home connection timed out during outbox flush") }
-            if now >= deadline { fail farm_err(.Timeout, "flush feedback deadline exceeded") }
-            if now >= link.last_ping_ms + HEARTBEAT_MS {
+            let pre = worker_now_ms()
+            if pre >= deadline { fail farm_err(.Timeout, "flush feedback deadline exceeded") }
+            if pre >= link.last_ping_ms + HEARTBEAT_MS {
                 let active = Vec.new<Id16>()
                 let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
                 if !sent { fail farm_err(.Closed, "connection closed during outbox flush") }
-                link.last_ping_ms = now
+                link.last_ping_ms = pre
             }
-            let left = deadline - now
+            let left = deadline - pre
             let wait: i64 = if left > 250u64 { 250i64 } else { left.to_i64() }
             let r = worker_link_recv(mut link, wait)?
+            let now = worker_now_ms()
+            if now > link.last_recv_ms + 9000u64 { fail farm_err(.Timeout, "home connection timed out during outbox flush") }
             let .Some(m) = r else {
                 if worker_conn_closed(link.conn) { fail farm_err(.Closed, "connection closed during outbox flush") }
                 continue
@@ -5102,7 +5130,7 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
     let m0 = WorkerMsg.empty()
     if link.metered {
         let st = cas_stats(cache)?
-        let cm = WorkerMsg { tag: 34u8, offer: offer, n1: st.used_bytes, n2: st.budget_bytes, ..WorkerMsg.empty() }
+        let cm = WorkerMsg { tag: 34u8, offer: offer, n1: st.used_bytes, n2: st.budget_bytes, n3: st.evictions, ..WorkerMsg.empty() }
         worker_link_send_msg(mut link, cm)?
     }
     let manifest = man_manifest_from_output_bytes(result_bytes.view_of(), dummy)?
@@ -5718,6 +5746,9 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
             let rm = WorkerMsg { tag: 10u8, lane: 0u8, n1: 1u64, credit: credit, ..WorkerMsg.empty() }
             worker_link_send_msg(mut link, rm)?
             worker_publish_status(mut w, cache, root.clone(), true)
+        }
+        if w.pending.len() > 0u64 {
+            worker_pump_control(mut link, mut w, mut mut2, 0i64)?
         }
         let maybe: Option<WorkerMsg> = .None
         if w.pending.len() > 0u64 {

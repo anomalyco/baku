@@ -1325,7 +1325,7 @@ pub enum WireMessage {
     PeerBytes { offer: Id16, bytes: u64 },
     RevokeSwarm { run: Id16 },
     Seeded { offer: Id16, source: Hash32, index: u32, rtt_us: u32 },
-    Cache { offer: Id16, used: u64, budget: u64 },
+    Cache { offer: Id16, used: u64, budget: u64, evictions: u64 },
     FlushResult {
         run: Id16,
         offer: Id16,
@@ -1906,10 +1906,11 @@ pub fn wire_message_encode(m: WireMessage) -> WireMsg fails { FarmError } {
             bw.put_var_u32(index)
             bw.put_var_u32(rtt_us)
         },
-        .Cache { offer, used, budget } => {
+        .Cache { offer, used, budget, evictions } => {
             bw.put_raw(offer.raw)
             bw.put_var_u64(used)
             bw.put_var_u64(budget)
+            bw.put_var_u64(evictions)
         },
         .FlushResult {
             run,
@@ -2323,6 +2324,7 @@ pub fn wire_decode_message(tag: u8, body: [u8]) -> WireMessage fails { FarmError
             offer: wire_cid16(mut c, body)?,
             used: wire_cvu64(mut c, body)?,
             budget: wire_cvu64(mut c, body)?,
+            evictions: wire_cvu64(mut c, body)?,
         },
         35u8 => WireMessage.FlushResult {
             run: wire_cid16(mut c, body)?,

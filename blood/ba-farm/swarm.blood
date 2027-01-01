@@ -1295,12 +1295,23 @@ priv fn swarm_bind_for_peer(addr: EndpointAddr, relay_only: bool, stun_addr: str
     (filtered, cfg)
 }
 
+priv fn swarm_home_rx_total(conn: u64) -> u64 needs { FarmTransport } {
+    let info_opt: Option<ConnInfo> = try { .Some(worker_conn_info(conn)?) } catch {
+        FarmError { .. } => .None
+    }
+    match info_opt {
+        .Some(info) => info.bytes_rx_direct.saturating_add(info.bytes_rx_relay),
+        .None => 0u64,
+    }
+}
+
 priv fn swarm_tp_read_exact_keepalive(mut link: WorkerLink, stream: u64, mut buf: [u8],
     timeout_ms: i64) -> u64 needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let total = buf.len()
     let done: u64 = 0u64
     let idle_ms: u64 = if timeout_ms > 0i64 { timeout_ms.to_u64() } else { 0u64 }
     let last_io = fos_now_ms()
+    let prev_home_rx = swarm_home_rx_total(link.conn)
     let next_ping = last_io + HEARTBEAT_MS
     while done < total {
         let now = fos_now_ms()
@@ -1331,10 +1342,21 @@ priv fn swarm_tp_read_exact_keepalive(mut link: WorkerLink, stream: u64, mut buf
             },
             .Ok(.Some(n)) => {
                 done = done + n
-                last_io = fos_now_ms()
+                let io_now = fos_now_ms()
+                last_io = io_now
+                let home_rx = swarm_home_rx_total(link.conn)
+                if home_rx > prev_home_rx {
+                    prev_home_rx = home_rx
+                    link.last_recv_ms = io_now
+                }
             },
             .Ok(.None) => {
                 let now2 = fos_now_ms()
+                let home_rx = swarm_home_rx_total(link.conn)
+                if home_rx > prev_home_rx {
+                    prev_home_rx = home_rx
+                    link.last_recv_ms = now2
+                }
                 if now2.saturating_sub(last_io) > idle_ms {
                     fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
                 }
@@ -1362,6 +1384,7 @@ priv fn swarm_tp_read_to_end_keepalive(mut link: WorkerLink, stream: u64, max_le
     let chunk = Vec.filled<u8>(cap, 0u8)
     let idle_ms: u64 = if timeout_ms > 0i64 { timeout_ms.to_u64() } else { 0u64 }
     let last_io = fos_now_ms()
+    let prev_home_rx = swarm_home_rx_total(link.conn)
     let next_ping = last_io + HEARTBEAT_MS
     loop {
         let now = fos_now_ms()
@@ -1393,10 +1416,21 @@ priv fn swarm_tp_read_to_end_keepalive(mut link: WorkerLink, stream: u64, max_le
                     fail farm_err_at(.Invalid, "stream payload exceeds the allowed maximum", "swarm fetch", "Retry with a fresh token.")
                 }
                 out.push_bytes(chunk.view_of()[0..n])
-                last_io = fos_now_ms()
+                let io_now = fos_now_ms()
+                last_io = io_now
+                let home_rx = swarm_home_rx_total(link.conn)
+                if home_rx > prev_home_rx {
+                    prev_home_rx = home_rx
+                    link.last_recv_ms = io_now
+                }
             },
             .Ok(.None) => {
                 let now2 = fos_now_ms()
+                let home_rx = swarm_home_rx_total(link.conn)
+                if home_rx > prev_home_rx {
+                    prev_home_rx = home_rx
+                    link.last_recv_ms = now2
+                }
                 if now2.saturating_sub(last_io) > idle_ms {
                     fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
                 }

@@ -1075,6 +1075,41 @@ pub fn sched_benign_records(s: SchedState) -> Vec<(Id16, u32, Owner)> {
     out
 }
 
+pub fn sched_peer_has_active(s: SchedState, peer: Hash32) -> bool {
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if hash32_eq(s.live[i].owner.peer, peer) && s.live[i].units.len() > 0u64 {
+            return true
+        }
+        i = i + 1u64
+    }
+    let h: u64 = 0u64
+    while h < s.hedges.len() {
+        if hash32_eq(s.hedges[h].owner.peer, peer) {
+            return true
+        }
+        h = h + 1u64
+    }
+    false
+}
+
+pub fn sched_prune_peer_benign(mut s: SchedState, peer: Hash32) -> bool {
+    if sched_peer_has_active(s, peer) { return false }
+    let kept = Vec.new<(Id16, u32, Owner)>()
+    let changed = false
+    for pair in s.benign_superseded {
+        if hash32_eq(pair.2.peer, peer) {
+            changed = true
+        } else {
+            kept.push((pair.0, pair.1, pair.2))
+        }
+    }
+    if changed {
+        s.benign_superseded = kept
+    }
+    changed
+}
+
 pub fn sched_mark_alive(mut s: SchedState, owner: Owner, now_ms: u64) -> () {
     let i: u64 = 0u64
     while i < s.live.len() {
