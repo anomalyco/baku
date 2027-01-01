@@ -35,7 +35,8 @@ int32_t ba_chos_cloud_mock_stats(int64_t h, uint64_t *o, size_t l) { (void)h; (v
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <sys/select.h>
+#include <sys/time.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -48,6 +49,43 @@ static void cm_msleep(uint64_t ms) {
     ts.tv_sec = (time_t)(ms / 1000u);
     ts.tv_nsec = (long)((ms % 1000u) * 1000000ull);
     nanosleep(&ts, NULL);
+}
+
+static void cm_set_cloexec(int fd) {
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFD, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+}
+
+static void cm_set_nonblock(int fd) {
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+}
+
+static int cm_pipe_wake(int fds[2]) {
+    if (pipe(fds) != 0) return -1;
+    cm_set_cloexec(fds[0]);
+    cm_set_cloexec(fds[1]);
+    cm_set_nonblock(fds[0]);
+    cm_set_nonblock(fds[1]);
+    return 0;
+}
+
+static void cm_wake_write(int fd) {
+    if (fd >= 0) {
+        const char b = 1;
+        ssize_t w = write(fd, &b, 1);
+        (void)w;
+    }
+}
+
+static void cm_drain_fd(int fd) {
+    if (fd < 0) return;
+    char buf[64];
+    while (read(fd, buf, sizeof(buf)) > 0) {}
 }
 
 static int cm_slice_ptr(const uint8_t *src, size_t len, char **out) {
@@ -204,20 +242,29 @@ static void *cm_proxy_conn(void *arg) {
         uint64_t bps = t->bps;
         pthread_mutex_unlock(&t->mtx);
         if (stop) break;
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(c->cfd, &rfds);
-        if (!paused) FD_SET(sfd, &rfds);
-        int maxfd = c->cfd > sfd ? c->cfd : sfd;
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = paused ? 20000 : 200000;
-        int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        struct pollfd pfds[2];
+        int cfd_i = -1;
+        int sfd_i = -1;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        pfds[0].fd = c->cfd;
+        cfd_i = 0;
+        if (!paused) {
+            pfds[1].fd = sfd;
+            sfd_i = 1;
+        }
+        int nfds = paused ? 1 : 2;
+        int r = poll(pfds, (nfds_t)nfds, paused ? 20 : 200);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) continue;
         int src = -1, dst = -1;
-        if (FD_ISSET(c->cfd, &rfds)) { src = c->cfd; dst = sfd; }
-        else if (FD_ISSET(sfd, &rfds)) { src = sfd; dst = c->cfd; }
+        if (cfd_i >= 0 && (pfds[cfd_i].revents & (POLLIN | POLLHUP | POLLERR))) {
+            src = c->cfd; dst = sfd;
+        } else if (sfd_i >= 0 && (pfds[sfd_i].revents & (POLLIN | POLLHUP | POLLERR))) {
+            src = sfd; dst = c->cfd;
+        }
         if (src < 0) continue;
         size_t want = (worker && src == sfd && bps > 0u) ? 1024u : sizeof(buf);
         ssize_t n = read(src, buf, want);
@@ -245,22 +292,25 @@ static void *cm_proxy_conn(void *arg) {
 
 static void *cm_proxy_accept(void *arg) {
     TProxy *t = (TProxy *)arg;
+    int lfd = t->lfd;
     while (1) {
         pthread_mutex_lock(&t->mtx);
         int stop = t->stop;
         pthread_mutex_unlock(&t->mtx);
         if (stop) break;
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(t->lfd, &rfds);
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 200000;
-        int r = select(t->lfd + 1, &rfds, NULL, NULL, &tv);
+        struct pollfd pfd;
+        pfd.fd = lfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int r = poll(&pfd, 1, 50);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) continue;
-        int cfd = accept(t->lfd, NULL, NULL);
-        if (cfd >= 0) (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+        if (!(pfd.revents & POLLIN)) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            continue;
+        }
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd >= 0) cm_set_cloexec(cfd);
         if (cfd < 0) { if (errno == EINTR) continue; break; }
         int slot = -1;
         int need_join = 0;
@@ -301,6 +351,7 @@ static void *cm_proxy_accept(void *arg) {
             pthread_mutex_unlock(&t->mtx);
         }
     }
+    close(lfd);
     return NULL;
 }
 
@@ -348,9 +399,7 @@ void ba_chos_tcp_throttle_stop(int64_t h) {
     pthread_mutex_lock(&t->mtx);
     t->stop = 1;
     pthread_mutex_unlock(&t->mtx);
-    shutdown(t->lfd, SHUT_RDWR);
     pthread_join(t->accept_th, NULL);
-    close(t->lfd);
     for (int i = 0; i < 64; i++) {
         pthread_mutex_lock(&t->mtx);
         int joinable = t->conns[i].joinable;
@@ -415,6 +464,16 @@ typedef struct CloudMock {
     int stop;
     pthread_t th;
     pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    int wake_r;
+    int wake_w;
+    int active_cfd;
+    int want_mode;
+    uint32_t want_code;
+    uint64_t mode_seq;
+    uint64_t applied_seq;
+    int mode_rc;
+    int server_done;
     uint64_t requests;
     uint64_t creates;
     uint64_t deletes;
@@ -686,12 +745,48 @@ static void cm_resp_row(CmResp *r, CmLease *l) {
     cm_resp(r, 200, buf);
 }
 
-static int cm_read_req(int fd, char *method, size_t msz, char *path, size_t psz, char *body, size_t bcap, size_t *blen) {
+static int cm_stop_requested(CloudMock *m) {
+    pthread_mutex_lock(&m->mtx);
+    int s = m->stop;
+    pthread_mutex_unlock(&m->mtx);
+    return s;
+}
+
+static int cm_recv_into(CloudMock *m, int fd, char *out, size_t cap) {
+    int waited_ms = 0;
+    while (waited_ms < 2000) {
+        if (cm_stop_requested(m)) return -1;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int r = poll(&pfd, 1, 50);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) {
+            waited_ms += 50;
+            continue;
+        }
+        ssize_t n = recv(fd, out, cap, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        return (int)n;
+    }
+    return -1;
+}
+
+static int cm_read_req(CloudMock *self, int fd, char *method, size_t msz, char *path, size_t psz, char *body, size_t bcap, size_t *blen) {
     if (msz < 16u || psz < 512u) return -1;
     char buf[65536];
     size_t used = 0, hdr_end = 0;
     while (used + 1u < sizeof(buf)) {
-        ssize_t n = recv(fd, buf + used, sizeof(buf) - 1u - used, 0);
+        int n = cm_recv_into(self, fd, buf + used, sizeof(buf) - 1u - used);
         if (n <= 0) return -1;
         used += (size_t)n;
         buf[used] = '\0';
@@ -727,7 +822,7 @@ static int cm_read_req(int fd, char *method, size_t msz, char *path, size_t psz,
     if (have > content_len) have = content_len;
     if (have > 0u) memcpy(body, buf + hdr_end, have);
     while (have < content_len) {
-        ssize_t n = recv(fd, body + have, content_len - have, 0);
+        int n = cm_recv_into(self, fd, body + have, content_len - have);
         if (n <= 0) return -1;
         have += (size_t)n;
     }
@@ -741,7 +836,7 @@ static void cm_handle(CloudMock *self, int fd) {
     size_t blen = 0;
     CmResp r;
     memset(&r, 0, sizeof(r));
-    if (cm_read_req(fd, method, sizeof(method), path, sizeof(path), body, sizeof(body), &blen) != 0) return;
+    if (cm_read_req(self, fd, method, sizeof(method), path, sizeof(path), body, sizeof(body), &blen) != 0) return;
     pthread_mutex_lock(&self->mtx);
     self->requests++;
     int target = -1, is_quote = 0, is_create = 0, is_list = 0, is_status = 0, is_delete = 0;
@@ -895,28 +990,111 @@ static int cm_open_listener(CloudMock *m) {
 
 static void *cm_server_main(void *arg) {
     CloudMock *m = (CloudMock *)arg;
+    int lfd = m->lfd;
     while (1) {
         pthread_mutex_lock(&m->mtx);
         int stop = m->stop;
-        int lfd = m->lfd;
+        int want = m->want_mode;
+        uint64_t req = m->mode_seq;
+        int wake_fd = m->wake_r;
         pthread_mutex_unlock(&m->mtx);
         if (stop) break;
-        if (lfd < 0) { cm_msleep(20u); continue; }
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(lfd, &rfds);
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 50000;
-        int r = select(lfd + 1, &rfds, NULL, NULL, &tv);
-        if (r < 0) { if (errno == EINTR || errno == EBADF || errno == EINVAL) continue; break; }
-        if (r == 0) continue;
-        int cfd = accept(lfd, NULL, NULL);
-        if (cfd < 0) { if (errno == EINTR || errno == EBADF || errno == EINVAL) continue; break; }
-        (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-        cm_handle(m, cfd);
-        close(cfd);
+        int wants_down = (want == 3);
+        if (wants_down && lfd >= 0) {
+            shutdown(lfd, SHUT_RDWR);
+            close(lfd);
+            lfd = -1;
+            pthread_mutex_lock(&m->mtx);
+            m->lfd = -1;
+            m->mode_rc = 0;
+            if (m->applied_seq < req) m->applied_seq = req;
+            pthread_cond_broadcast(&m->cv);
+            pthread_mutex_unlock(&m->mtx);
+            continue;
+        }
+        if (!wants_down && lfd < 0) {
+            int nfd = -1;
+            int aborted = 0;
+            for (int attempt = 0; attempt < 25; attempt++) {
+                if (cm_stop_requested(m)) { aborted = 1; break; }
+                nfd = cm_open_listener(m);
+                if (nfd >= 0) break;
+                cm_msleep(20u);
+            }
+            int rc = (nfd >= 0) ? 0 : -1;
+            lfd = nfd;
+            pthread_mutex_lock(&m->mtx);
+            m->lfd = lfd;
+            m->mode_rc = rc;
+            if (m->applied_seq < req) m->applied_seq = req;
+            pthread_cond_broadcast(&m->cv);
+            int stop_after = m->stop;
+            pthread_mutex_unlock(&m->mtx);
+            if (aborted || stop_after) break;
+            continue;
+        }
+        pthread_mutex_lock(&m->mtx);
+        if (m->applied_seq < req) {
+            m->mode_rc = 0;
+            m->applied_seq = req;
+            pthread_cond_broadcast(&m->cv);
+        }
+        uint64_t next_seq = m->mode_seq;
+        int stop_now = m->stop;
+        pthread_mutex_unlock(&m->mtx);
+        if (stop_now) break;
+        if (next_seq != req) continue;
+        struct pollfd pfds[2];
+        int lfd_idx = -1;
+        int wake_idx = -1;
+        int nfds = 0;
+        if (lfd >= 0) {
+            lfd_idx = nfds;
+            pfds[nfds].fd = lfd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (wake_fd >= 0) {
+            wake_idx = nfds;
+            pfds[nfds].fd = wake_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, 20);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) cm_drain_fd(wake_fd);
+        if (lfd_idx >= 0 && lfd >= 0 && (pfds[lfd_idx].revents & POLLIN)) {
+            int cfd = accept(lfd, NULL, NULL);
+            if (cfd < 0) continue;
+            cm_set_cloexec(cfd);
+            struct timeval rtv;
+            rtv.tv_sec = 0;
+            rtv.tv_usec = 200000;
+            (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+            pthread_mutex_lock(&m->mtx);
+            m->active_cfd = cfd;
+            pthread_mutex_unlock(&m->mtx);
+            cm_handle(m, cfd);
+            pthread_mutex_lock(&m->mtx);
+            if (m->active_cfd == cfd) m->active_cfd = -1;
+            pthread_mutex_unlock(&m->mtx);
+            close(cfd);
+        }
     }
+    if (lfd >= 0) {
+        shutdown(lfd, SHUT_RDWR);
+        close(lfd);
+        lfd = -1;
+    }
+    pthread_mutex_lock(&m->mtx);
+    m->lfd = -1;
+    m->active_cfd = -1;
+    m->server_done = 1;
+    pthread_cond_broadcast(&m->cv);
+    pthread_mutex_unlock(&m->mtx);
     return NULL;
 }
 
@@ -924,20 +1102,17 @@ int32_t ba_chos_cloud_mock_outage(int64_t h, int32_t mode, uint32_t code) {
     if (h <= 0) return -1;
     CloudMock *m = (CloudMock *)(uintptr_t)h;
     pthread_mutex_lock(&m->mtx);
-    int old = m->outage_mode;
+    m->want_mode = (int)mode;
+    m->want_code = code;
     m->outage_mode = (int)mode;
     m->outage_code = code;
-    int rc = 0;
-    if (mode == 3 && old != 3) {
-        if (m->lfd >= 0) { shutdown(m->lfd, SHUT_RDWR); close(m->lfd); m->lfd = -1; }
-    } else if (mode != 3 && old == 3) {
-        for (int attempt = 0; attempt < 25; attempt++) {
-            m->lfd = cm_open_listener(m);
-            if (m->lfd >= 0) break;
-            cm_msleep(20u);
-        }
-        if (m->lfd < 0) rc = -1;
+    m->mode_seq++;
+    uint64_t req = m->mode_seq;
+    cm_wake_write(m->wake_w);
+    while (!m->server_done && m->applied_seq < req) {
+        pthread_cond_wait(&m->cv, &m->mtx);
     }
+    int rc = m->server_done ? -1 : m->mode_rc;
     pthread_mutex_unlock(&m->mtx);
     return rc;
 }
@@ -950,16 +1125,27 @@ int64_t ba_chos_cloud_mock_start(const uint8_t *daemon, size_t daemon_len,
     if (!out_port || !daemon || daemon_len == 0u || !device || device_len == 0u || !root || root_len == 0u) return -1;
     CloudMock *m = (CloudMock *)calloc(1, sizeof(CloudMock));
     if (!m) return -1;
-    pthread_mutex_init(&m->mtx, NULL);
+    m->lfd = -1;
+    m->wake_r = -1;
+    m->wake_w = -1;
+    m->active_cfd = -1;
+    if (pthread_mutex_init(&m->mtx, NULL) != 0) { free(m); return -1; }
+    if (pthread_cond_init(&m->cv, NULL) != 0) { pthread_mutex_destroy(&m->mtx); free(m); return -1; }
     m->daemon = cm_slice_str(daemon, daemon_len);
     m->device = cm_slice_str(device, device_len);
     m->cw = cm_slice_str(cw ? cw : (const uint8_t *)"", cw ? cw_len : 0u);
     m->root = cm_slice_str(root, root_len);
     if (!m->daemon || !m->device || !m->cw || !m->root) goto fail0;
     if (cm_mkdir_p(m->root) != 0) goto fail0;
+    {
+        int wfds[2];
+        if (cm_pipe_wake(wfds) != 0) goto fail0;
+        m->wake_r = wfds[0];
+        m->wake_w = wfds[1];
+    }
     m->lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (m->lfd < 0) goto fail0;
-    (void)fcntl(m->lfd, F_SETFD, FD_CLOEXEC);
+    cm_set_cloexec(m->lfd);
     int one = 1;
     (void)setsockopt(m->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
@@ -967,16 +1153,21 @@ int64_t ba_chos_cloud_mock_start(const uint8_t *daemon, size_t daemon_len,
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(0x7f000001u);
     sa.sin_port = 0;
-    if (bind(m->lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(m->lfd, 64) != 0) { close(m->lfd); goto fail0; }
+    if (bind(m->lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(m->lfd, 64) != 0) goto fail0;
     socklen_t sl = sizeof(sa);
-    if (getsockname(m->lfd, (struct sockaddr *)&sa, &sl) != 0) { close(m->lfd); goto fail0; }
+    if (getsockname(m->lfd, (struct sockaddr *)&sa, &sl) != 0) goto fail0;
     m->port = ntohs(sa.sin_port);
-    if (pthread_create(&m->th, NULL, cm_server_main, m) != 0) { close(m->lfd); goto fail0; }
+    if (pthread_create(&m->th, NULL, cm_server_main, m) != 0) goto fail0;
     *out_port = m->port;
     return (int64_t)(uintptr_t)m;
 fail0:
+    if (m->lfd >= 0) close(m->lfd);
+    if (m->wake_r >= 0) close(m->wake_r);
+    if (m->wake_w >= 0) close(m->wake_w);
     free(m->daemon); free(m->device); free(m->cw); free(m->root);
-    pthread_mutex_destroy(&m->mtx); free(m);
+    pthread_cond_destroy(&m->cv);
+    pthread_mutex_destroy(&m->mtx);
+    free(m);
     return -1;
 }
 
@@ -985,13 +1176,24 @@ void ba_chos_cloud_mock_stop(int64_t h) {
     CloudMock *m = (CloudMock *)(uintptr_t)h;
     pthread_mutex_lock(&m->mtx);
     m->stop = 1;
+    if (m->active_cfd >= 0) shutdown(m->active_cfd, SHUT_RDWR);
+    int wake = m->wake_w;
+    if (wake >= 0) {
+        const char b = 1;
+        ssize_t w = write(wake, &b, 1);
+        (void)w;
+    }
     pthread_mutex_unlock(&m->mtx);
-    if (m->lfd >= 0) { shutdown(m->lfd, SHUT_RDWR); close(m->lfd); m->lfd = -1; }
     pthread_join(m->th, NULL);
     pthread_mutex_lock(&m->mtx);
     for (int i = 0; i < m->lease_count; i++) cm_kill_lease_locked(&m->leases[i]);
     pthread_mutex_unlock(&m->mtx);
+    int wr = m->wake_r;
+    int ww = m->wake_w;
+    if (wr >= 0) close(wr);
+    if (ww >= 0) close(ww);
     free(m->daemon); free(m->device); free(m->cw); free(m->root);
+    pthread_cond_destroy(&m->cv);
     pthread_mutex_destroy(&m->mtx);
     free(m);
 }
@@ -1024,6 +1226,12 @@ int32_t ba_chos_cloud_mock_stats(int64_t h, uint64_t *out, size_t len) {
     out[6] = m->list_calls;
     out[7] = m->status_calls;
     out[8] = m->quote_calls;
+    uint64_t lease1_deleted = 0u;
+    uint64_t lease2_live = 0u;
+    if (m->lease_count >= 1 && m->leases[0].deleted) lease1_deleted = 1u;
+    if (m->lease_count >= 2 && !m->leases[1].deleted && m->leases[1].pid > 0 && !m->leases[1].reaped) lease2_live = 1u;
+    if (len >= 10u) out[9] = lease1_deleted;
+    if (len >= 11u) out[10] = lease2_live;
     pthread_mutex_unlock(&m->mtx);
     return 0;
 }

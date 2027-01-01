@@ -1060,7 +1060,7 @@ pub fn os_cloud_mock_stats(h: i64) -> Vec<u64> needs { ChaosOs } {
     let out = Vec.new<u64>()
     if rc == 0i32 {
         let i: u64 = 0u64
-        while i < 9u64 {
+        while i < 11u64 {
             out.push(buf[i])
             i = i + 1u64
         }

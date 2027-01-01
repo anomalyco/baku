@@ -462,59 +462,40 @@ pub fn i_build_udp_gate(dir: str) -> str needs { ChaosOs, std.sys.Fs } fails { C
 
 pub const RELAY_SNDBUF_TUNER_C: str = r##"#define _GNU_SOURCE
 #include <dlfcn.h>
-#include <errno.h>
-#include <stdarg.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
+typedef int (*listen_fn)(int, int);
 typedef int (*accept_fn)(int, struct sockaddr*, socklen_t*);
 typedef int (*accept4_fn)(int, struct sockaddr*, socklen_t*, int);
-typedef long (*syscall_fn)(long, ...);
+static listen_fn real_listen_ptr;
 static accept_fn real_accept_ptr;
 static accept4_fn real_accept4_ptr;
-static syscall_fn real_syscall_ptr;
 
 static void tune_sndbuf(int fd) {
     int sz = __SNDBUF__;
     if (fd >= 0 && sz > 0) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
 }
 
+int listen(int s, int backlog) {
+    if (!real_listen_ptr) real_listen_ptr = (listen_fn)dlsym(RTLD_NEXT, "listen");
+    int rc = real_listen_ptr(s, backlog);
+    if (rc == 0) tune_sndbuf(s);
+    return rc;
+}
+
 int accept(int s, struct sockaddr *addr, socklen_t *len) {
     if (!real_accept_ptr) real_accept_ptr = (accept_fn)dlsym(RTLD_NEXT, "accept");
     int fd = real_accept_ptr(s, addr, len);
-    tune_sndbuf(fd);
+    if (fd >= 0) tune_sndbuf(fd);
     return fd;
 }
 
 int accept4(int s, struct sockaddr *addr, socklen_t *len, int flags) {
     if (!real_accept4_ptr) real_accept4_ptr = (accept4_fn)dlsym(RTLD_NEXT, "accept4");
     int fd = real_accept4_ptr(s, addr, len, flags);
-    tune_sndbuf(fd);
+    if (fd >= 0) tune_sndbuf(fd);
     return fd;
-}
-
-long syscall(long number, ...) {
-    if (!real_syscall_ptr) real_syscall_ptr = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
-    va_list ap;
-    va_start(ap, number);
-    unsigned long a1 = va_arg(ap, unsigned long);
-    unsigned long a2 = va_arg(ap, unsigned long);
-    unsigned long a3 = va_arg(ap, unsigned long);
-    unsigned long a4 = va_arg(ap, unsigned long);
-    unsigned long a5 = va_arg(ap, unsigned long);
-    unsigned long a6 = va_arg(ap, unsigned long);
-    va_end(ap);
-    long r = real_syscall_ptr(number, a1, a2, a3, a4, a5, a6);
-    int saved = errno;
-#ifdef __NR_accept4
-    if (number == __NR_accept4 && r >= 0) tune_sndbuf((int)r);
-#endif
-#ifdef __NR_accept
-    if (number == __NR_accept && r >= 0) tune_sndbuf((int)r);
-#endif
-    errno = saved;
-    return r;
 }
 "##
 

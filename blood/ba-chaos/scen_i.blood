@@ -165,7 +165,8 @@ pub fn scen_i_relay_upgrade(mut h: Harness) -> std.json.Value needs { ChaosOs, s
 
     // Hold the UDP gate until the live relay-only initiator fires a real
     // NeedIceRestart (advancing ice_restarts and ice_gen while still relayed),
-    // then remove the gate so the restarted ICE generation upgrades to direct.
+    // then start the multi-frame render while still gated and lift the gate
+    // mid-render so the restarted ICE generation upgrades to direct.
     let restart_deadline = now_mono_ms() + 60000u64
     let saw_restart = false
     while !saw_restart {
@@ -183,6 +184,28 @@ pub fn scen_i_relay_upgrade(mut h: Harness) -> std.json.Value needs { ChaosOs, s
         }
         ensure_ok(now_mono_ms() < restart_deadline, "I1 timed out waiting for ICE restart while UDP gated")?
         env.pause(100u64)?
+    }
+    let direct_out = path_join(h.root.clone(), "i1-out")
+    let direct_args = i_render_args(w.clone(), direct_out.clone(), pin_flags.view_of())
+    let bg = env.spawn_render("chaos", direct_args, i_empty_envs())?
+    defer { bg.close() }
+    let inflight_deadline = now_mono_ms() + 30000u64
+    let active_in_flight = false
+    while !active_in_flight {
+        env.check()?
+        ensure_ok(!bg.finished()?, "I1 render finished before gate removal could catch it mid-flight")?
+        let ws_i = i_lane_status(lane)?
+        let wrow_i = i_self_row(ws_i, lane.id.clone())
+        if wrow_i is .Some(wr) {
+            let st_i = j_str_at(wr.clone(), "state") ?? ""
+            let leased_i = i_worker_leased_items(wr)
+            if st_i == "rendering" || leased_i.len() > 0u64 {
+                active_in_flight = true
+                break
+            }
+        }
+        ensure_ok(now_mono_ms() < inflight_deadline, "I1 render never became active in flight before gate removal")?
+        env.pause(30u64)?
     }
     fs_remove_file(gate_file.clone())
 
@@ -212,11 +235,11 @@ pub fn scen_i_relay_upgrade(mut h: Harness) -> std.json.Value needs { ChaosOs, s
     ensure_ok((j_u64_at(final_worker.clone(), "ice_gen") ?? 0u64) > gen_before, "I1 ice_gen did not advance on upgrade")?
     ensure_ok((j_u64_at(final_worker.clone(), "ice_restarts") ?? 0u64) >= 1u64, "I1 ice_restarts did not advance on upgrade")?
     ensure_ok((j_u64_at(final_worker.clone(), "direct_upgrades") ?? 0u64) >= 1u64, "I1 direct_upgrades did not advance on upgrade")?
+    ensure_ok((j_u64_at(final_home.clone(), "ice_gen") ?? 0u64) > gen_before, "I1 Home ice_gen did not advance on upgrade")?
+    ensure_ok((j_u64_at(final_home.clone(), "ice_restarts") ?? 0u64) >= 1u64, "I1 Home ice_restarts did not advance on upgrade")?
+    ensure_ok((j_u64_at(final_home.clone(), "direct_upgrades") ?? 0u64) >= 1u64, "I1 Home direct_upgrades did not advance on upgrade")?
 
-    let direct_out = path_join(h.root.clone(), "i1-out")
-    let direct_args = i_render_args(w.clone(), direct_out.clone(), pin_flags.view_of())
-    let r2 = env.ba_session("chaos", direct_args, i_empty_envs())?
-    ensure_ok(r2.success, "I1 direct render failed: ${swm_redact_diagnostic(r2.stdout, r2.stderr)}")?
+    let receipt = bg.wait_json()?
     let hashes = swm_audit_png_sequence(direct_out.clone(), frames, width, height)?
     env.wait_workers_idle([lane.id.clone()], 30000u64)?
     let hs_after = i_home_status(mut env)?
@@ -256,6 +279,7 @@ pub fn scen_i_relay_upgrade(mut h: Harness) -> std.json.Value needs { ChaosOs, s
     j_set(mut out, "final_worker", final_worker.clone())
     j_set(mut out, "direct_bytes_after", j_u64(direct_tx))
     j_set(mut out, "worker_pid_preserved", j_bool(true))
+    j_set(mut out, "receipt", receipt)
     j_set(mut out, "oracle_psnr_db", j_f64(db))
     j_set(mut out, "oracle_exact", j_bool(i_png_hashes_equal(oracle_hashes.view_of(), hashes.view_of())))
     j_set(mut out, "frames_audited", j_u64(hashes.len()))
@@ -445,6 +469,9 @@ priv fn i2_round_body(
     let max_cwnd: u64 = 0u64
     let max_relay_bytes: u64 = 0u64
     let direct_bytes: u64 = 0u64
+    let max_home_bp_pauses: u64 = 0u64
+    let max_home_bp_resumes: u64 = 0u64
+    let max_home_bp_drops: u64 = 0u64
     let poll_deadline = now_mono_ms() + 240000u64
     while !bg.finished()? {
         env.check()?
@@ -456,8 +483,14 @@ priv fn i2_round_body(
                         + (j_u64_at(row.clone(), "bytes_rx_relay") ?? 0u64)
                     if rb > max_relay_bytes { max_relay_bytes = rb }
                     let db = (j_u64_at(row.clone(), "bytes_tx_direct") ?? 0u64)
-                        + (j_u64_at(row, "bytes_rx_direct") ?? 0u64)
+                        + (j_u64_at(row.clone(), "bytes_rx_direct") ?? 0u64)
                     if db > direct_bytes { direct_bytes = db }
+                    let hp = j_u64_at(row.clone(), "relay_bp_pauses") ?? 0u64
+                    let hr = j_u64_at(row.clone(), "relay_bp_resumes") ?? 0u64
+                    let hd = j_u64_at(row, "relay_bp_drops") ?? 0u64
+                    if hp > max_home_bp_pauses { max_home_bp_pauses = hp }
+                    if hr > max_home_bp_resumes { max_home_bp_resumes = hr }
+                    if hd > max_home_bp_drops { max_home_bp_drops = hd }
                 }
                 .None => {}
             }
@@ -497,6 +530,12 @@ priv fn i2_round_body(
     while j < final_home_rows.len() {
         let hr = final_home_rows[j].clone()
         let lr = local_rows[j].clone()
+        let hp_final = j_u64_at(hr.clone(), "relay_bp_pauses") ?? 0u64
+        let hr_final = j_u64_at(hr.clone(), "relay_bp_resumes") ?? 0u64
+        let hd_final = j_u64_at(hr.clone(), "relay_bp_drops") ?? 0u64
+        if hp_final > max_home_bp_pauses { max_home_bp_pauses = hp_final }
+        if hr_final > max_home_bp_resumes { max_home_bp_resumes = hr_final }
+        if hd_final > max_home_bp_drops { max_home_bp_drops = hd_final }
         ensure_ok(j_str_at(hr.clone(), "path") is .Some(p1) && p1 == "relay", "I2 Home worker not on relay: ${j_encode(hr.clone())}")?
         ensure_ok(j_str_at(hr.clone(), "path_detail") is .Some(pd1) && pd1 == "relay", "I2 Home worker path_detail not relay: ${j_encode(hr.clone())}")?
         ensure_ok((j_u64_at(hr.clone(), "bytes_tx_direct") ?? 0u64) == 0u64
@@ -525,8 +564,11 @@ priv fn i2_round_body(
     ensure_ok(direct_bytes == 0u64, "I2 relay_only leaked direct bytes: ${direct_bytes}")?
     ensure_ok(max_relay_bytes > 0u64, "I2 relay path carried zero bytes")?
     ensure_ok(stats.dropped_data_tx == 0u64 && stats.bp_drop == 0u64, "I2 relay dropped data frames (dropped_data_tx=${stats.dropped_data_tx}, bp_drop=${stats.bp_drop})")?
+    ensure_ok(max_home_bp_drops == 0u64, "I2 Home endpoint observed relay_bp_drops (${max_home_bp_drops})")?
     if require_bp {
         ensure_ok(stats.bp_pause > 0u64 && stats.bp_resume > 0u64, "I2 relay backpressure not exercised (bp_pause=${stats.bp_pause}, bp_resume=${stats.bp_resume})")?
+        ensure_ok(max_home_bp_pauses > 0u64, "I2 Home worker rows did not record relay_bp_pauses")?
+        ensure_ok(max_home_bp_resumes > 0u64, "I2 Home worker rows did not record relay_bp_resumes")?
     }
     let out = j_obj()
     j_set(mut out, "relay_url", j_str(proxy_url))
@@ -542,6 +584,9 @@ priv fn i2_round_body(
     j_set(mut out, "relay_bp_pause", j_u64(stats.bp_pause))
     j_set(mut out, "relay_bp_resume", j_u64(stats.bp_resume))
     j_set(mut out, "relay_bp_drops", j_u64(stats.bp_drop))
+    j_set(mut out, "home_relay_bp_pauses", j_u64(max_home_bp_pauses))
+    j_set(mut out, "home_relay_bp_resumes", j_u64(max_home_bp_resumes))
+    j_set(mut out, "home_relay_bp_drops", j_u64(max_home_bp_drops))
     j_set(mut out, "max_relay_cwnd_bytes", j_u64(max_cwnd))
     j_set(mut out, "worker_count", j_u64(3u64))
     j_set(mut out, "frames_audited", j_u64(hashes.len()))
@@ -1153,7 +1198,7 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
     env.daemon_bin = cloud_daemon.clone()
     defer { env.close() }
     let cloud_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/cloud"), real_cycles)?
-    i_cycles_delay(cloud_w.dir.clone(), "1.5")?
+    i_cycles_delay(cloud_w.dir.clone(), "2.0")?
     env.extra_env.push(("BA_CYCLES_WORKER", cloud_w.bin.clone()))
     env.extra_env.push(("BAKU_CYCLES_WORKER", cloud_w.bin.clone()))
     let mock_root = path_join(env.base.clone(), "cloud-mock")
@@ -1202,7 +1247,7 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
     let dry = env.ba_json("chaos", dry_args.view_of(), i_empty_envs())?
     ensure_ok(j_bool_at(dry.clone(), "dry_run") is .Some(true), "I5 dry-run missing dry_run=true")?
 
-    let frames = 12u32
+    let frames = 16u32
     let width = 128u32
     let height = 96u32
     let scene_dir = path_join2(env.base.clone(), "assets", "i5-scene")
@@ -1266,9 +1311,18 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
     let max_headroom: u64 = 0u64
     let max_spent: f64 = 0.0f64
     let saw_pods_live = false
+    let saw_pod1_deleted_mid_render = false
+    let saw_pod2_live_after_pod1_deleted = false
     let poll_deadline = now_mono_ms() + 300000u64
     while !bg.finished()? {
         env.check()?
+        let ms_poll = os_cloud_mock_stats(mock_h)
+        if ms_poll.len() >= 11u64 && ms_poll[9u64] == 1u64 && !bg.finished()? {
+            saw_pod1_deleted_mid_render = true
+            if ms_poll[10u64] == 1u64 {
+                saw_pod2_live_after_pod1_deleted = true
+            }
+        }
         let st = i_home_status(mut env)?
         match j_get(st, "cloud_summary") {
             .Some(cs) => {
@@ -1307,7 +1361,10 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
     ensure_ok(max_usd_per_hour > 0.0f64, "I5 cloud_summary usd_per_hour stayed 0 during active pods")?
     ensure_ok(max_headroom > 0u64, "I5 cloud_summary headroom_micro_hr stayed 0 during active pods")?
     let stats_mid = os_cloud_mock_stats(mock_h)
-    ensure_ok(stats_mid.len() >= 9u64, "I5 cloud mock stats unavailable")?
+    ensure_ok(stats_mid.len() >= 11u64, "I5 cloud mock stats unavailable")?
+    ensure_ok(saw_pod1_deleted_mid_render, "I5 Pod 1 (lease-1) was not deleted while render was still running")?
+    ensure_ok(saw_pod2_live_after_pod1_deleted, "I5 Pod 2 (lease-2) was not live after Pod 1 was deleted")?
+    ensure_ok(stats_mid[9u64] == 1u64, "I5 lease-1 was not deleted")?
     ensure_ok(stats_mid[1u64] == 2u64, "I5 expected Pod 1 reuse + Pod 2 create (creates=${stats_mid[1u64]})")?
     ensure_ok(stats_mid[2u64] >= 1u64, "I5 lease rollover did not terminate expired Pod 1 (deletes=${stats_mid[2u64]})")?
 
@@ -1390,6 +1447,9 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
     j_set(mut out, "dry_run", dry)
     j_set(mut out, "creates", j_u64(if final_stats.len() >= 2u64 { final_stats[1u64] } else { 0u64 }))
     j_set(mut out, "deletes", j_u64(if final_stats.len() >= 3u64 { final_stats[2u64] } else { 0u64 }))
+    j_set(mut out, "saw_pod1_deleted_mid_render", j_bool(saw_pod1_deleted_mid_render))
+    j_set(mut out, "saw_pod2_live_after_pod1_deleted", j_bool(saw_pod2_live_after_pod1_deleted))
+    j_set(mut out, "lease1_deleted", j_bool(stats_mid.len() >= 10u64 && stats_mid[9u64] == 1u64))
     j_set(mut out, "max_active_pods", j_u64(max_active_pods))
     j_set(mut out, "max_usd_per_hour", j_f64(max_usd_per_hour))
     j_set(mut out, "max_headroom_micro_hr", j_u64(max_headroom))

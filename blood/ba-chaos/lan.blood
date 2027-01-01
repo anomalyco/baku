@@ -466,8 +466,17 @@ priv fn lan_local_spec(l: Lane, program: str, args: Vec<str>) -> CmdSpec needs {
         "BAKU_BLOOD_SDK",
     ]
     for key in keep_keys {
-        if env_var(key) is .Some(value) {
-            spec.env_set.push((key.clone(), value))
+        let already = false
+        for kv in l.extra_env {
+            if kv.0 == key {
+                already = true
+                break
+            }
+        }
+        if !already {
+            if env_var(key) is .Some(value) {
+                spec.env_set.push((key.clone(), value))
+            }
         }
     }
     if std.os.windows() {
