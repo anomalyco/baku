@@ -1150,25 +1150,11 @@ priv fn swarm_tp_open_stream(conn: u64, mode: u32, priority: i32, timeout_ms: i6
     stream
 }
 
-priv fn swarm_tp_read_exact(stream: u64, mut buf: [u8], timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
-    let n = try { tp_read_exact(stream, mut buf, timeout_ms)? } catch {
-        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
-    }
-    n
-}
-
 priv fn swarm_tp_write_all(stream: u64, buf: [u8], timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
     let n = try { tp_write_all(stream, buf, timeout_ms)? } catch {
         TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
     }
     n
-}
-
-priv fn swarm_tp_read_to_end(stream: u64, max_len: u64, timeout_ms: i64) -> Vec<u8> needs { FarmTransport } fails { FarmError } {
-    let out = try { tp_read_to_end(stream, max_len, timeout_ms)? } catch {
-        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
-    }
-    out
 }
 
 priv fn swarm_tp_finish(stream: u64) -> () needs { FarmTransport } fails { FarmError } {
@@ -1332,25 +1318,157 @@ pub fn swarm_home_keepalive_tick(mut link: WorkerLink, prev_home_rx: u64) -> (u6
     (out_rx, true)
 }
 
-priv fn swarm_tp_write_all_keepalive(mut link: WorkerLink, stream: u64, buf: [u8],
-    timeout_ms: i64, prev_home_rx_in: u64) -> (u64, u64) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+pub struct SwarmServeGuard {
+    pub entry_home_rx: u64,
+    pub rx_seen_at_ms: u64,
+    pub preempt_mid_stream: bool,
+}
+
+pub fn swarm_home_silent(link: WorkerLink, now: u64) -> bool {
+    link.conn != 0u64 && link.last_recv_ms > 0u64 && now.saturating_sub(link.last_recv_ms) > 9000u64
+}
+
+priv fn swarm_serve_tick(mut link: WorkerLink, mut guard: SwarmServeGuard,
+    prev_home_rx: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> (u64, i64) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let tk = swarm_home_keepalive_tick(mut link, prev_home_rx)
+    if !tk.1 {
+        fail farm_err_at(.Closed, "home connection closed while serving a swarm stream", "swarm serve", "Reconnect to Home.")
+    }
+    if stop_is_set(stop) {
+        fail farm_err_at(.Cancelled, "worker stopping while serving a swarm stream", "swarm serve", "Retry another peer.")
+    }
+    let now = fos_now_ms()
+    if swarm_home_silent(link, now) {
+        fail farm_err_at(.Cancelled, "home heartbeat overdue while serving a swarm stream", "swarm serve", "Yield to Home control loop.")
+    }
+    let wait_ms = HEARTBEAT_MS
+    if guard.preempt_mid_stream && tk.0 > guard.entry_home_rx {
+        if guard.rx_seen_at_ms == 0u64 {
+            guard.rx_seen_at_ms = now
+        }
+        let elapsed = now.saturating_sub(guard.rx_seen_at_ms)
+        if elapsed >= HEARTBEAT_MS {
+            fail farm_err_at(.Cancelled, "yielding swarm stream to pending Home control frame", "swarm serve", "Retry on a fresh seed connection.")
+        }
+        let rem = HEARTBEAT_MS - elapsed
+        if rem < wait_ms { wait_ms = rem }
+    }
+    let wait_i64: i64 = if wait_ms == 0u64 { 1i64 } else { wait_ms.to_i64() }
+    (tk.0, wait_i64)
+}
+
+priv fn swarm_serve_read_exact(mut link: WorkerLink, mut guard: SwarmServeGuard,
+    stream: u64, mut buf: [u8], deadline_ms: u64, prev_home_rx_in: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> u64 needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let total = buf.len()
+    let done: u64 = 0u64
+    let prev_home_rx = prev_home_rx_in
+    while done < total {
+        let tk = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
+        prev_home_rx = tk.0
+        let now = fos_now_ms()
+        if now >= deadline_ms {
+            fail farm_err_at(.Timeout, "timed out reading a swarm request", "seed request", "Retry with a fresh token.")
+        }
+        let rem = deadline_ms - now
+        let slice_ms: i64 = if rem < tk.1.to_u64() { rem.to_i64() } else { tk.1 }
+        let res: Result<Option<u64>, TransportError> = try {
+            let n = FarmTransport.read(stream, mut buf[done..total], slice_ms)?
+            .Ok(.Some(n))
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move res {
+            .Ok(.Some(0u64)) => {
+                fail farm_err_at(.Closed, "peer closed the stream before the seed request finished", "seed request", "Retry with a fresh token.")
+            },
+            .Ok(.Some(n)) => {
+                done = done + n
+                let tk2 = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
+                prev_home_rx = tk2.0
+            },
+            .Ok(.None) => {
+                let tk2 = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
+                prev_home_rx = tk2.0
+                continue
+            },
+            .Err(e) => fail tp_err_to_farm(e),
+        }
+    }
+    prev_home_rx
+}
+
+priv fn swarm_serve_read_eof(mut link: WorkerLink, mut guard: SwarmServeGuard,
+    stream: u64, deadline_ms: u64, prev_home_rx_in: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> u64 needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let probe = Vec.filled<u8>(1u64, 0u8)
+    let prev_home_rx = prev_home_rx_in
+    loop {
+        let tk = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
+        prev_home_rx = tk.0
+        let now = fos_now_ms()
+        if now >= deadline_ms {
+            fail farm_err_at(.Timeout, "timed out waiting for seed request EOF", "seed request", "Retry with a fresh token.")
+        }
+        let rem = deadline_ms - now
+        let slice_ms: i64 = if rem < tk.1.to_u64() { rem.to_i64() } else { tk.1 }
+        let res: Result<Option<u64>, TransportError> = try {
+            let n = FarmTransport.read(stream, mut probe, slice_ms)?
+            .Ok(.Some(n))
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move res {
+            .Ok(.Some(0u64)) => {
+                let tk2 = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
+                return tk2.0
+            },
+            .Ok(.Some(_)) => {
+                fail farm_err_at(.Invalid, "seed request carries unexpected trailing bytes", "seed request", "Send [u32le token_len][token][u64le caller_epoch][blake3].")
+            },
+            .Ok(.None) => {
+                let tk2 = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
+                prev_home_rx = tk2.0
+                continue
+            },
+            .Err(e) => fail tp_err_to_farm(e),
+        }
+    }
+}
+
+priv fn swarm_tp_write_all_keepalive(mut link: WorkerLink, mut guard: SwarmServeGuard,
+    stream: u64, buf: [u8], timeout_ms: i64, prev_home_rx_in: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> (u64, u64) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let total = buf.len()
     let done: u64 = 0u64
     let idle_ms: u64 = if timeout_ms > 0i64 { timeout_ms.to_u64() } else { 0u64 }
     let last_io = fos_now_ms()
     let prev_home_rx = prev_home_rx_in
     while done < total {
-        let tk = swarm_home_keepalive_tick(mut link, prev_home_rx)
+        let tk = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
         prev_home_rx = tk.0
-        if !tk.1 {
-            fail farm_err_at(.Closed, "home connection closed while serving a swarm stream", "swarm serve", "Reconnect to Home.")
-        }
         let now = fos_now_ms()
         if now.saturating_sub(last_io) > idle_ms {
             fail farm_err_at(.Timeout, "timed out writing a swarm stream", "swarm serve", "Retry with a fresh token.")
         }
         let res: Result<Option<u64>, TransportError> = try {
-            let n = FarmTransport.write(stream, buf[done..total], HEARTBEAT_MS.to_i64())?
+            let n = FarmTransport.write(stream, buf[done..total], tk.1)?
             .Ok(.Some(n))
         } catch {
             TransportError { kind, code, message } => {
@@ -1368,18 +1486,12 @@ priv fn swarm_tp_write_all_keepalive(mut link: WorkerLink, stream: u64, buf: [u8
             .Ok(.Some(n)) => {
                 done = done + n
                 last_io = fos_now_ms()
-                let tk2 = swarm_home_keepalive_tick(mut link, prev_home_rx)
+                let tk2 = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
                 prev_home_rx = tk2.0
-                if !tk2.1 {
-                    fail farm_err_at(.Closed, "home connection closed while serving a swarm stream", "swarm serve", "Reconnect to Home.")
-                }
             },
             .Ok(.None) => {
-                let tk2 = swarm_home_keepalive_tick(mut link, prev_home_rx)
+                let tk2 = swarm_serve_tick(mut link, mut guard, prev_home_rx, stop)?
                 prev_home_rx = tk2.0
-                if !tk2.1 {
-                    fail farm_err_at(.Closed, "home connection closed while serving a swarm stream", "swarm serve", "Reconnect to Home.")
-                }
                 if fos_now_ms().saturating_sub(last_io) > idle_ms {
                     fail farm_err_at(.Timeout, "timed out writing a swarm stream", "swarm serve", "Retry with a fresh token.")
                 }
@@ -1398,17 +1510,15 @@ priv fn swarm_tp_read_exact_keepalive(mut link: WorkerLink, stream: u64, mut buf
     let idle_ms: u64 = if timeout_ms > 0i64 { timeout_ms.to_u64() } else { 0u64 }
     let last_io = fos_now_ms()
     let prev_home_rx = swarm_home_rx_total(link.conn)
-    let next_ping = link.last_ping_ms.saturating_add(HEARTBEAT_MS)
     while done < total {
+        let tk = swarm_home_keepalive_tick(mut link, prev_home_rx)
+        prev_home_rx = tk.0
+        if !tk.1 {
+            fail farm_err_at(.Closed, "home connection closed while reading a swarm stream", "swarm fetch", "Reconnect to Home.")
+        }
         let now = fos_now_ms()
         if now.saturating_sub(last_io) > idle_ms {
             fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
-        }
-        if now >= next_ping {
-            let active = Vec.new<Id16>()
-            worker_link_send_ping(mut link, active)?
-            link.last_ping_ms = now
-            next_ping = now + HEARTBEAT_MS
         }
         let res: Result<Option<u64>, TransportError> = try {
             let n = FarmTransport.read(stream, mut buf[done..total], HEARTBEAT_MS.to_i64())?
@@ -1428,29 +1538,21 @@ priv fn swarm_tp_read_exact_keepalive(mut link: WorkerLink, stream: u64, mut buf
             },
             .Ok(.Some(n)) => {
                 done = done + n
-                let io_now = fos_now_ms()
-                last_io = io_now
-                let home_rx = swarm_home_rx_total(link.conn)
-                if home_rx > prev_home_rx {
-                    prev_home_rx = home_rx
-                    link.last_recv_ms = io_now
+                last_io = fos_now_ms()
+                let tk2 = swarm_home_keepalive_tick(mut link, prev_home_rx)
+                prev_home_rx = tk2.0
+                if !tk2.1 {
+                    fail farm_err_at(.Closed, "home connection closed while reading a swarm stream", "swarm fetch", "Reconnect to Home.")
                 }
             },
             .Ok(.None) => {
-                let now2 = fos_now_ms()
-                let home_rx = swarm_home_rx_total(link.conn)
-                if home_rx > prev_home_rx {
-                    prev_home_rx = home_rx
-                    link.last_recv_ms = now2
+                let tk2 = swarm_home_keepalive_tick(mut link, prev_home_rx)
+                prev_home_rx = tk2.0
+                if !tk2.1 {
+                    fail farm_err_at(.Closed, "home connection closed while reading a swarm stream", "swarm fetch", "Reconnect to Home.")
                 }
-                if now2.saturating_sub(last_io) > idle_ms {
+                if fos_now_ms().saturating_sub(last_io) > idle_ms {
                     fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
-                }
-                if now2 >= next_ping {
-                    let active = Vec.new<Id16>()
-                    worker_link_send_ping(mut link, active)?
-                    link.last_ping_ms = now2
-                    next_ping = now2 + HEARTBEAT_MS
                 }
                 continue
             },
@@ -1471,17 +1573,15 @@ priv fn swarm_tp_read_to_end_keepalive(mut link: WorkerLink, stream: u64, max_le
     let idle_ms: u64 = if timeout_ms > 0i64 { timeout_ms.to_u64() } else { 0u64 }
     let last_io = fos_now_ms()
     let prev_home_rx = swarm_home_rx_total(link.conn)
-    let next_ping = link.last_ping_ms.saturating_add(HEARTBEAT_MS)
     loop {
+        let tk = swarm_home_keepalive_tick(mut link, prev_home_rx)
+        prev_home_rx = tk.0
+        if !tk.1 {
+            fail farm_err_at(.Closed, "home connection closed while reading a swarm stream", "swarm fetch", "Reconnect to Home.")
+        }
         let now = fos_now_ms()
         if now.saturating_sub(last_io) > idle_ms {
             fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
-        }
-        if now >= next_ping {
-            let active = Vec.new<Id16>()
-            worker_link_send_ping(mut link, active)?
-            link.last_ping_ms = now
-            next_ping = now + HEARTBEAT_MS
         }
         let res: Result<Option<u64>, TransportError> = try {
             let n = FarmTransport.read(stream, mut chunk, HEARTBEAT_MS.to_i64())?
@@ -1502,29 +1602,21 @@ priv fn swarm_tp_read_to_end_keepalive(mut link: WorkerLink, stream: u64, max_le
                     fail farm_err_at(.Invalid, "stream payload exceeds the allowed maximum", "swarm fetch", "Retry with a fresh token.")
                 }
                 out.push_bytes(chunk.view_of()[0..n])
-                let io_now = fos_now_ms()
-                last_io = io_now
-                let home_rx = swarm_home_rx_total(link.conn)
-                if home_rx > prev_home_rx {
-                    prev_home_rx = home_rx
-                    link.last_recv_ms = io_now
+                last_io = fos_now_ms()
+                let tk2 = swarm_home_keepalive_tick(mut link, prev_home_rx)
+                prev_home_rx = tk2.0
+                if !tk2.1 {
+                    fail farm_err_at(.Closed, "home connection closed while reading a swarm stream", "swarm fetch", "Reconnect to Home.")
                 }
             },
             .Ok(.None) => {
-                let now2 = fos_now_ms()
-                let home_rx = swarm_home_rx_total(link.conn)
-                if home_rx > prev_home_rx {
-                    prev_home_rx = home_rx
-                    link.last_recv_ms = now2
+                let tk2 = swarm_home_keepalive_tick(mut link, prev_home_rx)
+                prev_home_rx = tk2.0
+                if !tk2.1 {
+                    fail farm_err_at(.Closed, "home connection closed while reading a swarm stream", "swarm fetch", "Reconnect to Home.")
                 }
-                if now2.saturating_sub(last_io) > idle_ms {
+                if fos_now_ms().saturating_sub(last_io) > idle_ms {
                     fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
-                }
-                if now2 >= next_ping {
-                    let active = Vec.new<Id16>()
-                    worker_link_send_ping(mut link, active)?
-                    link.last_ping_ms = now2
-                    next_ping = now2 + HEARTBEAT_MS
                 }
                 continue
             },
@@ -1876,47 +1968,54 @@ pub fn swarm_session_fetch(mut link: WorkerLink, mut s: SwarmHub, cache: view st
     fail original
 }
 
-priv fn swarm_read_request(mut link: WorkerLink, stream: u64) -> CSyncReq needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+priv fn swarm_read_request(mut link: WorkerLink, mut guard: SwarmServeGuard,
+    stream: u64, prev_home_rx_in: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> (CSyncReq, u64) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let deadline_ms = fos_now_ms().saturating_add(swarm_HELLO_MS.to_u64())
     let len_buf = Vec.filled<u8>(4u64, 0u8)
-    let _ = swarm_tp_read_exact_keepalive(mut link, stream, mut len_buf, swarm_HELLO_MS)?
+    let rx = swarm_serve_read_exact(mut link, mut guard, stream, mut len_buf, deadline_ms, prev_home_rx_in, stop)?
     let len_u = std.bytes.load_u32_le(len_buf, 0u64).to_u64()
     if len_u < 1u64 || len_u > swarm_MAX_GRANT {
         fail farm_err_at(.Protocol, "seed request token length ${len_u} is outside 1..=${swarm_MAX_GRANT}", "seed request", "Send [u32le token_len][token][u64le caller_epoch][blake3].")
     }
     let token = Vec.filled<u8>(len_u, 0u8)
-    let _ = swarm_tp_read_exact_keepalive(mut link, stream, mut token, swarm_HELLO_MS)?
+    rx = swarm_serve_read_exact(mut link, mut guard, stream, mut token, deadline_ms, rx, stop)?
     let epoch_buf = Vec.filled<u8>(8u64, 0u8)
-    let _ = swarm_tp_read_exact_keepalive(mut link, stream, mut epoch_buf, swarm_HELLO_MS)?
+    rx = swarm_serve_read_exact(mut link, mut guard, stream, mut epoch_buf, deadline_ms, rx, stop)?
     let hash_buf = Vec.filled<u8>(32u64, 0u8)
-    let _ = swarm_tp_read_exact_keepalive(mut link, stream, mut hash_buf, swarm_HELLO_MS)?
-    let _ = swarm_tp_read_to_end_keepalive(mut link, stream, 0u64, swarm_HELLO_MS)?
+    rx = swarm_serve_read_exact(mut link, mut guard, stream, mut hash_buf, deadline_ms, rx, stop)?
+    rx = swarm_serve_read_eof(mut link, mut guard, stream, deadline_ms, rx, stop)?
     let header = Vec.with_capacity<u8>(4u64 + len_u + 40u64)
     header.push_u32_le(len_u.to_u32())
     header.push_bytes(token.view_of())
     header.push_bytes(epoch_buf.view_of())
     header.push_bytes(hash_buf.view_of())
     let req = csync_seed_header_decode(header.view_of())?
-    req
+    (req, rx)
 }
 
-pub fn swarm_session_serve(mut s: SwarmHub, mut link: WorkerLink, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, caller: Option<Hash32>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+pub fn swarm_session_serve(mut s: SwarmHub, mut link: WorkerLink, mut guard: SwarmServeGuard, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, caller: Option<Hash32>, prev_home_rx_in: u64) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
     defer swarm_stream_close_quiet(stream)
-    let req_opt: Option<CSyncReq> = try {
-        let r = swarm_read_request(mut link, stream)?
+    let yielded = false
+    let req_opt: Option<(CSyncReq, u64)> = try {
+        let r = swarm_read_request(mut link, mut guard, stream, prev_home_rx_in, stop)?
         .Some(r)
     } catch {
-        FarmError { .. } => .None
+        FarmError { kind, .. } => {
+            if kind is .Cancelled { yielded = true }
+            .None
+        }
     }
-    let req = match req_opt {
-        .Some(r) => r,
+    let (req, prev_home_rx) = match req_opt {
+        .Some(pair) => pair,
         .None => {
-            if link.conn == 0u64 || (!worker_conn_closed(link.conn) && !worker_conn_revoked(link.conn)) {
+            if !yielded && (link.conn == 0u64 || (!worker_conn_closed(link.conn) && !worker_conn_revoked(link.conn))) {
                 swarm_write_status_quiet(stream, swarm_STATUS_UNAUTHORIZED)
             }
             return
         },
     }
-    let prev_home_rx = swarm_home_rx_total(link.conn)
     let now = fos_now_ms()
     if stop_is_set(stop) || s.active.revoked || now >= s.active.deadline_ms {
         swarm_write_status_quiet(stream, swarm_STATUS_REVOKED)
@@ -1959,8 +2058,8 @@ pub fn swarm_session_serve(mut s: SwarmHub, mut link: WorkerLink, cache: view st
     let body = csync_bao_encode(data.view_of())
     let ok_flag: [u8; 1] = [swarm_STATUS_OK]
     let wrote = try {
-        let w0 = swarm_tp_write_all_keepalive(mut link, stream, ok_flag[0..1], swarm_FETCH_I64, prev_home_rx)?
-        let _ = swarm_tp_write_all_keepalive(mut link, stream, body.view_of(), swarm_FETCH_I64, w0.1)?
+        let w0 = swarm_tp_write_all_keepalive(mut link, mut guard, stream, ok_flag[0..1], swarm_FETCH_I64, prev_home_rx, stop)?
+        let _ = swarm_tp_write_all_keepalive(mut link, mut guard, stream, body.view_of(), swarm_FETCH_I64, w0.1, stop)?
         swarm_tp_finish(stream)?
         true
     } catch {

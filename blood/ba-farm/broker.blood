@@ -5706,12 +5706,12 @@ pub fn broker_set_cloud_costs(h: view std.sync.Shared<std.sync.Mutex<BrokerState
 
 pub fn broker_peer_set_health(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   peer: Hash32, health: HealthStatus, now_ms: u64) -> bool needs {} {
+    let _ = now_ms
     let out = h.with_mutex { mut st =>
         let mi = broker_meta_ensure(mut st, peer)
         st.peer_meta[mi].health = health
         match broker_peer_idx(st, peer) {
-            .Some(pi) => {
-                st.peers[pi].last_seen_ms = now_ms
+            .Some(_) => {
                 broker_bump(mut st)
                 true
             },

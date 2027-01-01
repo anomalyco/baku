@@ -3974,7 +3974,6 @@ priv fn home_release_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             if hash32_eq(st.peers[pj].id, peer) && hash32_eq(st.peers[pj].owner.peer, owner.peer) && st.peers[pj].owner.epoch == owner.epoch {
                 st.peers[pj].state = .Yielded
                 st.peers[pj].reason = reason_s.clone()
-                st.peers[pj].last_seen_ms = now_ms
                 break
             }
             pj = pj + 1u64

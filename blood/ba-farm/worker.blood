@@ -4141,9 +4141,13 @@ pub fn worker_publish_status(mut w: WorkerState, cache: view std.sync.Shared<std
     let _ = try { std.sys.Fs.write_atomic(path, bytes.view_of())?; true } catch { _ => false }
 }
 
-priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
+priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, entry_home_rx: u64, preempt_mid_stream: bool) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
     defer worker_tp_close_conn_quiet(conn, 0u32, b"end")
     let prev_home_rx = swarm_home_rx_total(link.conn)
+    if prev_home_rx > entry_home_rx {
+        return
+    }
+    let guard = SwarmServeGuard { entry_home_rx: entry_home_rx, rx_seen_at_ms: 0u64, preempt_mid_stream: preempt_mid_stream }
     let stream: u64 = 0u64
     let is_uni = false
     let got = false
@@ -4151,7 +4155,8 @@ priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache:
     while !got {
         let tk = swarm_home_keepalive_tick(mut link, prev_home_rx)
         prev_home_rx = tk.0
-        if !tk.1 || stop_is_set(stop) || worker_conn_closed(conn) || worker_now_ms() >= deadline {
+        let now = worker_now_ms()
+        if !tk.1 || prev_home_rx > entry_home_rx || swarm_home_silent(link, now) || stop_is_set(stop) || worker_conn_closed(conn) || now >= deadline {
             return
         }
         let acc_opt: Option<(u64, bool)> = try {
@@ -4187,7 +4192,7 @@ priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache:
     while serving && !closed {
         let tk_pre = swarm_home_keepalive_tick(mut link, prev_home_rx)
         prev_home_rx = tk_pre.0
-        if !tk_pre.1 || (link.last_recv_ms > 0u64 && worker_now_ms().saturating_sub(link.last_recv_ms) > 9000u64) {
+        if !tk_pre.1 || prev_home_rx > entry_home_rx || swarm_home_silent(link, worker_now_ms()) {
             worker_tp_close_quiet(stream, 7u32)
             return
         }
@@ -4195,7 +4200,7 @@ priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache:
         ss.swarm = .None
         match move taken {
             .Some(hub) => {
-                let _ = try { swarm_session_serve(mut hub, mut link, cache, stream, stop, .Some(peer))?; true } catch { _ => false }
+                let _ = try { swarm_session_serve(mut hub, mut link, mut guard, cache, stream, stop, .Some(peer), prev_home_rx)?; true } catch { _ => false }
                 ss.swarm = .Some(move hub)
             },
             .None => {
@@ -4208,7 +4213,7 @@ priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache:
         prev_home_rx = swarm_home_rx_total(link.conn)
         let tk_post = swarm_home_keepalive_tick(mut link, prev_home_rx)
         prev_home_rx = tk_post.0
-        if !tk_post.1 || (link.last_recv_ms > 0u64 && worker_now_ms().saturating_sub(link.last_recv_ms) > 9000u64) {
+        if !tk_post.1 || prev_home_rx > entry_home_rx || swarm_home_silent(link, worker_now_ms()) {
             return
         }
         let wait_deadline = worker_now_ms() + 500u64
@@ -4216,7 +4221,7 @@ priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache:
         while next_opt is .None && !closed && !stop_is_set(stop) && worker_now_ms() < wait_deadline {
             let tk_w = swarm_home_keepalive_tick(mut link, prev_home_rx)
             prev_home_rx = tk_w.0
-            if !tk_w.1 || worker_conn_closed(conn) {
+            if !tk_w.1 || prev_home_rx > entry_home_rx || swarm_home_silent(link, worker_now_ms()) || worker_conn_closed(conn) {
                 closed = true
                 break
             }
@@ -4262,7 +4267,7 @@ priv fn worker_accept_seed(mut link: WorkerLink, conn: u64, peer: Hash32, cache:
     }
 }
 
-priv fn worker_accept_mesh(mut link: WorkerLink, conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, std.sys.Poll, FarmTransport } {
+priv fn worker_accept_mesh(mut link: WorkerLink, conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, entry_home_rx: u64) -> () needs { std.sys.Clock, std.sys.Poll, FarmTransport } {
     let prev_home_rx = swarm_home_rx_total(link.conn)
     let stream: u64 = 0u64
     let got = false
@@ -4270,7 +4275,8 @@ priv fn worker_accept_mesh(mut link: WorkerLink, conn: u64, stop: view std.sync.
     while !got {
         let tk = swarm_home_keepalive_tick(mut link, prev_home_rx)
         prev_home_rx = tk.0
-        if !tk.1 || stop_is_set(stop) || worker_conn_closed(conn) || worker_now_ms() >= deadline {
+        let now = worker_now_ms()
+        if !tk.1 || prev_home_rx > entry_home_rx || swarm_home_silent(link, now) || stop_is_set(stop) || worker_conn_closed(conn) || now >= deadline {
             worker_tp_close_conn_quiet(conn, 0u32, b"end")
             return
         }
@@ -4308,12 +4314,19 @@ priv fn worker_accept_watch(conn: u64, peer: Hash32, stop: view std.sync.Shared<
 }
 
 pub fn worker_accept_poll(mut link: WorkerLink, ep: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {
+    let entry_home_rx = swarm_home_rx_total(link.conn)
+    worker_accept_poll_inner(mut link, ep, cache, cloud_home, local_id, home_id, mut ss, stop, root, entry_home_rx, false)
+}
+
+priv fn worker_accept_poll_inner(mut link: WorkerLink, ep: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str, entry_home_rx: u64, preempt_mid_stream: bool) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {
     if ep == 0u64 {
         return
     }
-    let entry_home_rx = swarm_home_rx_total(link.conn)
     let drained: u64 = 0u64
     while drained < 8u64 {
+        if link.conn != 0u64 && (worker_conn_revoked(link.conn) || worker_conn_closed(link.conn) || swarm_home_silent(link, worker_now_ms()) || swarm_home_rx_total(link.conn) > entry_home_rx) {
+            return
+        }
         let conn_opt: Option<u64> = try {
             Option.Some(FarmTransport.accept(ep, 0i64)?)
         } catch {
@@ -4328,19 +4341,19 @@ pub fn worker_accept_poll(mut link: WorkerLink, ep: u64, cache: view std.sync.Sh
         let .Some(conn) = conn_opt else {
             return
         }
-        worker_accept_conn(mut link, conn, cache, cloud_home, local_id, home_id, mut ss, stop, root.clone())
+        worker_accept_conn(mut link, conn, cache, cloud_home, local_id, home_id, mut ss, stop, root.clone(), entry_home_rx, preempt_mid_stream)
         drained = drained + 1u64
         let cur_home_rx = swarm_home_rx_total(link.conn)
         let tk = swarm_home_keepalive_tick(mut link, cur_home_rx)
         // Yield back to the caller loop when Home sent data (e.g. Lease,
         // Cancel, DropFrame, or PING) so queued control frames are not starved.
-        if !tk.1 || tk.0 > entry_home_rx {
+        if !tk.1 || tk.0 > entry_home_rx || swarm_home_silent(link, worker_now_ms()) {
             return
         }
     }
 }
 
-priv fn worker_accept_conn(mut link: WorkerLink, conn: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {
+priv fn worker_accept_conn(mut link: WorkerLink, conn: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str, entry_home_rx: u64, preempt_mid_stream: bool) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {
     let info_opt: Option<ConnInfo> = try {
         Option.Some(FarmTransport.conn_info(conn)?)
     } catch {
@@ -4353,11 +4366,11 @@ priv fn worker_accept_conn(mut link: WorkerLink, conn: u64, cache: view std.sync
     let alpn = info.alpn.clone()
     let peer = info.remote_id
     if alpn == ALPN_SEED {
-        worker_accept_seed(mut link, conn, peer, cache, mut ss, stop)
+        worker_accept_seed(mut link, conn, peer, cache, mut ss, stop, entry_home_rx, preempt_mid_stream)
     } else if alpn == ALPN_CAS {
         worker_tp_close_conn_quiet(conn, 2u32, b"denied")
     } else if alpn == ALPN_MESH_RELAY {
-        worker_accept_mesh(mut link, conn, stop)
+        worker_accept_mesh(mut link, conn, stop, entry_home_rx)
     } else if alpn == ALPN_SESSION_WATCH {
         let ephemeral = cloud_home is .Some(_)
         let allowed = match home_id {
@@ -4504,6 +4517,7 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
         if w.pending.len() > 0u64 {
             worker_pump_control(mut link, mut w, mut ss, 0i64)?
         }
+        let pre_rx = swarm_home_rx_total(link.conn)
         let maybe_msg: Option<WorkerMsg> = .None
         if w.pending.len() > 0u64 {
             let pm = w.pending[0u64].clone()
@@ -4513,7 +4527,7 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             maybe_msg = worker_link_recv(mut link, 0i64)?
         }
         if maybe_msg is .None {
-            worker_accept_poll(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, root.clone())
+            worker_accept_poll_inner(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, root.clone(), pre_rx, true)
             maybe_msg = worker_link_recv(mut link, 250i64)?
         }
         let now = worker_now_ms()
