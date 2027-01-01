@@ -2601,7 +2601,7 @@ priv fn dentry_home_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.A
     let port_file = "${tpaths.farm_state_dir}/home.port"
     let port = dentry_read_home_port(port_file)?
     let (server, actual_port) = dentry_bind_home(h, bind, port)?
-    if actual_port != port {
+    if actual_port != 0u16 && actual_port != port {
         dentry_write_home_port(port_file, actual_port)?
     }
     let home_addr = home_server_address(server)?
@@ -3235,7 +3235,7 @@ pub fn dentry_run_ephemeral(opts: DentryOpts, stop: view std.sync.Shared<std.syn
         mdns: false,
         loopback: policy_base.loopback,
         relay_url: policy_base.relay_url.clone(),
-        relay_only: false,
+        relay_only: !policy_base.loopback && policy_base.relay_only,
         stun_addr: policy_base.stun_addr.clone(),
         mixed: policy_base.mixed,
         device: policy_base.device.clone(),

@@ -1225,10 +1225,13 @@ priv fn swarm_bind_for_peer(addr: EndpointAddr, relay_only: bool, stun_addr: str
     }
     let loopback = has_loop && !has_relay
     let relay = has_relay
-    let mdns = !loopback
+    if relay_only && !relay {
+        fail farm_err_at(.Unavailable, "relay_only peer has no relay route for swarm fetch", "swarm fetch", "Fetch from Home or a relay-reachable peer instead.")
+    }
+    let ro = relay_only
+    let mdns = !loopback && !ro
     let alpns = Vec.new<str>()
     alpns.push(ALPN_SEED.clone())
-    let ro = relay_only && relay
     let cfg = BindConfig {
         relay: relay,
         mdns: mdns,

@@ -5166,8 +5166,12 @@ pub fn home_listen(mut s: HomeServer, port: u16) -> u16 needs { FarmTransport, F
         TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() }),
     }
     s.endpoint = ep
-    let bound = try { tp_bound_port(ep) ? } catch {
-        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() }),
+    let bound: u16 = if s.bind.relay_only {
+        0u16
+    } else {
+        try { tp_bound_port(ep) ? } catch {
+            TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() }),
+        }
     }
     s.port = bound
     bound
