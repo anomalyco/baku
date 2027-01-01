@@ -1351,6 +1351,31 @@ priv fn suite(mut h: Harness, mut r: ChaosReport) needs { ChaosOs, std.sys.Env, 
         let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_dual_role(mut h)?) } catch { e => .Err(e) }
         r.record("H4-dual_role_frame_chaos", res)
     }
+    if hn_selected(selection.view_of(), "I1") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_relay_upgrade(mut h)?) } catch { e => .Err(e) }
+        r.record("I1-relay_direct_upgrade_ice_restart", res)
+    }
+    if hn_selected(selection.view_of(), "I2") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_relay_backpressure(mut h)?) } catch { e => .Err(e) }
+        r.record("I2-relay_backpressure_limit_negotiation", res)
+    }
+    if hn_selected(selection.view_of(), "I3") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_straggler(mut h)?) } catch { e => .Err(e) }
+        r.record("I3-straggler_work_stealing_rebalance", res)
+    }
+    if hn_selected(selection.view_of(), "I4") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_cycles_faults(mut h)?) } catch { e => .Err(e) }
+        r.record("I4-cycles_exit89_sigkill_recovery", res)
+    }
+    if hn_selected(selection.view_of(), "I5") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_cloud_mock(mut h)?) } catch { e => .Err(e) }
+        r.record("I5-cloud_mock_outage_lease_rollover", res)
+    }
     if !hn_selected(selection.view_of(), "F8") {
         return
     }

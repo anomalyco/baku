@@ -636,8 +636,9 @@ pub fn scen_remote_run_p2p_kill_telemetry(mut h: Harness) -> std.json.Value need
             .None => false
         }
         if !skipped {
+            swr_wait_invite_idle(mut env, ids[wi].clone())?
             let one = Vec.new<str>()
-            one.push(ids[wi].clone())
+            one.push(peer_ids[wi].clone())
             env.wait_workers_idle(one, 30000u64)?
         }
         wi = wi + 1u64

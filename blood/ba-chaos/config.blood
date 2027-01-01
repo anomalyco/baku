@@ -247,6 +247,8 @@ pub struct Config {
     pub watchers: Vec<Watcher>
     pub providers: Vec<Provider>
     pub workloads: Vec<Workload>
+    pub p2p_relay_bin: str
+    pub cloud_ba_bin: str
 }
 
 pub struct Run {
@@ -375,6 +377,9 @@ pub fn Config.to_json(c: Config) -> std.json.Value {
     ro.push("max_usd", std.json.Value.from_f64(c.run.max_usd))
     ro.push("strict_parity_db", std.json.Value.from_f64(c.run.strict_parity_db))
     o.push("run", ro.finish())
+
+    o.push("p2p_relay_bin", std.json.Value.Str { value: c.p2p_relay_bin.clone() })
+    o.push("cloud_ba_bin", std.json.Value.Str { value: c.cloud_ba_bin.clone() })
 
     let ho = std.json.object()
     ho.push("host", std.json.Value.Str { value: c.home.host.clone() })
@@ -673,7 +678,7 @@ pub fn Config.eligible(c: Config, id: str) -> bool {
     if canon == "F6" || canon == "G8" {
         return c.providers.len() > 0u64
     }
-    if canon == "F5" || canon == "F7" || canon == "F8" || canon == "F9" || canon == "F10" || canon == "F11" || canon == "G1" || canon == "G2" || canon == "G3" || canon == "G4" || canon == "G5" || canon == "G6" || canon == "G7" || canon == "G9" || canon == "G10" || canon == "G11" || canon == "G12" || canon == "G13" || canon == "H1" || canon == "H2" || canon == "H3" || canon == "H4" {
+    if canon == "F5" || canon == "F7" || canon == "F8" || canon == "F9" || canon == "F10" || canon == "F11" || canon == "G1" || canon == "G2" || canon == "G3" || canon == "G4" || canon == "G5" || canon == "G6" || canon == "G7" || canon == "G9" || canon == "G10" || canon == "G11" || canon == "G12" || canon == "G13" || canon == "H1" || canon == "H2" || canon == "H3" || canon == "H4" || canon == "I1" || canon == "I2" || canon == "I3" || canon == "I4" || canon == "I5" {
         return true
     }
     false
@@ -710,6 +715,11 @@ pub fn canonical_scenario(raw: str) -> Option<str> {
         "H2" | "preview_bku1_chaos" => .Some("H2"),
         "H3" | "physics_farm_chaos" => .Some("H3"),
         "H4" | "dual_role_frame_chaos" => .Some("H4"),
+        "I1" | "relay_direct_upgrade_ice_restart" => .Some("I1"),
+        "I2" | "relay_backpressure_limit_negotiation" => .Some("I2"),
+        "I3" | "straggler_work_stealing_rebalance" => .Some("I3"),
+        "I4" | "cycles_exit89_sigkill_recovery" => .Some("I4"),
+        "I5" | "cloud_mock_outage_lease_rollover" => .Some("I5"),
         _ => .None
     }
 }
@@ -724,7 +734,7 @@ pub fn fault_id(fault: str) -> Option<str> {
 }
 
 priv fn cfg_decode_config(v: std.json.Value) -> Config fails { ChaosError } {
-    cfg_deny(v, ["run", "home", "workers", "watchers", "providers", "workloads"], "config")?
+    cfg_deny(v, ["run", "home", "workers", "watchers", "providers", "workloads", "p2p_relay_bin", "cloud_ba_bin"], "config")?
     let run = cfg_parse_run(cfg_require(v, "run", "config")?)?
     let home = cfg_parse_home(cfg_require(v, "home", "config")?)?
     let workers = Vec.new<Worker>()
@@ -751,6 +761,8 @@ priv fn cfg_decode_config(v: std.json.Value) -> Config fails { ChaosError } {
     for it in move workload_items {
         workloads.push(cfg_parse_workload(it)?)
     }
+    let p2p_relay_bin = cfg_opt_str_field(v, "p2p_relay_bin", "config")? ?? ""
+    let cloud_ba_bin = cfg_opt_str_field(v, "cloud_ba_bin", "config")? ?? ""
     Config {
         run: run
         home: home
@@ -758,6 +770,8 @@ priv fn cfg_decode_config(v: std.json.Value) -> Config fails { ChaosError } {
         watchers: watchers
         providers: providers
         workloads: workloads
+        p2p_relay_bin: p2p_relay_bin
+        cloud_ba_bin: cloud_ba_bin
     }
 }
 

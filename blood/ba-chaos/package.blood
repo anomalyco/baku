@@ -16,7 +16,7 @@ Package {
     ffi: Ffi {
         symbols: ["ba_chos_*"]
         common: Link {
-            c_sources: ["chaos_os.c"]
+            c_sources: ["chaos_os.c", "cloud_mock.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
         linux: Link {

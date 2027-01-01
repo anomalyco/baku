@@ -809,3 +809,152 @@ test "p2p_watcher_kind_validated_without_legacy_transport" {
     let unknown_bad = try { Config.validate(cfg)?; false } catch { ChaosError { .. } => true }
     assert unknown_bad
 }
+// -- Scenarios I1-I5 tests ------------------------------------------------------------------
+
+test "i_scenarios_aliases_eligibility_and_cli_paths_roundtrip" {
+    let cfg = Config.local_only()?
+    let scenarios = Vec.new<str>()
+    for s in [
+        "I1",
+        "relay_direct_upgrade_ice_restart",
+        "I2",
+        "relay_backpressure_limit_negotiation",
+        "I3",
+        "straggler_work_stealing_rebalance",
+        "I4",
+        "cycles_exit89_sigkill_recovery",
+        "I5",
+        "cloud_mock_outage_lease_rollover",
+    ] {
+        scenarios.push(s.clone())
+    }
+    cfg.run.scenarios = scenarios
+    Config.validate(cfg)?
+    assert canonical_scenario("relay_direct_upgrade_ice_restart") is .Some(i1) && i1 == "I1"
+    assert canonical_scenario("relay_backpressure_limit_negotiation") is .Some(i2) && i2 == "I2"
+    assert canonical_scenario("straggler_work_stealing_rebalance") is .Some(i3) && i3 == "I3"
+    assert canonical_scenario("cycles_exit89_sigkill_recovery") is .Some(i4) && i4 == "I4"
+    assert canonical_scenario("cloud_mock_outage_lease_rollover") is .Some(i5) && i5 == "I5"
+    assert canonical_scenario("I6") is .None
+
+    cfg.p2p_relay_bin = "/opt/p2p-relay"
+    cfg.cloud_ba_bin = "/opt/cloud/bin/ba"
+    let roundtrip = Config.parse(j_encode(Config.to_json(cfg)))?
+    assert roundtrip.p2p_relay_bin == "/opt/p2p-relay"
+    assert roundtrip.cloud_ba_bin == "/opt/cloud/bin/ba"
+    Config.validate(roundtrip)?
+}
+
+test "i_policy_and_limit_helpers_match_contract" {
+    provide { std.sys.Host, ChaosOs } {
+        let row = j_obj()
+        let lim = j_obj()
+        j_set(mut lim, "max_relay_data_bytes", j_u64(65536u64))
+        j_set(mut lim, "max_tx_buf_bytes", j_u64(262144u64))
+        j_set(mut lim, "rate_per_sec", j_u64(60u64))
+        j_set(mut lim, "rate_burst", j_u64(120u64))
+        j_set(mut row, "relay_limits", lim)
+        assert i_relay_limits_match(row.clone(), 65536u64, 262144u64, 60u64, 120u64)
+        assert !i_relay_limits_match(row.clone(), 65536u64, 458752u64, 60u64, 120u64)
+        assert !i_relay_limits_match(row, 65536u64, 262144u64, 240u64, 480u64)
+
+        let (code, reason, dsig) = i_error_code_reason(
+            "{\"error\":{\"code\":\"cycles_render_failed\",\"details\":{\"reason\":\"worker_render_failed\",\"d_sig\":9}}}",
+            "",
+        )
+        assert code == "cycles_render_failed"
+        assert reason == "worker_render_failed"
+        assert dsig == "9"
+
+        let (code2, reason2, _dsig2) = i_error_code_reason(
+            "",
+            "{\"error\":{\"code\":\"cycles_render_failed\",\"details\":{\"reason\":\"worker_render_failed\"}}}",
+        )
+        assert code2 == "cycles_render_failed"
+        assert reason2 == "worker_render_failed"
+
+        let summary = j_obj()
+        j_set(mut summary, "active_pods", j_u64(2u64))
+        j_set(mut summary, "usd_per_hour", j_str("3.10"))
+        j_set(mut summary, "headroom_micro_hr", j_u64(12345u64))
+        assert i_json_u64_flex(summary.clone(), "active_pods") == .Some(2u64)
+        assert i_json_num(summary.clone(), "usd_per_hour") == .Some(3.1f64)
+        assert i_json_u64_flex(summary, "headroom_micro_hr") == .Some(12345u64)
+
+        let tmp = fs_mkdtemp(fs_temp_dir(), "ba-i-helpers-")?
+        defer { fs_remove_tree(tmp.clone()) }
+        let policy_path = path_join(tmp.clone(), "farm-policy.json")
+        let pol = j_obj()
+        j_set(mut pol, "device", j_str("CPU"))
+        j_set(mut pol, "loopback", j_bool(true))
+        j_set(mut pol, "relay", j_bool(false))
+        j_set(mut pol, "mdns", j_bool(false))
+        swm_write_private_file(policy_path.clone(), std.bytes.of_str(j_encode(pol)).view_of())?
+        i_write_policy_fields(policy_path.clone(), false, true, true, "http://127.0.0.1:9999/", "127.0.0.1:3478")?
+        let written = j_parse_bytes(fs_read(policy_path)?)?
+        assert j_bool_at(written.clone(), "loopback") == .Some(false)
+        assert j_bool_at(written.clone(), "relay") == .Some(true)
+        assert j_bool_at(written.clone(), "relay_only") == .Some(true)
+        assert j_str_at(written.clone(), "relay_url") == .Some("http://127.0.0.1:9999/")
+        assert j_str_at(written, "device") == .Some("CPU")
+    }
+}
+
+test "i_cycles_wrapper_process_controls_faults_and_serve_stdio" {
+    provide { std.sys.Host, ChaosOs } {
+        let tmp = fs_mkdtemp(fs_temp_dir(), "ba-i-cw-")?
+        defer { fs_remove_tree(tmp.clone()) }
+        let real = path_join(tmp.clone(), "real-cycles")
+        let script = r##"#!/bin/sh
+if [ "${1:-}" = "--serve" ] && [ "${2:-}" = "stdio" ]; then
+  while IFS= read -r line; do printf 'serve:%s\n' "$line"; done
+  exit 0
+fi
+printf 'real:%s\n' "$*"
+"##
+        fs_write_text(real.clone(), script)?
+        let _ = ChaosOs.chmod(std.bytes.of_str(real.clone()), 0o755u32)
+        let root = path_join(tmp, "wrap")
+        let cw = i_cycles_wrapper(root, real)?
+        let spec = CmdSpec.new(cw.bin.clone())
+        spec.args.push("render")
+        spec.stdin_mode = IO_NULL
+        spec.stdout_mode = IO_PIPE
+        spec.stderr_mode = IO_PIPE
+        i_write_ctrl(cw.dir.clone(), "cycles-exit89-count", "1\n")?
+        let r1 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        assert r1.0 == 89i32
+        let r2 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        assert r2.0 == 0i32
+        let out2 = std.text.from_utf8_lossy(r2.1.view_of())
+        assert std.text.trim(out2) == "real:render"
+        assert i_cycles_count(cw.dir.clone()) == 2u64
+
+        i_write_ctrl(cw.dir.clone(), "cycles-sigkill-count", "1\n")?
+        let r3 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        assert r3.0 != 0i32
+        assert i_cycles_count(cw.dir.clone()) == 3u64
+
+        i_cycles_delay(cw.dir.clone(), "0.05")?
+        let t0 = now_mono_ns()
+        let r4 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        let elapsed_ms = (now_mono_ns() - t0) / 1_000_000u64
+        assert r4.0 == 0i32
+        assert elapsed_ms >= 30u64
+        i_write_ctrl(cw.dir.clone(), "cycles-delay-s", "0\n")?
+
+        let serve_spec = CmdSpec.new(cw.bin.clone())
+        serve_spec.args.push("--serve")
+        serve_spec.args.push("stdio")
+        serve_spec.stdin_mode = IO_PIPE
+        serve_spec.stdout_mode = IO_PIPE
+        serve_spec.stderr_mode = IO_PIPE
+        let input = std.bytes.of_str("{\"bsg_path\":\"/x\"}\n{\"ping\":1}\n")
+        let r5 = os_run_output_timeout(serve_spec, .Some(input), 5000u64, false)?
+        assert r5.0 == 0i32
+        let serve_out = std.text.from_utf8_lossy(r5.1.view_of())
+        assert std.text.contains(serve_out, "serve:{\"bsg_path\":\"/x\"}")
+        assert std.text.contains(serve_out, "serve:{\"ping\":1}")
+        assert i_cycles_count(cw.dir.clone()) >= 6u64
+    }
+}

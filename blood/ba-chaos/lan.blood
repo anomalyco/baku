@@ -415,6 +415,9 @@ priv fn lan_env_map(l: Lane, remote: bool) -> Vec<(str, str)> needs { std.sys.En
             env.push((pair.0.clone(), pair.1.clone()))
         }
     }
+    for pair in l.extra_env {
+        env.push((pair.0.clone(), pair.1.clone()))
+    }
     env
 }
 
@@ -732,6 +735,7 @@ pub fn Lane.prepare(worker: Worker, loopback: bool, deadline_ns: u64) -> Lane ne
         loopback: loopback,
         remote_path: remote_path,
         remote_env: remote_env,
+        extra_env: Vec.new<(str, str)>(),
         deadline: deadline_ns,
         owned_handle: std.sync.Atomic.new(-1i64),
         owned_pid: std.sync.Atomic.new(0u32),
@@ -771,6 +775,17 @@ pub fn Lane.start(worker: Worker, loopback: bool, deadline_ns: u64) -> Lane need
 
 pub fn Lane.root_path(l: Lane) -> str {
     l.root.clone()
+}
+
+pub fn Lane.set_env(mut l: Lane, key: str, value: str) needs { std.sys.Env } {
+    let kept = Vec.new<(str, str)>()
+    for kv in l.extra_env {
+        if kv.0 != key {
+            kept.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    kept.push((key.clone(), value.clone()))
+    l.extra_env = kept
 }
 
 pub fn Lane.join(l: Lane, ticket: str) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
@@ -1452,6 +1467,7 @@ pub struct Lane {
     priv loopback: bool
     priv remote_path: str
     priv remote_env: Vec<(str, str)>
+    priv extra_env: Vec<(str, str)>
     priv deadline: u64
     priv owned_handle: std.sync.Atomic<i64>
     priv owned_pid: std.sync.Atomic<u32>

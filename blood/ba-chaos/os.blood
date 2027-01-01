@@ -93,6 +93,18 @@ pub shareable extern service ChaosOs {
     fn http_srv_stop(h: i64) = "ba_chos_http_srv_stop"
 
     fn env_all() -> i32 = "ba_chos_env_all"
+
+    fn lan_ipv4(mut out: [u8]) -> i32 = "ba_chos_lan_ipv4"
+    fn pick_udp_port(mut out_port: u16) -> i32 = "ba_chos_pick_udp_port"
+    fn pick_tcp_port(mut out_port: u16) -> i32 = "ba_chos_pick_tcp_port"
+    fn symlink(target: [u8], link_path: [u8]) -> i32 = "ba_chos_symlink"
+    fn tcp_throttle_start(ip_be: u32, target_port: u16, bps: u64, mut out_port: u16) -> i64 = "ba_chos_tcp_throttle_start"
+    fn tcp_throttle_stop(h: i64) = "ba_chos_tcp_throttle_stop"
+    fn cloud_mock_start(daemon: [u8], device: [u8], cw: [u8], root: [u8], mut out_port: u16) -> i64 = "ba_chos_cloud_mock_start"
+    fn cloud_mock_stop(h: i64) = "ba_chos_cloud_mock_stop"
+    fn cloud_mock_fault(h: i64, target: i32, action: i32, code: u32) -> i32 = "ba_chos_cloud_mock_fault"
+    fn cloud_mock_outage(h: i64, mode: i32, code: u32) -> i32 = "ba_chos_cloud_mock_outage"
+    fn cloud_mock_stats(h: i64, mut out: [u64]) -> i32 = "ba_chos_cloud_mock_stats"
 }
 
 pub struct CmdSpec {
@@ -931,3 +943,120 @@ pub fn os_signal_name(sig: i32) -> Option<str> needs { ChaosOs } {
 
 
 
+
+pub fn os_lan_ipv4() -> Option<str> needs { ChaosOs } {
+    let oct: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let rc = ChaosOs.lan_ipv4(mut oct)
+    if rc != 0i32 {
+        return .None
+    }
+    .Some("${oct[0u64].to_u64()}.${oct[1u64].to_u64()}.${oct[2u64].to_u64()}.${oct[3u64].to_u64()}")
+}
+
+pub fn os_pick_udp_port() -> Option<u16> needs { ChaosOs } {
+    let port: u16 = 0u16
+    let rc = ChaosOs.pick_udp_port(mut port)
+    if rc == 0i32 && port != 0u16 {
+        return .Some(port)
+    }
+    .None
+}
+
+pub fn os_pick_tcp_port() -> Option<u16> needs { ChaosOs } {
+    let port: u16 = 0u16
+    let rc = ChaosOs.pick_tcp_port(mut port)
+    if rc == 0i32 && port != 0u16 {
+        return .Some(port)
+    }
+    .None
+}
+
+pub fn os_symlink(target: str, link_path: str) -> bool needs { ChaosOs } {
+    let t = std.bytes.of_str(target)
+    let l = std.bytes.of_str(link_path)
+    ChaosOs.symlink(t.view_of(), l.view_of()) == 0i32
+}
+
+pub fn os_ipv4_be(ip: str) -> u32 {
+    let parts = std.text.split(ip, ".")
+    if parts.len() != 4u64 {
+        return 0u32
+    }
+    let a = parse_u8_opt(parts[0u64]) ?? 0u8
+    let b = parse_u8_opt(parts[1u64]) ?? 0u8
+    let c = parse_u8_opt(parts[2u64]) ?? 0u8
+    let d = parse_u8_opt(parts[3u64]) ?? 0u8
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+pub fn os_tcp_throttle_start(ip: str, port: u16, bps: u64) -> (i64, u16) needs { ChaosOs } fails { ChaosError } {
+    let out_port: u16 = 0u16
+    let h = ChaosOs.tcp_throttle_start(os_ipv4_be(ip), port, bps, mut out_port)
+    if h <= 0i64 || out_port == 0u16 {
+        fail os_last_err("start TCP throttle proxy")
+    }
+    (h, out_port)
+}
+
+pub fn os_tcp_throttle_stop(h: i64) needs { ChaosOs } {
+    if h > 0i64 {
+        ChaosOs.tcp_throttle_stop(h)
+    }
+}
+
+pub fn os_cloud_mock_start(daemon: str, device: str, cw: str, root: str) -> (i64, u16) needs { ChaosOs } fails { ChaosError } {
+    let out_port: u16 = 0u16
+    let d = std.bytes.of_str(daemon)
+    let dev = std.bytes.of_str(device)
+    let c = std.bytes.of_str(cw)
+    let r = std.bytes.of_str(root)
+    let h = ChaosOs.cloud_mock_start(d.view_of(), dev.view_of(), c.view_of(), r.view_of(), mut out_port)
+    if h <= 0i64 || out_port == 0u16 {
+        fail os_last_err("start cloud provider mock")
+    }
+    (h, out_port)
+}
+
+pub fn os_cloud_mock_stop(h: i64) needs { ChaosOs } {
+    if h > 0i64 {
+        ChaosOs.cloud_mock_stop(h)
+    }
+}
+
+pub fn os_cloud_mock_fault(h: i64, target: i32, action: i32, code: u32) needs { ChaosOs } fails { ChaosError } {
+    if ChaosOs.cloud_mock_fault(h, target, action, code) != 0i32 {
+        fail cerr("cloud mock fault queue full or invalid")
+    }
+}
+
+pub fn os_cloud_mock_outage(h: i64, mode: i32, code: u32) needs { ChaosOs } fails { ChaosError } {
+    if ChaosOs.cloud_mock_outage(h, mode, code) != 0i32 {
+        fail cerr("cloud mock outage injection failed")
+    }
+}
+
+pub fn os_cloud_mock_stats(h: i64) -> Vec<u64> needs { ChaosOs } {
+    let buf: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let rc = ChaosOs.cloud_mock_stats(h, mut buf)
+    let out = Vec.new<u64>()
+    if rc == 0i32 {
+        let i: u64 = 0u64
+        while i < 9u64 {
+            out.push(buf[i])
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn parse_u8_opt(s: str) -> Option<u8> {
+    match parse_u16_opt(s) {
+        .Some(v) => {
+            if v <= 255u16 {
+                return .Some(v.to_u8())
+            }
+            .None
+        }
+        .None => .None
+    }
+}

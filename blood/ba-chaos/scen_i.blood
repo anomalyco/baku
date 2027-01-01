@@ -1,0 +1,1147 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Scenarios I1-I5: relay/direct upgrade, relay backpressure, straggler work
+// stealing, cycles fault recovery, and cloud-mock outage/lease rollover.
+
+priv fn i1_worker_ready(row_opt: Option<std.json.Value>) -> bool {
+    let row = match row_opt {
+        .Some(r) => r
+        .None => return false
+    }
+    let srflx = j_str_at(row.clone(), "srflx") ?? ""
+    let path_detail = j_str_at(row.clone(), "path_detail") ?? ""
+    let path = j_str_at(row.clone(), "path") ?? ""
+    srflx.len() > 0u64 && (path_detail == "relay" || path == "relay")
+}
+
+priv fn i1_worker_direct(row_opt: Option<std.json.Value>) -> bool {
+    let row = match row_opt {
+        .Some(r) => r
+        .None => return false
+    }
+    let path_detail = j_str_at(row.clone(), "path_detail") ?? ""
+    let path = j_str_at(row.clone(), "path") ?? ""
+    let direct = std.text.starts_with(std.text.ascii_lower_str(path_detail.clone()), "direct")
+        || path == "direct"
+    let up = (j_u64_at(row.clone(), "direct_upgrades") ?? 0u64) >= 1u64
+    let restarts = (j_u64_at(row.clone(), "ice_restarts") ?? 0u64) >= 1u64
+    direct && up && restarts
+}
+
+pub fn scen_i_relay_upgrade(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let lan_ip = match os_lan_ipv4() {
+        .Some(ip) => ip
+        .None => fail cerr("I1 requires a non-loopback LAN IPv4 address for relay policy")
+    }
+    let env = IsolatedHome.new(h, "ba-i1-", "CPU", false, true)?
+    defer { env.close() }
+    let relay = i_relay_start(
+        path_join(h.root.clone(), "i1-relay"),
+        h.cfg.p2p_relay_bin.clone(),
+        "0.0.0.0",
+        lan_ip.clone(),
+        1048576u64,
+        120u32,
+        240u32,
+        h.deadline_ns,
+    )?
+    defer { relay.stop() }
+    let gate_dir = path_join(env.base.clone(), "udp-gate")
+    let gate_so = i_build_udp_gate(gate_dir)?
+    let gate_file = path_join(path_join(env.base.clone(), "udp-gate"), "blocked")
+    fs_write_text(gate_file.clone(), "blocked\n")?
+    let allow_ports = "${relay.stun_port.to_u64()},53"
+    env.extra_env.push(("LD_PRELOAD", gate_so.clone()))
+    env.extra_env.push(("BA_CHAOS_UDP_GATE_FILE", gate_file.clone()))
+    env.extra_env.push(("BA_CHAOS_UDP_GATE_ALLOW_PORTS", allow_ports.clone()))
+    i_patch_home_policy(env, false, true, false, relay.url.clone(), relay.stun_addr.clone())?
+
+    let frames = 16u32
+    let width = 160u32
+    let height = 120u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "i1-scene")
+    let _built = swm_build_textured_blend(mut env, "chaos", scene_dir.clone(), 3u32, 512u32, frames)?
+    let samples = swm_calibrate_cpu_samples(mut env, "chaos", path_join(scene_dir, "probe"), width, height, 420.0f64, 8192u32)?
+    let lane = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "i1-w1"), false, env.deadline)?
+    defer {
+        let _ = try {
+            lane.cleanup()?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    lane.set_env("LD_PRELOAD", gate_so.clone())
+    lane.set_env("BA_CHAOS_UDP_GATE_FILE", gate_file.clone())
+    lane.set_env("BA_CHAOS_UDP_GATE_ALLOW_PORTS", allow_ports.clone())
+    i_patch_lane_policy(lane, false, true, false, relay.url.clone(), relay.stun_addr.clone())?
+    i_lane_join(mut env, lane)?
+    env.wait_workers_idle([lane.id.clone()], 30000u64)?
+    let initial_pid = match i_lane_broker_pid(lane) {
+        .Some(p) => p
+        .None => fail cerr("I1 worker broker pid missing")
+    }
+    let home_id = i_home_id(env)?
+
+    let w = Workload {
+        name: "i1"
+        scene: "synthetic"
+        width: width
+        height: height
+        samples: samples
+        frames: frames
+        chunk_size: 1u32
+        calibration: "off"
+    }
+    let out_dir = path_join(h.root.clone(), "i1-out")
+    let render_args = i_render_args(w.clone(), out_dir.clone(), i_empty_strs().view_of())
+    let bg = env.spawn_render("chaos", render_args, i_empty_envs())?
+    defer { bg.close() }
+
+    let saw_relay = false
+    let saw_srflx_both = false
+    let initial_gen: u64 = 0u64
+    let initial_relay_bytes: u64 = 0u64
+    let relay_deadline = now_mono_ms() + 90000u64
+    while !(saw_relay && saw_srflx_both) {
+        env.check()?
+        ensure_ok(!bg.finished()?, "I1 render finished before relay path and srflx were observed")?
+        let hs = i_home_status(mut env)?
+        let ws = i_lane_status(lane)?
+        let hrow = match i_find_worker_row(hs.clone(), lane.id.clone()) {
+            .Some(r) => Option.Some(r)
+            .None => i_find_worker_row(hs.clone(), home_id.clone())
+        }
+        let wrow = i_self_row(ws.clone(), lane.id.clone())
+        let h_ready = i1_worker_ready(hrow.clone())
+        let w_ready = i1_worker_ready(wrow.clone())
+        if h_ready && w_ready {
+            saw_srflx_both = true
+            saw_relay = true
+            if wrow is .Some(wr) {
+                initial_gen = j_u64_at(wr.clone(), "ice_gen") ?? 0u64
+                initial_relay_bytes = (j_u64_at(wr.clone(), "bytes_tx_relay") ?? 0u64)
+                    + (j_u64_at(wr.clone(), "bytes_rx_relay") ?? 0u64)
+            }
+            break
+        }
+        ensure_ok(now_mono_ms() < relay_deadline, "I1 timed out waiting for relay path with srflx on both sides")?
+        env.pause(120u64)?
+    }
+    let home_srflx = match i_find_worker_row(i_home_status(mut env)?, lane.id.clone()) {
+        .Some(r) => j_str_at(r, "srflx") ?? ""
+        .None => ""
+    }
+    let worker_srflx = match i_self_row(i_lane_status(lane)?, lane.id.clone()) {
+        .Some(r) => j_str_at(r, "srflx") ?? ""
+        .None => ""
+    }
+    fs_remove_file(gate_file.clone())
+
+    let saw_direct = false
+    let final_home = j_null()
+    let final_worker = j_null()
+    let upgrade_deadline = now_mono_ms() + 90000u64
+    while !saw_direct {
+        env.check()?
+        let hs = i_home_status(mut env)?
+        let ws = i_lane_status(lane)?
+        let hrow = match i_find_worker_row(hs.clone(), lane.id.clone()) {
+            .Some(r) => Option.Some(r)
+            .None => i_find_worker_row(hs, home_id.clone())
+        }
+        let wrow = i_self_row(ws.clone(), lane.id.clone())
+        let both_direct = i1_worker_direct(hrow.clone()) && i1_worker_direct(wrow.clone())
+        if both_direct {
+            saw_direct = true
+            final_home = match hrow { .Some(r) => r, .None => j_null() }
+            final_worker = match wrow { .Some(r) => r, .None => j_null() }
+            break
+        }
+        if bg.finished()? {
+            // A completed render can still finish the ICE upgrade; poll briefly without traffic.
+        }
+        ensure_ok(now_mono_ms() < upgrade_deadline, "I1 timed out waiting for direct upgrade and ICE restart")?
+        env.pause(150u64)?
+    }
+    ensure_ok(i_lane_broker_pid(lane) == .Some(initial_pid), "I1 ICE restart replaced the worker broker pid")?
+    ensure_ok((j_u64_at(final_worker.clone(), "ice_gen") ?? 0u64) > initial_gen, "I1 ice_gen did not advance on upgrade")?
+    let direct_tx = j_u64_at(final_worker.clone(), "bytes_tx_direct") ?? 0u64
+    let direct_rx = j_u64_at(final_worker.clone(), "bytes_rx_direct") ?? 0u64
+    ensure_ok(direct_tx + direct_rx > 0u64, "I1 direct path carried zero bytes after upgrade")?
+    let relay_tx = j_u64_at(final_worker.clone(), "bytes_tx_relay") ?? 0u64
+    let relay_rx = j_u64_at(final_worker.clone(), "bytes_rx_relay") ?? 0u64
+    ensure_ok(relay_tx + relay_rx > 0u64 || initial_relay_bytes > 0u64, "I1 relay path carried zero bytes before upgrade")?
+
+    let receipt = bg.wait_json()?
+    let hashes = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    env.wait_workers_idle([lane.id.clone()], 30000u64)?
+    let oracle_dir = path_join(h.root.clone(), "i1-oracle")
+    let oracle_flags = Vec.new<str>()
+    oracle_flags.push("--worker")
+    oracle_flags.push("home")
+    let oracle_args = i_render_args(w, oracle_dir.clone(), oracle_flags.view_of())
+    let _oracle = env.ba_session("chaos", oracle_args, i_empty_envs())?
+    let oracle_hashes = swm_audit_png_sequence(oracle_dir.clone(), frames, width, height)?
+    let db = scen_psnr(oracle_dir.clone(), out_dir.clone(), frames)?
+    let min_db = if h.cfg.run.strict_parity_db > 0.0f64 { h.cfg.run.strict_parity_db } else { 30.0f64 }
+    ensure_ok(db >= min_db, "I1 farm/oracle parity ${fmt_f64(db, 2u8)} dB < ${fmt_f64(min_db, 2u8)} dB")?
+
+    let out = j_obj()
+    j_set(mut out, "lan_ip", j_str(lan_ip))
+    j_set(mut out, "relay_url", j_str(relay.url.clone()))
+    j_set(mut out, "stun_addr", j_str(relay.stun_addr.clone()))
+    j_set(mut out, "home_srflx", j_str(home_srflx))
+    j_set(mut out, "worker_srflx", j_str(worker_srflx))
+    j_set(mut out, "initial_ice_gen", j_u64(initial_gen))
+    j_set(mut out, "final_worker", final_worker.clone())
+    j_set(mut out, "final_home", final_home.clone())
+    j_set(mut out, "worker_pid_preserved", j_bool(true))
+    j_set(mut out, "relay_bytes_before", j_u64(initial_relay_bytes))
+    j_set(mut out, "direct_bytes_after", j_u64(direct_tx + direct_rx))
+    j_set(mut out, "oracle_psnr_db", j_f64(db))
+    j_set(mut out, "oracle_exact", j_bool(i_png_hashes_equal(oracle_hashes.view_of(), hashes.view_of())))
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "receipt", receipt)
+    out
+}
+
+priv fn i2_run_round(
+    mut h: Harness,
+    tag: str,
+    max_data_tx: u64,
+    rate_per_sec: u32,
+    rate_burst: u32,
+    bps: u64,
+    tex_count: u32,
+    frames: u32,
+    require_bp: bool,
+) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-${tag}-", "CPU", false, true)?
+    defer { env.close() }
+    let relay = i_relay_start(
+        path_join(h.root.clone(), "${tag}-relay"),
+        h.cfg.p2p_relay_bin.clone(),
+        "127.0.0.1",
+        "127.0.0.1",
+        max_data_tx,
+        rate_per_sec,
+        rate_burst,
+        h.deadline_ns,
+    )?
+    defer { relay.stop() }
+    let (proxy_h, proxy_port) = os_tcp_throttle_start("127.0.0.1", relay.port, bps)?
+    defer { os_tcp_throttle_stop(proxy_h) }
+    let proxy_url = "http://127.0.0.1:${proxy_port.to_u64()}/"
+    i_patch_home_policy(env, false, true, true, proxy_url.clone(), relay.stun_addr.clone())?
+    let width = 192u32
+    let height = 128u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "${tag}-scene")
+    let built = swm_build_textured_blend(mut env, "chaos", scene_dir.clone(), tex_count, 1024u32, frames)?
+    let blend_bytes = built.1
+    ensure_ok(blend_bytes >= 2097152u64, "I2 expected multi-MiB packed scene, got ${blend_bytes} bytes")?
+    let samples = swm_calibrate_cpu_samples(mut env, "chaos", path_join(scene_dir, "probe"), width, height, 120.0f64, 4096u32)?
+    let lane = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "${tag}-w1"), false, env.deadline)?
+    defer {
+        let _ = try {
+            lane.cleanup()?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    i_patch_lane_policy(lane, false, true, true, proxy_url.clone(), relay.stun_addr.clone())?
+    i_lane_join(mut env, lane)?
+    env.wait_workers_idle([lane.id.clone()], 30000u64)?
+    let w = Workload {
+        name: tag.clone()
+        scene: "synthetic"
+        width: width
+        height: height
+        samples: samples
+        frames: frames
+        chunk_size: 1u32
+        calibration: "off"
+    }
+    let out_dir = path_join(h.root.clone(), "${tag}-out")
+    let render_args = i_render_args(w, out_dir.clone(), i_empty_strs().view_of())
+    let bg = env.spawn_render("chaos", render_args, i_empty_envs())?
+    defer { bg.close() }
+    let saw_limits = false
+    let saw_bp_pause = false
+    let saw_bp_resume = false
+    let max_relay_bytes: u64 = 0u64
+    let direct_bytes: u64 = 0u64
+    let expected_tx = max_data_tx
+    let expected_data = if max_data_tx > 65536u64 { 65536u64 } else { max_data_tx }
+    let last_row = j_null()
+    let poll_deadline = now_mono_ms() + 180000u64
+    while !bg.finished()? {
+        env.check()?
+        let hs = i_home_status(mut env)?
+        match i_find_worker_row(hs, lane.id.clone()) {
+            .Some(row) => {
+                last_row = row.clone()
+                if i_relay_limits_match(row.clone(), expected_data, expected_tx, rate_per_sec.to_u64(), rate_burst.to_u64()) {
+                    saw_limits = true
+                }
+                let rbytes = (j_u64_at(row.clone(), "bytes_tx_relay") ?? 0u64)
+                    + (j_u64_at(row.clone(), "bytes_rx_relay") ?? 0u64)
+                if rbytes > max_relay_bytes {
+                    max_relay_bytes = rbytes
+                }
+                direct_bytes = std.num.max(
+                    direct_bytes,
+                    (j_u64_at(row.clone(), "bytes_tx_direct") ?? 0u64)
+                        + (j_u64_at(row.clone(), "bytes_rx_direct") ?? 0u64),
+                )
+                if (j_u64_at(row.clone(), "relay_bp_pauses") ?? 0u64) > 0u64 {
+                    saw_bp_pause = true
+                }
+                if (j_u64_at(row, "relay_bp_resumes") ?? 0u64) > 0u64 {
+                    saw_bp_resume = true
+                }
+            }
+            .None => {}
+        }
+        ensure_ok(now_mono_ms() < poll_deadline, "I2 render exceeded poll window")?
+        env.pause(80u64)?
+    }
+    let receipt = bg.wait_json()?
+    let hashes = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    // Allow periodic relay stats (1s) to flush after the transfer.
+    env.pause(1400u64)?
+    let stats = relay.stats()
+    let hs = i_home_status(mut env)?
+    let final_row = match i_find_worker_row(hs, lane.id.clone()) {
+        .Some(r) => r
+        .None => last_row.clone()
+    }
+    let lim_ok = i_relay_limits_match(final_row.clone(), expected_data, expected_tx, rate_per_sec.to_u64(), rate_burst.to_u64())
+    ensure_ok(lim_ok || saw_limits, "I2 relay_limits did not match advertised ${expected_data}/${expected_tx}/${rate_per_sec}/${rate_burst}: ${j_encode(final_row.clone())}")?
+    ensure_ok(direct_bytes == 0u64, "I2 relay_only leaked direct bytes: ${direct_bytes}")?
+    ensure_ok((j_u64_at(final_row.clone(), "bytes_tx_direct") ?? 0u64) == 0u64
+        && (j_u64_at(final_row.clone(), "bytes_rx_direct") ?? 0u64) == 0u64, "I2 final worker row has direct bytes")?
+    ensure_ok(max_relay_bytes > 0u64 || (j_u64_at(final_row.clone(), "bytes_tx_relay") ?? 0u64)
+        + (j_u64_at(final_row.clone(), "bytes_rx_relay") ?? 0u64) > 0u64, "I2 relay path carried zero bytes")?
+    ensure_ok(stats.dropped_data_tx == 0u64 && stats.bp_drop == 0u64, "I2 relay dropped data frames (dropped_data_tx=${stats.dropped_data_tx}, bp_drop=${stats.bp_drop})")?
+    ensure_ok((j_u64_at(final_row.clone(), "relay_bp_drops") ?? 0u64) == 0u64, "I2 worker observed relay backpressure drops")?
+    if require_bp {
+        ensure_ok(stats.bp_pause > 0u64 && stats.bp_resume > 0u64, "I2 relay backpressure not exercised (bp_pause=${stats.bp_pause}, bp_resume=${stats.bp_resume})")?
+        ensure_ok(saw_bp_pause || (j_u64_at(final_row.clone(), "relay_bp_pauses") ?? 0u64) > 0u64, "I2 worker did not record relay_bp_pauses")?
+        ensure_ok(saw_bp_resume || (j_u64_at(final_row.clone(), "relay_bp_resumes") ?? 0u64) > 0u64, "I2 worker did not record relay_bp_resumes")?
+    }
+    let out = j_obj()
+    j_set(mut out, "relay_url", j_str(proxy_url))
+    j_set(mut out, "blend_bytes", j_u64(blend_bytes))
+    j_set(mut out, "expected_max_relay_data_bytes", j_u64(expected_data))
+    j_set(mut out, "expected_max_tx_buf_bytes", j_u64(expected_tx))
+    j_set(mut out, "expected_rate_per_sec", j_u64(rate_per_sec.to_u64()))
+    j_set(mut out, "expected_rate_burst", j_u64(rate_burst.to_u64()))
+    j_set(mut out, "limits_observed", j_bool(lim_ok || saw_limits))
+    j_set(mut out, "relay_bytes", j_u64(max_relay_bytes))
+    j_set(mut out, "direct_bytes", j_u64(direct_bytes))
+    j_set(mut out, "relay_stats_samples", j_u64(stats.samples))
+    j_set(mut out, "relay_bp_pause", j_u64(stats.bp_pause))
+    j_set(mut out, "relay_bp_resume", j_u64(stats.bp_resume))
+    j_set(mut out, "relay_bp_drops", j_u64(stats.bp_drop))
+    j_set(mut out, "worker_row", final_row.clone())
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "receipt", receipt)
+    out
+}
+
+pub fn scen_i_relay_backpressure(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let round1 = i2_run_round(mut h, "i2a", 262144u64, 60u32, 120u32, 131072u64, 2u32, 3u32, true)?
+    let round2 = i2_run_round(mut h, "i2b", 458752u64, 240u32, 480u32, 0u64, 1u32, 2u32, false)?
+    let out = j_obj()
+    j_set(mut out, "round1", round1)
+    j_set(mut out, "round2", round2)
+    j_set(mut out, "second_limit_round_adapted", j_bool(true))
+    out
+}
+
+pub fn scen_i_straggler(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let real_cycles = match i_resolve_real_cycles_worker(h.cfg.home.ba_bin.clone()) {
+        .Some(b) => b
+        .None => fail cerr("I3 requires a real cycles worker (BA_CYCLES_WORKER/BAKU_CYCLES_WORKER or sibling ba-cycles-worker)")
+    }
+    let env = IsolatedHome.new(h, "ba-i3-", "CPU", false, false)?
+    defer { env.close() }
+    let home_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/home"), real_cycles.clone())?
+    let slow_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/slow"), real_cycles.clone())?
+    let fast_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/fast"), real_cycles.clone())?
+    env.extra_env.push(("BA_CYCLES_WORKER", home_w.bin.clone()))
+    env.extra_env.push(("BAKU_CYCLES_WORKER", home_w.bin.clone()))
+
+    let frames = 8u32
+    let width = 192u32
+    let height = 128u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "i3-scene")
+    let _built = swm_build_textured_blend(mut env, "chaos", scene_dir.clone(), 1u32, 256u32, frames)?
+    let samples = swm_calibrate_cpu_samples(mut env, "chaos", path_join(scene_dir, "probe"), width, height, 140.0f64, 8192u32)?
+
+    let slow = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "i3-slow"), true, env.deadline)?
+    defer {
+        let _ = try {
+            slow.cleanup()?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    let fast = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "i3-fast"), true, env.deadline)?
+    defer {
+        let _ = try {
+            fast.cleanup()?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    slow.set_env("BA_CYCLES_WORKER", slow_w.bin.clone())
+    slow.set_env("BAKU_CYCLES_WORKER", slow_w.bin.clone())
+    fast.set_env("BA_CYCLES_WORKER", fast_w.bin.clone())
+    fast.set_env("BAKU_CYCLES_WORKER", fast_w.bin.clone())
+    i_lane_join(mut env, slow)?
+    i_lane_join(mut env, fast)?
+    env.wait_workers_idle([slow.id.clone(), fast.id.clone()], 30000u64)?
+    let slow_pid = match i_lane_broker_pid(slow) {
+        .Some(p) => p
+        .None => fail cerr("I3 slow worker broker pid missing")
+    }
+    i_cycles_delay(home_w.dir.clone(), "12.0")?
+    i_cycles_delay(slow_w.dir.clone(), "12.0")?
+
+    let w = Workload {
+        name: "i3"
+        scene: "synthetic"
+        width: width
+        height: height
+        samples: samples
+        frames: frames
+        chunk_size: 1u32
+        calibration: "off"
+    }
+    let out_dir = path_join(h.root.clone(), "i3-out")
+    let render_args = i_render_args(w.clone(), out_dir.clone(), i_empty_strs().view_of())
+    let bg = env.spawn_render("chaos", render_args, i_empty_envs())?
+    defer { bg.close() }
+
+    let saw_slow_leased = false
+    let slow_alive = true
+    let saw_steal = false
+    let poll_deadline = now_mono_ms() + 240000u64
+    while !bg.finished()? {
+        env.check()?
+        if !os_proc_alive(slow_pid) {
+            slow_alive = false
+        }
+        let hs = i_home_status(mut env)?
+        match i_find_worker_row(hs.clone(), slow.id.clone()) {
+            .Some(row) => {
+                let st = j_str_at(row.clone(), "state") ?? ""
+                let leased = match j_get(row, "leased_frames") {
+                    .Some(v) => j_arr_items(v)
+                    .None => Vec.new<std.json.Value>()
+                }
+                if st == "rendering" && leased.len() > 0u64 {
+                    saw_slow_leased = true
+                }
+            }
+            .None => {}
+        }
+        for job in i_status_jobs(hs) {
+            if j_str_at(job.clone(), "session") is .Some(s) {
+                if s == "chaos" {
+                    if (j_u64_at(job.clone(), "stolen_frames") ?? 0u64)
+                        + (j_u64_at(job, "speculative_leases") ?? 0u64) > 0u64 {
+                        saw_steal = true
+                    }
+                }
+            }
+        }
+        ensure_ok(now_mono_ms() < poll_deadline, "I3 render exceeded poll window")?
+        env.pause(100u64)?
+    }
+    let receipt = bg.wait_json()?
+    env.wait_workers_idle([slow.id.clone(), fast.id.clone()], 30000u64)?
+    env.pause(250u64)?
+    ensure_ok(slow_alive && os_proc_alive(slow_pid), "I3 slow worker broker died (must stay alive via cycles delay)")?
+    ensure_ok(saw_slow_leased, "I3 slow worker never held a leased frame")?
+
+    let hashes = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    let sizes_before = Vec.new<u64>()
+    let mtimes_before = Vec.new<u64>()
+    let fi: u64 = 1u64
+    while fi <= frames.to_u64() {
+        let fp = path_join(out_dir.clone(), "frame_${fmt_u64_pad(fi, 4u64)}.png")
+        let st = i_file_mtime_size(fp)?
+        sizes_before.push(st.1)
+        mtimes_before.push(st.0)
+        fi = fi + 1u64
+    }
+    env.pause(500u64)?
+    let hashes2 = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    let fi2: u64 = 1u64
+    let files_unchanged = true
+    while fi2 <= frames.to_u64() {
+        let fp = path_join(out_dir.clone(), "frame_${fmt_u64_pad(fi2, 4u64)}.png")
+        let st = i_file_mtime_size(fp)?
+        if st.1 != sizes_before[fi2 - 1u64] || st.0 != mtimes_before[fi2 - 1u64] {
+            files_unchanged = false
+        }
+        fi2 = fi2 + 1u64
+    }
+    ensure_ok(files_unchanged && i_png_hashes_equal(hashes2.view_of(), hashes.view_of()), "I3 published frames were overwritten after completion")?
+
+    let hs = i_home_status(mut env)?
+    let job_found = false
+    let job = j_null()
+    for j in i_status_jobs(hs.clone()) {
+        if j_str_at(j.clone(), "session") is .Some(s) && s == "chaos" && (j_u64_at(j.clone(), "total") ?? 0u64) == frames.to_u64() {
+            job_found = true
+            job = j.clone()
+        }
+    }
+    ensure_ok(job_found, "I3 missing completed chaos job in status")?
+    let stolen = j_u64_at(job.clone(), "stolen_frames") ?? 0u64
+    let speculative = j_u64_at(job.clone(), "speculative_leases") ?? 0u64
+    let hedged = j_u64_at(job.clone(), "hedged_in_flight") ?? 0u64
+    ensure_ok(stolen + speculative > 0u64 || saw_steal, "I3 observed no stolen_frames or speculative_leases")?
+    ensure_ok((j_u64_at(job.clone(), "retries") ?? 0u64) == 0u64, "I3 benign stealing incremented retries")?
+    ensure_ok((j_u64_at(job.clone(), "stale_rejections") ?? 0u64) == 0u64, "I3 benign stealing incremented stale_rejections")?
+    let verified = j_u64_at(job.clone(), "verified") ?? 0u64
+    ensure_ok(verified == frames.to_u64() || verified == 0u64, "I3 job verified count ${verified} != ${frames}")?
+    ensure_ok((j_u64_at(job.clone(), "in_flight") ?? 0u64) == 0u64, "I3 job still has in-flight leases")?
+    ensure_ok(i_all_workers_idle(hs.clone()), "I3 workers not idle with empty leases after completion")?
+
+    let oracle_dir = path_join(h.root.clone(), "i3-oracle")
+    let oracle_flags = Vec.new<str>()
+    oracle_flags.push("--worker")
+    oracle_flags.push(fast.id.clone())
+    let oracle_args = i_render_args(w, oracle_dir.clone(), oracle_flags.view_of())
+    let oracle_res = env.ba_session("chaos", oracle_args, i_empty_envs())?
+    ensure_ok(oracle_res.success, "I3 oracle render on fast worker failed")?
+    let oracle_hashes = swm_audit_png_sequence(oracle_dir.clone(), frames, width, height)?
+    let db = scen_psnr(oracle_dir.clone(), out_dir.clone(), frames)?
+    let min_db = if h.cfg.run.strict_parity_db > 0.0f64 { h.cfg.run.strict_parity_db } else { 30.0f64 }
+    ensure_ok(db >= min_db, "I3 farm/oracle parity ${fmt_f64(db, 2u8)} dB < ${fmt_f64(min_db, 2u8)} dB")?
+
+    let out = j_obj()
+    j_set(mut out, "stolen_frames", j_u64(stolen))
+    j_set(mut out, "speculative_leases", j_u64(speculative))
+    j_set(mut out, "hedged_in_flight", j_u64(hedged))
+    j_set(mut out, "retries", j_u64(j_u64_at(job.clone(), "retries") ?? 0u64))
+    j_set(mut out, "stale_rejections", j_u64(j_u64_at(job.clone(), "stale_rejections") ?? 0u64))
+    j_set(mut out, "slow_worker_pid", j_u64(slow_pid.to_u64()))
+    j_set(mut out, "slow_worker_alive", j_bool(true))
+    j_set(mut out, "slow_worker_held_lease", j_bool(saw_slow_leased))
+    j_set(mut out, "slow_cycles_invocations", j_u64(i_cycles_count(slow_w.dir.clone())))
+    j_set(mut out, "fast_cycles_invocations", j_u64(i_cycles_count(fast_w.dir.clone())))
+    j_set(mut out, "files_unchanged_after_publication", j_bool(true))
+    j_set(mut out, "oracle_psnr_db", j_f64(db))
+    j_set(mut out, "oracle_exact", j_bool(i_png_hashes_equal(oracle_hashes.view_of(), hashes.view_of())))
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "receipt", receipt)
+    out
+}
+
+priv fn i4_close_lane_quiet(mut l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    let _ = try {
+        l.cleanup()?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+}
+
+priv fn i4_join(mut env: IsolatedHome, l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    i_lane_join(mut env, l)?
+}
+
+priv fn i4_wait_invite_idle(mut env: IsolatedHome, invite_id: str) needs { ChaosOs } fails { ChaosError } {
+    let until = now_mono_ms() + 30000u64
+    loop {
+        env.check()?
+        let state = std.text.trim(env.admin_ok(["inspect", invite_id.clone()])?)
+        if state == "idle" {
+            return
+        }
+        ensure_ok(now_mono_ms() < until, "I4 invite ${invite_id} stayed ${state}")?
+        env.pause(100u64)?
+    }
+}
+
+priv fn i4_png_count(dir: str) -> u64 needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, ChaosError> = try fs_list(dir.clone())
+    match r {
+        .Ok(entries) => {
+            let c: u64 = 0u64
+            for e in entries {
+                match path_ext(e.name) {
+                    .Some(ext) => {
+                        if ext == "png" {
+                            c = c + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            c
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn i4_expect_error(res: CmdResult, code_want: str, reason_want: str) -> (str, str, str) needs {} {
+    let parsed = i_error_code_reason(res.stdout.clone(), res.stderr.clone())
+    let raw = "${res.stdout}\n${res.stderr}"
+    let code = if parsed.0.len() > 0u64 { parsed.0.clone() } else if std.text.contains(raw.clone(), code_want.clone()) { code_want.clone() } else { "" }
+    let reason = if parsed.1.len() > 0u64 { parsed.1.clone() } else if reason_want.len() > 0u64 && std.text.contains(raw.clone(), reason_want.clone()) { reason_want.clone() } else { "" }
+    (code, reason, parsed.2.clone())
+}
+
+priv fn i4_no_leased_work(status: std.json.Value) -> bool {
+    for w in i_status_workers(status) {
+        let leased = match j_get(w.clone(), "leased_frames") {
+            .Some(v) => j_arr_items(v)
+            .None => Vec.new<std.json.Value>()
+        }
+        let st = j_str_at(w.clone(), "state") ?? ""
+        if leased.len() > 0u64 || st == "rendering" {
+            return false
+        }
+    }
+    true
+}
+
+pub fn scen_i_cycles_faults(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let real_cycles = match i_resolve_real_cycles_worker(h.cfg.home.ba_bin.clone()) {
+        .Some(b) => b
+        .None => fail cerr("I4 requires a real cycles worker (BA_CYCLES_WORKER/BAKU_CYCLES_WORKER or sibling ba-cycles-worker)")
+    }
+    let env = IsolatedHome.new(h, "ba-i4-", "CPU", false, false)?
+    defer { env.close() }
+    let home_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/home"), real_cycles.clone())?
+    let w1_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/w1"), real_cycles.clone())?
+    let w2_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/w2"), real_cycles.clone())?
+    let kill_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/kill"), real_cycles.clone())?
+    let cloud_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/cloud"), real_cycles.clone())?
+    env.extra_env.push(("BA_CYCLES_WORKER", home_w.bin.clone()))
+    env.extra_env.push(("BAKU_CYCLES_WORKER", home_w.bin.clone()))
+
+    let frames = 6u32
+    let width = 160u32
+    let height = 120u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "i4-scene")
+    let _built = swm_build_textured_blend(mut env, "chaos", scene_dir.clone(), 1u32, 256u32, frames)?
+    let samples = swm_calibrate_cpu_samples(mut env, "chaos", path_join(scene_dir, "probe"), width, height, 120.0f64, 8192u32)?
+    let w = Workload {
+        name: "i4"
+        scene: "synthetic"
+        width: width
+        height: height
+        samples: samples
+        frames: frames
+        chunk_size: 1u32
+        calibration: "off"
+    }
+    let w1 = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "i4-w1"), true, env.deadline)?
+    defer { i4_close_lane_quiet(mut w1) }
+    let w2 = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "i4-w2"), true, env.deadline)?
+    defer { i4_close_lane_quiet(mut w2) }
+    let wk = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "i4-kill"), true, env.deadline)?
+    defer { i4_close_lane_quiet(mut wk) }
+    w1.set_env("BA_CYCLES_WORKER", w1_w.bin.clone())
+    w1.set_env("BAKU_CYCLES_WORKER", w1_w.bin.clone())
+    w2.set_env("BA_CYCLES_WORKER", w2_w.bin.clone())
+    w2.set_env("BAKU_CYCLES_WORKER", w2_w.bin.clone())
+    wk.set_env("BA_CYCLES_WORKER", kill_w.bin.clone())
+    wk.set_env("BAKU_CYCLES_WORKER", kill_w.bin.clone())
+    i4_join(mut env, w1)?
+    i4_join(mut env, w2)?
+    i4_join(mut env, wk)?
+    env.wait_workers_idle([w1.id.clone(), w2.id.clone(), wk.id.clone()], 30000u64)?
+
+    // Subcase A: one exit 89 then looping exit 89 on W1 with healthy W2.
+    i_write_ctrl(w1_w.dir.clone(), "cycles-exit89-count", "1\n")?
+    let out_a1 = path_join(h.root.clone(), "i4-a1")
+    let args_a1 = i_render_args(w.clone(), out_a1.clone(), i_empty_strs().view_of())
+    let r_a1 = env.ba_session("chaos", args_a1, i_empty_envs())?
+    ensure_ok(r_a1.success, "I4 exit89-once render unexpectedly failed: ${swm_redact_diagnostic(r_a1.stdout, r_a1.stderr)}")?
+    let hashes_a1 = swm_audit_png_sequence(out_a1.clone(), frames, width, height)?
+    env.wait_workers_idle([w1.id.clone(), w2.id.clone()], 30000u64)?
+    i_remove_ctrl(w1_w.dir.clone(), "cycles-exit89-count")
+    let w1_count_after_once = i_cycles_count(w1_w.dir.clone())
+
+    i_write_ctrl(w1_w.dir.clone(), "cycles-exit89-loop", "1\n")?
+    let out_a2 = path_join(h.root.clone(), "i4-a2")
+    let args_a2 = i_render_args(w.clone(), out_a2.clone(), i_empty_strs().view_of())
+    let r_a2 = env.ba_session("chaos", args_a2, i_empty_envs())?
+    ensure_ok(r_a2.success, "I4 looping-exit89 W1 did not leave healthy W2 to finish: ${swm_redact_diagnostic(r_a2.stdout, r_a2.stderr)}")?
+    let hashes_a2 = swm_audit_png_sequence(out_a2.clone(), frames, width, height)?
+    env.wait_workers_idle([w2.id.clone()], 30000u64)?
+    env.pause(200u64)?
+    let hs_a2 = i_home_status(mut env)?
+    ensure_ok(i4_no_leased_work(hs_a2.clone()), "I4 looping W1 left hung/leased work after W2 completed")?
+    let w1_count_after_loop = i_cycles_count(w1_w.dir.clone())
+    ensure_ok(w1_count_after_loop > w1_count_after_once, "I4 W1 cycle wrapper was not invoked in loop subcase")?
+    i_remove_ctrl(w1_w.dir.clone(), "cycles-exit89-loop")
+    env.pause(250u64)?
+    w1.restart()?
+    env.wait_workers_idle([w1.id.clone()], 30000u64)?
+
+    // Subcase B: SIGKILL cycles worker and render child -> RenderCrash d_sig=9.
+    let out_b = path_join(h.root.clone(), "i4-b")
+    let flags_b = Vec.new<str>()
+    flags_b.push("--worker")
+    flags_b.push(wk.id.clone())
+    let args_b = i_render_args(w.clone(), out_b.clone(), flags_b.view_of())
+    let bg_b = env.spawn_render("chaos", args_b, i_empty_envs())?
+    defer { bg_b.close() }
+    let broker_pid = match i_lane_broker_pid(wk) {
+        .Some(p) => p
+        .None => fail cerr("I4 kill-lane broker pid missing for SIGKILL subcase")
+    }
+    let lane_rt = path_join(wk.root_path(), "rt")
+    let killed_cycles: u64 = 0u64
+    let killed_renderers: u64 = 0u64
+    let kill_wait = now_mono_ms() + 60000u64
+    while killed_cycles == 0u64 || killed_renderers == 0u64 {
+        env.check()?
+        ensure_ok(!bg_b.finished()?, "I4 pinned SIGKILL render finished before children appeared")?
+        let cw = match try proc_runtime_cycles_workers(lane_rt.clone()) {
+            .Ok(v) => v
+            .Err(_) => Vec.new<u32>()
+        }
+        let rp = match try proc_renderer_pids(lane_rt.clone(), wk.root_path()) {
+            .Ok(v) => v
+            .Err(_) => Vec.new<u32>()
+        }
+        if cw.len() > 0u64 && killed_cycles == 0u64 {
+            killed_cycles = proc_kill_pids(cw.view_of())?
+        }
+        if rp.len() > 0u64 && killed_renderers == 0u64 {
+            killed_renderers = proc_kill_pids(rp.view_of())?
+        }
+        ensure_ok(now_mono_ms() < kill_wait, "I4 timed out finding cycles worker/render child to SIGKILL (broker=${broker_pid})")?
+        env.pause(40u64)?
+    }
+    let r_b = bg_b.wait_raw()?
+    ensure_ok(!r_b.success, "I4 pinned SIGKILL render unexpectedly succeeded")?
+    let err_b = i_error_code_reason(r_b.stdout.clone(), r_b.stderr.clone())
+    let raw_b = "${r_b.stdout}\n${r_b.stderr}"
+    let sig9 = err_b.2 == "9"
+        || std.text.contains(raw_b.clone(), "\"d_sig\":9")
+        || std.text.contains(raw_b.clone(), "\"d_sig\": 9")
+        || std.text.contains(std.text.ascii_lower_str(err_b.0.clone()), "render_crash")
+        || std.text.contains(std.text.ascii_lower_str(raw_b.clone()), "rendercrash")
+        || std.text.contains(std.text.ascii_lower_str(raw_b.clone()), "render_crash")
+    ensure_ok(sig9, "I4 SIGKILL did not surface RenderCrash d_sig=9: ${swm_redact_diagnostic(r_b.stdout, r_b.stderr)}")?
+    env.pause(300u64)?
+    let hs_b = i_home_status(mut env)?
+    ensure_ok(i4_no_leased_work(hs_b.clone()), "I4 SIGKILL left a worker rendering/leased")?
+
+    // Subcase C: all workers exit 89 pinned and --cloud-only -> cycles_render_failed/worker_render_failed.
+    i_write_ctrl(w1_w.dir.clone(), "cycles-exit89-loop", "1\n")?
+    i_write_ctrl(w2_w.dir.clone(), "cycles-exit89-loop", "1\n")?
+    let out_c1 = path_join(h.root.clone(), "i4-c1")
+    let flags_c1 = Vec.new<str>()
+    flags_c1.push("--worker")
+    flags_c1.push(w1.id.clone())
+    let args_c1 = i_render_args(w.clone(), out_c1.clone(), flags_c1.view_of())
+    let r_c1 = env.ba_session("chaos", args_c1, i_empty_envs())?
+    ensure_ok(!r_c1.success, "I4 pinned all-exit89 render unexpectedly succeeded")?
+    let e_c1 = i4_expect_error(r_c1.clone(), "cycles_render_failed", "worker_render_failed")
+    ensure_ok(e_c1.0 == "cycles_render_failed" && e_c1.1 == "worker_render_failed", "I4 pinned exit89 error mismatch: ${swm_redact_diagnostic(r_c1.stdout, r_c1.stderr)}")?
+    ensure_ok(i4_png_count(out_c1.clone()) == 0u64, "I4 pinned exit89 published PNGs")?
+
+    i_write_ctrl(cloud_w.dir.clone(), "cycles-exit89-loop", "1\n")?
+    let inv_raw = env.admin_ok(["invite", "chaos", "600"])?
+    let inv = j_parse(std.text.trim(inv_raw))?
+    let inv_id = match j_str_at(inv.clone(), "id") { .Some(v) => v, .None => fail cerr("I4 cloud invite missing id") }
+    let inv_tok = match j_str_at(inv.clone(), "token") { .Some(v) => v, .None => fail cerr("I4 cloud invite missing token") }
+    let cloud_extra = Vec.new<(str, str)>()
+    cloud_extra.push(("BA_CYCLES_WORKER", cloud_w.bin.clone()))
+    cloud_extra.push(("BAKU_CYCLES_WORKER", cloud_w.bin.clone()))
+    let cloud_worker = EphemeralCloudWorker.spawn_with_env(env.daemon_bin.clone(), "CPU", inv_id.clone(), inv_tok.clone(), .Some(path_join(env.base.clone(), "ephem")), cloud_extra)?
+    defer { cloud_worker.close() }
+    i4_wait_invite_idle(mut env, inv_id.clone())?
+    let out_c2 = path_join(h.root.clone(), "i4-c2")
+    let flags_c2 = Vec.new<str>()
+    flags_c2.push("--invite")
+    flags_c2.push(inv_id.clone())
+    flags_c2.push("--cloud-only")
+    let args_c2 = i_render_args(w.clone(), out_c2.clone(), flags_c2.view_of())
+    let r_c2 = env.ba_session("chaos", args_c2, i_empty_envs())?
+    ensure_ok(!r_c2.success, "I4 --cloud-only all-exit89 render unexpectedly succeeded")?
+    let e_c2 = i4_expect_error(r_c2.clone(), "cycles_render_failed", "worker_render_failed")
+    ensure_ok(e_c2.0 == "cycles_render_failed" && e_c2.1 == "worker_render_failed", "I4 cloud-only exit89 error mismatch: ${swm_redact_diagnostic(r_c2.stdout, r_c2.stderr)}")?
+    ensure_ok(i4_png_count(out_c2.clone()) == 0u64, "I4 cloud-only exit89 published PNGs")?
+    cloud_worker.kill_abruptly()
+    cloud_worker.close()
+
+    // Clear the injected faults and prove clean recovery.
+    i_remove_ctrl(w1_w.dir.clone(), "cycles-exit89-loop")
+    i_remove_ctrl(w2_w.dir.clone(), "cycles-exit89-loop")
+    i_remove_ctrl(kill_w.dir.clone(), "cycles-exit89-loop")
+    i_remove_ctrl(cloud_w.dir.clone(), "cycles-exit89-loop")
+    env.pause(250u64)?
+    w1.restart()?
+    w2.restart()?
+    env.wait_workers_idle([w1.id.clone(), w2.id.clone()], 30000u64)?
+    let out_ok = path_join(h.root.clone(), "i4-recover")
+    let args_ok = i_render_args(w.clone(), out_ok.clone(), i_empty_strs().view_of())
+    let r_ok = env.ba_session("chaos", args_ok, i_empty_envs())?
+    ensure_ok(r_ok.success, "I4 recovery render after clearing faults failed: ${swm_redact_diagnostic(r_ok.stdout, r_ok.stderr)}")?
+    let hashes_ok = swm_audit_png_sequence(out_ok.clone(), frames, width, height)?
+    env.wait_workers_idle([w1.id.clone(), w2.id.clone()], 30000u64)?
+    env.pause(250u64)?
+    let hs_ok = i_home_status(mut env)?
+    ensure_ok(i4_no_leased_work(hs_ok.clone()), "I4 recovery left hung/leased work")?
+    ensure_ok(i4_png_count(out_b.clone()) < frames.to_u64(), "I4 killed pinned render published complete output")?
+    let orphan_cycles = proc_runtime_cycles_workers(path_join(wk.root_path(), "rt"))?
+    ensure_ok(orphan_cycles.len() == 0u64, "I4 left kill-lane cycles worker processes running")?
+
+    let out = j_obj()
+    j_set(mut out, "exit89_once_completed", j_bool(true))
+    j_set(mut out, "exit89_once_frames", j_u64(hashes_a1.len()))
+    j_set(mut out, "exit89_loop_with_healthy_worker_completed", j_bool(true))
+    j_set(mut out, "exit89_loop_frames", j_u64(hashes_a2.len()))
+    j_set(mut out, "w1_cycles_after_once", j_u64(w1_count_after_once))
+    j_set(mut out, "w1_cycles_after_loop", j_u64(w1_count_after_loop))
+    j_set(mut out, "killed_cycles_workers", j_u64(killed_cycles))
+    j_set(mut out, "killed_render_children", j_u64(killed_renderers))
+    j_set(mut out, "sigkill_error_code", j_str(err_b.0))
+    j_set(mut out, "sigkill_error_reason", j_str(err_b.1))
+    j_set(mut out, "sigkill_d_sig", j_str(err_b.2))
+    j_set(mut out, "pinned_exit89_status", j_u64((r_c1.status_code ?? -1i32).to_i64().to_u64()))
+    j_set(mut out, "cloud_only_exit89_status", j_u64((r_c2.status_code ?? -1i32).to_i64().to_u64()))
+    j_set(mut out, "pinned_error_code", j_str(e_c1.0))
+    j_set(mut out, "pinned_error_reason", j_str(e_c1.1))
+    j_set(mut out, "cloud_error_code", j_str(e_c2.0))
+    j_set(mut out, "cloud_error_reason", j_str(e_c2.1))
+    j_set(mut out, "recovery_frames", j_u64(hashes_ok.len()))
+    j_set(mut out, "orphan_cycles_workers", j_u64(0u64))
+    j_set(mut out, "hung_jobs", j_u64(0u64))
+    out
+}
+
+priv const I5_PROVIDER_JSON: str = r##"{
+  "version": 1,
+  "adapter": {
+    "origin": "https://gateway.example.com",
+    "auth": "bearer",
+    "quote": {
+      "path": "/v1/rates/{gpu}",
+      "gpu": "/sku",
+      "vram": "/vram_gb",
+      "price": "/hourly_micro_usd",
+      "unit": "micro_usd_per_hour"
+    },
+    "create": {
+      "path": "/v1/leases",
+      "body": {
+        "tag": "/tag",
+        "image": "/image",
+        "gpu": "/sku",
+        "disk_gb": "/disk_gb",
+        "private_env": { "map": "/secrets" },
+        "expiry": { "unix": "/expires_at" },
+        "budget": { "micro_usd": "/budget_micro_usd" }
+      },
+      "echo": { "gpu": "/sku" }
+    },
+    "list": { "path": "/v1/leases", "rows": "", "page": "complete" },
+    "status": "/v1/leases/{id}",
+    "terminate": { "method": "DELETE", "path": "/v1/leases/{id}" },
+    "resource": { "id": "/id", "tag": "/tag", "state": "/status", "terminal": ["deleted"], "unhealthy": ["unhealthy", "failed"] }
+  },
+  "default_presets": ["render"],
+  "presets": {
+    "render": {
+      "gpu": "render",
+      "vram_gb": 96,
+      "disk_gb": 80,
+      "max_usd_per_hour": "2.50"
+    }
+  },
+  "limits": {
+    "max_instances": 8,
+    "max_usd_per_hour": "20",
+    "max_total_usd": "50",
+    "idle_shutdown_s": 600,
+    "max_lifetime_s": 0
+  }
+}"##
+
+priv fn i5_bin_has_marker(path: str) -> bool needs { ChaosOs, std.sys.Fs } {
+    if !fs_is_file(path.clone()) {
+        return false
+    }
+    let spec = CmdSpec.new("grep")
+    spec.args.push("-aq")
+    spec.args.push("BAKU_FARM_MOCK_HTTP")
+    spec.args.push(path.clone())
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_NULL
+    spec.stderr_mode = IO_NULL
+    match try os_run_output(spec, .None) {
+        .Ok(t) => t.0 == 0i32
+        .Err(_) => false
+    }
+}
+
+priv fn i5_resolve_cloud_ba(h: Harness) -> (str, str) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let raw = if h.cfg.cloud_ba_bin.len() > 0u64 { h.cfg.cloud_ba_bin.clone() } else { h.cfg.home.ba_bin.clone() }
+    let bin = i_resolve_bin(raw.clone(), "cloud-ba")?
+    if !i5_bin_has_marker(bin.clone()) {
+        fail cerr("--cloud-ba ${bin} is missing BAKU_FARM_MOCK_HTTP marker (build ba/ba-daemon with tools/build-blood-host.sh --cloud-mock)")
+    }
+    let daemon = swm_sibling_daemon(bin.clone())?
+    if !fs_is_file(daemon.clone()) {
+        fail cerr("cloud-ba sibling ba-daemon not found: ${daemon}")
+    }
+    if !i5_bin_has_marker(daemon.clone()) {
+        fail cerr("cloud ba-daemon ${daemon} is missing BAKU_FARM_MOCK_HTTP marker")
+    }
+    (bin, daemon)
+}
+
+priv fn i5_best_effort_down(mut env: IsolatedHome) needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("farm")
+    args.push("down")
+    args.push("--provider")
+    args.push("mockcloud")
+    let _ = try {
+        let _r = swm_run_cmd_cleanup(env.command(env.ba_bin.clone(), i_empty_envs()).arg("--session").arg("chaos").args(args), now_mono_ns() + 20_000_000_000u64)?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+}
+
+pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let cloud_paths = i5_resolve_cloud_ba(h)?
+    let cloud_bin = cloud_paths.0
+    let cloud_daemon = cloud_paths.1
+    let real_cycles = match i_resolve_real_cycles_worker(cloud_bin.clone()) {
+        .Some(b) => b
+        .None => fail cerr("I5 requires a real cycles worker for lease rollover delay")
+    }
+    let env = IsolatedHome.new(h, "ba-i5-", "CPU", false, false)?
+    env.ba_bin = cloud_bin.clone()
+    env.daemon_bin = cloud_daemon.clone()
+    defer { env.close() }
+    let cloud_w = i_cycles_wrapper(path_join(env.base.clone(), "cycles/cloud"), real_cycles)?
+    i_cycles_delay(cloud_w.dir.clone(), "3.0")?
+    let mock_root = path_join(env.base.clone(), "cloud-mock")
+    let (mock_h, mock_port) = os_cloud_mock_start(cloud_daemon.clone(), "CPU", cloud_w.bin.clone(), mock_root)?
+    defer { os_cloud_mock_stop(mock_h) }
+    let mock_addr = "127.0.0.1:${mock_port.to_u64()}"
+    env.extra_env.push(("BAKU_MOCK_API_KEY", "baku-mock-key"))
+    env.extra_env.push(("BAKU_FARM_MOCK_HTTP", mock_addr.clone()))
+
+    let provider_file = path_join(env.base.clone(), "i5-provider.json")
+    swm_write_private_file(provider_file.clone(), std.bytes.of_str(I5_PROVIDER_JSON).view_of())?
+
+    let add_args = Vec.new<str>()
+    for a in [
+        "farm", "provider", "add", "mockcloud",
+        "--file", provider_file.clone(),
+        "--origin", "https://gateway.example.com",
+        "--api-key-env", "BAKU_MOCK_API_KEY",
+        "--image", "docker.io/example/baku-worker:v1",
+        "--funding-project", "dedicated-render-project",
+        "--funding-cap-usd", "6.0",
+        "--sandbox-ready",
+        "--max-instances", "2",
+        "--max-usd-per-hour", "7.5",
+        "--max-total-usd", "6.0",
+        "--idle-shutdown-s", "10",
+        "--max-lifetime-s", "10",
+    ] {
+        add_args.push(a.clone())
+    }
+    let add_res = env.ba_session("chaos", add_args.view_of(), i_empty_envs())?
+    ensure_ok(add_res.success, "I5 provider add failed: ${swm_redact_diagnostic(add_res.stdout, add_res.stderr)}")?
+    defer { i5_best_effort_down(mut env) }
+
+    let dry_args = Vec.new<str>()
+    for a in ["farm", "up", "--provider", "mockcloud", "--preset", "render", "--count", "2", "--keep-warm", "300s", "--max-usd", "6.0", "--dry-run"] {
+        dry_args.push(a.clone())
+    }
+    let dry = env.ba_json("chaos", dry_args.view_of(), i_empty_envs())?
+    ensure_ok(j_bool_at(dry.clone(), "dry_run") is .Some(true), "I5 dry-run missing dry_run=true")?
+
+    let frames = 12u32
+    let width = 128u32
+    let height = 96u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "i5-scene")
+    let _built = swm_build_textured_blend(mut env, "chaos", scene_dir.clone(), 1u32, 128u32, frames)?
+    let w = Workload {
+        name: "i5"
+        scene: "synthetic"
+        width: width
+        height: height
+        samples: 2u32
+        frames: frames
+        chunk_size: 1u32
+        calibration: "off"
+    }
+
+    let faults_before = os_cloud_mock_stats(mock_h)
+    os_cloud_mock_fault(mock_h, 0i32, 0i32, 500u32)?
+    let quote_err = env.ba_session("chaos", dry_args.view_of(), i_empty_envs())?
+    ensure_ok(!quote_err.success, "I5 injected quote HTTP 500 did not fail dry-run")?
+
+    os_cloud_mock_fault(mock_h, 1i32, 1i32, 0u32)?
+    let up_args = Vec.new<str>()
+    for a in ["farm", "up", "--provider", "mockcloud", "--preset", "render", "--count", "1", "--keep-warm", "300s", "--max-usd", "6.0"] {
+        up_args.push(a.clone())
+    }
+    let create_drop = env.ba_session("chaos", up_args.view_of(), i_empty_envs())?
+    ensure_ok(!create_drop.success, "I5 injected create connection drop did not fail farm up")?
+
+    os_cloud_mock_outage(mock_h, 3i32, 0u32)?
+    let refused = env.ba_session("chaos", dry_args.view_of(), i_empty_envs())?
+    ensure_ok(!refused.success, "I5 connection-refused outage did not fail dry-run")?
+    os_cloud_mock_outage(mock_h, 0i32, 0u32)?
+    env.pause(120u64)?
+    let recovered_dry = env.ba_session("chaos", dry_args.view_of(), i_empty_envs())?
+    ensure_ok(recovered_dry.success, "I5 dry-run did not recover after clearing connection-refused outage: ${swm_redact_diagnostic(recovered_dry.stdout, recovered_dry.stderr)}")?
+    let faults_after = os_cloud_mock_stats(mock_h)
+    ensure_ok(faults_after.len() >= 8u64 && faults_after[5u64] >= 3u64, "I5 mock faults were not all consumed")?
+
+    let out_dir = path_join(h.root.clone(), "i5-out")
+    let render_flags = Vec.new<str>()
+    render_flags.push("--provider")
+    render_flags.push("mockcloud")
+    render_flags.push("--preset")
+    render_flags.push("render")
+    render_flags.push("--count")
+    render_flags.push("2")
+    render_flags.push("--cloud-only")
+    render_flags.push("--keep-warm")
+    render_flags.push("300s")
+    render_flags.push("--max-usd")
+    render_flags.push("6.0")
+    let render_args = i_render_args(w, out_dir.clone(), render_flags.view_of())
+    let bg = env.spawn_render("chaos", render_args, i_empty_envs())?
+    defer { bg.close() }
+
+    let saw_summary = false
+    let max_active_pods: u64 = 0u64
+    let max_usd_per_hour: f64 = 0.0f64
+    let max_headroom: u64 = 0u64
+    let max_spent: f64 = 0.0f64
+    let saw_pods_live = false
+    let poll_deadline = now_mono_ms() + 300000u64
+    while !bg.finished()? {
+        env.check()?
+        let st = i_home_status(mut env)?
+        match j_get(st, "cloud_summary") {
+            .Some(cs) => {
+                if cs.is_object() {
+                    let a = i_json_u64_flex(cs.clone(), "active_pods")
+                    let u = i_json_num(cs.clone(), "usd_per_hour")
+                    let hd = i_json_u64_flex(cs.clone(), "headroom_micro_hr")
+                    let sp = i_json_num(cs.clone(), "spent_usd")
+                    if a is .Some(_) && u is .Some(_) && hd is .Some(_) && sp is .Some(_) {
+                        saw_summary = true
+                    }
+                    if a is .Some(av) {
+                        if av > max_active_pods { max_active_pods = av }
+                        if av > 0u64 { saw_pods_live = true }
+                    }
+                    if u is .Some(uv) {
+                        if uv > max_usd_per_hour { max_usd_per_hour = uv }
+                    }
+                    if hd is .Some(hv) {
+                        if hv > max_headroom { max_headroom = hv }
+                    }
+                    if sp is .Some(sv) {
+                        if sv > max_spent { max_spent = sv }
+                    }
+                }
+            }
+            .None => {}
+        }
+        ensure_ok(now_mono_ms() < poll_deadline, "I5 render exceeded poll window")?
+        env.pause(120u64)?
+    }
+    let receipt = bg.wait_json()?
+    let hashes = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    ensure_ok(saw_summary, "I5 ba status cloud_summary keys missing during render")?
+    ensure_ok(saw_pods_live && max_active_pods > 0u64, "I5 cloud_summary never showed active pods")?
+    ensure_ok(max_usd_per_hour > 0.0f64, "I5 cloud_summary usd_per_hour stayed 0 during active pods")?
+    ensure_ok(max_headroom > 0u64, "I5 cloud_summary headroom_micro_hr stayed 0 during active pods")?
+    let stats_mid = os_cloud_mock_stats(mock_h)
+    ensure_ok(stats_mid.len() >= 9u64, "I5 cloud mock stats unavailable")?
+    ensure_ok(stats_mid[1u64] > 2u64, "I5 lease rollover did not create replacement leases (creates=${stats_mid[1u64]})")?
+    ensure_ok(stats_mid[2u64] >= 1u64, "I5 lease rollover did not terminate expired leases (deletes=${stats_mid[2u64]})")?
+
+    let down_args = Vec.new<str>()
+    for a in ["farm", "down", "--provider", "mockcloud"] {
+        down_args.push(a.clone())
+    }
+    let down = env.ba_session("chaos", down_args.view_of(), i_empty_envs())?
+    ensure_ok(down.success, "I5 farm down failed: ${swm_redact_diagnostic(down.stdout, down.stderr)}")?
+    let until_clean = now_mono_ms() + 15000u64
+    let clean = false
+    let final_status = j_null()
+    let final_pods: u64 = 1u64
+    let final_hourly: f64 = 1.0f64
+    let final_headroom: u64 = 1u64
+    while !clean {
+        env.check()?
+        let st = i_home_status(mut env)?
+        final_status = st.clone()
+        let cs = match j_get(st, "cloud_summary") {
+            .Some(v) => v
+            .None => j_null()
+        }
+        let a = i_json_u64_flex(cs.clone(), "active_pods") ?? 1u64
+        let u = i_json_num(cs.clone(), "usd_per_hour") ?? 1.0f64
+        let hd = i_json_u64_flex(cs.clone(), "headroom_micro_hr") ?? 1u64
+        final_pods = a
+        final_hourly = u
+        final_headroom = hd
+        let ms = os_cloud_mock_stats(mock_h)
+        let active_leases = if ms.len() >= 4u64 { ms[3u64] } else { 1u64 }
+        let live_pids = if ms.len() >= 5u64 { ms[4u64] } else { 1u64 }
+        if a == 0u64 && u.abs() < 1e-9f64 && hd == 0u64 && active_leases == 0u64 && live_pids == 0u64 {
+            clean = true
+            break
+        }
+        ensure_ok(now_mono_ms() < until_clean, "I5 cleanup did not reach 0 active pods/$0.00 per hour (active=${a}, usd=${u}, headroom=${hd}, leases=${active_leases}, pids=${live_pids})")?
+        env.pause(150u64)?
+    }
+    ensure_ok(i4_png_count(out_dir.clone()) == frames.to_u64(), "I5 published PNG count mismatch")?
+    let final_stats = os_cloud_mock_stats(mock_h)
+    let leaked_pids = if final_stats.len() >= 5u64 { final_stats[4u64] } else { 1u64 }
+    ensure_ok(leaked_pids == 0u64, "I5 mock leaked worker processes after cleanup: ${leaked_pids}")?
+
+    let out = j_obj()
+    j_set(mut out, "cloud_ba", j_str(cloud_bin))
+    j_set(mut out, "mock_addr", j_str(mock_addr))
+    j_set(mut out, "faults_injected", j_u64(if faults_after.len() >= 6u64 { faults_after[5u64] } else { 0u64 }))
+    j_set(mut out, "faults_before", j_u64(if faults_before.len() >= 6u64 { faults_before[5u64] } else { 0u64 }))
+    j_set(mut out, "dry_run", dry)
+    j_set(mut out, "creates", j_u64(if final_stats.len() >= 2u64 { final_stats[1u64] } else { 0u64 }))
+    j_set(mut out, "deletes", j_u64(if final_stats.len() >= 3u64 { final_stats[2u64] } else { 0u64 }))
+    j_set(mut out, "max_active_pods", j_u64(max_active_pods))
+    j_set(mut out, "max_usd_per_hour", j_f64(max_usd_per_hour))
+    j_set(mut out, "max_headroom_micro_hr", j_u64(max_headroom))
+    j_set(mut out, "max_spent_usd", j_f64(max_spent))
+    j_set(mut out, "final_active_pods", j_u64(final_pods))
+    j_set(mut out, "final_usd_per_hour", j_f64(final_hourly))
+    j_set(mut out, "final_headroom_micro_hr", j_u64(final_headroom))
+    j_set(mut out, "final_cloud_summary", final_status)
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "receipt", receipt)
+    out
+}

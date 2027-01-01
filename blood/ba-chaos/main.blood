@@ -3,7 +3,7 @@ namespace ba_chaos
 
 // Entry point ported from crates/ba-chaos/src/main.rs.
 
-priv const MN_USAGE: str = "ba-chaos (--local-only | --config FILE) [--profile quick|standard|nightmare] [--only F2,F5,G1..G9,H1..H4] [--validate]\nRequires ba and its sibling ba-daemon. Use an isolated, capped cloud project for provider scenarios."
+priv const MN_USAGE: str = "ba-chaos (--local-only | --config FILE) [--profile quick|standard|nightmare] [--only F2,F5,G1..G9,H1..H4,I1..I5] [--p2p-relay PATH] [--cloud-ba PATH] [--validate]\nRequires ba and its sibling ba-daemon. Use an isolated, capped cloud project for provider scenarios."
 
 priv fn mn_stdout(text: str) needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str(text)
@@ -39,6 +39,8 @@ priv fn mn_run() needs { ChaosOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sy
     let profile: Option<Profile> = .None
     let validate = false
     let local_only = false
+    let p2p_relay_override: Option<str> = .None
+    let cloud_ba_override: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let arg = args[i].clone()
@@ -64,6 +66,18 @@ priv fn mn_run() needs { ChaosOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sy
             let raw = args[i].clone()
             i = i + 1u64
             profile = .Some(Profile.parse(raw)?)
+        } else if arg == "--p2p-relay" {
+            if i >= args.len() {
+                fail cerr("${MN_USAGE}")
+            }
+            p2p_relay_override = .Some(args[i].clone())
+            i = i + 1u64
+        } else if arg == "--cloud-ba" {
+            if i >= args.len() {
+                fail cerr("${MN_USAGE}")
+            }
+            cloud_ba_override = .Some(args[i].clone())
+            i = i + 1u64
         } else if arg == "--validate" {
             validate = true
         } else if arg == "--only" {
@@ -79,6 +93,41 @@ priv fn mn_run() needs { ChaosOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sy
     let cfg = match config {
         .Some(c) => c
         .None => { fail cerr("${MN_USAGE}") }
+    }
+    match p2p_relay_override {
+        .Some(v) => { cfg.p2p_relay_bin = v }
+        .None => {}
+    }
+    match cloud_ba_override {
+        .Some(v) => { cfg.cloud_ba_bin = v }
+        .None => {}
+    }
+    if cfg.p2p_relay_bin.len() == 0u64 {
+        if env_var("BAKU_CHAOS_P2P_RELAY") is .Some(v) {
+            if v.len() > 0u64 {
+                cfg.p2p_relay_bin = v
+            }
+        }
+    }
+    if cfg.p2p_relay_bin.len() == 0u64 {
+        if env_var("BAKU_P2P_RELAY_BIN") is .Some(v) {
+            if v.len() > 0u64 {
+                cfg.p2p_relay_bin = v
+            }
+        }
+    }
+    if cfg.p2p_relay_bin.len() == 0u64 {
+        cfg.p2p_relay_bin = "p2p-relay"
+    }
+    if cfg.cloud_ba_bin.len() == 0u64 {
+        if env_var("BAKU_CHAOS_CLOUD_BA") is .Some(v) {
+            if v.len() > 0u64 {
+                cfg.cloud_ba_bin = v
+            }
+        }
+    }
+    if cfg.cloud_ba_bin.len() == 0u64 {
+        cfg.cloud_ba_bin = cfg.home.ba_bin.clone()
     }
     match profile {
         .Some(p) => {
