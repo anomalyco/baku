@@ -128,6 +128,9 @@ fn f_a09_b01_camera_object_mesh_armature_defaults() {
         assert_eq!(ov.float("dupfacesca"), 1.0);
         assert_eq!(ov.floats::<3>("dsize"), [0.0, 0.0, 0.0]);
         assert_eq!(ov.floats::<3>("dscale"), [1.0, 1.0, 1.0]);
+        assert!(approx(ov.float("shadow_terminator_geometry_offset"), 0.1, 1e-6));
+        assert_eq!(ov.float("shadow_terminator_shading_offset"), 0.0);
+        assert_eq!(ov.float("parent_bone_head_tail_factor"), 1.0);
     }
     let me = e.create(Kind::Mesh, "NewMesh").unwrap();
     {
@@ -137,6 +140,23 @@ fn f_a09_b01_camera_object_mesh_armature_defaults() {
     }
     let arm = e.create(Kind::Armature, "NewArm").unwrap();
     assert_eq!(e.value(arm).unwrap().float("axes_position"), 0.0);
+}
+
+#[test]
+fn a_new_object_parented_to_a_bone_sits_at_its_tail() {
+    let mut e = factory();
+    let arm = e.create(Kind::Armature, "Rig").unwrap();
+    e.create_bone(arm, "Bone", [0.0; 3], [0.0, 0.0, 2.0], None)
+        .unwrap();
+    let rig = e.create_object("Rig", Some(arm)).unwrap();
+    e.ensure_object_pose(rig).unwrap();
+    let child = e.create_object("Child", None).unwrap();
+    e.set_ptr(child, "parent", Some(rig)).unwrap();
+    e.set_json(child, "parent_type", json!("BONE")).unwrap();
+    e.set_json(child, "parent_bone", json!("Bone")).unwrap();
+    let world = e.get_json(child, "matrix_world").unwrap();
+    let z = world[14].as_f64().unwrap() as f32;
+    assert!(approx(z, 2.0, 1e-5), "z={z}");
 }
 
 #[test]

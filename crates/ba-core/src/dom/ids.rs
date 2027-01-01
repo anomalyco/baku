@@ -662,6 +662,8 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     floats_if(e, key, "Object", "dscale", &[1.0, 1.0, 1.0])?;
     floats_if(e, key, "Object", "ima_ofs", &[-0.5, -0.5])?;
     floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
+    floats_if(e, key, "Object", "parent_bone_head_tail_factor", &[1.0])?;
+    floats_if(e, key, "Object", "shadow_terminator_geometry_offset", &[0.1])?;
     e.floats(key, "quat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "dquat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "rotAxis", &[0.0, 1.0, 0.0])?;
