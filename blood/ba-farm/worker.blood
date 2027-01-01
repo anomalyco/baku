@@ -1678,17 +1678,131 @@ pub fn worker_bulk_send_single(mut link: WorkerLink, w: WorkerState, mut ss: Wor
     }
 }
 
-pub fn worker_bulk_recv_expect(mut link: WorkerLink, request: u64, run: Id16, offer: Id16, attempt: Option<Id16>, ordinal: Option<u32>, kind: u8, index: u32, expect_sha256: Hash32, expect_blake3: Option<Hash32>, expect_len: Option<u64>) -> Vec<u8> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
-    let pair = try { FarmTransport.accept_stream(link.conn, 1u32, TRANSFER_IDLE_MS.to_i64())? } catch {
-        TransportError { kind, code, message } => fail worker_tp_conv(kind, code, message)
+priv fn worker_accept_stream_keepalive(mut link: WorkerLink, mode: u32,
+    timeout_ms: u64) -> (u64, bool) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let last_io = worker_now_ms()
+    let next_ping = last_io + HEARTBEAT_MS
+    loop {
+        let now = worker_now_ms()
+        if worker_conn_closed(link.conn) {
+            fail farm_err(.Closed, "home connection closed while waiting for a bulk stream")
+        }
+        if now.saturating_sub(last_io) > timeout_ms {
+            fail farm_err(.Timeout, "timed out waiting for a bulk stream")
+        }
+        if now >= next_ping {
+            let active = Vec.new<Id16>()
+            worker_link_send_ping(mut link, active)?
+            link.last_ping_ms = now
+            next_ping = now + HEARTBEAT_MS
+        }
+        let res: Result<Option<(u64, bool)>, TransportError> = try {
+            let acc = FarmTransport.accept_stream(link.conn, mode, HEARTBEAT_MS.to_i64())?
+            .Ok(.Some((acc.0, acc.1)))
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move res {
+            .Ok(.Some(acc)) => return acc,
+            .Ok(.None) => {
+                let now2 = worker_now_ms()
+                if now2.saturating_sub(last_io) > timeout_ms {
+                    fail farm_err(.Timeout, "timed out waiting for a bulk stream")
+                }
+                if now2 >= next_ping {
+                    let active = Vec.new<Id16>()
+                    worker_link_send_ping(mut link, active)?
+                    link.last_ping_ms = now2
+                    next_ping = now2 + HEARTBEAT_MS
+                }
+                continue
+            },
+            .Err(e) => {
+                let TransportError { kind, code, message } = e
+                fail worker_tp_conv(kind, code, message)
+            },
+        }
     }
+}
+
+priv fn worker_bulk_read_keepalive(mut link: WorkerLink, stream: u64, len: u64,
+    idle_ms: u64) -> Vec<u8> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let buf = Vec.filled<u8>(len, 0u8)
+    let done: u64 = 0u64
+    let last_io = worker_now_ms()
+    let next_ping = last_io + HEARTBEAT_MS
+    while done < len {
+        let now = worker_now_ms()
+        if worker_conn_closed(link.conn) {
+            fail farm_err(.Closed, "home connection closed during bulk transfer")
+        }
+        if now.saturating_sub(last_io) > idle_ms {
+            fail farm_err(.Timeout, "bulk transfer idle timeout")
+        }
+        if now >= next_ping {
+            let active = Vec.new<Id16>()
+            worker_link_send_ping(mut link, active)?
+            link.last_ping_ms = now
+            next_ping = now + HEARTBEAT_MS
+        }
+        let res: Result<Option<u64>, TransportError> = try {
+            let n = FarmTransport.read(stream, mut buf[done..len], HEARTBEAT_MS.to_i64())?
+            if n == 0u64 { .Ok(.Some(0u64)) } else { .Ok(.Some(n)) }
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move res {
+            .Ok(.Some(0u64)) => {
+                fail farm_err(.Closed, "peer closed the stream before the expected bytes arrived")
+            },
+            .Ok(.Some(n)) => {
+                done = done + n
+                last_io = worker_now_ms()
+            },
+            .Ok(.None) => {
+                let now2 = worker_now_ms()
+                if now2.saturating_sub(last_io) > idle_ms {
+                    fail farm_err(.Timeout, "bulk transfer idle timeout")
+                }
+                if now2 >= next_ping {
+                    let active = Vec.new<Id16>()
+                    worker_link_send_ping(mut link, active)?
+                    link.last_ping_ms = now2
+                    next_ping = now2 + HEARTBEAT_MS
+                }
+                continue
+            },
+            .Err(e) => {
+                let TransportError { kind, code, message } = e
+                fail worker_tp_conv(kind, code, message)
+            },
+        }
+    }
+    buf
+}
+
+pub fn worker_bulk_recv_expect(mut link: WorkerLink, request: u64, run: Id16, offer: Id16, attempt: Option<Id16>, ordinal: Option<u32>, kind: u8, index: u32, expect_sha256: Hash32, expect_blake3: Option<Hash32>, expect_len: Option<u64>) -> Vec<u8> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let pair = worker_accept_stream_keepalive(mut link, 1u32, TRANSFER_IDLE_MS)?
     let stream = pair.0
-    let hdr_len_bytes = worker_tp_read_exact(stream, 4u64, TRANSFER_IDLE_MS.to_i64())?
+    defer worker_tp_close_quiet(stream, 7u32)
+    let hdr_len_bytes = worker_bulk_read_keepalive(mut link, stream, 4u64, TRANSFER_IDLE_MS)?
     let hdr_len = std.bytes.load_u32_be(hdr_len_bytes.view_of(), 0u64).to_u64()
     if hdr_len < 1u64 || hdr_len > 512u64 {
         fail farm_err(.Protocol, "bulk header length ${hdr_len} outside 1..=512")
     }
-    let hdr_body = worker_tp_read_exact(stream, hdr_len, TRANSFER_IDLE_MS.to_i64())?
+    let hdr_body = worker_bulk_read_keepalive(mut link, stream, hdr_len, TRANSFER_IDLE_MS)?
     let bulk = worker_bulk_decode(hdr_body)?
     if bulk.epoch != link.epoch { fail farm_err(.Protocol, "bulk transfer epoch mismatch") }
     if bulk.run != run || bulk.offer != offer { fail farm_err(.Protocol, "unsolicited bulk transfer for another run or offer") }
@@ -1707,13 +1821,16 @@ pub fn worker_bulk_recv_expect(mut link: WorkerLink, request: u64, run: Id16, of
     }
     let framed = link.metered || link.native
     let payload = if framed {
-        let tag = worker_tp_read_exact(stream, 1u64, TRANSFER_IDLE_MS.to_i64())?
+        let tag = worker_bulk_read_keepalive(mut link, stream, 1u64, TRANSFER_IDLE_MS)?
         if tag[0u64] == 0u8 {
-            worker_tp_read_exact(stream, bulk.len.to_u64(), TRANSFER_IDLE_MS.to_i64())?
+            worker_bulk_read_keepalive(mut link, stream, bulk.len.to_u64(), TRANSFER_IDLE_MS)?
         } else if tag[0u64] == 1u8 {
-            let wl = worker_tp_read_exact(stream, 4u64, TRANSFER_IDLE_MS.to_i64())?
+            let wl = worker_bulk_read_keepalive(mut link, stream, 4u64, TRANSFER_IDLE_MS)?
             let comp_len = std.bytes.load_u32_le(wl.view_of(), 0u64).to_u64()
-            let comp = worker_tp_read_exact(stream, comp_len, TRANSFER_IDLE_MS.to_i64())?
+            if comp_len == 0u64 || comp_len >= bulk.len.to_u64() {
+                fail farm_err(.Protocol, "invalid zstd bulk compressed length")
+            }
+            let comp = worker_bulk_read_keepalive(mut link, stream, comp_len, TRANSFER_IDLE_MS)?
             let out = try { std.compress.zstd.decompress(comp.view_of(), bulk.len.to_u64())? } catch {
                 _ => fail farm_err(.Protocol, "invalid zstd bulk payload")
             }
@@ -1723,10 +1840,8 @@ pub fn worker_bulk_recv_expect(mut link: WorkerLink, request: u64, run: Id16, of
             fail farm_err(.Protocol, "unknown bulk codec tag ${tag[0u64]}")
         }
     } else {
-        worker_tp_read_exact(stream, bulk.len.to_u64(), TRANSFER_IDLE_MS.to_i64())?
+        worker_bulk_read_keepalive(mut link, stream, bulk.len.to_u64(), TRANSFER_IDLE_MS)?
     }
-    let zero: [u8; 1] = [0u8; 1]
-    worker_tp_close_quiet(stream, 7u32)
     if payload.len() != bulk.len.to_u64() { fail farm_err(.Protocol, "bulk payload length mismatch") }
     if sha256_bytes(payload.view_of()) != bulk.sha256.raw { fail farm_err(.Corrupt, "bulk payload sha256 mismatch") }
     if blake3_bytes(payload.view_of()) != bulk.blake3.raw { fail farm_err(.Corrupt, "bulk payload blake3 mismatch") }
@@ -2017,9 +2132,9 @@ pub fn worker_swarm_has_parent(hub: SwarmHub, chunk: ManChunk) -> bool {
     parent is .Some(_)
 }
 
-pub fn worker_swarm_fetch(mut hub: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, chunk: ManChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<Vec<u8>> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
+pub fn worker_swarm_fetch(mut link: WorkerLink, mut hub: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, chunk: ManChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<Vec<u8>> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
     let cc = worker_cas_chunk(chunk)
-    let bytes = try { swarm_session_fetch(mut hub, cache, cc, stop)? } catch { _ => return .None }
+    let bytes = try { swarm_session_fetch(mut link, mut hub, cache, cc, stop)? } catch { _ => return .None }
     if !man_chunk_check(chunk, bytes.view_of()) {
         return .None
     }
@@ -2936,7 +3051,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
         let fetched: Option<Vec<u8>> = match move taken {
             .Some(hub) => {
                 remote_parent = worker_swarm_has_parent(hub.clone(), ch.clone())
-                let got = worker_swarm_fetch(mut hub, cache, ch.clone(), stop)
+                let got = worker_swarm_fetch(mut link, mut hub, cache, ch.clone(), stop)
                 ss.swarm = .Some(hub)
                 got
             }
@@ -3014,7 +3129,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                 ss.swarm = .None
                 let sfetched: Option<Vec<u8>> = match move staken {
                     .Some(hub) => {
-                        let got = worker_swarm_fetch(mut hub, cache, sch.clone(), stop)
+                        let got = worker_swarm_fetch(mut link, mut hub, cache, sch.clone(), stop)
                         ss.swarm = .Some(hub)
                         got
                     }
@@ -3242,7 +3357,7 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
             ss.swarm = .None
             let fetched: Option<Vec<u8>> = match move taken {
                 .Some(hub) => {
-                    let got = worker_swarm_fetch(mut hub, cache, ch.clone(), stop)
+                    let got = worker_swarm_fetch(mut link, mut hub, cache, ch.clone(), stop)
                     ss.swarm = .Some(hub)
                     got
                 }
@@ -3557,7 +3672,7 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
                 ss.swarm = .None
                 let fetched: Option<Vec<u8>> = match move taken {
                     .Some(hub) => {
-                        let got = worker_swarm_fetch(mut hub, cache, ch.clone(), stop)
+                        let got = worker_swarm_fetch(mut link, mut hub, cache, ch.clone(), stop)
                         ss.swarm = .Some(hub)
                         got
                     },
@@ -3988,13 +4103,13 @@ pub fn worker_publish_status(mut w: WorkerState, cache: view std.sync.Shared<std
 }
 
 priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
+    defer worker_tp_close_conn_quiet(conn, 0u32, b"end")
     let stream: u64 = 0u64
     let is_uni = false
     let got = false
     let deadline = worker_now_ms() + 5000u64
     while !got {
         if stop_is_set(stop) || worker_conn_closed(conn) || worker_now_ms() >= deadline {
-            worker_tp_close_conn_quiet(conn, 0u32, b"end")
             return
         }
         let acc_opt: Option<(u64, bool)> = try {
@@ -4004,7 +4119,6 @@ priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<
                 if kind == .Timeout || kind == .Again || kind == .Reset {
                     Option.None
                 } else {
-                    worker_tp_close_conn_quiet(conn, 0u32, b"end")
                     return
                 }
             },
@@ -4020,12 +4134,10 @@ priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<
     }
     if is_uni {
         worker_tp_close_quiet(stream, 1u32)
-        worker_tp_close_conn_quiet(conn, 0u32, b"end")
         return
     }
     if ss.swarm is .None {
         worker_tp_close_quiet(stream, 7u32)
-        worker_tp_close_conn_quiet(conn, 0u32, b"end")
         return
     }
     let serving = true
@@ -4078,7 +4190,6 @@ priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<
                     stream = acc.0
                 },
                 .None => {
-                    worker_tp_close_conn_quiet(conn, 0u32, b"end")
                     serving = false
                 },
             }
@@ -4120,19 +4231,12 @@ priv fn worker_accept_mesh(conn: u64, stop: view std.sync.Shared<std.sync.Atomic
 }
 
 priv fn worker_accept_watch(conn: u64, peer: Hash32, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {
+    defer worker_tp_close_conn_quiet(conn, 0u32, b"end")
     let paired = Vec.new<Hash32>()
     paired.push(peer)
     let hub = watch_service_new(root, WatchPeers { home: false, paired: paired, resolved: Vec.new<(Hash32, Hash32)>() })
     let _ = try { watch_handle_remote(mut hub, conn, stop)?; true } catch { _ => false }
     watch_hub_release(move hub)
-    let info_opt: Option<ConnInfo> = try { Option.Some(worker_conn_info(conn)?) } catch { _ => Option.None }
-    let closed = match info_opt {
-        .Some(info) => info.closed,
-        .None => true,
-    }
-    if !closed {
-        worker_tp_close_conn_quiet(conn, 0u32, b"end")
-    }
 }
 
 pub fn worker_accept_poll(ep: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {

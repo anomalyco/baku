@@ -56,6 +56,8 @@ pub struct BrokerState {
     priv remote_exts: Vec<BrokerRemoteExt>,
     priv seed_outbox: Vec<BrokerSeedMsg>,
     priv seed_ready: Vec<BrokerSeedReady>,
+    priv benign_retired: Vec<BrokerRetiredBenign>,
+    priv local_prep: Vec<(Id16, Owner, Id16)>,
 }
 
 pub struct BrokerRun {
@@ -283,6 +285,13 @@ priv struct BrokerRetiredRun {
     last_seq: u64,
 }
 
+priv struct BrokerRetiredBenign {
+    run_id: Id16,
+    owner: Owner,
+    attempt: Id16,
+    ordinal: u32,
+}
+
 priv struct BrokerPendingUpload {
     id: Id16,
     session: str,
@@ -350,6 +359,7 @@ priv struct BrokerSeedReady {
     done: bool,
     ok: bool,
     sent: bool,
+    sent_ms: u64,
 }
 
 pub struct BrokerRemoteExt {
@@ -859,6 +869,51 @@ pub fn broker_seed_is_sent(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
 }
 
+pub fn broker_seed_mark_sent(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, seed_id: Id16, now_ms: u64) -> () needs {} {
+    h.with_mutex { mut st =>
+        let found = false
+        let i: u64 = 0u64
+        while i < st.seed_ready.len() {
+            if hash32_eq(st.seed_ready[i].peer, peer) && id16_eq(st.seed_ready[i].run, seed_id) {
+                st.seed_ready[i].sent = true
+                st.seed_ready[i].sent_ms = now_ms
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if found { broker_bump(mut st) }
+    }
+}
+
+pub fn broker_seed_sent_at(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, run: Id16) -> Option<u64> needs {} {
+    h.with_mutex { st =>
+        let i: u64 = 0u64
+        while i < st.seed_ready.len() {
+            if hash32_eq(st.seed_ready[i].peer, peer) && id16_eq(st.seed_ready[i].run, run) {
+                if st.seed_ready[i].sent {
+                    return .Some(st.seed_ready[i].sent_ms)
+                }
+                return .None
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+}
+
+pub fn broker_peer_last_seen(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32) -> Option<u64> needs {} {
+    h.with_mutex { st =>
+        match broker_peer_idx(st, peer) {
+            .Some(pi) => .Some(st.peers[pi].last_seen_ms),
+            .None => .None,
+        }
+    }
+}
+
 priv fn broker_meta_chunks_add_locked(mut st: BrokerState, peer: Hash32, chunks: Vec<Hash32>) -> bool {
     let mi = broker_meta_ensure(mut st, peer)
     let list = st.peer_meta[mi].cached_chunks.clone()
@@ -1051,7 +1106,7 @@ pub fn broker_seed_queue_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         for r in st.seed_ready {
             if !(hash32_eq(r.peer, peer) && id16_eq(r.run, run)) { kr.push(r.clone()) }
         }
-        kr.push(BrokerSeedReady { peer: peer, run: run, done: false, ok: false, sent: false })
+        kr.push(BrokerSeedReady { peer: peer, run: run, done: false, ok: false, sent: false, sent_ms: 0u64 })
         st.seed_ready = kr
         broker_bump(mut st)
     }
@@ -1065,14 +1120,6 @@ pub fn broker_seed_queue_take(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         for m in st.seed_outbox {
             if hash32_eq(m.peer, peer) {
                 out.push((m.run, m.grant.clone(), m.chunks.clone()))
-                let ri: u64 = 0u64
-                while ri < st.seed_ready.len() {
-                    if hash32_eq(st.seed_ready[ri].peer, peer) && id16_eq(st.seed_ready[ri].run, m.run) {
-                        st.seed_ready[ri].sent = true
-                        break
-                    }
-                    ri = ri + 1u64
-                }
             } else {
                 kept.push(m.clone())
             }
@@ -2102,6 +2149,8 @@ pub fn broker_new(trust: TrustStore, names: TrustNames, run_dir: str,
         remote_exts: Vec.new<BrokerRemoteExt>(),
         seed_outbox: Vec.new<BrokerSeedMsg>(),
         seed_ready: Vec.new<BrokerSeedReady>(),
+        benign_retired: Vec.new<BrokerRetiredBenign>(),
+        local_prep: Vec.new<(Id16, Owner, Id16)>(),
     }
     std.sync.Shared.new_mutex<BrokerState>(move st)
 }
@@ -2591,6 +2640,39 @@ priv fn broker_prune_finalized(mut st: BrokerState, now_ms: u64) -> () {
                     let _ = st.run_extra.try_remove(ei)
                 },
                 .None => {},
+            }
+            let benign_records = sched_benign_records(r.scheduler)
+            for br in benign_records {
+                // Retained benign records only serve late network uploads from
+                // still-known peers; Home attempts are local and cannot arrive later.
+                if br.2.is_home() { continue }
+                let peer_known = false
+                let pj: u64 = 0u64
+                while pj < st.peers.len() {
+                    if hash32_eq(st.peers[pj].id, br.2.peer) { peer_known = true; break }
+                    pj = pj + 1u64
+                }
+                if !peer_known { continue }
+                let exists = false
+                let bi: u64 = 0u64
+                while bi < st.benign_retired.len() {
+                    if hash32_eq(st.benign_retired[bi].owner.peer, br.2.peer)
+                        && id16_eq(st.benign_retired[bi].run_id, r.id)
+                        && id16_eq(st.benign_retired[bi].attempt, br.0)
+                        && st.benign_retired[bi].ordinal == br.1 {
+                        exists = true
+                        break
+                    }
+                    bi = bi + 1u64
+                }
+                if !exists {
+                    st.benign_retired.push(BrokerRetiredBenign {
+                        run_id: r.id,
+                        owner: br.2,
+                        attempt: br.0,
+                        ordinal: br.1,
+                    })
+                }
             }
             let _ = st.runs.try_remove(i)
             st.history.push(BrokerHistoryEntry {
@@ -3362,6 +3444,136 @@ priv fn broker_retired_match(st: BrokerState, run: Id16, attempt: Id16) -> bool 
     false
 }
 
+priv fn broker_retired_benign_idx(st: BrokerState, owner: Owner, run_id: Id16,
+  attempt: Id16, ordinal: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.benign_retired.len() {
+        if hash32_eq(st.benign_retired[i].owner.peer, owner.peer)
+            && id16_eq(st.benign_retired[i].run_id, run_id)
+            && id16_eq(st.benign_retired[i].attempt, attempt)
+            && st.benign_retired[i].ordinal == ordinal {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn broker_retired_benign_take_locked(mut st: BrokerState, owner: Owner,
+  run_id: Id16, attempt: Id16, ordinal: u32) -> bool {
+    let idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.benign_retired.len() {
+        if hash32_eq(st.benign_retired[i].owner.peer, owner.peer)
+            && id16_eq(st.benign_retired[i].run_id, run_id)
+            && id16_eq(st.benign_retired[i].attempt, attempt)
+            && st.benign_retired[i].ordinal == ordinal {
+            idx = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    match idx {
+        .Some(ix) => {
+            let _ = st.benign_retired.try_remove(ix)
+            broker_bump(mut st)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn broker_local_prep_drop_owner_locked(mut st: BrokerState, owner: Owner) -> () {
+    let kept = Vec.new<(Id16, Owner, Id16)>()
+    let old = std.mem.replace(mut st.local_prep, Vec.new<(Id16, Owner, Id16)>())
+    for e in move old {
+        if !(e.1 == owner) { kept.push(e) }
+    }
+    st.local_prep = kept
+    let i: u64 = 0u64
+    while i < st.runs.len() {
+        sched_local_prep_drop_owner(mut st.runs[i].scheduler, owner)
+        i = i + 1u64
+    }
+}
+
+priv fn broker_local_prep_drop_peer_locked(mut st: BrokerState, peer: Hash32) -> () {
+    let kept = Vec.new<(Id16, Owner, Id16)>()
+    let old = std.mem.replace(mut st.local_prep, Vec.new<(Id16, Owner, Id16)>())
+    for e in move old {
+        if !hash32_eq(e.1.peer, peer) { kept.push(e) }
+    }
+    st.local_prep = kept
+    let i: u64 = 0u64
+    while i < st.runs.len() {
+        sched_local_prep_drop_peer(mut st.runs[i].scheduler, peer)
+        i = i + 1u64
+    }
+}
+
+pub fn broker_local_prep_begin(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  run_id: Id16, owner: Owner, attempt: Id16, now_ms: u64) -> bool needs { std.sys.Clock } {
+    h.with_mutex { mut st =>
+        let Some(ri) = broker_run_idx(st.clone(), run_id) else { return false }
+        let r = st.runs[ri].clone()
+        if r.cancelled || r.scheduler.cancelled { return false }
+        if !broker_owner_peer_allowed(st.clone(), owner, r, now_ms) { return false }
+        let present = false
+        let i: u64 = 0u64
+        while i < st.local_prep.len() {
+            if id16_eq(st.local_prep[i].0, run_id) && st.local_prep[i].1 == owner
+                && id16_eq(st.local_prep[i].2, attempt) {
+                present = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !present {
+            st.local_prep.push((run_id, owner, attempt))
+        }
+        sched_local_prep_begin(mut st.runs[ri].scheduler, owner, attempt)
+        true
+    }
+}
+
+pub fn broker_local_prep_end(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  run_id: Id16, owner: Owner, attempt: Id16, now_ms: u64) -> bool needs { std.sys.Clock } {
+    h.with_mutex { mut st =>
+        let had = false
+        let kept = Vec.new<(Id16, Owner, Id16)>()
+        let old = std.mem.replace(mut st.local_prep, Vec.new<(Id16, Owner, Id16)>())
+        for e in move old {
+            if id16_eq(e.0, run_id) && e.1 == owner && id16_eq(e.2, attempt) {
+                had = true
+            } else {
+                kept.push(e)
+            }
+        }
+        st.local_prep = kept
+        let Some(ri) = broker_run_idx(st.clone(), run_id) else { return false }
+        let r = st.runs[ri].clone()
+        if !had { return false }
+        if r.cancelled || r.scheduler.cancelled
+            || !broker_owner_peer_allowed(st.clone(), owner, r, now_ms) {
+            sched_local_prep_drop(mut st.runs[ri].scheduler, owner, attempt)
+            return false
+        }
+        let renewed = sched_local_prep_end(mut st.runs[ri].scheduler, owner, attempt, now_ms)
+        if renewed { broker_bump(mut st) }
+        renewed
+    }
+}
+
+pub fn broker_retired_benign_has(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  owner: Owner, run_id: Id16, attempt: Id16, ordinal: u32) -> bool needs {} {
+    h.with_mutex { st => broker_retired_benign_idx(st, owner, run_id, attempt, ordinal) is .Some(_) }
+}
+
+pub fn broker_retired_benign_take(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  owner: Owner, run_id: Id16, attempt: Id16, ordinal: u32) -> bool needs {} {
+    h.with_mutex { mut st => broker_retired_benign_take_locked(mut st, owner, run_id, attempt, ordinal) }
+}
+
 priv fn broker_history_idx(st: BrokerState, run: Id16) -> Option<u64> {
     let i: u64 = 0u64
     while i < st.history.len() {
@@ -3424,6 +3636,9 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         match broker_run_idx(st, run_id) {
             .Some(_) => {},
             .None => {
+                if broker_retired_benign_take_locked(mut st, owner, run_id, attempt, ordinal) {
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_superseded_commit(), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                }
                 if broker_retired_match(st, run_id, attempt) {
                     return BrokerCommitPrep { kind: 2u8, commit: broker_commit_result(false, true, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: 0u32, frame: 0i32, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
@@ -3727,6 +3942,9 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         match broker_run_idx(st, run_id) {
             .Some(_) => {},
             .None => {
+                if broker_retired_benign_take_locked(mut st, owner, run_id, attempt, ordinal) {
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_superseded_commit(), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                }
                 let hi = broker_history_idx(st.clone(), run_id)
                 if broker_retired_match(st.clone(), run_id, attempt) || hi is .Some(_) {
                     st.stale_rejections = st.stale_rejections.saturating_add(1u64)
@@ -4715,6 +4933,15 @@ priv fn broker_fence_peer(mut st: BrokerState, peer: Hash32, now_ms: u64,
         .None => {},
     }
     broker_fail_peer_seeds(mut st, peer)
+    broker_local_prep_drop_peer_locked(mut st, peer)
+    let kept_benign = Vec.new<BrokerRetiredBenign>()
+    let old_benign = std.mem.replace(mut st.benign_retired, Vec.new<BrokerRetiredBenign>())
+    for br in move old_benign {
+        if !hash32_eq(br.owner.peer, peer) {
+            kept_benign.push(br)
+        }
+    }
+    st.benign_retired = kept_benign
     let owners = Vec.new<Owner>()
     match owner_opt {
         .Some(o) => owners.push(o),
@@ -5191,6 +5418,7 @@ priv fn broker_disconnect_locked(mut st: BrokerState, peer: Hash32, now_ms: u64,
                 return false
             }
         }
+        broker_local_prep_drop_owner_locked(mut st, owner)
         let admitted = trust_admitted(st.trust, peer)
         if !admitted {
             let gi: u64 = 0u64

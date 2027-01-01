@@ -55,7 +55,8 @@ pub struct SchedState {
     priv retry: Vec<u32>,
     priv live: Vec<SchedLive>,
     priv hedges: Vec<SchedHedge>,
-    priv benign_superseded: Vec<(Id16, u32)>,
+    priv benign_superseded: Vec<(Id16, u32, Owner)>,
+    priv local_prep: Vec<(Owner, Id16)>,
     priv lanes: Vec<SchedLane>,
     priv global: SchedLane,
 }
@@ -194,7 +195,8 @@ pub fn sched_with_recipe(frames: Vec<i32>, chunk_size: u32, recipe_index: u32)
         retry: Vec.new<u32>(),
         live: Vec.new<SchedLive>(),
         hedges: Vec.new<SchedHedge>(),
-        benign_superseded: Vec.new<(Id16, u32)>(),
+        benign_superseded: Vec.new<(Id16, u32, Owner)>(),
+        local_prep: Vec.new<(Owner, Id16)>(),
         lanes: Vec.new<SchedLane>(),
         global: SchedLane {
             peer: ZERO_HASH32,
@@ -225,7 +227,7 @@ pub fn sched_current(s: SchedState, owner: Owner, attempt: Id16,
     if idx is .Some(li) {
         let live = s.live[li]
         if !(live.owner == owner) { return false }
-        if live.deadline <= now_ms { return false }
+        if live.deadline <= now_ms && !sched_local_prep_has(s, owner, attempt) { return false }
         if sched_units_contains(live.units.view_of(), ordinal) { return true }
     }
     let hi = sched_hedge_index(s, attempt)
@@ -341,7 +343,7 @@ pub fn sched_commit(mut s: SchedState, owner: Owner, attempt: Id16,
         if primary_i is .Some(pix) {
             let old_attempt = s.live[pix].attempt
             let new_units = sched_units_without(s.live[pix].units.view_of(), ordinal)
-            sched_note_benign_superseded(mut s, old_attempt, ordinal)
+            sched_note_benign_superseded(mut s, s.live[pix].owner, old_attempt, ordinal)
             s.live[pix].progress_deadline = now_ms + PROGRESS_DEADLINE_MS
             if new_units.len() == 0u64 {
                 let _ = s.live.try_remove(pix)
@@ -359,7 +361,7 @@ pub fn sched_commit(mut s: SchedState, owner: Owner, attempt: Id16,
         while hk < s.hedges.len() {
             let hg = s.hedges[hk]
             if hg.ordinal == ordinal {
-                sched_note_benign_superseded(mut s, hg.attempt, ordinal)
+                sched_note_benign_superseded(mut s, hg.owner, hg.attempt, ordinal)
             } else {
                 kept_hedges.push(hg)
             }
@@ -485,8 +487,12 @@ pub fn sched_renew(mut s: SchedState, owner: Owner, attempt: Id16,
     if li is .Some(lix) {
         let ix = lix
         if !(s.live[ix].owner == owner) { return false }
-        if s.live[ix].deadline <= now_ms { return false }
-        if s.live[ix].progress_deadline <= now_ms { return false }
+        let guarded = sched_local_prep_has(s, owner, attempt)
+        if s.live[ix].deadline <= now_ms && !guarded { return false }
+        if s.live[ix].progress_deadline <= now_ms {
+            if !guarded { return false }
+            s.live[ix].progress_deadline = now_ms + PROGRESS_DEADLINE_MS
+        }
         let next_deadline = now_ms + LEASE_MS
         let pd = s.live[ix].progress_deadline
         if next_deadline < pd {
@@ -508,6 +514,84 @@ pub fn sched_renew(mut s: SchedState, owner: Owner, attempt: Id16,
         } else {
             s.hedges[hix].deadline = pd
         }
+        return true
+    }
+    false
+}
+
+pub fn sched_local_prep_has(s: SchedState, owner: Owner, attempt: Id16) -> bool {
+    let i: u64 = 0u64
+    while i < s.local_prep.len() {
+        if s.local_prep[i].0 == owner && id16_eq(s.local_prep[i].1, attempt) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn sched_local_prep_begin(mut s: SchedState, owner: Owner, attempt: Id16) -> () {
+    if sched_local_prep_has(s, owner, attempt) { return }
+    s.local_prep.push((owner, attempt))
+}
+
+pub fn sched_local_prep_drop(mut s: SchedState, owner: Owner, attempt: Id16) -> () {
+    let kept = Vec.new<(Owner, Id16)>()
+    let i: u64 = 0u64
+    while i < s.local_prep.len() {
+        if !(s.local_prep[i].0 == owner && id16_eq(s.local_prep[i].1, attempt)) {
+            kept.push(s.local_prep[i])
+        }
+        i = i + 1u64
+    }
+    s.local_prep = kept
+}
+
+pub fn sched_local_prep_drop_owner(mut s: SchedState, owner: Owner) -> () {
+    let kept = Vec.new<(Owner, Id16)>()
+    let i: u64 = 0u64
+    while i < s.local_prep.len() {
+        if !(s.local_prep[i].0 == owner) {
+            kept.push(s.local_prep[i])
+        }
+        i = i + 1u64
+    }
+    s.local_prep = kept
+}
+
+pub fn sched_local_prep_drop_peer(mut s: SchedState, peer: Hash32) -> () {
+    let kept = Vec.new<(Owner, Id16)>()
+    let i: u64 = 0u64
+    while i < s.local_prep.len() {
+        if !hash32_eq(s.local_prep[i].0.peer, peer) {
+            kept.push(s.local_prep[i])
+        }
+        i = i + 1u64
+    }
+    s.local_prep = kept
+}
+
+pub fn sched_local_prep_end(mut s: SchedState, owner: Owner, attempt: Id16,
+    now_ms: u64) -> bool {
+    let had = sched_local_prep_has(s, owner, attempt)
+    sched_local_prep_drop(mut s, owner, attempt)
+    if !had || s.cancelled { return false }
+    let li = sched_live_index(s, attempt)
+    if li is .Some(ix) {
+        if !(s.live[ix].owner == owner) { return false }
+        let deadline = now_ms + LEASE_MS
+        let pd = now_ms + PROGRESS_DEADLINE_MS
+        s.live[ix].deadline = deadline
+        s.live[ix].progress_deadline = pd
+        s.live[ix].last_alive_ms = now_ms
+        return true
+    }
+    let hi = sched_hedge_index(s, attempt)
+    if hi is .Some(hix) {
+        if !(s.hedges[hix].owner == owner) { return false }
+        s.hedges[hix].deadline = now_ms + LEASE_MS
+        s.hedges[hix].progress_deadline = now_ms + PROGRESS_DEADLINE_MS
+        s.hedges[hix].last_alive_ms = now_ms
         return true
     }
     false
@@ -584,7 +668,7 @@ pub fn sched_suspend_owner(mut s: SchedState, owner: Owner, grace_deadline_ms: u
             li = li + 1u64
         }
         if drop_it {
-            sched_note_benign_superseded(mut s, hg.attempt, hg.ordinal)
+            sched_note_benign_superseded(mut s, hg.owner, hg.attempt, hg.ordinal)
         } else {
             kept_h.push(hg)
         }
@@ -663,6 +747,7 @@ pub fn sched_renew_owner(mut s: SchedState, owner: Owner, now_ms: u64)
 }
 
 pub fn sched_release(mut s: SchedState, owner: Owner) -> () {
+    sched_local_prep_drop_owner(mut s, owner)
     // A released hedge never requeues the slot while the primary is live.
     let kept_h = Vec.new<SchedHedge>()
     let h: u64 = 0u64
@@ -735,7 +820,7 @@ pub fn sched_drain_unstarted(mut s: SchedState, owner: Owner, attempt: Id16) -> 
         } else {
             let idx = ord.to_u64()
             if idx < s.slots.len() && s.slots[idx].state == sched_STATE_LEASED {
-                sched_note_benign_superseded(mut s, attempt, ord)
+                sched_note_benign_superseded(mut s, owner, attempt, ord)
                 s.slots[idx].state = sched_STATE_PENDING
                 if s.slots[idx].attempts > 0u8 {
                     s.slots[idx].attempts = s.slots[idx].attempts - 1u8
@@ -790,6 +875,7 @@ pub fn sched_expire(mut s: SchedState, now_ms: u64) -> Vec<Owner> {
 pub fn sched_cancel(mut s: SchedState) -> () {
     if s.cancelled { return }
     s.cancelled = true
+    s.local_prep = Vec.new<(Owner, Id16)>()
     s.hedges = Vec.new<SchedHedge>()
     while s.live.len() > 0u64 {
         let lv = s.live.try_remove(0u64)
@@ -976,9 +1062,17 @@ pub fn sched_is_benign_superseded(s: SchedState, attempt: Id16, ordinal: u32) ->
     false
 }
 
-priv fn sched_note_benign_superseded(mut s: SchedState, attempt: Id16, ordinal: u32) -> () {
+priv fn sched_note_benign_superseded(mut s: SchedState, owner: Owner, attempt: Id16, ordinal: u32) -> () {
     if sched_is_benign_superseded(s, attempt, ordinal) { return }
-    s.benign_superseded.push((attempt, ordinal))
+    s.benign_superseded.push((attempt, ordinal, owner))
+}
+
+pub fn sched_benign_records(s: SchedState) -> Vec<(Id16, u32, Owner)> {
+    let out = Vec.new<(Id16, u32, Owner)>()
+    for pair in s.benign_superseded {
+        out.push((pair.0, pair.1, pair.2))
+    }
+    out
 }
 
 pub fn sched_mark_alive(mut s: SchedState, owner: Owner, now_ms: u64) -> () {
@@ -1203,7 +1297,7 @@ priv fn sched_steal_suffix(mut s: SchedState, holder: Owner, holder_attempt: Id1
         let ord = stolen_ords[k]
         let idx = ord.to_u64()
         if idx < s.slots.len() {
-            sched_note_benign_superseded(mut s, holder_attempt, ord)
+            sched_note_benign_superseded(mut s, holder, holder_attempt, ord)
             s.slots[idx].state = sched_STATE_LEASED
             s.slots[idx].peer = stealer.peer
             s.slots[idx].attempt = attempt
@@ -1264,6 +1358,7 @@ pub fn sched_try_rebalance(mut s: SchedState, stealer: Owner, now_ms: u64,
         let .Some(lix) = live_i else { continue }
         let live = s.live[lix].clone()
         if live.suspended { continue }
+        if sched_local_prep_has(s, live.owner, live.attempt) { continue }
         if live.in_progress is .Some(_) { continue }
         if now_ms < live.last_alive_ms { continue }
         if now_ms - live.last_alive_ms > HEARTBEAT_MS { continue }
@@ -1294,6 +1389,7 @@ pub fn sched_try_rebalance(mut s: SchedState, stealer: Owner, now_ms: u64,
         let .Some(lix) = live_i else { continue }
         let live = s.live[lix].clone()
         if live.suspended { continue }
+        if sched_local_prep_has(s, live.owner, live.attempt) { continue }
         let .Some(ip) = live.in_progress else { continue }
         if now_ms < live.last_alive_ms { continue }
         if now_ms - live.last_alive_ms > HEARTBEAT_MS { continue }
@@ -1344,6 +1440,7 @@ pub fn sched_try_rebalance(mut s: SchedState, stealer: Owner, now_ms: u64,
         let .Some(lix) = live_i else { continue }
         let live = s.live[lix].clone()
         if live.suspended { continue }
+        if sched_local_prep_has(s, live.owner, live.attempt) { continue }
         let .Some(ip) = live.in_progress else { continue }
         if sched_hedge_for_ordinal(s, ip) { continue }
         if now_ms < live.last_alive_ms { continue }
@@ -1767,8 +1864,9 @@ priv fn sched_expire_inner(mut s: SchedState, now_ms: u64) {
     let h: u64 = 0u64
     while h < s.hedges.len() {
         let hg = s.hedges[h]
-        if hg.deadline <= now_ms || hg.progress_deadline <= now_ms {
-            sched_note_benign_superseded(mut s, hg.attempt, hg.ordinal)
+        let guarded = sched_local_prep_has(s, hg.owner, hg.attempt) && !s.cancelled
+        if (hg.deadline <= now_ms || hg.progress_deadline <= now_ms) && !guarded {
+            sched_note_benign_superseded(mut s, hg.owner, hg.attempt, hg.ordinal)
         } else {
             kept_hedges.push(hg)
         }
@@ -1778,7 +1876,8 @@ priv fn sched_expire_inner(mut s: SchedState, now_ms: u64) {
     let attempts = Vec.new<Id16>()
     let i: u64 = 0u64
     while i < s.live.len() {
-        if s.live[i].deadline <= now_ms || s.live[i].progress_deadline <= now_ms {
+        let guarded = sched_local_prep_has(s, s.live[i].owner, s.live[i].attempt) && !s.cancelled
+        if (s.live[i].deadline <= now_ms || s.live[i].progress_deadline <= now_ms) && !guarded {
             attempts.push(s.live[i].attempt)
         }
         i = i + 1u64

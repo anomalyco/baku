@@ -1225,25 +1225,118 @@ priv fn home_credit_id(request_seq: u64, index: u32, has_attempt: bool) -> Id16 
     Id16 { raw: raw }
 }
 
-priv fn home_send_bulk_leaf(conn: u64, epoch: u64, run: Id16, offer: Id16, kind: u32, index: u32, request_seq: u64, data: [u8], sha256: Hash32, blake3: Hash32, framed: bool) -> () needs { FarmTransport } fails { FarmError } {
+priv fn home_conn_rx_total(conn: u64) -> u64 needs { FarmTransport } {
+    match home_conn_info(conn) {
+        .Some(ci) => ci.bytes_rx_direct.saturating_add(ci.bytes_rx_relay),
+        .None => 0u64,
+    }
+}
+
+priv fn home_bulk_write_lease(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    lease: Option<(Id16, Owner, Id16)>, conn: u64, stream: u64, buf: [u8])
+    -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    if lease is .None {
+        home_twrite_all(stream, buf, TRANSFER_IDLE_MS.to_i64())?
+        return
+    }
+    let done: u64 = 0u64
+    let total = buf.len()
+    let start = home_now_ms()
+    let last_io = start
+    let last_rx = start
+    let prev_rx = home_conn_rx_total(conn)
+    let next_renew = start + HEARTBEAT_MS
+    while done < total {
+        let now = home_now_ms()
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during bulk transfer")
+        }
+        let rx = home_conn_rx_total(conn)
+        if rx > prev_rx {
+            prev_rx = rx
+            last_rx = now
+            home_lease_mark_alive(h, lease, now)
+        }
+        if now.saturating_sub(last_rx) > home_LIVENESS_MS {
+            fail home_ferr(.Timeout, "worker heartbeat missed during bulk transfer")
+        }
+        if now.saturating_sub(last_io) > TRANSFER_IDLE_MS {
+            fail home_ferr(.Timeout, "bulk transfer idle timeout")
+        }
+        if now >= next_renew {
+            if now.saturating_sub(last_rx) <= home_LIVENESS_MS {
+                let _ = home_lease_keepalive(h, lease, now, false)?
+            }
+            next_renew = now + HEARTBEAT_MS
+        }
+        let nres: Result<Option<u64>, TransportError> = try {
+            let n = FarmTransport.write(stream, buf[done..total], HEARTBEAT_MS.to_i64())?
+            .Ok(.Some(n))
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move nres {
+            .Ok(.Some(0u64)) => {
+                fail home_ferr(.Closed, "the peer stopped accepting stream bytes")
+            },
+            .Ok(.Some(n)) => {
+                done = done + n
+                last_io = home_now_ms()
+            },
+            .Ok(.None) => {
+                let now2 = home_now_ms()
+                let rx2 = home_conn_rx_total(conn)
+                if rx2 > prev_rx {
+                    prev_rx = rx2
+                    last_rx = now2
+                    home_lease_mark_alive(h, lease, now2)
+                }
+                if now2.saturating_sub(last_rx) > home_LIVENESS_MS {
+                    fail home_ferr(.Timeout, "worker heartbeat missed during bulk transfer")
+                }
+                if now2.saturating_sub(last_io) > TRANSFER_IDLE_MS {
+                    fail home_ferr(.Timeout, "bulk transfer idle timeout")
+                }
+                if now2 >= next_renew {
+                    if now2.saturating_sub(last_rx) <= home_LIVENESS_MS {
+                        let _ = home_lease_keepalive(h, lease, now2, false)?
+                    }
+                    next_renew = now2 + HEARTBEAT_MS
+                }
+                continue
+            },
+            .Err(e) => fail tp_err_to_farm(e),
+        }
+    }
+}
+
+priv fn home_send_bulk_leaf(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    lease: Option<(Id16, Owner, Id16)>,
+    conn: u64, epoch: u64, run: Id16, offer: Id16, kind: u32, index: u32, request_seq: u64, data: [u8], sha256: Hash32, blake3: Hash32, framed: bool) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let stream = try { FarmTransport.open_stream(conn, 1u32, 10i32, TRANSFER_IDLE_MS.to_i64()) ? } catch {
         TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() }),
     }
     let transfer = home_credit_id(request_seq, index, false)
     let header = home_bulk_encode(epoch, run, offer, false, ZERO_ID16, false, 0u32, transfer, kind, index, data.len().to_u32(), sha256, blake3)
     let ok = try {
-        home_twrite_all(stream, header, TRANSFER_IDLE_MS.to_i64())?
+        home_bulk_write_lease(h, lease, conn, stream, header.view_of())?
         if framed {
             let encoded = wire_bulk_payload_encode(data, ALPN_RENDER_SWARM)
-            home_twrite_all(stream, encoded.view_of(), TRANSFER_IDLE_MS.to_i64())?
+            home_bulk_write_lease(h, lease, conn, stream, encoded.view_of())?
         } else {
-            home_twrite_all(stream, data, TRANSFER_IDLE_MS.to_i64())?
+            home_bulk_write_lease(h, lease, conn, stream, data)?
         }
         0u8
     } catch {
-        FarmError { .. } => {
+        FarmError { kind, message, where_at, fix } => {
             home_stream_close(stream, 1u32, 0u32)
-            fail home_ferr(.Io, "writing a bulk leaf stream failed")
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         },
     }
     let _ = ok
@@ -1481,7 +1574,9 @@ priv fn home_wait_data_acks(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>
                 fail home_ferr(.Protocol, "missing transfer acknowledgement")
             }
             let _ = try { let _ = pending.remove(mi)?; true } catch { std.NotFound { .. } => false }
-            cur_deadline = home_now_ms() + TRANSFER_IDLE_MS
+            let ack_now = home_now_ms()
+            cur_deadline = ack_now + TRANSFER_IDLE_MS
+            home_staging_progress_note(h, run_id, owner, attempt, ack_now)?
             continue
         }
         fail home_ferr(.Protocol, "missing transfer acknowledgement")
@@ -2072,18 +2167,68 @@ priv fn home_seed_ready_handle(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
 }
 
 priv fn home_seed_push_track(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  stream: u64, mut ww: HomeWire, peer: Hash32) -> bool needs { FarmTransport } fails { FarmError } {
+  stream: u64, mut ww: HomeWire, peer: Hash32) -> bool needs { std.sys.Clock, FarmTransport } fails { FarmError } {
     let items = broker_seed_queue_take(h, peer)
     if items.len() == 0u64 { return false }
-    for it in items {
-        home_send_seed_chunks(stream, mut ww, it.0, it.1.clone(), it.2.clone())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        let seed_id = items[i].0
+        let send_res: Result<(), FarmError> = try {
+            home_send_seed_chunks(stream, mut ww, seed_id, items[i].1.clone(), items[i].2.clone())?
+            .Ok(())
+        } catch {
+            FarmError { kind, message, where_at, fix } => .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix }),
+        }
+        match move send_res {
+            .Ok(_) => {
+                broker_seed_mark_sent(h, peer, seed_id, home_now_ms())
+            },
+            .Err(e) => {
+                let j: u64 = i
+                while j < items.len() {
+                    // Mark failed so waiters fall back, then retire outbox and readiness.
+                    broker_seed_mark_ready(h, peer, items[j].0, false)
+                    broker_seed_retire(h, items[j].0)
+                    j = j + 1u64
+                }
+                fail e
+            },
+        }
+        i = i + 1u64
     }
     true
 }
 
 priv fn home_seed_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  stream: u64, mut ww: HomeWire, peer: Hash32) -> () needs { FarmTransport } fails { FarmError } {
+  stream: u64, mut ww: HomeWire, peer: Hash32) -> () needs { std.sys.Clock, FarmTransport } fails { FarmError } {
     let _ = home_seed_push_track(h, stream, mut ww, peer)?
+}
+
+priv fn home_seed_wait_fallback(sent_at: Option<u64>, seeder_last: Option<u64>,
+    now: u64) -> bool {
+    match sent_at {
+        .Some(sa) => {
+            let activity = match seeder_last {
+                .Some(ls) => if ls > sa { ls } else { sa },
+                .None => sa,
+            }
+            if now.saturating_sub(activity) >= home_LIVENESS_MS
+                && now.saturating_sub(sa) >= home_LIVENESS_MS {
+                return true
+            }
+            // TRANSFER_IDLE_MS is the existing protocol transfer-idle bound for
+            // a seeder that stays connected/pinging but never answers SeedChunks.
+            if now.saturating_sub(sa) >= TRANSFER_IDLE_MS {
+                return true
+            }
+            false
+        },
+        .None => match seeder_last {
+            // A connected seeder with no recorded heartbeat yet is not treated as gone.
+            .Some(ls) => ls > 0u64 && now.saturating_sub(ls) >= home_LIVENESS_MS,
+            .None => true,
+        },
+    }
 }
 
 priv fn home_lease_keepalive(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -2139,8 +2284,6 @@ priv fn home_seed_wait(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     let next_ping = now0 + HEARTBEAT_MS
     let next_renew = now0 + HEARTBEAT_MS
     let ping_nonce: u64 = 1u64
-    let seed_sent = false
-    let seed_sent_ms: u64 = 0u64
     loop {
         if stop_is_set(stop) {
             let _ = broker_seed_mark_ready(h, seeder, run, false)
@@ -2167,11 +2310,8 @@ priv fn home_seed_wait(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         if now.saturating_sub(last_rx) > home_LIVENESS_MS {
             fail home_ferr(.Timeout, "worker heartbeat missed while waiting for seed")
         }
-        if !seed_sent && broker_seed_is_sent(h, seeder, run) {
-            seed_sent = true
-            seed_sent_ms = now
-        }
-        if seed_sent && now.saturating_sub(seed_sent_ms) >= home_LIVENESS_MS {
+        let seeder_last = broker_peer_last_seen(h, seeder)
+        if home_seed_wait_fallback(broker_seed_sent_at(h, seeder, run), seeder_last, now) {
             return false
         }
         let _ = home_seed_push_track(h, stream, mut ww, peer)?
@@ -2538,7 +2678,6 @@ priv fn home_ext_remote_ensure(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
 priv fn home_prepare_offer_exts(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> (HomeSelect, u8, str) needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Random, FarmTransport } fails { FarmError } {
     let _ = epoch
     let _ = framed
-    let _ = owner
     let ext_spec = h.with_mutex { st => {
         let i: u64 = 0u64
         while i < st.runs.len() {
@@ -2552,6 +2691,13 @@ priv fn home_prepare_offer_exts(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
     if ext_spec.required.len() == 0u64 || ext_spec.bake_actors {
         return (plan, 0u8, "")
     }
+    let guard_run = plan.run
+    let guard_attempt = plan.attempt
+    if !broker_local_prep_begin(h, guard_run, owner, guard_attempt, home_now_ms()) {
+        if home_run_is_cancelled(h, guard_run) { fail home_ferr(.Cancelled, "run was cancelled") }
+        fail home_ferr(.Closed, "worker connection closed during extension preparation")
+    }
+    defer { let _ = broker_local_prep_end(h, guard_run, owner, guard_attempt, home_now_ms()) }
     let caps = h.with_mutex { st => {
         match home_peer_index(st, peer) {
             .Some(pi) => {
@@ -2832,6 +2978,16 @@ priv fn home_swarm_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, st
 
 priv fn home_mark_peer_alive(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, owner: Owner, now_ms: u64) -> () {
     h.with_mutex { mut st =>
+        if !owner.is_home() {
+            let pi: u64 = 0u64
+            while pi < st.peers.len() {
+                if hash32_eq(st.peers[pi].id, owner.peer) && st.peers[pi].owner == owner {
+                    st.peers[pi].last_seen_ms = now_ms
+                    break
+                }
+                pi = pi + 1u64
+            }
+        }
         let i: u64 = 0u64
         while i < st.runs.len() {
             sched_mark_alive(mut st.runs[i].scheduler, owner, now_ms)
@@ -3454,7 +3610,7 @@ priv fn home_fetch_chunk_leaf_raw(bundle: [u8], manifest: ManManifest, index: u3
 }
 
 priv fn home_send_leaf_acked(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, peer: Hash32, epoch: u64, run_id: Id16, offer: Id16, kind: u32, index: u32, request_seq: u64, data: [u8], sha: Hash32, b3: Hash32, framed: bool) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
-    home_send_bulk_leaf(conn, epoch, run_id, offer, kind, index, request_seq, data, sha, b3, framed)?
+    home_send_bulk_leaf(h, .None, conn, epoch, run_id, offer, kind, index, request_seq, data, sha, b3, framed)?
     let transfer = home_credit_id(request_seq, index, false)
     home_wait_data_ack(h, conn, stream, mut ww, mut rw, peer, transfer, sha, home_now_ms() + TRANSFER_IDLE_MS)?
 }
@@ -3498,16 +3654,12 @@ priv fn home_send_need_leaves(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     let i: u64 = 0u64
     while i < indices.len() {
         let index = indices[i]
-        let rs0 = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, .None, home_now_ms(), true)?
-        if rs0 == home_RENEW_STALE {
-            if home_run_is_cancelled(h, plan.run) { fail home_ferr(.Cancelled, "run was cancelled") }
-            if home_attempt_has_units(h, plan.run, owner, plan.attempt) { fail home_ferr(.Conflict, "stale lease") }
-        }
+        let _ = home_lease_keepalive(h, .Some((plan.run, owner, plan.attempt)), home_now_ms(), false)?
         let transfer = home_credit_id(request_seq, index, false)
         if kind == home_KIND_MANIFEST {
             let sha = Hash32 { raw: sha256_bytes(plan.descriptor.view_of()) }
             let b3 = Hash32 { raw: blake3_bytes(plan.descriptor.view_of()) }
-            home_send_bulk_leaf(conn, epoch, plan.run, plan.offer, kind, index, request_seq, plan.descriptor.view_of(), sha, b3, framed)?
+            home_send_bulk_leaf(h, .Some((plan.run, owner, plan.attempt)), conn, epoch, plan.run, plan.offer, kind, index, request_seq, plan.descriptor.view_of(), sha, b3, framed)?
             pending.push((transfer, sha))
         } else {
             if plan.remote_only {
@@ -3515,14 +3667,10 @@ priv fn home_send_need_leaves(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             }
             let fetched = home_fetch_chunk_leaf_plan(plan, index)?
             let (data, sha, b3, _clen) = fetched
-            home_send_bulk_leaf(conn, epoch, plan.run, plan.offer, kind, index, request_seq, data.view_of(), sha, b3, framed)?
+            home_send_bulk_leaf(h, .Some((plan.run, owner, plan.attempt)), conn, epoch, plan.run, plan.offer, kind, index, request_seq, data.view_of(), sha, b3, framed)?
             pending.push((transfer, sha))
         }
-        let alive = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, .None, home_now_ms(), true)?
-        if alive == home_RENEW_STALE {
-            if home_run_is_cancelled(h, plan.run) { fail home_ferr(.Cancelled, "run was cancelled") }
-            if home_attempt_has_units(h, plan.run, owner, plan.attempt) { fail home_ferr(.Conflict, "stale lease") }
-        }
+        let _ = home_lease_keepalive(h, .Some((plan.run, owner, plan.attempt)), home_now_ms(), false)?
         i = i + 1u64
     }
     home_wait_data_acks(h, conn, stream, mut ww, mut rw, owner.peer, mut pending, owner, plan.run, plan.attempt, home_now_ms() + TRANSFER_IDLE_MS)?
@@ -3624,6 +3772,9 @@ priv fn home_authority_current(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
                 return 2u8
             }
             i = i + 1u64
+        }
+        if broker_retired_benign_take_locked(mut st, owner, run_id, attempt, ordinal) {
+            return 3u8
         }
         2u8
     }
@@ -4347,6 +4498,10 @@ priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
             i = i + 1u64
         }
         let Some(ri) = ri_opt else {
+            if broker_retired_benign_take_locked(mut st, owner, f.run, f.attempt, f.ordinal) {
+                discard = .Some(.Cancelled)
+                return
+            }
             let hi_opt = broker_history_idx(st.clone(), f.run)
             if hi_opt is .Some(_) || broker_retired_match(st.clone(), f.run, f.attempt) {
                 st.stale_rejections = st.stale_rejections.saturating_add(1u64)
@@ -5499,6 +5654,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             continue
         }
         last_rx = home_now_ms()
+        home_mark_peer_alive(h, owner, last_rx)
         let tag = frame.tag
         if tag == home_TAG_PING {
             let c = BinCur.new()

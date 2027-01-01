@@ -1295,7 +1295,129 @@ priv fn swarm_bind_for_peer(addr: EndpointAddr, relay_only: bool, stun_addr: str
     (filtered, cfg)
 }
 
-priv fn swarm_pull_once(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, peer: SwarmPeer, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+priv fn swarm_tp_read_exact_keepalive(mut link: WorkerLink, stream: u64, mut buf: [u8],
+    timeout_ms: i64) -> u64 needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let total = buf.len()
+    let done: u64 = 0u64
+    let idle_ms: u64 = if timeout_ms > 0i64 { timeout_ms.to_u64() } else { 0u64 }
+    let last_io = fos_now_ms()
+    let next_ping = last_io + HEARTBEAT_MS
+    while done < total {
+        let now = fos_now_ms()
+        if now.saturating_sub(last_io) > idle_ms {
+            fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
+        }
+        if now >= next_ping {
+            let active = Vec.new<Id16>()
+            worker_link_send_ping(mut link, active)?
+            link.last_ping_ms = now
+            next_ping = now + HEARTBEAT_MS
+        }
+        let res: Result<Option<u64>, TransportError> = try {
+            let n = FarmTransport.read(stream, mut buf[done..total], HEARTBEAT_MS.to_i64())?
+            if n == 0u64 { .Ok(.Some(0u64)) } else { .Ok(.Some(n)) }
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move res {
+            .Ok(.Some(0u64)) => {
+                fail farm_err_at(.Closed, "peer closed the stream before the expected bytes arrived", "swarm fetch", "Retry with a fresh token.")
+            },
+            .Ok(.Some(n)) => {
+                done = done + n
+                last_io = fos_now_ms()
+            },
+            .Ok(.None) => {
+                let now2 = fos_now_ms()
+                if now2.saturating_sub(last_io) > idle_ms {
+                    fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
+                }
+                if now2 >= next_ping {
+                    let active = Vec.new<Id16>()
+                    worker_link_send_ping(mut link, active)?
+                    link.last_ping_ms = now2
+                    next_ping = now2 + HEARTBEAT_MS
+                }
+                continue
+            },
+            .Err(e) => {
+                let TransportError { kind, code, message } = e
+                fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() })
+            },
+        }
+    }
+    done
+}
+
+priv fn swarm_tp_read_to_end_keepalive(mut link: WorkerLink, stream: u64, max_len: u64,
+    timeout_ms: i64) -> Vec<u8> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let out = Vec.new<u8>()
+    let cap: u64 = 65536u64
+    let chunk = Vec.filled<u8>(cap, 0u8)
+    let idle_ms: u64 = if timeout_ms > 0i64 { timeout_ms.to_u64() } else { 0u64 }
+    let last_io = fos_now_ms()
+    let next_ping = last_io + HEARTBEAT_MS
+    loop {
+        let now = fos_now_ms()
+        if now.saturating_sub(last_io) > idle_ms {
+            fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
+        }
+        if now >= next_ping {
+            let active = Vec.new<Id16>()
+            worker_link_send_ping(mut link, active)?
+            link.last_ping_ms = now
+            next_ping = now + HEARTBEAT_MS
+        }
+        let res: Result<Option<u64>, TransportError> = try {
+            let n = FarmTransport.read(stream, mut chunk, HEARTBEAT_MS.to_i64())?
+            if n == 0u64 { .Ok(.Some(0u64)) } else { .Ok(.Some(n)) }
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move res {
+            .Ok(.Some(0u64)) => break,
+            .Ok(.Some(n)) => {
+                if out.len() + n > max_len {
+                    fail farm_err_at(.Invalid, "stream payload exceeds the allowed maximum", "swarm fetch", "Retry with a fresh token.")
+                }
+                out.push_bytes(chunk.view_of()[0..n])
+                last_io = fos_now_ms()
+            },
+            .Ok(.None) => {
+                let now2 = fos_now_ms()
+                if now2.saturating_sub(last_io) > idle_ms {
+                    fail farm_err_at(.Timeout, "timed out reading a swarm stream", "swarm fetch", "Retry with a fresh token.")
+                }
+                if now2 >= next_ping {
+                    let active = Vec.new<Id16>()
+                    worker_link_send_ping(mut link, active)?
+                    link.last_ping_ms = now2
+                    next_ping = now2 + HEARTBEAT_MS
+                }
+                continue
+            },
+            .Err(e) => {
+                let TransportError { kind, code, message } = e
+                fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() })
+            },
+        }
+    }
+    out
+}
+
+priv fn swarm_pull_once(mut link: WorkerLink, mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, peer: SwarmPeer, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
     if stop_is_set(stop) {
         fail farm_err_at(.Cancelled, "swarm fetch was cancelled", "swarm fetch", "Retry after the session is active.")
     }
@@ -1431,13 +1553,13 @@ priv fn swarm_pull_once(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mu
         let _ = swarm_tp_write_all(stream, header.view_of(), swarm_FETCH_I64)?
         swarm_tp_finish(stream)?
         let status_buf = Vec.filled<u8>(1u64, 0u8)
-        let _ = swarm_tp_read_exact(stream, mut status_buf, swarm_FETCH_I64)?
+        let _ = swarm_tp_read_exact_keepalive(mut link, stream, mut status_buf, swarm_FETCH_I64)?
         let status = status_buf[0]
         if status != swarm_STATUS_OK {
             fail farm_err_at(swarm_status_kind(status), "swarm peer rejected the request with status ${status}", "swarm fetch", "Check the run token, peer epoch, revocation state and relay budget.")
         }
         let max_body = chunk.len.to_u64().saturating_mul(2u64).saturating_add(65536u64)
-        let encoded = swarm_tp_read_to_end(stream, max_body, swarm_FETCH_I64)?
+        let encoded = swarm_tp_read_to_end_keepalive(mut link, stream, max_body, swarm_FETCH_I64)?
         let bytes = csync_bao_decode(encoded.view_of(), chunk.hash, chunk.len)?
         if !cas_chunk_check(chunk, bytes.view_of()) {
             fail farm_err_at(.Corrupt, "swarm peer returned bytes that fail the chunk length or digest check", "swarm fetch", "Do not trust this peer; the swarm quarantines it and retries another source.")
@@ -1560,7 +1682,7 @@ priv fn swarm_pick_alternate(tok: SwarmToken, exclude_idx: u32, local: Hash32, f
     .Some(best_idx.to_u32())
 }
 
-pub fn swarm_session_fetch(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+pub fn swarm_session_fetch(mut link: WorkerLink, mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
     let now = fos_now_ms()
     if !swarm_session_live(s, now) {
         fail farm_err_at(.Revoked, "swarm session is not live", "swarm fetch", "Install a fresh token and retry before the session deadline.")
@@ -1580,7 +1702,7 @@ pub fn swarm_session_fetch(mut s: SwarmHub, cache: view std.sync.Shared<std.sync
     let saved: Option<FarmError> = .None
     if !primary_quarantined {
         let got: Option<Vec<u8>> = try {
-            let bytes = swarm_pull_once(mut s, cache, primary_peer.clone(), chunk, stop)?
+            let bytes = swarm_pull_once(mut link, mut s, cache, primary_peer.clone(), chunk, stop)?
             .Some(bytes)
         } catch {
             FarmError { kind, message, where_at, fix } => {
@@ -1616,7 +1738,7 @@ pub fn swarm_session_fetch(mut s: SwarmHub, cache: view std.sync.Shared<std.sync
         fail original
     }
     let alt_got: Option<Vec<u8>> = try {
-        let bytes = swarm_pull_once(mut s, cache, alt_peer.clone(), chunk, stop)?
+        let bytes = swarm_pull_once(mut link, mut s, cache, alt_peer.clone(), chunk, stop)?
         .Some(bytes)
     } catch {
         FarmError { kind, message, where_at, fix } => {

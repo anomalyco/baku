@@ -3151,8 +3151,41 @@ test "broker seed retire removes outbox and readiness on explicit and dead paths
         assert !broker_seed_is_sent(h, alive, sent_seed)
         let popped = broker_seed_queue_take(h, alive)
         assert popped.len() == 1u64
+        // Dequeueing alone does not mark a request transmitted.
+        assert !broker_seed_is_sent(h, alive, sent_seed)
+        assert broker_seed_sent_at(h, alive, sent_seed) is .None
+        broker_seed_mark_sent(h, alive, sent_seed, 12345u64)
         assert broker_seed_is_sent(h, alive, sent_seed)
+        match broker_seed_sent_at(h, alive, sent_seed) {
+            .Some(ms) => assert ms == 12345u64,
+            .None => assert false,
+        }
         broker_seed_retire(h, sent_seed)
+        // Two dequeued requests stay unsent until each write succeeds.
+        let seed_a = ftest_id16(0xD2u8)
+        let seed_b = ftest_id16(0xD3u8)
+        broker_seed_queue_push(h, alive, seed_a, gb.view_of().to_vec(), cb.view_of().to_vec())
+        broker_seed_queue_push(h, alive, seed_b, gb.view_of().to_vec(), cb.view_of().to_vec())
+        let two = broker_seed_queue_take(h, alive)
+        assert two.len() == 2u64
+        assert !broker_seed_is_sent(h, alive, seed_a)
+        assert !broker_seed_is_sent(h, alive, seed_b)
+        assert broker_seed_wait_state(h, alive, seed_b) == 0i32
+        broker_seed_mark_sent(h, alive, seed_a, 20000u64)
+        assert broker_seed_is_sent(h, alive, seed_a)
+        assert !broker_seed_is_sent(h, alive, seed_b)
+        assert broker_seed_wait_state(h, alive, seed_b) == 0i32
+        // A failed write retires the remaining unsent request so its waiter falls back.
+        broker_seed_retire(h, seed_b)
+        assert broker_seed_wait_state(h, alive, seed_b) == -1i32
+        broker_seed_retire(h, seed_a)
+        // A fenced seeder retires readiness and queued outbox records.
+        let fence_seed = ftest_id16(0xD4u8)
+        broker_seed_queue_push(h, alive, fence_seed, gb.view_of().to_vec(), cb.view_of().to_vec())
+        assert broker_seed_wait_state(h, alive, fence_seed) == 0i32
+        h.with_mutex { mut st => broker_fence_peer(mut st, alive, fos_now_ms(), "worker_offline") }
+        assert broker_seed_wait_state(h, alive, fence_seed) == -1i32
+        assert broker_seed_queue_take(h, alive).len() == 0u64
         // Dead-seeder branch retires outbox and readiness immediately across repeated ids.
         let di: u64 = 0u64
         while di < 6u64 {
@@ -3211,5 +3244,306 @@ test "failed extension staging rolls back only newly pinned CAS chunks" {
         } catch { FarmError { .. } => true }
         assert failed2
         assert !cas_is_pinned(h, c3.blake3)?
+    }
+}
+
+priv fn ftest_broker_fix(root: str, wseed: u8, gseed: u8)
+    -> (std.sync.Shared<std.sync.Mutex<BrokerState>>, Hash32, Owner, Id16)
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError, std.sys.IoError } {
+    let now_s = ftest_now_s()
+    let base = "${root}/home"
+    let state_dir = "${root}/state"
+    let runtime_dir = "${root}/runtime"
+    let config_file = "${root}/config/config.json"
+    let runs_dir = "${root}/runs"
+    std.sys.Fs.make_dir_all(runs_dir.clone())?
+    let names = trust_names_new(state_dir.clone(), runtime_dir.clone(), base.clone(), config_file.clone())
+    let paths = TrustPaths {
+        runtime_root: runtime_dir,
+        state_parent: state_dir.clone(),
+        farm_state_dir: "${state_dir}/farm",
+        trust_base: base.clone(),
+        config_file: config_file,
+        trust_dir: base.clone(),
+        names_dir: trust_names_dir(names.clone()),
+        names_scope: trust_names_scope(names),
+    }
+    let trust = trust_open(base, .Home, paths)?
+    let home_id = trust_id(trust)
+    let worker_id = ftest_seed32(wseed)
+    let grant = ftest_id16(gseed)
+    let tick = trust_host(mut trust, worker_id, grant, ftest_addr_for(home_id), .None, now_s + 300u64)?
+    let .Some(ticket) = tick else { fail farm_err(.Other, "missing trust ticket") }
+    trust_redeem(mut trust, worker_id, ticket.id, ticket.token)?
+    let abi = ftest_seed32(wseed + 1u8)
+    let prof = ftest_seed32(wseed + 2u8)
+    let cohorts = Vec.new<Cohort>()
+    cohorts.push(Cohort { abi: abi, profile: prof, device: .Cpu })
+    let h = broker_new(trust, names, runs_dir, cohorts)?
+    let owner = Owner { peer: worker_id, epoch: 1u64 }
+    h.with_mutex { mut st =>
+        st.peers.push(BrokerPeer {
+            id: worker_id,
+            owner: owner,
+            device: .Cpu,
+            profile: prof,
+            abi: abi,
+            state: .Rendering,
+            hostname: "cpu-node".clone(),
+            label: "cpu".clone(),
+            last_seen_ms: 1000u64,
+            grace_until_ms: .None,
+            target: "linux-x86_64".clone(),
+            has_blood: true,
+            extensions: Vec.new<InstalledExt>(),
+            swarm_addr: .None,
+            swarm_metered: true,
+        })
+    }
+    (h, worker_id, owner, grant)
+}
+
+test "finalized pruning retains benign superseded commit and flush records until consumed or fenced" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b-m9-pruned-benign")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (h, worker_id, owner, grant) = ftest_broker_fix(td.path(), 0x31u8, 0x32u8)?
+        defer broker_release(move h)
+        let rgb = ftest_png_rgb(2u32, 2u32)
+        let rgba = ftest_png_rgba(2u32, 2u32)
+        let commit_run = ZERO_ID16
+        let commit_attempt = ZERO_ID16
+        let flush_run = ZERO_ID16
+        let flush_attempt = ZERO_ID16
+        let fence_run = ZERO_ID16
+        let fence_attempt = ZERO_ID16
+        let mode: u64 = 0u64
+        while mode < 3u64 {
+            let frames = Vec.new<i32>()
+            frames.push(1i32)
+            frames.push(2i32)
+            frames.push(3i32)
+            let spec = RunSpec {
+                worker: .None,
+                calibration: .Default,
+                session: "m9prune-${mode}".clone(),
+                job: .None,
+                recipe: Recipe { product: .Sequence, device: .Cpu, width: 2u32, height: 2u32, percentage: 100u32, samples: 4u32 },
+                frames: frames.clone(),
+                chunk_size: 1u32,
+                extensions: ExtSpec.empty(),
+            }
+            let scene = Vec.new<u8>()
+            scene.push_bytes(b"BLENDER-TEST-SCENE-HEADER-BSNOW002-PAYLOAD")
+            let started = broker_start(h, spec, .Some(grant), .None, .None, .None, scene.view_of(), fos_now_ms())?
+            assert started.kind == 1u8
+            let .Some(run_id) = started.run_id else { assert false; return }
+            let sch = sched_new(frames, 1u32)?
+            let t: u64 = fos_now_ms()
+            let .Some(remote_l0) = sched_pull(mut sch, owner, 1u32, t) else { assert false; return }
+            assert sched_commit(mut sch, owner, remote_l0.attempt, remote_l0.units[0u64].ordinal, ftest_seed32(0x34u8), 100u32, t)?
+            let .Some(home_l1) = sched_pull(mut sch, OWNER_HOME, 1u32, t) else { assert false; return }
+            assert home_l1.units[0u64].ordinal == 1u32
+            let .Some(_home_l2) = sched_pull(mut sch, OWNER_HOME, 1u32, t) else { assert false; return }
+            assert sched_pending(sch) == 0u32
+            sched_mark_unit_started(mut sch, OWNER_HOME, home_l1.attempt, 1u32, t)
+            sched_mark_alive(mut sch, OWNER_HOME, t + 500u64)
+            let holders = Vec.new<SchedHolder>()
+            holders.push(SchedHolder { owner: OWNER_HOME, state: 2u8 })
+            let .Some(reb) = sched_try_rebalance(mut sch, owner, t + 500u64, holders) else { assert false; return }
+            assert reb.kind == 3u8
+            let hedge = reb.lease.attempt
+            assert reb.lease.units[0u64].ordinal == 1u32
+            cde_install_scheduler(h, run_id, move sch, hedge)
+            let win = broker_commit(h, run_id, OWNER_HOME, home_l1.attempt, 1u32, 2i32, rgb.view_of(), fos_now_ms())?
+            assert win.accepted
+            if mode == 0u64 {
+                commit_run = run_id
+                commit_attempt = hedge
+            } else if mode == 1u64 {
+                flush_run = run_id
+                flush_attempt = hedge
+            } else {
+                fence_run = run_id
+                fence_attempt = hedge
+            }
+            h.with_mutex { mut st =>
+                match broker_extra_idx(st.clone(), run_id) {
+                    .Some(ei) => { st.run_extra[ei].terminal = true },
+                    .None => {},
+                }
+            }
+            mode = mode + 1u64
+        }
+        assert h.with_mutex({ st => match broker_run_idx(st, commit_run) { .Some(ri) => sched_retries(st.runs[ri].scheduler), .None => 99u32 } }) == 0u32
+        assert h.with_mutex({ st => match broker_run_idx(st, flush_run) { .Some(ri) => sched_retries(st.runs[ri].scheduler), .None => 99u32 } }) == 0u32
+        assert h.with_mutex({ st => match broker_run_idx(st, fence_run) { .Some(ri) => sched_retries(st.runs[ri].scheduler), .None => 99u32 } }) == 0u32
+        // Fill the 16-run table and evict all three terminal runs in order.
+        let di: u64 = 0u64
+        while di < 16u64 {
+            let dframes = Vec.new<i32>()
+            dframes.push(1i32)
+            let dspec = RunSpec {
+                worker: .None,
+                calibration: .Default,
+                session: "m9dummy-${di}".clone(),
+                job: .None,
+                recipe: Recipe { product: .Sequence, device: .Cpu, width: 2u32, height: 2u32, percentage: 100u32, samples: 1u32 },
+                frames: dframes,
+                chunk_size: 1u32,
+                extensions: ExtSpec.empty(),
+            }
+            let dscene = Vec.new<u8>()
+            dscene.push_bytes(b"BLENDER-TEST-SCENE-HEADER-BSNOW002-PAYLOAD")
+            let dstart = broker_start(h, dspec, .Some(grant), .None, .None, .None, dscene.view_of(), fos_now_ms())?
+            assert dstart.kind == 1u8
+            di = di + 1u64
+        }
+        assert !(h.with_mutex({ st => broker_run_idx(st, commit_run) is .Some(_) }))
+        assert !(h.with_mutex({ st => broker_run_idx(st, flush_run) is .Some(_) }))
+        assert !(h.with_mutex({ st => broker_run_idx(st, fence_run) is .Some(_) }))
+        assert broker_retired_benign_has(h, owner, commit_run, commit_attempt, 1u32)
+        assert broker_retired_benign_has(h, owner, flush_run, flush_attempt, 1u32)
+        assert broker_retired_benign_has(h, owner, fence_run, fence_attempt, 1u32)
+        let stale_before = h.with_mutex { st => st.stale_rejections }
+        let lose = broker_commit(h, commit_run, owner, commit_attempt, 1u32, 2i32, rgba.view_of(), fos_now_ms())?
+        assert lose.superseded
+        assert !lose.accepted && !lose.duplicate && !lose.stale
+        assert hash32_eq(lose.sha256, ZERO_HASH32)
+        assert h.with_mutex { st => st.stale_rejections } == stale_before
+        assert !broker_retired_benign_has(h, owner, commit_run, commit_attempt, 1u32)
+        let flush_commit = broker_commit_flush(h, flush_run, owner, flush_attempt, 1u32, 2i32, rgba.view_of(), 0u32, fos_now_ms())?
+        assert flush_commit.superseded
+        assert !flush_commit.accepted && !flush_commit.duplicate && !flush_commit.stale
+        assert hash32_eq(flush_commit.sha256, ZERO_HASH32)
+        assert h.with_mutex { st => st.stale_rejections } == stale_before
+        assert !broker_retired_benign_has(h, owner, flush_run, flush_attempt, 1u32)
+        // Fencing the owning peer drops retained benign records for that peer.
+        h.with_mutex { mut st => broker_fence_peer(mut st, worker_id, fos_now_ms(), "worker_offline") }
+        assert !broker_retired_benign_has(h, owner, fence_run, fence_attempt, 1u32)
+        assert h.with_mutex { st => st.stale_rejections } == stale_before
+    }
+}
+
+test "local extension preparation guard suppresses expiry past LEASE_MS and renews on release or cancel" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b-local-prep-guard")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (h, _worker_id, owner, grant) = ftest_broker_fix(td.path(), 0x41u8, 0x42u8)?
+        defer broker_release(move h)
+        let frames = Vec.new<i32>()
+        frames.push(1i32)
+        let spec = RunSpec {
+            worker: .None,
+            calibration: .Default,
+            session: "prep-guard".clone(),
+            job: .None,
+            recipe: Recipe { product: .Sequence, device: .Cpu, width: 2u32, height: 2u32, percentage: 100u32, samples: 4u32 },
+            frames: frames.clone(),
+            chunk_size: 1u32,
+            extensions: ExtSpec.empty(),
+        }
+        let scene = Vec.new<u8>()
+        scene.push_bytes(b"BLENDER-TEST-SCENE-HEADER-BSNOW002-PAYLOAD")
+        let started = broker_start(h, spec, .Some(grant), .None, .None, .None, scene.view_of(), fos_now_ms())?
+        assert started.kind == 1u8
+        let .Some(run_id) = started.run_id else { assert false; return }
+        let t_old = fos_now_ms().saturating_sub(LEASE_MS + 1000u64)
+        let sch = sched_new(frames.clone(), 1u32)?
+        let .Some(lease) = sched_pull(mut sch, owner, 1u32, t_old) else { assert false; return }
+        let attempt = lease.attempt
+        cde_install_scheduler(h, run_id, move sch, attempt)
+        h.with_mutex { mut st =>
+            match broker_extra_idx(st.clone(), run_id) {
+                .Some(ei) => { st.run_extra[ei].direct = .Some(owner) },
+                .None => {},
+            }
+        }
+        assert broker_local_prep_begin(h, run_id, owner, attempt, fos_now_ms())
+        let guarded_event = broker_next_event(h, run_id, 20u64)?
+        assert guarded_event is .Some(_)
+        assert h.with_mutex { st => match broker_run_idx(st, run_id) { .Some(ri) => st.runs[ri].refusal is .None, .None => false } }
+        let now_release = fos_now_ms()
+        assert broker_local_prep_end(h, run_id, owner, attempt, now_release)
+        let renewed_deadline = h.with_mutex { st => match broker_run_idx(st, run_id) { .Some(ri) => sched_deadline(st.runs[ri].scheduler, attempt), .None => Option.None } }
+        match renewed_deadline {
+            .Some(d) => assert d >= now_release + LEASE_MS,
+            .None => assert false,
+        }
+        // Cancellation drops the guard without renewing or pinning the lease.
+        assert broker_local_prep_begin(h, run_id, owner, attempt, fos_now_ms())
+        h.with_mutex { mut st =>
+            match broker_run_idx(st.clone(), run_id) {
+                .Some(ri) => { st.runs[ri].cancelled = true },
+                .None => {},
+            }
+        }
+        assert !broker_local_prep_end(h, run_id, owner, attempt, fos_now_ms())
+        assert h.with_mutex { st => match broker_run_idx(st, run_id) { .Some(ri) => !sched_local_prep_has(st.runs[ri].scheduler, owner, attempt), .None => false } }
+        // An unguarded expired direct lease still fails normally with worker_timeout.
+        let spec2 = RunSpec {
+            worker: .None,
+            calibration: .Default,
+            session: "prep-expired".clone(),
+            job: .None,
+            recipe: Recipe { product: .Sequence, device: .Cpu, width: 2u32, height: 2u32, percentage: 100u32, samples: 4u32 },
+            frames: frames.clone(),
+            chunk_size: 1u32,
+            extensions: ExtSpec.empty(),
+        }
+        let started2 = broker_start(h, spec2, .Some(grant), .None, .None, .None, scene.view_of(), fos_now_ms())?
+        assert started2.kind == 1u8
+        let .Some(run2) = started2.run_id else { assert false; return }
+        let sch2 = sched_new(frames.clone(), 1u32)?
+        let .Some(lease2) = sched_pull(mut sch2, owner, 1u32, t_old) else { assert false; return }
+        cde_install_scheduler(h, run2, move sch2, lease2.attempt)
+        h.with_mutex { mut st =>
+            match broker_extra_idx(st.clone(), run2) {
+                .Some(ei) => { st.run_extra[ei].direct = .Some(owner) },
+                .None => {},
+            }
+        }
+        let hit_timeout = try {
+            let _ = broker_next_event(h, run2, 50u64)?
+            false
+        } catch {
+            FarmError { kind, message, .. } => kind == .Timeout && std.text.contains(message.clone(), "worker lease expired"),
+        }
+        assert hit_timeout
+        let reason_timeout = h.with_mutex { st => match broker_run_idx(st, run2) {
+            .Some(ri) => match st.runs[ri].refusal { .Some(r) => r.reason == "worker_timeout", .None => false },
+            .None => false,
+        } }
+        assert reason_timeout
+        // Guard release renews the same lease and allows normal expiry afterwards.
+        let s_owner = sched_owner_new(ftest_seed32(0x43u8), 1u64)
+        let sch3 = sched_new(frames, 1u32)?
+        let .Some(lease3) = sched_pull(mut sch3, s_owner, 1u32, t_old) else { assert false; return }
+        sched_local_prep_begin(mut sch3, s_owner, lease3.attempt)
+        assert sched_expire(mut sch3, t_old + LEASE_MS + 100u64).len() == 0u64
+        let renew_at = t_old + PROGRESS_DEADLINE_MS + 100u64
+        assert sched_renew(mut sch3, s_owner, lease3.attempt, renew_at)
+        match sched_deadline(sch3, lease3.attempt) {
+            .Some(d) => assert d >= renew_at + LEASE_MS,
+            .None => assert false,
+        }
+        let release_at = renew_at + LEASE_MS + 200u64
+        assert sched_local_prep_end(mut sch3, s_owner, lease3.attempt, release_at)
+        assert sched_expire(mut sch3, release_at + LEASE_MS - 1u64).len() == 0u64
+        assert sched_expire(mut sch3, release_at + LEASE_MS + 1u64).len() == 1u64
+    }
+}
+
+test "seed fallback follows actual transmission and seeder liveness" {
+    provide { std.sys.Host } {
+        let now: u64 = 1000000u64
+        assert !home_seed_wait_fallback(.None, .Some(now - 1000u64), now)
+        assert home_seed_wait_fallback(.None, .Some(now - home_LIVENESS_MS - 1u64), now)
+        assert home_seed_wait_fallback(.None, .None, now)
+        assert !home_seed_wait_fallback(.Some(now - 1000u64), .None, now)
+        assert !home_seed_wait_fallback(.Some(now - home_LIVENESS_MS + 100u64), .Some(now - 500u64), now)
+        assert home_seed_wait_fallback(.Some(now - home_LIVENESS_MS - 1u64), .Some(now - home_LIVENESS_MS - 2u64), now)
+        assert !home_seed_wait_fallback(.Some(now - home_LIVENESS_MS - 1u64), .Some(now - 500u64), now)
+        assert home_seed_wait_fallback(.Some(now - TRANSFER_IDLE_MS - 1u64), .Some(now - 500u64), now)
     }
 }
