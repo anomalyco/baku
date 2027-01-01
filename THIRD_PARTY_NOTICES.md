@@ -69,7 +69,7 @@ Filmic by Troy Sobotka; Khronos PBR Neutral by the Khronos Group; ACES 1.3
 and ACES 2.0 by the Academy Software Foundation, with ACES transforms using
 the OpenColorIO built-ins. No OpenColorIO dependency is needed at runtime.
 
-## anomalyco/blood-graphics and anomalyco/blood-p2p
+## anomalyco/blood-p2p and external Blood GPU packages
 
-Baku's Blood GPU packages depend on `anomalyco/blood-graphics` (MIT) and
-`anomalyco/blood-p2p` (MIT).
+Baku's Blood packages depend on `anomalyco/blood-p2p` (MIT) and external
+MIT-licensed Blood GPU packages.
