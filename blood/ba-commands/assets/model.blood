@@ -362,6 +362,90 @@ pub fn Mesh.face_normal_at(m: Mesh, face: u64) -> ba_commands.math.Vec3 {
     m.face_normal(start, end)
 }
 
+
+pub fn Mesh.weld(mut m: Mesh) -> Result<(), str> {
+    let seen = std.BTreeMap.new<(u32, u32, u32, u64), u64>()
+    let positions = Vec.with_capacity<[f32; 3]>(m.positions.len())
+    let has_weights = m.weights.len() == m.positions.len()
+    let remap = Vec.with_capacity<u64>(m.positions.len())
+    for idx in 0..m.positions.len() {
+        let p = m.positions[idx]
+        let px: u32 = if p[0] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[0]) }
+        let py: u32 = if p[1] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[1]) }
+        let pz: u32 = if p[2] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[2]) }
+        let wk: u64 = if has_weights {
+            let acc = 0u64
+            let wlist = m.weights[idx]
+            for wi in 0..wlist.len() {
+                acc = acc + (wlist[wi].0.to_u64() * 1000003u64) + (std.f32.round(wlist[wi].1 * 10000.0f32).to_u64() * 7u64)
+            }
+            acc
+        } else {
+            0u64
+        }
+        let key = (px, py, pz, wk)
+        match seen.get_cloned(key) {
+            .Some(dst) => remap.push(dst),
+            .None => {
+                let dst = positions.len()
+                positions.push(p)
+                seen.insert(key, dst)
+                remap.push(dst)
+            }
+        }
+    }
+    let new_len = positions.len()
+    if has_weights {
+        let weights = Vec.new<Vec<(u32, f32)>>()
+        for i in 0..new_len {
+            weights.push(Vec.new<(u32, f32)>())
+        }
+        let done = Vec.filled<bool>(new_len, false)
+        for old in 0..m.weights.len() {
+            let dst = remap[old]
+            if dst < new_len && !done[dst] {
+                done[dst] = true
+                weights[dst] = m.weights[old].clone()
+            }
+        }
+        m.weights = weights
+    }
+    for ti in 0..m.morph_targets.len() {
+        let dlen = m.morph_targets[ti].deltas.len()
+        if dlen == remap.len() {
+            let deltas = Vec.new<[f32; 3]>()
+            let filled = Vec.new<bool>()
+            for i in 0..new_len {
+                deltas.push([0.0f32, 0.0f32, 0.0f32])
+                filled.push(false)
+            }
+            for old in 0..dlen {
+                let dst = remap[old]
+                if dst < new_len && !filled[dst] {
+                    deltas[dst] = m.morph_targets[ti].deltas[old]
+                    filled[dst] = true
+                }
+            }
+            m.morph_targets[ti].deltas = deltas
+        }
+    }
+    m.positions = positions
+    for i in 0..m.corners.len() {
+        let old = m.corners[i].to_u64()
+        if old < remap.len() {
+            m.corners[i] = remap[old].to_u32()
+        }
+    }
+    for i in 0..m.edges.len() {
+        let a = m.edges[i][0].to_u64()
+        let b = m.edges[i][1].to_u64()
+        if a < remap.len() && b < remap.len() {
+            m.edges[i] = [remap[a].to_u32(), remap[b].to_u32()]
+        }
+    }
+    .Ok(())
+}
+
 pub fn Mesh.sanitize(mut m: Mesh) -> Result<u64, str> {
     for i in 0..m.positions.len() {
         let p = m.positions[i]

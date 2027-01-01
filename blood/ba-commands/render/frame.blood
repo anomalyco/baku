@@ -409,12 +409,17 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     }
     let worker_opt: Option<str> = ba_commands.jv.text_opt(params, "worker")?
     let use_farm = ba_commands.jv.flag(params, "farm", false)?
+    let cloud_only = ba_commands.jv.flag(params, "cloud_only", false)? || ba_commands.jv.bool_or(params, "_cloud_only", false)
+    let home_worker = match worker_opt.clone() {
+        .Some(w) => selector_is_home(w),
+        .None => false,
+    }
     let remote_worker = match worker_opt {
         .Some(w) => !selector_is_home(w),
         .None => false,
     }
     let (should_farm, _farm_reason) = ba_commands.render.farm.should_use_farm(ctx, params, engine_name, is_preview, 1u64)
-    let wants_farm = use_farm || remote_worker || should_farm
+    let wants_farm = !home_worker && (use_farm || remote_worker || cloud_only || should_farm)
     if wants_farm && is_preview {
         return .Err(invalid("Farm rendering requires preset 'scene', not '$preset'", "Pass preset 'scene' (the default) with CYCLES, or omit --worker/--farm."))
     }
@@ -535,11 +540,13 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
             extensions: ba_farm.ExtSpec.empty(),
         }
         let asset_root = ba_commands.jv.text_opt(params, "asset_root")?
-        let farm_res = ba_commands.render.farm.run_farm_frame(mut ctx, spec, ff.out, farm_fmt, asset_root)?
+        let no_wait = ba_commands.jv.flag(params, "no_wait", false)?
+        let explicit = use_farm || remote_worker || cloud_only
+        let farm_res = ba_commands.render.farm.run_farm_frame(mut ctx, spec, ff.out, farm_fmt, asset_root, no_wait, explicit)?
         match farm_res {
             .Some(res) => return .Ok(res),
             .None => {
-                if use_farm || remote_worker {
+                if explicit {
                     return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
                 }
             },
@@ -648,6 +655,7 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     }
     let out_bytes = std.mem.take(mut rendered.encoded)
     let out_len = out_bytes.len()
+    let out_sha256: str = ba_commands.jv.sha256_hex(out_bytes.view_of())
     ba_commands.render.core.write_journaled(mut ctx, ff.out, out_bytes.view_of())?
     let first_render = !ctx.state.first_render_done
     if first_render {
@@ -674,6 +682,20 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     ba_commands.jv.set(mut result, "device", ba_commands.jv.str_v(reported_device))
     ba_commands.jv.set(mut result, "camera", ba_commands.jv.opt_str_v(camera_name))
     ba_commands.jv.set(mut result, "camera_source", ba_commands.jv.str_v(camera_source))
+    ba_commands.jv.set(mut result, "sha256", move ba_commands.jv.str_v(out_sha256))
+    if ff.format == "OPEN_EXR" || ff.format == "OPEN_EXR_MULTILAYER" {
+        match ba_commands.render.window.receipt(ff.out.clone(), [width_px, height_px], parsed_border, crop_border) {
+            .Ok(rec) => {
+                for key in ["dataWindow", "displayWindow", "canvas", "border", "render_window"] {
+                    match ba_commands.jv.get(rec.clone(), key) {
+                        .Some(v) => ba_commands.jv.set(mut result, key, move v),
+                        .None => (),
+                    }
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
     ba_commands.jv.set(mut result, "stats", move stats)
     ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(warnings.view_of()))
     if auto_camera {

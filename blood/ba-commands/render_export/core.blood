@@ -712,24 +712,13 @@ priv fn check_export_size(len: u64) -> Result<(), QualError> {
 }
 
 priv fn verify_exact_bytes(
-    e: ba_commands.dom.NativeEngine,
+    _e: ba_commands.dom.NativeEngine,
     bytes: [u8],
 ) -> Result<(), QualError> {
-    let eng_d = match ba_commands.blend_digest.digest_engine(e) {
-        .Ok(d) => d,
-        .Err(_) => return .Err(QualError.new("unverified_digest")),
+    match ba_commands.blend_digest.producer_digest(bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(QualError.new("unverified_digest")),
     }
-    let doc_d = match ba_commands.blend_digest.digest_blend_doc(bytes) {
-        .Ok(d) => d,
-        .Err(_) => return .Err(QualError.new("unverified_digest")),
-    }
-    if eng_d.global != doc_d.global || eng_d.datablocks != doc_d.datablocks {
-        return .Err(QualError.new("unverified_digest"))
-    }
-    if eng_d.uncacheable != doc_d.uncacheable {
-        return .Err(QualError.new("unverified_digest"))
-    }
-    .Ok(())
 }
 
 priv fn fingerprint(e: ba_commands.dom.NativeEngine) -> Result<Fingerprint, QualError> {

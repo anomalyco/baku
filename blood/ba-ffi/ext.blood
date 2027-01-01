@@ -103,7 +103,7 @@ priv fn ext_mark_scene_edited(scene: u64) needs { FfiOs } {
 priv fn ext_call_backend(op: str, scene: u64, req: [u8]) -> Vec<u8> needs { FfiOs, ExtBackend } fails { FfiError } {
     let entries = ext_registry_entry_list()
     if entries.is_empty() {
-        fail err_engine("op '$op' not found")
+        return ExtBackend.call("", op, scene, req)?
     }
     let first_err: Option<FfiError> = .None
     for i in 0u64..entries.len() {

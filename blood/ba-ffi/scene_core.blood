@@ -3793,21 +3793,45 @@ priv fn scene_core_reject_removed_obj(st: SceneState, mesh_id: u32) fails { FfiE
     }
 }
 
+priv fn scene_core_live_name_used(st: SceneState, name: str) -> bool {
+    for i in 0u64..st.objects.len() {
+        let o = st.objects[i]
+        if scene_core_object_removed(o) { continue }
+        if o.hidden_viewport && o.hidden_render { continue }
+        if o.name == name { return true }
+    }
+    false
+}
+
+priv fn scene_core_unique_name(st: SceneState, base: str) -> str {
+    if !scene_core_live_name_used(st, base) { return base.clone() }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(base.clone(), n)
+        if !scene_core_live_name_used(st, cand) { return cand }
+        n += 1u32
+    }
+    base.clone()
+}
+
 priv fn scene_core_add_mesh_inner(mut st: SceneState, name: str, move positions: Vec<[f32; 3]>, move indices: Vec<u32>) -> u32 fails { FfiError } {
-    for i in 0u64..st.meshes.len() {
-        if st.meshes[i].name == name {
+    let final_name = name.clone()
+    if scene_core_live_name_used(st, name) {
+        if st.is_engine {
+            final_name = scene_core_unique_name(st, name)
+        } else {
             fail err_invalid("duplicate mesh name")
         }
     }
     let obj_id = st.alloc_obj_id()?
     let mesh_data_id = st.alloc_id()?
-    let mut_mesh = MeshData.new(mesh_data_id, name)
+    let mut_mesh = MeshData.new(mesh_data_id, final_name.clone())
     mut_mesh.positions = positions
     mut_mesh.indices = indices
     mut_mesh.material_indices = Vec.filled<u32>(mut_mesh.indices.len() / 3u64, 0u32)
     mut_mesh.sharp_faces = Vec.filled<bool>(mut_mesh.indices.len() / 3u64, false)
     mut_mesh.users = 1u32
-    let obj = SceneObject.new(obj_id, name, BA_OBJ_MESH, .Some(mesh_data_id))
+    let obj = SceneObject.new(obj_id, final_name, BA_OBJ_MESH, .Some(mesh_data_id))
     st.meshes.push(mut_mesh)
     st.objects.push(obj)
     st.edited = true

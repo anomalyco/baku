@@ -873,6 +873,10 @@ priv fn model_sweep_geom(profile_in: Vec<[f32; 2]>, path_in: Vec<[f32; 3]>) -> M
 }
 
 priv fn model_solidify_geom(mesh: MeshData, thickness: f32, offset: f32, rim: bool) -> MeshData fails { FfiError } {
+    model_solidify_geom_ex(mesh, thickness, offset, rim, false, false)?
+}
+
+priv fn model_solidify_geom_ex(mesh: MeshData, thickness: f32, offset: f32, rim: bool, even_offset: bool, flip_normals: bool) -> MeshData fails { FfiError } {
     if !std.f32.is_finite(thickness) || thickness == 0.0f32 || !std.f32.is_finite(offset) {
         fail err_invalid("invalid solidify parameters")
     }
@@ -887,6 +891,30 @@ priv fn model_solidify_geom(mesh: MeshData, thickness: f32, offset: f32, rim: bo
     if !std.f32.is_finite(top_off) || !std.f32.is_finite(bot_off) {
         fail err_invalid("the solidify thickness $thickness and offset $offset are too large | fix: pass smaller values")
     }
+    let even_scale = Vec.filled<f32>(n, 1.0f32)
+    if even_offset && n > 0u64 && old_tris > 0u64 {
+        let max_dot = Vec.filled<f32>(n, 0.0f32)
+        for t in 0u64..old_tris {
+            let a = old_indices[t * 3u64].to_u64()
+            let b = old_indices[t * 3u64 + 1u64].to_u64()
+            let c = old_indices[t * 3u64 + 2u64].to_u64()
+            let pa = Vec3.from_arr(old_positions[a])
+            let pb = Vec3.from_arr(old_positions[b])
+            let pc = Vec3.from_arr(old_positions[c])
+            let fnormal = (pb.sub(pa).cross(pc.sub(pa))).normalize_or(Vec3.zero())
+            let va = [a, b, c]
+            for v in va {
+                let nm = Vec3.from_arr(normals[v])
+                let d = std.f32.abs(nm.dot(fnormal))
+                if d > max_dot[v] { max_dot[v] = d }
+            }
+        }
+        for i in 0u64..n {
+            if max_dot[i] > 0.001f32 {
+                even_scale[i] = 1.0f32 / max_dot[i]
+            }
+        }
+    }
     let mats = model_expand_triangle_materials(mesh)
     let has_mats = !mats.is_empty()
     let new_tris_est = checked_add_u64(checked_mul_u64(old_tris, 2u64)?, checked_mul_u64(old_tris, 4u64)?)?
@@ -896,7 +924,7 @@ priv fn model_solidify_geom(mesh: MeshData, thickness: f32, offset: f32, rim: bo
     for i in 0u64..n {
         let p = Vec3.from_arr(old_positions[i])
         let nm = Vec3.from_arr(normals[i])
-        let top = p.add(nm.scale(top_off))
+        let top = p.add(nm.scale(top_off * even_scale[i]))
         if !top.is_finite() {
             fail err_invalid("solidify moved a vertex to a non-finite coordinate | fix: pass a smaller thickness or offset")
         }
@@ -905,7 +933,7 @@ priv fn model_solidify_geom(mesh: MeshData, thickness: f32, offset: f32, rim: bo
     for i in 0u64..n {
         let p = Vec3.from_arr(old_positions[i])
         let nm = Vec3.from_arr(normals[i])
-        let bot = p.add(nm.scale(bot_off))
+        let bot = p.add(nm.scale(bot_off * even_scale[i]))
         if !bot.is_finite() {
             fail err_invalid("solidify moved a vertex to a non-finite coordinate | fix: pass a smaller thickness or offset")
         }
@@ -964,6 +992,15 @@ priv fn model_solidify_geom(mesh: MeshData, thickness: f32, offset: f32, rim: bo
             }
         }
     }
+    if flip_normals {
+        let tri_total = indices.len() / 3u64
+        for t in 0u64..tri_total {
+            let b = t * 3u64
+            let tmp = indices[b + 1u64]
+            indices[b + 1u64] = indices[b + 2u64]
+            indices[b + 2u64] = tmp
+        }
+    }
     model_validate_geom(positions.view_of(), indices.view_of())?
     let new_tris = indices.len() / 3u64
     let rim_tris = new_tris - old_tris * 2u64
@@ -1009,6 +1046,10 @@ priv fn model_solidify_geom(mesh: MeshData, thickness: f32, offset: f32, rim: bo
 }
 
 priv fn model_solidify_internal(move mesh: MeshData, thickness: f32, offset: f32, rim: bool) -> MeshData fails { FfiError } {
+    model_solidify_internal_ex(move mesh, thickness, offset, rim, false, false)?
+}
+
+priv fn model_solidify_internal_ex(move mesh: MeshData, thickness: f32, offset: f32, rim: bool, even_offset: bool, flip_normals: bool) -> MeshData fails { FfiError } {
     if !std.f32.is_finite(thickness) || thickness == 0.0f32 || !std.f32.is_finite(offset) {
         fail err_invalid("invalid solidify parameters")
     }
@@ -1019,7 +1060,7 @@ priv fn model_solidify_internal(move mesh: MeshData, thickness: f32, offset: f32
             fail err_invalid("solidify shape key vertex count does not match the mesh")
         }
     }
-    let base_next = model_solidify_geom(mesh, thickness, offset, rim)?
+    let base_next = model_solidify_geom_ex(mesh.clone(), thickness, offset, rim, even_offset, flip_normals)?
     if base_next.positions.is_empty() {
         fail err_invalid("solidify produced an empty mesh")
     }
@@ -1031,7 +1072,7 @@ priv fn model_solidify_internal(move mesh: MeshData, thickness: f32, offset: f32
         key_mesh.positions = key.positions.clone()
         key_mesh.indices = mesh.indices.clone()
         key_mesh.material_indices = Vec.new<u32>()
-        let key_next = model_solidify_geom(key_mesh, thickness, offset, rim)?
+        let key_next = model_solidify_geom_ex(key_mesh, thickness, offset, rim, even_offset, flip_normals)?
         if key_next.positions.len() != base_next.positions.len() {
             fail err_invalid("solidified shape key vertex count does not match the output mesh")
         }
@@ -1059,8 +1100,12 @@ priv fn model_solidify_internal(move mesh: MeshData, thickness: f32, offset: f32
 }
 
 pub fn solidify_mesh_preserving_shape_keys_ex(mut mesh: MeshData, thickness: f32, offset: f32, rim: bool) fails { FfiError } {
+    solidify_mesh_preserving_shape_keys_options(mut mesh, thickness, offset, rim, false, false)?
+}
+
+pub fn solidify_mesh_preserving_shape_keys_options(mut mesh: MeshData, thickness: f32, offset: f32, rim: bool, even_offset: bool, flip_normals: bool) fails { FfiError } {
     let tmp = mesh.clone()
-    let next = model_solidify_internal(move tmp, thickness, offset, rim)?
+    let next = model_solidify_internal_ex(move tmp, thickness, offset, rim, even_offset, flip_normals)?
     mesh.positions = next.positions
     mesh.indices = next.indices
     mesh.edges = next.edges
@@ -2255,6 +2300,30 @@ pub fn model_bevel_mesh_pub(mesh: MeshData, width: f32, segments: u32, profile: 
     out
 }
 
+priv fn model_live_name_used(st: SceneState, name: str) -> bool {
+    for oi in 0u64..st.objects.len() {
+        let o = st.objects[oi]
+        if o.hidden_viewport && o.hidden_render { continue }
+        match o.idprops.get_cloned("baku_removed") {
+            .Some(.Bool { value }) => if value { continue },
+            _ => {},
+        }
+        if o.name == name { return true }
+    }
+    false
+}
+
+priv fn model_unique_name(st: SceneState, base: str) -> str {
+    if !model_live_name_used(st, base) { return base.clone() }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(base.clone(), n)
+        if !model_live_name_used(st, cand) { return cand }
+        n += 1u32
+    }
+    base.clone()
+}
+
 priv fn model_insert_mesh(
     mut st: SceneState,
     name: str,
@@ -2264,16 +2333,18 @@ priv fn model_insert_mesh(
     if name == "Camera" || name == "Light" {
         fail err_invalid("invalid or duplicate mesh name")
     }
-    for oi in 0u64..st.objects.len() {
-        let o = st.objects[oi]
-        if o.name == name && !(o.hidden_viewport && o.hidden_render) {
+    let final_name = name.clone()
+    if model_live_name_used(st, name) {
+        if st.is_engine {
+            final_name = model_unique_name(st, name)
+        } else {
             fail err_invalid("invalid or duplicate mesh name")
         }
     }
     model_validate_geom(geom.positions.view_of(), geom.indices.view_of())?
     let mid = st.alloc_id()?
     let oid = st.alloc_obj_id()?
-    let mesh = MeshData.new(mid, name)
+    let mesh = MeshData.new(mid, final_name.clone())
     mesh.positions = geom.positions
     mesh.indices = geom.indices
     mesh.material_indices = geom.materials.clone()
@@ -2282,7 +2353,7 @@ priv fn model_insert_mesh(
     mesh.smooth_angle_deg = if smooth { MODEL_AUTO_DEG } else { 0.0f32 }
     mesh.users = 1u32
     st.meshes.push(move mesh)
-    let obj = SceneObject.new(oid, name, BA_OBJ_MESH, .Some(mid))
+    let obj = SceneObject.new(oid, final_name, BA_OBJ_MESH, .Some(mid))
     st.objects.push(move obj)
     st.edited = true
     oid
@@ -2461,8 +2532,15 @@ priv fn model_scene_modify(
         materials: mats,
     }
     let is_smooth_op = op == "bevel" || op == "subsurf"
+    let mesh_name = st.meshes[mi].name.clone()
     let result = match op {
-        "bevel" => model_bevel_geom(base, x, n, 0.5f32, false)?
+        "bevel" => {
+            let bevel_res: Result<ModelGeom, FfiError> = try model_bevel_geom(base, x, n, 0.5f32, false)
+            match bevel_res {
+                .Ok(v) => v,
+                .Err(e) => fail FfiError { status: e.status, message: "bevel on object '${mesh_name}': ${e.message}" },
+            }
+        },
         "subsurf" => model_subsurf_geom(base, n)?
         "displace" => model_displace_geom(base, x, y, n)?
         "x" | "X" => model_mirror_geom(base, 0u32, x)?

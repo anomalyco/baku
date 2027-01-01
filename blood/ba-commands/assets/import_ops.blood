@@ -111,14 +111,19 @@ priv fn read_model_file(
 ) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.AssetCodecSvc } {
     let fps: f32 = scene_fps(e)?
     if ext == "glb" || ext == "gltf" {
-        let external: Vec<(str, Vec<u8>)> = preload_gltf(files, dir, bytes.view_of())?
-        let m: ba_commands.assets.model.Model = ba_commands.assets.gltf.read_at(
+        let external: Vec<(str, Vec<u8>)> = match preload_gltf(files, dir, bytes.view_of()) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(import_failed(src_path, err.message)),
+        }
+        return match ba_commands.assets.gltf.read_at(
             bytes.view_of(),
             stem,
             fps.to_f64(),
             external.view_of(),
-        )?
-        return .Ok(m)
+        ) {
+            .Ok(m) => .Ok(m),
+            .Err(err) => .Err(import_failed(src_path, err.message)),
+        }
     }
     if ext == "obj" {
         let pre: std.BTreeMap<str, Vec<u8>> = preload_obj(files, dir, bytes.view_of())
@@ -151,7 +156,7 @@ priv fn read_model_file(
     }
     match ba_commands.svc.media.AssetCodecSvc.fbx_read(bytes.view_of(), stem, fps.to_f64()) {
         .Ok(m) => .Ok(m),
-        .Err(err) => .Err(err),
+        .Err(err) => .Err(import_failed(src_path, err.message)),
     }
 }
 
@@ -339,8 +344,18 @@ priv fn finish_model_result(
     e: ba_commands.dom.NativeEngine,
     started: u64,
 ) -> std.json.Value needs { std.sys.Clock } {
-    let loaded: u64 = built.datablocks
     let db_v: std.json.Value = ba_commands.jv.obj()
+    let loaded: u64 = 0u64
+    let keys: Vec<str> = built.db_names.keys_cloned()
+    for k in keys {
+        let v: Vec<str> = match built.db_names.get_cloned(k.clone()) {
+            .Some(x) => x,
+            .None => Vec.new<str>(),
+        }
+        loaded = loaded + v.len()
+        let arr_v: std.json.Value = ba_commands.jv.str_list_v(v.view_of())
+        ba_commands.jv.set(mut db_v, k, move arr_v)
+    }
     let now: u64 = std.sys.Clock.now()
     let elapsed_ms: f64 = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(started, now))
     let result: std.json.Value = base_result(path, e, elapsed_ms)

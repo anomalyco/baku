@@ -595,6 +595,45 @@ priv fn dfc_node_parent_name(blend: ba_blend.Blend, tree: ba_blend.NodeTree, nod
     return ""
 }
 
+priv fn dfc_node_storage_int(st_opt: Option<ba_blend.Value>, name: str, fallback: i64) -> i64 {
+    match st_opt {
+        .Some(st) => if st.field(name) is .Some(_) { st.int(name) } else { fallback }
+        .None => fallback
+    }
+}
+
+priv fn dfc_node_storage_str(st_opt: Option<ba_blend.Value>, name: str) -> str {
+    match st_opt {
+        .Some(st) => if st.field(name) is .Some(_) { st.string(name) } else { "" }
+        .None => ""
+    }
+}
+
+priv fn dfc_node_storage_none_or_nonzero(st_opt: Option<ba_blend.Value>, name: str) -> bool {
+    match st_opt {
+        .Some(st) => if st.field(name) is .Some(_) { st.int(name) != 0i64 } else { true }
+        .None => true
+    }
+}
+
+priv fn dfc_node_storage_some_and_nonzero(st_opt: Option<ba_blend.Value>, name: str) -> bool {
+    match st_opt {
+        .Some(st) => if st.field(name) is .Some(_) { st.int(name) != 0i64 } else { false }
+        .None => false
+    }
+}
+
+priv fn dfc_shader_label(id: i64, items: [(str, i64)], fallback: str) -> str {
+    let i = 0u64
+    while i < items.len() {
+        if items[i].1 == id {
+            return items[i].0.clone()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
 priv fn dfc_node_from_blend(blend: ba_blend.Blend, tree: ba_blend.NodeTree, n: ba_blend.Node) -> ba_commands.dom.ShaderNode {
     let out = ba_commands.dom.ShaderNode.new(n.old, n.name.clone(), n.idname.clone())
     out.label = n.label.clone()
@@ -656,6 +695,146 @@ priv fn dfc_node_from_blend(blend: ba_blend.Blend, tree: ba_blend.NodeTree, n: b
             out.color_ramp_interp = dfc_ramp_interp_name(cr.interpolation)
         }
         .None => {}
+    }
+    let node_raw_opt = blend.get(n.old)
+    let st_opt: Option<ba_blend.Value> = match node_raw_opt {
+        .Some(nv) => nv.follow("storage"),
+        .None => Option<ba_blend.Value>.None
+    }
+    let custom1 = match node_raw_opt {
+        .Some(nv) => nv.int("custom1"),
+        .None => 0i64
+    }
+    let custom2 = match node_raw_opt {
+        .Some(nv) => nv.int("custom2"),
+        .None => 0i64
+    }
+    let idn = n.idname.clone()
+    if idn == "ShaderNodeTexImage" {
+        let interp = dfc_node_storage_int(st_opt, "interpolation", 0)
+        let itxt = if interp == 1i64 { "Closest" } else if interp == 2i64 { "Cubic" } else if interp == 3i64 { "Smart" } else { "Linear" }
+        out.props.insert("interpolation".clone(), ba_commands.jv.str_v(itxt))
+        let ext = dfc_node_storage_int(st_opt, "extension", 0)
+        let etxt = if ext == 1i64 { "EXTEND" } else if ext == 2i64 { "CLIP" } else if ext == 3i64 { "MIRROR" } else { "REPEAT" }
+        out.props.insert("extension".clone(), ba_commands.jv.str_v(etxt))
+        let proj = dfc_node_storage_int(st_opt, "projection", 0)
+        let ptxt = if proj == 1i64 { "BOX" } else if proj == 2i64 { "SPHERE" } else if proj == 3i64 { "TUBE" } else { "FLAT" }
+        out.props.insert("projection".clone(), ba_commands.jv.str_v(ptxt))
+    }
+    if idn == "ShaderNodeTexEnvironment" {
+        let interp = dfc_node_storage_int(st_opt, "interpolation", 0)
+        let itxt = if interp == 1i64 { "Closest" } else if interp == 2i64 { "Cubic" } else if interp == 3i64 { "Smart" } else { "Linear" }
+        out.props.insert("interpolation".clone(), ba_commands.jv.str_v(itxt))
+        let proj = dfc_node_storage_int(st_opt, "projection", 0)
+        let ptxt = if proj == 1i64 { "MIRROR_BALL" } else { "EQUIRECTANGULAR" }
+        out.props.insert("projection".clone(), ba_commands.jv.str_v(ptxt))
+    }
+    if idn == "ShaderNodeTexNoise" {
+        let dim = dfc_node_storage_int(st_opt, "dimensions", 3)
+        let dtxt = if dim == 1i64 { "1D" } else if dim == 2i64 { "2D" } else if dim == 4i64 { "4D" } else { "3D" }
+        out.props.insert("noise_dimensions".clone(), ba_commands.jv.str_v(dtxt))
+        let nt = dfc_node_storage_int(st_opt, "type", 1)
+        let ntxt = if nt == 0i64 { "MULTIFRACTAL" } else if nt == 2i64 { "HYBRID_MULTIFRACTAL" } else if nt == 3i64 { "RIDGED_MULTIFRACTAL" } else if nt == 4i64 { "HETERO_TERRAIN" } else { "FBM" }
+        out.props.insert("noise_type".clone(), ba_commands.jv.str_v(ntxt))
+        out.props.insert("normalize".clone(), ba_commands.jv.bool_v(dfc_node_storage_none_or_nonzero(st_opt, "normalize")))
+    }
+    if idn == "ShaderNodeTexVoronoi" {
+        let dim = dfc_node_storage_int(st_opt, "dimensions", 3)
+        let dtxt = if dim == 1i64 { "1D" } else if dim == 2i64 { "2D" } else if dim == 4i64 { "4D" } else { "3D" }
+        out.props.insert("voronoi_dimensions".clone(), ba_commands.jv.str_v(dtxt))
+        let feat = dfc_node_storage_int(st_opt, "feature", 0)
+        let ftxt = if feat == 1i64 { "F2" } else if feat == 2i64 { "SMOOTH_F1" } else if feat == 3i64 { "DISTANCE_TO_EDGE" } else if feat == 4i64 { "N_SPHERE_RADIUS" } else { "F1" }
+        out.props.insert("feature".clone(), ba_commands.jv.str_v(ftxt))
+        let dist = dfc_node_storage_int(st_opt, "distance", 0)
+        let dxt = if dist == 1i64 { "MANHATTAN" } else if dist == 2i64 { "CHEBYCHEV" } else if dist == 3i64 { "MINKOWSKI" } else { "EUCLIDEAN" }
+        out.props.insert("distance".clone(), ba_commands.jv.str_v(dxt))
+        out.props.insert("normalize".clone(), ba_commands.jv.bool_v(dfc_node_storage_some_and_nonzero(st_opt, "normalize")))
+    }
+    if idn == "ShaderNodeMix" {
+        let dt = dfc_node_storage_int(st_opt, "data_type", 0)
+        let dxt = if dt == 1i64 { "VECTOR" } else if dt == 2i64 { "RGBA" } else if dt == 16i64 { "ROTATION" } else { "FLOAT" }
+        out.props.insert("data_type".clone(), ba_commands.jv.str_v(dxt))
+        let bt = dfc_node_storage_int(st_opt, "blend_type", 0)
+        out.props.insert("blend_type".clone(), ba_commands.jv.str_v(dfc_shader_label(bt, ba_core.dom.SHADER_MIX_BLEND_TYPES, "MIX")))
+        let fm = dfc_node_storage_int(st_opt, "factor_mode", 0)
+        out.props.insert("factor_mode".clone(), ba_commands.jv.str_v(if fm == 1i64 { "NON_UNIFORM" } else { "UNIFORM" }))
+        out.props.insert("clamp_factor".clone(), ba_commands.jv.bool_v(dfc_node_storage_none_or_nonzero(st_opt, "clamp_factor")))
+        out.props.insert("clamp_result".clone(), ba_commands.jv.bool_v(dfc_node_storage_some_and_nonzero(st_opt, "clamp_result")))
+    }
+    if idn == "ShaderNodeMixRGB" {
+        out.props.insert("blend_type".clone(), ba_commands.jv.str_v(dfc_shader_label(custom1, ba_core.dom.SHADER_MIX_BLEND_TYPES, "MIX")))
+        out.props.insert("use_clamp".clone(), ba_commands.jv.bool_v((custom2 & 2i64) != 0i64))
+    }
+    if idn == "ShaderNodeMapRange" {
+        out.props.insert("clamp".clone(), ba_commands.jv.bool_v(dfc_node_storage_none_or_nonzero(st_opt, "clamp")))
+        let it = dfc_node_storage_int(st_opt, "interpolation_type", 0)
+        let itxt = if it == 1i64 { "STEPPED" } else if it == 2i64 { "SMOOTHSTEP" } else if it == 3i64 { "SMOOTHERSTEP" } else { "LINEAR" }
+        out.props.insert("interpolation_type".clone(), ba_commands.jv.str_v(itxt))
+        let dt = dfc_node_storage_int(st_opt, "data_type", 0)
+        out.props.insert("data_type".clone(), ba_commands.jv.str_v(if dt == 48i64 { "FLOAT_VECTOR" } else { "FLOAT" }))
+    }
+    if idn == "ShaderNodeMath" {
+        out.props.insert("operation".clone(), ba_commands.jv.str_v(dfc_shader_label(custom1, ba_core.dom.SHADER_MATH_OPS, "ADD")))
+        out.props.insert("use_clamp".clone(), ba_commands.jv.bool_v(custom2 != 0i64))
+    }
+    if idn == "ShaderNodeVectorMath" {
+        out.props.insert("operation".clone(), ba_commands.jv.str_v(dfc_shader_label(custom1, ba_core.dom.SHADER_VECTOR_MATH_OPS, "ADD")))
+    }
+    if idn == "ShaderNodeNormalMap" {
+        let sp = dfc_node_storage_int(st_opt, "space", 0)
+        let spt = if sp == 1i64 { "OBJECT" } else if sp == 2i64 { "WORLD" } else if sp == 3i64 { "BLENDER_OBJECT" } else if sp == 4i64 { "BLENDER_WORLD" } else { "TANGENT" }
+        out.props.insert("space".clone(), ba_commands.jv.str_v(spt))
+        out.props.insert("uv_map".clone(), ba_commands.jv.str_v(dfc_node_storage_str(st_opt, "uv_map")))
+        let cv = dfc_node_storage_int(st_opt, "convention", 0)
+        out.props.insert("convention".clone(), ba_commands.jv.str_v(if cv == 1i64 { "DIRECTX" } else { "OPENGL" }))
+        let bs = dfc_node_storage_int(st_opt, "base", 1)
+        out.props.insert("base".clone(), ba_commands.jv.str_v(if bs == 0i64 { "ORIGINAL" } else { "DISPLACED" }))
+    }
+    if idn == "ShaderNodeBump" {
+        out.props.insert("invert".clone(), ba_commands.jv.bool_v(custom1 != 0i64))
+    }
+    if idn == "ShaderNodeMapping" {
+        let vt = custom1
+        let vtxt = if vt == 1i64 { "TEXTURE" } else if vt == 2i64 { "VECTOR" } else if vt == 3i64 { "NORMAL" } else { "POINT" }
+        out.props.insert("vector_type".clone(), ba_commands.jv.str_v(vtxt))
+    }
+    if idn == "ShaderNodeDisplacement" || idn == "ShaderNodeVectorDisplacement" {
+        let spt = if custom1 == 1i64 { "WORLD" } else if custom1 == 2i64 { "TANGENT" } else { "OBJECT" }
+        out.props.insert("space".clone(), ba_commands.jv.str_v(spt))
+    }
+    if idn == "ShaderNodeSeparateColor" || idn == "ShaderNodeCombineColor" {
+        let mc = dfc_node_storage_int(st_opt, "mode", custom1)
+        out.props.insert("mode".clone(), ba_commands.jv.str_v(if mc == 1i64 { "HSV" } else if mc == 2i64 { "HSL" } else { "RGB" }))
+    }
+    if idn == "ShaderNodeClamp" {
+        out.props.insert("clamp_type".clone(), ba_commands.jv.str_v(if custom1 == 1i64 { "RANGE" } else { "MINMAX" }))
+    }
+    if idn == "ShaderNodeVectorRotate" {
+        let rt = custom1
+        let rtxt = if rt == 1i64 { "X_AXIS" } else if rt == 2i64 { "Y_AXIS" } else if rt == 3i64 { "Z_AXIS" } else if rt == 4i64 { "EULER_XYZ" } else { "AXIS_ANGLE" }
+        out.props.insert("rotation_type".clone(), ba_commands.jv.str_v(rtxt))
+        out.props.insert("invert".clone(), ba_commands.jv.bool_v(custom2 != 0i64))
+    }
+    if idn == "ShaderNodeAttribute" {
+        out.props.insert("attribute_name".clone(), ba_commands.jv.str_v(dfc_node_storage_str(st_opt, "name")))
+        let at = dfc_node_storage_int(st_opt, "type", 0)
+        let atxt = if at == 1i64 { "OBJECT" } else if at == 2i64 { "INSTANCER" } else if at == 3i64 { "VIEW_LAYER" } else if at == 4i64 { "LIGHT" } else { "GEOMETRY" }
+        out.props.insert("attribute_type".clone(), ba_commands.jv.str_v(atxt))
+    }
+    if idn == "ShaderNodeVertexColor" {
+        let ln = dfc_node_storage_str(st_opt, "layer_name")
+        out.props.insert("layer_name".clone(), ba_commands.jv.str_v(ln.clone()))
+        out.props.insert("attribute_name".clone(), ba_commands.jv.str_v(ln.clone()))
+    }
+    if idn == "ShaderNodeUVMap" {
+        out.props.insert("uv_map".clone(), ba_commands.jv.str_v(dfc_node_storage_str(st_opt, "uv_map")))
+        out.props.insert("from_instancer".clone(), ba_commands.jv.bool_v((custom1 & 1i64) != 0i64))
+    }
+    if idn == "ShaderNodeBsdfPrincipled" {
+        out.props.insert("distribution".clone(), ba_commands.jv.str_v(if custom1 == 2i64 { "GGX" } else { "MULTI_GGX" }))
+        let sm = custom2
+        let smt = if sm == 3i64 { "BURLEY" } else if sm == 4i64 { "RANDOM_WALK_LEGACY" } else if sm == 5i64 { "RANDOM_WALK_SKIN" } else { "RANDOM_WALK" }
+        out.props.insert("subsurface_method".clone(), ba_commands.jv.str_v(smt))
     }
     return out
 }
@@ -785,7 +964,13 @@ priv fn dfc_fcurve_data(fc: ba_blend.FCurve, slot: i32, mut doc: ba_commands.dom
     out.group = fc.group.clone()
     out.slot = slot
     out.mute = (fc.flag & 16i32) != 0i32
-    out.extrapolation = if fc.extend == 1i32 { "LINEAR" } else { "CONSTANT" }
+    if fc.extend == 1i32 {
+        out.extrapolation = "LINEAR"
+    } else if fc.extend == 2i32 {
+        out.extrapolation = "MAKE_CYCLIC"
+    } else {
+        out.extrapolation = "CONSTANT"
+    }
     let i = 0u64
     while i < fc.keyframes.len() {
         out.keyframes.push(dfc_keyframe_data(fc.keyframes[i]))
@@ -896,9 +1081,10 @@ priv fn dfc_driver_var_from_value(blend: ba_blend.Blend, var: ba_blend.Value) ->
         .Some(t) => {
             let id_old = t.ptr("id")
             if id_old != 0u64 {
-                let id_str = ""
-                std.text.push_u64(mut id_str, id_old)
-                out.target_id = id_str
+                match dfc_ptr_name(blend, id_old) {
+                    .Some(nm) => if !nm.is_empty() { out.target_id = nm.clone() }
+                    .None => {}
+                }
                 let ty = dfc_id_type_name(blend, id_old)
                 out.target_kind = dfc_idcode_of_ty(ty)
             }
@@ -1338,6 +1524,8 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
         .None => {}
     }
     out.geom = g
+    let active_uv_name = if raw.field("active_uv_map_attribute") is .Some(_) { raw.string("active_uv_map_attribute") } else { "" }
+    let default_uv_name = if raw.field("default_uv_map_attribute") is .Some(_) { raw.string("default_uv_map_attribute") } else { "" }
     let uvi = 0u64
     while uvi < mesh.uv_maps.len() {
         let um = mesh.uv_maps[uvi].clone()
@@ -1347,8 +1535,16 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
             .Some(ai) => ai == uvi,
             .None => uvi == 0u64
         }
-        ul.active = is_active
-        ul.active_render = is_active
+        if active_uv_name.len() > 0u64 {
+            ul.active = um.name == active_uv_name
+        } else {
+            ul.active = is_active
+        }
+        if default_uv_name.len() > 0u64 {
+            ul.active_render = um.name == default_uv_name
+        } else {
+            ul.active_render = is_active
+        }
         out.uv_layers.push(ul)
         uvi = uvi + 1u64
     }
@@ -1358,6 +1554,12 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
         ul.active = true
         ul.active_render = true
         out.uv_layers.push(ul)
+    }
+    if raw.field("active_color_attribute") is .Some(_) {
+        out.active_color = raw.string("active_color_attribute")
+    }
+    if raw.field("default_color_attribute") is .Some(_) {
+        out.default_color = raw.string("default_color_attribute")
     }
     match blend.generic_attributes(mesh.clone()) {
         .Ok(pair) => {
@@ -1524,9 +1726,9 @@ priv fn dfc_image_source_name(src: i16) -> str {
 }
 
 priv fn dfc_image_alpha_mode(mode: i64) -> str {
-    if mode == 1i64 { return "PREMULTIPLIED" }
+    if mode == 1i64 { return "PREMUL" }
     if mode == 2i64 { return "CHANNEL_PACKED" }
-    if mode == 3i64 { return "IGNORE" }
+    if mode == 3i64 { return "NONE" }
     return "STRAIGHT"
 }
 
@@ -2803,6 +3005,38 @@ priv fn dfc_object_data(blend: ba_blend.Blend, raw: ba_blend.Value, obj: ba_blen
     out.rigid_body = dfc_rigid_body_of(blend, raw)
     out.action = dfc_bound_action(blend, raw, gen)
     out.nla_tracks = dfc_nla_tracks(blend, raw)
+    let obflag = raw.int("flag")
+    let mut_rayvis = 0i64
+    if (obflag & (1i64 << 3i64)) == 0i64 { mut_rayvis = mut_rayvis | 1i64 }
+    if (obflag & (1i64 << 4i64)) == 0i64 { mut_rayvis = mut_rayvis | 2i64 }
+    if (obflag & (1i64 << 5i64)) == 0i64 { mut_rayvis = mut_rayvis | 4i64 }
+    if (obflag & (1i64 << 6i64)) == 0i64 { mut_rayvis = mut_rayvis | 8i64 }
+    if (obflag & (1i64 << 7i64)) == 0i64 { mut_rayvis = mut_rayvis | 16i64 }
+    if (obflag & (1i64 << 8i64)) == 0i64 { mut_rayvis = mut_rayvis | 32i64 }
+    out.props.insert("ray_visibility".clone(), ba_commands.jv.i64_v(mut_rayvis))
+    out.props.insert("holdout".clone(), ba_commands.jv.bool_v((obflag & (1i64 << 9i64)) != 0i64))
+    out.props.insert("shadow_catcher".clone(), ba_commands.jv.bool_v((obflag & (1i64 << 10i64)) != 0i64))
+    match raw.follow("light_linking") {
+        .Some(ll) => {
+            if ll.ty == "LightLinking" {
+                let rec = ll.ptr("receiver_collection")
+                if rec != 0u64 {
+                    match dfc_ptr_name(blend, rec) {
+                        .Some(nm) => out.props.insert("receiver_collection".clone(), ba_commands.jv.str_v(nm))
+                        .None => {}
+                    }
+                }
+                let blk = ll.ptr("blocker_collection")
+                if blk != 0u64 {
+                    match dfc_ptr_name(blend, blk) {
+                        .Some(nm) => out.props.insert("blocker_collection".clone(), ba_commands.jv.str_v(nm))
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
     out.use_fake_user = dfc_fake_user(raw)
     out.library = dfc_library_of(blend, raw)
     out.is_override = false

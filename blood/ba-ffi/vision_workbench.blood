@@ -1478,7 +1478,7 @@ priv fn vw_apply_camera(mut snap: SceneState, camera: BaCamera, ortho: bool, ort
         oi += 1u64
     }
     if !found_obj {
-        let oid = snap.alloc_id()?
+        let oid = snap.alloc_obj_id()?
         let obj = SceneObject.new(oid, "Inspection Camera", BA_OBJ_CAMERA, .Some(cam_id))
         obj.transform = pose
         snap.objects.push(move obj)

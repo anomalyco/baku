@@ -1647,6 +1647,14 @@ priv fn game_ops_inner_set_material_slot(mut st: SceneState, id: u32, slot: u32,
 priv fn game_ops_inner_clear_materials(mut st: SceneState, id: u32) -> () fails { FfiError } {
     let oi = game_ops_resolve_obj_index(st, id)?
     st.objects[oi].materials = Vec.new<u32>()
+    if st.objects[oi].data_id is .Some(did) {
+        if st.find_mesh_idx(did) is .Some(mi) {
+            let n = st.meshes[mi].material_indices.len()
+            for k in 0u64..n {
+                st.meshes[mi].material_indices[k] = 0u32
+            }
+        }
+    }
     st.edited = true
 }
 
@@ -2670,14 +2678,15 @@ pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { 
                 fail err_invalid("shape key '${sk.name}' has a non-finite position")
             }
         }
-        if sk.weight == 0.0f32 { continue }
+        let weight = if sk.weight < 0.0f32 { 0.0f32 } else if sk.weight > 1.0f32 { 1.0f32 } else { sk.weight }
+        if weight == 0.0f32 { continue }
         for vi in 0u64..nv {
             let bp = base_pos[vi]
             let kp = sk.positions[vi]
             let cp = out.positions[vi]
-            let nx = cp[0u64] + (kp[0u64] - bp[0u64]) * sk.weight
-            let ny = cp[1u64] + (kp[1u64] - bp[1u64]) * sk.weight
-            let nz = cp[2u64] + (kp[2u64] - bp[2u64]) * sk.weight
+            let nx = cp[0u64] + (kp[0u64] - bp[0u64]) * weight
+            let ny = cp[1u64] + (kp[1u64] - bp[1u64]) * weight
+            let nz = cp[2u64] + (kp[2u64] - bp[2u64]) * weight
             if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
                 fail err_invalid("evaluated shape key produced non-finite position")
             }

@@ -603,6 +603,7 @@ priv struct fe_ChildState {
     pub allow_reload: bool
     pub output_dir: str
     pub scratch_dir: str
+    pub farm_runtime_root: Option<str>
     pub engine: ba_commands.dom.NativeEngine
     pub base: Option<ba_commands.render_export.fluids.Bundle>
     pub slice: Option<ba_commands.render_export.fluids.Bundle>
@@ -663,6 +664,7 @@ priv fn fe_child_init_apply(
         allow_reload: allow_reload,
         output_dir: output_dir.clone(),
         scratch_dir: "".clone(),
+        farm_runtime_root: .None,
         engine: move engine,
         base: .None,
         slice: .None,
@@ -757,8 +759,17 @@ priv fn fe_child_open_scene_state(
         .Ok(v) => v,
         .Err(e) => return fe_fail(fe_REASON_SCENE_INPUT.to_i32(), "invalid linked scene index: ${e}"),
     }
+    match std.sys.Env.var("BAKU_RUNTIME_DIR") {
+        .Some(rt) => {
+            if rt.len() > 0u64 {
+                state.farm_runtime_root = .Some(rt.clone())
+            }
+        },
+        .None => {}
+    }
     let root_opt: Option<str> = .None
     let objects: i32 = 0i32
+    let gpu_on = state.engine.gpu_on
     match idx_opt {
         .Some(idx) => {
             let root: str = ""
@@ -778,23 +789,27 @@ priv fn fe_child_open_scene_state(
                 root = r
             }
             let scene_path = ba_commands.path.join(root.clone(), idx.scene.clone())
-            match state.engine.file_open(scene_path) {
-                .Ok(count) => { objects = count }
-                .Err(error) => {
-                    let emsg = ba_commands.dom.ShimError.to_str(error)
-                    return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${emsg}")
-                },
+            let scene_bytes = match ba_commands.path.read_bytes(scene_path.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${scene_path}: ${fe_io_kind_msg(e.kind)}"),
             }
+            let opened = match ba_commands.svc.core.BlendSvc.open_engine_blend(scene_bytes.view_of(), scene_path.clone(), gpu_on) {
+                .Ok(e) => e,
+                .Err(msg) => return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${msg}"),
+            }
+            objects = opened.doc.objects.len().to_i32()
+            state.engine = move opened
             root_opt = .Some(root)
         },
         .None => {
-            match state.engine.file_open_copy_with_home(input_path.clone(), .None) {
-                .Ok(count) => { objects = count }
-                .Err(error) => {
-                    let emsg = ba_commands.dom.ShimError.to_str(error)
-                    return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${emsg}")
-                },
+            let raw_view = bundle.raw.view_of()
+            let end = if bundle.blend_end > raw_view.len() { raw_view.len() } else { bundle.blend_end }
+            let opened = match ba_commands.svc.core.BlendSvc.open_engine_blend(raw_view[0u64..end], input_path.clone(), gpu_on) {
+                .Ok(e) => e,
+                .Err(msg) => return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${msg}"),
             }
+            objects = opened.doc.objects.len().to_i32()
+            state.engine = move opened
         },
     }
     match fe_bundle_recheck(state.engine, bundle, root_opt.clone()) {
@@ -952,6 +967,12 @@ priv fn fe_child_render_unit_state(
     let expected_format = fe_farm_unit_format(state.engine, recipe.product)
     let scratch = state.scratch_dir.clone()
     let fresh_state = ba_commands.state.SessionState.new_in_path("render-child", scratch.clone(), 0u64)
+    match state.farm_runtime_root {
+        .Some(rt) => {
+            fresh_state.farm_runtime_root = .Some(rt.clone())
+        },
+        .None => {}
+    }
     let cfg = ba_protocol.BaConfig.default()
     let specs = ba_commands.spec_abi.SpecRegistry.load_all()
     let handlers = ba_commands.HandlerRegistry.new()

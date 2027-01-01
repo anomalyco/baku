@@ -685,24 +685,223 @@ priv fn extract_args(v: std.json.Value) -> Vec<(str, str)> {
 
 priv fn program_source_display(source: ProgramSource) -> str {
     match source {
-        ProgramSource.Plugin { value: s } => s.clone(),
-        ProgramSource.Code { value: _ } => "<inline>",
+        ProgramSource.Plugin { value: _ } => SCRIPT_PLACEHOLDER.clone(),
+        ProgramSource.Code { value: _ } => "<inline>".clone(),
         ProgramSource.Path { value: s } => s.clone(),
     }
 }
 
-priv fn split_trap_fix(msg: str) -> (str, str) {
-    match ba_commands.jv.split_once(msg, " | fix: ") {
-        .Some((w, f)) => (w.clone(), f.clone()),
-        .None => {
-            let whatever = if msg.is_empty() {
-                "the script stopped with an error that carries no message"
-            } else {
-                msg.clone()
+priv fn path_basename(p: str) -> str {
+    let out = p.clone()
+    match ba_commands.jv.rsplit_once(out.clone(), "/") {
+        .Some((_, b)) => out = b,
+        .None => (),
+    }
+    match ba_commands.jv.rsplit_once(out.clone(), "\\") {
+        .Some((_, b)) => out = b,
+        .None => (),
+    }
+    out
+}
+
+priv fn strip_factory_cube(mut e: ba_commands.dom.NativeEngine) {
+    match e.find(ba_commands.dom.Kind.Object, "Cube") {
+        .Ok(cube) => {
+            let data_opt: Option<ba_commands.dom.Handle> = match e.ptr(cube, "data") {
+                .Ok(v) => v,
+                .Err(_) => .None,
             }
-            (whatever, "Fix the Blood script (see error message for the exact line), then run again")
+            let _ = e.remove(cube)
+            match data_opt {
+                .Some(mesh) => {
+                    let _ = e.remove(mesh)
+                },
+                .None => (),
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn copy_field_if_missing(mut dst: std.json.Value, src: std.json.Value, key: str) {
+    if ba_commands.jv.has_non_null(dst, key) {
+        return
+    }
+    match ba_commands.jv.get(src, key) {
+        .Some(v) => {
+            if !v.is_null() {
+                ba_commands.jv.set(mut dst, key, v)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn promote_stats_field(mut art: std.json.Value, stats: std.json.Value, key: str) {
+    if ba_commands.jv.has_non_null(art, key) {
+        return
+    }
+    match ba_commands.jv.get(stats, key) {
+        .Some(v) => {
+            if !v.is_null() {
+                ba_commands.jv.set(mut art, key, v)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn promote_stats(mut art: std.json.Value) {
+    match ba_commands.jv.get(art, "stats") {
+        .Some(st) => {
+            if st.is_object() {
+                promote_stats_field(mut art, st.clone(), "is_blank")
+                promote_stats_field(mut art, st.clone(), "mean_luma")
+                promote_stats_field(mut art, st.clone(), "clipped_pct")
+                promote_stats_field(mut art, st.clone(), "max_luma")
+                promote_stats_field(mut art, st.clone(), "min_luma")
+                promote_stats_field(mut art, st.clone(), "std_luma")
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn frame_place(script: str, frame: std.json.Value) -> str {
+    let file: str = match ba_commands.jv.str_at(frame, "file") {
+        .Some(s) => if s.is_empty() || s == "user_script.blood" { script.clone() } else { s },
+        .None => script.clone(),
+    }
+    let line: i32 = ba_commands.jv.i32_at(frame, "line") ?? 1i32
+    let col: i32 = ba_commands.jv.i32_at(frame, "column") ?? 1i32
+    "${file}:${line}:${col}"
+}
+
+priv fn describe_script_failure(script: str, resp: std.json.Value, raw_error: str) -> (str, str) {
+    let what = raw_error.clone()
+    let fix = "Fix the Blood script (see error message for the exact line), then run again"
+    match ba_commands.jv.split_once(raw_error.clone(), " | fix: ") {
+        .Some((w, f)) => {
+            what = w
+            fix = f
+        },
+        .None => (),
+    }
+    if what.is_empty() {
+        what = "the script stopped with an error that carries no message"
+    }
+    let site_opt: Option<std.json.Value> = match ba_commands.jv.get(resp, "site") {
+        .Some(v) => .Some(v),
+        .None => ba_commands.jv.get(resp, "failure_site"),
+    }
+    match site_opt {
+        .Some(sv) => {
+            if sv.is_object() {
+                match ba_commands.jv.get(sv, "frames") {
+                    .Some(frames_val) => {
+                        if frames_val is .List { items: _ } {
+                            let frames = ba_commands.jv.items(frames_val)
+                            if frames.len() > 0u64 {
+                                let message = frame_place(script.clone(), frames[0].clone())
+                                let call = ba_commands.jv.str_or(sv, "call", "")
+                                if !call.is_empty() {
+                                    message.push(": ${call}")
+                                }
+                                message.push(": ${what}")
+                                if frames.len() > 1u64 {
+                                    let caller = frame_place(script.clone(), frames[1].clone())
+                                    message.push(" (called from ${caller})")
+                                }
+                                return (message, fix)
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    ("${script}: ${what}", fix)
+}
+
+priv fn describe_script_trap(script: str, trap: str) -> (str, str) {
+    let text = match ba_commands.jv.strip_prefix(trap.clone(), "trap: ") {
+        .Some(rest) => rest,
+        .None => trap.clone(),
+    }
+    let parsed = false
+    let kind = ""
+    let file = ""
+    let line = ""
+    let detail = ""
+    match ba_commands.jv.split_once(text.clone(), " in ") {
+        .Some((k, rest)) => {
+            match ba_commands.jv.split_once(rest.clone(), " at ") {
+                .Some((_, place_full)) => {
+                    let place_only = place_full.clone()
+                    match ba_commands.jv.split_once(place_full.clone(), ": ") {
+                        .Some((place, det)) => {
+                            place_only = place
+                            detail = det
+                        },
+                        .None => (),
+                    }
+                    match ba_commands.jv.rsplit_once(place_only.clone(), ":") {
+                        .Some((path, ln)) => {
+                            kind = k
+                            file = path_basename(path.clone())
+                            line = ln
+                            parsed = true
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let fallback_fix = "Correct the condition, index, or calculation on the reported script line, then run again"
+    if !parsed {
+        let what = if text.is_empty() {
+            "the script stopped unexpectedly"
+        } else {
+            text.clone()
+        }
+        return ("${script}: ${what}", fallback_fix)
+    }
+    let what = kind.clone()
+    let fix0 = ""
+    match kind.clone() {
+        "assertion_failed" => {
+            what = "the `assert` on this line is false"
+            fix0 = "correct the scene, or the condition if it asks for the wrong value"
+        },
+        "bounds_check" => {
+            what = "a list was read past its end"
+            fix0 = "use an index below the list's `len()`"
+        },
+        "division_by_zero" => {
+            what = "an integer was divided by zero"
+            fix0 = "make the divisor nonzero"
+        },
+        "integer_overflow" => {
+            what = "an integer calculation left the range of its type (unsigned values cannot go below 0)"
+            fix0 = "use a wider or signed integer type, or change the calculation"
+        },
+        _ => {
+            what = kind.clone()
+            fix0 = fallback_fix
         },
     }
+    let display_file = if file == "user_script.blood" { script.clone() } else { file.clone() }
+    let message = "${display_file}:${line}: ${what}"
+    if !detail.is_empty() {
+        message.push(": ${detail}")
+    }
+    let fix = if fix0.is_empty() { fallback_fix.clone() } else { fix0.clone() }
+    (message, fix)
 }
 
 priv fn engine_checkpoint(e: ba_commands.dom.NativeEngine) -> ba_commands.dom.Checkpoint {
@@ -741,14 +940,49 @@ priv fn rollback_all(
     run_pos: u64,
     prev_run: Option<u64>,
     err: ba_protocol.CommandError,
+    extras: std.json.Value,
 ) -> ba_protocol.CommandError needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    ctx.engine.restore(engine_cp)
+    let restore_err = ""
+    match ctx.engine.restore(engine_cp) {
+        .Ok(_) => (),
+        .Err(se) => restore_err = ba_commands.dom.ShimError.to_str(se),
+    }
     overlay_restore(mut ctx, overlay_cp)
     ctx.state.file_run = prev_run
     match ctx.state.restore_files_to_with(run_pos, false, true) {
-        .Ok(_) => err,
-        .Err(re) => ba_commands.jv.with_rollback_error(err.clone(), re.message),
+        .Ok(_) => (),
+        .Err(re) => {
+            if restore_err.is_empty() {
+                restore_err = re.message
+            } else {
+                restore_err = "${restore_err}; ${re.message}"
+            }
+        },
     }
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "rolled_back", ba_commands.jv.bool_v(restore_err.is_empty()))
+    if !restore_err.is_empty() {
+        ba_commands.jv.set(mut det, "restore_error", ba_commands.jv.str_v(restore_err.clone()))
+    }
+    if extras.is_object() {
+        let ks = ba_commands.jv.keys(extras)
+        for k in ks {
+            match ba_commands.jv.get(extras, k) {
+                .Some(v) => {
+                    if !v.is_null() {
+                        ba_commands.jv.set(mut det, k, v)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let out_err = if restore_err.is_empty() {
+        err
+    } else {
+        ba_commands.jv.with_rollback_error(err.clone(), restore_err.clone())
+    }
+    out_err.with_details(det)
 }
 
 priv fn import_input(
@@ -843,7 +1077,7 @@ priv fn apply_size_and_spp(mut dst: std.json.Value, src: std.json.Value) {
     }
 }
 
-priv fn unwrap_post_render_obj(pr: std.json.Value, key: str) -> std.json.Value {
+priv fn unwrap_post_render_obj(pr: std.json.Value, key: str, denoise: bool) -> std.json.Value {
     let sub = match ba_commands.jv.get(pr, key) {
         .Some(v) => if v.is_object() { v.clone() } else { pr.clone() },
         .None => pr.clone(),
@@ -851,21 +1085,259 @@ priv fn unwrap_post_render_obj(pr: std.json.Value, key: str) -> std.json.Value {
     let sub_copy = sub.clone()
     apply_size_and_spp(mut sub, sub_copy)
     apply_size_and_spp(mut sub, pr)
-    if !ba_commands.jv.has_non_null(sub, "device") {
-        if ba_commands.jv.get(pr, "device") is .Some(dv) {
-            if !dv.is_null() {
-                ba_commands.jv.set(mut sub, "device", dv)
-            }
-        }
-    }
+    copy_field_if_missing(mut sub, pr, "device")
+    copy_field_if_missing(mut sub, pr, "preset")
+    copy_field_if_missing(mut sub, pr, "engine")
+    copy_field_if_missing(mut sub, pr, "samples")
+    copy_field_if_missing(mut sub, pr, "denoise")
     if !ba_commands.jv.has_non_null(sub, "denoise") {
-        if ba_commands.jv.get(pr, "denoise") is .Some(dn) {
-            if !dn.is_null() {
-                ba_commands.jv.set(mut sub, "denoise", dn)
-            }
-        }
+        ba_commands.jv.set(mut sub, "denoise", ba_commands.jv.bool_v(denoise))
     }
     sub
+}
+
+priv fn post_render_views_req(pr: std.json.Value, denoise: bool) -> std.json.Value {
+    let req = ba_commands.jv.obj()
+    let vv_opt = ba_commands.jv.get(pr, "views")
+    let vmap: std.json.Value = match vv_opt {
+        .Some(v) => if v.is_object() { v.clone() } else { ba_commands.jv.obj() },
+        .None => ba_commands.jv.obj(),
+    }
+    let layout_opt: Option<str> = match ba_commands.jv.str_at(vmap, "views") {
+        .Some(s) => .Some(s),
+        .None => ba_commands.jv.str_at(vmap, "preset"),
+    }
+    match layout_opt {
+        .Some(s) => {
+            if !s.is_empty() {
+                ba_commands.jv.set(mut req, "views", ba_commands.jv.str_v(s))
+            }
+        },
+        .None => (),
+    }
+    match vv_opt {
+        .Some(v) => {
+            if v is .Str { value: s } {
+                if !s.is_empty() {
+                    ba_commands.jv.set(mut req, "views", ba_commands.jv.str_v(s))
+                }
+            } else if v is .List { items: _ } {
+                ba_commands.jv.set(mut req, "views", v)
+            }
+        },
+        .None => (),
+    }
+    copy_field_if_missing(mut req, pr, "preset")
+    copy_field_if_missing(mut req, pr, "device")
+    copy_field_if_missing(mut req, vmap, "device")
+    copy_field_if_missing(mut req, pr, "engine")
+    match ba_commands.jv.str_at(vmap, "path") {
+        .Some(s) => {
+            if !s.is_empty() {
+                ba_commands.jv.set(mut req, "path", ba_commands.jv.str_v(s))
+            }
+        },
+        .None => (),
+    }
+    if !ba_commands.jv.has_non_null(req, "path") {
+        ba_commands.jv.set(mut req, "path", ba_commands.jv.str_v("contact_sheet.png"))
+    }
+    match ba_commands.jv.get(vmap, "samples") {
+        .Some(v) => {
+            if !v.is_null() {
+                ba_commands.jv.set(mut req, "samples", v)
+            }
+        },
+        .None => (),
+    }
+    if !ba_commands.jv.has_non_null(req, "samples") {
+        match ba_commands.jv.get(pr, "spp") {
+            .Some(v) => {
+                if !v.is_null() {
+                    ba_commands.jv.set(mut req, "samples", v)
+                }
+            },
+            .None => (),
+        }
+    }
+    let tw_opt: Option<i32> = match ba_commands.jv.i32_at(vmap, "tile_width") {
+        .Some(v) => .Some(v),
+        .None => ba_commands.jv.i32_at(vmap, "width"),
+    }
+    let th_opt: Option<i32> = match ba_commands.jv.i32_at(vmap, "tile_height") {
+        .Some(v) => .Some(v),
+        .None => ba_commands.jv.i32_at(vmap, "height"),
+    }
+    match tw_opt {
+        .Some(w) => ba_commands.jv.set(mut req, "tile_width", ba_commands.jv.i32_v(w)),
+        .None => (),
+    }
+    match th_opt {
+        .Some(h) => ba_commands.jv.set(mut req, "tile_height", ba_commands.jv.i32_v(h)),
+        .None => (),
+    }
+    if !ba_commands.jv.has_non_null(req, "tile_width") && !ba_commands.jv.has_non_null(req, "tile_height") {
+        match ba_commands.jv.get(pr, "size") {
+            .Some(sv) => {
+                if sv is .Str { value: dims } {
+                    match parse_size_dims(dims) {
+                        .Some((w, h)) => {
+                            ba_commands.jv.set(mut req, "tile_width", ba_commands.jv.i64_v(w))
+                            ba_commands.jv.set(mut req, "tile_height", ba_commands.jv.i64_v(h))
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let cols_opt: Option<i32> = match ba_commands.jv.i32_at(vmap, "cols") {
+        .Some(v) => .Some(v),
+        .None => ba_commands.jv.i32_at(vmap, "columns"),
+    }
+    match cols_opt {
+        .Some(c) => {
+            if c >= 0i32 {
+                ba_commands.jv.set(mut req, "cols", ba_commands.jv.i32_v(c))
+            }
+        },
+        .None => (),
+    }
+    match ba_commands.jv.get(vmap, "targets") {
+        .Some(tv) => {
+            if !tv.is_null() {
+                if tv is .List { items: _ } {
+                    let targets = ba_commands.jv.items(tv.clone())
+                    if targets.len() > 0u64 {
+                        ba_commands.jv.set(mut req, "targets", tv)
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    match ba_commands.jv.i32_at(vmap, "frame") {
+        .Some(f) => ba_commands.jv.set(mut req, "frame", ba_commands.jv.i32_v(f)),
+        .None => (),
+    }
+    copy_field_if_missing(mut req, vmap, "rulers")
+    copy_field_if_missing(mut req, vmap, "steps")
+    copy_field_if_missing(mut req, vmap, "gutter")
+    copy_field_if_missing(mut req, vmap, "title")
+    copy_field_if_missing(mut req, vmap, "labels")
+    copy_field_if_missing(mut req, pr, "denoise")
+    if !ba_commands.jv.has_non_null(req, "denoise") {
+        ba_commands.jv.set(mut req, "denoise", ba_commands.jv.bool_v(denoise))
+    }
+    req
+}
+
+priv fn prepare_sequence_frames(mut req: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    let handled = false
+    match ba_commands.jv.get(req, "frame_list") {
+        .Some(fl) => {
+            if !fl.is_null() {
+                if fl is .List { items: _ } {
+                    ba_commands.jv.set(mut req, "frames", fl)
+                    handled = true
+                } else {
+                    return .Err(ba_commands.jv.err_val(
+                        "post_render.sequence.frame_list must be an array of non-negative frame numbers",
+                    ))
+                }
+            }
+        },
+        .None => (),
+    }
+    if handled {
+        return .Ok(())
+    }
+    match ba_commands.jv.get(req, "frames") {
+        .Some(fv) => {
+            if fv.is_null() {
+                let items = Vec.new<std.json.Value>()
+                items.push(ba_commands.jv.i32_v(1i32))
+                ba_commands.jv.set(mut req, "frames", ba_commands.jv.list_v(move items))
+            } else if fv is .List { items: _ } {
+                return .Ok(())
+            } else {
+                let count_raw = ba_commands.jv.i64_at(req, "frames") ?? 1i64
+                let count = if count_raw < 0i64 { 0i64 } else { count_raw }
+                let items = Vec.new<std.json.Value>()
+                let k: i64 = 1i64
+                while k <= count {
+                    items.push(ba_commands.jv.i32_v(k.to_i32()))
+                    k += 1i64
+                }
+                ba_commands.jv.set(mut req, "frames", ba_commands.jv.list_v(move items))
+            }
+        },
+        .None => {
+            let items = Vec.new<std.json.Value>()
+            items.push(ba_commands.jv.i32_v(1i32))
+            ba_commands.jv.set(mut req, "frames", ba_commands.jv.list_v(move items))
+        },
+    }
+    .Ok(())
+}
+
+priv fn normalize_render_artifact(mut art: std.json.Value, req: std.json.Value, denoise: bool) -> std.json.Value {
+    promote_stats(mut art)
+    copy_field_if_missing(mut art, req, "samples")
+    if !ba_commands.jv.has_non_null(art, "denoise") {
+        ba_commands.jv.set(mut art, "denoise", ba_commands.jv.bool_v(denoise))
+    }
+    art.clone()
+}
+
+priv fn normalize_sheet_artifact(
+    mut art: std.json.Value,
+    req: std.json.Value,
+    layout: str,
+    denoise: bool,
+) -> std.json.Value {
+    promote_stats(mut art)
+    copy_field_if_missing(mut art, req, "frame")
+    copy_field_if_missing(mut art, req, "samples")
+    if !ba_commands.jv.has_non_null(art, "views") && !layout.is_empty() {
+        ba_commands.jv.set(mut art, "views", ba_commands.jv.str_v(layout))
+    }
+    if !ba_commands.jv.has_non_null(art, "denoise") {
+        ba_commands.jv.set(mut art, "denoise", ba_commands.jv.bool_v(denoise))
+    }
+    art.clone()
+}
+
+priv fn normalize_sequence_artifact(res: std.json.Value) -> std.json.Value {
+    let out_dir = ba_commands.jv.str_or(res, "out_dir", "")
+    let paths = Vec.new<str>()
+    match ba_commands.jv.get(res, "frames") {
+        .Some(v) => {
+            if v is .List { items: _ } {
+                let rows = ba_commands.jv.items(v)
+                let i: u64 = 0u64
+                while i < rows.len() {
+                    let row = rows[i].clone()
+                    let p: str = match row.clone() {
+                        .Str { value: s } => s.clone(),
+                        _ => ba_commands.jv.str_or(row.clone(), "path", "").clone(),
+                    }
+                    if !p.is_empty() {
+                        paths.push(p.clone())
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => (),
+    }
+    let count = paths.len()
+    let art = ba_commands.jv.obj()
+    ba_commands.jv.set(mut art, "out_dir", ba_commands.jv.str_v(out_dir))
+    ba_commands.jv.set(mut art, "frames", ba_commands.jv.u64_v(count))
+    ba_commands.jv.set(mut art, "files", ba_commands.jv.str_list_v(paths.view_of()))
+    art
 }
 
 priv fn post_render_frame(pr: std.json.Value) -> Option<i32> {
@@ -893,51 +1365,96 @@ priv fn post_render_frame(pr: std.json.Value) -> Option<i32> {
 priv fn run_post_render(
     mut ctx: ba_commands.state.CommandContext,
     pr: std.json.Value,
-) -> Result<(str, std.json.Value), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    default_denoise: bool,
+) -> Result<Vec<(str, std.json.Value)>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     match post_render_frame(pr) {
         .Some(target_frame) => ba_commands.render.frame.ensure_live_sim_frame(mut ctx, target_frame)?,
         .None => (),
     }
+    let out = Vec.new<(str, std.json.Value)>()
+    let has_views = match ba_commands.jv.get(pr, "views") {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+    let has_still = match ba_commands.jv.get(pr, "still") {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+    let has_sequence = match ba_commands.jv.get(pr, "sequence") {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
     let kind = ba_commands.jv.str_or(pr, "kind", "")
-    let has_sequence = ba_commands.jv.has_non_null(pr, "sequence")
-    let has_views = ba_commands.jv.has_non_null(pr, "views")
-    let eff: str = if !kind.is_empty() {
-        kind.clone()
-    } else if has_sequence {
-        "sequence"
-    } else if has_views {
-        "sheet"
-    } else {
-        "frame"
-    }
-    if eff == "sheet" || eff == "contact_sheet" {
-        let req = unwrap_post_render_obj(pr, "views")
-        match ba_commands.render.sheet.handle_contact_sheet(mut ctx, req) {
-            .Ok(v) => .Ok(("contact_sheet", v)),
-            .Err(e) => .Err(e),
+    let ran = false
+    if has_views {
+        let req = post_render_views_req(pr.clone(), default_denoise)
+        let layout = match ba_commands.jv.str_at(req, "views") {
+            .Some(s) => s,
+            .None => "",
         }
-    } else if eff == "sequence" {
-        let req = unwrap_post_render_obj(pr, "sequence")
-        if !ba_commands.jv.has_non_null(req, "frames") {
-            if ba_commands.jv.get(req, "frame_list") is .Some(fl) {
-                if !fl.is_null() {
-                    ba_commands.jv.set(mut req, "frames", fl)
+        let saved_frame = ctx.engine.frame()
+        let frame_opt = ba_commands.jv.i32_at(req, "frame")
+        let moved_frame = false
+        match frame_opt {
+            .Some(f) => {
+                if f != saved_frame {
+                    match ctx.engine.frame_set(f) {
+                        .Ok(_) => moved_frame = true,
+                        .Err(_) => (),
+                    }
                 }
-            }
+            },
+            .None => (),
         }
-        match ba_commands.render.sequence.handle_sequence(mut ctx, req) {
-            .Ok(v) => .Ok(("sequence", v)),
-            .Err(e) => .Err(e),
+        let call_res = ba_commands.render.sheet.handle_contact_sheet(mut ctx, req.clone())
+        if moved_frame {
+            let _ = ctx.engine.frame_set(saved_frame)
         }
-    } else if eff == "frame" || eff == "still" {
-        let req = unwrap_post_render_obj(pr, "still")
-        match ba_commands.render.frame.handle_frame(mut ctx, req) {
-            .Ok(v) => .Ok(("render", v)),
-            .Err(e) => .Err(e),
+        match call_res {
+            .Ok(v) => {
+                out.push(("contact_sheet".clone(), normalize_sheet_artifact(mut v, req, layout, default_denoise)))
+            },
+            .Err(e) => return .Err(e),
         }
-    } else {
-        .Err(ba_commands.jv.err_val("Unknown post_render kind '$eff'"))
+        ran = true
+    } else if has_still {
+        let req = unwrap_post_render_obj(pr.clone(), "still", default_denoise)
+        match ba_commands.render.frame.handle_frame(mut ctx, req.clone()) {
+            .Ok(v) => out.push(("render".clone(), normalize_render_artifact(mut v, req, default_denoise))),
+            .Err(e) => return .Err(e),
+        }
+        ran = true
     }
+    if has_sequence {
+        let req = unwrap_post_render_obj(pr.clone(), "sequence", default_denoise)
+        prepare_sequence_frames(mut req)?
+        let seq_res = ba_commands.render.sequence.handle_sequence(mut ctx, req.clone())?
+        out.push(("sequence".clone(), normalize_sequence_artifact(seq_res)))
+        ran = true
+    }
+    if !ran && !kind.is_empty() {
+        if kind == "sheet" || kind == "contact_sheet" {
+            let req = post_render_views_req(pr.clone(), default_denoise)
+            let layout = match ba_commands.jv.str_at(req, "views") {
+                .Some(s) => s,
+                .None => "",
+            }
+            let res = ba_commands.render.sheet.handle_contact_sheet(mut ctx, req.clone())?
+            out.push(("contact_sheet".clone(), normalize_sheet_artifact(mut res, req, layout, default_denoise)))
+        } else if kind == "sequence" {
+            let req = unwrap_post_render_obj(pr.clone(), "sequence", default_denoise)
+            prepare_sequence_frames(mut req)?
+            let res = ba_commands.render.sequence.handle_sequence(mut ctx, req.clone())?
+            out.push(("sequence".clone(), normalize_sequence_artifact(res)))
+        } else if kind == "frame" || kind == "still" {
+            let req = unwrap_post_render_obj(pr.clone(), "still", default_denoise)
+            let res = ba_commands.render.frame.handle_frame(mut ctx, req.clone())?
+            out.push(("render".clone(), normalize_render_artifact(mut res, req, default_denoise)))
+        } else {
+            return .Err(ba_commands.jv.err_val("Unknown post_render kind '$kind'"))
+        }
+    }
+    .Ok(out)
 }
 
 priv fn run_inner(
@@ -955,20 +1472,33 @@ priv fn run_inner(
         .Some(r) => if !r.is_empty() { r.clone() } else { ctx.state.scratch_dir.clone() },
         .None => ctx.state.scratch_dir.clone(),
     }
-    let _display = program_source_display(input.source)
+    let script_display = program_source_display(input.source)
     let resolved = resolve_program_plugin(input.source, input.cwd, runtime_root)?
+    let was_dirty = ctx.state.dirty
+    let user_populated = was_dirty || !ctx.engine.file_path().is_empty() || ctx.state.command_count > 0u64
     let engine_cp = engine_checkpoint(ctx.engine)
     let overlay_cp = overlay_checkpoint(ctx)
     let prev_file_run: Option<u64> = ctx.state.file_run
     let run_pos: u64 = ctx.state.files.next_seq()
     ctx.state.file_run = .Some(run_pos)
+    if !user_populated && ctx.state.blood_scene.is_none() {
+        strip_factory_cube(mut ctx.engine)
+    }
 
     for inp in input.inputs.clone() {
         if !inp.is_empty() {
             match import_input(mut ctx, inp) {
                 .Ok(_) => (),
                 .Err(e) => {
-                    return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
+                    return .Err(rollback_all(
+                        mut ctx,
+                        engine_cp,
+                        overlay_cp,
+                        run_pos,
+                        prev_file_run,
+                        e,
+                        ba_commands.jv.obj(),
+                    ))
                 },
             }
         }
@@ -1039,7 +1569,15 @@ priv fn run_inner(
     let exec_resp = match exec_res {
         .Ok(r) => r,
         .Err(e) => {
-            return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
+            return .Err(rollback_all(
+                mut ctx,
+                engine_cp,
+                overlay_cp,
+                run_pos,
+                prev_file_run,
+                e,
+                ba_commands.jv.obj(),
+            ))
         },
     }
 
@@ -1053,31 +1591,72 @@ priv fn run_inner(
             .Ok(t) => t,
             .Err(_) => {
                 let uerr = ba_commands.jv.err_script("malformed plugin response payload: invalid UTF-8")
-                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, uerr))
+                return .Err(rollback_all(
+                    mut ctx,
+                    engine_cp,
+                    overlay_cp,
+                    run_pos,
+                    prev_file_run,
+                    uerr,
+                    ba_commands.jv.obj(),
+                ))
             },
         }
         match ba_commands.jv.parse(resp_text) {
             .Ok(v) => v,
             .Err(_) => {
                 let perr = ba_commands.jv.err_script("malformed plugin response payload: ${resp_text}")
-                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, perr))
+                return .Err(rollback_all(
+                    mut ctx,
+                    engine_cp,
+                    overlay_cp,
+                    run_pos,
+                    prev_file_run,
+                    perr,
+                    ba_commands.jv.obj(),
+                ))
             },
         }
     }
 
     if !exec_resp.ok {
-        let raw_msg: str = match ba_commands.jv.str_at(resp_val, "message") {
+        let raw_msg: str = match ba_commands.jv.str_at(resp_val.clone(), "message") {
             .Some(m) => m.clone(),
             .None => "",
         }
-        let msg = if raw_msg.is_empty() {
-            "the script stopped with an error that carries no message"
+        let trapped = ba_commands.jv.bool_or(resp_val.clone(), "trapped", false)
+        let (what, hint) = if trapped {
+            describe_script_trap(script_display.clone(), raw_msg.clone())
         } else {
-            raw_msg.clone()
+            describe_script_failure(script_display.clone(), resp_val.clone(), raw_msg.clone())
         }
-        let (what, hint) = split_trap_fix(msg)
         let trap_err = ba_commands.jv.err_script_hint(what, hint)
-        return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, trap_err))
+        let extras = ba_commands.jv.obj()
+        if trapped {
+            ba_commands.jv.set(mut extras, "trapped", ba_commands.jv.bool_v(true))
+        }
+        let fail_stdout = ba_commands.jv.str_or(resp_val.clone(), "stdout", "")
+        if !fail_stdout.is_empty() {
+            ba_commands.jv.set(mut extras, "stdout", ba_commands.jv.str_v(fail_stdout))
+        }
+        match ba_commands.jv.i32_at(resp_val.clone(), "status") {
+            .Some(st) => {
+                if st == 100i32 {
+                    ba_commands.jv.set(mut extras, "status", ba_commands.jv.i64_v(100i64))
+                    ba_commands.jv.set(mut extras, "entry_invoked", ba_commands.jv.bool_v(false))
+                }
+            },
+            .None => (),
+        }
+        return .Err(rollback_all(
+            mut ctx,
+            engine_cp,
+            overlay_cp,
+            run_pos,
+            prev_file_run,
+            trap_err,
+            extras,
+        ))
     }
 
     let exec_stdout: str = match ba_commands.jv.str_at(resp_val, "stdout") {
@@ -1090,15 +1669,25 @@ priv fn run_inner(
         .None => ba_commands.jv.obj(),
     }
 
-    let render_path: str = match ba_commands.jv.get(params, "render") {
+    // Script succeeded: commit the scene changes before any post-render work, so a
+    // failed render never rolls back an already-committed script.
+    ctx.state.dirty = true
+    ctx.state.producer_generation = std.u64.wrapping_add(ctx.state.producer_generation, 1u64)
+    ctx.state.script_touch_epoch = std.u64.wrapping_add(ctx.state.script_touch_epoch, 1u64)
+    ctx.state.file_run = prev_file_run
+    if prev_file_run.is_none() && ctx.state.latest_file_point().is_none() {
+        ctx.state.abandon_files_since(run_pos)
+    }
+
+    let render_path: str = match ba_commands.jv.get(params.clone(), "render") {
         .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
         .None => "",
     }
-    let views_preset: str = match ba_commands.jv.get(params, "views") {
+    let views_preset: str = match ba_commands.jv.get(params.clone(), "views") {
         .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
         .None => "",
     }
-    let device_txt: str = match ba_commands.jv.get(params, "device") {
+    let device_txt: str = match ba_commands.jv.get(params.clone(), "device") {
         .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
         .None => "",
     }
@@ -1107,22 +1696,42 @@ priv fn run_inner(
 
     if !views_preset.is_empty() {
         let sheet_params = ba_commands.jv.obj()
-        ba_commands.jv.set(mut sheet_params, "views", ba_commands.jv.str_v(views_preset))
+        ba_commands.jv.set(mut sheet_params, "views", ba_commands.jv.str_v(views_preset.clone()))
         if !render_path.is_empty() {
             ba_commands.jv.set(mut sheet_params, "path", ba_commands.jv.str_v(render_path))
         }
-        apply_size_and_spp(mut sheet_params, params)
+        match ba_commands.jv.get(params.clone(), "spp") {
+            .Some(v) => {
+                if !v.is_null() {
+                    ba_commands.jv.set(mut sheet_params, "samples", v)
+                }
+            },
+            .None => (),
+        }
+        match ba_commands.jv.get(params.clone(), "size") {
+            .Some(sv) => {
+                if sv is .Str { value: dims } {
+                    match parse_size_dims(dims) {
+                        .Some((w, h)) => {
+                            ba_commands.jv.set(mut sheet_params, "tile_width", ba_commands.jv.i64_v(w))
+                            ba_commands.jv.set(mut sheet_params, "tile_height", ba_commands.jv.i64_v(h))
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
         if !device_txt.is_empty() {
             ba_commands.jv.set(mut sheet_params, "device", ba_commands.jv.str_v(device_txt))
         }
         ba_commands.jv.set(mut sheet_params, "denoise", ba_commands.jv.bool_v(input.denoise))
-        match ba_commands.render.sheet.handle_contact_sheet(mut ctx, sheet_params) {
+        match ba_commands.render.sheet.handle_contact_sheet(mut ctx, sheet_params.clone()) {
             .Ok(res) => {
-                ba_commands.jv.set(mut artifacts, "contact_sheet", res)
+                let norm = normalize_sheet_artifact(mut res, sheet_params, views_preset, input.denoise)
+                ba_commands.jv.set(mut artifacts, "contact_sheet", norm)
             },
-            .Err(e) => {
-                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
-            },
+            .Err(e) => return .Err(e),
         }
     } else if !render_path.is_empty() {
         let frame_params = ba_commands.jv.obj()
@@ -1132,24 +1741,19 @@ priv fn run_inner(
             ba_commands.jv.set(mut frame_params, "device", ba_commands.jv.str_v(device_txt))
         }
         ba_commands.jv.set(mut frame_params, "denoise", ba_commands.jv.bool_v(input.denoise))
-        match ba_commands.render.frame.handle_frame(mut ctx, frame_params) {
+        match ba_commands.render.frame.handle_frame(mut ctx, frame_params.clone()) {
             .Ok(res) => {
-                ba_commands.jv.set(mut artifacts, "render", res)
+                let norm = normalize_render_artifact(mut res, frame_params, input.denoise)
+                ba_commands.jv.set(mut artifacts, "render", norm)
             },
-            .Err(e) => {
-                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
-            },
+            .Err(e) => return .Err(e),
         }
     }
 
     if input.post_render is .Some(pr) {
-        match run_post_render(mut ctx, pr) {
-            .Ok((key, res)) => {
-                ba_commands.jv.set(mut artifacts, key.clone(), res)
-            },
-            .Err(e) => {
-                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
-            },
+        let post_items = run_post_render(mut ctx, pr, input.denoise)?
+        for item in post_items {
+            ba_commands.jv.set(mut artifacts, item.0.clone(), item.1.clone())
         }
     }
 
@@ -1168,12 +1772,6 @@ priv fn run_inner(
     }
 
     let previews = collect_previews(artifacts)
-    ctx.state.dirty = true
-    ctx.state.producer_generation = std.u64.wrapping_add(ctx.state.producer_generation, 1u64)
-    ctx.state.file_run = prev_file_run
-    if prev_file_run.is_none() && ctx.state.latest_file_point().is_none() {
-        ctx.state.abandon_files_since(run_pos)
-    }
 
     .Ok(ProgramRunOutput {
         resolved: resolved,
@@ -1251,25 +1849,32 @@ priv fn resolve_other_source(pv: std.json.Value) -> Result<ProgramSource, ba_pro
 priv fn format_output(out: ProgramRunOutput) -> std.json.Value {
     let result = ba_commands.jv.obj()
     ba_commands.jv.set(mut result, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut result, "backend", ba_commands.jv.str_v("direct-engine"))
     ba_commands.jv.set(mut result, "cache_hit", ba_commands.jv.bool_v(out.resolved.cache_hit))
+    ba_commands.jv.set(mut result, "artifact_hash", ba_commands.jv.str_v(out.resolved.artifact_hash))
+    ba_commands.jv.set(mut result, "plugin", ba_commands.jv.str_v(out.resolved.plugin_path))
     ba_commands.jv.set(mut result, "compile_ms", ba_commands.jv.f64_v(out.resolved.compile_ms))
-    ba_commands.jv.set(mut result, "exec_ms", ba_commands.jv.f64_v(out.dlopen_exec_ms))
+    ba_commands.jv.set(mut result, "dlopen_exec_ms", ba_commands.jv.f64_v(out.dlopen_exec_ms))
     ba_commands.jv.set(mut result, "sync_ms", ba_commands.jv.f64_v(out.sync_ms))
+    ba_commands.jv.set(mut result, "flush_ms", ba_commands.jv.f64_v(out.sync_ms))
     ba_commands.jv.set(mut result, "render_ms", ba_commands.jv.f64_v(out.render_ms))
     ba_commands.jv.set(mut result, "worker_render_ms", ba_commands.jv.f64_v(out.worker_render_ms))
-    let pid: u32 = match out.worker_pid {
-        .Some(p) => p,
-        .None => 0u32,
+    let pid_val: std.json.Value = match out.worker_pid {
+        .Some(p) => ba_commands.jv.u32_v(p),
+        .None => ba_commands.jv.null_v(),
     }
-    ba_commands.jv.set(mut result, "worker_pid", ba_commands.jv.u32_v(pid))
-    ba_commands.jv.set(mut result, "artifact_hash", ba_commands.jv.str_v(out.resolved.artifact_hash))
+    ba_commands.jv.set(mut result, "worker_pid", pid_val)
     ba_commands.jv.set(mut result, "artifacts", out.artifacts.clone())
     let previews_slice = out.previews.view_of()
     ba_commands.jv.set(mut result, "previews", ba_commands.jv.str_list_v(previews_slice))
     ba_commands.jv.set(mut result, "qa", out.qa.clone())
-    ba_commands.jv.set(mut result, "stdout", ba_commands.jv.str_v(out.stdout))
-    let warnings_slice = out.warnings.view_of()
-    ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(warnings_slice))
+    if !out.stdout.is_empty() {
+        ba_commands.jv.set(mut result, "stdout", ba_commands.jv.str_v(out.stdout))
+    }
+    if out.warnings.len() > 0u64 {
+        let warnings_slice = out.warnings.view_of()
+        ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(warnings_slice))
+    }
     match out.state_bytes {
         .Some(sb) => {
             let encoded = ba_commands.jv.base64_encode(sb.view_of())

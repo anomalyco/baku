@@ -139,6 +139,231 @@ pub struct EvaluatorDesc {
     pub flags: u32
 }
 
+/// World-instance geometry for a scene mesh sampled across frames.
+pub struct SimMeshInstance {
+    pub id: u32
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    /// World matrix per frame (index 0 is frame 0).
+    pub poses: Vec<Mat4>
+}
+
+pub struct SceneRigidRequest {
+    pub config: BaRigid
+    pub bodies: Vec<BaBody>
+    /// Same length and order as `bodies`.
+    pub meshes: Vec<SimMeshInstance>
+}
+
+pub struct SnowSceneSolveRequest {
+    pub source: SnowSource
+    pub frame: u32
+    /// One per `source.spec.solids` entry (empty pose list for primitives).
+    pub solids: Vec<SimMeshInstance>
+    /// One per `source.spec.covers` entry: receiver meshes at frame 0.
+    pub cover_surfaces: Vec<Vec<SimMeshInstance>>
+    /// Per-cover receiver hold flags (1 = holds snow).
+    pub cover_holds: Vec<Vec<u32>>
+    /// One per `source.spec.volumes` entry; populated only for mesh volumes.
+    pub volume_meshes: Vec<SimMeshInstance>
+    /// Scene liquid sources eligible for snow-liquid coupling.
+    pub liquids: Vec<LiquidSource>
+    pub mesh_volume_count: u64
+}
+
+pub struct GarmentSolveRequest {
+    /// Complete shot built from the scene meshes.
+    pub shot: ba_cloth_gpu.garment.cache.Shot
+    pub cache_dir: Option<str>
+}
+
+pub fn sim_key3_eval(keys: [Keyframe3], frame: u32, mode: u32) -> [f32; 3] {
+    let has_lo = false
+    let has_hi = false
+    let lo_i: u64 = 0u64
+    let hi_i: u64 = 0u64
+    let lo_f: u32 = 0u32
+    let hi_f: u32 = 0u32
+    for i in 0u64..keys.len() {
+        let f = keys[i].frame
+        if f <= frame {
+            if !has_lo || f > lo_f {
+                has_lo = true
+                lo_i = i
+                lo_f = f
+            }
+        }
+        if f >= frame {
+            if !has_hi || f < hi_f {
+                has_hi = true
+                hi_i = i
+                hi_f = f
+            }
+        }
+    }
+    if !has_lo {
+        if !has_hi { return [0.0f32, 0.0f32, 0.0f32] }
+        return keys[hi_i].value
+    }
+    if !has_hi { return keys[lo_i].value }
+    if lo_f == hi_f { return keys[lo_i].value }
+    let lo = keys[lo_i].value
+    let hi = keys[hi_i].value
+    let raw = (frame - lo_f).to_f32() / (hi_f - lo_f).to_f32()
+    let u = match mode {
+        BA_INTERP_STEP => 0.0f32,
+        BA_INTERP_BEZIER => {
+            let t = std.f32.clamp(raw, 0.0f32, 1.0f32)
+            t * t * (3.0f32 - 2.0f32 * t)
+        },
+        _ => raw,
+    }
+    Vec3.lerp(Vec3.from_arr(lo), Vec3.from_arr(hi), u).to_arr()
+}
+
+priv fn sim_interp_value(st: SceneState, key: str) -> Option<u32> {
+    match st.custom_props.get_view(key) {
+        .Some(bytes) => if bytes.len() >= 1u64 { .Some(bytes[0u64].to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn sim_obj_interp_channel(st: SceneState, oi: u64, channel: u32) -> u32 {
+    let oid = if st.objects[oi].data_id is .Some(did) { did } else { st.objects[oi].id }
+    let k1 = "film.interp.${oid}.${channel}"
+    match sim_interp_value(st, k1) {
+        .Some(v) => return v,
+        .None => {},
+    }
+    let k0 = "film.interp.${oid}.0"
+    match sim_interp_value(st, k0) {
+        .Some(v) => return v,
+        .None => {},
+    }
+    let d = st.objects[oi].default_interp
+    if d <= BA_INTERP_STEP { d } else { 0u32 }
+}
+
+pub fn sim_local_transform_at(st: SceneState, oi: u64, frame: u32) -> Transform {
+    let t = st.objects[oi].transform
+    let kl = st.objects[oi].keys_loc.clone()
+    if !kl.is_empty() {
+        t.location = sim_key3_eval(kl, frame, sim_obj_interp_channel(st, oi, 1u32))
+    }
+    let kr = st.objects[oi].keys_rot.clone()
+    if !kr.is_empty() {
+        t.rotation = sim_key3_eval(kr, frame, sim_obj_interp_channel(st, oi, 2u32))
+    }
+    let ks = st.objects[oi].keys_scale.clone()
+    if !ks.is_empty() {
+        t.scale = sim_key3_eval(ks, frame, sim_obj_interp_channel(st, oi, 3u32))
+    }
+    t
+}
+
+pub fn sim_object_world_matrix_at(st: SceneState, obj_id: u32, frame: u32) -> Mat4 fails { FfiError } {
+    let cur = obj_id
+    let acc = Mat4.identity()
+    let visited = Vec.new<u32>()
+    while true {
+        for v in visited {
+            if v == cur { fail err_invalid("parent cycle detected at object ${cur}") }
+        }
+        visited.push(cur)
+        let .Some(oi) = st.find_object_idx(cur) else {
+            fail err_invalid("unknown object id ${cur}")
+        }
+        let local = sim_local_transform_at(st, oi, frame).to_mat4()
+        acc = local.mul(acc)
+        let .Some(pid) = st.objects[oi].parent else { break }
+        cur = pid
+    }
+    acc
+}
+
+pub fn sim_mat4_scale(m: Mat4) -> [f32; 3] {
+    let cx = Vec3.new(m.m[0u64], m.m[1u64], m.m[2u64])
+    let cy = Vec3.new(m.m[4u64], m.m[5u64], m.m[6u64])
+    let cz = Vec3.new(m.m[8u64], m.m[9u64], m.m[10u64])
+    [cx.length(), cy.length(), cz.length()]
+}
+
+pub fn sim_mesh_triangles(mesh: MeshData) -> Vec<[u32; 3]> {
+    let tris = Vec.new<[u32; 3]>()
+    if !mesh.indices.is_empty() && (mesh.indices.len() % 3u64) == 0u64 {
+        let n = mesh.indices.len() / 3u64
+        for i in 0u64..n {
+            tris.push([mesh.indices[i * 3u64], mesh.indices[i * 3u64 + 1u64], mesh.indices[i * 3u64 + 2u64]])
+        }
+        return tris
+    }
+    if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
+        let nf = mesh.face_offsets.len() - 1u64
+        for f in 0u64..nf {
+            let a = mesh.face_offsets[f].to_u64()
+            let b = mesh.face_offsets[f + 1u64].to_u64()
+            if b >= a + 3u64 && b <= mesh.corner_verts.len() {
+                for t in 1u64..(b - a - 1u64) {
+                    tris.push([mesh.corner_verts[a], mesh.corner_verts[a + t], mesh.corner_verts[a + t + 1u64]])
+                }
+            }
+        }
+    }
+    tris
+}
+
+pub fn sim_mesh_instance(st: SceneState, id: u32, frames: u32) -> SimMeshInstance fails { FfiError } {
+    let obj_opt: Option<u64> = if st.find_object_idx(id) is .Some(oi) {
+        if st.objects[oi].kind != BA_OBJ_MESH { fail err_invalid("mesh index") }
+        .Some(oi)
+    } else {
+        let found: Option<u64> = .None
+        for oi in 0u64..st.objects.len() {
+            if st.objects[oi].kind == BA_OBJ_MESH && st.objects[oi].data_id is .Some(did) && did == id {
+                found = .Some(oi)
+                break
+            }
+        }
+        found
+    }
+    let mi_opt: Option<u64> = if obj_opt is .Some(oi) {
+        match st.objects[oi].data_id {
+            .Some(did) => st.find_mesh_idx(did),
+            .None => .None,
+        }
+    } else {
+        st.find_mesh_idx(id)
+    }
+    let .Some(mi) = mi_opt else { fail err_invalid("mesh index") }
+    let mesh = st.meshes[mi].clone()
+    let tris = sim_mesh_triangles(mesh.clone())
+    let poses = Vec.with_capacity<Mat4>(frames.to_u64())
+    let n = if frames == 0u32 { 1u32 } else { frames }
+    for f in 0u32..n {
+        let m = match obj_opt {
+            .Some(oi) => {
+                let oid = st.objects[oi].id
+                sim_object_world_matrix_at(st, oid, f)?
+            },
+            .None => Mat4.identity(),
+        }
+        poses.push(m)
+    }
+    SimMeshInstance {
+        id: id
+        positions: mesh.positions.clone()
+        triangles: tris
+        poses: poses
+    }
+}
+
+pub fn sim_has_object_animation(st: SceneState, obj_id: u32) -> bool {
+    let .Some(oi) = st.find_object_idx(obj_id) else { return false }
+    !st.objects[oi].keys_loc.is_empty() || !st.objects[oi].keys_rot.is_empty()
+        || !st.objects[oi].keys_scale.is_empty() || st.objects[oi].parent is .Some(_)
+        || !st.objects[oi].constraints.is_empty()
+}
+
 pub struct ActorBakeRequest {
     pub binding: ActorBinding
     pub config: BaActorBake
@@ -182,6 +407,7 @@ pub service SimBackend {
     fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError }
     fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError }
     fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError }
     fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError }
     fn solve_cloth_folds_raw(input: BaClothRawInput, hinges: [BaClothBendHinge]) -> Vec<f32> fails { FfiError }
     fn solve_scene_cloth(req: SceneClothRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError }
@@ -193,7 +419,9 @@ pub service SimBackend {
     fn solve_hair_op(req: HairSolveRequest) -> HairSolveResult fails { FfiError }
     fn solve_garments(config: BaGarmentConfig, count: u64, cache_dir: Option<str>) -> BaGarmentStats fails { FfiError }
     fn solve_garment_system(source: GarmentSource) -> GarmentSolveResult fails { FfiError }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError }
     fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError }
+    fn solve_rigid_scene(req: SceneRigidRequest) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError }
     fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError }
     fn step_links_ex(sim: LinksSim, step: BaLinksStep, collider_verts: [f32], targets: [f32]) -> (LinksSim, BaLinksStats) fails { FfiError }
     fn bake_actor(req: ActorBakeRequest) -> (BaActorBakeInfo, ActorBakeRecord) fails { FfiError }
@@ -347,6 +575,10 @@ pub layer SimBackend.Standalone: SimBackend {
         let _ = frame
         fail err_backend_unwired("ba_snow_gpu", "solve_snow_frame")
     }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_snow_gpu", "solve_snow_frame_scene")
+    }
     fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError } {
         let _ = input
         let _ = flags
@@ -399,10 +631,18 @@ pub layer SimBackend.Standalone: SimBackend {
         let _ = source
         fail err_backend_unwired("ba_cloth_gpu", "solve_garment_system")
     }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_cloth_gpu", "solve_garment_scene")
+    }
     fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
         let _ = config
         let _ = bodies
         fail err_backend_unwired("ba_rigid_gpu", "solve_rigid")
+    }
+    fn solve_rigid_scene(req: SceneRigidRequest) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_rigid_gpu", "solve_rigid_scene")
     }
     fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError } {
         step_links_cpu(sim, step)?

@@ -328,7 +328,7 @@ fn reference(
             .Err(_) => .None,
         }
     let (keeps_faces, custom_normals) = viewport_stack(engine, object, base_opt)?
-    let eval = match engine.evaluated_mesh_named(name) {
+    let eval = match engine.evaluated_mesh_named_viewport(name) {
         .Ok(m) => m,
         .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "mesh.evaluate")),
     }
@@ -346,7 +346,7 @@ fn reference(
     }
     let faces: Vec<Vec<u32>> = match authored_faces {
         .Some(f) => f,
-        .None => match engine.evaluated_polygon_mesh(object) {
+        .None => match engine.evaluated_polygon_mesh_viewport(object) {
             .Ok(.Some(poly)) => {
                 if poly.positions.len() == positions_len && poly.face_offsets.len() > 1u64 {
                     ba_commands.core.geom.author.polygons(poly)
@@ -367,7 +367,7 @@ fn reference(
         corner_count = corner_count + faces[i].len()
     }
     let corner_normals: Option<Vec<[f32; 3]>> = if custom_normals && corner_count > 0u64 {
-        match engine.evaluated_polygon_mesh(object) {
+        match engine.evaluated_polygon_mesh_viewport(object) {
             .Ok(.Some(poly)) => {
                 if poly.positions.len() == positions_len
                     && poly.corner_normals.len() == corner_count

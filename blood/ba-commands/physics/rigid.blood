@@ -274,8 +274,7 @@ pub fn parse_preset(params: std.json.Value) -> Result<str, ba_protocol.CommandEr
         .None => .Ok("balanced"),
         .Some(.Null) => .Ok("balanced"),
         .Some(.Str { value }) => {
-            let trimmed = trim_ascii(value)
-            let low = ba_commands.jv.lower(trimmed)
+            let low = ba_commands.jv.lower(value.clone())
             match lookup_preset(low) {
                 .Some(_) => .Ok(low),
                 .None => .Err(preset_error(low)),
@@ -1241,49 +1240,40 @@ pub fn handle_solve(
     params: std.json.Value,
 ) -> Result<std.json.Value, ba_protocol.CommandError>
 needs { ba_commands.svc.host.CmdEnv } {
-    let is_obj = match params {
-        .Null => true,
-        .Object { .. } => true,
-        _ => false,
-    }
-    if !is_obj {
-        return .Err(ba_protocol.CommandError.new(
+    let p: std.json.Value = match params {
+        .Null => ba_commands.jv.obj(),
+        .Object { .. } => params.clone(),
+        other => return .Err(ba_protocol.CommandError.new(
             ba_protocol.ErrorCode.ValidationError,
-            "`rigid.solve` expects an object of parameters",
-        ).with_hint("Pass {\"frame_start\": 1, \"frame_end\": 48} or {}."))
+            "`rigid.solve` expects an object of parameters, got ${ba_commands.jv.encode(other)}",
+        ).with_hint("Pass {\"frame_start\": 1, \"frame_end\": 48} or {}.")),
     }
-    match ba_commands.jv.str_at(params, "kind") {
-        .Some(k) => {
-            if k != "RIGIDBODY" && k != "RIGID_BODY" {
-                return .Err(ba_commands.physics.scene.invalid(
-                    "rigid.solve only accepts rigid-body simulations",
-                    "Omit kind.",
-                ))
+    match ba_commands.jv.get(p, "kind") {
+        .Some(k) => match k {
+            .Null => {},
+            .Str { value } => {
+                if value != "RIGIDBODY" && value != "RIGID_BODY" {
+                    return .Err(ba_commands.physics.scene.invalid(
+                        "rigid.solve only accepts rigid-body simulations",
+                        "Omit kind.",
+                    ))
+                }
             }
-        }
+            other => return .Err(ba_commands.physics.scene.invalid(
+                "rigid.solve only accepts rigid-body simulations",
+                "Omit kind.",
+            )),
+        },
         .None => (),
     }
-    let fr_pair = ba_commands.physics.scene.frame_range(ctx.engine)
-    let scene_start = fr_pair.0
-    let scene_end = fr_pair.1
-    let frame_start = ba_commands.jv.i32_or(params, "frame_start", scene_start.to_i32())
-    let frame_end = ba_commands.jv.i32_or(params, "frame_end", scene_end.to_i32())
-    let preset_opt: Option<str> = match ba_commands.jv.get(params, "rigid_preset") {
-        .None => .None,
-        .Some(.Null) => .None,
-        .Some(.Str { value }) => .Some(value.clone()),
-        .Some(_) => return .Err(ba_commands.physics.scene.invalid(
-            "'rigid_preset' must be a string",
-            "Use rigid_preset: \"preview\", \"balanced\" or \"quality\".",
-        )),
+    ba_commands.jv.set(mut p, "kind", ba_commands.jv.str_v("RIGIDBODY"))
+    if !ba_commands.jv.has_non_null(p, "to_keyframes") {
+        ba_commands.jv.set(mut p, "to_keyframes", ba_commands.jv.bool_v(true))
     }
-    let overwrite = ba_commands.jv.bool_or(params, "overwrite", false)
-    if overwrite {
-        clear_baked_flag(mut ctx.engine)
+    if !ba_commands.jv.has_non_null(p, "solver") {
+        ba_commands.jv.set(mut p, "solver", ba_commands.jv.str_v("AUTO"))
     }
-    let _to_keyframes = ba_commands.jv.bool_or(params, "to_keyframes", true)
-    let _apply = ba_commands.jv.bool_or(params, "apply", false)
-    run_bake(mut ctx, frame_start, frame_end, preset_opt)
+    ba_commands.physics.bake.handle_physics(mut ctx, p)
 }
 
 priv fn clear_baked_flag(mut e: ba_commands.dom.NativeEngine) {

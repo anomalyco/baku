@@ -1098,6 +1098,13 @@ priv fn sgb_snow_bake_single_impl(req: ba_commands.svc.types.SnowMapsReq) -> ba_
         files.push((map_name, ba_commands.jv.base64_encode(bytes.view_of())))
         fi += 1u64
     }
+    let metrics = ba_commands.jv.obj()
+    ba_commands.jv.set(mut metrics, "covered", ba_commands.jv.u64_v(baked.covered_count))
+    ba_commands.jv.set(mut metrics, "height_min", ba_commands.jv.f64_v(baked.height_min.to_f64()))
+    ba_commands.jv.set(mut metrics, "height_max", ba_commands.jv.f64_v(baked.height_max.to_f64()))
+    ba_commands.jv.set(mut metrics, "delta_max_abs", ba_commands.jv.f64_v(baked.delta_max_abs.to_f64()))
+    ba_commands.jv.set(mut metrics, "melt_max", ba_commands.jv.f64_v(baked.melt_max.to_f64()))
+    files.push(("__metrics", ba_commands.jv.encode_sorted(metrics)))
     ba_commands.svc.types.SnowMapsResp {
         files: move files
         width: req.width

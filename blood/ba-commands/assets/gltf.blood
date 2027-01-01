@@ -121,6 +121,11 @@ priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
     v.push(((x64 >> 24u64) & 0xFFu64).to_u8())
 }
 
+priv fn push_f32_bits(mut v: Vec<u8>, x: f32) {
+    let b: u32 = if x == 0.0f32 { 0u32 } else { std.f32.to_bits(x) }
+    push_u32_le(mut v, b)
+}
+
 priv fn push_bytes(mut v: Vec<u8>, data: [u8]) {
     for i in 0..data.len() {
         v.push(data[i])
@@ -3168,7 +3173,16 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
             oset_f32(mut m, "alphaCutoff", mat.alpha_cutoff)
         }
         oset_bool(mut m, "doubleSided", mat.double_sided)
-        oset(mut m, "emissiveFactor", move ba_commands.jv.f32_3_v(mat.emissive))
+        let emissive_peak: f32 = 1.0f32
+        for ec in 0..3u64 {
+            if mat.emissive[ec] > emissive_peak { emissive_peak = mat.emissive[ec] }
+        }
+        let emissive_factor: [f32; 3] = if emissive_peak > 0.0f32 {
+            [mat.emissive[0] / emissive_peak, mat.emissive[1] / emissive_peak, mat.emissive[2] / emissive_peak]
+        } else {
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+        oset(mut m, "emissiveFactor", move ba_commands.jv.f32_3_v(emissive_factor))
         if mat.normal_texture is .Some(tidx) {
             let ti = tex_info_obj(mat, "normal", tidx, mut used_exts)
             if mat.normal_scale != 1.0f32 {
@@ -3187,6 +3201,12 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
             oset(mut m, "emissiveTexture", move tex_info_obj(mat, "emissive", tidx, mut used_exts))
         }
         let mat_exts = ba_commands.jv.obj()
+        if emissive_peak > 1.0f32 {
+            let emext = ba_commands.jv.obj()
+            oset_f32(mut emext, "emissiveStrength", emissive_peak)
+            oset(mut mat_exts, "KHR_materials_emissive_strength", move emext)
+            used_exts.push("KHR_materials_emissive_strength")
+        }
         if mat.unlit {
             let u = ba_commands.jv.obj()
             oset(mut mat_exts, "KHR_materials_unlit", move u)
@@ -3381,23 +3401,39 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
             }
         }
         let has_normals = mesh.normals.len() > 0u64
+        let normals_corner = mesh.normals.len() == mesh.corners.len()
         let has_uvs = mesh.uvs.len() > 0u64
+        let mz = mesh.matrix()
+        let world_m = if y_up { ba_commands.math.Mat4.mul(upC, mz) } else { mz }
+        let linear3 = ba_commands.math.Mat4.upper3(world_m)
+        let det3 = ba_commands.math.Mat3.det(linear3)
+        let sign3: f64 = if det3 < 0.0f64 { -1.0f64 } else { 1.0f64 }
+        let lcols = ba_commands.math.Mat3.to_cols(linear3)
+        let lx = ba_commands.math.Vec3.new(lcols[0], lcols[1], lcols[2])
+        let ly = ba_commands.math.Vec3.new(lcols[3], lcols[4], lcols[5])
+        let lz = ba_commands.math.Vec3.new(lcols[6], lcols[7], lcols[8])
+        let c0v = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.cross(ly, lz), sign3)
+        let c1v = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.cross(lz, lx), sign3)
+        let c2v = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.cross(lx, ly), sign3)
+        let cof3 = ba_commands.math.Mat3.from_cols(c0v, c1v, c2v)
+        let order = if det3 < 0.0f64 { [0u64, 2u64, 1u64] } else { [0u64, 1u64, 2u64] }
         for slot in 0..slot_count {
             let tris = groups[slot]
             if tris.len() == 0u64 {
                 continue
             }
-            let vertex_count = tris.len() * 3u64
-            let out_pos = Vec.with_capacity<f32>(vertex_count * 3u64)
-            let out_nrm = Vec.with_capacity<f32>(vertex_count * 3u64)
-            let out_uv = Vec.with_capacity<f32>(vertex_count * 2u64)
+            let out_pos = Vec.new<f32>()
+            let out_nrm = Vec.new<f32>()
+            let out_uv = Vec.new<f32>()
+            let indices = Vec.new<u32>()
+            let src_vi = Vec.new<u64>()
             let extra_out = Vec.with_capacity<Vec<f32>>(mesh.extra_uvs.len())
             for _ in 0..mesh.extra_uvs.len() {
-                extra_out.push(Vec.with_capacity<f32>(vertex_count * 2u64))
+                extra_out.push(Vec.new<f32>())
             }
             let color_out = Vec.with_capacity<Vec<f32>>(mesh.colors.len())
             for _ in 0..mesh.colors.len() {
-                color_out.push(Vec.with_capacity<f32>(vertex_count * 4u64))
+                color_out.push(Vec.new<f32>())
             }
             let custom_out = Vec.with_capacity<Vec<f32>>(mesh.custom_attrs.len())
             for _ in 0..mesh.custom_attrs.len() {
@@ -3405,82 +3441,172 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
             }
             let morph_out = Vec.with_capacity<Vec<f32>>(mesh.morph_targets.len())
             for _ in 0..mesh.morph_targets.len() {
-                morph_out.push(Vec.with_capacity<f32>(vertex_count * 3u64))
+                morph_out.push(Vec.new<f32>())
             }
+            let seen = std.BTreeMap.new<str, u64>()
             for ti in 0..tris.len() {
                 let tc = tris[ti]
-                for k in 0..3u64 {
+                for oi in 0..3u64 {
+                    let k = order[oi]
                     let ci = tc.c[k]
                     let vi = tc.v[k].to_u64()
-                    let p0 = mesh.positions[vi]
-                    let p = if y_up {
-                        ba_commands.math.Vec3.to_f32(ba_commands.math.Mat4.transform_point(upC, ba_commands.math.Vec3.from_f32(p0)))
-                    } else { p0 }
-                    out_pos.push(p[0])
-                    out_pos.push(p[1])
-                    out_pos.push(p[2])
+                    let ci_u = ci.to_u64()
+                    let n0: [f32; 3] = if has_normals {
+                        if normals_corner {
+                            if ci_u < mesh.normals.len() { mesh.normals[ci_u] } else { [0.0f32, 0.0f32, 1.0f32] }
+                        } else if vi < mesh.normals.len() {
+                            mesh.normals[vi]
+                        } else { [0.0f32, 0.0f32, 1.0f32] }
+                    } else {
+                        [0.0f32, 0.0f32, 0.0f32]
+                    }
+                    let key_bytes = Vec.with_capacity<u8>(64u64)
+                    push_u32_le(mut key_bytes, vi.to_u32())
                     if has_normals {
-                        let n0 = if ci < mesh.normals.len() { mesh.normals[ci] } else { [0.0f32, 0.0f32, 0.0f32] }
-                        let n = if y_up {
-                            ba_commands.math.Vec3.to_f32(ba_commands.math.Vec3.norm_or(ba_commands.math.Mat4.transform_vec(upC, ba_commands.math.Vec3.from_f32(n0)), ba_commands.math.Vec3.zero()))
-                        } else { n0 }
-                        out_nrm.push(n[0]); out_nrm.push(n[1]); out_nrm.push(n[2])
+                        push_f32_bits(mut key_bytes, n0[0])
+                        push_f32_bits(mut key_bytes, n0[1])
+                        push_f32_bits(mut key_bytes, n0[2])
                     }
                     if has_uvs {
-                        if ci < mesh.uvs.len() {
-                            let uv = mesh.uvs[ci]
-                            out_uv.push(uv[0]); out_uv.push(1.0f32 - uv[1])
+                        if ci_u < mesh.uvs.len() {
+                            push_f32_bits(mut key_bytes, mesh.uvs[ci_u][0])
+                            push_f32_bits(mut key_bytes, mesh.uvs[ci_u][1])
                         } else {
-                            out_uv.push(0.0f32); out_uv.push(0.0f32)
+                            push_f32_bits(mut key_bytes, 0.0f32)
+                            push_f32_bits(mut key_bytes, 0.0f32)
                         }
                     }
                     for ei in 0..mesh.extra_uvs.len() {
                         let layer = mesh.extra_uvs[ei].1
-                        if ci < layer.len() {
-                            extra_out[ei].push(layer[ci][0])
-                            extra_out[ei].push(1.0f32 - layer[ci][1])
+                        if ci_u < layer.len() {
+                            push_f32_bits(mut key_bytes, layer[ci_u][0])
+                            push_f32_bits(mut key_bytes, layer[ci_u][1])
                         } else {
-                            extra_out[ei].push(0.0f32)
-                            extra_out[ei].push(0.0f32)
+                            push_f32_bits(mut key_bytes, 0.0f32)
+                            push_f32_bits(mut key_bytes, 0.0f32)
                         }
                     }
                     for cii in 0..mesh.colors.len() {
                         let layer = mesh.colors[cii].1
-                        if ci < layer.len() {
-                            let c = layer[ci]
-                            color_out[cii].push(c[0]); color_out[cii].push(c[1]); color_out[cii].push(c[2]); color_out[cii].push(c[3])
+                        if ci_u < layer.len() {
+                            let c = layer[ci_u]
+                            push_f32_bits(mut key_bytes, c[0])
+                            push_f32_bits(mut key_bytes, c[1])
+                            push_f32_bits(mut key_bytes, c[2])
+                            push_f32_bits(mut key_bytes, c[3])
                         } else {
-                            color_out[cii].push(1.0f32); color_out[cii].push(1.0f32); color_out[cii].push(1.0f32); color_out[cii].push(1.0f32)
+                            push_f32_bits(mut key_bytes, 1.0f32)
+                            push_f32_bits(mut key_bytes, 1.0f32)
+                            push_f32_bits(mut key_bytes, 1.0f32)
+                            push_f32_bits(mut key_bytes, 1.0f32)
                         }
                     }
                     for ai in 0..mesh.custom_attrs.len() {
                         let width = mesh.custom_attrs[ai].1
                         let data = mesh.custom_attrs[ai].2
-                        let base = ci.to_u64() * width
-                        if base + width <= data.len() {
-                            for kk in 0..width {
-                                custom_out[ai].push(data[base + kk])
-                            }
-                        } else {
-                            for _ in 0..width {
-                                custom_out[ai].push(0.0f32)
+                        let base = ci_u * width
+                        for kk in 0..width {
+                            if base + kk < data.len() {
+                                push_f32_bits(mut key_bytes, data[base + kk])
+                            } else {
+                                push_f32_bits(mut key_bytes, 0.0f32)
                             }
                         }
                     }
-                    for mti in 0..mesh.morph_targets.len() {
-                        let target = mesh.morph_targets[mti]
-                        if vi < target.deltas.len() {
-                            let d0 = target.deltas[vi]
-                            let d = if y_up {
-                                ba_commands.math.Vec3.to_f32(ba_commands.math.Mat4.transform_vec(upC, ba_commands.math.Vec3.from_f32(d0)))
-                            } else { d0 }
-                            morph_out[mti].push(d[0]); morph_out[mti].push(d[1]); morph_out[mti].push(d[2])
-                        } else {
-                            morph_out[mti].push(0.0f32); morph_out[mti].push(0.0f32); morph_out[mti].push(0.0f32)
+                    let kb = key_bytes.view_of()
+                    let key_full = ba_commands.jv.hex_lower(kb)
+                    match seen.get_cloned(key_full.clone()) {
+                        .Some(existing) => {
+                            indices.push(existing.to_u32())
+                        }
+                        .None => {
+                            let p0 = if vi < mesh.positions.len() { mesh.positions[vi] } else { [0.0f32, 0.0f32, 0.0f32] }
+                            let pw = ba_commands.math.Mat4.transform_point(world_m, ba_commands.math.Vec3.from_f32(p0))
+                            let p = ba_commands.math.Vec3.to_f32(pw)
+                            out_pos.push(p[0])
+                            out_pos.push(p[1])
+                            out_pos.push(p[2])
+                            if has_normals {
+                                let nv = ba_commands.math.Mat3.mul_vec(cof3, ba_commands.math.Vec3.from_f32(n0))
+                                let nn = ba_commands.math.Vec3.norm_or(nv, ba_commands.math.Vec3.zero())
+                                let na = ba_commands.math.Vec3.to_f32(nn)
+                                out_nrm.push(na[0])
+                                out_nrm.push(na[1])
+                                out_nrm.push(na[2])
+                            }
+                            if has_uvs {
+                                if ci_u < mesh.uvs.len() {
+                                    let uv = mesh.uvs[ci_u]
+                                    out_uv.push(uv[0])
+                                    out_uv.push(1.0f32 - uv[1])
+                                } else {
+                                    out_uv.push(0.0f32)
+                                    out_uv.push(0.0f32)
+                                }
+                            }
+                            for ei in 0..mesh.extra_uvs.len() {
+                                let layer = mesh.extra_uvs[ei].1
+                                if ci_u < layer.len() {
+                                    extra_out[ei].push(layer[ci_u][0])
+                                    extra_out[ei].push(1.0f32 - layer[ci_u][1])
+                                } else {
+                                    extra_out[ei].push(0.0f32)
+                                    extra_out[ei].push(0.0f32)
+                                }
+                            }
+                            for cii in 0..mesh.colors.len() {
+                                let layer = mesh.colors[cii].1
+                                if ci_u < layer.len() {
+                                    let c = layer[ci_u]
+                                    color_out[cii].push(c[0])
+                                    color_out[cii].push(c[1])
+                                    color_out[cii].push(c[2])
+                                    color_out[cii].push(c[3])
+                                } else {
+                                    color_out[cii].push(1.0f32)
+                                    color_out[cii].push(1.0f32)
+                                    color_out[cii].push(1.0f32)
+                                    color_out[cii].push(1.0f32)
+                                }
+                            }
+                            for ai in 0..mesh.custom_attrs.len() {
+                                let width = mesh.custom_attrs[ai].1
+                                let data = mesh.custom_attrs[ai].2
+                                let base = ci_u * width
+                                if base + width <= data.len() {
+                                    for kk in 0..width {
+                                        custom_out[ai].push(data[base + kk])
+                                    }
+                                } else {
+                                    for _ in 0..width {
+                                        custom_out[ai].push(0.0f32)
+                                    }
+                                }
+                            }
+                            for mti in 0..mesh.morph_targets.len() {
+                                let target = mesh.morph_targets[mti]
+                                if vi < target.deltas.len() {
+                                    let d0 = target.deltas[vi]
+                                    let dw = ba_commands.math.Mat4.transform_vec(world_m, ba_commands.math.Vec3.from_f32(d0))
+                                    let da = ba_commands.math.Vec3.to_f32(dw)
+                                    morph_out[mti].push(da[0])
+                                    morph_out[mti].push(da[1])
+                                    morph_out[mti].push(da[2])
+                                } else {
+                                    morph_out[mti].push(0.0f32)
+                                    morph_out[mti].push(0.0f32)
+                                    morph_out[mti].push(0.0f32)
+                                }
+                            }
+                            src_vi.push(vi)
+                            let new_idx = (out_pos.len() / 3u64) - 1u64
+                            seen.insert(key_full, new_idx)
+                            indices.push(new_idx.to_u32())
                         }
                     }
                 }
             }
+            let vertex_count = out_pos.len() / 3u64
             let attributes = ba_commands.jv.obj()
             let pos_acc = add_f32_vec3_accessor(mut bw, mut views, mut accessors, out_pos.view_of(), vertex_count, .Some(34962u32), true)?
             oset_u64(mut attributes, "POSITION", pos_acc)
@@ -3526,6 +3652,10 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
             }
             let prim = ba_commands.jv.obj()
             oset(mut prim, "attributes", move attributes)
+            if indices.len() > 0u64 {
+                let ia = add_u32_accessor(mut bw, mut views, mut accessors, indices.view_of(), "SCALAR", indices.len())?
+                oset_u64(mut prim, "indices", ia)
+            }
             if slot < mesh.slots.len() {
                 if mesh.slots[slot] is .Some(mat_idx) {
                     oset_u64(mut prim, "material", mat_idx)
@@ -3542,10 +3672,15 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
         oset(mut mesh_obj, "primitives", move prims)
         if mesh.morph_targets.len() > 0u64 {
             let ws = Vec.with_capacity<f32>(mesh.morph_targets.len())
+            let names = Vec.new<str>()
             for mti in 0..mesh.morph_targets.len() {
                 ws.push(mesh.morph_targets[mti].default_weight)
+                names.push(mesh.morph_targets[mti].name.clone())
             }
             oset(mut mesh_obj, "weights", move ba_commands.jv.f32_list_v(ws.view_of()))
+            let extras = ba_commands.jv.obj()
+            oset(mut extras, "targetNames", move ba_commands.jv.str_list_v(names.view_of()))
+            oset(mut mesh_obj, "extras", move extras)
         }
         let mesh_gltf_idx = meshes_json.len()
         ba_commands.jv.push(mut meshes_json, move mesh_obj)
@@ -3557,11 +3692,6 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
                 oset_u64(mut node, "skin", sk)
             }
         }
-        let mz = mesh.matrix()
-        let mg = if y_up {
-            ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(upC, mz), ba_commands.math.Mat4.transpose(upC))
-        } else { mz }
-        set_node_matrix(mut node, mg)
         let nidx = nodes_json.len()
         ba_commands.jv.push(mut nodes_json, move node)
         mesh_node_indices.push(nidx)

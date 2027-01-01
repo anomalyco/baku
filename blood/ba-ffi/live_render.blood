@@ -701,6 +701,119 @@ priv fn lr_image_from_bake_output(
     }
 }
 
+priv fn lr_bake_cam_transform(eye: [f32; 3], target: [f32; 3]) -> Transform {
+    let e = Vec3.from_arr(eye)
+    let t = Vec3.from_arr(target)
+    let d = match t.sub(e).try_normalize() {
+        .Some(v) => v,
+        .None => Vec3.unit_z(),
+    }
+    let up = if std.f32.abs(d.z) > 0.99999f32 { Vec3.unit_y() } else { Vec3.unit_z() }
+    let right = d.cross(up).normalize_or(Vec3.unit_x())
+    let up_cam = right.cross(d)
+    let rot_mat = Mat4.from_cols(
+        [right.x, right.y, right.z, 0.0f32],
+        [up_cam.x, up_cam.y, up_cam.z, 0.0f32],
+        [-d.x, -d.y, -d.z, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    Transform {
+        location: eye,
+        rotation: rot_mat.to_quat().to_euler_xyz(),
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn lr_bake_ensure_camera(mut snap: SceneState) -> () fails { FfiError } {
+    let active_ok = false
+    if snap.active_camera is .Some(raw) {
+        if snap.find_camera_idx(raw) is .Some(_) {
+            for i in 0u64..snap.objects.len() {
+                if snap.objects[i].kind == BA_OBJ_CAMERA {
+                    if snap.objects[i].data_id is .Some(did) {
+                        if did == raw {
+                            active_ok = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if active_ok { return }
+    for i in 0u64..snap.objects.len() {
+        if snap.objects[i].kind == BA_OBJ_CAMERA {
+            if snap.objects[i].data_id is .Some(did) {
+                if snap.find_camera_idx(did) is .Some(_) {
+                    snap.active_camera = .Some(did)
+                    return
+                }
+            }
+        }
+    }
+    if !snap.cameras.is_empty() {
+        let cid = snap.cameras[0u64].id
+        let cname = snap.unique_object_name(snap.cameras[0u64].name.clone())
+        let oid = snap.alloc_obj_id()?
+        let eye = snap.cameras[0u64].cam.eye
+        let target = snap.cameras[0u64].cam.target
+        let obj = SceneObject.new(oid, cname, BA_OBJ_CAMERA, .Some(cid))
+        obj.transform = lr_bake_cam_transform(eye, target)
+        snap.objects.push(move obj)
+        snap.active_camera = .Some(cid)
+        snap.edited = true
+        return
+    }
+    let cid = snap.alloc_id()?
+    let oid = snap.alloc_obj_id()?
+    let cname = snap.unique_object_name("Camera")
+    let eye = [0.0f32, -4.0f32, 1.0f32]
+    let target = [0.0f32, 0.0f32, 0.0f32]
+    let spec = BaCamera {
+        eye: eye,
+        target: target,
+        lens_mm: 35.0f32,
+        focus_m: 0.0f32,
+        fstop: 0.0f32,
+        shutter: 0.0f32,
+        shutter_open: 0.0f32,
+        shutter_close: 0.0f32,
+        continuous: 0u32,
+    }
+    let data = CameraData {
+        id: cid,
+        name: cname.clone(),
+        cam: spec,
+        ex: .None,
+        clip_start: 0.1f32,
+        clip_end: 1000.0f32,
+        sensor_width: 36.0f32,
+        shift_x: 0.0f32,
+        shift_y: 0.0f32,
+        ortho: false,
+        ortho_scale: 6.0f32,
+        dof_enabled: false,
+        dof_distance: 0.0f32,
+        dof_fstop: 0.0f32,
+        dof_blades: 0u32,
+        dof_ratio: 1.0f32,
+        dof_rotation: 0.0f32,
+        dof_target: .None,
+        shutter: 0.0f32,
+        keys_loc: Vec.new<(u32, [f32; 3])>(),
+        keys_target: Vec.new<(u32, [f32; 3])>(),
+        keys_lens: Vec.new<(u32, f32)>(),
+        keys_focus: Vec.new<(u32, f32)>(),
+        keys_fstop: Vec.new<(u32, f32)>(),
+    }
+    snap.cameras.push(move data)
+    let obj = SceneObject.new(oid, cname, BA_OBJ_CAMERA, .Some(cid))
+    obj.transform = lr_bake_cam_transform(eye, target)
+    snap.objects.push(move obj)
+    snap.active_camera = .Some(cid)
+    snap.edited = true
+}
+
 priv fn lr_bake_cycles(
     scene: SceneState,
     req: CyclesBakeRequest,
@@ -724,6 +837,7 @@ priv fn lr_bake_cycles(
         }
         snap.frame_current = f.to_i32()
     }
+    lr_bake_ensure_camera(mut snap)?
     let out_path_opt: Option<str> = match req.out_path {
         .Some(p) => if p.is_empty() { .None } else { .Some(p.clone()) },
         .None => .None,

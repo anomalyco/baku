@@ -51,6 +51,13 @@ priv fn sr_ext_err(e: ba_ext.NativeExtError) -> ba_protocol.CommandError {
     ba_commands.jv.err_state(ba_ext.NativeExtError.format(e))
 }
 
+priv fn sr_ext_sync_lookup(reg: ba_ext.NativeExtRegistry) needs { ba_ext.ExtOs } {
+    let lookup = ba_ext.default_host_lookup()
+    if lookup != 0u64 {
+        reg.set_host_lookup(lookup)
+    }
+}
+
 priv fn sr_ext_caps_push(mut out: Vec<str>, name: str) {
     if name.len() == 0u64 {
         return
@@ -233,6 +240,7 @@ priv fn sr_ext_bytes_payload(data: [u8]) -> std.json.Value {
 pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env } {
     fn discover(project_dir: Option<str>, extra_dirs: [str]) -> Result<Vec<ba_commands.svc.types.ExtManifest>, ba_protocol.CommandError> {
         let reg = ext_reg_take()
+        sr_ext_sync_lookup(reg)
         let extras = Vec.with_capacity<str>(extra_dirs.len())
         let ei = 0u64
         while ei < extra_dirs.len() {
@@ -270,6 +278,7 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
 
     fn load(manifest: ba_commands.svc.types.ExtManifest) -> Result<ba_commands.svc.types.ExtManifest, ba_protocol.CommandError> {
         let reg = ext_reg_take()
+        sr_ext_sync_lookup(reg)
         let primary = if manifest.id.len() > 0u64 && manifest.dir.len() > 0u64 {
             manifest.dir.clone()
         } else if manifest.library_path.len() > 0u64 {
@@ -303,8 +312,12 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
             sr_params_bytes(params.clone(), "bytes")?
         }
         let reg = ext_reg_take()
-        let res = reg.call_op(op.clone(), 0u64, request.view_of())
+        let target = reg.lookup_op(op.clone())
         ext_reg_put(move reg)
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.call_op(0u64, request.view_of()),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "op".clone(), name: op.clone() }),
+        }
         match res {
             .Ok(bytes) => {
                 let o = sr_ext_bytes_payload(bytes.view_of())
@@ -328,18 +341,29 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
 
     fn panel(ext_id: str, panel_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
         let reg = ext_reg_take()
+        let target = reg.lookup_panel(panel_id.clone())
+        let default_target: Option<ba_ext.ExrInvokeTarget> = .None
+        if state_bytes is .None {
+            match reg.slot_id_for_panel(panel_id.clone()) {
+                .Some(sid) => default_target = reg.lookup_slot_default(sid),
+                .None => {}
+            }
+        }
+        ext_reg_put(move reg)
         let slot_buf = match state_bytes {
             .Some(b) => b,
-            .None => match reg.slot_id_for_panel(panel_id.clone()) {
-                .Some(sid) => match reg.default_state(sid) {
+            .None => match default_target {
+                .Some(t) => match t.slot_default() {
                     .Ok(b) => b,
                     .Err(_) => Vec.new<u8>(),
                 },
                 .None => Vec.new<u8>(),
             },
         }
-        let res = reg.build_panel(panel_id.clone(), slot_buf.view_of())
-        ext_reg_put(move reg)
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.panel_build(slot_buf.view_of()),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "panel".clone(), name: panel_id.clone() }),
+        }
         match res {
             .Ok(bytes) => {
                 let o = sr_ext_bytes_payload(bytes.view_of())
@@ -355,18 +379,29 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
 
     fn overlay(ext_id: str, overlay_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
         let reg = ext_reg_take()
+        let target = reg.lookup_overlay_build(overlay_id.clone())
+        let default_target: Option<ba_ext.ExrInvokeTarget> = .None
+        if state_bytes is .None {
+            match reg.slot_id_for_overlay(overlay_id.clone()) {
+                .Some(sid) => default_target = reg.lookup_slot_default(sid),
+                .None => {}
+            }
+        }
+        ext_reg_put(move reg)
         let slot_buf = match state_bytes {
             .Some(b) => b,
-            .None => match reg.slot_id_for_overlay(overlay_id.clone()) {
-                .Some(sid) => match reg.default_state(sid) {
+            .None => match default_target {
+                .Some(t) => match t.slot_default() {
                     .Ok(b) => b,
                     .Err(_) => Vec.new<u8>(),
                 },
                 .None => Vec.new<u8>(),
             },
         }
-        let res = reg.build_overlay(overlay_id.clone(), slot_buf.view_of(), 0.0f32)
-        ext_reg_put(move reg)
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.overlay_build(slot_buf.view_of(), 0.0f32),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }),
+        }
         match res {
             .Ok(bytes) => {
                 let o = sr_ext_bytes_payload(bytes.view_of())
@@ -393,8 +428,12 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
             sr_params_bytes(params.clone(), "inputs")?
         }
         let reg = ext_reg_take()
-        let res = reg.eval(eval_id.clone(), slot_buf.view_of(), frame.to_f32(), inputs.view_of())
+        let target = reg.lookup_eval(eval_id.clone())
         ext_reg_put(move reg)
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.eval(slot_buf.view_of(), frame.to_f32(), inputs.view_of()),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "evaluator".clone(), name: eval_id.clone() }),
+        }
         match res {
             .Ok(bytes) => {
                 let o = sr_ext_bytes_payload(bytes.view_of())

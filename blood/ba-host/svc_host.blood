@@ -551,23 +551,14 @@ priv fn sh_emit_progress(p: ba_commands.svc.types.JobProgress) needs { HostOs, s
     }
     let pf = p.progress.to_f64()
     let bits = std.f64.to_bits(pf)
-    let ev = ba_protocol.ProgressEvent {
-        job_id: "".clone(),
-        frame: p.frame,
-        frames_done: p.frames_done,
-        total_frames: p.total_frames,
-        progress: pf,
-        stage: p.stage.clone(),
-    }
-    let raw_ev = std.json.encode(ba_protocol.ProgressEvent.to_json_value(ev))
-    let raw_ev_bytes = std.bytes.of_str(raw_ev)
-    let out = Vec.with_capacity<u8>(64u64 + p.stage.len() + raw_ev_bytes.len())
+    let out = Vec.with_capacity<u8>(64u64 + p.stage.len())
     out.push_u64_le(seq)
     out.push_u64_le(ts_ms)
     out.push_u64_le(bits)
     out.push_byte(1u8)
     ba_host.push_lp_str(mut out, p.stage.clone())
     ba_host.push_lp_str(mut out, "".clone())
+    let raw_ev_bytes = Vec.new<u8>()
     ba_host.push_lp(mut out, raw_ev_bytes.view_of())
     out.push_u32_le(p.frame.to_u32())
     out.push_u32_le(p.frames_done.to_u32())
@@ -582,6 +573,10 @@ priv fn sh_emit_progress(p: ba_commands.svc.types.JobProgress) needs { HostOs, s
 // ---------------------------------------------------------------------------
 
 pub fn install_hooks(job_cb: u64, render_cb: u64, ctx: u64) needs { HostOs } {
+    if job_cb != 0u64 || render_cb != 0u64 {
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_STOP_ALL_SEQ, 0u64)
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_RENDER_CANCEL_SEQ, 0u64)
+    }
     let job_tramp = HostOs.job_tramp_addr()
     let render_tramp = HostOs.render_tramp_addr()
     let job_is_tramp = job_cb != 0u64 && job_cb == job_tramp

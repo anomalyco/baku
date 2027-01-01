@@ -37,6 +37,12 @@ pub fn install_live_farm_hook() needs { ba_host.HostOs, LiveFarmSyms } {
     ba_host.set_farm_hook_override(std.ffi.CFn.raw(LiveFarmSyms.hook_sym()))
 }
 
+/// Install `ba_host_lookup` as the default lookup for native extension init so
+/// extensions loaded before any registry lookup still resolve host symbols.
+pub fn install_live_ext_host_lookup() needs { FfiOs, ba_ext.ExtOs } {
+    ba_ext.set_default_host_lookup(FfiOs.host_lookup_fn_addr())
+}
+
 @target(os: "macos")
 @c_fn("ba_ffi_farm_hook")
 pub fn ba_ffi_farm_hook_macos(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write_out: u64, write_ctx: u64) -> i32 {
@@ -49,10 +55,12 @@ pub fn ba_ffi_farm_hook_macos(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write
     }
     if has_gpu {
         provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu_runtime.Metal, LiveCmdServices } {
+            install_live_ext_host_lookup()
             ba_host.fe_hook_run(ctx, op)
         }
     } else {
         provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu.Gpu.Sim, LiveCmdServices } {
+            install_live_ext_host_lookup()
             ba_host.fe_hook_run(ctx, op)
         }
     }
@@ -73,11 +81,13 @@ pub fn ba_ffi_farm_hook_linux(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write
     if has_gpu {
         provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
             provide { graphics.gpu_runtime.Vulkan, LiveCmdServices } {
+                install_live_ext_host_lookup()
                 ba_host.fe_hook_run(ctx, op)
             }
         }
     } else {
         provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu.Gpu.Sim, LiveCmdServices } {
+            install_live_ext_host_lookup()
             ba_host.fe_hook_run(ctx, op)
         }
     }
@@ -98,11 +108,13 @@ pub fn ba_ffi_farm_hook_windows(ctx: u64, op: u32, in_ptr: u64, in_len: u64, wri
     if has_gpu {
         provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
             provide { graphics.gpu_runtime.Vulkan, LiveCmdServices } {
+                install_live_ext_host_lookup()
                 ba_host.fe_hook_run(ctx, op)
             }
         }
     } else {
         provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu.Gpu.Sim, LiveCmdServices } {
+            install_live_ext_host_lookup()
             ba_host.fe_hook_run(ctx, op)
         }
     }

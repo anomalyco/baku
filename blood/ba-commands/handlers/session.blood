@@ -67,8 +67,16 @@ pub fn map_shim_err(e: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
 
 /// Point the fresh scene's Cycles device at the GPU when this session has one
 /// ready or a lazy Metal renderer is configured on macOS.
-pub fn init_scene_device(mut e: ba_commands.dom.NativeEngine, cfg: ba_protocol.BaConfig) -> Result<(), ba_protocol.CommandError> {
-    ba_commands.handlers.session.init_scene_device(mut e, cfg)
+pub fn init_scene_device(mut e: ba_commands.dom.NativeEngine, cfg: ba_protocol.BaConfig) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.RenderExecSvc } {
+    let local_gpu = e.gpu_enabled() && e.cycles_device_active.len() > 0u64 && e.cycles_device_active != "CPU"
+    let mac_lazy = std.os.macos() && ba_commands.render_executor.enabled() && (cfg.cycles_device == "AUTO" || cfg.cycles_device == "METAL")
+    if local_gpu || mac_lazy {
+        match e.rna_set_str("scene.cycles.device", "GPU") {
+            .Ok(_) => (),
+            .Err(se) => return .Err(map_shim_err(se))
+        }
+    }
+    .Ok(())
 }
 
 /// Name of the active scene, if the engine has one.
@@ -186,19 +194,32 @@ pub fn capture_status_snapshot(ctx: ba_commands.state.CommandContext) -> std.jso
     let v_scenes = ba_commands.jv.u64_v(ctx.engine.doc.scenes.len())
     ba_commands.jv.set(mut o, "scenes", move v_scenes)
 
-    let gpu = ba_commands.jv.obj()
-    let v_gpu_on = ba_commands.jv.bool_v(ctx.engine.gpu_on)
-    ba_commands.jv.set(mut gpu, "enabled", move v_gpu_on)
-    let v_device = ba_commands.jv.str_v(ctx.engine.cycles_device_active)
-    ba_commands.jv.set(mut gpu, "device", move v_device)
-    let mode_s: str = gpu_mode_name(ctx.config.gpu)
-    let v_mode = ba_commands.jv.str_v(mode_s)
-    ba_commands.jv.set(mut gpu, "mode", move v_mode)
-    let available_vec: Vec<str> = ctx.engine.cycles_devices_available.clone()
-    let v_available = ba_commands.jv.str_list_v(available_vec.view_of())
-    ba_commands.jv.set(mut gpu, "available", move v_available)
-    let v_renderer = ba_commands.jv.bool_v(ctx.engine.renderer_on)
-    ba_commands.jv.set(mut gpu, "renderer_running", move v_renderer)
+    let gpu = match ctx.state.gpu_renderer_state.clone() {
+        .Some(rsv) => rsv,
+        .None => ba_commands.jv.obj()
+    }
+    if !ba_commands.jv.has(gpu.clone(), "enabled") {
+        let v_gpu_on = ba_commands.jv.bool_v(ctx.engine.gpu_on)
+        ba_commands.jv.set(mut gpu, "enabled", move v_gpu_on)
+    }
+    if !ba_commands.jv.has(gpu.clone(), "device") {
+        let v_device = ba_commands.jv.str_v(ctx.engine.cycles_device_active)
+        ba_commands.jv.set(mut gpu, "device", move v_device)
+    }
+    if !ba_commands.jv.has(gpu.clone(), "mode") {
+        let mode_s: str = gpu_mode_name(ctx.config.gpu)
+        let v_mode = ba_commands.jv.str_v(mode_s)
+        ba_commands.jv.set(mut gpu, "mode", move v_mode)
+    }
+    if !ba_commands.jv.has(gpu.clone(), "available") {
+        let available_vec: Vec<str> = ctx.engine.cycles_devices_available.clone()
+        let v_available = ba_commands.jv.str_list_v(available_vec.view_of())
+        ba_commands.jv.set(mut gpu, "available", move v_available)
+    }
+    if !ba_commands.jv.has(gpu.clone(), "renderer_running") {
+        let v_renderer = ba_commands.jv.bool_v(ctx.engine.renderer_on)
+        ba_commands.jv.set(mut gpu, "renderer_running", move v_renderer)
+    }
     ba_commands.jv.set(mut o, "gpu", move gpu)
 
     let warnings_vec: Vec<str> = ctx.engine.warnings()

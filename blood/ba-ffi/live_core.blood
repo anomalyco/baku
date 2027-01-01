@@ -555,7 +555,7 @@ priv fn lc_node_type_from_bl(bl: str) -> str {
     if bl == "ShaderNodeRGBCurve" { return "rgb_curves" }
     if bl == "ShaderNodeLightFalloff" { return "light_falloff" }
     if std.text.starts_with(bl, "ShaderNode") {
-        let rest = bl[11u64..bl.len()].clone()
+        let rest = bl[10u64..bl.len()].clone()
         return lc_snake_lower(rest.clone())
     }
     if std.text.starts_with(bl, "CompositorNode") {
@@ -1461,7 +1461,8 @@ priv fn lc_armature_from_dom(arm: ba_commands.dom.ArmatureData, doc: ba_commands
         let psc = [1.0f32, 1.0f32, 1.0f32]
         for pi in 0u64..pose_src.len() {
             if pose_src[pi].name == b.name {
-                q = pose_src[pi].rotation_quaternion.clone()
+                let pq = pose_src[pi].rotation_quaternion.clone()
+                q = [pq[1u64], pq[2u64], pq[3u64], pq[0u64]]
                 pl = pose_src[pi].location.clone()
                 psc = pose_src[pi].scale.clone()
                 break
@@ -1603,13 +1604,15 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
         target_name: target_name,
         params: params,
         enabled: md.show_viewport,
+        show_viewport: md.show_viewport,
+        show_render: md.show_render,
     }
 }
 
 priv fn lc_modifier_to_dom(entry: ModifierEntry, id: u64) -> ba_commands.dom.ModifierData {
     let md = ba_commands.dom.ModifierData.new(id, entry.name.clone(), lc_modifier_kind_to_str(entry.kind))
-    md.show_viewport = entry.enabled
-    md.show_render = entry.enabled
+    md.show_viewport = entry.show_viewport && entry.enabled
+    md.show_render = entry.show_render
     let spec = entry.spec
     if entry.kind == BA_MOD_SUBSURF {
         md.props.insert("levels".clone(), ba_commands.jv.i64_v(spec.count.to_i64()))
@@ -1927,6 +1930,38 @@ priv fn lc_pointcloud_from_dom(pc: ba_commands.dom.PointCloudData, doc: ba_comma
         }
         attrs.push(lc_attr_from_dom(a))
     }
+    if !pc.velocities.is_empty() {
+        let flat = Vec.with_capacity<f32>(pc.velocities.len() * 3u64)
+        for i in 0u64..pc.velocities.len() {
+            flat.push(pc.velocities[i][0u64])
+            flat.push(pc.velocities[i][1u64])
+            flat.push(pc.velocities[i][2u64])
+        }
+        attrs.push(MeshAttr {
+            name: "velocity".clone(),
+            domain: BA_POINT_DOMAIN,
+            width: 3u32,
+            data_type: 0u32,
+            floats: move flat,
+            ints: Vec.new<i32>(),
+        })
+    }
+    if !pc.drop_axes.is_empty() {
+        let flat = Vec.with_capacity<f32>(pc.drop_axes.len() * 3u64)
+        for i in 0u64..pc.drop_axes.len() {
+            flat.push(pc.drop_axes[i][0u64])
+            flat.push(pc.drop_axes[i][1u64])
+            flat.push(pc.drop_axes[i][2u64])
+        }
+        attrs.push(MeshAttr {
+            name: "drop_axes".clone(),
+            domain: BA_POINT_DOMAIN,
+            width: 3u32,
+            data_type: 0u32,
+            floats: move flat,
+            ints: Vec.new<i32>(),
+        })
+    }
     let proto: Option<str> = match pc.instance_proto_object {
         .Some(s) => Option<str>.Some(s.clone()),
         .None => match pc.idprop_bytes.get_cloned(INSTANCE_PROTO_PROP.clone()) {
@@ -2005,7 +2040,24 @@ priv fn lc_pointcloud_to_dom(pc: PointCloudData, scene: SceneState) -> ba_comman
         ))
     }
     for i in 0u64..pc.attrs.len() {
-        md.attributes.push(lc_attr_to_dom(pc.attrs[i].clone()))
+        let a = pc.attrs[i].clone()
+        if a.name == "velocity" && a.width == 3u32 && a.data_type == 0u32 && a.floats.len() >= pc.positions.len() * 3u64 {
+            let vv = Vec.new<[f32; 3]>()
+            for k in 0u64..pc.positions.len() {
+                vv.push([a.floats[k * 3u64], a.floats[k * 3u64 + 1u64], a.floats[k * 3u64 + 2u64]])
+            }
+            md.velocities = vv
+            continue
+        }
+        if a.name == "drop_axes" && a.width == 3u32 && a.data_type == 0u32 && a.floats.len() >= pc.positions.len() * 3u64 {
+            let vv = Vec.new<[f32; 3]>()
+            for k in 0u64..pc.positions.len() {
+                vv.push([a.floats[k * 3u64], a.floats[k * 3u64 + 1u64], a.floats[k * 3u64 + 2u64]])
+            }
+            md.drop_axes = vv
+            continue
+        }
+        md.attributes.push(lc_attr_to_dom(a))
     }
     let maps = lc_idprops_to_dom(pc.idprops.clone())
     let (jm, bm) = maps
@@ -2216,7 +2268,7 @@ priv fn lc_object_to_dom(scene: SceneState, o: SceneObject, mut doc: ba_commands
                         let b = arm.bones[bi]
                         let pb = ba_commands.dom.PoseBoneData.new(b.name.clone())
                         pb.location = b.pose_loc.clone()
-                        pb.rotation_quaternion = b.pose_quat.clone()
+                        pb.rotation_quaternion = [b.pose_quat[3u64], b.pose_quat[0u64], b.pose_quat[1u64], b.pose_quat[2u64]]
                         pb.scale = b.pose_scale.clone()
                         md.pose_bones.push(move pb)
                     }
@@ -2357,6 +2409,22 @@ priv fn lc_object_for_data(doc: ba_commands.dom.MemDoc, data_id: u64) -> Option<
     Option<ba_commands.dom.ObjectData>.None
 }
 
+priv fn lc_doc_camera_object_name(doc: ba_commands.dom.MemDoc, cam_id: u32) -> Option<str> {
+    for i in 0u64..doc.objects.len() {
+        let o = doc.objects[i]
+        if o.obj_type == "CAMERA" && o.data_id == cam_id.to_u64() && o.library is .None {
+            return .Some(o.name.clone())
+        }
+    }
+    for i in 0u64..doc.objects.len() {
+        let o = doc.objects[i]
+        if o.obj_type == "CAMERA" && o.data_id == cam_id.to_u64() {
+            return .Some(o.name.clone())
+        }
+    }
+    Option<str>.None
+}
+
 priv fn lc_object_camera_name(scene: SceneState, cam_id: u32) -> Option<str> {
     for i in 0u64..scene.objects.len() {
         let o = scene.objects[i]
@@ -2387,6 +2455,283 @@ priv fn lc_camera_by_id(scene: SceneState, id: u32) -> Option<BaCamera> {
     Option<BaCamera>.None
 }
 
+priv fn lc_extract_quoted(path: str, prefix: str) -> Option<(str, str)> {
+    if !std.text.starts_with(path.clone(), prefix.clone()) { return Option<(str, str)>.None }
+    let start = prefix.len()
+    let n = path.len()
+    let i = start
+    while i + 1u64 < n {
+        if path.byte(i) == 34u8 && path.byte(i + 1u64) == 93u8 {
+            let name = path[start..i].clone()
+            let rest0 = i + 2u64
+            let rest = ""
+            if rest0 < n {
+                if path.byte(rest0) == 46u8 { rest = path[rest0 + 1u64..n].clone() }
+                else { rest = path[rest0..n].clone() }
+            }
+            return .Some((name, rest))
+        }
+        i = i + 1u64
+    }
+    Option<(str, str)>.None
+}
+
+priv fn lc_parse_vec3_keys(fcs: Vec<ba_commands.dom.FCurveData>, path: str) -> Vec<Keyframe3> {
+    let frames = Vec.new<u32>()
+    for fi in 0u64..fcs.len() {
+        let fc = fcs[fi]
+        if fc.data_path == path && fc.array_index >= 0i32 && fc.array_index < 3i32 {
+            for k in 0u64..fc.keyframes.len() {
+                let f = fc.keyframes[k].frame
+                if f < 0.0f32 { continue }
+                let fr = std.f32.round(f).to_u32()
+                if !lc_u32_contains(frames.clone().view_of(), fr) { frames.push(fr) }
+            }
+        }
+    }
+    frames.sort_by { x, y =>
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let out = Vec.new<Keyframe3>()
+    for fi2 in 0u64..frames.len() {
+        let frame = frames[fi2]
+        let val: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let interp = 0u32
+        for axis in 0u64..3u64 {
+            let done = false
+            for j in 0u64..fcs.len() {
+                let fc = fcs[j]
+                if fc.data_path == path && fc.array_index == axis.to_i32() {
+                    for k in 0u64..fc.keyframes.len() {
+                        let kf = fc.keyframes[k]
+                        if kf.frame >= 0.0f32 && std.f32.round(kf.frame).to_u32() == frame {
+                            val[axis] = kf.value
+                            if axis == 0u64 { interp = lc_interp_code(kf.interpolation.clone()) }
+                            done = true
+                            break
+                        }
+                    }
+                }
+                if done { break }
+            }
+        }
+        out.push(Keyframe3 { frame: frame, value: val, interp: interp })
+    }
+    out
+}
+
+priv fn lc_u32_contains(list: [u32], needle: u32) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn lc_parse_scalar_keys(fcs: Vec<ba_commands.dom.FCurveData>, path: str, index: i32) -> Vec<(u32, f32)> {
+    let out = Vec.new<(u32, f32)>()
+    for fi in 0u64..fcs.len() {
+        let fc = fcs[fi]
+        if fc.data_path == path && fc.array_index == index {
+            for k in 0u64..fc.keyframes.len() {
+                let kf = fc.keyframes[k]
+                if kf.frame < 0.0f32 { continue }
+                out.push((std.f32.round(kf.frame).to_u32(), kf.value))
+            }
+        }
+    }
+    out.sort_by { x, y =>
+        if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+    }
+    out
+}
+
+priv fn lc_apply_dom_actions(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
+    for oi in 0u64..doc.objects.len() {
+        let o = doc.objects[oi]
+        let ba = match o.action { .Some(v) => v, .None => continue }
+        let ai_opt: Option<u64> = .None
+        for ai in 0u64..doc.actions.len() {
+            if doc.actions[ai].id == ba.action.id { ai_opt = .Some(ai); break }
+        }
+        let ai = match ai_opt { .Some(v) => v, .None => continue }
+        let fcs = doc.actions[ai].fcurves.clone()
+        let soi_opt: Option<u64> = .None
+        for si in 0u64..st.objects.len() {
+            if st.objects[si].id == lc_u32(o.id) { soi_opt = .Some(si); break }
+        }
+        let soi = match soi_opt { .Some(v) => v, .None => continue }
+        let kl = lc_parse_vec3_keys(fcs.clone(), "location".clone())
+        if !kl.is_empty() { st.objects[soi].keys_loc = kl.clone() }
+        let kr = lc_parse_vec3_keys(fcs.clone(), "rotation_euler".clone())
+        if !kr.is_empty() { st.objects[soi].keys_rot = kr }
+        let ks = lc_parse_vec3_keys(fcs.clone(), "scale".clone())
+        if !ks.is_empty() { st.objects[soi].keys_scale = ks }
+        // Shape keys
+        let did_opt = st.objects[soi].data_id
+        match did_opt {
+            .Some(did) => {
+                let mi_opt: Option<u64> = .None
+                for mi in 0u64..st.meshes.len() {
+                    if st.meshes[mi].id == did { mi_opt = .Some(mi); break }
+                }
+                match mi_opt {
+                    .Some(mi) => {
+                        for fi in 0u64..fcs.len() {
+                            let fc = fcs[fi]
+                            match lc_extract_quoted(fc.data_path.clone(), "key_blocks[\"".clone()) {
+                                .Some(pair) => {
+                                    if pair.1 == "value" {
+                                        let skname = pair.0
+                                        let keys = Vec.new<(u32, f32)>()
+                                        for k in 0u64..fc.keyframes.len() {
+                                            let kf = fc.keyframes[k]
+                                            if kf.frame >= 0.0f32 { keys.push((std.f32.round(kf.frame).to_u32(), kf.value)) }
+                                        }
+                                        keys.sort_by { x, y =>
+                                            if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+                                        }
+                                        for ki in 0u64..st.meshes[mi].shape_keys.len() {
+                                            if st.meshes[mi].shape_keys[ki].name == skname {
+                                                st.meshes[mi].shape_keys[ki].keys = keys.clone()
+                                                break
+                                            }
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                let ai2_opt: Option<u64> = .None
+                for ai2 in 0u64..st.armatures.len() {
+                    if st.armatures[ai2].id == did { ai2_opt = .Some(ai2); break }
+                }
+                match ai2_opt {
+                    .Some(ai2) => {
+                        for bi in 0u64..st.armatures[ai2].bones.len() {
+                            let bname = st.armatures[ai2].bones[bi].name.clone()
+                            let base = "pose.bones[\"${bname}\"]"
+                            let qpath = "${base}.rotation_quaternion"
+                            let lpath = "${base}.location"
+                            let frames = Vec.new<u32>()
+                            for fi in 0u64..fcs.len() {
+                                let fc = fcs[fi]
+                                if fc.data_path == qpath || fc.data_path == lpath {
+                                    for k in 0u64..fc.keyframes.len() {
+                                        let kf = fc.keyframes[k]
+                                        if kf.frame >= 0.0f32 {
+                                            let fr = std.f32.round(kf.frame).to_u32()
+                                            if !lc_u32_contains(frames.clone().view_of(), fr) { frames.push(fr) }
+                                        }
+                                    }
+                                }
+                            }
+                            if frames.is_empty() { continue }
+                            frames.sort_by { x, y =>
+                                if x < y { .Less } else if x > y { .Greater } else { .Equal }
+                            }
+                            let old_pose = st.armatures[ai2].bones[bi].pose_quat.clone()
+                            let old_loc = st.armatures[ai2].bones[bi].pose_loc.clone()
+                            let keys = Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>()
+                            for fr_i in 0u64..frames.len() {
+                                let fr = frames[fr_i]
+                                let qarr: [f32; 4] = [old_pose[0u64], old_pose[1u64], old_pose[2u64], old_pose[3u64]]
+                                let loc_val = old_loc.clone()
+                                let have_loc = false
+                                let have_q = false
+                                for fi in 0u64..fcs.len() {
+                                    let fc = fcs[fi]
+                                    if fc.data_path == qpath && fc.array_index >= 0i32 && fc.array_index < 4i32 {
+                                        for k in 0u64..fc.keyframes.len() {
+                                            let kf = fc.keyframes[k]
+                                            if kf.frame >= 0.0f32 && std.f32.round(kf.frame).to_u32() == fr {
+                                                let idx = fc.array_index.to_u64()
+                                                if idx == 0u64 { qarr[3u64] = kf.value }
+                                                else if idx == 1u64 { qarr[0u64] = kf.value }
+                                                else if idx == 2u64 { qarr[1u64] = kf.value }
+                                                else if idx == 3u64 { qarr[2u64] = kf.value }
+                                                have_q = true
+                                            }
+                                        }
+                                    } else if fc.data_path == lpath && fc.array_index >= 0i32 && fc.array_index < 3i32 {
+                                        for k in 0u64..fc.keyframes.len() {
+                                            let kf = fc.keyframes[k]
+                                            if kf.frame >= 0.0f32 && std.f32.round(kf.frame).to_u32() == fr {
+                                                loc_val[fc.array_index.to_u64()] = kf.value
+                                                have_loc = true
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = have_q
+                                if have_loc {
+                                    keys.push((fr, qarr, Option.Some(loc_val)))
+                                } else {
+                                    keys.push((fr, qarr, Option.None))
+                                }
+                            }
+                            if !keys.is_empty() { st.armatures[ai2].bones[bi].keys = keys }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        // Camera / light animation keys
+        let obj_type = st.objects[soi].kind
+        if obj_type == BA_OBJ_CAMERA {
+            match did_opt {
+                .Some(did) => {
+                    for ci in 0u64..st.cameras.len() {
+                        if st.cameras[ci].id == did {
+                            if !kl.is_empty() {
+                                let v = Vec.new<(u32, [f32; 3])>()
+                                for i in 0u64..kl.len() { v.push((kl[i].frame, kl[i].value)) }
+                                st.cameras[ci].keys_loc = v
+                            }
+                            let lens = lc_parse_scalar_keys(fcs.clone(), "data.lens".clone(), 0i32)
+                            if !lens.is_empty() { st.cameras[ci].keys_lens = lens }
+                            let focus = lc_parse_scalar_keys(fcs.clone(), "data.dof.focus_distance".clone(), 0i32)
+                            if !focus.is_empty() { st.cameras[ci].keys_focus = focus }
+                            let fstop = lc_parse_scalar_keys(fcs.clone(), "data.dof.aperture_fstop".clone(), 0i32)
+                            if !fstop.is_empty() { st.cameras[ci].keys_fstop = fstop }
+                            break
+                        }
+                    }
+                },
+                .None => {},
+            }
+        } else if obj_type == BA_OBJ_LIGHT {
+            match did_opt {
+                .Some(did) => {
+                    for li in 0u64..st.lights.len() {
+                        if st.lights[li].id == did {
+                            if !kl.is_empty() {
+                                let v = Vec.new<(u32, [f32; 3])>()
+                                for i in 0u64..kl.len() { v.push((kl[i].frame, kl[i].value)) }
+                                st.lights[li].keys_loc = v
+                            }
+                            let en = lc_parse_scalar_keys(fcs.clone(), "data.energy".clone(), 0i32)
+                            if !en.is_empty() { st.lights[li].keys_energy = en }
+                            let col = lc_parse_vec3_keys(fcs.clone(), "data.color".clone())
+                            if !col.is_empty() {
+                                let v = Vec.new<(u32, [f32; 3])>()
+                                for i in 0u64..col.len() { v.push((col[i].frame, col[i].value)) }
+                                st.lights[li].keys_color = v
+                            }
+                            break
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
 pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
     let doc = e.doc.clone()
     let st = SceneState.new(.EngineOwned)
@@ -2410,6 +2755,14 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
             st.fps_base = sc.render.fps_base
             st.render_engine = if sc.render.engine.is_empty() { "CYCLES".clone() } else { sc.render.engine.clone() }
             st.render_settings = lc_render_settings_from_dom(sc.clone())
+            if sc.render.resolution_x > 0i32 { st.resolution_x = sc.render.resolution_x.to_u32() }
+            if sc.render.resolution_y > 0i32 { st.resolution_y = sc.render.resolution_y.to_u32() }
+            if sc.render.resolution_percentage > 0i32 {
+                st.resolution_pct = sc.render.resolution_percentage.to_u32()
+                st.resolution_percentage = sc.render.resolution_percentage.to_u32()
+            }
+            if sc.render.cycles_samples > 0i32 { st.render_samples = sc.render.cycles_samples.to_u32() }
+            if !sc.render.file_format.is_empty() { st.render_format = sc.render.file_format.clone() }
             st.color.view_transform = sc.color.view_transform.clone()
             st.color.look = sc.color.look.clone()
             st.color.exposure = sc.color.exposure
@@ -2662,6 +3015,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
             let _ = st.idprops.remove(sk2[ki].0.clone())
         }
     }
+    lc_apply_dom_actions(mut st, doc.clone())
     lc_merge_aux(mut st, doc)
     st
 }
@@ -2935,6 +3289,12 @@ priv fn lc_render_settings_to_dom(scene: SceneState) -> ba_commands.dom.RenderSe
     rs.engine = if scene.render_engine.is_empty() { "CYCLES".clone() } else { scene.render_engine.clone() }
     rs.fps = scene.fps.to_i32()
     rs.fps_base = scene.fps_base
+    if scene.resolution_x > 0u32 { rs.resolution_x = scene.resolution_x.to_i32() }
+    if scene.resolution_y > 0u32 { rs.resolution_y = scene.resolution_y.to_i32() }
+    let rpct = if scene.resolution_pct != 100u32 { scene.resolution_pct } else { scene.resolution_percentage }
+    if rpct > 0u32 { rs.resolution_percentage = rpct.to_i32() }
+    if scene.render_samples > 0u32 { rs.cycles_samples = scene.render_samples.to_i32() }
+    if !scene.render_format.is_empty() { rs.file_format = scene.render_format.clone() }
     rs.cycles_max_bounces = scene.render_settings.max_bounces.to_i32()
     rs.cycles_diffuse_bounces = scene.render_settings.diffuse_bounces.to_i32()
     rs.cycles_glossy_bounces = scene.render_settings.glossy_bounces.to_i32()
@@ -2966,6 +3326,406 @@ priv fn lc_split_ext_state_key(k: str) -> Option<(str, str)> {
         }
     }
     Option<(str, str)>.None
+}
+
+priv fn lc_pad3(v: u64) -> str {
+    let s = ""
+    if v < 10u64 { s.push("00") } else if v < 100u64 { s.push("0") }
+    std.text.push_u64(mut s, v)
+    s
+}
+
+priv fn lc_unique_name(list: [str], want: str) -> str {
+    if !lc_str_contains(list, want.clone()) { return want.clone() }
+    let i = 1u64
+    while true {
+        let pad = lc_pad3(i)
+        let cand = "${want}.${pad}"
+        if !lc_str_contains(list, cand.clone()) { return cand }
+        i = i + 1u64
+    }
+    want.clone()
+}
+
+priv fn lc_doc_object_names(doc: ba_commands.dom.MemDoc) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..doc.objects.len() { out.push(doc.objects[i].name.clone()) }
+    out
+}
+
+priv fn lc_unique_doc_object_name(doc: ba_commands.dom.MemDoc, want: str) -> str {
+    let names = lc_doc_object_names(doc)
+    lc_unique_name(names.view_of(), want)
+}
+
+priv fn lc_aim_rotation(eye: [f32; 3], target: [f32; 3]) -> [f32; 3] {
+    let e = Vec3.from_arr(eye)
+    let t = Vec3.from_arr(target)
+    match t.sub(e).try_normalize() {
+        .Some(d) => {
+            let up = if std.f32.abs(d.z) > 0.99999f32 { Vec3.unit_y() } else { Vec3.unit_z() }
+            let right = d.cross(up).normalize_or(Vec3.unit_x())
+            let up_cam = right.cross(d)
+            let rot_mat = Mat4.from_cols(
+                [right.x, right.y, right.z, 0.0f32],
+                [up_cam.x, up_cam.y, up_cam.z, 0.0f32],
+                [-d.x, -d.y, -d.z, 0.0f32],
+                [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            )
+            rot_mat.to_quat().to_euler_xyz()
+        },
+        .None => [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn lc_interp_str(interp: u32) -> str {
+    if interp == 2u32 { return "CONSTANT".clone() }
+    if interp == 1u32 { return "BEZIER".clone() }
+    "LINEAR".clone()
+}
+
+priv fn lc_interp_code(interp: str) -> u32 {
+    if interp == "CONSTANT" { return 2u32 }
+    if interp == "BEZIER" { return 1u32 }
+    0u32
+}
+
+priv fn lc_scene_obj_interp(scene: SceneState, o: SceneObject, channel: u32) -> u32 {
+    let oid = match o.data_id { .Some(did) => did, .None => o.id }
+    let k1 = "film.interp.$oid.$channel"
+    match scene.custom_props.get_view(k1.clone()) {
+        .Some(bytes) => if bytes.len() >= 1u64 { return bytes[0u64].to_u32() },
+        .None => {},
+    }
+    let k0 = "film.interp.$oid.0"
+    match scene.custom_props.get_view(k0.clone()) {
+        .Some(bytes) => if bytes.len() >= 1u64 { return bytes[0u64].to_u32() },
+        .None => {},
+    }
+    let d = o.default_interp
+    if d <= BA_INTERP_STEP { d } else { 0u32 }
+}
+
+priv fn lc_unique_action_name(doc: ba_commands.dom.MemDoc, want: str) -> str {
+    let names = Vec.new<str>()
+    for i in 0u64..doc.actions.len() { names.push(doc.actions[i].name.clone()) }
+    lc_unique_name(names.view_of(), want)
+}
+
+priv fn lc_ensure_action_index(mut doc: ba_commands.dom.MemDoc, doi: u64) -> u64 {
+    match doc.objects[doi].action {
+        .Some(ba) => {
+            for ai in 0u64..doc.actions.len() {
+                if doc.actions[ai].id == ba.action.id { return ai }
+            }
+        },
+        .None => {},
+    }
+    let aid = lc_alloc_doc_id(mut doc)
+    let nm = doc.objects[doi].name.clone()
+    let aname = lc_unique_action_name(doc.clone(), "${nm}Action")
+    doc.actions.push(ba_commands.dom.ActionData.new(aid, aname))
+    let h = ba_commands.dom.Handle {
+        id: aid,
+        kind: ba_commands.dom.Kind.Action,
+        generation: doc.generation,
+        owner_id: 0u64,
+    }
+    doc.objects[doi].action = Option.Some(ba_commands.dom.BoundAction.new(h, 0i32))
+    doc.actions.len() - 1u64
+}
+
+priv fn lc_push_fcurve(mut doc: ba_commands.dom.MemDoc, ai: u64, path: str, index: i32, interp: str, frames: Vec<u32>, vals: Vec<f32>) {
+    let fcid = lc_alloc_doc_id(mut doc)
+    let fc = ba_commands.dom.FCurveData.new(fcid, path, index)
+    let n = if frames.len() < vals.len() { frames.len() } else { vals.len() }
+    for i in 0u64..n {
+        let kf = ba_commands.dom.KeyframeData.new(frames[i].to_f32(), vals[i])
+        kf.interpolation = interp.clone()
+        fc.keyframes.push(move kf)
+    }
+    doc.actions[ai].fcurves.push(move fc)
+}
+
+priv fn lc_target_eye_at(cam: CameraData, frame: u32) -> [f32; 3] {
+    if cam.keys_loc.is_empty() { return cam.cam.eye.clone() }
+    let n = cam.keys_loc.len()
+    if frame <= cam.keys_loc[0u64].0 { return cam.keys_loc[0u64].1.clone() }
+    if frame >= cam.keys_loc[n - 1u64].0 { return cam.keys_loc[n - 1u64].1.clone() }
+    for i in 0u64..n - 1u64 {
+        let f0 = cam.keys_loc[i].0
+        let f1 = cam.keys_loc[i + 1u64].0
+        if frame >= f0 && frame <= f1 {
+            let span = if f1 > f0 { (f1 - f0).to_f32() } else { 1.0f32 }
+            let t = (frame - f0).to_f32() / span
+            let a = cam.keys_loc[i].1
+            let b = cam.keys_loc[i + 1u64].1
+            return [
+                a[0u64] + (b[0u64] - a[0u64]) * t,
+                a[1u64] + (b[1u64] - a[1u64]) * t,
+                a[2u64] + (b[2u64] - a[2u64]) * t,
+            ]
+        }
+    }
+    cam.cam.eye.clone()
+}
+
+priv fn lc_build_obj_actions(scene: SceneState, mut doc: ba_commands.dom.MemDoc) {
+    for oi in 0u64..scene.objects.len() {
+        let o = scene.objects[oi]
+        let mi_opt: Option<u64> = .None
+        match o.data_id {
+            .Some(did) => {
+                for mi in 0u64..scene.meshes.len() {
+                    if scene.meshes[mi].id == did { mi_opt = .Some(mi); break }
+                }
+            },
+            .None => {},
+        }
+        let ai_opt: Option<u64> = .None
+        match o.data_id {
+            .Some(did) => {
+                for ai in 0u64..scene.armatures.len() {
+                    if scene.armatures[ai].id == did { ai_opt = .Some(ai); break }
+                }
+            },
+            .None => {},
+        }
+        let has_obj = !o.keys_loc.is_empty() || !o.keys_rot.is_empty() || !o.keys_scale.is_empty()
+        let has_shape = false
+        match mi_opt {
+            .Some(mi) => {
+                let mesh = scene.meshes[mi]
+                for ki in 0u64..mesh.shape_keys.len() {
+                    if !mesh.shape_keys[ki].keys.is_empty() { has_shape = true; break }
+                }
+            },
+            .None => {},
+        }
+        let has_bones = false
+        match ai_opt {
+            .Some(ai) => {
+                let arm = scene.armatures[ai]
+                for bi in 0u64..arm.bones.len() {
+                    if !arm.bones[bi].keys.is_empty() || !arm.bones[bi].layer_keys.is_empty() { has_bones = true; break }
+                }
+            },
+            .None => {},
+        }
+        if !(has_obj || has_shape || has_bones) { continue }
+        let doi: Option<u64> = .None
+        for di in 0u64..doc.objects.len() {
+            if lc_u32(doc.objects[di].id) == o.id { doi = .Some(di); break }
+        }
+        let d_oi = match doi { .Some(v) => v, .None => continue }
+        let act_i = lc_ensure_action_index(mut doc, d_oi)
+        if !o.keys_loc.is_empty() {
+            let interp = lc_interp_str(lc_scene_obj_interp(scene.clone(), o.clone(), 1u32))
+            for axis in 0u64..3u64 {
+                let fr = Vec.new<u32>()
+                let vl = Vec.new<f32>()
+                for ki in 0u64..o.keys_loc.len() {
+                    fr.push(o.keys_loc[ki].frame)
+                    vl.push(o.keys_loc[ki].value[axis])
+                }
+                lc_push_fcurve(mut doc, act_i, "location".clone(), axis.to_i32(), interp.clone(), fr, vl)
+            }
+        }
+        if !o.keys_rot.is_empty() {
+            let interp = lc_interp_str(lc_scene_obj_interp(scene.clone(), o.clone(), 2u32))
+            for axis in 0u64..3u64 {
+                let fr = Vec.new<u32>()
+                let vl = Vec.new<f32>()
+                for ki in 0u64..o.keys_rot.len() {
+                    fr.push(o.keys_rot[ki].frame)
+                    vl.push(o.keys_rot[ki].value[axis])
+                }
+                lc_push_fcurve(mut doc, act_i, "rotation_euler".clone(), axis.to_i32(), interp.clone(), fr, vl)
+            }
+        }
+        if !o.keys_scale.is_empty() {
+            let interp = lc_interp_str(lc_scene_obj_interp(scene.clone(), o.clone(), 3u32))
+            for axis in 0u64..3u64 {
+                let fr = Vec.new<u32>()
+                let vl = Vec.new<f32>()
+                for ki in 0u64..o.keys_scale.len() {
+                    fr.push(o.keys_scale[ki].frame)
+                    vl.push(o.keys_scale[ki].value[axis])
+                }
+                lc_push_fcurve(mut doc, act_i, "scale".clone(), axis.to_i32(), interp.clone(), fr, vl)
+            }
+        }
+        match mi_opt {
+            .Some(mi) => {
+                let mesh = scene.meshes[mi]
+                let interp = lc_interp_str(lc_scene_obj_interp(scene.clone(), o.clone(), 4u32))
+                for ki in 0u64..mesh.shape_keys.len() {
+                    let sk = mesh.shape_keys[ki]
+                    if sk.keys.is_empty() { continue }
+                    let skname = sk.name.clone()
+                    let path = "key_blocks[\"${skname}\"].value"
+                    let fr = Vec.new<u32>()
+                    let vl = Vec.new<f32>()
+                    for k in 0u64..sk.keys.len() {
+                        fr.push(sk.keys[k].0)
+                        vl.push(sk.keys[k].1)
+                    }
+                    lc_push_fcurve(mut doc, act_i, path, 0i32, interp.clone(), fr, vl)
+                }
+            },
+            .None => {},
+        }
+        match ai_opt {
+            .Some(ai) => {
+                let arm = scene.armatures[ai]
+                for bi in 0u64..arm.bones.len() {
+                    let b = arm.bones[bi]
+                    if b.keys.is_empty() { continue }
+                    let bname = b.name.clone()
+                    let base = "pose.bones[\"${bname}\"]"
+                    let qpath = "${base}.rotation_quaternion"
+                    let lpath = "${base}.location"
+                    let has_loc = false
+                    for k in 0u64..b.keys.len() {
+                        match b.keys[k].2 { .Some(_) => { has_loc = true; break }, .None => {} }
+                    }
+                    let qfr = Vec.new<u32>()
+                    let qw = Vec.new<f32>()
+                    let qx = Vec.new<f32>()
+                    let qy = Vec.new<f32>()
+                    let qz = Vec.new<f32>()
+                    for k in 0u64..b.keys.len() {
+                        let key = b.keys[k]
+                        qfr.push(key.0)
+                        qw.push(key.1[3u64])
+                        qx.push(key.1[0u64])
+                        qy.push(key.1[1u64])
+                        qz.push(key.1[2u64])
+                    }
+                    lc_push_fcurve(mut doc, act_i, qpath.clone(), 0i32, "LINEAR".clone(), qfr.clone(), qw)
+                    lc_push_fcurve(mut doc, act_i, qpath.clone(), 1i32, "LINEAR".clone(), qfr.clone(), qx)
+                    lc_push_fcurve(mut doc, act_i, qpath.clone(), 2i32, "LINEAR".clone(), qfr.clone(), qy)
+                    lc_push_fcurve(mut doc, act_i, qpath.clone(), 3i32, "LINEAR".clone(), qfr.clone(), qz)
+                    if has_loc {
+                        for axis in 0u64..3u64 {
+                            let lfr = Vec.new<u32>()
+                            let lvl = Vec.new<f32>()
+                            for k in 0u64..b.keys.len() {
+                                let key = b.keys[k]
+                                lfr.push(key.0)
+                                match key.2 {
+                                    .Some(l) => lvl.push(l[axis]),
+                                    .None => lvl.push(b.pose_loc[axis]),
+                                }
+                            }
+                            lc_push_fcurve(mut doc, act_i, lpath.clone(), axis.to_i32(), "LINEAR".clone(), lfr, lvl)
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    for di in 0u64..doc.objects.len() {
+        let ot = doc.objects[di].obj_type.clone()
+        let did = doc.objects[di].data_id
+        if ot == "CAMERA" {
+            let ci_opt: Option<u64> = .None
+            for ci in 0u64..scene.cameras.len() {
+                if scene.cameras[ci].id.to_u64() == did { ci_opt = .Some(ci); break }
+            }
+            let ci = match ci_opt { .Some(v) => v, .None => continue }
+            let cam = scene.cameras[ci]
+            if cam.keys_loc.is_empty() && cam.keys_target.is_empty() && cam.keys_lens.is_empty() && cam.keys_focus.is_empty() && cam.keys_fstop.is_empty() { continue }
+            let act_i = lc_ensure_action_index(mut doc, di)
+            let mode = match scene.custom_props.get_view("film.cam_interp".clone()) {
+                .Some(bytes) => if bytes.len() >= 1u64 { bytes[0u64].to_u32() } else { 0u32 },
+                .None => 0u32,
+            }
+            let interp = lc_interp_str(mode)
+            if !cam.keys_loc.is_empty() {
+                for axis in 0u64..3u64 {
+                    let fr = Vec.new<u32>()
+                    let vl = Vec.new<f32>()
+                    for ki in 0u64..cam.keys_loc.len() {
+                        fr.push(cam.keys_loc[ki].0)
+                        vl.push(cam.keys_loc[ki].1[axis])
+                    }
+                    lc_push_fcurve(mut doc, act_i, "location".clone(), axis.to_i32(), interp.clone(), fr, vl)
+                }
+            }
+            if !cam.keys_target.is_empty() {
+                for axis in 0u64..3u64 {
+                    let fr = Vec.new<u32>()
+                    let vl = Vec.new<f32>()
+                    for ki in 0u64..cam.keys_target.len() {
+                        let f = cam.keys_target[ki].0
+                        let eye = lc_target_eye_at(cam.clone(), f)
+                        let rot = lc_aim_rotation(eye, cam.keys_target[ki].1)
+                        fr.push(f)
+                        vl.push(rot[axis])
+                    }
+                    lc_push_fcurve(mut doc, act_i, "rotation_euler".clone(), axis.to_i32(), interp.clone(), fr, vl)
+                }
+            }
+            if !cam.keys_lens.is_empty() {
+                let fr = Vec.new<u32>()
+                let vl = Vec.new<f32>()
+                for ki in 0u64..cam.keys_lens.len() { fr.push(cam.keys_lens[ki].0); vl.push(cam.keys_lens[ki].1) }
+                lc_push_fcurve(mut doc, act_i, "data.lens".clone(), 0i32, interp.clone(), fr, vl)
+            }
+            if !cam.keys_focus.is_empty() {
+                let fr = Vec.new<u32>()
+                let vl = Vec.new<f32>()
+                for ki in 0u64..cam.keys_focus.len() { fr.push(cam.keys_focus[ki].0); vl.push(cam.keys_focus[ki].1) }
+                lc_push_fcurve(mut doc, act_i, "data.dof.focus_distance".clone(), 0i32, interp.clone(), fr, vl)
+            }
+            if !cam.keys_fstop.is_empty() {
+                let fr = Vec.new<u32>()
+                let vl = Vec.new<f32>()
+                for ki in 0u64..cam.keys_fstop.len() { fr.push(cam.keys_fstop[ki].0); vl.push(cam.keys_fstop[ki].1) }
+                lc_push_fcurve(mut doc, act_i, "data.dof.aperture_fstop".clone(), 0i32, interp.clone(), fr, vl)
+            }
+        } else if ot == "LIGHT" {
+            let li_opt: Option<u64> = .None
+            for li in 0u64..scene.lights.len() {
+                if scene.lights[li].id.to_u64() == did { li_opt = .Some(li); break }
+            }
+            let li = match li_opt { .Some(v) => v, .None => continue }
+            let ld = scene.lights[li]
+            if ld.keys_loc.is_empty() && ld.keys_target.is_empty() && ld.keys_energy.is_empty() && ld.keys_color.is_empty() { continue }
+            let act_i = lc_ensure_action_index(mut doc, di)
+            let lid = ld.id
+            let k = "film.light_interp.${lid}"
+            let mode = match scene.custom_props.get_view(k) {
+                .Some(bytes) => if bytes.len() >= 1u64 { bytes[0u64].to_u32() } else { 0u32 },
+                .None => 0u32,
+            }
+            let interp = lc_interp_str(mode)
+            if !ld.keys_loc.is_empty() {
+                for axis in 0u64..3u64 {
+                    let fr = Vec.new<u32>()
+                    let vl = Vec.new<f32>()
+                    for ki in 0u64..ld.keys_loc.len() { fr.push(ld.keys_loc[ki].0); vl.push(ld.keys_loc[ki].1[axis]) }
+                    lc_push_fcurve(mut doc, act_i, "location".clone(), axis.to_i32(), interp.clone(), fr, vl)
+                }
+            }
+            if !ld.keys_energy.is_empty() {
+                let fr = Vec.new<u32>()
+                let vl = Vec.new<f32>()
+                for ki in 0u64..ld.keys_energy.len() { fr.push(ld.keys_energy[ki].0); vl.push(ld.keys_energy[ki].1) }
+                lc_push_fcurve(mut doc, act_i, "data.energy".clone(), 0i32, interp.clone(), fr, vl)
+            }
+            if !ld.keys_color.is_empty() {
+                for axis in 0u64..3u64 {
+                    let fr = Vec.new<u32>()
+                    let vl = Vec.new<f32>()
+                    for ki in 0u64..ld.keys_color.len() { fr.push(ld.keys_color[ki].0); vl.push(ld.keys_color[ki].1[axis]) }
+                    lc_push_fcurve(mut doc, act_i, "data.color".clone(), axis.to_i32(), interp.clone(), fr, vl)
+                }
+            }
+        }
+    }
 }
 
 priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
@@ -3023,6 +3783,70 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         lc_note_id(mut doc, md.id)
         doc.objects.push(move md)
     }
+    // Synthesise missing CAMERA/LIGHT scene objects so authored camera/light data
+    // remains addressable by name, collection and render evaluation.
+    for ci in 0u64..scene.cameras.len() {
+        let cam = scene.cameras[ci]
+        let found = false
+        for oi in 0u64..doc.objects.len() {
+            if doc.objects[oi].obj_type == "CAMERA" && doc.objects[oi].data_id == cam.id.to_u64() {
+                found = true
+                break
+            }
+        }
+        if !found {
+            let nm = lc_unique_doc_object_name(doc.clone(), cam.name.clone())
+            let oid = lc_alloc_doc_id(mut doc)
+            let obj = ba_commands.dom.ObjectData.new(oid, nm, "CAMERA".clone())
+            obj.data_id = cam.id.to_u64()
+            obj.data_kind = ba_commands.dom.Kind.Camera
+            obj.location = cam.cam.eye.clone()
+            obj.rotation_euler = lc_aim_rotation(cam.cam.eye.clone(), cam.cam.target.clone())
+            obj.scale = [1.0f32, 1.0f32, 1.0f32]
+            doc.objects.push(move obj)
+        }
+    }
+    for li in 0u64..scene.lights.len() {
+        let ld = scene.lights[li]
+        let found = false
+        for oi in 0u64..doc.objects.len() {
+            if doc.objects[oi].obj_type == "LIGHT" && doc.objects[oi].data_id == ld.id.to_u64() {
+                found = true
+                break
+            }
+        }
+        if !found {
+            let nm = lc_unique_doc_object_name(doc.clone(), ld.name.clone())
+            let oid = lc_alloc_doc_id(mut doc)
+            let obj = ba_commands.dom.ObjectData.new(oid, nm, "LIGHT".clone())
+            obj.data_id = ld.id.to_u64()
+            obj.data_kind = ba_commands.dom.Kind.Light
+            obj.location = ld.position.clone()
+            obj.rotation_euler = ld.rotation.clone()
+            obj.scale = [1.0f32, 1.0f32, 1.0f32]
+            doc.objects.push(move obj)
+        }
+    }
+    let master_name = if scene.collections.len() > 0u64 {
+        scene.collections[0u64].name.clone()
+    } else {
+        "Scene Collection".clone()
+    }
+    let master_idx = 0u64
+    let found_master = false
+    for di in 0u64..doc.collections.len() {
+        if doc.collections[di].name == master_name {
+            master_idx = di
+            found_master = true
+            break
+        }
+    }
+    if !found_master {
+        let mid = lc_alloc_doc_id(mut doc)
+        let mc = ba_commands.dom.CollectionData.new(mid, master_name.clone())
+        doc.collections.push(move mc)
+        master_idx = doc.collections.len() - 1u64
+    }
     // Object collection membership from SceneObject.collections
     for oi in 0u64..scene.objects.len() {
         let o = scene.objects[oi]
@@ -3038,6 +3862,23 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
             }
         }
     }
+    // Any object not owned by a collection is linked to the active master
+    // collection so commands, saving and render evaluation all see it.
+    for di in 0u64..doc.objects.len() {
+        if doc.objects[di].use_fake_user { continue }
+        let on = doc.objects[di].name.clone()
+        let in_any = false
+        for ci in 0u64..doc.collections.len() {
+            if lc_str_contains(doc.collections[ci].objects.clone().view_of(), on.clone()) {
+                in_any = true
+                break
+            }
+        }
+        if !in_any {
+            doc.collections[master_idx].objects.push(on)
+        }
+    }
+    lc_build_obj_actions(scene.clone(), mut doc)
     for i in 0u64..scene.objects.len() {
         let o = scene.objects[i]
         if o.selected { doc.selected.push(o.name.clone()) }
@@ -3117,23 +3958,19 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     sc.color = lc_color_settings_to_dom(scene.clone())
     sc.world = .Some("World".clone())
     match scene.active_camera {
-        .Some(cid) => match lc_object_camera_name(scene.clone(), cid) {
-            .Some(nm) => sc.camera = .Some(nm),
-            .None => sc.camera = .None,
+        .Some(cid) => match lc_doc_camera_object_name(doc.clone(), cid) {
+            .Some(nm) => sc.camera = Option.Some(nm),
+            .None => sc.camera = Option.None,
         },
-        .None => sc.camera = .None,
+        .None => sc.camera = Option.None,
     }
-    if scene.collections.len() > 0u64 {
-        sc.master_collection = scene.collections[0u64].name.clone()
-    } else {
-        sc.master_collection = "Scene Collection".clone()
-    }
+    sc.master_collection = master_name.clone()
     for i in 0u64..scene.shots.len() {
-        let s = scene.shots[i]
-        let m = ba_commands.dom.TimeMarkerData.new(s.name.clone(), s.frame.to_i32())
-        match lc_object_camera_name(scene.clone(), s.camera_id) {
-            .Some(nm) => m.camera = .Some(nm),
-            .None => m.camera = .Some("".clone()),
+        let sm = scene.shots[i]
+        let m = ba_commands.dom.TimeMarkerData.new(sm.name.clone(), sm.frame.to_i32())
+        match lc_doc_camera_object_name(doc.clone(), sm.camera_id) {
+            .Some(nm) => m.camera = Option.Some(nm),
+            .None => m.camera = Option.Some("".clone()),
         }
         sc.markers.push(move m)
     }
@@ -3480,11 +4317,13 @@ priv fn lc_host_import_from_model(model: ba_commands.assets.model.Model, stem: s
             joints.push(HostJoint { name: j.name.clone(), parent: parent, matrix: tf.to_mat4().m })
         }
     }
+    let rig_name = if !skins.is_empty() { skins[0u64].name.clone() } else { "".clone() }
     HostImport {
         name: stem.clone(),
         meshes: meshes,
         materials: mats,
         joints: joints,
+        rig_name: rig_name,
     }
 }
 
@@ -3513,11 +4352,13 @@ priv fn lc_host_import_from_scene(scene: SceneState, stem: str) -> HostImport {
             joints.push(HostJoint { name: b.name.clone(), parent: b.parent, matrix: tf.to_mat4().m })
         }
     }
+    let rig_name = if !scene.armatures.is_empty() { scene.armatures[0u64].name.clone() } else { "".clone() }
     HostImport {
         name: stem.clone(),
         meshes: scene.meshes.clone(),
         materials: scene.materials.clone(),
         joints: joints,
+        rig_name: rig_name,
     }
 }
 
@@ -3750,6 +4591,7 @@ priv fn lc_export_model_formats(scene: SceneState, path: str, fmt: str, objects:
 
 pub layer CoreBackendLive: CoreBackend needs {
     ba_host.HostOs,
+    FfiOs,
     std.sys.Env,
     std.sys.Fs,
     ba_core.CoreOs,
@@ -4022,9 +4864,13 @@ pub layer CoreBackendLive: CoreBackend needs {
     }
 
     fn link_asset(scene_id: u64, path: str, kind: str, name: str) -> Vec<u8> fails { FfiError } {
-        let _ = scene_id
-        let _ = kind
-        lc_link_asset_impl(path, name)?
+        let (s_idx, s_bid, st) = scene_take(scene_id)?
+        let res = try lc_link_asset_into(mut st, path, kind, name)
+        scene_put(s_idx, s_bid, move st)
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
     }
 
     fn apply_bmot(path: str, start_frame: u32) -> Vec<u8> fails { FfiError } {
@@ -4568,36 +5414,180 @@ priv fn lc_export_fbx_scene(scene: SceneState, path: str) -> () needs { std.sys.
 // Library link helper
 // ---------------------------------------------------------------------------
 
-priv fn lc_link_asset_impl(path: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { FfiError } {
+priv fn lc_remap_lookup(list: Vec<(u32, u32)>, key: u32) -> Option<u32> {
+    for i in 0u64..list.len() {
+        if list[i].0 == key { return .Some(list[i].1) }
+    }
+    Option<u32>.None
+}
+
+priv fn lc_remap_add(mut list: Vec<(u32, u32)>, key: u32, value: u32) {
+    for i in 0u64..list.len() {
+        if list[i].0 == key { list[i] = (key, value); return }
+    }
+    list.push((key, value))
+}
+
+priv fn lc_st_object_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.objects.len() { out.push(st.objects[i].name.clone()) }
+    out
+}
+
+priv fn lc_st_mesh_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.meshes.len() { out.push(st.meshes[i].name.clone()) }
+    out
+}
+
+priv fn lc_st_material_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.materials.len() { out.push(st.materials[i].name.clone()) }
+    out
+}
+
+priv fn lc_st_armature_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.armatures.len() { out.push(st.armatures[i].name.clone()) }
+    out
+}
+
+priv fn lc_st_curve_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.curves.len() { out.push(st.curves[i].name.clone()) }
+    out
+}
+
+priv fn lc_st_pc_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.pointclouds.len() { out.push(st.pointclouds[i].name.clone()) }
+    out
+}
+
+priv fn lc_st_cam_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.cameras.len() { out.push(st.cameras[i].name.clone()) }
+    out
+}
+
+priv fn lc_st_light_names(st: SceneState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..st.lights.len() { out.push(st.lights[i].name.clone()) }
+    out
+}
+
+priv fn lc_link_copy_material(mut st: SceneState, src: SceneState, mid: u32, mat_map: Vec<(u32, u32)>) -> u32 fails { FfiError } {
+    match lc_remap_lookup(mat_map.clone(), mid) { .Some(v) => return v, .None => {} }
+    for mi in 0u64..src.materials.len() {
+        if src.materials[mi].id == mid {
+            let sm = src.materials[mi]
+            for ei in 0u64..st.materials.len() {
+                if st.materials[ei].name == sm.name { return st.materials[ei].id }
+            }
+            let nid = st.alloc_id()?
+            let m = sm.clone()
+            m.id = nid
+            st.materials.push(m)
+            return nid
+        }
+    }
+    mid
+}
+
+priv fn lc_link_copy_mesh(mut st: SceneState, src: SceneState, mid: u32, base_name: str, unique_mesh: bool) -> u32 fails { FfiError } {
+    for mi in 0u64..src.meshes.len() {
+        if src.meshes[mi].id == mid {
+            let nid = st.alloc_id()?
+            let m = src.meshes[mi].clone()
+            m.id = nid
+            if unique_mesh {
+                let names = lc_st_mesh_names(st.clone())
+                m.name = lc_unique_name(names.view_of(), base_name.clone())
+            }
+            st.meshes.push(m)
+            return nid
+        }
+    }
+    mid
+}
+
+priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { FfiError } {
+    let make_override = kind == "override"
     let bytes = lc_read_file(path.clone())?
     let eng_res = ba_commands.dom.NativeEngine.from_bytes(bytes.view_of())
     let eng = match eng_res {
         .Ok(e) => e,
         .Err(e) => fail err_engine("$e"),
     }
-    let doc = eng.doc.clone()
-    let roots = Vec.new<str>()
-    for i in 0u64..doc.objects.len() {
-        if doc.objects[i].name == name { roots.push(name.clone()) }
+    let src = scene_from_cmd_engine(eng)
+    let roots = Vec.new<u32>()
+    for i in 0u64..src.objects.len() {
+        if src.objects[i].name == name { roots.push(src.objects[i].id) }
     }
     if roots.is_empty() {
-        let colq = Vec.new<str>()
-        colq.push(name.clone())
-        let ci = 0u64
-        while ci < colq.len() {
-            let cn = colq[ci].clone()
-            ci = ci + 1u64
-            for di in 0u64..doc.collections.len() {
-                let col = doc.collections[di]
-                if col.name == cn {
-                    for oi in 0u64..col.objects.len() {
-                        if !lc_str_contains(roots.clone().view_of(), col.objects[oi].clone()) {
-                            roots.push(col.objects[oi].clone())
+        for ci in 0u64..src.collections.len() {
+            if src.collections[ci].name == name {
+                let col_ids = Vec.new<u32>()
+                col_ids.push(src.collections[ci].id)
+                let qi = 0u64
+                while qi < col_ids.len() {
+                    let cid = col_ids[qi]
+                    qi = qi + 1u64
+                    for di in 0u64..src.collections.len() {
+                        if src.collections[di].id == cid {
+                            for oi in 0u64..src.collections[di].objects.len() {
+                                let oid = src.collections[di].objects[oi]
+                                if !lc_u32_contains(roots.clone().view_of(), oid) { roots.push(oid) }
+                            }
+                            match src.collections[di].parent {
+                                .Some(pid) => if !lc_u32_contains(col_ids.clone().view_of(), pid) { col_ids.push(pid) },
+                                .None => {},
+                            }
+                            break
                         }
                     }
-                    for chi in 0u64..col.children.len() {
-                        if !lc_str_contains(colq.clone().view_of(), col.children[chi].clone()) {
-                            colq.push(col.children[chi].clone())
+                }
+                break
+            }
+        }
+    }
+    if roots.is_empty() {
+        fail err_engine("'$name' was not found in library '$path'")
+    }
+    // Build ordered object ids: requested roots first, then descendants.
+    let ordered = Vec.new<u32>()
+    let seen = Vec.new<u32>()
+    let queue = Vec.new<u32>()
+    for i in 0u64..roots.len() { queue.push(roots[i]) }
+    let qi = 0u64
+    while qi < queue.len() {
+        let oid = queue[qi]
+        qi = qi + 1u64
+        if lc_u32_contains(seen.view_of(), oid) { continue }
+        seen.push(oid)
+        ordered.push(oid)
+        for oi in 0u64..src.objects.len() {
+            if src.objects[oi].parent is .Some(pid) && pid == oid {
+                if !lc_u32_contains(seen.view_of(), src.objects[oi].id) {
+                    queue.push(src.objects[oi].id)
+                }
+            }
+        }
+    }
+    // Map master object/material ids to ids in the target scene.
+    let obj_map = Vec.new<(u32, u32)>()
+    let mat_map = Vec.new<(u32, u32)>()
+    // Reuse existing linked objects by name when not overriding.
+    if !make_override {
+        for i in 0u64..ordered.len() {
+            let src_oid = ordered[i]
+            for si in 0u64..src.objects.len() {
+                if src.objects[si].id == src_oid {
+                    let so = src.objects[si]
+                    for ti in 0u64..st.objects.len() {
+                        if st.objects[ti].name == so.name && st.objects[ti].kind == so.kind {
+                            lc_remap_add(mut obj_map, src_oid, st.objects[ti].id)
+                            break
                         }
                     }
                     break
@@ -4605,44 +5595,151 @@ priv fn lc_link_asset_impl(path: str, name: str) -> Vec<u8> needs { std.sys.Fs }
             }
         }
     }
-    if roots.is_empty() {
-        fail err_engine("'$name' was not found in library '$path'")
-    }
-    let queue = Vec.new<str>()
-    for i in 0u64..roots.len() { queue.push(roots[i].clone()) }
-    let seen = Vec.new<str>()
-    let ordered = Vec.new<str>()
-    let qi = 0u64
-    while qi < queue.len() {
-        let cn = queue[qi].clone()
-        qi = qi + 1u64
-        if lc_str_contains(seen.view_of(), cn.clone()) { continue }
-        seen.push(cn.clone())
-        ordered.push(cn.clone())
-        for oi in 0u64..doc.objects.len() {
-            let o = doc.objects[oi]
-            match o.parent {
-                .Some(p) => if p == cn {
-                    if !lc_str_contains(seen.view_of(), o.name.clone()) {
-                        queue.push(o.name.clone())
+    let out_ids = Vec.new<u32>()
+    for i in 0u64..ordered.len() {
+        let src_oid = ordered[i]
+        match lc_remap_lookup(obj_map.clone(), src_oid) {
+            .Some(existing) => { if !lc_u32_contains(out_ids.clone().view_of(), existing) { out_ids.push(existing) }; continue },
+            .None => {},
+        }
+        let src_obj_opt: Option<SceneObject> = .None
+        for si in 0u64..src.objects.len() {
+            if src.objects[si].id == src_oid { src_obj_opt = .Some(src.objects[si].clone()); break }
+        }
+        let so = match src_obj_opt { .Some(v) => v, .None => continue }
+        let oid = st.alloc_obj_id()?
+        let o = so.clone()
+        o.id = oid
+        let existing_names = lc_st_object_names(st.clone())
+        if make_override {
+            o.name = lc_unique_name(existing_names.view_of(), so.name.clone())
+        } else {
+            o.name = lc_unique_name(existing_names.view_of(), so.name.clone())
+        }
+        match so.parent {
+            .Some(pid) => match lc_remap_lookup(obj_map.clone(), pid) {
+                .Some(np) => o.parent = .Some(np),
+                .None => o.parent = .None,
+            },
+            .None => o.parent = .None,
+        }
+        // Materials
+        let new_mats = Vec.new<u32>()
+        for mi in 0u64..so.materials.len() {
+            let nmid = lc_link_copy_material(mut st, src.clone(), so.materials[mi], mat_map.clone())?
+            lc_remap_add(mut mat_map, so.materials[mi], nmid)
+            new_mats.push(nmid)
+        }
+        o.materials = new_mats
+        // Data block
+        match so.data_id {
+            .Some(did) => {
+                let found_data = false
+                let new_did = did
+                if so.kind == BA_OBJ_MESH {
+                    for msi in 0u64..src.meshes.len() {
+                        if src.meshes[msi].id == did {
+                            let mesh_name = src.meshes[msi].name.clone()
+                            new_did = lc_link_copy_mesh(mut st, src.clone(), did, mesh_name, true)?
+                            found_data = true
+                            break
+                        }
                     }
-                },
+                } else if so.kind == BA_OBJ_ARMATURE {
+                    for asi in 0u64..src.armatures.len() {
+                        if src.armatures[asi].id == did {
+                            let nid = st.alloc_id()?
+                            let a = src.armatures[asi].clone()
+                            a.id = nid
+                            let names = lc_st_armature_names(st.clone())
+                            a.name = lc_unique_name(names.view_of(), a.name.clone())
+                            st.armatures.push(a)
+                            new_did = nid
+                            found_data = true
+                            break
+                        }
+                    }
+                } else if so.kind == BA_OBJ_CURVE || so.kind == BA_OBJ_CURVES {
+                    for csi in 0u64..src.curves.len() {
+                        if src.curves[csi].id == did {
+                            let nid = st.alloc_id()?
+                            let c = src.curves[csi].clone()
+                            c.id = nid
+                            let names = lc_st_curve_names(st.clone())
+                            c.name = lc_unique_name(names.view_of(), c.name.clone())
+                            st.curves.push(c)
+                            new_did = nid
+                            found_data = true
+                            break
+                        }
+                    }
+                } else if so.kind == BA_OBJ_POINTCLOUD {
+                    for psi in 0u64..src.pointclouds.len() {
+                        if src.pointclouds[psi].id == did {
+                            let nid = st.alloc_id()?
+                            let p = src.pointclouds[psi].clone()
+                            p.id = nid
+                            let names = lc_st_pc_names(st.clone())
+                            p.name = lc_unique_name(names.view_of(), p.name.clone())
+                            st.pointclouds.push(p)
+                            new_did = nid
+                            found_data = true
+                            break
+                        }
+                    }
+                } else if so.kind == BA_OBJ_CAMERA {
+                    for csi in 0u64..src.cameras.len() {
+                        if src.cameras[csi].id == did {
+                            let nid = st.alloc_id()?
+                            let c = src.cameras[csi].clone()
+                            c.id = nid
+                            let names = lc_st_cam_names(st.clone())
+                            c.name = lc_unique_name(names.view_of(), c.name.clone())
+                            st.cameras.push(c)
+                            new_did = nid
+                            found_data = true
+                            break
+                        }
+                    }
+                } else if so.kind == BA_OBJ_LIGHT {
+                    for lsi in 0u64..src.lights.len() {
+                        if src.lights[lsi].id == did {
+                            let nid = st.alloc_id()?
+                            let l = src.lights[lsi].clone()
+                            l.id = nid
+                            let names = lc_st_light_names(st.clone())
+                            l.name = lc_unique_name(names.view_of(), l.name.clone())
+                            st.lights.push(l)
+                            new_did = nid
+                            found_data = true
+                            break
+                        }
+                    }
+                }
+                let _ = found_data
+                o.data_id = .Some(new_did)
+            },
+            .None => {},
+        }
+        // Constraints targeting linked objects follow the copied group.
+        for ci in 0u64..o.constraints.len() {
+            let tid = o.constraints[ci].target
+            match lc_remap_lookup(obj_map.clone(), tid) {
+                .Some(nt) => o.constraints[ci].target = nt,
                 .None => {},
             }
         }
+        o.collections = Vec.new<u32>()
+        if st.collections.len() > 0u64 { o.collections.push(st.collections[0u64].id) }
+        lc_remap_add(mut obj_map, src_oid, oid)
+        out_ids.push(oid)
+        st.objects.push(o)
     }
-    let out = std.bytes.Bytes.with_capacity(ordered.len() * 4u64)
-    for i in 0u64..ordered.len() {
-        for oi in 0u64..doc.objects.len() {
-            if doc.objects[oi].name == ordered[i] {
-                out.push_u32_le(lc_u32(doc.objects[oi].id))
-                break
-            }
-        }
-    }
+    st.edited = true
+    let out = std.bytes.Bytes.with_capacity(out_ids.len() * 4u64)
+    for i in 0u64..out_ids.len() { out.push_u32_le(out_ids[i]) }
     std.bytes.Bytes.into_vec(move out)
 }
-
 
 priv fn lc_ensure_doc_render_defaults(mut ce: ba_commands.dom.NativeEngine) {
     let changed = false

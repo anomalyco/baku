@@ -26,6 +26,7 @@ pub struct Restored {
     pub removed: Vec<str>,
     pub kept_new: Vec<str>,
     pub changed_outside: Vec<str>,
+    pub not_restored: Vec<(str, str, Vec<str>)>,
 }
 
 @derive(Eq)
@@ -924,6 +925,7 @@ priv fn fr_restore_to(mut j: FileJournal, store: str, point: u64, force: bool, r
         removed: Vec.new<str>(),
         kept_new: Vec.new<str>(),
         changed_outside: Vec.new<str>(),
+        not_restored: Vec.new<(str, str, Vec<str>)>(),
     }
     let steps = Vec.new<Step>()
     let plan_dirs = Vec.new<str>()
@@ -1191,29 +1193,11 @@ priv fn fr_restore_to(mut j: FileJournal, store: str, point: u64, force: bool, r
         }
         di = di + 1u64
     }
-    if failures.len() > 0u64 {
-        let details = fr_restored_to_json(report.clone())
-        let nlist = ba_commands.jv.arr()
-        let fi: u64 = 0u64
-        while fi < failures.len() {
-            let fl = failures[fi].clone()
-            let row = ba_commands.jv.obj()
-            ba_commands.jv.set(mut row, "path", ba_commands.jv.str_v(fl.path.clone()))
-            ba_commands.jv.set(mut row, "reason", ba_commands.jv.str_v(fl.reason.clone()))
-            if fl.copies.len() > 0u64 {
-                ba_commands.jv.set(mut row, "kept", ba_commands.jv.str_v(fl.copies[0].clone()))
-                if fl.copies.len() > 1u64 {
-                    ba_commands.jv.set(mut row, "copies", ba_commands.jv.str_list_v(fl.copies.view_of()))
-                }
-            }
-            ba_commands.jv.push(mut nlist, row)
-            fi = fi + 1u64
-        }
-        ba_commands.jv.set(mut details, "not_restored", nlist)
-        let first = failures[0].clone()
-        let msg: str = "Could not restore '${first.path}': ${first.reason}"
-        let hint: str = "Free space and make the files writable, then restore again."
-        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint).with_details(details))
+    let fi: u64 = 0u64
+    while fi < failures.len() {
+        let fl = failures[fi].clone()
+        report.not_restored.push((fl.path.clone(), fl.reason.clone(), fl.copies.clone()))
+        fi = fi + 1u64
     }
     .Ok(report)
 }
@@ -1715,6 +1699,23 @@ priv fn fr_restored_to_json(r: Restored) -> std.json.Value {
     if r.changed_outside.len() > 0u64 {
         ba_commands.jv.set(mut o, "changed_outside", ba_commands.jv.str_list_v(r.changed_outside.view_of()))
     }
+    if r.not_restored.len() > 0u64 {
+        let nlist = ba_commands.jv.arr()
+        for i in 0..r.not_restored.len() {
+            let entry = r.not_restored[i].clone()
+            let row = ba_commands.jv.obj()
+            ba_commands.jv.set(mut row, "path", ba_commands.jv.str_v(entry.0.clone()))
+            ba_commands.jv.set(mut row, "reason", ba_commands.jv.str_v(entry.1.clone()))
+            if entry.2.len() > 0u64 {
+                ba_commands.jv.set(mut row, "kept", ba_commands.jv.str_v(entry.2[0].clone()))
+                if entry.2.len() > 1u64 {
+                    ba_commands.jv.set(mut row, "copies", ba_commands.jv.str_list_v(entry.2.view_of()))
+                }
+            }
+            ba_commands.jv.push(mut nlist, row)
+        }
+        ba_commands.jv.set(mut o, "not_restored", nlist)
+    }
     o
 }
 
@@ -1839,7 +1840,7 @@ pub fn Restored.to_json(r: Restored) -> std.json.Value {
 }
 
 pub fn Restored.is_empty(r: Restored) -> bool {
-    r.restored.is_empty() && r.removed.is_empty() && r.kept_new.is_empty() && r.changed_outside.is_empty()
+    r.restored.is_empty() && r.removed.is_empty() && r.kept_new.is_empty() && r.changed_outside.is_empty() && r.not_restored.is_empty()
 }
 
 pub fn Restored.changed_paths(r: Restored) -> Vec<str> {

@@ -578,7 +578,7 @@ pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value)
         .Ok(p) => p,
         .Err(e) => return .Err(ba_commands.jv.err_val_hint("Could not resolve output directory '$directory_raw': $e", "Pass an output directory path.")),
     }
-    let root_opt = ctx.state.runtime_fs.clone()
+    let root_opt: Option<str> = .None
     let directory = match root_opt {
         .Some(root) => ba_commands.path.confine_to_root(root, abs_dir)?,
         .None => abs_dir,

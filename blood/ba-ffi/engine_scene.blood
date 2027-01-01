@@ -509,8 +509,8 @@ pub fn impl_ba_scene_get_frame(scene: u64, out_frame: u64) needs { std.Unsafe, F
 
 /// Set the inclusive frame range of a scene.
 pub fn impl_ba_scene_set_frame_range(scene: u64, start: i32, a_end: i32) needs { FfiOs } fails { FfiError } {
-    if start < 0i32 || a_end < start {
-        fail err_invalid("the frame range is $start to $a_end | fix: pass a first frame of 0 or more, then a last frame at or after it")
+    if start < 0i32 || a_end < start || a_end > 1048574i32 {
+        fail err_invalid("the frame range is $start to $a_end | fix: pass a first frame of 0 or more, then a last frame at or after it and at most 1048574")
     }
     let (s_idx, s_bid, st) = scene_take(scene)?
     st.frame_start = start
@@ -521,10 +521,13 @@ pub fn impl_ba_scene_set_frame_range(scene: u64, start: i32, a_end: i32) needs {
 
 /// Set the integer frames-per-second and its base of a scene.
 pub fn impl_ba_scene_set_fps(scene: u64, fps: u32, fps_base: f32) needs { FfiOs } fails { FfiError } {
-    if fps == 0u32 {
-        fail err_invalid("the frame rate is 0 | fix: pass 1 or more frames per second, such as 24")
+    if fps == 0u32 || fps > 32767u32 {
+        fail err_invalid("the frame rate is $fps | fix: pass 1 or more frames per second up to 32767, such as 24")
     }
     check_above_zero("fps_base", fps_base)?
+    if fps_base < 1e-5f32 || fps_base > 1e6f32 {
+        fail err_invalid("fps_base is $fps_base | fix: pass a base between 1e-5 and 1e6")
+    }
     let (s_idx, s_bid, st) = scene_take(scene)?
     let res = try engine_scene_apply_fps(mut st, fps, fps_base)
     scene_put(s_idx, s_bid, move st)

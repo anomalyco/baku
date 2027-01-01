@@ -533,7 +533,238 @@ priv fn walk_back(state: ba_commands.state.SessionState, steps: i64) -> Result<s
     .Ok(cursor)
 }
 
-priv fn save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn snake_lower(s: str) -> str {
+    let out: str = ""
+    let prev_sep: bool = true
+    let n = s.len
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if !prev_sep && out.len > 0u64 {
+                std.text.push_byte(mut out, 95u8)
+            }
+            std.text.push_byte(mut out, b + 32u8)
+            prev_sep = false
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            std.text.push_byte(mut out, b)
+            prev_sep = false
+        } else {
+            if !prev_sep && out.len > 0u64 {
+                std.text.push_byte(mut out, 95u8)
+            }
+            prev_sep = true
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn canon_socket_name(s: str) -> str {
+    let k = snake_lower(s)
+    if k == "coat_weight" { return "coat" }
+    if k == "transmission_weight" { return "transmission" }
+    k
+}
+
+priv fn canon_shader_node(node: ba_commands.dom.ShaderNode) -> ba_commands.dom.ShaderNode {
+    let out = node.clone()
+    if out.label.len == 0u64 {
+        out.label = out.name.clone()
+    }
+    let ii: u64 = 0u64
+    while ii < out.inputs.len() {
+        let sock = out.inputs[ii].clone()
+        let nm = canon_socket_name(sock.name.clone())
+        let ident = canon_socket_name(sock.identifier.clone())
+        sock.name = nm
+        sock.identifier = ident
+        out.inputs[ii] = sock
+        ii = ii + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < out.outputs.len() {
+        let sock = out.outputs[oi].clone()
+        let nm = canon_socket_name(sock.name.clone())
+        let ident = canon_socket_name(sock.identifier.clone())
+        sock.name = nm
+        sock.identifier = ident
+        out.outputs[oi] = sock
+        oi = oi + 1u64
+    }
+    out
+}
+
+priv fn canon_node_tree(tree: ba_commands.dom.NodeTreeData) -> ba_commands.dom.NodeTreeData {
+    let out = tree.clone()
+    let ni: u64 = 0u64
+    while ni < out.nodes.len() {
+        let cn = canon_shader_node(out.nodes[ni].clone())
+        out.nodes[ni] = cn
+        ni = ni + 1u64
+    }
+    let li: u64 = 0u64
+    while li < out.links.len() {
+        let lk = out.links[li].clone()
+        let ss = canon_socket_name(lk.src_socket.clone())
+        let ds = canon_socket_name(lk.dst_socket.clone())
+        lk.src_socket = ss
+        lk.dst_socket = ds
+        out.links[li] = lk
+        li = li + 1u64
+    }
+    out
+}
+
+priv fn canonical_node_trees_engine(e: ba_commands.dom.NativeEngine) -> ba_commands.dom.NativeEngine {
+    let out = e.clone()
+    let mi: u64 = 0u64
+    while mi < out.doc.materials.len() {
+        let nt = canon_node_tree(out.doc.materials[mi].node_tree.clone())
+        out.doc.materials[mi].node_tree = nt
+        mi = mi + 1u64
+    }
+    let gi: u64 = 0u64
+    while gi < out.doc.node_groups.len() {
+        let nt = canon_node_tree(out.doc.node_groups[gi].clone())
+        out.doc.node_groups[gi] = nt
+        gi = gi + 1u64
+    }
+    out
+}
+
+priv fn canonical_ids_engine(e: ba_commands.dom.NativeEngine) -> ba_commands.dom.NativeEngine {
+    let out = canonical_node_trees_engine(e)
+    let i0: u64 = 0u64
+    while i0 < out.doc.scenes.len() {
+        out.doc.scenes[i0].id = 0u64
+        i0 = i0 + 1u64
+    }
+    let i1: u64 = 0u64
+    while i1 < out.doc.objects.len() {
+        out.doc.objects[i1].id = 0u64
+        out.doc.objects[i1].data_id = 0u64
+        i1 = i1 + 1u64
+    }
+    let i2: u64 = 0u64
+    while i2 < out.doc.meshes.len() {
+        out.doc.meshes[i2].id = 0u64
+        i2 = i2 + 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < out.doc.materials.len() {
+        out.doc.materials[mi].id = 0u64
+        out.doc.materials[mi].node_tree.id = 0u64
+        mi = mi + 1u64
+    }
+    let gi: u64 = 0u64
+    while gi < out.doc.node_groups.len() {
+        out.doc.node_groups[gi].id = 0u64
+        gi = gi + 1u64
+    }
+    let i3: u64 = 0u64
+    while i3 < out.doc.cameras.len() {
+        out.doc.cameras[i3].id = 0u64
+        i3 = i3 + 1u64
+    }
+    let i4: u64 = 0u64
+    while i4 < out.doc.lights.len() {
+        out.doc.lights[i4].id = 0u64
+        i4 = i4 + 1u64
+    }
+    let i5: u64 = 0u64
+    while i5 < out.doc.worlds.len() {
+        out.doc.worlds[i5].id = 0u64
+        i5 = i5 + 1u64
+    }
+    let i6: u64 = 0u64
+    while i6 < out.doc.armatures.len() {
+        out.doc.armatures[i6].id = 0u64
+        i6 = i6 + 1u64
+    }
+    let i7: u64 = 0u64
+    while i7 < out.doc.actions.len() {
+        out.doc.actions[i7].id = 0u64
+        i7 = i7 + 1u64
+    }
+    let i8: u64 = 0u64
+    while i8 < out.doc.collections.len() {
+        out.doc.collections[i8].id = 0u64
+        i8 = i8 + 1u64
+    }
+    let i9: u64 = 0u64
+    while i9 < out.doc.images.len() {
+        out.doc.images[i9].id = 0u64
+        i9 = i9 + 1u64
+    }
+    let i10: u64 = 0u64
+    while i10 < out.doc.texts.len() {
+        out.doc.texts[i10].id = 0u64
+        i10 = i10 + 1u64
+    }
+    let i11: u64 = 0u64
+    while i11 < out.doc.volumes.len() {
+        out.doc.volumes[i11].id = 0u64
+        i11 = i11 + 1u64
+    }
+    let i12: u64 = 0u64
+    while i12 < out.doc.pointclouds.len() {
+        out.doc.pointclouds[i12].id = 0u64
+        i12 = i12 + 1u64
+    }
+    let i13: u64 = 0u64
+    while i13 < out.doc.curves.len() {
+        out.doc.curves[i13].id = 0u64
+        i13 = i13 + 1u64
+    }
+    let i14: u64 = 0u64
+    while i14 < out.doc.libraries.len() {
+        out.doc.libraries[i14].id = 0u64
+        i14 = i14 + 1u64
+    }
+    out
+}
+
+priv fn encode_snapshot_bytes(e: ba_commands.dom.NativeEngine) -> Result<Vec<u8>, str> needs { ba_commands.svc.core.BlendSvc } {
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend(e, false) {
+            .Ok(bytes) => return .Ok(bytes),
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    .Ok(e.exact_save())
+}
+
+priv fn digest_scene_bytes(bytes: [u8]) -> Result<ba_commands.blend_digest.IdDigest, str> needs { ba_commands.svc.core.BlendSvc } {
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() && !ba_commands.dom.is_memdoc_bytes(bytes) {
+        let opened = match ba_commands.svc.core.BlendSvc.open_engine_blend(bytes, "", false) {
+            .Ok(e) => e,
+            .Err(msg) => return .Err(msg),
+        }
+        let canonical = canonical_ids_engine(opened)
+        return .Ok(ba_commands.blend_digest.digest_engine_ids(canonical))
+    }
+    ba_commands.blend_digest.digest_blend_ids(bytes)
+}
+
+priv fn write_snapshot_blob(path: str, bytes: [u8], scratch_dir: str) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let hint = "Snapshots are written to ${scratch_dir}. Check free space and permissions there (the runtime folder's scratch dir; set BAKU_RUNTIME_DIR to move it)."
+    match ba_commands.path.ensure_parent(path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e.with_hint(hint)),
+    }
+    match ba_commands.path.write_atomic(path, bytes, "blend") {
+        .Ok(_) => (),
+        .Err(e) => {
+            let reason = ba_commands.jv.io_kind_str(e.kind)
+            let err = ba_commands.core.support.shim(ba_commands.dom.ShimError.io("cannot write '${path}': ${reason}"))
+            return .Err(err.with_hint(hint))
+        }
+    }
+    .Ok(bytes.len)
+}
+
+priv fn save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.core.BlendSvc } {
     let requested_opt = trimmed_name(params)?
     let name_was_string = match ba_commands.jv.str_at(params, "name") {
         .Some(_) => true,
@@ -603,13 +834,31 @@ priv fn save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) 
     }
     let started_ns = std.sys.Clock.now()
     require_digestible(ctx.engine)?
-    let id_digest = ba_commands.blend_digest.digest_engine_ids(ctx.engine)
-    let objects = object_count(id_digest)
-    let bytes: u64 = match ctx.engine.file_save_exact(path) {
-        .Ok(n) => n,
-        .Err(e) => return .Err(ba_commands.core.support.shim(e).with_hint(
-            "Snapshots are written to ${ctx.state.scratch_dir}. Check free space and permissions there (the runtime folder's scratch dir; set BAKU_RUNTIME_DIR to move it).",
+    let encoded = match encode_snapshot_bytes(canonical_node_trees_engine(ctx.engine.clone())) {
+        .Ok(b) => b,
+        .Err(message) => return .Err(ba_commands.jv.err_state_hint(
+            message,
+            "Verify the scene is a valid stock .blend document and retry.",
         )),
+    }
+    let id_digest = {
+        let ebv = encoded.view_of()
+        match digest_scene_bytes(ebv) {
+            .Ok(d) => d,
+            .Err(message) => return .Err(ba_commands.jv.err_blender_hint(
+                "Could not digest the scene for snapshot '${name}': ${message}",
+                "The snapshot .blend could not be parsed back; save a fresh checkpoint.",
+            )),
+        }
+    }
+    let objects = object_count(id_digest)
+    let bytes: u64 = {
+        let ebv = encoded.view_of()
+        let scratch_dir = ctx.state.scratch_dir.clone()
+        match write_snapshot_blob(path.clone(), ebv, scratch_dir) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
     }
     let receipts_path = receipts_path_for(path)?
     let receipts_bytes = ba_commands.render_inputs.library_receipts_encode(ctx.state.inputs)
@@ -681,7 +930,7 @@ priv fn save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) 
     .Ok(out)
 }
 
-priv fn restore_to(mut ctx: ba_commands.state.CommandContext, name: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc } {
+priv fn restore_to(mut ctx: ba_commands.state.CommandContext, name: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc, ba_commands.svc.core.BlendSvc } {
     let meta_opt = ctx.state.snapshots.get_view(name)
     let (path, file_seq, access, loaded_opt) = match meta_opt {
         .Some(meta) => (
@@ -736,7 +985,7 @@ priv fn restore_to(mut ctx: ba_commands.state.CommandContext, name: str) -> Resu
         .None => (),
     }
     let started_ns = std.sys.Clock.now()
-    let objects_i32 = match ctx.engine.file_open_exact(path) {
+    let objects_i32 = match ba_commands.core.session.open_engine_file(mut ctx.engine, path.clone()) {
         .Ok(n) => n,
         .Err(e) => return .Err(ba_commands.core.support.shim(e).with_hint(
             "The snapshot .blend may be corrupt; save a fresh checkpoint.",
@@ -820,7 +1069,7 @@ priv fn steps_error() -> ba_protocol.CommandError {
     )
 }
 
-priv fn restore(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc } {
+priv fn restore(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc, ba_commands.svc.core.BlendSvc } {
     let name_opt = trimmed_name(params)?
     let steps_opt: Option<i64> = if !ba_commands.jv.has_non_null(params, "steps") {
         .None
@@ -935,7 +1184,7 @@ priv fn snapshot_row(state: ba_commands.state.SessionState, meta: view ba_comman
     out
 }
 
-pub fn diff(ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+pub fn diff(ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.core.BlendSvc } {
     let name_opt = trimmed_name(params)?
     let name: str = match name_opt {
         .Some(n) => n,
@@ -952,7 +1201,20 @@ pub fn diff(ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Re
         .None => return .Err(snapshot_not_found(ctx.state, name)),
     }
     require_digestible(ctx.engine)?
-    let after = ba_commands.blend_digest.digest_engine_ids(ctx.engine)
+    let canonical = canonical_node_trees_engine(ctx.engine.clone())
+    let after = match encode_snapshot_bytes(canonical) {
+        .Ok(encoded) => {
+            let ebv = encoded.view_of()
+            match digest_scene_bytes(ebv) {
+                .Ok(d) => d,
+                .Err(message) => return .Err(ba_commands.jv.err_internal("Could not digest the live scene: ${message}")),
+            }
+        }
+        .Err(message) => return .Err(ba_commands.jv.err_state_hint(
+            message,
+            "Verify the scene is a valid stock .blend document and retry.",
+        )),
+    }
     let (added_keys, removed_keys, changed_keys) = snapshot_id_diff(meta.id_digest, after)
     let empty_digest = ba_commands.blend_digest.IdDigest.new()
     let (all_meta_keys, _r2, _c2) = snapshot_id_diff(empty_digest, meta.id_digest)
@@ -1028,15 +1290,15 @@ pub fn diff(ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Re
     .Ok(out)
 }
 
-pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock } {
+pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.core.BlendSvc } {
     save(mut ctx, params)
 }
 
-pub fn handle_restore(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc } {
+pub fn handle_restore(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc, ba_commands.svc.core.BlendSvc } {
     restore(mut ctx, params)
 }
 
-pub fn handle_diff(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+pub fn handle_diff(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.core.BlendSvc } {
     diff(ctx, params)
 }
 

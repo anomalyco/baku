@@ -533,6 +533,104 @@ pub fn target_text_for_var(var: ba_commands.dom.DriverVar) -> str {
     "targets ${shown}, which does not resolve"
 }
 
+priv fn driver_var_name_valid(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    if !(first == 95u8 || (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first >= 128u8) {
+        return false
+    }
+    for i in 1..n {
+        let b = name.byte(i)
+        let ok = b == 95u8 || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8
+        if !ok {
+            return false
+        }
+    }
+    match name {
+        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
+        | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
+        | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
+        | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" => false,
+        _ => true
+    }
+}
+
+priv fn driver_id_exists(e: ba_commands.dom.NativeEngine, code: str, id: u64) -> bool {
+    let up = ba_commands.jv.upper(code)
+    if up == "OB" || up == "OBJECT" {
+        for i in 0..e.doc.objects.len() { if e.doc.objects[i].id == id { return true } }
+        return false
+    }
+    if up == "ME" || up == "MESH" {
+        for i in 0..e.doc.meshes.len() { if e.doc.meshes[i].id == id { return true } }
+        return false
+    }
+    if up == "MA" || up == "MATERIAL" {
+        for i in 0..e.doc.materials.len() { if e.doc.materials[i].id == id { return true } }
+        return false
+    }
+    if up == "CA" || up == "CAMERA" {
+        for i in 0..e.doc.cameras.len() { if e.doc.cameras[i].id == id { return true } }
+        return false
+    }
+    if up == "LA" || up == "LIGHT" {
+        for i in 0..e.doc.lights.len() { if e.doc.lights[i].id == id { return true } }
+        return false
+    }
+    if up == "WO" || up == "WORLD" {
+        for i in 0..e.doc.worlds.len() { if e.doc.worlds[i].id == id { return true } }
+        return false
+    }
+    if up == "SC" || up == "SCENE" {
+        for i in 0..e.doc.scenes.len() { if e.doc.scenes[i].id == id { return true } }
+        return false
+    }
+    if up == "AR" || up == "ARMATURE" {
+        for i in 0..e.doc.armatures.len() { if e.doc.armatures[i].id == id { return true } }
+        return false
+    }
+    if up == "AC" || up == "ACTION" {
+        for i in 0..e.doc.actions.len() { if e.doc.actions[i].id == id { return true } }
+        return false
+    }
+    if up == "GR" || up == "COLLECTION" {
+        for i in 0..e.doc.collections.len() { if e.doc.collections[i].id == id { return true } }
+        return false
+    }
+    if up == "IM" || up == "IMAGE" {
+        for i in 0..e.doc.images.len() { if e.doc.images[i].id == id { return true } }
+        return false
+    }
+    if up == "TX" || up == "TEXT" {
+        for i in 0..e.doc.texts.len() { if e.doc.texts[i].id == id { return true } }
+        return false
+    }
+    if up == "VO" || up == "VS" || up == "VOLUME" {
+        for i in 0..e.doc.volumes.len() { if e.doc.volumes[i].id == id { return true } }
+        return false
+    }
+    if up == "PT" || up == "POINTCLOUD" {
+        for i in 0..e.doc.pointclouds.len() { if e.doc.pointclouds[i].id == id { return true } }
+        return false
+    }
+    if up == "CU" || up == "CV" || up == "CURVE" || up == "CURVES" {
+        for i in 0..e.doc.curves.len() { if e.doc.curves[i].id == id { return true } }
+        return false
+    }
+    if up == "NT" || up == "NODEGROUP" || up == "NODETREE" {
+        for i in 0..e.doc.node_groups.len() { if e.doc.node_groups[i].id == id { return true } }
+        return false
+    }
+    if up == "LI" || up == "LIBRARY" {
+        for i in 0..e.doc.libraries.len() { if e.doc.libraries[i].id == id { return true } }
+        return false
+    }
+    false
+}
+
 pub fn push_invalid_drivers(
     e: ba_commands.dom.NativeEngine,
     mut issues: Vec<std.json.Value>,
@@ -541,34 +639,61 @@ pub fn push_invalid_drivers(
         let d = e.doc.drivers[di]
         let reason: Option<str> = .None
         let fault_var: Option<u64> = .None
+        let fault_target: Option<u64> = .None
         let expression_reason = false
 
-        if !d.expression.is_empty() {
-            let simple = ba_commands.dom.driver_expression_is_simple(d.expression)
-            let simple_self = ba_commands.dom.driver_expression_is_simple_with_self(d.expression)
-            if !simple && !simple_self {
+        if d.data_path.is_empty() {
+            reason = .Some("invalid_data_path")
+        } else if d.array_index < -1i32 {
+            reason = .Some("invalid_array_index")
+        }
+        if reason is .None {
+            let ty = ba_commands.jv.upper(d.driver_type)
+            let scripted = !(ty == "AVERAGE" || ty == "SUM" || ty == "MIN" || ty == "MAX" || ty == "0" || ty == "2")
+            let simple = if d.use_self {
+                ba_commands.dom.driver_expression_is_simple_with_self(d.expression)
+            } else {
+                ba_commands.dom.driver_expression_is_simple(d.expression)
+            }
+            if scripted && !simple {
                 reason = .Some("python_blocked")
                 expression_reason = true
-            }
-        }
-        if reason is .None && !d.is_valid {
-            if d.data_path.is_empty() {
-                reason = .Some("invalid_data_path")
-            } else if d.array_index < -1i32 {
-                reason = .Some("invalid_array_index")
-            } else {
-                reason = .Some("invalid_data_path")
             }
         }
         if reason is .None {
             for vi in 0..d.variables.len() {
                 let var = d.variables[vi]
-                if var.target_kind == "OBJECT"
-                    && !var.target_id.is_empty()
-                    && !object_exists(e, var.target_id)
-                {
+                if !driver_var_name_valid(var.name) {
+                    reason = .Some("invalid_variable")
+                    fault_var = .Some(vi)
+                    break
+                }
+                let vt = ba_commands.jv.upper(var.var_type)
+                let target_ok: bool = if vt == "CONTEXT_PROP" {
+                    !var.data_path.is_empty()
+                } else if var.target_id.is_empty() {
+                    false
+                } else {
+                    match ba_commands.jv.parse_u64_opt(var.target_id) {
+                        .Some(id) => {
+                            if driver_id_exists(e, var.target_kind, id) {
+                                if vt == "SINGLE_PROP" {
+                                    !var.data_path.is_empty()
+                                } else {
+                                    let tk = ba_commands.jv.upper(var.target_kind)
+                                    tk == "OB" || tk == "OBJECT"
+                                }
+                            } else {
+                                false
+                            }
+                        },
+                        .None => false
+                    }
+                }
+                if !target_ok {
                     reason = .Some("invalid_target")
                     fault_var = .Some(vi)
+                    fault_target = .Some(0u64)
                     break
                 }
             }
@@ -597,7 +722,7 @@ pub fn push_invalid_drivers(
                 } else {
                     named = " (variable '${var.name}')"
                 }
-            }
+            },
             .None => {}
         }
         let expr_text: str = ""
@@ -616,7 +741,13 @@ pub fn push_invalid_drivers(
         match fault_var {
             .Some(vi) => {
                 rna_path = "${rna_path}.driver.variables[${vi}]"
-            }
+                match fault_target {
+                    .Some(ti) => {
+                        rna_path = "${rna_path}.targets[${ti}]"
+                    },
+                    .None => {}
+                }
+            },
             .None => {
                 if reason_text != "invalid_data_path" && reason_text != "invalid_array_index" {
                     rna_path = "${rna_path}.driver"
@@ -642,7 +773,6 @@ pub fn push_invalid_drivers(
         issues.push(move issue)
     }
 }
-
 // ---------------------------------------------------------------------------
 // Health: dependency cycles
 // ---------------------------------------------------------------------------
@@ -2839,6 +2969,7 @@ pub fn object_hide_shadow(e: ba_commands.dom.NativeEngine, name: str) -> bool {
 pub fn light_entry(
     mut reader: Reader,
     e: ba_commands.dom.NativeEngine,
+    enabled: Enabled,
     blockers: Vec<(str, u64)>,
     subject: str,
     light: str,
@@ -2852,9 +2983,8 @@ pub fn light_entry(
         reasons.push("light_linking")
     }
 
-    let sidx = reader.get(e, Enabled.new(), subject)
-    let _sidx2 = reader.get(e, Enabled.new(), subject)
-    let lidx = reader.get(e, Enabled.new(), light)
+    let sidx = reader.get(e, enabled, subject)
+    let lidx = reader.get(e, enabled, light)
     let se = reader.evals[sidx]
     let le = reader.evals[lidx]
 
@@ -3374,7 +3504,7 @@ pub fn evaluate(
                 support_entry(mut reader2, e, enabled, t.subject, support, tolerance)
             }
             .Light { light } => {
-                light_entry(mut reader2, e, blockers, t.subject, light)
+                light_entry(mut reader2, e, enabled, blockers, t.subject, light)
             }
         }
         raise(entry, mut issues)

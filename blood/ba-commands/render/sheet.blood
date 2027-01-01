@@ -77,24 +77,6 @@ pub fn handle_contact_sheet(
     if has_images {
         return contact_sheet_from_images(mut ctx, params, started)
     }
-    let explicit_farm = ba_commands.jv.flag(params, "farm", false)?
-    let worker_opt = ba_commands.jv.text_opt(params, "worker")?
-    let explicit_remote = match worker_opt {
-        .Some(w) => !ba_commands.farm_abi.is_home(w),
-        .None => false,
-    }
-    if explicit_farm || explicit_remote {
-        if !ba_commands.svc.host.FarmSvc.enabled() || ctx.state.farm_runtime_root.is_none() {
-            return .Err(ba_commands.jv.err_state_hint(
-                "Farm rendering was explicitly requested for render.contact_sheet, but no farm broker is available (refusing local fallback).",
-                "Start the farm broker or omit worker/farm to render locally.",
-            ))
-        }
-        return .Err(ba_commands.jv.err_state_hint(
-            "Remote farm tile rendering for render.contact_sheet is not supported without a multi-view farm recipe (refusing local fallback).",
-            "Render frames remotely via render.sequence and assemble them with render.contact_sheet images, or omit worker/farm to render locally.",
-        ))
-    }
     let checkpoint = ctx.engine.checkpoint()
     let result = handle_scene_sheet(mut ctx, params, started)
     ctx.engine.restore(checkpoint)
@@ -2667,7 +2649,104 @@ priv fn scene_sheet_go(
     let cache_hits: u64 = 0u64
     let cache_misses: u64 = 0u64
     let warmup_render_ms: Option<f64> = .None
-    let index: u64 = 0u64
+    let farm_worker: Option<str> = ba_commands.jv.text_opt(p, "worker")?
+    let farm_home_worker: bool = match farm_worker.clone() {
+        .Some(w) => ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
+    let farm_explicit_farm: bool = ba_commands.jv.flag(p, "farm", false)?
+    let farm_cloud_only: bool = ba_commands.jv.flag(p, "cloud_only", false)? || ba_commands.jv.bool_or(p, "_cloud_only", false)
+    let farm_explicit_remote: bool = match farm_worker.clone() {
+        .Some(w) => !ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
+    let farm_explicit: bool = !farm_home_worker && (farm_explicit_farm || farm_explicit_remote || farm_cloud_only)
+    let any_cameras: bool = false
+    let cami: u64 = 0u64
+    while cami < cameras.len() {
+        match cameras.get_cloned(cami) {
+            .Some(_) => any_cameras = true,
+            .None => (),
+        }
+        cami += 1u64
+    }
+    let big_enough: bool = tw.to_u64() * th.to_u64() >= 16384u64
+    let farm_auto: bool = !farm_home_worker
+        && ba_commands.svc.host.FarmSvc.enabled()
+        && ctx.config.farm
+        && mode == "scene"
+        && engine_name == "CYCLES"
+        && !warmup_enabled
+        && !has_views
+        && !any_cameras
+        && !isolation_active
+        && !cache_enabled
+        && big_enough
+    let farm_done: bool = false
+    if farm_explicit || farm_auto {
+        let asset_root: Option<str> = ba_commands.jv.text_opt(p, "asset_root")?
+        let no_wait: bool = ba_commands.jv.flag(p, "no_wait", false)?
+        let dev_s: str = ba_commands.jv.str_or(p, "device", "CPU")
+        let farm_dev: ba_farm.Device = ba_commands.farm_abi.device_from_backend(dev_s) ?? ba_farm.Device.Cpu
+        let samples_u: u32 = if samples_i32 > 0i32 { samples_i32.to_u32() } else { 1u32 }
+        let spec = ba_farm.RunSpec {
+            worker: farm_worker.clone(),
+            calibration: ba_farm.Calibration.Default,
+            session: ctx.state.session_id.clone(),
+            job: ctx.state.current_job_id.clone(),
+            recipe: ba_farm.Recipe {
+                product: ba_farm.Product.Tile,
+                device: farm_dev,
+                width: tw,
+                height: th,
+                percentage: 100u32,
+                samples: samples_u,
+            },
+            frames: frames.clone(),
+            chunk_size: if frames.len() > 0u64 { frames.len().to_u32() } else { 1u32 },
+            extensions: ba_farm.ExtSpec.empty(),
+        }
+        let farm_res = ba_commands.render.farm.run_farm_sheet(mut ctx, spec, asset_root, no_wait, farm_explicit)?
+        match farm_res {
+            .Some(images) => {
+                let wanted = frames.len()
+                let got = images.len()
+                let used = Vec.filled<bool>(got, false)
+                let fi2: u64 = 0u64
+                while fi2 < wanted {
+                    let want_frame = frames[fi2]
+                    let found = false
+                    let gi: u64 = 0u64
+                    while gi < got {
+                        if !used[gi] && images[gi].0 == want_frame {
+                            let png_bytes = images[gi].1.view_of()
+                            let img = match ba_commands.svc.media.ImagingSvc.decode_rgba8(png_bytes) {
+                                .Ok(v) => v,
+                                .Err(msg) => return .Err(ba_commands.jv.err_blender("Could not decode farm sheet tile: ${msg}")),
+                            }
+                            if img.width != tw || img.height != th {
+                                return .Err(ba_commands.jv.err_blender("Farm sheet tile dimensions do not match the requested tile size"))
+                            }
+                            rendered.push(img)
+                            metadata.push(.None)
+                            per_frame_times.push(0.0f64)
+                            used[gi] = true
+                            found = true
+                            break
+                        }
+                        gi += 1u64
+                    }
+                    if !found {
+                        return .Err(ba_commands.jv.err_state("Farm broker did not return a verified tile for frame ${want_frame}"))
+                    }
+                    fi2 += 1u64
+                }
+                farm_done = true
+            },
+            .None => (),
+        }
+    }
+    let index: u64 = if farm_done { frames.len() } else { 0u64 }
     while index < frames.len() {
         if ctx.is_cancelled() {
             return .Err(ba_commands.jv.err_cancelled("contact sheet cancelled"))

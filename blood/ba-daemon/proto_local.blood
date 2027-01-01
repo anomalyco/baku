@@ -231,7 +231,7 @@ priv fn pl_logical_list(root: str) -> Result<std.json.Value, str> needs { ba_sup
 }
 
 // --- RT_ENGINE_SNAPSHOT (62) helpers ---
-priv fn pl_snapshot_call(sub: u8, rest: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+priv fn pl_snapshot_call(sub: u8, rest: [u8]) -> Result<Vec<u8>, str> needs { ba_host.HostOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
     let p = Vec.with_capacity<u8>(1u64 + rest.len())
     p.push_byte(sub)
     p.push_bytes(rest)
@@ -245,7 +245,7 @@ priv fn pl_snapshot_call(sub: u8, rest: [u8]) -> Result<Vec<u8>, str> needs { st
     .Ok(move out)
 }
 
-priv fn pl_snapshot1(cfg_blob: [u8]) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+priv fn pl_snapshot1(cfg_blob: [u8]) -> Result<std.json.Value, str> needs { ba_host.HostOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
     let p = Vec.with_capacity<u8>(4u64 + cfg_blob.len())
     pl_push_lp(mut p, cfg_blob)
     match pl_snapshot_call(1u8, p) {
@@ -254,7 +254,7 @@ priv fn pl_snapshot1(cfg_blob: [u8]) -> Result<std.json.Value, str> needs { std.
     }
 }
 
-priv fn pl_snapshot2() -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+priv fn pl_snapshot2() -> Result<std.json.Value, str> needs { ba_host.HostOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
     let empty = Vec.new<u8>()
     match pl_snapshot_call(2u8, empty) {
         .Ok(raw) => pl_json_parse(raw),
@@ -262,7 +262,7 @@ priv fn pl_snapshot2() -> Result<std.json.Value, str> needs { std.sys.Env, std.s
     }
 }
 
-priv fn pl_snapshot3(cmd: str, params_bytes: [u8]) -> Result<(u8, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+priv fn pl_snapshot3(cmd: str, params_bytes: [u8]) -> Result<(u8, Vec<u8>), str> needs { ba_host.HostOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
     let cmd_b = std.bytes.of_str(cmd)
     let p = Vec.with_capacity<u8>(8u64 + cmd_b.len() + params_bytes.len())
     pl_push_lp(mut p, cmd_b)
@@ -279,7 +279,7 @@ priv fn pl_snapshot3(cmd: str, params_bytes: [u8]) -> Result<(u8, Vec<u8>), str>
     .Ok((tag, move rest))
 }
 
-priv fn pl_snapshot4(gpu_enabled: bool) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+priv fn pl_snapshot4(gpu_enabled: bool) -> Result<std.json.Value, str> needs { ba_host.HostOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
     let st = std.json.object()
     st.push("gpu", std.json.Value.Bool { value: gpu_enabled })
     let jb = pl_to_json_bytes(st.finish())

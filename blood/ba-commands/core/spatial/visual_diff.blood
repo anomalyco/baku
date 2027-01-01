@@ -137,9 +137,9 @@ pub fn validate(params: std.json.Value) -> Result<std.json.Value, ba_protocol.Co
                 }
                 i += 1u64;
             }
-            let _ = parse_params(params)?;
+            let _ = sd_parse_request(params)?;
             .Ok(params.clone())
-        }
+        },
         _ => .Err(ba_commands.jv.err_val("spatial.visual_diff parameters must be a JSON object")),
     }
 }
@@ -288,169 +288,1251 @@ pub fn parse_object(params: std.json.Value) -> Result<Params, ba_protocol.Comman
     })
 }
 
-pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    let req = parse_params(params)?;
-    let t0 = std.sys.Clock.now();
+pub struct SdRequest {
+    pub before: str
+    pub after: Option<str>
+    pub out: str
+    pub tolerance: f64
+    pub views: Option<Vec<str>>
+    pub mode: str
+    pub device: str
+    pub spp: u32
+    pub tile_w: u32
+    pub tile_h: u32
+    pub render: bool
+    pub preset: str
+}
 
-    let before_src = load_source(ctx, req.before, req)?;
-    let after_src = load_source(ctx, req.after, req)?;
+pub struct SdPanel {
+    pub label: str
+    pub kind: str
+    pub az: f64
+    pub el: f64
+    pub ortho: bool
+}
 
-    if before_src.len() == 0u64 || after_src.len() == 0u64 {
-        return .Err(ba_commands.jv.err_val("No frames to compare"));
+pub struct SdTri {
+    pub p0: ba_commands.math.Vec3
+    pub p1: ba_commands.math.Vec3
+    pub p2: ba_commands.math.Vec3
+    pub color: [u8; 3]
+}
+
+pub struct SdAddedRemoved {
+    pub name: str
+    pub vertices: u64
+    pub triangles: u64
+    pub area: f64
+    pub centroid: ba_commands.math.Vec3
+    pub bbox_min: ba_commands.math.Vec3
+    pub bbox_max: ba_commands.math.Vec3
+}
+
+pub struct SdMoved {
+    pub name: str
+    pub delta_pos: ba_commands.math.Vec3
+    pub delta_distance: f64
+    pub delta_rot_deg: f64
+    pub delta_rot_euler: [f64; 3]
+    pub delta_scale: [f64; 3]
+    pub before_centroid: ba_commands.math.Vec3
+    pub after_centroid: ba_commands.math.Vec3
+    pub bbox_min: ba_commands.math.Vec3
+    pub bbox_max: ba_commands.math.Vec3
+}
+
+pub struct SdDeformed {
+    pub name: str
+    pub change_kind: str
+    pub max_disp: f64
+    pub mean_disp: f64
+    pub max_expand: f64
+    pub max_shrink: f64
+    pub changed_area_pct: f64
+    pub changed_min: ba_commands.math.Vec3
+    pub changed_max: ba_commands.math.Vec3
+    pub max_disp_world: ba_commands.math.Vec3
+}
+
+pub struct SdAnalysis {
+    pub identical: bool
+    pub added: Vec<SdAddedRemoved>
+    pub removed: Vec<SdAddedRemoved>
+    pub moved: Vec<SdMoved>
+    pub deformed: Vec<SdDeformed>
+    pub unchanged_names: Vec<str>
+    pub max_global_disp: f64
+}
+
+priv fn sd_parse_views(params: std.json.Value) -> Result<Option<Vec<str>>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, "views") {
+        let out: Option<Vec<str>> = .None
+        return .Ok(out)
     }
-    if before_src.len() != after_src.len() {
-        return .Err(ba_commands.jv.err_val("Frame count mismatch: ${before_src.len()} vs ${after_src.len()}"));
+    let v = match ba_commands.jv.get(params, "views") {
+        .Some(x) => x,
+        .None => {
+            let out: Option<Vec<str>> = .None
+            return .Ok(out)
+        },
     }
-
-    let results: Vec<FrameResult> = Vec.new<FrameResult>();
-    let n = before_src.len();
-    let i: u64 = 0u64;
-    while i < n {
-        let label = before_src[i].name.clone();
-        let al_opt: Option<ba_commands.svc.types.AlignResult> = .None;
-        let fd: FrameDiff = if req.align {
-            let (shifted, al) = align_apply(before_src[i].plane, after_src[i].plane)?;
-            al_opt = .Some(al);
-            compute_diff(before_src[i].plane, shifted, req)?
-        } else {
-            compute_diff(before_src[i].plane, after_src[i].plane, req)?
-        };
-        results.push(FrameResult { label: label, diff: fd, align: al_opt });
-        i += 1u64;
+    let out = Vec.new<str>()
+    match v {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val("'views' array must not be empty"))
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Str { value } => {
+                        let t = std.text.trim(value)
+                        if t.len() == 0u64 {
+                            return .Err(ba_commands.jv.err_val("each entry in 'views' must be a non-empty string"))
+                        }
+                        out.push(t)
+                    },
+                    _ => return .Err(ba_commands.jv.err_val("each entry in 'views' must be a non-empty string")),
+                }
+                i = i + 1u64
+            }
+        },
+        .Str { value } => {
+            let trimmed = std.text.trim(value)
+            if trimmed.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val("'views' must be an array of view names"))
+            }
+            for part in std.text.split(trimmed, ",") {
+                let t = std.text.trim(part)
+                if t.len() > 0u64 {
+                    out.push(t)
+                }
+            }
+        },
+        _ => return .Err(ba_commands.jv.err_val("'views' must be an array of view names")),
     }
+    .Ok(.Some(out))
+}
 
-    let agg: Aggregate = aggregate(results);
-
-    let now_ns = std.sys.Clock.now();
-    let dt_ns = std.u64.saturating_sub(now_ns, t0);
-    let compute_ms = ba_commands.jv.ns_to_ms_round3(dt_ns);
-
-    let out_image: Option<str> = if req.has_out {
-        let composed = compose_panels(before_src[0].plane, after_src[0].plane, results[0].diff, req.mode, req.threshold);
-        let rgba8 = plane_to_rgba8(composed);
-        let png = match ba_commands.codec.img.encode_png_rgba8(rgba8) {
-            .Ok(b) => b,
-            .Err(e) => return .Err(ba_commands.jv.err_val(e)),
-        };
-        let out_path = match ba_commands.path.absolutize(req.out) {
-            .Ok(p) => p,
-            .Err(e) => return .Err(ba_commands.jv.err_val(e)),
-        };
-        write_journaled(mut ctx, out_path, png)?;
-        .Some(out_path)
-    } else {
+priv fn sd_parse_request(params: std.json.Value) -> Result<SdRequest, ba_protocol.CommandError> {
+    if params is .Null {
+        return .Err(ba_commands.jv.err_val("spatial.visual_diff requires 'before'"))
+    }
+    if !params.is_object() {
+        return .Err(ba_commands.jv.err_val("spatial.visual_diff parameters must be a JSON object"))
+    }
+    let before = match ba_commands.jv.text_opt(params, "before")? {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.jv.err_val("spatial.visual_diff requires non-empty 'before' path or snapshot name")),
+    };
+    let after: Option<str> = if !ba_commands.jv.has_non_null(params, "after") {
         .None
+    } else {
+        match ba_commands.jv.get(params, "after") {
+            .Some(.Null) => .None,
+            .Some(.Str { value }) => {
+                let t = std.text.trim(value)
+                if t.len() == 0u64 { .None } else { .Some(t) }
+            },
+            _ => return .Err(ba_commands.jv.err_val("'after' must be a string path or snapshot name")),
+        }
     };
-
-    let mut_check_dummy: u64 = 0u64;
-    let _ = mut_check_dummy
-
-    let per_frame: Vec<std.json.Value> = Vec.new<std.json.Value>();
-    let k: u64 = 0u64;
-    while k < results.len() {
-        per_frame.push(frame_result_json(results[k]));
-        k += 1u64;
+    let out_a = ba_commands.jv.text_opt(params, "out")?;
+    let out_b = ba_commands.jv.text_opt(params, "path")?;
+    let out: str = match out_a {
+        .Some(s) => s,
+        .None => match out_b {
+            .Some(s) => s,
+            .None => "visual_diff.png",
+        },
+    };
+    let tolerance: f64 = match ba_commands.jv.opt_f64(params, "tolerance")? {
+        .Some(x) => {
+            if !std.f64.is_finite(x) || x < 0.0 {
+                return .Err(ba_commands.jv.err_val("'tolerance' must be a finite non-negative number"))
+            }
+            x
+        },
+        .None => 0.0005,
+    };
+    let views = sd_parse_views(params)?;
+    match views {
+        .Some(list) => {
+            let _ = sd_expand_views(.Some(list.clone()))?
+        },
+        .None => {},
     }
-    let per_frame_val = ba_commands.jv.list_v(move per_frame);
-
-    let regions_val: std.json.Value = if results.len() == 1u64 {
-        regions_json(results[0].diff.regions)
-    } else {
-        ba_commands.jv.arr()
+    let mode_raw = match ba_commands.jv.text_opt(params, "mode")? {
+        .Some(s) => ba_commands.jv.lower(s),
+        .None => "overlay",
     };
-
-    let identical: bool = agg.metrics.changed_pixels == 0u64;
-
-    let mae_str = ba_commands.jv.fmt_f64(agg.metrics.mae);
-    let ssim_str = ba_commands.jv.fmt_f64(agg.metrics.ssim);
-    let pct_str = ba_commands.jv.fmt_f64(agg.metrics.changed_pct);
-    let summary: str = if agg.passed {
-        "Visual diff PASSED: ${results.len()} frame(s), mae ${mae_str}, ssim ${ssim_str}, changed ${pct_str}%."
-    } else {
-        "Visual diff FAILED: ${results.len()} frame(s), mae ${mae_str}, ssim ${ssim_str}, changed ${pct_str}%."
+    let mode: str = match mode_raw {
+        "overlay" => "overlay",
+        "heatmap" => "heatmap",
+        "both" => "both",
+        _ => return .Err(ba_commands.jv.err_val("Invalid mode '${mode_raw}': expected 'overlay', 'heatmap', or 'both'")),
     };
-
-    let resp = std.json.object();
-    resp.push("identical", ba_commands.jv.bool_v(identical));
-    resp.push("passed", ba_commands.jv.bool_v(agg.passed));
-    resp.push("frames", ba_commands.jv.u64_v(results.len()));
-    resp.push("mode", ba_commands.jv.str_v(req.mode));
-    resp.push("threshold", ba_commands.jv.u64_v(req.threshold));
-    resp.push("metrics", metrics_to_json(agg.metrics));
-    resp.push("regions", regions_val);
-    resp.push("per_frame", per_frame_val);
-    resp.push("align", align_opt_json(results[0].align));
-    resp.push("out_image", ba_commands.jv.opt_str_v(out_image));
-    resp.push("diff_path", ba_commands.jv.opt_str_v(out_image));
-    resp.push("rendered", ba_commands.jv.bool_v(req.has_out));
-    resp.push("compute_ms", ba_commands.jv.f64_v(compute_ms));
-    resp.push("summary", ba_commands.jv.str_v(summary));
-    .Ok(resp.finish())
+    let device_raw = match ba_commands.jv.text_opt(params, "device")? {
+        .Some(s) => ba_commands.jv.upper(s),
+        .None => "AUTO",
+    };
+    let device: str = match device_raw {
+        "AUTO" => "AUTO",
+        "CPU" => "CPU",
+        "GPU" => "GPU",
+        "METAL" => "METAL",
+        "OPTIX" => "OPTIX",
+        _ => return .Err(ba_commands.jv.err_val("'device' must be AUTO, CPU, GPU, METAL, or OPTIX")),
+    };
+    let spp_a = ba_commands.jv.opt_u32(params, "spp")?;
+    let spp_b = ba_commands.jv.opt_u32(params, "samples")?;
+    let spp: u32 = match spp_a {
+        .Some(n) => n,
+        .None => match spp_b {
+            .Some(n) => n,
+            .None => 24u32,
+        },
+    };
+    if spp < 1u32 {
+        return .Err(ba_commands.jv.err_val("'spp' must be a positive integer"))
+    }
+    let tw_a = ba_commands.jv.opt_u32(params, "tile_width")?;
+    let tw_b = ba_commands.jv.opt_u32(params, "width")?;
+    let tile_w: u32 = match tw_a {
+        .Some(n) => n,
+        .None => match tw_b {
+            .Some(n) => n,
+            .None => 480u32,
+        },
+    };
+    let th_a = ba_commands.jv.opt_u32(params, "tile_height")?;
+    let th_b = ba_commands.jv.opt_u32(params, "height")?;
+    let tile_h: u32 = match th_a {
+        .Some(n) => n,
+        .None => match th_b {
+            .Some(n) => n,
+            .None => 420u32,
+        },
+    };
+    if tile_w < 1u32 || tile_h < 1u32 {
+        return .Err(ba_commands.jv.err_val("'tile_width' and 'tile_height' must be positive integers"))
+    }
+    let render_flag = ba_commands.jv.flag(params, "render", true)?;
+    let sheet_flag = ba_commands.jv.flag(params, "contact_sheet", true)?;
+    let render: bool = if ba_commands.jv.has_non_null(params, "render") {
+        render_flag
+    } else if ba_commands.jv.has_non_null(params, "contact_sheet") {
+        sheet_flag
+    } else {
+        true
+    };
+    let preset_raw = match ba_commands.jv.text_opt(params, "preset")? {
+        .Some(s) => ba_commands.jv.lower(s),
+        .None => "cycles",
+    };
+    let preset: str = match preset_raw {
+        "cycles" | "default" => "cycles",
+        "workbench" | "fast" | "preview" | "software" => "workbench",
+        _ => return .Err(ba_commands.jv.err_val("Invalid preset '${preset_raw}': expected 'cycles' or 'workbench'")),
+    };
+    .Ok(SdRequest {
+        before: before,
+        after: after,
+        out: out,
+        tolerance: tolerance,
+        views: views,
+        mode: mode,
+        device: device,
+        spp: spp,
+        tile_w: tile_w,
+        tile_h: tile_h,
+        render: render,
+        preset: preset,
+    })
 }
 
-pub fn load_source(ctx: ba_commands.state.CommandContext, raw: str, req: Params) -> Result<Vec<NamedPlane>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    let snap_view = ctx.state.snapshots.get_view(raw);
-    if snap_view is .Some(meta) {
-        let scene_path = meta.path.clone();
-        let pl = render_scene_plane(scene_path, req)?;
-        let v: Vec<NamedPlane> = Vec.new<NamedPlane>();
-        v.push(NamedPlane { name: raw.clone(), plane: pl });
-        return .Ok(v);
-    }
+priv fn sd_panel(label: str, kind: str, az: f64, el: f64, ortho: bool) -> SdPanel {
+    SdPanel { label: label.clone(), kind: kind.clone(), az: az, el: el, ortho: ortho }
+}
 
-    if ba_commands.path.is_dir(raw) {
-        let ents = match ba_commands.path.list_dir(raw) {
-            .Ok(e) => e,
-            .Err(er) => return .Err(ba_commands.jv.err_io("list directory", raw, er)),
-        };
-        let names: Vec<str> = Vec.new<str>();
-        let ne = ents.len();
-        let i: u64 = 0u64;
-        while i < ne {
-            let nm = ents[i].name.clone();
-            if is_image_ext(ba_commands.path.extension_lower(nm)) {
-                names.push(nm);
-            }
-            i += 1u64;
-        }
-        ba_commands.jv.sort_strs(mut names);
-        if names.len() == 0u64 {
-            return .Err(ba_commands.jv.err_not_found("No image files found in directory '${raw}'"));
-        }
-        let out: Vec<NamedPlane> = Vec.new<NamedPlane>();
-        let j: u64 = 0u64;
-        while j < names.len() {
-            let full = ba_commands.path.join(raw, names[j]);
-            let pl = load_image_plane(full)?;
-            out.push(NamedPlane { name: names[j].clone(), plane: pl });
-            j += 1u64;
-        }
-        return .Ok(out);
+priv fn sd_expand_views(raw: Option<Vec<str>>) -> Result<Vec<SdPanel>, ba_protocol.CommandError> {
+    let default_list = Vec.new<str>()
+    default_list.push("before")
+    default_list.push("after")
+    default_list.push("3/4")
+    default_list.push("rear_3/4")
+    default_list.push("side")
+    default_list.push("top")
+    let tokens = match raw {
+        .Some(v) => v,
+        .None => default_list,
     }
-
-    if ba_commands.path.is_file(raw) {
-        let ext = ba_commands.path.extension_lower(raw);
-        let pl: Plane = if is_image_ext(ext) {
-            load_image_plane(raw)?
-        } else if ext == "blend" {
-            render_scene_plane(raw, req)?
+    let out = Vec.new<SdPanel>()
+    let has_before = false
+    let has_after = false
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        let low = ba_commands.jv.lower(tokens[ti].clone())
+        if low == "before" {
+            has_before = true
+            out.push(sd_panel("BEFORE (REF 3/4)", "before", 38.0, 24.0, false))
+        } else if low == "after" {
+            has_after = true
+            out.push(sd_panel("AFTER (REF 3/4)", "after", 38.0, 24.0, false))
+        } else if low == "3/4" || low == "diff_3q" || low == "hero" || low == "front_3/4" {
+            out.push(sd_panel("DIFF 3/4 FRONT-RIGHT", "overlay", 38.0, 24.0, false))
+        } else if low == "rear_3/4" || low == "back_3/4" || low == "back_3q" || low == "rear_3q" {
+            out.push(sd_panel("DIFF 3/4 REAR-LEFT", "overlay", -142.0, 24.0, false))
+        } else if low == "front" {
+            out.push(sd_panel("DIFF FRONT", "overlay", 0.0, 0.0, true))
+        } else if low == "back" || low == "rear" {
+            out.push(sd_panel("DIFF REAR", "overlay", 180.0, 0.0, true))
+        } else if low == "side" || low == "right" {
+            out.push(sd_panel("DIFF RIGHT SIDE", "overlay", 90.0, 0.0, true))
+        } else if low == "left" {
+            out.push(sd_panel("DIFF LEFT SIDE", "overlay", -90.0, 0.0, true))
+        } else if low == "top" {
+            out.push(sd_panel("DIFF TOP", "overlay", 0.0, 89.0, true))
+        } else if low == "bottom" {
+            out.push(sd_panel("DIFF BOTTOM", "overlay", 0.0, -89.0, true))
+        } else if low == "diff_ortho" {
+            out.push(sd_panel("DIFF FRONT", "overlay", 0.0, 0.0, true))
+            out.push(sd_panel("DIFF RIGHT SIDE", "overlay", 90.0, 0.0, true))
+            out.push(sd_panel("DIFF TOP", "overlay", 0.0, 89.0, true))
         } else {
-            match ba_commands.path.read_bytes(raw) {
-                .Ok(bytes) => match decode_plane(bytes) {
-                    .Ok(p) => p,
-                    .Err(_) => return .Err(ba_commands.jv.err_val("Unsupported file type '.${ext}' for '${raw}'")),
-                },
-                .Err(er) => return .Err(ba_commands.jv.err_io("read", raw, er)),
-            }
-        };
-        let v: Vec<NamedPlane> = Vec.new<NamedPlane>();
-        v.push(NamedPlane { name: raw.clone(), plane: pl });
-        return .Ok(v);
+            return .Err(ba_commands.jv.err_val("Unknown view '${tokens[ti]}': expected before, after, 3/4, rear_3/4, front, back, side, left, top, bottom, diff_3q, or diff_ortho"))
+        }
+        ti = ti + 1u64
     }
-
-    .Err(ba_commands.jv.err_not_found_hint("Input '${raw}' not found", "Pass an image path, image directory, .blend file, or saved snapshot name."))
+    if !has_before || !has_after {
+        let refs = Vec.new<SdPanel>()
+        if !has_before {
+            refs.push(sd_panel("BEFORE (REF 3/4)", "before", 38.0, 24.0, false))
+        }
+        if !has_after {
+            refs.push(sd_panel("AFTER (REF 3/4)", "after", 38.0, 24.0, false))
+        }
+        let oi: u64 = 0u64
+        while oi < out.len() {
+            refs.push(out[oi].clone())
+            oi = oi + 1u64
+        }
+        return .Ok(refs)
+    }
+    .Ok(out)
 }
 
+priv fn sd_panel_copy(p: SdPanel, label: str, kind: str) -> SdPanel {
+    SdPanel { label: label.clone(), kind: kind.clone(), az: p.az, el: p.el, ortho: p.ortho }
+}
+
+priv fn sd_replace_diff(label: str) -> str {
+    if std.text.starts_with(label.clone(), "DIFF") {
+        return "HEATMAP${label[4..label.len()]}"
+    }
+    label.clone()
+}
+
+priv fn sd_build_panels(req: SdRequest) -> Result<Vec<SdPanel>, ba_protocol.CommandError> {
+    let base = sd_expand_views(req.views.clone())?
+    let panels = Vec.new<SdPanel>()
+    let bi: u64 = 0u64
+    if req.mode == "overlay" {
+        while bi < base.len() {
+            panels.push(base[bi].clone())
+            bi = bi + 1u64
+        }
+        return .Ok(panels)
+    }
+    if req.mode == "heatmap" {
+        while bi < base.len() {
+            let p = base[bi].clone()
+            if p.kind == "overlay" {
+                panels.push(sd_panel_copy(p.clone(), sd_replace_diff(p.label.clone()), "heatmap"))
+            } else {
+                panels.push(p)
+            }
+            bi = bi + 1u64
+        }
+        return .Ok(panels)
+    }
+    while bi < base.len() {
+        panels.push(base[bi].clone())
+        bi = bi + 1u64
+    }
+    bi = 0u64
+    while bi < base.len() {
+        let p = base[bi].clone()
+        if p.kind == "overlay" {
+            panels.push(sd_panel_copy(p.clone(), sd_replace_diff(p.label.clone()), "heatmap"))
+        }
+        bi = bi + 1u64
+    }
+    .Ok(panels)
+}
+
+priv fn sd_round6(v: f64) -> f64 {
+    let r = std.f64.round(v * 1000000.0) / 1000000.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn sd_round4(v: f64) -> f64 {
+    let r = std.f64.round(v * 10000.0) / 10000.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn sd_round3(v: f64) -> f64 {
+    let r = std.f64.round(v * 1000.0) / 1000.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn sd_surface_area_centroid(s: ba_commands.core.geom.capture.Surface) -> (ba_commands.math.Vec3, ba_commands.math.Vec3, ba_commands.math.Vec3, f64) {
+    let min_v = ba_commands.math.Vec3.zero()
+    let max_v = ba_commands.math.Vec3.zero()
+    match ba_commands.core.geom.capture.Surface.aabb(s) {
+        .Some(b) => {
+            min_v = b.0
+            max_v = b.1
+        },
+        .None => {},
+    }
+    let area_sum: f64 = 0.0f64
+    let weighted = ba_commands.math.Vec3.zero()
+    let n = s.triangles.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tri = ba_commands.core.geom.capture.Surface.tri(s, i)
+        let e1 = ba_commands.math.Vec3.sub(tri[1], tri[0])
+        let e2 = ba_commands.math.Vec3.sub(tri[2], tri[0])
+        let area = 0.5f64 * ba_commands.math.Vec3.len(ba_commands.math.Vec3.cross(e1, e2))
+        let cent = ba_commands.math.Vec3.scale(
+            ba_commands.math.Vec3.add(ba_commands.math.Vec3.add(tri[0], tri[1]), tri[2]),
+            1.0f64 / 3.0f64,
+        )
+        area_sum = area_sum + area
+        weighted = ba_commands.math.Vec3.add(weighted, ba_commands.math.Vec3.scale(cent, area))
+        i = i + 1u64
+    }
+    let centroid = ba_commands.math.Vec3.zero()
+    if area_sum > 1e-16 {
+        centroid = ba_commands.math.Vec3.scale(weighted, 1.0f64 / area_sum)
+    } else if s.positions.len() > 0u64 {
+        let sum = ba_commands.math.Vec3.zero()
+        let pi: u64 = 0u64
+        while pi < s.positions.len() {
+            sum = ba_commands.math.Vec3.add(sum, s.positions[pi])
+            pi = pi + 1u64
+        }
+        centroid = ba_commands.math.Vec3.scale(sum, 1.0f64 / s.positions.len().to_f64())
+    } else {
+        centroid = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.add(min_v, max_v), 0.5f64)
+    }
+    (centroid, min_v, max_v, area_sum)
+}
+
+priv fn sd_summarize(s: ba_commands.core.geom.capture.Surface) -> SdAddedRemoved {
+    let (centroid, min_v, max_v, area) = sd_surface_area_centroid(s)
+    SdAddedRemoved {
+        name: s.name.clone(),
+        vertices: s.positions.len(),
+        triangles: s.triangles.len(),
+        area: area,
+        centroid: centroid,
+        bbox_min: min_v,
+        bbox_max: max_v,
+    }
+}
+
+priv fn sd_find_surface(list: Vec<ba_commands.core.geom.capture.Surface>, name: str) -> Option<ba_commands.core.geom.capture.Surface> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].name == name {
+            return .Some(list[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn sd_has_surface(list: Vec<ba_commands.core.geom.capture.Surface>, name: str) -> bool {
+    sd_find_surface(list, name) is .Some(_)
+}
+
+priv fn sd_matrices_differ(a: ba_commands.math.Mat4, b: ba_commands.math.Mat4) -> bool {
+    let ra = ba_commands.math.Mat4.to_rows(a)
+    let rb = ba_commands.math.Mat4.to_rows(b)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if std.f64.abs(ra[i] - rb[i]) > 1e-7 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sd_max_world_diff(a: ba_commands.core.geom.capture.Surface, b: ba_commands.core.geom.capture.Surface) -> f64 {
+    if a.positions.len() != b.positions.len() { return 1e30 }
+    let m: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < a.positions.len() {
+        let d = ba_commands.math.Vec3.dist(a.positions[i], b.positions[i])
+        if d > m { m = d }
+        i = i + 1u64
+    }
+    m
+}
+
+priv fn sd_max_local_diff(a: ba_commands.core.geom.capture.Surface, b: ba_commands.core.geom.capture.Surface) -> f64 {
+    if a.local_positions.len() != b.local_positions.len() { return 1e30 }
+    let m: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < a.local_positions.len() {
+        let d = ba_commands.math.Vec3.dist(a.local_positions[i], b.local_positions[i])
+        if d > m { m = d }
+        i = i + 1u64
+    }
+    m
+}
+
+priv fn sd_same_topology(a: ba_commands.core.geom.capture.Surface, b: ba_commands.core.geom.capture.Surface) -> bool {
+    if a.triangles.len() != b.triangles.len() { return false }
+    let i: u64 = 0u64
+    while i < a.triangles.len() {
+        if a.triangles[i][0] != b.triangles[i][0] || a.triangles[i][1] != b.triangles[i][1] || a.triangles[i][2] != b.triangles[i][2] {
+            return false
+        }
+        i = i + 1u64
+    }
+    a.positions.len() == b.positions.len()
+}
+
+priv fn sd_make_moved(a: ba_commands.core.geom.capture.Surface, b: ba_commands.core.geom.capture.Surface, rot_deg: f64, euler: [f64; 3], scale: [f64; 3], before_centroid: ba_commands.math.Vec3, after_centroid: ba_commands.math.Vec3, bbox_min: ba_commands.math.Vec3, bbox_max: ba_commands.math.Vec3) -> SdMoved {
+    let dp = ba_commands.math.Vec3.sub(after_centroid, before_centroid)
+    SdMoved {
+        name: b.name.clone(),
+        delta_pos: dp,
+        delta_distance: ba_commands.math.Vec3.len(dp),
+        delta_rot_deg: rot_deg,
+        delta_rot_euler: euler,
+        delta_scale: scale,
+        before_centroid: before_centroid,
+        after_centroid: after_centroid,
+        bbox_min: bbox_min,
+        bbox_max: bbox_max,
+    }
+}
+
+priv fn sd_classify_moved(a: ba_commands.core.geom.capture.Surface, b: ba_commands.core.geom.capture.Surface, before_centroid: ba_commands.math.Vec3, after_centroid: ba_commands.math.Vec3, bbox_min: ba_commands.math.Vec3, bbox_max: ba_commands.math.Vec3, tol: f64) -> Option<SdMoved> {
+    if !sd_same_topology(a, b) { return .None }
+    if a.positions.len() == 0u64 { return .None }
+    let local_diff = sd_max_local_diff(a, b)
+    if sd_matrices_differ(a.matrix_world, b.matrix_world) && local_diff <= 1e-5f64 {
+        let da = ba_commands.math.Mat4.decompose(a.matrix_world)
+        let db = ba_commands.math.Mat4.decompose(b.matrix_world)
+        let qrel = ba_commands.math.Quat.mul(db.1, ba_commands.math.Quat.inv(da.1))
+        let aa = ba_commands.math.Quat.to_axis_angle(qrel)
+        let deg = aa.1 * 180.0f64 / std.f64.PI
+        let ev = ba_commands.math.Quat.to_euler(qrel, "XYZ")
+        let euler: [f64; 3] = [
+            ev.x * 180.0f64 / std.f64.PI,
+            ev.y * 180.0f64 / std.f64.PI,
+            ev.z * 180.0f64 / std.f64.PI,
+        ]
+        let sc: [f64; 3] = [
+            if std.f64.abs(da.2.x) > 1e-10f64 { db.2.x / da.2.x } else { 1.0f64 },
+            if std.f64.abs(da.2.y) > 1e-10f64 { db.2.y / da.2.y } else { 1.0f64 },
+            if std.f64.abs(da.2.z) > 1e-10f64 { db.2.z / da.2.z } else { 1.0f64 },
+        ]
+        return .Some(sd_make_moved(a, b, deg, euler, sc, before_centroid, after_centroid, bbox_min, bbox_max))
+    }
+    let fit_eps = std.f64.min(std.f64.max(tol * 0.35f64, 1e-5f64), 0.00025f64)
+    let nf = a.positions.len().to_f64()
+    let shift = ba_commands.math.Vec3.zero()
+    let i: u64 = 0u64
+    while i < a.positions.len() {
+        shift = ba_commands.math.Vec3.add(shift, ba_commands.math.Vec3.sub(b.positions[i], a.positions[i]))
+        i = i + 1u64
+    }
+    shift = ba_commands.math.Vec3.scale(shift, 1.0f64 / nf)
+    let residual: f64 = 0.0f64
+    i = 0u64
+    while i < a.positions.len() {
+        let d = ba_commands.math.Vec3.sub(ba_commands.math.Vec3.sub(b.positions[i], a.positions[i]), shift)
+        let l = ba_commands.math.Vec3.len(d)
+        if l > residual { residual = l }
+        i = i + 1u64
+    }
+    if residual <= fit_eps {
+        let sc: [f64; 3] = [1.0f64, 1.0f64, 1.0f64]
+        let eu: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+        return .Some(sd_make_moved(a, b, 0.0f64, eu, sc, before_centroid, after_centroid, bbox_min, bbox_max))
+    }
+    .None
+}
+
+priv fn sd_in_unchanged(names: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sd_classify_deformed(a: ba_commands.core.geom.capture.Surface, b: ba_commands.core.geom.capture.Surface, after_centroid: ba_commands.math.Vec3, tol: f64) -> SdDeformed {
+    let bvh_a = ba_commands.core.geom.capture.Surface.bvh(a)
+    let bvh_b = ba_commands.core.geom.capture.Surface.bvh(b)
+    let max_disp: f64 = 0.0f64
+    let max_pt = after_centroid
+    let sum_d: f64 = 0.0f64
+    let cnt: u64 = b.positions.len() + a.positions.len()
+    let changed_min = ba_commands.math.Vec3.new(std.f64.MAX, std.f64.MAX, std.f64.MAX)
+    let changed_max = ba_commands.math.Vec3.new(-std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
+    let changed_verts: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.positions.len() {
+        let p = b.positions[i]
+        let d_opt = ba_commands.math.Bvh.closest_point(bvh_a, p, std.f64.MAX)
+        let d: f64 = match d_opt {
+            .Some(hit) => std.f64.sqrt(hit.dist_sq),
+            .None => 0.0f64,
+        }
+        sum_d = sum_d + d
+        if d > max_disp {
+            max_disp = d
+            max_pt = p
+        }
+        if d > tol {
+            changed_verts = changed_verts + 1u64
+            changed_min = ba_commands.math.Vec3.min(changed_min, p)
+            changed_max = ba_commands.math.Vec3.max(changed_max, p)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.positions.len() {
+        let p = a.positions[i]
+        let d_opt = ba_commands.math.Bvh.closest_point(bvh_b, p, std.f64.MAX)
+        let d: f64 = match d_opt {
+            .Some(hit) => std.f64.sqrt(hit.dist_sq),
+            .None => 0.0f64,
+        }
+        sum_d = sum_d + d
+        if d > max_disp {
+            max_disp = d
+            max_pt = p
+        }
+        if d > tol {
+            changed_min = ba_commands.math.Vec3.min(changed_min, p)
+            changed_max = ba_commands.math.Vec3.max(changed_max, p)
+        }
+        i = i + 1u64
+    }
+    let mean_d = if cnt > 0u64 { sum_d / cnt.to_f64() } else { 0.0f64 }
+    let va = ba_commands.core.geom.capture.Surface.volume(a)
+    let vb = ba_commands.core.geom.capture.Surface.volume(b)
+    let fixed_kind: str = if vb > va + 1e-9f64 {
+        "expanded"
+    } else if vb < va - 1e-9f64 {
+        "shrunk"
+    } else {
+        "deformed"
+    }
+    let bn = if b.positions.len() > 0u64 { b.positions.len() } else { 1u64 }
+    let pct = if cnt > 0u64 { (changed_verts.to_f64() / bn.to_f64()) * 100.0f64 } else { 0.0f64 }
+    let pct_clamped = std.f64.min(std.f64.max(pct, 0.0f64), 100.0f64)
+    let exp_m = if fixed_kind == "expanded" || fixed_kind == "mixed" { max_disp } else { 0.0f64 }
+    let shr_m = if fixed_kind == "shrunk" || fixed_kind == "mixed" { max_disp } else { 0.0f64 }
+    let cm = if changed_verts == 0u64 { max_pt } else { changed_min }
+    let cx = if changed_verts == 0u64 { max_pt } else { changed_max }
+    SdDeformed {
+        name: b.name.clone(),
+        change_kind: fixed_kind,
+        max_disp: max_disp,
+        mean_disp: mean_d,
+        max_expand: exp_m,
+        max_shrink: shr_m,
+        changed_area_pct: pct_clamped,
+        changed_min: cm,
+        changed_max: cx,
+        max_disp_world: max_pt,
+    }
+}
+
+priv fn sd_analyze_scenes(before: Vec<ba_commands.core.geom.capture.Surface>, after: Vec<ba_commands.core.geom.capture.Surface>, tol: f64) -> SdAnalysis {
+    let added = Vec.new<SdAddedRemoved>()
+    let removed = Vec.new<SdAddedRemoved>()
+    let moved = Vec.new<SdMoved>()
+    let deformed = Vec.new<SdDeformed>()
+    let unchanged = Vec.new<str>()
+    let max_global: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < after.len() {
+        if !sd_has_surface(before.clone(), after[i].name.clone()) {
+            added.push(sd_summarize(after[i].clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < before.len() {
+        if !sd_has_surface(after.clone(), before[i].name.clone()) {
+            removed.push(sd_summarize(before[i].clone()))
+        }
+        i = i + 1u64
+    }
+    // sort added/removed by name (simple insertion sort)
+    sd_sort_added_removed(mut added)
+    sd_sort_added_removed(mut removed)
+    i = 0u64
+    while i < after.len() {
+        let b = after[i].clone()
+        match sd_find_surface(before.clone(), b.name.clone()) {
+            .Some(a) => {
+                let (ca, _, _, _) = sd_surface_area_centroid(a.clone())
+                let (cb, bmin, bmax, _) = sd_surface_area_centroid(b.clone())
+                let wd = sd_max_world_diff(a.clone(), b.clone())
+                if wd <= tol {
+                    unchanged.push(b.name.clone())
+                } else {
+                    match sd_classify_moved(a.clone(), b.clone(), ca, cb, bmin, bmax, tol) {
+                        .Some(mv) => {
+                            if mv.delta_distance > max_global { max_global = mv.delta_distance }
+                            moved.push(mv)
+                        },
+                        .None => {
+                            let df = sd_classify_deformed(a.clone(), b.clone(), cb, tol)
+                            if df.max_disp <= tol {
+                                unchanged.push(b.name.clone())
+                            } else {
+                                if df.max_disp > max_global { max_global = df.max_disp }
+                                deformed.push(df)
+                            }
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    let identical = added.len() == 0u64 && removed.len() == 0u64 && moved.len() == 0u64 && deformed.len() == 0u64
+    SdAnalysis {
+        identical: identical,
+        added: added,
+        removed: removed,
+        moved: moved,
+        deformed: deformed,
+        unchanged_names: unchanged,
+        max_global_disp: max_global,
+    }
+}
+
+priv fn sd_sort_added_removed(mut xs: Vec<SdAddedRemoved>) {
+    let n = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            match ba_commands.jv.cmp_str(xs[j].name.clone(), xs[i].name.clone()) {
+                .Less => {
+                    let tmp = xs[i].clone()
+                    xs[i] = xs[j].clone()
+                    xs[j] = tmp
+                },
+                _ => {},
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn sd_is_studio_ground(name: str) -> bool {
+    if name == "Studio Ground" { return true }
+    match ba_commands.jv.strip_prefix(name, "Studio Ground.") {
+        .Some(rest) => {
+            if rest.len() == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < rest.len() {
+                let b = rest.byte(i)
+                if b < 48u8 || b > 57u8 { return false }
+                i = i + 1u64
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn sd_filter_studio_ground(surfaces: Vec<ba_commands.core.geom.capture.Surface>) -> Vec<ba_commands.core.geom.capture.Surface> {
+    let has_non_ground = false
+    let i: u64 = 0u64
+    while i < surfaces.len() {
+        if !sd_is_studio_ground(surfaces[i].name.clone()) {
+            has_non_ground = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !has_non_ground { return surfaces.clone() }
+    let out = Vec.new<ba_commands.core.geom.capture.Surface>()
+    i = 0u64
+    while i < surfaces.len() {
+        if !sd_is_studio_ground(surfaces[i].name.clone()) {
+            out.push(surfaces[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn load_source_surfaces(mut ctx: ba_commands.state.CommandContext, source: str) -> Result<Vec<ba_commands.core.geom.capture.Surface>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let has_sep = std.text.contains(source.clone(), "/") || std.text.contains(source.clone(), "\\")
+    if !has_sep {
+        let snap_opt = ctx.state.snapshots.get_view(source.clone())
+        match snap_opt {
+            .Some(meta) => {
+                let e = match ba_commands.dom.NativeEngine.open(meta.path.clone()) {
+                    .Ok(v) => v,
+                    .Err(er) => return .Err(er.to_command_error("open scene")),
+                };
+                let caps = ba_commands.core.geom.capture.capture_surfaces(e, false)?
+                return .Ok(sd_filter_studio_ground(caps))
+            },
+            .None => {},
+        }
+    }
+    if !ba_commands.path.is_file(source.clone()) {
+        let looks_snap = !has_sep && !std.text.contains(source.clone(), ".")
+        if looks_snap {
+            return .Err(ba_commands.jv.err_not_found_hint("Snapshot or scene file '${source}' not found", "Pass a valid .blend/.glb/.obj/.stl path or save a snapshot with snapshot.save."))
+        }
+        return .Err(ba_commands.jv.err_not_found("Scene file '${source}' not found"))
+    }
+    let ext = ba_commands.path.extension_lower(source.clone())
+    if ext == "blend" {
+        let e = match ba_commands.dom.NativeEngine.open(source.clone()) {
+            .Ok(v) => v,
+            .Err(er) => return .Err(er.to_command_error("open scene")),
+        };
+        let caps = ba_commands.core.geom.capture.capture_surfaces(e, false)?
+        return .Ok(sd_filter_studio_ground(caps))
+    }
+    return .Err(ba_commands.jv.err_val("Unsupported file extension '.${ext}' for '${source}': expected .blend, .glb, .gltf, .obj, or .stl"))
+}
+
+priv fn sd_v3_json(v: ba_commands.math.Vec3) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    items.push(ba_commands.jv.f64_v(sd_round6(v.x)))
+    items.push(ba_commands.jv.f64_v(sd_round6(v.y)))
+    items.push(ba_commands.jv.f64_v(sd_round6(v.z)))
+    ba_commands.jv.list_v(move items)
+}
+
+priv fn sd_v3_arr_json(a: [f64; 3]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    items.push(ba_commands.jv.f64_v(a[0]))
+    items.push(ba_commands.jv.f64_v(a[1]))
+    items.push(ba_commands.jv.f64_v(a[2]))
+    ba_commands.jv.list_v(move items)
+}
+
+priv fn sd_bbox_json(min_v: ba_commands.math.Vec3, max_v: ba_commands.math.Vec3) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let mn = sd_v3_json(min_v)
+    ba_commands.jv.set(mut o, "min", move mn)
+    let mx = sd_v3_json(max_v)
+    ba_commands.jv.set(mut o, "max", move mx)
+    o
+}
+
+priv fn sd_added_json(xs: Vec<SdAddedRemoved>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let o = ba_commands.jv.obj()
+        ba_commands.jv.set(mut o, "name", ba_commands.jv.str_v(x.name))
+        ba_commands.jv.set(mut o, "vertices", ba_commands.jv.u64_v(x.vertices))
+        ba_commands.jv.set(mut o, "triangles", ba_commands.jv.u64_v(x.triangles))
+        ba_commands.jv.set(mut o, "area_m2", ba_commands.jv.f64_v(sd_round6(x.area)))
+        let cj = sd_v3_json(x.centroid)
+        ba_commands.jv.set(mut o, "centroid", move cj)
+        let bj = sd_bbox_json(x.bbox_min, x.bbox_max)
+        ba_commands.jv.set(mut o, "bbox", move bj)
+        out.push(o)
+        i = i + 1u64
+    }
+    ba_commands.jv.list_v(move out)
+}
+
+priv fn sd_moved_json(xs: Vec<SdMoved>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let o = ba_commands.jv.obj()
+        ba_commands.jv.set(mut o, "name", ba_commands.jv.str_v(x.name))
+        ba_commands.jv.set(mut o, "delta_pos", sd_v3_json(x.delta_pos))
+        ba_commands.jv.set(mut o, "delta_distance_m", ba_commands.jv.f64_v(sd_round6(x.delta_distance)))
+        ba_commands.jv.set(mut o, "delta_rot_deg", ba_commands.jv.f64_v(sd_round4(x.delta_rot_deg)))
+        let eu = Vec.new<std.json.Value>()
+        eu.push(ba_commands.jv.f64_v(sd_round4(x.delta_rot_euler[0])))
+        eu.push(ba_commands.jv.f64_v(sd_round4(x.delta_rot_euler[1])))
+        eu.push(ba_commands.jv.f64_v(sd_round4(x.delta_rot_euler[2])))
+        ba_commands.jv.set(mut o, "delta_rot_euler_deg", ba_commands.jv.list_v(move eu))
+        let sc = Vec.new<std.json.Value>()
+        sc.push(ba_commands.jv.f64_v(sd_round6(x.delta_scale[0])))
+        sc.push(ba_commands.jv.f64_v(sd_round6(x.delta_scale[1])))
+        sc.push(ba_commands.jv.f64_v(sd_round6(x.delta_scale[2])))
+        ba_commands.jv.set(mut o, "delta_scale", ba_commands.jv.list_v(move sc))
+        ba_commands.jv.set(mut o, "before_centroid", sd_v3_json(x.before_centroid))
+        ba_commands.jv.set(mut o, "after_centroid", sd_v3_json(x.after_centroid))
+        let bj = sd_bbox_json(x.bbox_min, x.bbox_max)
+        ba_commands.jv.set(mut o, "bbox", move bj)
+        out.push(o)
+        i = i + 1u64
+    }
+    ba_commands.jv.list_v(move out)
+}
+
+priv fn sd_deformed_json(xs: Vec<SdDeformed>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let o = ba_commands.jv.obj()
+        ba_commands.jv.set(mut o, "name", ba_commands.jv.str_v(x.name))
+        ba_commands.jv.set(mut o, "change_kind", ba_commands.jv.str_v(x.change_kind))
+        ba_commands.jv.set(mut o, "max_disp_m", ba_commands.jv.f64_v(sd_round6(x.max_disp)))
+        ba_commands.jv.set(mut o, "mean_disp_m", ba_commands.jv.f64_v(sd_round6(x.mean_disp)))
+        ba_commands.jv.set(mut o, "max_expand_m", ba_commands.jv.f64_v(sd_round6(x.max_expand)))
+        ba_commands.jv.set(mut o, "max_shrink_m", ba_commands.jv.f64_v(sd_round6(x.max_shrink)))
+        ba_commands.jv.set(mut o, "changed_area_pct", ba_commands.jv.f64_v(sd_round4(x.changed_area_pct)))
+        let cb = sd_bbox_json(x.changed_min, x.changed_max)
+        ba_commands.jv.set(mut o, "changed_bbox", move cb)
+        ba_commands.jv.set(mut o, "max_disp_world", sd_v3_json(x.max_disp_world))
+        out.push(o)
+        i = i + 1u64
+    }
+    ba_commands.jv.list_v(move out)
+}
+
+priv fn sd_build_json_report(analysis: SdAnalysis, tol: f64, out_image: Option<str>, renderer: str, compute_ms: f64, render_ms: f64) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "identical", ba_commands.jv.bool_v(analysis.identical))
+    ba_commands.jv.set(mut o, "tolerance_m", ba_commands.jv.f64_v(tol))
+    let rendered = false
+    match out_image.clone() {
+        .Some(p) => {
+            ba_commands.jv.set(mut o, "out_image", ba_commands.jv.str_v(p.clone()))
+            ba_commands.jv.set(mut o, "diff_path", ba_commands.jv.str_v(p))
+            rendered = true
+        },
+        .None => {
+            ba_commands.jv.set(mut o, "out_image", ba_commands.jv.null_v())
+            ba_commands.jv.set(mut o, "diff_path", ba_commands.jv.null_v())
+        },
+    }
+    ba_commands.jv.set(mut o, "rendered", ba_commands.jv.bool_v(rendered))
+    ba_commands.jv.set(mut o, "added_objects", sd_added_json(analysis.added.clone()))
+    ba_commands.jv.set(mut o, "removed_objects", sd_added_json(analysis.removed.clone()))
+    ba_commands.jv.set(mut o, "moved_objects", sd_moved_json(analysis.moved.clone()))
+    ba_commands.jv.set(mut o, "deformed_objects", sd_deformed_json(analysis.deformed.clone()))
+    ba_commands.jv.set(mut o, "unchanged_count", ba_commands.jv.u64_v(analysis.unchanged_names.len()))
+    let summary = if analysis.identical {
+        "Identical within ${sd_round3(tol * 1000.0f64)} mm tolerance (${analysis.unchanged_names.len()} unchanged objects)."
+    } else {
+        "Diff @ ${sd_round3(tol * 1000.0f64)} mm tol: ${analysis.added.len()} added, ${analysis.removed.len()} removed, ${analysis.moved.len()} moved, ${analysis.deformed.len()} deformed, ${analysis.unchanged_names.len()} unchanged (max delta ${sd_round3(analysis.max_global_disp * 1000.0f64)} mm)."
+    }
+    ba_commands.jv.set(mut o, "summary", ba_commands.jv.str_v(summary))
+    ba_commands.jv.set(mut o, "renderer", ba_commands.jv.str_v(renderer))
+    ba_commands.jv.set(mut o, "compute_ms", ba_commands.jv.f64_v(compute_ms))
+    ba_commands.jv.set(mut o, "render_ms", ba_commands.jv.f64_v(render_ms))
+    o
+}
+
+priv fn sd_push_surface_tris(mut out: Vec<SdTri>, s: ba_commands.core.geom.capture.Surface, color: [u8; 3]) {
+    let n = s.triangles.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t = ba_commands.core.geom.capture.Surface.tri(s, i)
+        out.push(SdTri { p0: t[0], p1: t[1], p2: t[2], color: color })
+        i = i + 1u64
+    }
+}
+
+priv fn sd_after_color(analysis: SdAnalysis, name: str) -> [u8; 3] {
+    let i: u64 = 0u64
+    while i < analysis.added.len() {
+        if analysis.added[i].name == name { return [46u8, 204u8, 113u8] }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < analysis.moved.len() {
+        if analysis.moved[i].name == name { return [243u8, 156u8, 18u8] }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < analysis.deformed.len() {
+        if analysis.deformed[i].name == name { return [232u8, 67u8, 147u8] }
+        i = i + 1u64
+    }
+    [200u8, 204u8, 212u8]
+}
+
+priv fn sd_panel_tris(pan: SdPanel, before: Vec<ba_commands.core.geom.capture.Surface>, after: Vec<ba_commands.core.geom.capture.Surface>, analysis: SdAnalysis) -> Vec<SdTri> {
+    let out = Vec.new<SdTri>()
+    let i: u64 = 0u64
+    if pan.kind == "before" {
+        while i < before.len() {
+            sd_push_surface_tris(mut out, before[i].clone(), [212u8, 216u8, 224u8])
+            i = i + 1u64
+        }
+        return out
+    }
+    if pan.kind == "after" {
+        while i < after.len() {
+            sd_push_surface_tris(mut out, after[i].clone(), [212u8, 216u8, 224u8])
+            i = i + 1u64
+        }
+        return out
+    }
+    while i < after.len() {
+        let nm = after[i].name.clone()
+        let col = if pan.kind == "heatmap" { sd_after_color(analysis.clone(), nm.clone()) } else { sd_after_color(analysis.clone(), nm) }
+        sd_push_surface_tris(mut out, after[i].clone(), col)
+        i = i + 1u64
+    }
+    // removed ghosts from before
+    let bi: u64 = 0u64
+    while bi < before.len() {
+        let nm = before[bi].name.clone()
+        if !sd_has_surface(after.clone(), nm.clone()) {
+            sd_push_surface_tris(mut out, before[bi].clone(), [232u8, 67u8, 147u8])
+        }
+        bi = bi + 1u64
+    }
+    out
+}
+
+priv fn sd_unified_bounds(before: Vec<ba_commands.core.geom.capture.Surface>, after: Vec<ba_commands.core.geom.capture.Surface>) -> (ba_commands.math.Vec3, ba_commands.math.Vec3) {
+    let mn = ba_commands.math.Vec3.new(std.f64.MAX, std.f64.MAX, std.f64.MAX)
+    let mx = ba_commands.math.Vec3.new(-std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
+    let any = false
+    let i: u64 = 0u64
+    while i < before.len() {
+        match ba_commands.core.geom.capture.Surface.aabb(before[i].clone()) {
+            .Some(b) => {
+                mn = ba_commands.math.Vec3.min(mn, b.0)
+                mx = ba_commands.math.Vec3.max(mx, b.1)
+                any = true
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < after.len() {
+        match ba_commands.core.geom.capture.Surface.aabb(after[i].clone()) {
+            .Some(b) => {
+                mn = ba_commands.math.Vec3.min(mn, b.0)
+                mx = ba_commands.math.Vec3.max(mx, b.1)
+                any = true
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    if !any {
+        let a = ba_commands.math.Vec3.new(-0.5f64, -0.5f64, -0.5f64)
+        let b = ba_commands.math.Vec3.new(0.5f64, 0.5f64, 0.5f64)
+        return (a, b)
+    }
+    (mn, mx)
+}
+
+priv fn sd_plane_fill(mut p: Plane, x0: u32, y0: u32, w: u32, h: u32, col: [u8; 4]) {
+    let y: u32 = y0
+    while y < y0 + h && y < p.h {
+        let x: u32 = x0
+        while x < x0 + w && x < p.w {
+            p.set(x, y, col)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+}
+
+priv fn sd_put_px(mut p: Plane, x: i64, y: i64, col: [u8; 4]) {
+    if x < 0i64 || y < 0i64 { return }
+    if x >= p.w.to_i64() || y >= p.h.to_i64() { return }
+    p.set(x.to_u32(), y.to_u32(), col)
+}
+
+priv fn sd_raster_tile(mut plane: Plane, pan: SdPanel, tris: Vec<SdTri>, bmin: ba_commands.math.Vec3, bmax: ba_commands.math.Vec3, tw: u32, th: u32, ox: u32, oy: u32) {
+    sd_plane_fill(mut plane, ox, oy, tw, th, [34u8, 39u8, 48u8, 255u8])
+    let center = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.add(bmin, bmax), 0.5f64)
+    let ext = ba_commands.math.Vec3.sub(bmax, bmin)
+    let radius = std.f64.max(ba_commands.math.Vec3.len(ext) * 0.5f64, 0.02f64)
+    let az = pan.az * std.f64.PI / 180.0f64
+    let el = pan.el * std.f64.PI / 180.0f64
+    let dir = ba_commands.math.Vec3.new(std.f64.sin(az) * std.f64.cos(el), -std.f64.cos(az) * std.f64.cos(el), std.f64.sin(el))
+    let dirn = ba_commands.math.Vec3.norm_or(dir, ba_commands.math.Vec3.new(0.0f64, -1.0f64, 0.0f64))
+    let forward = ba_commands.math.Vec3.neg(dirn)
+    let wup = if std.f64.abs(forward.z) > 0.97f64 { ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64) } else { ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64) }
+    let right = ba_commands.math.Vec3.norm_or(ba_commands.math.Vec3.cross(forward, wup), ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64))
+    let up = ba_commands.math.Vec3.norm_or(ba_commands.math.Vec3.cross(right, forward), ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64))
+    let half = radius * 1.25f64
+    let zlen = tw.to_u64() * th.to_u64()
+    let zbuf = Vec.filled<f64>(zlen, -1e30f64)
+    let light = ba_commands.math.Vec3.norm_or(ba_commands.math.Vec3.new(0.35f64, 0.45f64, 0.82f64), ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64))
+    let twf = tw.to_f64()
+    let thf = th.to_f64()
+    let ti: u64 = 0u64
+    while ti < tris.len() {
+        let t = tris[ti].clone()
+        let r0 = ba_commands.math.Vec3.sub(t.p0, center)
+        let r1 = ba_commands.math.Vec3.sub(t.p1, center)
+        let r2 = ba_commands.math.Vec3.sub(t.p2, center)
+        let x0 = (ba_commands.math.Vec3.dot(r0, right) / half * 0.5f64 + 0.5f64) * twf
+        let y0 = (0.5f64 - ba_commands.math.Vec3.dot(r0, up) / half * 0.5f64) * thf
+        let x1 = (ba_commands.math.Vec3.dot(r1, right) / half * 0.5f64 + 0.5f64) * twf
+        let y1 = (0.5f64 - ba_commands.math.Vec3.dot(r1, up) / half * 0.5f64) * thf
+        let x2 = (ba_commands.math.Vec3.dot(r2, right) / half * 0.5f64 + 0.5f64) * twf
+        let y2 = (0.5f64 - ba_commands.math.Vec3.dot(r2, up) / half * 0.5f64) * thf
+        let z0 = ba_commands.math.Vec3.dot(r0, dirn)
+        let z1 = ba_commands.math.Vec3.dot(r1, dirn)
+        let z2 = ba_commands.math.Vec3.dot(r2, dirn)
+        let area2 = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if std.f64.abs(area2) < 1e-9f64 {
+            ti = ti + 1u64
+            continue
+        }
+        let nrm = ba_commands.math.Vec3.norm_or(
+            ba_commands.math.Vec3.cross(
+                ba_commands.math.Vec3.sub(t.p1, t.p0),
+                ba_commands.math.Vec3.sub(t.p2, t.p0),
+            ),
+            light,
+        )
+        let ndl = std.f64.abs(ba_commands.math.Vec3.dot(nrm, light))
+        let shade = 0.38f64 + 0.62f64 * ndl
+        let cr = sd_clamp_u8(t.color[0].to_f64() * shade)
+        let cg = sd_clamp_u8(t.color[1].to_f64() * shade)
+        let cb = sd_clamp_u8(t.color[2].to_f64() * shade)
+        let minx = sd_floor_i64(std.f64.min(x0, std.f64.min(x1, x2)))
+        let maxx = sd_ceil_i64(std.f64.max(x0, std.f64.max(x1, x2)))
+        let miny = sd_floor_i64(std.f64.min(y0, std.f64.min(y1, y2)))
+        let maxy = sd_ceil_i64(std.f64.max(y0, std.f64.max(y1, y2)))
+        let cy_i: i64 = if miny < 0i64 { 0i64 } else { miny }
+        let thlim: i64 = th.to_i64() - 1i64
+        let cy_end: i64 = if maxy > thlim { thlim } else { maxy }
+        while cy_i <= cy_end {
+            let cx_i: i64 = if minx < 0i64 { 0i64 } else { minx }
+            let twlim: i64 = tw.to_i64() - 1i64
+            let cx_end: i64 = if maxx > twlim { twlim } else { maxx }
+            while cx_i <= cx_end {
+                let px = cx_i.to_f64() + 0.5f64
+                let py = cy_i.to_f64() + 0.5f64
+                let w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) / area2
+                let w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) / area2
+                let w2 = 1.0f64 - w0 - w1
+                if w0 >= 0.0f64 && w1 >= 0.0f64 && w2 >= 0.0f64 {
+                    let z = w0 * z0 + w1 * z1 + w2 * z2
+                    let idx = cy_i.to_u64() * tw.to_u64() + cx_i.to_u64()
+                    if z > zbuf[idx] {
+                        zbuf[idx] = z
+                        sd_put_px(mut plane, ox.to_i64() + cx_i, oy.to_i64() + cy_i, [cr, cg, cb, 255u8])
+                    }
+                }
+                cx_i = cx_i + 1i64
+            }
+            cy_i = cy_i + 1i64
+        }
+        ti = ti + 1u64
+    }
+}
+
+priv fn sd_clamp_u8(x: f64) -> u8 {
+    if x <= 0.0f64 { return 0u8 }
+    if x >= 255.0f64 { return 255u8 }
+    return std.f64.floor(x).to_u8()
+}
+
+priv fn sd_floor_i64(x: f64) -> i64 {
+    std.f64.floor(x).to_i64()
+}
+
+priv fn sd_ceil_i64(x: f64) -> i64 {
+    std.f64.ceil(x).to_i64()
+}
+
+priv fn sd_render_sheet(mut ctx: ba_commands.state.CommandContext, req: SdRequest, before: Vec<ba_commands.core.geom.capture.Surface>, after: Vec<ba_commands.core.geom.capture.Surface>, analysis: SdAnalysis, out_path: str) -> Result<str, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let panels = sd_build_panels(req.clone())?
+    let pcount = panels.len()
+    let cols: u32 = if pcount <= 2u64 { 1u32 } else if pcount == 4u64 { 2u32 } else { 3u32 }
+    let rows: u32 = ((pcount + cols.to_u64() - 1u64) / cols.to_u64()).to_u32()
+    let gutter: u32 = 6u32
+    let header_h: u32 = 44u32
+    let legend_h: u32 = 48u32
+    let canvas_w: u32 = cols * req.tile_w + gutter * (cols + 1u32)
+    let canvas_h: u32 = header_h + rows * req.tile_h + gutter * (rows + 1u32) + legend_h
+    let canvas = Plane.filled(canvas_w, canvas_h, [20u8, 24u8, 31u8, 255u8])
+    sd_plane_fill(mut canvas, 0u32, 0u32, canvas_w, header_h, [14u8, 18u8, 24u8, 255u8])
+    let ly = header_h + rows * req.tile_h + gutter * (rows + 1u32)
+    sd_plane_fill(mut canvas, 0u32, ly, canvas_w, legend_h, [14u8, 18u8, 24u8, 255u8])
+    let swatches = [200u8, 204u8, 212u8, 46u8, 204u8, 113u8, 243u8, 156u8, 18u8, 232u8, 67u8, 147u8]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let sx = 16u32 + si.to_u32() * 80u32
+        let col = [swatches[si * 3u64], swatches[si * 3u64 + 1u64], swatches[si * 3u64 + 2u64], 255u8]
+        sd_plane_fill(mut canvas, sx, ly + 14u32, 20u32, 20u32, col)
+        si = si + 1u64
+    }
+    let (bmin, bmax) = sd_unified_bounds(before.clone(), after.clone())
+    let pi: u64 = 0u64
+    while pi < pcount {
+        let pan = panels[pi].clone()
+        let tris = sd_panel_tris(pan.clone(), before.clone(), after.clone(), analysis.clone())
+        let r = (pi / cols.to_u64()).to_u32()
+        let c = (pi % cols.to_u64()).to_u32()
+        let ox = gutter + c * (req.tile_w + gutter)
+        let oy = header_h + gutter + r * (req.tile_h + gutter)
+        sd_raster_tile(mut canvas, pan, tris, bmin, bmax, req.tile_w, req.tile_h, ox, oy)
+        pi = pi + 1u64
+    }
+    let rgba = plane_to_rgba8(canvas)
+    let png = match ba_commands.codec.img.encode_png_rgba8(rgba) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_val(e)),
+    };
+    write_journaled(mut ctx, out_path.clone(), png)?
+    .Ok(out_path.clone())
+}
+
+pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let req = sd_parse_request(params)?
+    let t0 = std.sys.Clock.now()
+    let before_surfaces = load_source_surfaces(mut ctx, req.before.clone())?
+    let after_surfaces: Vec<ba_commands.core.geom.capture.Surface> = match req.after.clone() {
+        .Some(source) => load_source_surfaces(mut ctx, source)?,
+        .None => sd_filter_studio_ground(ba_commands.core.geom.capture.capture_surfaces(ctx.engine, false)?),
+    };
+    let analysis = sd_analyze_scenes(before_surfaces.clone(), after_surfaces.clone(), req.tolerance)
+    let now1 = std.sys.Clock.now()
+    let compute_ms = ba_commands.jv.ns_to_ms_round3(std.u64.saturating_sub(now1, t0))
+    if !req.render {
+        return .Ok(sd_build_json_report(analysis, req.tolerance, .None, "none", compute_ms, 0.0f64))
+    }
+    let out_path: str = if req.out.len() == 0u64 { "visual_diff.png" } else { req.out.clone() }
+    let tr = std.sys.Clock.now()
+    let renderer = sd_render_sheet(mut ctx, req.clone(), before_surfaces, after_surfaces, analysis.clone(), out_path.clone())?
+    let now2 = std.sys.Clock.now()
+    let render_ms = ba_commands.jv.ns_to_ms_round3(std.u64.saturating_sub(now2, tr))
+    .Ok(sd_build_json_report(analysis, req.tolerance, .Some(out_path), renderer, compute_ms, render_ms))
+}
 pub fn is_image_ext(ext: str) -> bool {
     match ext {
         "png" | "exr" | "tga" | "tif" | "tiff" | "bmp" | "qoi" | "jpg" | "jpeg" | "hdr" | "webp" => true,

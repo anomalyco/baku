@@ -99,10 +99,7 @@ fn build_project_inputs(files: ba_commands.assets.files.FileAccess, params: std.
 
 fn run(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, op: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let started: u64 = std.sys.Clock.now()
-    let files: ba_commands.assets.files.FileAccess = match ctx.state.runtime_fs.clone() {
-        .Some(root) => ba_commands.assets.files.FileAccess.rooted(root),
-        .None => ba_commands.assets.files.FileAccess.direct(),
-    }
+    let files: ba_commands.assets.files.FileAccess = ba_commands.assets.files.FileAccess.direct()
 
     let out_raw: str = raw_path(params, "out")?
     let out: str = files.locate(out_raw)?

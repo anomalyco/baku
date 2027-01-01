@@ -228,16 +228,17 @@ pub fn union_bounds(into: Option<[f64; 4]>, b: [f64; 4]) -> Option<[f64; 4]> {
 
 pub fn normalized_axes(m: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
     let r = ba_commands.math.Mat4.to_rows(m)
-    let x_axis = ba_commands.math.Vec3.new(r[0], r[1], r[2])
-    let y_axis = ba_commands.math.Vec3.new(r[4], r[5], r[6])
-    let z_axis = ba_commands.math.Vec3.new(r[8], r[9], r[10])
+    let x_axis = ba_commands.math.Vec3.new(r[0], r[4], r[8])
+    let y_axis = ba_commands.math.Vec3.new(r[1], r[5], r[9])
+    let z_axis = ba_commands.math.Vec3.new(r[2], r[6], r[10])
     let nx = ba_commands.math.Vec3.norm_or(x_axis, ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64))
     let ny = ba_commands.math.Vec3.norm_or(y_axis, ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64))
     let nz = ba_commands.math.Vec3.norm_or(z_axis, ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64))
+    let loc = ba_commands.math.Mat4.translation(m)
     ba_commands.math.Mat4.from_rows_arr([
-        nx.x, nx.y, nx.z, 0.0f64,
-        ny.x, ny.y, ny.z, 0.0f64,
-        nz.x, nz.y, nz.z, 0.0f64,
+        nx.x, ny.x, nz.x, loc.x,
+        nx.y, ny.y, nz.y, loc.y,
+        nx.z, ny.z, nz.z, loc.z,
         0.0f64, 0.0f64, 0.0f64, 1.0f64,
     ])
 }
@@ -283,7 +284,7 @@ pub fn Camera.of(view: ba_commands.core.geom.capture.CameraView) -> Camera {
     let m = view.matrix_world
     Camera {
         matrix: m,
-        view_mat: view_from_matrix(m),
+        view_mat: view.view,
         kind: view.kind.clone(),
         lens: view.lens_mm,
         ortho_scale: view.ortho_scale,

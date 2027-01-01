@@ -2112,6 +2112,34 @@ priv fn snow_scene_create(mut st: SceneState, move args: snow_SceneArgs) -> u32 
         coupling: coupling_opt,
     }
     let index = st.snows.len().to_u32()
+    if !args.receivers.is_empty() {
+        let rb = std.bytes.Bytes.with_capacity(args.receivers.len() * 4u64)
+        for rid in args.receivers {
+            rb.push_u32_le(rid)
+        }
+        st.custom_props.insert("snow.receivers.${index}", std.bytes.Bytes.into_vec(move rb))
+    }
+    {
+        let hb = std.bytes.Bytes.new()
+        for ci in 0u64..args.covers.len() {
+            let cover = args.covers[ci]
+            let count = cover.receiver_count.to_u64()
+            if cover.holds != 0u64 && count > 0u64 {
+                let hs = read_u32_slice(cover.holds, count)?
+                for want in 0u64..count {
+                    let on: u32 = if want < hs.len() && hs[want] != 0u32 { 1u32 } else { 0u32 }
+                    hb.push_u32_le(on)
+                }
+            } else {
+                for _w in 0u64..count {
+                    hb.push_u32_le(1u32)
+                }
+            }
+        }
+        if args.covers.len() > 0u64 {
+            st.custom_props.insert("snow.holds.${index}", std.bytes.Bytes.into_vec(move hb))
+        }
+    }
     let mut_source = SnowSource {
         id: index,
         config: args.c,
@@ -2449,13 +2477,130 @@ priv fn snow_sync_frame_contacts(mut st: SceneState, index: u32, frame: SnowCach
     }
 }
 
+priv fn snow_u32_blob(st: SceneState, key: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    match st.custom_props.get_view(key) {
+        .Some(bytes) => {
+            let n = bytes.len() / 4u64
+            for i in 0u64..n {
+                out.push(load_u32_le(bytes.view_of(), i * 4u64))
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn snow_empty_mesh(id: u32) -> SimMeshInstance {
+    SimMeshInstance {
+        id: id
+        positions: Vec.new<[f32; 3]>()
+        triangles: Vec.new<[u32; 3]>()
+        poses: Vec.new<Mat4>()
+    }
+}
+
+priv fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequest fails { FfiError } {
+    let solids = Vec.new<SimMeshInstance>()
+    let cover_surfaces = Vec.new<Vec<SimMeshInstance>>()
+    let cover_holds = Vec.new<Vec<u32>>()
+    let volume_meshes = Vec.new<SimMeshInstance>()
+    let mesh_volume_count: u64 = 0u64
+    let liquids = Vec.new<LiquidSource>()
+    match src.spec.clone() {
+        .Some(sp) => {
+            let nframes = if src.config.last_frame == std.u32.MAX {
+                fail err_invalid("snow last_frame overflow")
+            } else {
+                src.config.last_frame + 1u32
+            }
+            for sol in sp.solids {
+                if sol.kind == BA_SNOW_SOLID_MESH || sol.kind == BA_SNOW_SOLID_DEFORMING_MESH || sol.kind == BA_SNOW_SOLID_ACTOR {
+                    let res: Result<SimMeshInstance, FfiError> = try { sim_mesh_instance(st, sol.id, nframes)? }
+                    match res {
+                        .Ok(inst) => solids.push(inst),
+                        .Err(_) => fail err_invalid("snow solid mesh index"),
+                    }
+                } else {
+                    solids.push(snow_empty_mesh(sol.id))
+                }
+            }
+            let receivers = snow_u32_blob(st, "snow.receivers.${src.id}")
+            let holds_all = snow_u32_blob(st, "snow.holds.${src.id}")
+            let hold_offset: u64 = 0u64
+            for ci in 0u64..sp.covers.len() {
+                let c = sp.covers[ci]
+                let start = c.first_receiver.to_u64()
+                let count = c.receiver_count.to_u64()
+                let surfaces = Vec.with_capacity<SimMeshInstance>(count)
+                let holds = Vec.with_capacity<u32>(count)
+                for k in 0u64..count {
+                    if start + k >= receivers.len() {
+                        fail err_invalid("snow cover receiver range")
+                    }
+                    let rid = receivers[start + k]
+                    let res: Result<SimMeshInstance, FfiError> = try { sim_mesh_instance(st, rid, 1u32)? }
+                    match res {
+                        .Ok(inst) => surfaces.push(inst),
+                        .Err(_) => fail err_invalid("snow cover ${ci} receiver mesh ${rid}"),
+                    }
+                    let h: u32 = if hold_offset + k < holds_all.len() {
+                        if holds_all[hold_offset + k] != 0u32 { 1u32 } else { 0u32 }
+                    } else {
+                        1u32
+                    }
+                    holds.push(h)
+                }
+                cover_surfaces.push(surfaces)
+                cover_holds.push(holds)
+                hold_offset = hold_offset + count
+            }
+            for v in sp.volumes {
+                if v.kind == 2u32 {
+                    let res: Result<SimMeshInstance, FfiError> = try { sim_mesh_instance(st, v.id, 1u32)? }
+                    match res {
+                        .Ok(inst) => {
+                            volume_meshes.push(inst)
+                            mesh_volume_count = mesh_volume_count + 1u64
+                        },
+                        .Err(_) => fail err_invalid("snow volume mesh index"),
+                    }
+                } else {
+                    volume_meshes.push(snow_empty_mesh(v.id))
+                }
+            }
+            match sp.coupling {
+                .Some(c) => {
+                    if c.enabled != 0u32 {
+                        for li_i in 0u64..st.liquids.len() {
+                            liquids.push(st.liquids[li_i].clone())
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    SnowSceneSolveRequest {
+        source: src.clone()
+        frame: 0u32
+        solids: solids
+        cover_surfaces: cover_surfaces
+        cover_holds: cover_holds
+        volume_meshes: volume_meshes
+        liquids: liquids
+        mesh_volume_count: mesh_volume_count
+    }
+}
+
 priv fn snow_ensure_frame(mut st: SceneState, index: u32, frame: u32) -> SnowCacheFrame needs { std.sys.Fs, SimBackend } fails { FfiError } {
     if index.to_u64() >= st.snows.len() { fail err_invalid("snow index out of range") }
     let src = st.snows[index.to_u64()].clone()
     if frame > src.config.last_frame {
         fail err_engine("snow frame $frame exceeds last_frame ${src.config.last_frame}")
     }
-    let keyed_dir_opt = snow_source_keyed_dir(src)
+    let keyed_dir_opt = snow_source_keyed_dir(src.clone())
     match src.frame_bytes.lookup(frame) {
         .Some(bytes) => {
             let decoded = snow_decode_frame_bytes(bytes.view_of(), keyed_dir_opt)?
@@ -2488,7 +2633,9 @@ priv fn snow_ensure_frame(mut st: SceneState, index: u32, frame: u32) -> SnowCac
             .None => {},
         }
     }
-    let solved = try SimBackend.solve_snow_frame(src, frame)
+    let req = snow_scene_request(st, src)?
+    req.frame = frame
+    let solved = try SimBackend.solve_snow_frame_scene(req)
     match solved {
         .Ok(result) => {
             let stats = result.stats

@@ -169,9 +169,14 @@ priv fn bake_and_publish(
     let height_set: bool = false
     let delta_max_abs: f64 = 0.0
     let melt_max: f64 = 0.0
+    let metrics_text: Option<str> = .None
     for i in 0..resp.files.len() {
         let a = resp.files[i].0.clone()
         let b = resp.files[i].1.clone()
+        if a == "__metrics" {
+            metrics_text = .Some(b.clone())
+            continue
+        }
         let (map_name, payload) = if maps_contains(maps_view, a) {
             (a, b)
         } else if maps_contains(maps_view, b) {
@@ -183,7 +188,9 @@ priv fn bake_and_publish(
         if payload.ends_with(".f32") && ba_commands.path.is_file(payload) {
             ba_commands.path.remove_quiet(payload)
         }
-        let img_opt: Option<ba_commands.codec.img.RgbaF32> = if ba_commands.codec.img.is_exr(raw.view_of()) || ba_commands.codec.img.is_png(raw.view_of()) {
+        let img_opt: Option<ba_commands.codec.img.RgbaF32> = if ba_commands.codec.img.is_exr(raw.view_of()) {
+            match ba_commands.codec.img.decode_exr_rgba(raw.view_of()) { .Ok(im) => .Some(im), .Err(_) => .None }
+        } else if ba_commands.codec.img.is_png(raw.view_of()) {
             match ba_commands.svc.media.ImagingSvc.decode_f32(raw.view_of()) { .Ok(im) => .Some(im), .Err(_) => .None }
         } else {
             match rgba_from_raw(raw.view_of(), validated.width, validated.height, map_name) { .Ok(im) => .Some(im), .Err(_) => .None }
@@ -223,6 +230,40 @@ priv fn bake_and_publish(
         let final_bytes = encode_payload(raw, map_name, validated.format_kind, validated.width, validated.height)?
         let dest = ba_commands.path.join(resolved_output_dir, "${map_name}.${validated.format_ext}")
         pending.push(PendingOutput { name: map_name, path: dest, data: final_bytes })
+    }
+    match metrics_text {
+        .Some(text) => match ba_commands.jv.parse(text) {
+            .Ok(mv) => {
+                match ba_commands.jv.u64_at(mv, "covered") {
+                    .Some(v) => {
+                        covered = v
+                        covered_set = true
+                    },
+                    .None => {},
+                }
+                match ba_commands.jv.f64_at(mv, "height_min") {
+                    .Some(v) => {
+                        height_min = v
+                        height_set = true
+                    },
+                    .None => {},
+                }
+                match ba_commands.jv.f64_at(mv, "height_max") {
+                    .Some(v) => height_max = v,
+                    .None => {},
+                }
+                match ba_commands.jv.f64_at(mv, "delta_max_abs") {
+                    .Some(v) => delta_max_abs = v,
+                    .None => {},
+                }
+                match ba_commands.jv.f64_at(mv, "melt_max") {
+                    .Some(v) => melt_max = v,
+                    .None => {},
+                }
+            },
+            .Err(_) => {},
+        },
+        .None => {},
     }
     for mi in 0..validated.maps.len() {
         let want = validated.maps[mi]

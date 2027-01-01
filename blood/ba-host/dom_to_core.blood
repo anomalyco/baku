@@ -164,6 +164,43 @@ priv fn dtc_try_raw_floats(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Han
     }
 }
 
+priv fn dtc_try_raw_flag_bit(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Handle, field: str, bit: i64, on: bool) needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let cur_opt: Option<i64> = match eng.value(h) {
+        .Ok(v) => if v.field(field) is .Some(_) { .Some(v.int(field)) } else { .None }
+        .Err(_) => .None
+    }
+    match cur_opt {
+        .Some(cur) => {
+            let next = if on { cur | bit } else { cur & (bit ^ -1i64) }
+            let key = h.key
+            match eng.edit({ mut e => e.int(key, field, next) }) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn dtc_transpose16(a: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32
+    ]
+    let r = 0u64
+    while r < 4u64 {
+        let c = 0u64
+        while c < 4u64 {
+            out[c * 4u64 + r] = a[r * 4u64 + c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
 priv fn dtc_key_try_raw_i32(mut eng: ba_core.dom.NativeEngine, key: ba_core.dom.Key, field: str, value: i64) needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
     let res: Result<(), ba_core.dom.ShimError> = eng.edit({ mut e =>
         if e.value(key)?.field(field) is .Some(_) {
@@ -966,6 +1003,26 @@ priv fn dtc_find_socket(eng: ba_core.dom.NativeEngine, node_h: ba_core.dom.Handl
     .None
 }
 
+priv fn dtc_node_storage_ty(idname: str) -> str {
+    if idname == "ShaderNodeTexImage" { return "NodeTexImage" }
+    if idname == "ShaderNodeTexEnvironment" { return "NodeTexEnvironment" }
+    if idname == "ShaderNodeTexNoise" { return "NodeTexNoise" }
+    if idname == "ShaderNodeTexVoronoi" { return "NodeTexVoronoi" }
+    if idname == "ShaderNodeTexWave" { return "NodeTexWave" }
+    if idname == "ShaderNodeTexBrick" { return "NodeTexBrick" }
+    if idname == "ShaderNodeTexChecker" { return "NodeTexChecker" }
+    if idname == "ShaderNodeTexGradient" { return "NodeTexGradient" }
+    if idname == "ShaderNodeTexMagic" { return "NodeTexMagic" }
+    if idname == "ShaderNodeTexSky" { return "NodeTexSky" }
+    if idname == "ShaderNodeAttribute" { return "NodeShaderAttribute" }
+    if idname == "ShaderNodeVertexColor" { return "NodeShaderVertexColor" }
+    if idname == "ShaderNodeUVMap" { return "NodeShaderUVMap" }
+    if idname == "ShaderNodeMix" { return "NodeShaderMix" }
+    if idname == "ShaderNodeMapRange" { return "NodeMapRange" }
+    if idname == "ShaderNodeNormalMap" { return "NodeShaderNormalMap" }
+    "".clone()
+}
+
 priv fn dtc_populate_tree(mut eng: ba_core.dom.NativeEngine, refs: dtc_Refs, tree_h: ba_core.dom.Handle, td: ba_commands.dom.NodeTreeData) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
     match td.props.get_cloned("interface") {
         .Some(iface) => {
@@ -988,6 +1045,7 @@ priv fn dtc_populate_tree(mut eng: ba_core.dom.NativeEngine, refs: dtc_Refs, tre
         .None => {}
     }
     let node_map = Map.new<u64, ba_core.dom.Handle>()
+    let node_by_name = Map.new<str, ba_core.dom.Handle>()
     let nodes = td.nodes.clone()
     let ni = 0u64
     while ni < nodes.len() {
@@ -1003,30 +1061,36 @@ priv fn dtc_populate_tree(mut eng: ba_core.dom.NativeEngine, refs: dtc_Refs, tre
             }
         }
         node_map.insert(nd.id, node_h)
+        if nd.name.len() > 0u64 {
+            node_by_name.insert(nd.name.clone(), node_h)
+        }
         if nd.label.len() > 0u64 {
             dtc_try_json(mut eng, node_h, "label", ba_core.j_str(nd.label.clone()))
         }
         dtc_try_bool(mut eng, node_h, "mute", nd.mute)
         let stor_key: Option<ba_core.dom.Key> = .None
+        let mut_storage_ty = ""
         if nd.props.contains("__storage_ty") {
-            let ty = match nd.props.get_cloned("__storage_ty") {
-                .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "".clone() }
-                .None => "".clone()
+            match nd.props.get_cloned("__storage_ty") {
+                .Some(v) => match v.as_str() { .Some(s) => mut_storage_ty = s.clone(), .None => {} }
+                .None => {}
             }
-            if ty.len() > 0u64 {
-                let no_fields = Vec.new<ba_core.dom.StorageField>()
-                match eng.create_node_storage(node_h, ty.clone(), no_fields.view_of()) {
-                    .Ok(_) => {
-                        let stor_old = match eng.value(node_h) {
-                            .Ok(v) => v.ptr("storage")
-                            .Err(_) => 0u64
-                        }
-                        if stor_old != 0u64 {
-                            stor_key = .Some(ba_core.dom.Key.data(node_h.owner(), stor_old))
-                        }
+        } else {
+            mut_storage_ty = dtc_node_storage_ty(idname.clone())
+        }
+        if mut_storage_ty.len() > 0u64 {
+            let no_fields = Vec.new<ba_core.dom.StorageField>()
+            match eng.create_node_storage(node_h, mut_storage_ty.clone(), no_fields.view_of()) {
+                .Ok(_) => {
+                    let stor_old = match eng.value(node_h) {
+                        .Ok(v) => v.ptr("storage")
+                        .Err(_) => 0u64
                     }
-                    .Err(_) => {}
+                    if stor_old != 0u64 {
+                        stor_key = .Some(ba_core.dom.Key.data(node_h.owner(), stor_old))
+                    }
                 }
+                .Err(_) => {}
             }
         }
         match nd.image {
@@ -1184,6 +1248,17 @@ priv fn dtc_populate_tree(mut eng: ba_core.dom.NativeEngine, refs: dtc_Refs, tre
             }
             ki += 1u64
         }
+        if nd.parent.len() > 0u64 {
+            match node_by_name.lookup_str(nd.parent.clone()) {
+                .Some(ph) => {
+                    match eng.set_ptr(node_h, "parent", .Some(ph)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                .None => {}
+            }
+        }
         ni += 1u64
     }
     let links = td.links.clone()
@@ -1198,7 +1273,11 @@ priv fn dtc_populate_tree(mut eng: ba_core.dom.NativeEngine, refs: dtc_Refs, tre
                             match dtc_find_socket(eng, dst_node, false, lk.dst_socket.clone(), lk.dst_socket.clone(), lk.dst_index) {
                                 .Some(dst_sock) => {
                                     match eng.create_link(tree_h, src_node, src_sock, dst_node, dst_sock) {
-                                        .Ok(_) => {}
+                                        .Ok(link_h) => {
+                                            if lk.muted {
+                                                dtc_try_raw_flag_bit(mut eng, link_h, "flag", 16i64, true)
+                                            }
+                                        }
                                         .Err(_) => {}
                                     }
                                 }
@@ -1366,8 +1445,8 @@ priv fn dtc_apply_scene(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
     dtc_try_i32(mut eng, scene_h, "frame_end", sc.frame_end)
     dtc_try_i32(mut eng, scene_h, "frame_step", sc.frame_step)
     dtc_try_f32(mut eng, scene_h, "frame_subframe", sc.frame_subframe)
-    dtc_try_vec3(mut eng, scene_h, "gravity", sc.gravity)
-    dtc_try_bool(mut eng, scene_h, "use_gravity", sc.use_gravity)
+    dtc_try_raw_floats(mut eng, scene_h, "physics_settings.gravity", sc.gravity)
+    dtc_try_raw_flag_bit(mut eng, scene_h, "physics_settings.flag", 1i64, sc.use_gravity)
     dtc_try_f32(mut eng, scene_h, "unit_settings.scale_length", sc.unit_scale)
     dtc_try_str(mut eng, scene_h, "unit_settings.system", sc.unit_system.clone())
     let r = sc.render.clone()
@@ -1625,7 +1704,7 @@ priv fn dtc_make_meshes(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
         let ai = 0u64
         while ai < attrs.len() {
             let a = attrs[ai].clone()
-            let skip = a.name == "position" || a.name == "sharp_face" || a.name == "material_index" || a.name == ".corner_vert" || a.name == ".corner_edge" || a.name == ".edge_verts"
+            let skip = a.name == "position" || a.name == "sharp_face" || a.name == "sharp_edge" || a.name == "material_index" || a.name == ".corner_vert" || a.name == ".corner_edge" || a.name == ".edge_verts"
             if !skip {
                 let d = dtc_core_attr_domain(a.domain)
                 let t = dtc_core_attr_type(a.data_type)
@@ -2147,8 +2226,10 @@ priv fn dtc_object_data(refs: dtc_Refs, o: ba_commands.dom.ObjectData) -> Option
         .Light => return refs.lights.lookup(id)
         .Armature => return refs.armatures.lookup(id)
         .Curves => return refs.curves.lookup(id)
+        .Curve => return refs.curves.lookup(id)
         .PointCloud => return refs.pointclouds.lookup(id)
         .Volume => return refs.volumes.lookup(id)
+        .Text => return refs.texts.lookup(id)
         _ => {}
     }
     if o.obj_type == "MESH" { return refs.meshes.lookup(id) }
@@ -2156,8 +2237,10 @@ priv fn dtc_object_data(refs: dtc_Refs, o: ba_commands.dom.ObjectData) -> Option
     if o.obj_type == "LIGHT" { return refs.lights.lookup(id) }
     if o.obj_type == "ARMATURE" { return refs.armatures.lookup(id) }
     if o.obj_type == "CURVES" { return refs.curves.lookup(id) }
+    if o.obj_type == "CURVE" { return refs.curves.lookup(id) }
     if o.obj_type == "POINTCLOUD" { return refs.pointclouds.lookup(id) }
     if o.obj_type == "VOLUME" { return refs.volumes.lookup(id) }
+    if o.obj_type == "FONT" { return refs.texts.lookup(id) }
     .None
 }
 
@@ -2354,13 +2437,36 @@ priv fn dtc_apply_constraint(mut eng: ba_core.dom.NativeEngine, owner_h: ba_core
                 }
                 .None => {}
             }
+            match cd.props.get_cloned("pole_target".clone()) {
+                .Some(pv) => {
+                    match pv.as_str() {
+                        .Some(pn) => {
+                            if pn.len() > 0u64 {
+                                match refs.objects.lookup_str(pn.clone()) {
+                                    .Some(oh) => {
+                                        match eng.set_ptr(ch, "pole_target", .Some(oh)) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
             let pk = cd.props.keys_cloned()
             let pi = 0u64
             while pi < pk.len() {
                 let k = pk[pi].clone()
-                match cd.props.get_cloned(k.clone()) {
-                    .Some(v) => { dtc_try_json(mut eng, ch, k, v) }
-                    .None => {}
+                if k != "pole_target" {
+                    match cd.props.get_cloned(k.clone()) {
+                        .Some(v) => { dtc_try_json(mut eng, ch, k, v) }
+                        .None => {}
+                    }
                 }
                 pi += 1u64
             }
@@ -2411,6 +2517,64 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         dtc_try_bool(mut eng, h, "use_fake_user", o.use_fake_user)
         dtc_apply_idprops(mut eng, h, o.idprops.clone(), o.idprop_bytes.clone())?
         dtc_apply_props(mut eng, h, o.props.clone())
+        match o.props.get_cloned("ray_visibility".clone()) {
+            .Some(pv) => {
+                match pv.as_i64() {
+                    .Some(mask) => {
+                        dtc_try_bool(mut eng, h, "visible_camera", (mask & 1i64) != 0i64)
+                        dtc_try_bool(mut eng, h, "visible_diffuse", (mask & 2i64) != 0i64)
+                        dtc_try_bool(mut eng, h, "visible_glossy", (mask & 4i64) != 0i64)
+                        dtc_try_bool(mut eng, h, "visible_transmission", (mask & 8i64) != 0i64)
+                        dtc_try_bool(mut eng, h, "visible_volume_scatter", (mask & 16i64) != 0i64)
+                        dtc_try_bool(mut eng, h, "visible_shadow", (mask & 32i64) != 0i64)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        match o.props.get_cloned("holdout".clone()) {
+            .Some(pv) => match pv.as_bool() { .Some(b) => dtc_try_bool(mut eng, h, "is_holdout", b), .None => {} }
+            .None => {}
+        }
+        match o.props.get_cloned("shadow_catcher".clone()) {
+            .Some(pv) => match pv.as_bool() { .Some(b) => dtc_try_bool(mut eng, h, "is_shadow_catcher", b), .None => {} }
+            .None => {}
+        }
+        match o.props.get_cloned("receiver_collection".clone()) {
+            .Some(pv) => match pv.as_str() {
+                .Some(cn) => if cn.len() > 0u64 {
+                    match refs.collections.lookup_str(cn.clone()) {
+                        .Some(ch) => {
+                            match eng.set_ptr(h, "receiver_collection", .Some(ch)) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        match o.props.get_cloned("blocker_collection".clone()) {
+            .Some(pv) => match pv.as_str() {
+                .Some(cn) => if cn.len() > 0u64 {
+                    match refs.collections.lookup_str(cn.clone()) {
+                        .Some(ch) => {
+                            match eng.set_ptr(h, "blocker_collection", .Some(ch)) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
         i += 1u64
     }
     i = 0u64
@@ -2439,7 +2603,8 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         }
         dtc_try_str(mut eng, obj_h, "parent_type", o.parent_type.clone())
         dtc_try_str(mut eng, obj_h, "parent_bone", o.parent_bone.clone())
-        dtc_try_json(mut eng, obj_h, "matrix_parent_inverse", ba_core.j_f32_arr(o.matrix_parent_inverse))
+        let parentinv_core = dtc_transpose16(o.matrix_parent_inverse)
+        dtc_try_json(mut eng, obj_h, "matrix_parent_inverse", ba_core.j_f32_arr(parentinv_core))
         match o.instance_collection {
             .Some(cn) => {
                 match refs.collections.lookup_str(cn) {
@@ -2456,7 +2621,7 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         }
         match o.matrix_world_override {
             .Some(mw) => {
-                let arr: [f32; 16] = mw
+                let arr: [f32; 16] = dtc_transpose16(mw)
                 dtc_try_json(mut eng, obj_h, "matrix_world", ba_core.j_f32_arr(arr))
             }
             .None => {}
@@ -2479,7 +2644,12 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                                 .Err(_) => {}
                             }
                         }
-                        .None => {}
+                        .None => {
+                            match eng.append_empty_material_slot(obj_h) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
                     }
                     si += 1u64
                 }
@@ -2890,7 +3060,8 @@ priv fn dtc_make_actions(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                     .Ok(_) => {}
                     .Err(_) => {}
                 }
-                match eng.bind_action(owner_h, .Some(ba_core.dom.BoundAction.new(action_h, 0i32))) {
+                let slot = dtc_action_slot(doc.clone(), a.id)
+                match eng.bind_action(owner_h, .Some(ba_core.dom.BoundAction.new(action_h, slot))) {
                     .Ok(_) => {}
                     .Err(_) => {}
                 }
@@ -2935,25 +3106,29 @@ priv fn dtc_make_actions(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
 
 priv fn dtc_resolve_named(eng: ba_core.dom.NativeEngine, refs: dtc_Refs, kind: str, name: str) -> Option<ba_core.dom.Handle> {
     let k = std.text.ascii_upper_str(kind.trim())
-    if k == "" || k == "OBJECT" {
-        match refs.objects.lookup_str(name) {
+    if k == "" || k == "OBJECT" || k == "OB" {
+        match refs.objects.lookup_str(name.clone()) {
             .Some(h) => return .Some(h)
             .None => {}
         }
     }
-    if k == "MATERIAL" { return refs.materials.lookup_str(name) }
-    if k == "CAMERA" { return refs.camera_names.lookup_str(name) }
-    if k == "LIGHT" || k == "LAMP" { return refs.light_names.lookup_str(name) }
-    if k == "WORLD" { return refs.worlds.lookup_str(name) }
-    if k == "ARMARURE" || k == "ARMATURE" { return refs.armature_names.lookup_str(name) }
-    if k == "COLLECTION" { return refs.collections.lookup_str(name) }
-    if k == "IMAGE" { return refs.images.lookup_str(name) }
-    if k == "VOLUME" { return refs.volume_names.lookup_str(name) }
-    if k == "CURVES" { return refs.curve_names.lookup_str(name) }
-    if k == "POINTCLOUD" { return refs.pointcloud_names.lookup_str(name) }
-    if k == "TEXT" { return refs.text_names.lookup_str(name) }
-    if k == "MESH" { return refs.mesh_names.lookup_str(name) }
-    if k == "SCENE" {
+    if k == "MATERIAL" || k == "MA" { return refs.materials.lookup_str(name) }
+    if k == "CAMERA" || k == "CA" { return refs.camera_names.lookup_str(name) }
+    if k == "LIGHT" || k == "LAMP" || k == "LA" { return refs.light_names.lookup_str(name) }
+    if k == "WORLD" || k == "WO" { return refs.worlds.lookup_str(name) }
+    if k == "ARMARURE" || k == "ARMATURE" || k == "AR" { return refs.armature_names.lookup_str(name) }
+    if k == "COLLECTION" || k == "GR" { return refs.collections.lookup_str(name) }
+    if k == "IMAGE" || k == "IM" { return refs.images.lookup_str(name) }
+    if k == "VOLUME" || k == "VO" || k == "VS" { return refs.volume_names.lookup_str(name) }
+    if k == "CURVES" || k == "CV" { return refs.curve_names.lookup_str(name) }
+    if k == "POINTCLOUD" || k == "PT" { return refs.pointcloud_names.lookup_str(name) }
+    if k == "TEXT" || k == "TX" { return refs.text_names.lookup_str(name) }
+    if k == "MESH" || k == "ME" { return refs.mesh_names.lookup_str(name) }
+    if k == "SHADERNODETREE" || k == "NODETREE" || k == "NT" || k == "GEOMETRYNODETREE" || k == "COMPOSITORNODETREE" {
+        return refs.groups.lookup_str(name)
+    }
+    if k == "ACTION" || k == "AC" { return refs.action_names.lookup_str(name) }
+    if k == "SCENE" || k == "SC" {
         if name == "" {
             return .Some(refs.scene)
         }
@@ -2962,15 +3137,41 @@ priv fn dtc_resolve_named(eng: ba_core.dom.NativeEngine, refs: dtc_Refs, kind: s
             .Err(_) => return .Some(refs.scene)
         }
     }
-    match refs.objects.lookup_str(name) {
+    match refs.objects.lookup_str(name.clone()) {
         .Some(h) => return .Some(h)
         .None => {}
     }
-    match refs.materials.lookup_str(name) {
+    match refs.materials.lookup_str(name.clone()) {
+        .Some(h) => return .Some(h)
+        .None => {}
+    }
+    match refs.groups.lookup_str(name.clone()) {
         .Some(h) => return .Some(h)
         .None => {}
     }
     .None
+}
+
+priv fn dtc_action_slot(doc: ba_commands.dom.MemDoc, action_id: u64) -> i32 {
+    let oi = 0u64
+    while oi < doc.objects.len() {
+        let o = doc.objects[oi].clone()
+        match o.action {
+            .Some(ba) => if ba.action.id == action_id { return ba.slot }
+            .None => {}
+        }
+        oi += 1u64
+    }
+    let si = 0u64
+    while si < doc.scenes.len() {
+        let sc = doc.scenes[si].clone()
+        match sc.action {
+            .Some(ba) => if ba.action.id == action_id { return ba.slot }
+            .None => {}
+        }
+        si += 1u64
+    }
+    0i32
 }
 
 priv fn dtc_make_drivers(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, refs: dtc_Refs) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {

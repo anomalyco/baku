@@ -511,7 +511,7 @@ priv fn RefBuilder.add_entry_refs(
         .Scene => {
             let s = doc.scenes[idx]
             if s.camera is .Some(v) {
-                b.add_name(c, BlockKind.Camera, v, "camera")
+                b.add_name(c, BlockKind.Object, v, "camera")
             }
             if s.world is .Some(v) {
                 b.add_name(c, BlockKind.World, v, "world")
@@ -529,7 +529,7 @@ priv fn RefBuilder.add_entry_refs(
             for mi in 0..s.markers.len() {
                 let m = s.markers[mi]
                 if m.camera is .Some(v) {
-                    b.add_name(c, BlockKind.Camera, v, "marker.camera")
+                    b.add_name(c, BlockKind.Object, v, "marker.camera")
                 }
             }
         }

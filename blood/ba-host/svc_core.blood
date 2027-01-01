@@ -290,6 +290,14 @@ priv fn sc_apply_cycles_cfg(mut ce: ba_core.dom.NativeEngine, cfg: ba_commands.d
     if cfg.denoiser.len() > 0u64 {
         let _ = ce.rna_set_str("scene.cycles.denoiser", cfg.denoiser.clone())
     }
+    let _ = ce.rna_set_bool("scene.cycles.use_denoising", cfg.denoise)
+    if cfg.denoise_input_passes.len() > 0u64 {
+        let _ = ce.rna_set_str("scene.cycles.denoising_input_passes", cfg.denoise_input_passes.clone())
+    }
+    match cfg.denoise_use_gpu {
+        .Some(v) => { let _ = ce.rna_set_bool("scene.cycles.denoising_use_gpu", v) },
+        .None => {}
+    }
     match cfg.camera {
         .Some(cam) => {
             if cam.len() > 0u64 {
@@ -839,6 +847,287 @@ priv fn sc_evaluate_lasso(
 }
 
 // ---------------------------------------------------------------------------
+// Render camera preparation
+// ---------------------------------------------------------------------------
+
+priv fn sc_mat4_rows_json(m: ba_commands.math.Mat4) -> std.json.Value {
+    let rows = ba_commands.math.Mat4.to_rows(m)
+    let outer = ba_commands.jv.arr()
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let row = ba_commands.jv.arr()
+        let c: u64 = 0u64
+        while c < 4u64 {
+            ba_commands.jv.push(mut row, ba_commands.jv.f64_v(rows[r * 4u64 + c]))
+            c = c + 1u64
+        }
+        ba_commands.jv.push(mut outer, row)
+        r = r + 1u64
+    }
+    outer
+}
+
+priv fn sc_proj_near_far(proj: ba_commands.math.Mat4) -> (f64, f64) {
+    let a = proj.m
+    if std.f64.abs(a[15u64]) < 1e-9 {
+        let A = a[10u64]
+        let B = a[11u64]
+        let d1 = A - 1.0
+        let d2 = A + 1.0
+        if std.f64.abs(d1) > 1e-12 && std.f64.abs(d2) > 1e-12 {
+            let n = B / d1
+            let f = B / d2
+            if std.f64.is_finite(n) && std.f64.is_finite(f) && n > 0.0 && f > n {
+                return (n, f)
+            }
+        }
+    } else {
+        let A = a[10u64]
+        let B = a[11u64]
+        if std.f64.abs(A) > 1e-12 {
+            let n = (B + 1.0) / A
+            let f = (B - 1.0) / A
+            if std.f64.is_finite(n) && std.f64.is_finite(f) && n > 0.0 && f > n {
+                return (n, f)
+            }
+        }
+    }
+    (0.01, 1.0e6)
+}
+
+priv fn sc_scene_has_camera(mut ce: ba_core.dom.NativeEngine) -> bool
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match ba_core.dom.NativeEngine.snapshot(mut ce) {
+        .Ok(snap) => {
+            let root = snap.root_record()
+            let cam_ids = ba_core.scene.ids(snap, root.cameras)
+            return cam_ids.len() > 0u64
+        }
+        .Err(_) => return false
+    }
+}
+
+priv fn sc_auto_camera_rows(mut ce: ba_core.dom.NativeEngine, width: u32, height: u32)
+    -> ([f32; 16], [f32; 16]) needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let rows = match ba_core.dom.NativeEngine.inspect_objects(ce, true) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<std.json.Value>(),
+    }
+    let minv: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let maxv: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let have: bool = false
+    for row in rows {
+        match ba_core.j_get(row, "world_bbox") {
+            .Some(bb) => {
+                if !bb.is_null() {
+                    let mn_opt = sc_json_vec3_field(bb.clone(), "min")
+                    let mx_opt = sc_json_vec3_field(bb, "max")
+                    match (mn_opt, mx_opt) {
+                        (.Some(mn), .Some(mx)) => {
+                            if !have {
+                                have = true
+                                let ax: u64 = 0u64
+                                while ax < 3u64 {
+                                    minv[ax] = mn[ax]
+                                    maxv[ax] = mx[ax]
+                                    ax = ax + 1u64
+                                }
+                            } else {
+                                let ax2: u64 = 0u64
+                                while ax2 < 3u64 {
+                                    if mn[ax2] < minv[ax2] { minv[ax2] = mn[ax2] }
+                                    if mx[ax2] > maxv[ax2] { maxv[ax2] = mx[ax2] }
+                                    ax2 = ax2 + 1u64
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    let bounds = if have {
+        ba_commands.math.Aabb {
+            min: ba_commands.math.Vec3.new(minv[0u64], minv[1u64], minv[2u64]),
+            max: ba_commands.math.Vec3.new(maxv[0u64], maxv[1u64], maxv[2u64]),
+        }
+    } else {
+        ba_commands.math.Aabb.empty()
+    }
+    let pair = ba_commands.dom.raster.auto_camera_matrices(bounds, width, height)
+    let view_rows = ba_commands.math.Mat4.to_rows_f32(pair.0)
+    let proj_rows = ba_commands.math.Mat4.to_rows_f32(pair.1)
+    (view_rows, proj_rows)
+}
+
+priv fn sc_install_matrix_camera(
+    mut ce: ba_core.dom.NativeEngine,
+    view_rows: [f32; 16],
+    proj_rows: [f32; 16],
+) -> Result<(), ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let view = ba_commands.math.Mat4.from_rows_f32(view_rows)
+    let proj = ba_commands.math.Mat4.from_rows_f32(proj_rows)
+    let world = match ba_commands.math.Mat4.inv(view) {
+        .Some(w) => w,
+        .None => ba_commands.math.Mat4.identity(),
+    }
+    let a = proj.m
+    let perspective = std.f64.abs(a[15u64]) < 1e-9
+    let nf = sc_proj_near_far(proj)
+    let near = if std.f64.is_finite(nf.0) && nf.0 > 0.0 { nf.0 } else { 0.01 }
+    let far = if std.f64.is_finite(nf.1) && nf.1 > near { nf.1 } else { near + 1000.0 }
+    let m11 = a[5u64]
+    let cam_h = ce.create(ba_core.dom.Kind.Camera, "__ba_temp_camera_data")?
+    let obj_h = ce.create_object("__ba_temp_camera", .Some(cam_h))?
+    let _ = ce.set_str(cam_h, "sensor_fit", "VERTICAL")
+    let _ = ce.set_f64(cam_h, "sensor_width", 36.0)
+    let _ = ce.set_f64(cam_h, "sensor_height", 24.0)
+    if perspective {
+        let _ = ce.set_str(cam_h, "type", "PERSP")
+        let lens = if std.f64.is_finite(m11) && m11 > 1e-9 { 12.0 * m11 } else { 50.0 }
+        let _ = ce.set_f64(cam_h, "lens", lens)
+    } else {
+        let _ = ce.set_str(cam_h, "type", "ORTHO")
+        let scale = if std.f64.is_finite(m11) && m11 > 1e-9 { 2.0 / m11 } else { 6.0 }
+        let _ = ce.set_f64(cam_h, "ortho_scale", scale)
+    }
+    let _ = ce.set_f64(cam_h, "clip_start", near)
+    let _ = ce.set_f64(cam_h, "clip_end", far)
+    let _ = ce.set_f64(cam_h, "shift_x", 0.0)
+    let _ = ce.set_f64(cam_h, "shift_y", 0.0)
+    ce.set_json(obj_h, "matrix_world", sc_mat4_rows_json(world))?
+    let scene_h = ce.active_scene()?
+    ce.set_ptr(scene_h, "camera", .Some(obj_h))?
+    .Ok(())
+}
+
+priv fn sc_prepare_camera(
+    mut ce: ba_core.dom.NativeEngine,
+    camera: Option<str>,
+    view_opt: Option<[f32; 16]>,
+    proj_opt: Option<[f32; 16]>,
+    width: u32,
+    height: u32,
+) -> Result<Option<ba_core.dom.Checkpoint>, ba_core.dom.ShimError>
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let need_cam: bool = match camera.clone() {
+        .Some(c) => c.len() > 0u64,
+        .None => false,
+    }
+    let has_view: bool = match view_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_proj: bool = match proj_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_camera = sc_scene_has_camera(mut ce)
+    let need_auto = !has_camera
+    if !need_cam && !has_view && !has_proj && !need_auto {
+        return .Ok(.None)
+    }
+    let cp = ce.checkpoint()
+    match camera {
+        .Some(cam) => {
+            if cam.len() > 0u64 {
+                let _ = ce.rna_set_str("scene.camera", cam)
+            }
+        },
+        .None => {}
+    }
+    let auto_opt: Option<([f32; 16], [f32; 16])> = if need_auto || !has_view || !has_proj {
+        .Some(sc_auto_camera_rows(mut ce, width, height))
+    } else {
+        .None
+    }
+    let view_rows: [f32; 16] = match view_opt {
+        .Some(v) => v,
+        .None => match auto_opt.clone() {
+            .Some(pair) => pair.0,
+            .None => [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        },
+    }
+    let proj_rows: [f32; 16] = match proj_opt {
+        .Some(v) => v,
+        .None => match auto_opt {
+            .Some(pair) => pair.1,
+            .None => [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        },
+    }
+    sc_install_matrix_camera(mut ce, view_rows, proj_rows)?
+    .Ok(.Some(cp))
+}
+
+priv fn sc_find_channel(channels: [ba_commands.codec.img.ExrChannel], wanted: str) -> Option<Vec<f32>> {
+    for ch in channels {
+        if ch.name == wanted {
+            return .Some(ch.values.clone())
+        }
+    }
+    .None
+}
+
+priv fn sc_decode_aovs(bytes: [u8], passes: [str], px64: u64) -> Vec<(str, Vec<f32>)> {
+    let out = Vec.new<(str, Vec<f32>)>()
+    let exr = match ba_commands.codec.img.decode_exr(bytes) {
+        .Ok(e) => e,
+        .Err(_) => return out,
+    }
+    for pass in passes {
+        let low = ba_commands.jv.lower(pass.clone())
+        if low == "beauty" || low == "combined" || low == "alpha" {
+            continue
+        }
+        let ncomp: u64 = match low {
+            "depth" => 1u64,
+            "transmittance" => 1u64,
+            "holdout" => 1u64,
+            _ => 3u64,
+        }
+        if ncomp == 1u64 {
+            match sc_find_channel(exr.channels.view_of(), pass.clone()) {
+                .Some(vals) => {
+                    if vals.len() >= px64 {
+                        let one = Vec.with_capacity<f32>(px64)
+                        let i: u64 = 0u64
+                        while i < px64 {
+                            one.push(vals[i])
+                            i = i + 1u64
+                        }
+                        out.push((pass.clone(), one))
+                    }
+                },
+                .None => {}
+            }
+        } else {
+            let r_opt = sc_find_channel(exr.channels.view_of(), "${pass}.R")
+            let g_opt = sc_find_channel(exr.channels.view_of(), "${pass}.G")
+            let b_opt = sc_find_channel(exr.channels.view_of(), "${pass}.B")
+            match (r_opt, g_opt, b_opt) {
+                (.Some(rv), .Some(gv), .Some(bv)) => {
+                    if rv.len() >= px64 && gv.len() >= px64 && bv.len() >= px64 {
+                        let data = Vec.with_capacity<f32>(px64 * 3u64)
+                        let i: u64 = 0u64
+                        while i < px64 {
+                            data.push(rv[i])
+                            data.push(gv[i])
+                            data.push(bv[i])
+                            i = i + 1u64
+                        }
+                        out.push((pass.clone(), data))
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // CoreSvcLive
 // ---------------------------------------------------------------------------
 
@@ -867,18 +1156,22 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         }
         let handle = pair.0
         let ce = pair.1
-        match settings.camera {
-            .Some(cam) => {
-                if cam.len() > 0u64 {
-                    let _ = ce.rna_set_str("scene.camera", cam.clone())
+        let cp_opt = match sc_prepare_camera(mut ce, settings.camera.clone(), settings.view_matrix, settings.proj_matrix, settings.width, settings.height) {
+            .Ok(v) => v,
+            .Err(err) => {
+                if handle != 0u64 {
+                    core_slot_put(handle, move ce, dg, ar)
                 }
+                return .Err(sc_core_shim(err))
             },
-            .None => {},
         }
         let gpu_ok = gpu_available()
         let core_settings = sc_preview_settings(settings)
         let core_dev = sc_preview_device(device, gpu_ok)
         let res = ce.render_preview_output_opts(core_settings, core_dev, need_depth)
+        if cp_opt is .Some(cp) {
+            let _ = ce.restore(mut cp)
+        }
         if handle != 0u64 {
             core_slot_put(handle, move ce, dg, ar)
         }
@@ -895,39 +1188,76 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         let dg = e.doc_gen
         let ar = e.authored_rev_val
         let device = if cfg.device.len() > 0u64 { cfg.device.clone() } else { "CPU" }
-        let mut_warn = Vec.new<str>()
-        if cfg.view_matrix is .Some(_) || cfg.proj_matrix is .Some(_) {
-            mut_warn.push("live Cycles renders from the scene camera; view/proj matrix override is ignored")
-        }
         let pair = match core_slot_take_synced(e) {
             .Ok(v) => v,
             .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
         }
         let handle = pair.0
         let ce = pair.1
+        let cp = ce.checkpoint()
         sc_apply_cycles_cfg(mut ce, cfg.clone())
-        let core_cfg = sc_live_config(cfg)
+        let _cam_cp = match sc_prepare_camera(mut ce, cfg.camera.clone(), cfg.view_matrix, cfg.proj_matrix, cfg.width, cfg.height) {
+            .Ok(v) => v,
+            .Err(err) => {
+                let _ = ce.restore(mut cp)
+                if handle != 0u64 {
+                    core_slot_put(handle, move ce, dg, ar)
+                }
+                return .Err(sc_core_shim(err))
+            },
+        }
+        let core_cfg = sc_live_config(cfg.clone())
         let timeout = std.time.Duration { ns: sc_INFINITE_TIMEOUT_NS }
         let res = ce.render_cycles_output_cancellable(core_cfg, timeout, { => false }, { _fr => {} })
         let limit_warnings = ce.take_shader_limit_warnings()
+        let result_res: Result<ba_commands.dom.RenderOutput, ba_core.dom.ShimError> = match res {
+            .Ok(out) => {
+                let conv = sc_cycles_output(out, device.clone())
+                let aov_err: Option<ba_core.dom.ShimError> = .None
+                if cfg.passes.len() > 0u64 {
+                    let worker: str = if cfg.worker.len() > 0u64 {
+                        cfg.worker.clone()
+                    } else {
+                        match ba_core.cycles_live.discover_worker(Vec.new<str>()) {
+                            .Ok(p) => p,
+                            .Err(_) => "",
+                        }
+                    }
+                    if worker.len() > 0u64 {
+                        let spp: u32 = if cfg.samples > 0u32 { cfg.samples } else { 1u32 }
+                        match ce.render_cycles_aov_exr(worker, cfg.width, cfg.height, spp, device.clone(), cfg.denoise, cfg.passes.view_of()) {
+                            .Ok(bytes) => {
+                                let aovs = sc_decode_aovs(bytes.view_of(), cfg.passes.view_of(), cfg.width.to_u64() * cfg.height.to_u64())
+                                let ai: u64 = 0u64
+                                while ai < aovs.len() {
+                                    conv.aovs.push(aovs[ai].clone())
+                                    ai = ai + 1u64
+                                }
+                            },
+                            .Err(err) => { aov_err = .Some(err) },
+                        }
+                    }
+                }
+                match aov_err {
+                    .Some(err) => .Err(err),
+                    .None => {
+                        let li: u64 = 0u64
+                        while li < limit_warnings.len() {
+                            conv.warnings.push(limit_warnings[li].clone())
+                            li = li + 1u64
+                        }
+                        .Ok(conv)
+                    }
+                }
+            },
+            .Err(err) => .Err(err),
+        }
+        let _ = ce.restore(mut cp)
         if handle != 0u64 {
             core_slot_put(handle, move ce, dg, ar)
         }
-        match res {
-            .Ok(out) => {
-                let conv = sc_cycles_output(out, device)
-                let wi: u64 = 0u64
-                while wi < mut_warn.len() {
-                    conv.warnings.push(mut_warn[wi].clone())
-                    wi = wi + 1u64
-                }
-                let li: u64 = 0u64
-                while li < limit_warnings.len() {
-                    conv.warnings.push(limit_warnings[li].clone())
-                    li = li + 1u64
-                }
-                .Ok(conv)
-            },
+        match result_res {
+            .Ok(conv) => .Ok(conv),
             .Err(err) => .Err(sc_core_shim(err)),
         }
     }
@@ -977,20 +1307,20 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
             .Some(worker) => {
                 match ba_core.cycles_live.probe_worker_devices(worker) {
                     .Ok(devs) => {
-                        if gpu_enabled {
-                            let di: u64 = 0u64
-                            while di < devs.len() {
-                                out.push(devs[di].clone())
-                                di = di + 1u64
-                            }
-                        } else {
-                            let di: u64 = 0u64
-                            while di < devs.len() {
-                                if std.text.eq_ignore_ascii_case(devs[di], "CPU") {
-                                    out.push(devs[di].clone())
+                        let di: u64 = 0u64
+                        while di < devs.len() {
+                            let up = std.text.ascii_upper_str(std.text.trim(devs[di].clone()))
+                            if up.len() > 0u64 {
+                                let keep = if gpu_enabled {
+                                    true
+                                } else {
+                                    up == "CPU"
                                 }
-                                di = di + 1u64
+                                if keep && !ba_commands.jv.contains_str(out.view_of(), up.clone()) {
+                                    out.push(up.clone())
+                                }
                             }
+                            di = di + 1u64
                         }
                     },
                     .Err(_) => {},
@@ -1046,6 +1376,50 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
     ) -> Result<ba_commands.svc.types.LassoResult, ba_protocol.CommandError> {
         sc_evaluate_lasso(e, reg, cam_meta, img_w, img_h, margin)
     }
+}
+
+priv const sc_LIBRARY_LOAD_PREFIX: str = "__ba_core_library_load__:"
+priv const sc_LIBRARY_LOAD_RESULT_KEY: str = "__ba_core_library_load_result"
+
+priv fn sc_core_load_error(e: ba_core.dom.ShimError) -> str {
+    "${e.code}|${e.message}"
+}
+
+priv fn sc_core_library_load(bytes: [u8], path: str, gpu: bool)
+    -> Result<ba_commands.dom.NativeEngine, str>
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let suffix: str = path[sc_LIBRARY_LOAD_PREFIX.len()..path.len()].clone()
+    let req_val = match ba_commands.jv.parse(suffix.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err("Invalid library load request: ${msg}"),
+    }
+    let doc_path: str = match ba_core.j_get_str(req_val, "document_path") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let ce_res = if doc_path.len() > 0u64 {
+        ba_core.dom.NativeEngine.load(bytes, doc_path.clone())
+    } else {
+        ba_core.dom.NativeEngine.from_bytes(bytes)
+    }
+    let ce = match ce_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(sc_core_load_error(err)),
+    }
+    let raw = match ce.library_json("load", suffix) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(sc_core_load_error(err)),
+    }
+    let merged = match ba_core.dom.NativeEngine.exact_save(mut ce) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(sc_core_load_error(err)),
+    }
+    let next = match cmd_engine_from_core(mut ce, .Some(merged), doc_path.clone(), gpu) {
+        .Ok(e) => e,
+        .Err(msg) => return .Err("8|${msg}"),
+    }
+    next.doc.extra_props.insert(sc_LIBRARY_LOAD_RESULT_KEY.clone(), std.json.Value.Str { value: raw.clone() })
+    .Ok(next)
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1557,21 @@ priv fn sc_inspect_library(path: str) -> Result<std.json.Value, ba_protocol.Comm
         let a15 = ba_commands.jv.arr()
         for x in doc.actions { sc_jpush(mut a15, ba_commands.jv.str_v(x.name)) }
         sc_jset(mut cats, "actions", a15)
-        sc_jset(mut o, "categories", cats)
+        sc_jset(mut o, "categories", cats.clone())
+        let db = ba_commands.jv.obj()
+        let db_keys: [str; 15] = ["scenes", "objects", "meshes", "materials", "cameras", "lights", "worlds", "collections", "images", "texts", "volumes", "pointclouds", "curves", "armatures", "actions"]
+        let total: u64 = 0u64
+        for k in db_keys {
+            let arrv = ba_commands.jv.get_or_null(cats, k)
+            let items = ba_commands.jv.items(arrv.clone())
+            total = total + items.len()
+            sc_jset(mut db, k, arrv)
+        }
+        sc_jset(mut o, "datablocks", db)
+        sc_jset(mut o, "datablock_count", ba_commands.jv.u64_v(total))
+        sc_jset(mut o, "asset_count", ba_commands.jv.u64_v(0u64))
+        sc_jset(mut o, "assets", ba_commands.jv.arr())
+        sc_jset(mut o, "version", ba_commands.jv.u32_list_v([5u32, 3u32, 0u32]))
         return .Ok(o)
     }
     let compressed = ba_blend.comp_is_compressed(data)
@@ -1193,7 +1581,8 @@ priv fn sc_inspect_library(path: str) -> Result<std.json.Value, ba_protocol.Comm
     }
     let hdr = owned.header
     let layout_blocks = owned.layout.blocks.clone()
-    let libs = ba_blend.Blend.libraries(ba_blend.BlendOwned.as_view(owned))
+    let view = ba_blend.BlendOwned.as_view(owned)
+    let libs = ba_blend.Blend.libraries(view)
     sc_jset(mut o, "format", ba_commands.jv.str_v("blend"))
     sc_jset(mut o, "version", ba_commands.jv.u32_v(hdr.version.to_u32()))
     sc_jset(mut o, "pointer_size", ba_commands.jv.u32_v(hdr.pointer_size.to_u32()))
@@ -1217,6 +1606,55 @@ priv fn sc_inspect_library(path: str) -> Result<std.json.Value, ba_protocol.Comm
         sc_jset(mut cats, code, ba_commands.jv.u64_v(count))
     }
     sc_jset(mut o, "categories", cats)
+    let db = std.BTreeMap.new<str, Vec<str>>()
+    let assets_arr = ba_commands.jv.arr()
+    let total: u64 = 0u64
+    let asset_total: u64 = 0u64
+    let inspected = ba_blend.linker_inspect(view, false)
+    for entry in inspected {
+        let plural: str = entry.plural.clone()
+        if plural.len() == 0u64 {
+            continue
+        }
+        let prev = match db.get_cloned(plural.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<str>(),
+        }
+        prev.push(entry.name.clone())
+        db.insert(plural.clone(), prev)
+        total = total + 1u64
+        if entry.asset {
+            let ao = ba_commands.jv.obj()
+            sc_jset(mut ao, "type", ba_commands.jv.str_v(plural.clone()))
+            sc_jset(mut ao, "name", ba_commands.jv.str_v(entry.name.clone()))
+            sc_jset(mut ao, "description", ba_commands.jv.str_v(entry.description.clone()))
+            sc_jset(mut ao, "author", ba_commands.jv.str_v(entry.author.clone()))
+            sc_jset(mut ao, "license", ba_commands.jv.str_v(entry.license.clone()))
+            sc_jset(mut ao, "catalog_id", ba_commands.jv.str_v(entry.catalog_id.clone()))
+            sc_jset(mut ao, "catalog", ba_commands.jv.str_v(entry.catalog.clone()))
+            let tags = ba_commands.jv.arr()
+            for t in entry.tags {
+                sc_jpush(mut tags, ba_commands.jv.str_v(t.clone()))
+            }
+            sc_jset(mut ao, "tags", tags)
+            sc_jpush(mut assets_arr, ao)
+            asset_total = asset_total + 1u64
+        }
+    }
+    let db_obj = ba_commands.jv.obj()
+    let pairs = db.entries_cloned()
+    for pair in pairs {
+        let (plural, names) = pair
+        sc_jset(mut db_obj, plural, ba_commands.jv.str_list_v(names.view_of()))
+    }
+    sc_jset(mut o, "datablocks", db_obj)
+    sc_jset(mut o, "assets", assets_arr)
+    sc_jset(mut o, "datablock_count", ba_commands.jv.u64_v(total))
+    sc_jset(mut o, "asset_count", ba_commands.jv.u64_v(asset_total))
+    let ver: u32 = hdr.version.to_u32()
+    let major: u32 = ver / 100u32
+    let minor: u32 = ver % 100u32
+    sc_jset(mut o, "version", ba_commands.jv.u32_list_v([major, minor, 0u32]))
     let libs_arr = ba_commands.jv.arr()
     let li: u64 = 0u64
     while li < libs.len() {
@@ -1298,6 +1736,9 @@ pub layer BlendSvcLive: ba_commands.svc.core.BlendSvc
     }
 
     fn open_engine_blend(bytes: [u8], path: str, gpu: bool) -> Result<ba_commands.dom.NativeEngine, str> {
+        if std.text.starts_with(path.clone(), sc_LIBRARY_LOAD_PREFIX.clone()) {
+            return sc_core_library_load(bytes, path, gpu)
+        }
         cmd_engine_from_blend_bytes(bytes, path, gpu)
     }
 

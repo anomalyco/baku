@@ -843,27 +843,27 @@ priv fn percentile(sorted: [f64], q: f64) -> f64 {
     if n == 0u64 {
         return 0.0
     }
-    if n == 1u64 {
-        return sorted[0]
-    }
-    let pos = q * (n - 1u64).to_f64()
-    let lo = std.f64.floor(pos).to_u64()
-    let hi = std.f64.ceil(pos).to_u64()
-    let lo_safe = if lo >= n { n - 1u64 } else { lo }
-    let hi_safe = if hi >= n { n - 1u64 } else { hi }
-    if lo_safe == hi_safe {
-        return sorted[lo_safe]
-    }
-    let a = sorted[lo_safe]
-    let b = sorted[hi_safe]
-    let t = pos - lo_safe.to_f64()
-    return a + (b - a) * t
+    let scaled = (n.to_f64() * q).ceil()
+    let idx: u64 = if scaled < 1.0f64 { 0u64 } else if scaled > n.to_f64() { n - 1u64 } else { (scaled - 1.0f64).to_u64() }
+    sorted[idx]
 }
 
 pub fn stats(distances: [f64]) -> std.json.Value {
     let n = distances.len()
     if n == 0u64 {
-        return ba_commands.jv.null_v()
+        let z = ba_commands.jv.obj()
+        jput_u64(mut z, "count", 0u64)
+        jput_f64(mut z, "min", 0.0f64)
+        jput_f64(mut z, "max", 0.0f64)
+        jput_f64(mut z, "mean", 0.0f64)
+        jput_f64(mut z, "rms", 0.0f64)
+        jput_f64(mut z, "p50", 0.0f64)
+        jput_f64(mut z, "p90", 0.0f64)
+        jput_f64(mut z, "p95", 0.0f64)
+        jput_f64(mut z, "p99", 0.0f64)
+        jput_f64(mut z, "hausdorff", 0.0f64)
+        jput_f64(mut z, "chamfer", 0.0f64)
+        return z
     }
     let sorted = Vec.with_capacity<f64>(n)
     for i in 0..n {

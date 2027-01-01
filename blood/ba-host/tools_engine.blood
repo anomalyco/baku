@@ -742,10 +742,20 @@ priv fn te_parse_layers_value(v: std.json.Value) -> Vec<str> fails { te_FErr } {
 }
 
 priv fn te_layers_from_names(names: Vec<str>) -> Vec<ba_fluid_gpu.sequence.Layer> fails { te_FErr } {
+    if names.len() == 0u64 {
+        fail te_ferr_parse("layers must be nonempty and unique", .Some(te_fluid_usage))
+    }
     let out = Vec.with_capacity<ba_fluid_gpu.sequence.Layer>(names.len())
     let i = 0u64
     while i < names.len() {
         let name = names[i].clone()
+        let j = 0u64
+        while j < i {
+            if names[j] == name {
+                fail te_ferr_parse("layers must be nonempty and unique", .Some(te_fluid_usage))
+            }
+            j = j + 1u64
+        }
         match ba_fluid_gpu.sequence.Layer.from_name(name.clone()) {
             .Some(l) => out.push(l),
             .None => fail te_ferr_parse(
@@ -1360,6 +1370,29 @@ priv fn te_run_rain(options: te_SolveOptions, end: u32) -> std.json.Value needs 
             "--scene rain requires --out-dir",
             .Some("Choose a new or empty directory for the rain cache."),
         ),
+    }
+    let rain_dir_hint: Option<str> = .Some("Choose a new or empty directory for the rain cache.")
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir.clone())
+    match stat_res {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint)
+            }
+            let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir.clone())
+            match list_res {
+                .Ok(entries) => {
+                    if entries.len() != 0u64 {
+                        fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint)
+                    }
+                }
+                .Err(_) => fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint),
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint)
+            }
+        }
     }
     if !ba_host.gpu_available() {
         fail te_ferr_fluid(ba_fluid_gpu.err_gpu_unavailable("no GPU adapter available (max_buffer_size == 0)"))
@@ -3463,7 +3496,7 @@ priv fn te_fresh_state() -> ba_commands.state.SessionState needs { std.sys.Clock
 }
 
 pub fn engine_snapshot(payload: [u8]) -> (i32, Vec<u8>, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+    needs { HostOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
     let sub = match te_read_u8(payload) {
         .Ok(s) => s,
         .Err(e) => return (-1i32, Vec.new<u8>(), move e),
@@ -3599,7 +3632,7 @@ pub fn engine_snapshot(payload: [u8]) -> (i32, Vec<u8>, str)
             .None => {}
         }
         let out = te_obj()
-        let idle = ba_commands.handlers.session.idle_seconds(state)
+        let idle = ba_host.work_idle_ms().to_f64() / 1000.0f64
         ba_commands.jv.set(mut out, "idle_seconds", ba_commands.jv.f64_v(idle))
         ba_commands.jv.set(mut out, "gpu_state", mut_gpu)
         ba_commands.jv.set(mut out, "cache_fallback", ba_commands.jv.opt_str_v(cache_opt))

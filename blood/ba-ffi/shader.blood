@@ -79,7 +79,6 @@ priv fn shader_node_spec(ty: str) -> Option<str> {
         "hair_info" => .Some("^index:F32,intercept:F32,is_strand:F32,size:F32,tangent_normal:Vector,thickness:F32"),
         "holdout" => .Some("^holdout:Closure"),
         "hsv" => .Some("color:Color,fac:F32,hue:F32,saturation:F32,value:F32^color:Color"),
-        "ident" => .Some("^"),
         "ies_light" => .Some("ies:Asset,strength:F32,vector:Vector^fac:F32"),
         "image_texture" => .Some("alpha_type:Enum[auto~straight~premul],colorspace:Str,extension:Enum[black~clamp~mirror~periodic],filename:Asset,interpolation:Enum[closest~cubic~linear~smart],projection:Enum[box~flat~sphere~tube],projection_blend:F32!,vector:Vector^alpha:F32,color:Color"),
         "integer_math" => .Some("math_type:Enum[absolute~add~divide~divide_ceil~divide_floor~divide_round~floored_modulo~gcd~lcm~maximum~minimum~modulo~multiply~multiply_add~negate~power~sign~subtract],value1:I32,value2:I32,value3:I32^value:I32"),
@@ -188,34 +187,93 @@ priv fn shader_item_type(item: str) -> str {
     item[start..end].clone()
 }
 
+priv fn shader_input_alias(ty: str, key: str) -> str {
+    if ty == "combine_color" || ty == "separate_color" {
+        if key == "mode" { return "color_type".clone() }
+        if key == "red" { return "r".clone() }
+        if key == "green" { return "g".clone() }
+        if key == "blue" { return "b".clone() }
+        if key == "color1" { return "color".clone() }
+    }
+    if ty == "mix_color" {
+        if key == "clamp_factor" { return "use_clamp".clone() }
+        if key == "clamp_result" { return "use_clamp_result".clone() }
+        if key == "factor" { return "fac".clone() }
+    }
+    if ty == "mix_closure" || ty == "add_closure" {
+        if key == "shader1" { return "closure1".clone() }
+        if key == "shader2" { return "closure2".clone() }
+        if key == "factor" { return "fac".clone() }
+    }
+    if ty == "math" || ty == "vector_math" {
+        if key == "operation" { return "math_type".clone() }
+    }
+    if ty == "image_texture" || ty == "environment_texture" {
+        if key == "alpha" { return "alpha_type".clone() }
+        if key == "path" { return "filename".clone() }
+    }
+    key.clone()
+}
+
 priv fn shader_input_item(ty: str, key: str) -> Option<str> {
     let .Some(spec) = shader_node_spec(ty) else { return .None }
     let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return .None }
     let inputs = spec[0u64..bar].clone()
+    let want = shader_input_alias(ty, key)
+    let want_l = std.text.ascii_lower_str(want.clone())
+    let ci: Option<str> = .None
     for item in inputs.split(",") {
         if item.is_empty() {
             continue
         }
         let .Some(cp) = shader_colon(item) else { continue }
-        if item[0u64..cp] == key {
+        let k = item[0u64..cp].clone()
+        if k == want {
             return .Some(item.clone())
         }
+        if std.text.ascii_lower_str(k.clone()) == want_l {
+            ci = .Some(item.clone())
+        }
     }
-    .None
+    ci
+}
+
+priv fn shader_output_alias(ty: str, name: str) -> str {
+    if ty == "separate_color" {
+        if name == "red" { return "r".clone() }
+        if name == "green" { return "g".clone() }
+        if name == "blue" { return "b".clone() }
+    }
+    name.clone()
 }
 
 priv fn shader_output_item(ty: str, name: str) -> Option<str> {
     let .Some(spec) = shader_node_spec(ty) else { return .None }
     let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return .None }
     let outputs = spec[(bar + 1u64)..spec.len()].clone()
+    let want = shader_output_alias(ty, name)
+    let want_l = std.text.ascii_lower_str(want.clone())
+    let ci: Option<str> = .None
+    let closure_item: Option<str> = .None
     for item in outputs.split(",") {
         if item.is_empty() {
             continue
         }
         let .Some(cp) = shader_colon(item) else { continue }
-        if item[0u64..cp] == name {
+        let k = item[0u64..cp].clone()
+        if k == want {
             return .Some(item.clone())
         }
+        if std.text.ascii_lower_str(k.clone()) == want_l {
+            ci = .Some(item.clone())
+        }
+        if shader_output_is_closure(item.clone()) && closure_item.is_none() {
+            closure_item = .Some(item.clone())
+        }
+    }
+    if ci is .Some(v) { return .Some(v) }
+    if want_l == "bsdf" || want_l == "shader" {
+        return closure_item
     }
     .None
 }
@@ -231,12 +289,74 @@ priv fn shader_enum_has(item: str, label: str) -> bool {
         return false
     }
     let inside = item[(open + 1u64)..close].clone()
+    let want_l = std.text.ascii_lower_str(label.clone())
     for part in inside.split("~") {
-        if part == label {
+        if part == label || std.text.ascii_lower_str(part.clone()) == want_l {
             return true
         }
     }
     false
+}
+
+priv fn shader_enum_alias_candidates(lower: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if lower == "repeat" || lower == "periodic" {
+        out.push("periodic".clone())
+        out.push("repeat".clone())
+    } else if lower == "extend" || lower == "clamp" {
+        out.push("clamp".clone())
+        out.push("extend".clone())
+    } else if lower == "clip" || lower == "black" {
+        out.push("black".clone())
+        out.push("clip".clone())
+    } else if lower == "mirror" {
+        out.push("mirror".clone())
+    } else if lower == "triangle" || lower == "tri" {
+        out.push("tri".clone())
+    } else if lower == "sin" || lower == "sine" {
+        out.push("sine".clone())
+    } else if lower == "color" || lower == "direct coloring" {
+        out.push("Direct coloring".clone())
+        out.push("color".clone())
+    } else if lower == "melanin" || lower == "melanin concentration" {
+        out.push("Melanin concentration".clone())
+        out.push("melanin".clone())
+    } else if lower == "absorption" || lower == "absorption coefficient" {
+        out.push("Absorption coefficient".clone())
+        out.push("absorption".clone())
+    } else if lower == "visible" || lower == "is camera ray" {
+        out.push("is_camera_ray".clone())
+    }
+    out
+}
+
+priv fn shader_enum_canonical(item: str, text: str) -> Option<str> {
+    let .Some(open) = shader_find_byte(item, 91u8, 0u64, item.len()) else { return .None }
+    let .Some(close) = shader_find_byte(item, 93u8, open + 1u64, item.len()) else { return .None }
+    if close <= open + 1u64 {
+        return .None
+    }
+    let inside = item[(open + 1u64)..close].clone()
+    let want_l = std.text.ascii_lower_str(text.clone())
+    let ci: Option<str> = .None
+    for part in inside.split("~") {
+        if part == text {
+            return .Some(part.clone())
+        }
+        if std.text.ascii_lower_str(part.clone()) == want_l {
+            ci = .Some(part.clone())
+        }
+    }
+    if ci is .Some(v) { return .Some(v) }
+    for cand in shader_enum_alias_candidates(want_l) {
+        let cand_l = std.text.ascii_lower_str(cand.clone())
+        for part in inside.split("~") {
+            if part == cand || std.text.ascii_lower_str(part.clone()) == cand_l {
+                return .Some(part.clone())
+            }
+        }
+    }
+    .None
 }
 
 priv fn shader_ty_tag(t: str) -> u32 {
@@ -437,7 +557,11 @@ priv fn shader_canonical_type(name: str) -> str {
         "volume_scatter" => "scatter_volume",
         "volume_absorption" => "absorption_volume",
         "bright_contrast" => "brightness_contrast",
-        _ => name.clone(),
+        _ => if std.text.starts_with(name, "ShaderNode") || std.text.starts_with(name, "CompositorNode") {
+            lc_node_type_from_bl(name)
+        } else {
+            name.clone()
+        },
     }
 }
 
@@ -719,6 +843,30 @@ priv fn shader_set_param_core(
         .None => fail err_invalid("unknown shader node"),
     }
     let ty = st.materials[mi].graph.nodes[idx].node_type.clone()
+    if ty == "rgb_ramp" && key == "interpolation" {
+        if tag != 8u32 {
+            let valid = shader_input_names(ty, false)
+            fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
+        }
+        let up = std.text.ascii_upper_str(text)
+        if !(up == "LINEAR" || up == "CONSTANT" || up == "EASE" || up == "B_SPLINE" || up == "CARDINAL") {
+            fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [LINEAR, CONSTANT, EASE]")
+        }
+        shader_remove_incoming(mut st.materials[mi].graph, node, "interpolation")
+        let idx2 = match shader_node_index(st.materials[mi].graph, node) {
+            .Some(i) => i,
+            .None => fail err_invalid("unknown shader node"),
+        }
+        st.materials[mi].graph.nodes[idx2].params.insert("interpolation", ShaderVal.Str { v: up })
+        return
+    }
+    if (ty == "mix_float" || ty == "mix_vector") && key == "blend_type" {
+        if tag != 8u32 {
+            let valid = shader_input_names(ty, false)
+            fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
+        }
+        return
+    }
     let item = match shader_input_item(ty, key) {
         .Some(it) => it,
         .None => {
@@ -726,7 +874,23 @@ priv fn shader_set_param_core(
             fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
         },
     }
-    if !shader_input_allows(item, tag, text) {
+    let canonical = text.clone()
+    let allowed = if shader_item_type(item) == "Enum" {
+        if tag != 8u32 {
+            false
+        } else {
+            match shader_enum_canonical(item, text) {
+                .Some(c) => {
+                    canonical = c
+                    true
+                },
+                .None => false,
+            }
+        }
+    } else {
+        shader_input_allows(item, tag, text)
+    }
+    if !allowed {
         let valid = shader_input_names(ty, false)
         fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
     }
@@ -739,7 +903,11 @@ priv fn shader_set_param_core(
         .Some(i) => i,
         .None => fail err_invalid("unknown shader node"),
     }
-    st.materials[mi].graph.nodes[idx2].params.insert(key_name, move val)
+    if shader_item_type(item) == "Enum" {
+        st.materials[mi].graph.nodes[idx2].params.insert(key_name, ShaderVal.Str { v: canonical })
+    } else {
+        st.materials[mi].graph.nodes[idx2].params.insert(key_name, move val)
+    }
 }
 
 priv fn shader_link_core(
@@ -806,6 +974,12 @@ priv fn shader_link_core(
         fail err_invalid("node $dst ($dst_ty) has no input \"$input\"; valid inputs: [$valid_in]")
     }
     if closure != shader_input_is_closure(in_item) {
+        fail err_invalid("incompatible shader sockets")
+    }
+    let from_ty = shader_item_type(out_item)
+    let to_ty = shader_item_type(in_item)
+    if (from_ty == "Color" && (to_ty == "F32" || to_ty == "I32" || to_ty == "Bool"))
+        || (from_ty == "Vector" && (to_ty == "I32" || to_ty == "Bool")) {
         fail err_invalid("incompatible shader sockets")
     }
     let stack = Vec.new<u32>()

@@ -125,9 +125,17 @@ priv fn view_layers(e: ba_commands.dom.NativeEngine) -> Result<Vec<str>, ba_prot
     let layers: Vec<str> = Vec.new<str>()
     for i in 0..items.len() {
         let item = items[i].clone()
+        let object_name: Option<str> = if is_object(item.clone()) {
+            ba_commands.jv.str_at(item.clone(), "name")
+        } else {
+            .None
+        }
         match item {
-            .Str { value } => layers.push(value),
-            _ => return .Err(ba_commands.jv.err_state("checkpoint: scene.view_layers is not a list of names")),
+            .Str { value } => layers.push(value.clone()),
+            _ => match object_name {
+                .Some(n) => layers.push(n),
+                .None => return .Err(ba_commands.jv.err_state("checkpoint: scene.view_layers is not a list of names")),
+            },
         }
     }
     if layers.is_empty() {
@@ -196,23 +204,51 @@ priv fn read_identity(e: ba_commands.dom.NativeEngine) -> Result<Identity, ba_pr
     })
 }
 
-priv fn digest_of_bytes(bytes: [u8], cameras: Vec<str>) -> Result<std.json.Value, ba_protocol.CommandError> {
-    match ba_commands.blend_digest.digest_blend_doc(bytes) {
-        .Ok(_) => {}
-        .Err(e) => return .Err(ba_commands.jv.err_state("checkpoint: could not digest the scene: $e")),
+priv fn hex16(n: u64) -> str {
+    let s = ""
+    let sh: u64 = 60u64
+    loop {
+        let nibble: u64 = (n >> sh) & 15u64
+        let d = std.enc.hex_digit_lower(nibble)
+        if d < 128u8 {
+            std.text.push_byte(mut s, d)
+        }
+        if sh == 0u64 {
+            break
+        }
+        sh = sh - 4u64
     }
-    let full = ba_commands.jv.blake3_hex(bytes)
-    let scene16: str = full[0..16].clone()
-    let cams = cameras.clone()
-    ba_commands.jv.sort_strs(mut cams)
-    let arr = ba_commands.jv.arr()
-    for i in 0..cams.len() {
-        push_item(mut arr, ba_commands.jv.str_v(cams[i]))
+    s
+}
+
+priv fn encode_checkpoint_bytes(e: ba_commands.dom.NativeEngine) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.core.BlendSvc } {
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend(e, false) {
+            .Ok(bytes) => return .Ok(bytes),
+            .Err(msg) => return .Err(ba_commands.jv.err_state("checkpoint: could not encode the scene: $msg")),
+        }
+    }
+    .Ok(e.exact_save())
+}
+
+priv fn digest_of_engine(e: ba_commands.dom.NativeEngine, _cameras: Vec<str>) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let digest = match ba_commands.blend_digest.digest_engine(e) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(ba_commands.jv.err_state("checkpoint: could not digest the scene: $msg")),
+    }
+    let cams = ba_commands.jv.obj()
+    let pairs = digest.cameras.entries_cloned()
+    for i in 0..pairs.len() {
+        let name = pairs[i].0.clone()
+        let cam = pairs[i].1.clone()
+        if cam.isolated {
+            put(mut cams, name, ba_commands.jv.str_v(hex16(cam.local)))
+        }
     }
     let o = ba_commands.jv.obj()
-    put(mut o, "scene", ba_commands.jv.str_v(scene16))
-    put(mut o, "blake3", ba_commands.jv.str_v(full))
-    put(mut o, "cameras", arr)
+    put(mut o, "scene", ba_commands.jv.str_v(hex16(digest.global)))
+    put(mut o, "cameras", cams)
+    put(mut o, "datablocks", ba_commands.jv.u64_v(digest.datablocks))
     .Ok(o)
 }
 
@@ -330,8 +366,8 @@ priv fn save_into(mut ctx: ba_commands.state.CommandContext, dir: str, mut stage
         }
     }
     let identity = read_identity(ctx.engine)?
-    let bytes = ctx.engine.exact_save()
-    let digest = digest_of_bytes(bytes.view_of(), identity.cameras)?
+    let bytes = encode_checkpoint_bytes(ctx.engine.clone())?
+    let digest = digest_of_engine(ctx.engine.clone(), identity.cameras)?
     let started = std.sys.Clock.now()
     match ba_commands.path.write_atomic(scene_file, bytes.view_of(), "checkpoint") {
         .Ok(()) => {
@@ -702,8 +738,7 @@ priv fn verify_digest(fields: std.json.Value, e: ba_commands.dom.NativeEngine, g
         .Some(v) => v,
         .None => return .Err(ba_commands.jv.err_state("checkpoint: metadata has no 'digest'; the restored scene cannot be verified")),
     }
-    let bytes = e.exact_save()
-    let computed = digest_of_bytes(bytes.view_of(), got.cameras)?
+    let computed = digest_of_engine(e.clone(), got.cameras)?
     if !ba_commands.jv.eq_val(computed, recorded) {
         let cs = ba_commands.jv.encode(computed)
         let rs = ba_commands.jv.encode(recorded)
@@ -712,8 +747,8 @@ priv fn verify_digest(fields: std.json.Value, e: ba_commands.dom.NativeEngine, g
     .Ok(())
 }
 
-priv fn load_scene(mut e: ba_commands.dom.NativeEngine, path: str, fields: std.json.Value, expected: Identity) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
-    match e.file_open_exact(path) {
+priv fn load_scene(mut e: ba_commands.dom.NativeEngine, path: str, fields: std.json.Value, expected: Identity) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    match ba_commands.core.session.open_engine_file(mut e, path.clone()) {
         .Ok(_) => {}
         .Err(sh) => return .Err(ba_commands.jv.err_blender("checkpoint: could not open $path: ${ba_commands.dom.ShimError.to_str(sh)}; the checkpoint stays, do not edit or discard it")),
     }

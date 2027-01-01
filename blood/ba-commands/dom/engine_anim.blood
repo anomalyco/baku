@@ -1237,35 +1237,199 @@ priv fn da_pose_bone_basis(pb: PoseBoneData) -> [f32; 16] {
     da_mat4_arr(ba_commands.math.Mat4.from_trs(t, q, s))
 }
 
+priv fn da_axis_vec(axis: u32) -> ba_commands.math.Vec3 {
+    if axis == 0u32 { return ba_commands.math.Vec3.new(1.0, 0.0, 0.0) }
+    if axis == 1u32 { return ba_commands.math.Vec3.new(0.0, 1.0, 0.0) }
+    if axis == 2u32 { return ba_commands.math.Vec3.new(0.0, 0.0, 1.0) }
+    if axis == 3u32 { return ba_commands.math.Vec3.new(-1.0, 0.0, 0.0) }
+    if axis == 4u32 { return ba_commands.math.Vec3.new(0.0, -1.0, 0.0) }
+    ba_commands.math.Vec3.new(0.0, 0.0, -1.0)
+}
+
+priv fn da_axis_param(v: f32, max_axis: u32) -> u32 {
+    if std.f32.is_finite(v) && v >= 0.0f32 && v <= max_axis.to_f32() {
+        return v.to_u32()
+    }
+    0u32
+}
+
+priv fn da_track_to_quat(dir: ba_commands.math.Vec3, track_axis: u32, up_axis: u32) -> ba_commands.math.Quat {
+    let target_dir = ba_commands.math.Vec3.norm_or(dir, ba_commands.math.Vec3.zero())
+    if ba_commands.math.Vec3.len_sq(target_dir) < 1e-12f64 {
+        return ba_commands.math.Quat.identity()
+    }
+    let local_track = da_axis_vec(track_axis)
+    let up_ref = da_axis_vec(up_axis)
+    let q_align = ba_commands.math.Quat.from_rotation_arc(local_track, target_dir)
+    let cur_up = ba_commands.math.Quat.rotate(q_align, up_ref)
+    let proj_cur_raw = ba_commands.math.Vec3.sub(
+        cur_up,
+        ba_commands.math.Vec3.scale(target_dir, ba_commands.math.Vec3.dot(cur_up, target_dir)))
+    let proj_cur = ba_commands.math.Vec3.norm_or(proj_cur_raw, ba_commands.math.Vec3.zero())
+    let world_up: ba_commands.math.Vec3 = if std.f64.abs(target_dir.z) > 0.999f64 {
+        ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+    } else {
+        ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+    }
+    let proj_want_raw = ba_commands.math.Vec3.sub(
+        world_up,
+        ba_commands.math.Vec3.scale(target_dir, ba_commands.math.Vec3.dot(world_up, target_dir)))
+    let proj_want = ba_commands.math.Vec3.norm_or(proj_want_raw, ba_commands.math.Vec3.zero())
+    if ba_commands.math.Vec3.len_sq(proj_cur) > 1e-12f64 && ba_commands.math.Vec3.len_sq(proj_want) > 1e-12f64 {
+        let q_roll = ba_commands.math.Quat.from_rotation_arc(proj_cur, proj_want)
+        return ba_commands.math.Quat.norm(ba_commands.math.Quat.mul(q_roll, q_align))
+    }
+    ba_commands.math.Quat.norm(q_align)
+}
+
+priv fn da_constraint_inv(doc: MemDoc, oi: u64, ci: u64) -> [f32; 16] {
+    let key = "film.constraint_inv.${ci}"
+    let bytes_opt: Option<Vec<u8>> = doc.objects[oi].idprop_bytes.get_cloned(key)
+    match bytes_opt {
+        .Some(bytes) => {
+            if bytes.len() >= 64u64 {
+                let out: [f32; 16] = [0.0f32; 16]
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    out[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), i * 4u64))
+                    i = i + 1u64
+                }
+                return out
+            }
+        },
+        .None => {}
+    }
+    da_identity16()
+}
+
+priv fn da_apply_constraints(doc: MemDoc, oi: u64, base: [f32; 16], visited: Vec<u64>) -> [f32; 16] {
+    let obj = doc.objects[oi].clone()
+    if obj.constraints.is_empty() {
+        return base
+    }
+    let cur = base
+    let ci: u64 = 0u64
+    while ci < obj.constraints.len() {
+        let c = obj.constraints[ci].clone()
+        let cidx = ci
+        ci = ci + 1u64
+        if c.mute || c.influence <= 0.0f32 {
+            continue
+        }
+        let tname_opt: Option<str> = c.target.clone()
+        let tname: str = match tname_opt {
+            .Some(n) => n
+            .None => continue
+        }
+        let ti_opt = da_obj_name_idx(doc, tname)
+        let ti: u64 = match ti_opt {
+            .Some(t) => t
+            .None => continue
+        }
+        if ti == oi {
+            continue
+        }
+        let t_world: [f32; 16] = if da_vec_contains_u64(visited.clone(), ti) {
+            da_world_matrix_guarded(doc, ti, visited.clone())
+        } else {
+            let now = visited.clone()
+            now.push(oi)
+            da_world_matrix_guarded(doc, ti, now)
+        }
+        let cur_mat = da_mat4_of(cur)
+        let t_mat = da_mat4_of(t_world)
+        let cur_dec = ba_commands.math.Mat4.decompose(cur_mat)
+        let t_dec = ba_commands.math.Mat4.decompose(t_mat)
+        let cur_pos: ba_commands.math.Vec3 = cur_dec.0
+        let cur_rot: ba_commands.math.Quat = cur_dec.1
+        let cur_scale: ba_commands.math.Vec3 = cur_dec.2
+        let t_pos: ba_commands.math.Vec3 = t_dec.0
+        let t_rot: ba_commands.math.Quat = t_dec.1
+        let t_scale: ba_commands.math.Vec3 = t_dec.2
+        let inf: f64 = da_clamp_f64(c.influence.to_f64(), 0.0f64, 1.0f64)
+        let kind = ba_commands.jv.upper(std.text.trim(c.kind.clone()))
+        if kind == "TRACK_TO" {
+            let track_v = da_prop_f64(c.props.clone(), "track_axis", da_prop_f64(c.props.clone(), "p0", 5.0f64))
+            let up_v = da_prop_f64(c.props.clone(), "up_axis", da_prop_f64(c.props.clone(), "p1", 1.0f64))
+            let track_axis = da_axis_param(track_v.to_f32(), 5u32)
+            let up_axis = da_axis_param(up_v.to_f32(), 2u32)
+            let dir = ba_commands.math.Vec3.sub(t_pos, cur_pos)
+            let target_rot = da_track_to_quat(dir, track_axis, up_axis)
+            let blended_rot = ba_commands.math.Quat.slerp(cur_rot, target_rot, inf)
+            cur = da_mat4_arr(ba_commands.math.Mat4.from_trs(cur_pos, blended_rot, cur_scale))
+        } else if kind == "COPY_TRANSFORMS" {
+            let p = ba_commands.math.Vec3.lerp(cur_pos, t_pos, inf)
+            let r = ba_commands.math.Quat.slerp(cur_rot, t_rot, inf)
+            let s = ba_commands.math.Vec3.lerp(cur_scale, t_scale, inf)
+            cur = da_mat4_arr(ba_commands.math.Mat4.from_trs(p, r, s))
+        } else if kind == "COPY_LOCATION" {
+            let p = ba_commands.math.Vec3.lerp(cur_pos, t_pos, inf)
+            cur = da_mat4_arr(ba_commands.math.Mat4.from_trs(p, cur_rot, cur_scale))
+        } else if kind == "COPY_ROTATION" {
+            let r = ba_commands.math.Quat.slerp(cur_rot, t_rot, inf)
+            cur = da_mat4_arr(ba_commands.math.Mat4.from_trs(cur_pos, r, cur_scale))
+        } else if kind == "COPY_SCALE" {
+            let s = ba_commands.math.Vec3.lerp(cur_scale, t_scale, inf)
+            cur = da_mat4_arr(ba_commands.math.Mat4.from_trs(cur_pos, cur_rot, s))
+        } else if kind == "CHILD_OF" {
+            let inv_arr = da_constraint_inv(doc, oi, cidx)
+            let inv_mat = da_mat4_of(inv_arr)
+            let combined = da_mat4_of(cur)
+            let cm = ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(t_mat, inv_mat), combined)
+            let cdec = ba_commands.math.Mat4.decompose(cm)
+            let p = ba_commands.math.Vec3.lerp(cur_pos, cdec.0, inf)
+            let r = ba_commands.math.Quat.slerp(cur_rot, cdec.1, inf)
+            let s = ba_commands.math.Vec3.lerp(cur_scale, cdec.2, inf)
+            cur = da_mat4_arr(ba_commands.math.Mat4.from_trs(p, r, s))
+        }
+    }
+    cur
+}
+
 priv fn da_world_matrix_guarded(doc: MemDoc, oi: u64, visited: Vec<u64>) -> [f32; 16] {
+    if oi >= doc.objects.len() {
+        return da_identity16()
+    }
     if da_vec_contains_u64(visited.clone(), oi) {
         return da_obj_local_matrix(doc.objects[oi].clone())
     }
     let obj = doc.objects[oi].clone()
-    match obj.matrix_world_override {
-        .Some(m) => { return m }
-        .None => {}
-    }
-    let local = da_obj_local_matrix(obj.clone())
-    match obj.parent {
-        .Some(pname) => {
-            let pi_opt = da_obj_name_idx(doc, pname.clone())
-            match pi_opt {
-                .Some(pi) => {
-                    if pi == oi {
-                        return local
+    let base: [f32; 16] = match obj.matrix_world_override {
+        .Some(m) => m,
+        .None => {
+            let local = da_obj_local_matrix(obj.clone())
+            match obj.parent {
+                .Some(pname) => {
+                    let pi_opt = da_obj_name_idx(doc, pname.clone())
+                    match pi_opt {
+                        .Some(pi) => {
+                            if pi == oi {
+                                local
+                            } else {
+                                let now = visited.clone()
+                                now.push(oi)
+                                let pw = da_world_matrix_guarded(doc, pi, now)
+                                let pinv = if da_is_zero16(obj.matrix_parent_inverse) { da_identity16() } else { obj.matrix_parent_inverse }
+                                da_mat4_mul_arr(da_mat4_mul_arr(pw, pinv), local)
+                            }
+                        },
+                        .None => local
                     }
-                    let now = visited.clone()
-                    now.push(oi)
-                    let pw = da_world_matrix_guarded(doc, pi, now)
-                    let pinv = if da_is_zero16(obj.matrix_parent_inverse) { da_identity16() } else { obj.matrix_parent_inverse }
-                    da_mat4_mul_arr(da_mat4_mul_arr(pw, pinv), local)
                 },
                 .None => local
             }
-        },
-        .None => local
+        }
     }
+    if obj.constraints.is_empty() {
+        return base
+    }
+    let mut_v = visited.clone()
+    mut_v.push(oi)
+    da_apply_constraints(doc, oi, base, mut_v)
+}
+
+pub fn world_matrix_with_constraints(doc: MemDoc, oi: u64) -> [f32; 16] {
+    da_world_matrix_guarded(doc, oi, Vec.new<u64>())
 }
 
 priv fn da_vec_contains_u64(xs: Vec<u64>, needle: u64) -> bool {
@@ -3116,59 +3280,6 @@ priv fn da_array_geom(mut g: MeshGeometry, offset: [f32; 3], count: u64) -> Mesh
     g.clone()
 }
 
-priv fn da_solidify_geom(mut g: MeshGeometry, offset: f32, offset_fac: f32) -> MeshGeometry {
-    let normals = da_geom_point_normals(g.clone())
-    let base_vc = g.positions.len()
-    let sign: f32 = if offset_fac == 0.0f32 { 1.0f32 } else if offset_fac < 0.0f32 { -1.0f32 } else { 1.0f32 }
-    let dist = offset * sign
-    let i: u64 = 0u64
-    while i < base_vc {
-        let p = g.positions[i]
-        let n = normals[i]
-        g.positions.push([p[0] + n[0] * dist, p[1] + n[1] * dist, p[2] + n[2] * dist])
-        i = i + 1u64
-    }
-    let old_cv = g.corner_verts.clone()
-    let old_fo = g.face_offsets.clone()
-    let old_mi = g.material_indices.clone()
-    let old_uv = g.uvs.clone()
-    let aligned_uv = old_uv.len() == old_cv.len()
-    let new_cv = old_cv.clone()
-    let new_fo = old_fo.clone()
-    let new_mi = old_mi.clone()
-    let new_uv = old_uv.clone()
-    if old_fo.len() >= 2u64 {
-        let fc = old_fo.len() - 1u64
-        let f: u64 = 0u64
-        while f < fc {
-            let st_raw = old_fo[f]
-            let en_raw = old_fo[f + 1u64]
-            if st_raw >= 0i32 && en_raw >= 0i32 {
-                let st = st_raw.to_u64()
-                let en = en_raw.to_u64()
-                if en <= old_cv.len() && en > st {
-                    let j = en
-                    while j > st {
-                        j = j - 1u64
-                        let cv = old_cv[j]
-                        new_cv.push((cv.to_i64() + base_vc.to_i64()).to_i32())
-                        if aligned_uv { new_uv.push(old_uv[j]) }
-                    }
-                    new_fo.push(new_cv.len().to_i32())
-                    if f < old_mi.len() { new_mi.push(old_mi[f]) }
-                }
-            }
-            f = f + 1u64
-        }
-    }
-    g.corner_verts = new_cv
-    g.face_offsets = new_fo
-    g.material_indices = new_mi
-    g.uvs = if aligned_uv { new_uv } else { Vec.new<[f32; 2]>() }
-    g.edges = Vec.new<[i32; 2]>()
-    g.clone()
-}
-
 priv fn da_triangulate_geom(mut g: MeshGeometry) -> MeshGeometry {
     let pair = da_geom_triangles(g.clone())
     let tris = pair.0
@@ -3300,7 +3411,642 @@ priv fn da_find_eval_bone(bones: Vec<EvaluatedBone>, name: str) -> Option<[f32; 
     .None
 }
 
-priv fn da_eval_mesh_geometry(doc: MemDoc, oi: u64) -> Option<MeshGeometry> {
+priv fn da_geom_faces(g: MeshGeometry) -> Vec<Vec<u32>> {
+    let out = Vec.new<Vec<u32>>()
+    let fc = g.face_count()
+    let fi: u64 = 0u64
+    while fi < fc {
+        let st_raw = g.face_offsets[fi]
+        let en_raw = g.face_offsets[fi + 1u64]
+        let face = Vec.new<u32>()
+        if st_raw >= 0i32 && en_raw >= 0i32 {
+            let st = st_raw.to_u64()
+            let en = en_raw.to_u64()
+            if en <= g.corner_verts.len() && en > st {
+                let j: u64 = st
+                while j < en {
+                    let v = g.corner_verts[j]
+                    if v >= 0i32 { face.push(v.to_u32()) } else { face.push(0u32) }
+                    j = j + 1u64
+                }
+            }
+        }
+        out.push(move face)
+        fi = fi + 1u64
+    }
+    out
+}
+
+priv fn da_edge_key_u64(a: u32, b: u32) -> u64 {
+    let lo: u64 = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi: u64 = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+priv fn da_subsurf_geom(g: MeshGeometry, levels: u32, simple: bool) -> MeshGeometry {
+    let levels_u: u64 = levels.to_u64()
+    let mut_g = g.clone()
+    let mut_lvl: u64 = 0u64
+    while mut_lvl < levels_u {
+        mut_lvl = mut_lvl + 1u64
+        let faces = da_geom_faces(mut_g)
+        let nf = faces.len()
+        let base_pos = mut_g.positions.clone()
+        let nv = base_pos.len()
+        if nf == 0u64 || nv == 0u64 {
+            break
+        }
+        let face_points = Vec.with_capacity<[f32; 3]>(nf)
+        let fi0: u64 = 0u64
+        while fi0 < nf {
+            let face = faces[fi0]
+            let fl = face.len()
+            if fl == 0u64 {
+                face_points.push([0.0f32, 0.0f32, 0.0f32])
+            } else {
+                let sx = 0.0f64
+                let sy = 0.0f64
+                let sz = 0.0f64
+                let k: u64 = 0u64
+                while k < fl {
+                    let v = face[k]
+                    if v.to_u64() < nv {
+                        let p = base_pos[v.to_u64()]
+                        sx = sx + p[0].to_f64()
+                        sy = sy + p[1].to_f64()
+                        sz = sz + p[2].to_f64()
+                    }
+                    k = k + 1u64
+                }
+                let inv = 1.0f64 / fl.to_f64()
+                face_points.push([(sx * inv).to_f32(), (sy * inv).to_f32(), (sz * inv).to_f32()])
+            }
+            fi0 = fi0 + 1u64
+        }
+        let edge_map = std.BTreeMap.new<u64, u64>()
+        let edge_a = Vec.new<u32>()
+        let edge_b = Vec.new<u32>()
+        let edge_f0 = Vec.new<i64>()
+        let edge_f1 = Vec.new<i64>()
+        let edge_cnt = Vec.new<u32>()
+        let fi1: u64 = 0u64
+        while fi1 < nf {
+            let face = faces[fi1]
+            let fl = face.len()
+            if fl >= 3u64 {
+                let k: u64 = 0u64
+                while k < fl {
+                    let a = face[k]
+                    let b = face[(k + 1u64) % fl]
+                    if a != b {
+                        let key = da_edge_key_u64(a, b)
+                        match edge_map.get_cloned(key) {
+                            .Some(ei) => {
+                                let eui = ei
+                                let c = edge_cnt[eui]
+                                if c == 1u32 { edge_f1[eui] = fi1.to_i64() }
+                                edge_cnt[eui] = c + 1u32
+                            },
+                            .None => {
+                                let ei = edge_a.len()
+                                edge_map.insert(key, ei)
+                                edge_a.push(if a < b { a } else { b })
+                                edge_b.push(if a < b { b } else { a })
+                                edge_f0.push(fi1.to_i64())
+                                edge_f1.push(-1i64)
+                                edge_cnt.push(1u32)
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+            fi1 = fi1 + 1u64
+        }
+        let ne = edge_a.len()
+        let edge_pts = Vec.with_capacity<[f32; 3]>(ne)
+        let ei0: u64 = 0u64
+        while ei0 < ne {
+            let a = edge_a[ei0].to_u64()
+            let b = edge_b[ei0].to_u64()
+            let pa = base_pos[a]
+            let pb = base_pos[b]
+            let cnt = edge_cnt[ei0]
+            if cnt == 2u32 && edge_f1[ei0] >= 0i64 {
+                let f0 = edge_f0[ei0].to_u64()
+                let f1 = edge_f1[ei0].to_u64()
+                let fp0 = face_points[f0]
+                let fp1 = face_points[f1]
+                edge_pts.push([
+                    ((pa[0].to_f64() + pb[0].to_f64() + fp0[0].to_f64() + fp1[0].to_f64()) * 0.25f64).to_f32(),
+                    ((pa[1].to_f64() + pb[1].to_f64() + fp0[1].to_f64() + fp1[1].to_f64()) * 0.25f64).to_f32(),
+                    ((pa[2].to_f64() + pb[2].to_f64() + fp0[2].to_f64() + fp1[2].to_f64()) * 0.25f64).to_f32(),
+                ])
+            } else {
+                edge_pts.push([
+                    ((pa[0].to_f64() + pb[0].to_f64()) * 0.5f64).to_f32(),
+                    ((pa[1].to_f64() + pb[1].to_f64()) * 0.5f64).to_f32(),
+                    ((pa[2].to_f64() + pb[2].to_f64()) * 0.5f64).to_f32(),
+                ])
+            }
+            ei0 = ei0 + 1u64
+        }
+        let new_pos = Vec.with_capacity<[f32; 3]>(nv + ne + nf)
+        let vi0: u64 = 0u64
+        while vi0 < nv {
+            new_pos.push(base_pos[vi0])
+            vi0 = vi0 + 1u64
+        }
+        let ei1: u64 = 0u64
+        while ei1 < ne {
+            new_pos.push(edge_pts[ei1])
+            ei1 = ei1 + 1u64
+        }
+        let fi2: u64 = 0u64
+        while fi2 < nf {
+            new_pos.push(face_points[fi2])
+            fi2 = fi2 + 1u64
+        }
+        if !simple {
+            let vi1: u64 = 0u64
+            while vi1 < nv {
+                let p = base_pos[vi1]
+                let pv = ba_commands.math.Vec3.from_f32(p)
+                let mut_esum: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+                let mut_fsum: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+                let mut_ecount: u64 = 0u64
+                let mut_fcount: u64 = 0u64
+                let mut_b0: Option<ba_commands.math.Vec3> = .None
+                let mut_b1: Option<ba_commands.math.Vec3> = .None
+                let mut_bcount: u64 = 0u64
+                let ei2: u64 = 0u64
+                while ei2 < ne {
+                    let a = edge_a[ei2]
+                    let b = edge_b[ei2]
+                    if a.to_u64() == vi1 || b.to_u64() == vi1 {
+                        let other = if a.to_u64() == vi1 { b } else { a }
+                        let po = ba_commands.math.Vec3.from_f32(base_pos[other.to_u64()])
+                        let mid = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.add(pv, po), 0.5f64)
+                        mut_esum = ba_commands.math.Vec3.add(mut_esum, mid)
+                        mut_ecount = mut_ecount + 1u64
+                        if edge_cnt[ei2] != 2u32 || edge_f1[ei2] < 0i64 {
+                            mut_bcount = mut_bcount + 1u64
+                            if mut_bcount == 1u64 { mut_b0 = .Some(po) }
+                            else if mut_bcount == 2u64 { mut_b1 = .Some(po) }
+                        }
+                    }
+                    ei2 = ei2 + 1u64
+                }
+                let fi3: u64 = 0u64
+                while fi3 < nf {
+                    let face = faces[fi3]
+                    let k: u64 = 0u64
+                    let fl = face.len()
+                    let mut_has = false
+                    while k < fl {
+                        if face[k].to_u64() == vi1 { mut_has = true; break }
+                        k = k + 1u64
+                    }
+                    if mut_has {
+                        mut_fsum = ba_commands.math.Vec3.add(mut_fsum, ba_commands.math.Vec3.from_f32(face_points[fi3]))
+                        mut_fcount = mut_fcount + 1u64
+                    }
+                    fi3 = fi3 + 1u64
+                }
+                let mut_np = pv
+                if mut_bcount == 2u64 {
+                    match mut_b0 {
+                        .Some(q0) => {
+                            match mut_b1 {
+                                .Some(q1) => {
+                                    mut_np = ba_commands.math.Vec3.scale(
+                                        ba_commands.math.Vec3.add(
+                                            ba_commands.math.Vec3.scale(pv, 6.0f64),
+                                            ba_commands.math.Vec3.add(q0, q1)),
+                                        0.125f64)
+                                },
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                } else if mut_bcount == 1u64 {
+                    match mut_b0 {
+                        .Some(q0) => {
+                            mut_np = ba_commands.math.Vec3.scale(
+                                ba_commands.math.Vec3.add(
+                                    ba_commands.math.Vec3.scale(pv, 3.0f64), q0),
+                                0.25f64)
+                        },
+                        .None => {}
+                    }
+                } else if mut_bcount == 0u64 && mut_ecount > 0u64 && mut_fcount > 0u64 {
+                    let inv_e = 1.0f64 / mut_ecount.to_f64()
+                    let inv_f = 1.0f64 / mut_fcount.to_f64()
+                    let f_avg = ba_commands.math.Vec3.scale(mut_fsum, inv_f)
+                    let r_avg = ba_commands.math.Vec3.scale(mut_esum, inv_e)
+                    let val = ba_commands.math.Vec3.add(
+                        ba_commands.math.Vec3.add(f_avg, ba_commands.math.Vec3.scale(r_avg, 2.0f64)),
+                        ba_commands.math.Vec3.scale(pv, (mut_ecount.to_f64() - 3.0f64)))
+                    mut_np = ba_commands.math.Vec3.scale(val, inv_e)
+                }
+                new_pos[vi1] = ba_commands.math.Vec3.to_f32(mut_np)
+                vi1 = vi1 + 1u64
+            }
+        }
+        let new_cv = Vec.new<i32>()
+        let new_fo = Vec.new<i32>()
+        new_fo.push(0i32)
+        let new_mi = Vec.new<i32>()
+        let new_sharp = Vec.new<bool>()
+        let aligned_uv = mut_g.uvs.len() == mut_g.corner_verts.len() && mut_g.uvs.len() > 0u64
+        let new_uv = Vec.new<[f32; 2]>()
+        let face_off_len = mut_g.face_offsets.len()
+        let fi4: u64 = 0u64
+        while fi4 < nf {
+            let face = faces[fi4]
+            let fl = face.len()
+            let mval: i32 = if fi4 < mut_g.material_indices.len() { mut_g.material_indices[fi4] } else { 0i32 }
+            let sval: bool = if fi4 < mut_g.sharp_face.len() { mut_g.sharp_face[fi4] } else { false }
+            let fuv = Vec.new<[f32; 2]>()
+            let mut_fuv = [0.0f64, 0.0f64]
+            if aligned_uv && fi4 + 1u64 < face_off_len {
+                let st0 = mut_g.face_offsets[fi4]
+                let en0 = mut_g.face_offsets[fi4 + 1u64]
+                if st0 >= 0i32 && en0 >= 0i32 {
+                    let st_u = st0.to_u64()
+                    let en_u = en0.to_u64()
+                    if en_u <= mut_g.uvs.len() && en_u - st_u == fl {
+                        let k: u64 = 0u64
+                        while k < fl {
+                            let uv = mut_g.uvs[st_u + k]
+                            fuv.push(uv)
+                            mut_fuv[0] = mut_fuv[0] + uv[0].to_f64()
+                            mut_fuv[1] = mut_fuv[1] + uv[1].to_f64()
+                            k = k + 1u64
+                        }
+                        if fl > 0u64 {
+                            mut_fuv[0] = mut_fuv[0] / fl.to_f64()
+                            mut_fuv[1] = mut_fuv[1] / fl.to_f64()
+                        }
+                    }
+                }
+            }
+            if fl >= 3u64 {
+                let k: u64 = 0u64
+                while k < fl {
+                    let v = face[k]
+                    let vn = face[(k + 1u64) % fl]
+                    let vp = face[(k + fl - 1u64) % fl]
+                    let e_next = match edge_map.get_cloned(da_edge_key_u64(v, vn)) { .Some(e) => e, .None => 0u64 }
+                    let e_prev = match edge_map.get_cloned(da_edge_key_u64(vp, v)) { .Some(e) => e, .None => 0u64 }
+                    let fv: u32 = (nv + ne + fi4).to_u32()
+                    new_cv.push(v.to_i32())
+                    new_cv.push((nv + e_next).to_i32())
+                    new_cv.push(fv.to_i32())
+                    new_cv.push((nv + e_prev).to_i32())
+                    new_fo.push(new_cv.len().to_i32())
+                    new_mi.push(mval)
+                    new_sharp.push(sval)
+                    if aligned_uv && fuv.len() == fl {
+                        let uvk = fuv[k]
+                        let uvn = fuv[(k + 1u64) % fl]
+                        let uvp = fuv[(k + fl - 1u64) % fl]
+                        new_uv.push(uvk)
+                        new_uv.push([((uvk[0].to_f64() + uvn[0].to_f64()) * 0.5f64).to_f32(), ((uvk[1].to_f64() + uvn[1].to_f64()) * 0.5f64).to_f32()])
+                        new_uv.push([mut_fuv[0].to_f32(), mut_fuv[1].to_f32()])
+                        new_uv.push([((uvp[0].to_f64() + uvk[0].to_f64()) * 0.5f64).to_f32(), ((uvp[1].to_f64() + uvk[1].to_f64()) * 0.5f64).to_f32()])
+                    }
+                    k = k + 1u64
+                }
+            }
+            fi4 = fi4 + 1u64
+        }
+        let next_g = MeshGeometry.empty()
+        next_g.positions = new_pos
+        next_g.face_offsets = new_fo
+        next_g.corner_verts = new_cv
+        next_g.material_indices = new_mi
+        next_g.sharp_face = new_sharp
+        next_g.uvs = if aligned_uv { new_uv } else { Vec.new<[f32; 2]>() }
+        mut_g = next_g
+    }
+    MeshGeometry.rebuild_edges(mut mut_g)
+    mut_g
+}
+
+priv fn da_solidify_geom(mut g: MeshGeometry, thickness: f32, offset_fac: f32, even_offset: bool, flip_normals: bool, rim: bool) -> MeshGeometry {
+    let t = thickness
+    let faces = da_geom_faces(g)
+    let nf = faces.len()
+    let base_vc = g.positions.len()
+    let points = da_geom_point_normals(g.clone())
+    let face_normals = Vec.with_capacity<[f32; 3]>(nf)
+    let fi0: u64 = 0u64
+    while fi0 < nf {
+        let face = faces[fi0]
+        let n: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+        let fl = face.len()
+        if fl >= 3u64 {
+            let k: u64 = 0u64
+            while k < fl {
+                let p0 = ba_commands.math.Vec3.from_f32(g.positions[face[k].to_u64()])
+                let p1 = ba_commands.math.Vec3.from_f32(g.positions[face[(k + 1u64) % fl].to_u64()])
+                // Newell accumulation is easier with cross around origin offset by centroid; use sum of cross(p0,p1)
+                n = ba_commands.math.Vec3.add(n, ba_commands.math.Vec3.cross(p0, p1))
+                k = k + 1u64
+            }
+        }
+        let nn = ba_commands.math.Vec3.norm_or(n, ba_commands.math.Vec3.zero())
+        face_normals.push(ba_commands.math.Vec3.to_f32(nn))
+        fi0 = fi0 + 1u64
+    }
+    let scale_f = Vec.filled<f32>(base_vc, 1.0f32)
+    if even_offset {
+        let vi0: u64 = 0u64
+        while vi0 < base_vc {
+            let vn = ba_commands.math.Vec3.from_f32(points[vi0])
+            let sum = 0.0f64
+            let cnt = 0u64
+            let fi1: u64 = 0u64
+            while fi1 < nf {
+                let face = faces[fi1]
+                let k: u64 = 0u64
+                let fl = face.len()
+                let mut_has = false
+                while k < fl {
+                    if face[k].to_u64() == vi0 { mut_has = true; break }
+                    k = k + 1u64
+                }
+                if mut_has {
+                    sum = sum + ba_commands.math.Vec3.dot(vn, ba_commands.math.Vec3.from_f32(face_normals[fi1]))
+                    cnt = cnt + 1u64
+                }
+                fi1 = fi1 + 1u64
+            }
+            if cnt > 0u64 {
+                let avg = sum / cnt.to_f64()
+                if std.f64.abs(avg) > 1e-6f64 {
+                    scale_f[vi0] = (1.0f64 / avg).to_f32()
+                }
+            }
+            vi0 = vi0 + 1u64
+        }
+    }
+    let d0: f64 = (offset_fac.to_f64() - 1.0f64) * t.to_f64() * 0.5f64
+    let d1: f64 = (offset_fac.to_f64() + 1.0f64) * t.to_f64() * 0.5f64
+    let new_pos = Vec.with_capacity<[f32; 3]>(base_vc * 2u64)
+    let vi1: u64 = 0u64
+    while vi1 < base_vc {
+        let p = g.positions[vi1]
+        let n = points[vi1]
+        let sf = scale_f[vi1].to_f64()
+        new_pos.push([
+            (p[0].to_f64() + n[0].to_f64() * d0 * sf).to_f32(),
+            (p[1].to_f64() + n[1].to_f64() * d0 * sf).to_f32(),
+            (p[2].to_f64() + n[2].to_f64() * d0 * sf).to_f32(),
+        ])
+        vi1 = vi1 + 1u64
+    }
+    let vi2: u64 = 0u64
+    while vi2 < base_vc {
+        let p = g.positions[vi2]
+        let n = points[vi2]
+        let sf = scale_f[vi2].to_f64()
+        new_pos.push([
+            (p[0].to_f64() + n[0].to_f64() * d1 * sf).to_f32(),
+            (p[1].to_f64() + n[1].to_f64() * d1 * sf).to_f32(),
+            (p[2].to_f64() + n[2].to_f64() * d1 * sf).to_f32(),
+        ])
+        vi2 = vi2 + 1u64
+    }
+    let old_cv = g.corner_verts.clone()
+    let old_fo = g.face_offsets.clone()
+    let old_mi = g.material_indices.clone()
+    let old_uv = g.uvs.clone()
+    let aligned_uv = old_uv.len() == old_cv.len()
+    let new_cv = Vec.new<i32>()
+    let new_fo = Vec.new<i32>()
+    new_fo.push(0i32)
+    let new_mi = Vec.new<i32>()
+    let new_uv = Vec.new<[f32; 2]>()
+    let new_sharp = Vec.new<bool>()
+    let fi2: u64 = 0u64
+    while fi2 < nf {
+        let face = faces[fi2]
+        let fl = face.len()
+        if fl < 3u64 { fi2 = fi2 + 1u64; continue }
+        let mval: i32 = if fi2 < old_mi.len() { old_mi[fi2] } else { 0i32 }
+        let st0 = if fi2 < old_fo.len() { old_fo[fi2] } else { 0i32 }
+        let en0 = if fi2 + 1u64 < old_fo.len() { old_fo[fi2 + 1u64] } else { 0i32 }
+        // top layer (layer1, offset + base_vc) keeps original winding
+        let k: u64 = 0u64
+        while k < fl {
+            let v = face[k]
+            new_cv.push((v.to_u64() + base_vc).to_i32())
+            if aligned_uv && st0 >= 0i32 && en0 >= 0i32 && en0.to_u64() <= old_uv.len() {
+                let j = st0.to_u64() + k
+                if j < old_uv.len() { new_uv.push(old_uv[j]) }
+            }
+            k = k + 1u64
+        }
+        new_fo.push(new_cv.len().to_i32())
+        new_mi.push(mval)
+        new_sharp.push(false)
+        // bottom layer (layer0) reversed winding
+        let j0: u64 = fl
+        while j0 > 0u64 {
+            j0 = j0 - 1u64
+            let v = face[j0]
+            new_cv.push(v.to_i32())
+            if aligned_uv && st0 >= 0i32 && en0 >= 0i32 && en0.to_u64() <= old_uv.len() {
+                let idx = st0.to_u64() + j0
+                if idx < old_uv.len() { new_uv.push(old_uv[idx]) }
+            }
+        }
+        new_fo.push(new_cv.len().to_i32())
+        new_mi.push(mval)
+        new_sharp.push(false)
+        fi2 = fi2 + 1u64
+    }
+    if rim {
+        let edge_map = std.BTreeMap.new<u64, u64>()
+        let e_a = Vec.new<u32>()
+        let e_b = Vec.new<u32>()
+        let e_cnt = Vec.new<u32>()
+        let fi3: u64 = 0u64
+        while fi3 < nf {
+            let face = faces[fi3]
+            let fl = face.len()
+            if fl >= 3u64 {
+                let k: u64 = 0u64
+                while k < fl {
+                    let a = face[k]
+                    let b = face[(k + 1u64) % fl]
+                    if a != b {
+                        let key = da_edge_key_u64(a, b)
+                        match edge_map.get_cloned(key) {
+                            .Some(ei) => { let c = e_cnt[ei]
+                            e_cnt[ei] = c + 1u32 },
+                            .None => { let ei = e_a.len()
+                            edge_map.insert(key, ei)
+                            e_a.push(if a < b { a } else { b })
+                            e_b.push(if a < b { b } else { a })
+                            e_cnt.push(1u32) }
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+            fi3 = fi3 + 1u64
+        }
+        let fi4: u64 = 0u64
+        while fi4 < nf {
+            let face = faces[fi4]
+            let fl = face.len()
+            if fl >= 3u64 {
+                let k: u64 = 0u64
+                while k < fl {
+                    let u = face[k]
+                    let v = face[(k + 1u64) % fl]
+                    if u != v {
+                        let key = da_edge_key_u64(u, v)
+                        match edge_map.get_cloned(key) {
+                            .Some(ei) => {
+                                if e_cnt[ei] == 1u32 {
+                                    let u0 = u.to_i32()
+                                    let v0 = v.to_i32()
+                                    let v1 = (v.to_u64() + base_vc).to_i32()
+                                    let u1 = (u.to_u64() + base_vc).to_i32()
+                                    new_cv.push(u0)
+                                    new_cv.push(v0)
+                                    new_cv.push(v1)
+                                    new_cv.push(u1)
+                                    new_fo.push(new_cv.len().to_i32())
+                                    new_mi.push(0i32)
+                                    new_sharp.push(false)
+                                    if aligned_uv {
+                                        new_uv.push([0.0f32, 0.0f32])
+                                        new_uv.push([0.0f32, 0.0f32])
+                                        new_uv.push([0.0f32, 0.0f32])
+                                        new_uv.push([0.0f32, 0.0f32])
+                                    }
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+            fi4 = fi4 + 1u64
+        }
+    }
+    g.positions = new_pos
+    g.corner_verts = new_cv
+    g.face_offsets = new_fo
+    g.material_indices = new_mi
+    g.uvs = if aligned_uv { new_uv } else { Vec.new<[f32; 2]>() }
+    g.sharp_face = new_sharp
+    g.edges = Vec.new<[i32; 2]>()
+    if flip_normals {
+        // reverse every face in the output
+        let out_cv = Vec.new<i32>()
+        let out_fo = Vec.new<i32>()
+        out_fo.push(0i32)
+        let nf2 = g.face_count()
+        let f2: u64 = 0u64
+        while f2 < nf2 {
+            let a = g.face_offsets[f2]
+            let b = g.face_offsets[f2 + 1u64]
+            if a >= 0i32 && b >= 0i32 {
+                let st = a.to_u64()
+                let en = b.to_u64()
+                let j = en
+                while j > st {
+                    j = j - 1u64
+                    out_cv.push(g.corner_verts[j])
+                }
+                out_fo.push(out_cv.len().to_i32())
+            }
+            f2 = f2 + 1u64
+        }
+        g.corner_verts = out_cv
+        g.face_offsets = out_fo
+    }
+    MeshGeometry.rebuild_edges(mut g)
+    g.clone()
+}
+
+priv fn da_smooth_geom(mut g: MeshGeometry, factor: f32, iterations: u32) -> MeshGeometry {
+    let faces = da_geom_faces(g.clone())
+    let nv = g.positions.len()
+    let iter: u64 = iterations.to_u64()
+    let f: f64 = da_clamp_f64(factor.to_f64(), 0.0f64, 1.0f64)
+    let it: u64 = 0u64
+    while it < iter {
+        let next_pos = g.positions.clone()
+        let vi: u64 = 0u64
+        while vi < nv {
+            let sum = ba_commands.math.Vec3.zero()
+            let cnt: u64 = 0u64
+            let fi: u64 = 0u64
+            while fi < faces.len() {
+                let face = faces[fi]
+                let fl = face.len()
+                let mut_has = false
+                let mut_prev: u32 = 0u32
+                let mut_next: u32 = 0u32
+                let k: u64 = 0u64
+                while k < fl {
+                    if face[k].to_u64() == vi {
+                        mut_has = true
+                        mut_prev = face[(k + fl - 1u64) % fl]
+                        mut_next = face[(k + 1u64) % fl]
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if mut_has {
+                    sum = ba_commands.math.Vec3.add(sum, ba_commands.math.Vec3.from_f32(g.positions[mut_prev.to_u64()]))
+                    sum = ba_commands.math.Vec3.add(sum, ba_commands.math.Vec3.from_f32(g.positions[mut_next.to_u64()]))
+                    cnt = cnt + 2u64
+                }
+                fi = fi + 1u64
+            }
+            if cnt > 0u64 {
+                let avg = ba_commands.math.Vec3.scale(sum, 1.0f64 / cnt.to_f64())
+                let p = ba_commands.math.Vec3.from_f32(g.positions[vi])
+                let np = ba_commands.math.Vec3.lerp(p, avg, f)
+                next_pos[vi] = ba_commands.math.Vec3.to_f32(np)
+            }
+            vi = vi + 1u64
+        }
+        g.positions = next_pos
+        it = it + 1u64
+    }
+    g.clone()
+}
+
+priv fn da_prop_str_flag(m: ModifierData, key: str, want: str) -> bool {
+    match m.props.get_cloned(key) {
+        .Some(.Str { value }) => ba_commands.jv.upper(value.clone()) == want,
+        _ => false
+    }
+}
+
+priv fn da_mod_prop_bool(m: ModifierData, key: str, bit: i64) -> bool {
+    match m.props.get_cloned(key) {
+        .Some(v) => {
+            match v.as_bool() {
+                .Some(b) => b,
+                .None => da_prop_i64(m.props.clone(), key, 0i64) != 0i64
+            }
+        },
+        .None => (da_prop_i64(m.props.clone(), "flags", 0i64) & bit) != 0i64
+    }
+}
+priv fn da_eval_mesh_geometry_mode(doc: MemDoc, oi: u64, viewport: bool) -> Option<MeshGeometry> {
     if oi >= doc.objects.len() {
         return .None
     }
@@ -3386,8 +4132,14 @@ priv fn da_eval_mesh_geometry(doc: MemDoc, oi: u64) -> Option<MeshGeometry> {
     while mi_loop < mods.len() {
         let m = mods[mi_loop].clone()
         mi_loop = mi_loop + 1u64
-        if !m.show_render {
-            continue
+        if viewport {
+            if !m.show_viewport {
+                continue
+            }
+        } else {
+            if !m.show_render {
+                continue
+            }
         }
         let kind = ba_commands.jv.upper(std.text.trim(m.kind.clone()))
         if kind == "MIRROR" {
@@ -3432,9 +4184,52 @@ priv fn da_eval_mesh_geometry(doc: MemDoc, oi: u64) -> Option<MeshGeometry> {
             g_out = da_array_geom(mut g_out, off, cnt.to_u64())
         } else if kind == "SOLIDIFY" {
             let props = m.props.clone()
-            let off = da_prop_f64(props.clone(), "offset", 0.01f64).to_f32()
-            let fac = da_prop_f64(props.clone(), "offset_fac", -1.0f64).to_f32()
-            g_out = da_solidify_geom(mut g_out, off, fac)
+            let thick = da_prop_f64(props.clone(), "thickness", da_prop_f64(props.clone(), "offset", da_prop_f64(props.clone(), "param0", 0.01f64))).to_f32()
+            let fac = da_prop_f64(props.clone(), "offset_fac", da_prop_f64(props.clone(), "param1", -1.0f64)).to_f32()
+            let rim = da_mod_prop_bool(m.clone(), "use_rim", 1i64)
+            let even = da_mod_prop_bool(m.clone(), "use_even_offset", 2i64)
+            let flip = da_mod_prop_bool(m.clone(), "use_flip_normals", 32i64)
+            g_out = da_solidify_geom(mut g_out, thick, fac, even, flip, rim)
+        } else if kind == "SUBSURF" {
+            let props = m.props.clone()
+            let lv_base = da_prop_i64(props.clone(), "levels", 1i64)
+            let lv = if viewport {
+                lv_base
+            } else {
+                da_prop_i64(props.clone(), "renderLevels", da_prop_i64(props.clone(), "render_levels", lv_base))
+            }
+            let lv_u: u32 = if lv <= 0i64 { 0u32 } else { lv.to_u32() }
+            let simple = da_prop_i64(props.clone(), "subdivType", 0i64) == 1i64 || da_prop_str_flag(m.clone(), "subdivision_type", "SIMPLE")
+            g_out = da_subsurf_geom(g_out.clone(), lv_u, simple)
+        } else if kind == "BEVEL" {
+            let props = m.props.clone()
+            let width = da_prop_f64(props.clone(), "width", da_prop_f64(props.clone(), "value", da_prop_f64(props.clone(), "param0", 0.1f64))).to_f32()
+            let affect_verts = da_prop_i64(props.clone(), "affect_type", 1i64) == 0i64 || da_prop_str_flag(m.clone(), "affect", "VERTICES")
+            g_out = ba_commands.core.mesh.bmesh_ops.bevel_modifier_geometry(g_out.clone(), width, affect_verts)
+        } else if kind == "SMOOTH" {
+            let props = m.props.clone()
+            let factor = da_prop_f64(props.clone(), "factor", 0.5f64).to_f32()
+            let iters = da_prop_i64(props.clone(), "iterations", da_prop_i64(props.clone(), "repeat", 1i64))
+            let it_u: u32 = if iters <= 0i64 { 0u32 } else { iters.to_u32() }
+            g_out = da_smooth_geom(mut g_out, factor, it_u)
+        } else if kind == "DISPLACE" {
+            let props = m.props.clone()
+            let strength = da_prop_f64(props.clone(), "strength", da_prop_f64(props.clone(), "param0", 0.0f64)).to_f32()
+            let mid = da_prop_f64(props.clone(), "mid_level", da_prop_f64(props.clone(), "midlevel", da_prop_f64(props.clone(), "param1", 0.5f64))).to_f32()
+            if strength != 0.0f32 || mid != 1.0f32 {
+                let dv = strength * (1.0f32 - mid)
+                let dir_x = da_prop_f64(props.clone(), "direction_x", 0.0f64).to_f32()
+                let dir_y = da_prop_f64(props.clone(), "direction_y", 0.0f64).to_f32()
+                let dir_z = da_prop_f64(props.clone(), "direction_z", 1.0f64).to_f32()
+                let vi: u64 = 0u64
+                while vi < g_out.positions.len() {
+                    let p = g_out.positions[vi]
+                    g_out.positions[vi] = [p[0] + dir_x * dv, p[1] + dir_y * dv, p[2] + dir_z * dv]
+                    vi = vi + 1u64
+                }
+            }
+        } else if kind == "SHRINKWRAP" {
+            g_out = da_shrinkwrap_geom(doc, oi, g_out.clone(), m.clone())
         } else if kind == "TRIANGULATE" {
             g_out = da_triangulate_geom(mut g_out)
         } else if kind == "ARMATURE" {
@@ -3443,6 +4238,86 @@ priv fn da_eval_mesh_geometry(doc: MemDoc, oi: u64) -> Option<MeshGeometry> {
     }
     g_out.point_normals = da_geom_point_normals(g_out.clone())
     .Some(g_out)
+}
+
+priv fn da_shrinkwrap_geom(doc: MemDoc, oi: u64, g_in: MeshGeometry, m: ModifierData) -> MeshGeometry {
+    let g = g_in.clone()
+    let tname_opt: Option<str> = m.object.clone()
+    let tname: str = match tname_opt {
+        .Some(n) => n
+        .None => return g.clone()
+    }
+    let ti_opt = da_obj_name_idx(doc.clone(), tname)
+    let ti: u64 = match ti_opt {
+        .Some(t) => t,
+        .None => return g.clone()
+    }
+    if ti == oi {
+        return g.clone()
+    }
+    let tg: MeshGeometry = match da_eval_mesh_geometry(doc.clone(), ti) {
+        .Some(x) => x,
+        .None => return g.clone()
+    }
+    let trip = da_geom_triangles(tg.clone())
+    let ttris = trip.0
+    if ttris.len() == 0u64 || tg.positions.len() == 0u64 {
+        return g.clone()
+    }
+    let sw = da_mat4_of(da_world_matrix_doc(doc.clone(), oi))
+    let sw_inv_opt = ba_commands.math.Mat4.inv(sw)
+    let sw_inv = match sw_inv_opt {
+        .Some(x) => x,
+        .None => return g.clone()
+    }
+    let tw = da_mat4_of(da_world_matrix_doc(doc.clone(), ti))
+    let tpos_world = Vec.with_capacity<ba_commands.math.Vec3>(tg.positions.len())
+    let pi: u64 = 0u64
+    while pi < tg.positions.len() {
+        tpos_world.push(ba_commands.math.Mat4.transform_point(tw, ba_commands.math.Vec3.from_f32(tg.positions[pi])))
+        pi = pi + 1u64
+    }
+    let offset: f64 = da_prop_f64(m.props.clone(), "offset", da_prop_f64(m.props.clone(), "param0", 0.0f64))
+    let vi: u64 = 0u64
+    while vi < g.positions.len() {
+        let pw = ba_commands.math.Mat4.transform_point(sw, ba_commands.math.Vec3.from_f32(g.positions[vi]))
+        let best = pw
+        let best_d = 1.0e300f64
+        let best_n = ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+        let tri_i: u64 = 0u64
+        while tri_i < ttris.len() {
+            let t = ttris[tri_i]
+            let ia = t[0].to_u64()
+            let ib = t[1].to_u64()
+            let ic = t[2].to_u64()
+            if ia < tpos_world.len() && ib < tpos_world.len() && ic < tpos_world.len() {
+                let a = tpos_world[ia]
+                let b = tpos_world[ib]
+                let c = tpos_world[ic]
+                let cp_res = ba_commands.math.closest_point_on_tri(pw, a, b, c)
+                let cp = cp_res.0
+                let d = ba_commands.math.Vec3.dist_sq(pw, cp)
+                if d < best_d {
+                    best_d = d
+                    best = cp
+                    let nrm = ba_commands.math.tri_normal(a, b, c)
+                    let nlen = ba_commands.math.Vec3.len(nrm)
+                    if nlen > 1e-12f64 {
+                        best_n = ba_commands.math.Vec3.scale(nrm, 1.0f64 / nlen)
+                    }
+                }
+            }
+            tri_i = tri_i + 1u64
+        }
+        let target_world = ba_commands.math.Vec3.add(best, ba_commands.math.Vec3.scale(best_n, offset))
+        let local_new = ba_commands.math.Mat4.transform_point(sw_inv, target_world)
+        g.positions[vi] = local_new.to_f32()
+        vi = vi + 1u64
+    }
+    g.clone()
+}
+priv fn da_eval_mesh_geometry(doc: MemDoc, oi: u64) -> Option<MeshGeometry> {
+    da_eval_mesh_geometry_mode(doc, oi, false)
 }
 
 priv fn da_object_kind(obj: ObjectData) -> str {
@@ -4999,6 +5874,71 @@ pub fn NativeEngine.evaluated_mesh_named(e: NativeEngine, name: str) -> Result<E
         ei = ei + 1u64
     }
     .Err(ShimError.missing("mesh object ${name}"))
+}
+
+pub fn NativeEngine.evaluated_mesh_named_viewport(e: NativeEngine, name: str) -> Result<EvaluatedMesh, ShimError> {
+    let doc = e.doc.clone()
+    let oi_opt = da_obj_name_idx(doc.clone(), name.clone())
+    let oi: u64 = match oi_opt {
+        .Some(i) => i,
+        .None => {
+            let ei: u64 = 0u64
+            while ei < doc.objects.len() {
+                if doc.objects[ei].name == name {
+                    return .Err(ShimError.missing("entity ${name} has no evaluated mesh geometry"))
+                }
+                ei = ei + 1u64
+            }
+            return .Err(ShimError.missing("mesh object ${name}"))
+        }
+    }
+    let obj = doc.objects[oi].clone()
+    let mi_opt = da_mesh_idx_by_id(doc.clone(), obj.data_id)
+    let mi: u64 = match mi_opt {
+        .Some(x) => x,
+        .None => {
+            if obj.obj_type == "MESH" {
+                match da_mesh_idx_by_name(doc.clone(), obj.name.clone()) {
+                    .Some(x) => x,
+                    .None => return .Err(ShimError.missing("mesh object ${name}"))
+                }
+            } else {
+                return .Err(ShimError.missing("mesh object ${name}"))
+            }
+        }
+    }
+    let mesh = doc.meshes[mi].clone()
+    let g: MeshGeometry = match da_eval_mesh_geometry_mode(doc.clone(), oi, true) {
+        .Some(x) => x,
+        .None => return .Err(ShimError.missing("mesh object ${name}"))
+    }
+    let id = da_id16("Object", obj.name.clone(), obj.id)
+    let em = EvaluatedMesh.new(id, obj.name.clone())
+    em.geometry = da_id16("Mesh", mesh.name.clone(), mesh.id)
+    let world = da_world_matrix_doc(doc.clone(), oi)
+    em.transform = ba_commands.math.Mat4.to_affine(da_mat4_of(world))
+    let pair = da_geom_triangles(g.clone())
+    em.positions = g.positions.clone()
+    em.triangles = pair.0
+    em.material_indices = pair.1
+    em.normals = MeshGeometry.compute_vertex_normals(g.clone())
+    em.uvs = da_mesh_vertex_uvs(mesh.clone(), g.clone())
+    em.materials = if mesh.materials.len() > 0u64 { mesh.materials.clone() } else { obj.material_slots.clone() }
+    .Ok(em)
+}
+
+pub fn NativeEngine.evaluated_polygon_mesh_viewport(e: NativeEngine, object: Handle) -> Result<Option<MeshGeometry>, ShimError> {
+    if object.kind != Kind.Object {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    let oi = match da_obj_idx_by_id(e.doc, object.id) {
+        .Some(x) => x,
+        .None => return .Err(ShimError.removed("unknown object"))
+    }
+    match da_eval_mesh_geometry_mode(e.doc.clone(), oi, true) {
+        .Some(g) => .Ok(.Some(g)),
+        .None => .Ok(.None)
+    }
 }
 
 pub fn NativeEngine.evaluated_polygon_mesh(e: NativeEngine, object: Handle) -> Result<Option<MeshGeometry>, ShimError> {

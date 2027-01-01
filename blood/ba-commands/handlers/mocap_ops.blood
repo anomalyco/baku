@@ -566,7 +566,9 @@ pub fn handle_info(
                 ai = ai + 1u64;
             }
         },
-        .None => {},
+        .None => {
+            agent_frames = clip.root_pos.len();
+        },
     }
 
     let file_hash = ba_commands.jv.blake3_hex(bytes.view_of());
@@ -607,19 +609,29 @@ pub fn handle_info(
 // File helpers
 // ============================================================================
 
+priv fn mocap_io_err(what: str, path: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    match e.kind {
+        .NotFound => ba_commands.jv.err_not_found("cannot read ${what} '${path}': No such file or directory (os error 2)"),
+        _ => ba_commands.jv.err_io("reading", path, e),
+    }
+}
+
 priv fn read_file_bytes(what: str, path: str) -> Result<Vec<u8>, ba_protocol.CommandError>
     needs { ba_commands.svc.host.CmdEnv }
 {
     let r = ba_commands.path.read_bytes(path);
     match r {
         .Ok(b) => .Ok(b),
-        .Err(e) => .Err(ba_commands.jv.err_io("reading", path, e)),
+        .Err(e) => .Err(mocap_io_err(what, path, e)),
     }
 }
 
 priv fn read_file_text(what: str, path: str) -> Result<str, ba_protocol.CommandError>
     needs { ba_commands.svc.host.CmdEnv }
 {
+    if !ba_commands.path.is_file(path) {
+        return .Err(ba_commands.jv.err_not_found("cannot read ${what} '${path}': No such file or directory (os error 2)"))
+    }
     let r = ba_commands.path.read_text(path);
     match r {
         .Ok(s) => .Ok(s),

@@ -420,6 +420,10 @@ priv layer actor_armature_sim_tests_simmock: SimBackend {
         let _ = frame
         fail err_backend_unwired("mock_sim", "solve_snow_frame")
     }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock_sim", "solve_snow_frame_scene")
+    }
     fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError } {
         let _ = input
         let _ = flags
@@ -501,10 +505,37 @@ priv layer actor_armature_sim_tests_simmock: SimBackend {
         frames.push((5u32, poses))
         GarmentSolveResult { stats: stats, frames: frames }
     }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
+        let _ = req
+        let stats = BaGarmentStats {
+            frame: 5u32,
+            vertices: 4u32,
+            triangles: 2u32,
+            solved: 42u32,
+            loaded: 0u32,
+            damaged: 0u32,
+            crossings: 0u32,
+            inside: 0u32,
+            warp: [0.5f32, 0.0f32],
+            weft: [0.0f32, 0.5f32],
+            solve_ms: 1.25f32,
+        }
+        let frames = Vec.new<(u32, Vec<Vec<[f32; 3]>>)>()
+        let poses = Vec.new<Vec<[f32; 3]>>()
+        let verts = Vec.new<[f32; 3]>()
+        verts.push([1.0f32, 2.0f32, 3.0f32])
+        poses.push(verts)
+        frames.push((5u32, poses))
+        GarmentSolveResult { stats: stats, frames: frames }
+    }
     fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
         let _ = config
         let _ = bodies
         fail err_backend_unwired("mock_sim", "solve_rigid")
+    }
+    fn solve_rigid_scene(req: SceneRigidRequest) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock_sim", "solve_rigid_scene")
     }
     fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError } {
         let _ = sim

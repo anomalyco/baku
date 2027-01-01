@@ -1110,12 +1110,13 @@ priv fn exp_export(
         let receipt: std.json.Value = ba_edit.j_null()
         if audio_only {
             let audio = exp_stems(p, t.clone(), tree.clone(), ids.view_of())?
+            let audio_json = ba_edit.j_arr(move audio)
             let manifest_pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
             manifest_pairs.push(("schema", ba_edit.j_str("baku.audio/1")))
             manifest_pairs.push(("revision", ba_edit.j_u64(t.revision)))
             manifest_pairs.push(("rate", ba_edit.time.Rate.to_json(t.rate)))
             manifest_pairs.push(("frames", ba_edit.j_u32(t.end())))
-            manifest_pairs.push(("audio", ba_edit.j_arr(move audio)))
+            manifest_pairs.push(("audio", audio_json.clone()))
             let manifest_file = ba_edit.j_obj_sorted(move manifest_pairs)
             let file_bytes = ba_edit.j_encode_bytes(manifest_file.clone())
             std.sys.Fs.write(
@@ -1129,7 +1130,7 @@ priv fn exp_export(
             receipt_pairs.push(("revision", ba_edit.j_u64(t.revision)))
             receipt_pairs.push(("rate", ba_edit.time.Rate.to_json(t.rate)))
             receipt_pairs.push(("frames", ba_edit.j_u32(t.end())))
-            receipt_pairs.push(("audio", move manifest_file))
+            receipt_pairs.push(("audio", move audio_json))
             receipt_pairs.push(("path", ba_edit.j_str(out)))
             receipt_pairs.push(("manifest", ba_edit.j_str(ba_edit.path_join(out, "audio.json"))))
             receipt = ba_edit.j_obj_sorted(move receipt_pairs)

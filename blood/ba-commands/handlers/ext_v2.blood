@@ -24,14 +24,21 @@ pub fn command_names() -> Vec<str> {
     v
 }
 
-/// Read raw binary `state_slot` bytes from `NativeEngine` (scene-root binary IDProps),
-/// returning `.None` if not set on the scene.
-pub fn read_engine_state_slot(e: ba_commands.dom.NativeEngine, ext_id: str, slot: str) -> Option<Vec<u8>> {
-    let target = match e.active_scene() {
-        .Ok(h) => h,
-        .Err(_) => return .None,
-    }
-    let key = state_idprop_key(ext_id, slot)
+/// Read raw binary `state_slot` bytes from `NativeEngine` (target object when `entity` is
+/// non-empty, else the active scene root), returning `.None` if not set.
+pub fn read_engine_state_slot(e: ba_commands.dom.NativeEngine, entity: str, slot: str) -> Option<Vec<u8>> {
+    let target = if entity.len() == 0u64 {
+        match e.active_scene() {
+            .Ok(h) => h,
+            .Err(_) => return .None,
+        }
+    } else {
+        match e.find(ba_commands.dom.Kind.Object, entity) {
+            .Ok(h) => h,
+            .Err(_) => return .None,
+        }
+    };
+    let key = state_idprop_key(slot)
     let res = e.idprop_get_bytes(target, key)
     match res {
         .Ok(bytes) => .Some(bytes),
@@ -39,13 +46,24 @@ pub fn read_engine_state_slot(e: ba_commands.dom.NativeEngine, ext_id: str, slot
     }
 }
 
-/// Write raw binary `state_slot` bytes into `NativeEngine` (scene-root binary IDProps).
-pub fn write_engine_state_slot(mut e: ba_commands.dom.NativeEngine, ext_id: str, slot: str, data: [u8]) -> Result<(), ba_protocol.CommandError> {
-    let target = match e.active_scene() {
-        .Ok(h) => h,
-        .Err(err) => return .Err(ba_commands.jv.err_internal(err.to_str())),
-    }
-    let key = state_idprop_key(ext_id, slot)
+/// Write raw binary `state_slot` bytes into `NativeEngine` (target object when `entity` is
+/// non-empty, falling back to the active scene root).
+pub fn write_engine_state_slot(mut e: ba_commands.dom.NativeEngine, entity: str, slot: str, data: [u8]) -> Result<(), ba_protocol.CommandError> {
+    let target = if entity.len() == 0u64 {
+        match e.active_scene() {
+            .Ok(h) => h,
+            .Err(err) => return .Err(ba_commands.jv.err_internal(err.to_str())),
+        }
+    } else {
+        match e.find(ba_commands.dom.Kind.Object, entity) {
+            .Ok(h) => h,
+            .Err(_) => match e.active_scene() {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.jv.err_internal(err.to_str())),
+            },
+        }
+    };
+    let key = state_idprop_key(slot)
     let res = e.idprop_set_bytes(target, key, data)
     match res {
         .Ok(()) => .Ok(()),
@@ -147,8 +165,9 @@ pub fn handle_call(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         ba_commands.jv.set(mut call_params, "bytes_b64", move b64_v)
     }
     let sid = ba_commands.jv.str_or(params, "slot_id", "")
+    let entity = ba_commands.jv.str_or(params, "entity", "")
     let state_opt: Option<Vec<u8>> = if sid.len() > 0u64 {
-        read_engine_state_slot(ctx.engine, ext_id, sid)
+        read_engine_state_slot(ctx.engine, entity, sid)
     } else {
         .None
     }
@@ -188,13 +207,12 @@ pub fn handle_call(mut ctx: ba_commands.state.CommandContext, params: std.json.V
 /// `ext.v2.state_get`: read a binary state slot, base64 on the JSON wire.
 pub fn handle_state_get(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let slot = required_slot(params, "ext.v2.state_get requires 'slot_id'")?
-    let ns = state_namespace(params)
-    let entity_out = ba_commands.jv.str_or(params, "entity", ns)
+    let entity_out = ba_commands.jv.str_or(params, "entity", "")
     let o = ba_commands.jv.obj()
     ba_commands.jv.set(mut o, "ok", ba_commands.jv.bool_v(true))
-    ba_commands.jv.set(mut o, "entity", ba_commands.jv.str_v(entity_out))
-    ba_commands.jv.set(mut o, "slot_id", ba_commands.jv.str_v(slot))
-    match read_engine_state_slot(ctx.engine, ns, slot) {
+    ba_commands.jv.set(mut o, "entity", ba_commands.jv.str_v(entity_out.clone()))
+    ba_commands.jv.set(mut o, "slot_id", ba_commands.jv.str_v(slot.clone()))
+    match read_engine_state_slot(ctx.engine, entity_out.clone(), slot) {
         .Some(bytes) => {
             ba_commands.jv.set(mut o, "found", ba_commands.jv.bool_v(true))
             put_bytes_fields(mut o, bytes.view_of())
@@ -211,10 +229,9 @@ pub fn handle_state_get(mut ctx: ba_commands.state.CommandContext, params: std.j
 /// `ext.v2.state_set`: write a binary state slot, base64 (or hex:/byte array) on input.
 pub fn handle_state_set(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let slot = required_slot(params, "ext.v2.state_set requires 'slot_id'")?
-    let ns = state_namespace(params)
-    let entity_out = ba_commands.jv.str_or(params, "entity", ns)
+    let entity_out = ba_commands.jv.str_or(params, "entity", "")
     let bytes = decode_bytes_param(params, "bytes")?
-    write_engine_state_slot(mut ctx.engine, ns, slot, bytes.view_of())?
+    write_engine_state_slot(mut ctx.engine, entity_out.clone(), slot.clone(), bytes.view_of())?
     ctx.state.dirty = true
     let hash = ba_commands.jv.blake3_hex(bytes.view_of())
     let o = ba_commands.jv.obj()
@@ -240,7 +257,8 @@ pub fn handle_panel(mut ctx: ba_commands.state.CommandContext, params: std.json.
     } else {
         resolve_ext_for_panel(ctx.state.ext_manifests, panel_id)
     }
-    let state_opt = read_engine_state_slot(ctx.engine, ext_id, panel_id)
+    let entity = ba_commands.jv.str_or(params, "entity", "")
+    let state_opt = read_engine_state_slot(ctx.engine, entity, ba_commands.jv.str_or(params, "slot_id", panel_id.clone()))
     let payload = ba_commands.svc.rig.ExtSvc.panel(ext_id, panel_id, state_opt)?
     let o = ba_commands.jv.obj()
     let pid_v = ba_commands.jv.str_v(panel_id)
@@ -263,7 +281,8 @@ pub fn handle_overlay(mut ctx: ba_commands.state.CommandContext, params: std.jso
     } else {
         resolve_ext_for_overlay(ctx.state.ext_manifests, overlay_id)
     }
-    let state_opt = read_engine_state_slot(ctx.engine, ext_id, overlay_id)
+    let entity = ba_commands.jv.str_or(params, "entity", "")
+    let state_opt = read_engine_state_slot(ctx.engine, entity, ba_commands.jv.str_or(params, "slot_id", overlay_id.clone()))
     let payload = ba_commands.svc.rig.ExtSvc.overlay(ext_id, overlay_id, state_opt)?
     let o = ba_commands.jv.obj()
     let oid_v = ba_commands.jv.str_v(overlay_id)
@@ -329,9 +348,15 @@ pub fn dispatch(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std
     }
 }
 
-/// IDProperty key under which a binary extension state slot is stored on the scene root.
-priv fn state_idprop_key(ext_id: str, slot: str) -> str {
-    "_ba_ext_v2_state.${ext_id}.${slot}"
+/// IDProperty key under which a binary extension state slot is stored (`ba_ext:<slot>`).
+priv fn state_idprop_key(slot: str) -> str {
+    let direct = "ba_ext:${slot}"
+    if direct.len() <= 63u64 {
+        return direct
+    }
+    let raw = std.bytes.of_str(slot)
+    let full = ba_commands.jv.hex_32(ba_commands.jv.blake3_bytes(raw.view_of()))
+    return "ba_ext_h:${full[0u64..40u64]}"
 }
 
 /// Namespace selector for state slots: `ext_id`, falling back to `entity`, else empty.
@@ -468,6 +493,24 @@ priv fn ext_info_json(m: ba_commands.svc.types.ExtManifest) -> std.json.Value {
     ba_commands.jv.set(mut o, "capabilities", move caps_v)
     let cmds_v = ba_commands.jv.str_list_v(m.commands.view_of())
     ba_commands.jv.set(mut o, "commands", move cmds_v)
+    let ops_v = Vec.new<std.json.Value>()
+    let op_i: u64 = 0u64
+    while op_i < m.commands.len() {
+        let oo = ba_commands.jv.obj()
+        let nm_v = ba_commands.jv.str_v(m.commands[op_i].clone())
+        ba_commands.jv.set(mut oo, "name", move nm_v)
+        let doc_v = ba_commands.jv.str_v("")
+        ba_commands.jv.set(mut oo, "doc", move doc_v)
+        let rq_v = ba_commands.jv.u32_v(0u32)
+        ba_commands.jv.set(mut oo, "req_schema_tag", move rq_v)
+        let rs_v = ba_commands.jv.u32_v(0u32)
+        ba_commands.jv.set(mut oo, "resp_schema_tag", move rs_v)
+        let fl_v = ba_commands.jv.u32_v(0u32)
+        ba_commands.jv.set(mut oo, "flags", move fl_v)
+        ops_v.push(oo)
+        op_i = op_i + 1u64
+    }
+    ba_commands.jv.set(mut o, "ops", ba_commands.jv.list_v(move ops_v))
     let panels_v = ba_commands.jv.str_list_v(m.panels.view_of())
     ba_commands.jv.set(mut o, "panels", move panels_v)
     let overlays_v = ba_commands.jv.str_list_v(m.overlays.view_of())

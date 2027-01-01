@@ -595,17 +595,34 @@ priv fn film_transform_interp(a: Transform, b: Transform, t: f32) -> Transform {
     }
 }
 
-priv fn film_sync_camera_object(mut st: SceneState, cam_id: u32, pose: Transform) {
+priv fn film_sync_camera_object(mut st: SceneState, cam_id: u32, pose: Transform) fails { FfiError } {
     for i in 0u64..st.objects.len() {
         if st.objects[i].kind == BA_OBJ_CAMERA {
             if st.objects[i].data_id is .Some(did) {
                 if did == cam_id {
                     st.objects[i].transform = pose
+                    st.edited = true
                     return
                 }
             }
         }
     }
+    let cname = "Camera".clone()
+    for ci in 0u64..st.cameras.len() {
+        if st.cameras[ci].id == cam_id {
+            cname = st.cameras[ci].name.clone()
+            break
+        }
+    }
+    while film_live_name_used(st, cname) {
+        cname = film_unique_name(st, cname)
+        break
+    }
+    let oid = st.alloc_obj_id()?
+    let obj = SceneObject.new(oid, cname, BA_OBJ_CAMERA, .Some(cam_id))
+    obj.transform = pose
+    st.objects.push(move obj)
+    st.edited = true
 }
 
 priv fn film_transform_eq(a: Transform, b: Transform) -> bool {
@@ -825,7 +842,86 @@ priv fn film_constraint_apply(st: SceneState, oi: u64, cidx: u64, c: ConstraintS
     film_transform_from_mat4(next_mat)
 }
 
+priv fn film_sk_basis_get(st: SceneState, mid: u32) -> Option<Vec<[f32; 3]>> {
+    let key = "film.sk.basis.$mid"
+    let .Some(bytes) = st.custom_props.get_view(key) else { return .None }
+    if (bytes.len() % 12u64) != 0u64 { return .None }
+    let n = bytes.len() / 12u64
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        let base = i * 12u64
+        out.push([
+            std.f32.from_bits(load_u32_le(bytes.view_of(), base)),
+            std.f32.from_bits(load_u32_le(bytes.view_of(), base + 4u64)),
+            std.f32.from_bits(load_u32_le(bytes.view_of(), base + 8u64)),
+        ])
+    }
+    .Some(out)
+}
+
+priv fn film_sk_basis_set(mut st: SceneState, mid: u32, positions: Vec<[f32; 3]>) {
+    let key = "film.sk.basis.$mid"
+    let b = std.bytes.Bytes.with_capacity(positions.len() * 12u64)
+    for p in positions {
+        b.push_u32_le(std.f32.to_bits(p[0u64]))
+        b.push_u32_le(std.f32.to_bits(p[1u64]))
+        b.push_u32_le(std.f32.to_bits(p[2u64]))
+    }
+    st.custom_props.insert(key, std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn film_apply_shape_keys(mut st: SceneState, frame: u32) fails { FfiError } {
+    for mi in 0u64..st.meshes.len() {
+        if st.meshes[mi].shape_keys.is_empty() { continue }
+        let mid = st.meshes[mi].id
+        let mesh = st.meshes[mi].clone()
+        let basis = match film_sk_basis_get(st, mid) {
+            .Some(b) => b,
+            .None => {
+                film_sk_basis_set(mut st, mid, mesh.positions.clone())
+                mesh.positions.clone()
+            },
+        }
+        if basis.len() != mesh.positions.len() { continue }
+        let out = basis.clone()
+        for ki in 0u64..mesh.shape_keys.len() {
+            let k = mesh.shape_keys[ki]
+            if k.positions.len() != basis.len() { continue }
+            let w = if k.keys.is_empty() {
+                k.weight
+            } else {
+                film_pairs1_eval(k.keys.view_of(), frame, BA_INTERP_LINEAR)
+            }
+            st.meshes[mi].shape_keys[ki].weight = w
+            if !std.f32.is_finite(w) || w == 0.0f32 { continue }
+            for v in 0u64..out.len() {
+                let b = basis[v]
+                let t = k.positions[v]
+                out[v] = [
+                    out[v][0u64] + (t[0u64] - b[0u64]) * w,
+                    out[v][1u64] + (t[1u64] - b[1u64]) * w,
+                    out[v][2u64] + (t[2u64] - b[2u64]) * w,
+                ]
+            }
+        }
+        st.meshes[mi].positions = out
+    }
+}
+
+priv fn film_restore_shape_basis(mut st: SceneState) {
+    for mi in 0u64..st.meshes.len() {
+        if st.meshes[mi].shape_keys.is_empty() { continue }
+        let mid = st.meshes[mi].id
+        if film_sk_basis_get(st, mid) is .Some(b) {
+            if b.len() == st.meshes[mi].positions.len() {
+                st.meshes[mi].positions = b
+            }
+        }
+    }
+}
+
 priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
+    film_apply_shape_keys(mut st, frame)?
     let locals = Vec.with_capacity<Transform>(st.objects.len())
     for oi in 0u64..st.objects.len() {
         let id = st.objects[oi].id
@@ -965,7 +1061,17 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
             st.cameras[ci].cam.eye = pose.location
             st.cameras[ci].cam.target = mut_target
             let cam_id = st.cameras[ci].id
-            film_sync_camera_object(mut st, cam_id, pose)
+            film_sync_camera_object(mut st, cam_id, pose)?
+            if st.active_camera is .None { st.active_camera = .Some(cam_id) }
+        } else {
+            let cam_id = st.cameras[ci].id
+            let c0 = st.cameras[ci].cam
+            let aim_res: Result<Transform, FfiError> = try film_aim(c0.eye, c0.target)
+            let sp = match aim_res {
+                .Ok(p) => p,
+                .Err(_) => Transform.identity(),
+            }
+            film_sync_camera_object(mut st, cam_id, sp)?
             if st.active_camera is .None { st.active_camera = .Some(cam_id) }
         }
         let klen = st.cameras[ci].keys_lens.clone()
@@ -1912,6 +2018,7 @@ priv fn film_scene_render_inner(
         let frame = frames[fi]
         let snap = st.clone()
         film_eval_scene_at(mut snap, frame)?
+        film_restore_shape_basis(mut snap)
         snap.frame_current = frame.to_i32()
         if cfg.shutter > 0.0f32 {
             film_cam_shutter_set(mut snap, cfg.shutter)
@@ -1993,21 +2100,45 @@ priv fn film_scene_render_inner(
 
 // ---- Scene primitive / mesh / pose / material / world operations ----
 
+priv fn film_live_name_used(st: SceneState, name: str) -> bool {
+    for i in 0u64..st.objects.len() {
+        let o = st.objects[i]
+        if film_obj_removed(o) { continue }
+        if o.hidden_viewport && o.hidden_render { continue }
+        if o.name == name { return true }
+    }
+    false
+}
+
+priv fn film_unique_name(st: SceneState, base: str) -> str {
+    if !film_live_name_used(st, base) { return base.clone() }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(base.clone(), n)
+        if !film_live_name_used(st, cand) { return cand }
+        n += 1u32
+    }
+    base.clone()
+}
+
 priv fn film_scene_primitive_inner(mut st: SceneState, name: str, kind: u32, a: f32, b: f32, c: f32, segments: u32) -> u32 fails { FfiError } {
     if name == "Camera" || name == "Light" {
         fail err_invalid("invalid or duplicate mesh name")
     }
-    for i in 0u64..st.meshes.len() {
-        if st.meshes[i].name == name && !film_mesh_hidden(st, i) {
+    let final_name = name.clone()
+    if film_live_name_used(st, name) {
+        if st.is_engine {
+            final_name = film_unique_name(st, name)
+        } else {
             fail err_invalid("invalid or duplicate mesh name")
         }
     }
     let geo = film_primitive_geometry(kind, a, b, c, segments)?
     let oid = st.alloc_obj_id()?
     let mid = st.alloc_id()?
-    let mesh = film_make_mesh(mid, name, move geo)
+    let mesh = film_make_mesh(mid, final_name.clone(), move geo)
     st.meshes.push(move mesh)
-    let obj = SceneObject.new(oid, name, BA_OBJ_MESH, .Some(mid))
+    let obj = SceneObject.new(oid, final_name, BA_OBJ_MESH, .Some(mid))
     obj.default_interp = 0u32
     st.objects.push(move obj)
     st.edited = true
@@ -2066,7 +2197,7 @@ pub fn impl_ba_scene_uv(scene: u64, mesh_id: u32, uv: u64, corners: u64) needs {
 priv fn film_scene_pose_inner(mut st: SceneState, mesh_id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) fails { FfiError } {
     let v = [x, y, z]
     if !film_finite3(v) { fail err_invalid("non-finite pose") }
-    let oi = film_ensure_mesh_obj(mut st, mesh_id)?
+    let .Some(oi) = film_any_obj_index(st, mesh_id) else { fail err_invalid("unknown object id $mesh_id") }
     match channel {
         BA_LOCATION => {
             st.objects[oi].transform.location = v
@@ -2112,11 +2243,22 @@ pub fn impl_ba_scene_pose(scene: u64, mesh_id: u32, channel: u32, frame: u32, x:
     }
 }
 
+priv fn film_any_obj_index(st: SceneState, id: u32) -> Option<u64> {
+    let .Some(oi) = st.find_object_idx(id) else { return .None }
+    if film_obj_removed(st.objects[oi]) { return .None }
+    if st.objects[oi].hidden_viewport && st.objects[oi].hidden_render {
+        if st.objects[oi].kind == BA_OBJ_MESH { return .Some(oi) }
+    }
+    .Some(oi)
+}
+
 priv fn film_scene_parent_inner(mut st: SceneState, child: u32, parent: u32) fails { FfiError } {
-    let _ = film_mesh_index(st, child)?
-    let _ = film_mesh_index(st, parent)?
-    let child_oi = film_ensure_mesh_obj(mut st, child)?
-    let parent_oi = film_ensure_mesh_obj(mut st, parent)?
+    let .Some(child_oi) = film_any_obj_index(st, child) else {
+        fail err_invalid("unknown object id $child")
+    }
+    let .Some(parent_oi) = film_any_obj_index(st, parent) else {
+        fail err_invalid("unknown object id $parent")
+    }
     let child_oid = st.objects[child_oi].id
     let node_oid = st.objects[parent_oi].id
     while true {
@@ -2231,10 +2373,8 @@ priv fn film_scene_constraint_add_inner(
     track_axis: u32,
     up_axis: u32,
 ) fails { FfiError } {
-    let _ = film_mesh_index(st, id)?
-    let _ = film_mesh_index(st, target_id)?
-    let oi = film_ensure_mesh_obj(mut st, id)?
-    let toi = film_ensure_mesh_obj(mut st, target_id)?
+    let .Some(oi) = film_any_obj_index(st, id) else { fail err_invalid("unknown object id $id") }
+    let .Some(toi) = film_any_obj_index(st, target_id) else { fail err_invalid("unknown object id $target_id") }
     if id == target_id || oi == toi || kind > BA_CONSTRAINT_CHILD_OF || !std.f32.is_finite(influence)
         || influence < 0.0f32 || influence > 1.0f32 || track_axis > 5u32 || up_axis > 2u32 {
         fail err_invalid("invalid constraint parameters")
@@ -2288,8 +2428,7 @@ pub fn impl_ba_object_add_constraint(scene: u64, id: u32, kind: u32, target_id: 
 }
 
 priv fn film_scene_constraint_clear_inner(mut st: SceneState, id: u32) fails { FfiError } {
-    let _ = film_mesh_index(st, id)?
-    let oi = film_ensure_mesh_obj(mut st, id)?
+    let .Some(oi) = film_any_obj_index(st, id) else { fail err_invalid("unknown object id $id") }
     let old_n = st.objects[oi].constraints.len()
     for i in 0u64..old_n {
         let k = film_json_key(i.to_u32())
@@ -2558,7 +2697,7 @@ priv fn film_scene_shot_inner(mut st: SceneState, frame: u32, name: str, c: BaCa
     st.cameras[ci].dof_enabled = c.focus_m != 0.0f32
     st.cameras[ci].dof_distance = c.focus_m
     st.cameras[ci].dof_fstop = c.fstop
-    film_sync_camera_object(mut st, cam_id, pose)
+    film_sync_camera_object(mut st, cam_id, pose)?
     let found = for i in 0u64..st.shots.len() {
         if st.shots[i].frame == frame {
             st.shots[i].name = name.clone()
@@ -2621,10 +2760,9 @@ pub fn impl_ba_scene_light(scene: u64, light: u64) needs { std.Unsafe, FfiOs } f
 
 priv fn film_scene_frame_inner(mut st: SceneState, frame: u32) fails { FfiError } {
     if frame > 2147483647u32 { fail err_invalid("frame outside scene limits") }
-    let old = st.frame_current
     film_eval_scene_at(mut st, frame)?
     st.frame_current = frame.to_i32()
-    if st.frame_current != old { st.edited = true }
+    st.edited = true
 }
 
 pub fn impl_ba_scene_frame(scene: u64, frame: u32) needs { FfiOs } fails { FfiError } {

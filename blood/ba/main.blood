@@ -124,6 +124,7 @@ pub fn run_cli_body() -> u8 needs {
     ba_host.HostOs,
     ba_ext.ExtOs,
     ba_ffi.LiveFarmSyms,
+    ba_ffi.FfiOs,
     ba_core.CoreOs,
     ba_commands.svc.host.CmdEnv,
     ba_supervisor.SupOs,
@@ -140,6 +141,7 @@ pub fn run_cli_body() -> u8 needs {
     std.sys.Process.ignore_sigpipe()
     ba_host.install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
     ba_ffi.install_live_farm_hook()
+    ba_ffi.install_live_ext_host_lookup()
     let farm_env_res = capture_farm_env()
     let farm_env = match farm_env_res {
         .Ok(e) => e

@@ -828,12 +828,23 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
                     p0 = value
                     known = true
                 },
-                "offset" | "param1" => {
+                "offset" | "offset_fac" | "param1" => {
                     p1 = value
                     known = true
                 },
-                "rim" => {
+                "rim" | "use_rim" => {
                     if value != 0.0f32 { flags = flags & 4294967294u32 } else { flags = flags | 1u32 }
+                    known = true
+                },
+                "use_even_offset" => {
+                    if value != 0.0f32 { flags = flags | 2u32 } else { flags = flags & 4294967293u32 }
+                    known = true
+                },
+                "use_flip_normals" => {
+                    if value != 0.0f32 { flags = flags | 32u32 } else { flags = flags & 4294967263u32 }
+                    known = true
+                },
+                "use_quality_normals" | "use_rim_only" => {
                     known = true
                 },
                 "flags" => {
@@ -911,6 +922,17 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
             }
         },
         _ => {},
+    }
+    if param_name == "show_viewport" || param_name == "show_render" {
+        let flag = value != 0.0f32
+        if param_name == "show_viewport" {
+            st.objects[oi].modifiers[found].show_viewport = flag
+        } else {
+            st.objects[oi].modifiers[found].show_render = flag
+        }
+        st.objects[oi].modifiers[found].enabled = st.objects[oi].modifiers[found].show_viewport && st.objects[oi].modifiers[found].show_render
+        st.edited = true
+        return
     }
     if !known {
         match param_name {
@@ -1122,7 +1144,7 @@ priv fn engine_mesh_mat_positions_finite(positions: [[f32; 3]], what: str) fails
     }
 }
 
-priv fn engine_mesh_mat_solidify(mut mesh: MeshData, thickness: f32, offset: f32, rim: bool) fails { FfiError } {
+priv fn engine_mesh_mat_solidify(mut mesh: MeshData, thickness: f32, offset: f32, rim: bool, even_offset: bool, flip_normals: bool) fails { FfiError } {
     if !std.f32.is_finite(thickness) || thickness == 0.0f32 || !std.f32.is_finite(offset) {
         fail err_invalid("invalid solidify parameters")
     }
@@ -1133,28 +1155,11 @@ priv fn engine_mesh_mat_solidify(mut mesh: MeshData, thickness: f32, offset: f32
         }
     }
     engine_mesh_mat_positions_finite(mesh.positions.view_of(), "solidify input")?
-    let kernel = CpuSolidify {}
-    let out = kernel.solidify_mesh(mesh.clone(), thickness, offset, rim)?
-    engine_mesh_mat_positions_finite(out.positions.view_of(), "solidify")?
-    if out.shape_keys.len() != mesh.shape_keys.len() {
-        fail err_invalid("solidified shape key count does not match the input mesh")
+    solidify_mesh_preserving_shape_keys_options(mut mesh, thickness, offset, rim, even_offset, flip_normals)?
+    engine_mesh_mat_positions_finite(mesh.positions.view_of(), "solidify")?
+    for i in 0u64..mesh.shape_keys.len() {
+        engine_mesh_mat_positions_finite(mesh.shape_keys[i].positions.view_of(), "solidify shape key")?
     }
-    for i in 0u64..out.shape_keys.len() {
-        if out.shape_keys[i].positions.len() != out.positions.len() {
-            fail err_invalid("solidified shape key vertex count does not match the output mesh")
-        }
-        engine_mesh_mat_positions_finite(out.shape_keys[i].positions.view_of(), "solidify shape key")?
-    }
-    mesh.positions = out.positions
-    mesh.indices = out.indices
-    mesh.edges = out.edges
-    mesh.normals = out.normals
-    mesh.uv_layers = out.uv_layers
-    mesh.material_indices = out.material_indices
-    mesh.sharp_faces = out.sharp_faces
-    mesh.sharp_edges = out.sharp_edges
-    mesh.edge_creases = out.edge_creases
-    mesh.shape_keys = out.shape_keys
     mesh.face_offsets = Vec.new<u32>()
     mesh.corner_verts = Vec.new<u32>()
     let _ = mesh.remove_attr("custom_normal")
@@ -1356,7 +1361,9 @@ priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierE
             let thickness = if spec.param0 != 0.0f32 { spec.param0 } else { 0.02f32 }
             let offset = spec.param1
             let rim = (spec.flags & 1u32) == 0u32
-            engine_mesh_mat_solidify(mut mesh, thickness, offset, rim)?
+            let even_offset = (spec.flags & 2u32) != 0u32
+            let flip_normals = (spec.flags & 32u32) != 0u32
+            engine_mesh_mat_solidify(mut mesh, thickness, offset, rim, even_offset, flip_normals)?
         },
         BA_MOD_DISPLACE => {
             let strength = spec.param0

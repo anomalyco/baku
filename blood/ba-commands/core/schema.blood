@@ -64,11 +64,48 @@ priv struct LiveContext {
     priv freestyle_lineset: Option<bool>,
 }
 
+priv fn headless_item_ok(item: std.json.Value) -> bool {
+    match ba_commands.jv.bool_at(item, "headless_safe") {
+        .Some(b) => return b,
+        .None => return true,
+    }
+}
+
+priv fn filter_headless_search(raw: std.json.Value, requested_limit: Option<u64>) -> std.json.Value {
+    let effective_limit: u64 = match requested_limit {
+        .Some(l) => l,
+        .None => 20u64,
+    }
+    let raw_items: Vec<std.json.Value> = ba_commands.jv.items(ba_commands.jv.get_or_null(raw, "items"))
+    let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw_items.len() {
+        if headless_item_ok(raw_items[i].clone()) {
+            total = total + 1u64
+            if kept.len() < effective_limit {
+                kept.push(raw_items[i].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    let out: std.json.Value = raw.clone()
+    ba_commands.jv.set(mut out, "items", ba_commands.jv.list_v(kept))
+    ba_commands.jv.set(mut out, "total_matches", ba_commands.jv.u64_v(total))
+    return out
+}
+
 pub fn handle_search(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let query: str = ba_commands.jv.text_req(params, "query", "Pass a search string such as 'modifier' or 'mesh.primitive'.")?
     let kind_filter: Option<str> = ba_commands.jv.text_opt(params, "category")?
     let limit: Option<u64> = parse_limit(params)?
-    let result: std.json.Value = ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, limit)
+    let headless_only: bool = ba_commands.jv.bool_or(params, "headless_only", false)
+    let result: std.json.Value = if headless_only {
+        let raw: std.json.Value = ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, .Some(100u64))
+        filter_headless_search(raw, limit)
+    } else {
+        ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, limit)
+    }
     let uncached: bool = match ctx.state.oracle_cache {
         .None => true,
         .Some(_) => false,

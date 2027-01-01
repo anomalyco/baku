@@ -30,6 +30,22 @@ priv fn dp_f32_16_v(a: [f32; 16]) -> std.json.Value {
     ba_commands.jv.list_v(move out)
 }
 
+priv fn dp_mat4_rows_v(a: [f32; 16]) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let row = Vec.new<std.json.Value>()
+        let c: u64 = 0u64
+        while c < 4u64 {
+            row.push(ba_commands.jv.f32_v(a[r * 4u64 + c]))
+            c = c + 1u64
+        }
+        rows.push(ba_commands.jv.list_v(move row))
+        r = r + 1u64
+    }
+    ba_commands.jv.list_v(move rows)
+}
+
 priv fn dp_f32_slice_v(a: [f32]) -> std.json.Value {
     let out = Vec.new<std.json.Value>()
     let i: u64 = 0u64
@@ -1407,6 +1423,13 @@ priv fn dp_parent_world_only(e: NativeEngine, obj: ObjectData) -> Option<ba_comm
 }
 
 priv fn dp_world_matrix_of(e: NativeEngine, obj: ObjectData) -> ba_commands.math.Mat4 {
+    match dp_find_idx_by_id(e.doc, Kind.Object, obj.id) {
+        .Some(oi) => {
+            let arr = world_matrix_with_constraints(e.doc, oi)
+            return ba_commands.math.Mat4.from_rows_f32(arr)
+        },
+        .None => {}
+    }
     match obj.matrix_world_override {
         .Some(vals) => ba_commands.math.Mat4.from_rows_f32(vals),
         .None => {
@@ -1530,6 +1553,16 @@ pub fn NativeEngine.ptr(e: NativeEngine, h: Handle, key: str) -> Result<Option<H
         if key == "action" {
             if e.doc.objects[oi].action is .Some(ba) {
                 return .Ok(.Some(ba.action))
+            }
+            return .Ok(.None)
+        }
+    }
+    if h.kind == Kind.Mesh {
+        let mi_opt = dp_find_idx_by_id(e.doc, Kind.Mesh, h.id)
+        let mi: u64 = match mi_opt { .Some(i) => i, .None => return .Err(ShimError.removed("mesh no longer exists")) }
+        if key == "key" || key == "shape_keys" {
+            if e.doc.meshes[mi].shape_keys.len() > 0u64 {
+                return .Ok(.Some(dp_owned_handle(e, e.doc.meshes[mi].id, 1u64, Kind.ShapeKey)))
             }
             return .Ok(.None)
         }
@@ -6374,45 +6407,8 @@ priv fn dp_idprops_json(m: std.BTreeMap<str, std.json.Value>) -> std.json.Value 
 }
 
 priv fn dp_eval_fcurve(fc: FCurveData, frame: f32) -> Option<f32> {
-    let n: u64 = fc.keyframes.len()
-    if n == 0u64 { return .None }
-    let first = fc.keyframes[0].clone()
-    let last = fc.keyframes[n - 1u64].clone()
-    if frame <= first.frame {
-        if fc.extrapolation == "LINEAR" && n >= 2u64 {
-            let second = fc.keyframes[1].clone()
-            let dx: f32 = second.frame - first.frame
-            if dx != 0.0f32 {
-                let slope: f32 = (second.value - first.value) / dx
-                return .Some(first.value + slope * (frame - first.frame))
-            }
-        }
-        return .Some(first.value)
-    }
-    if frame >= last.frame {
-        if fc.extrapolation == "LINEAR" && n >= 2u64 {
-            let prev = fc.keyframes[n - 2u64].clone()
-            let dx: f32 = last.frame - prev.frame
-            if dx != 0.0f32 {
-                let slope: f32 = (last.value - prev.value) / dx
-                return .Some(last.value + slope * (frame - last.frame))
-            }
-        }
-        return .Some(last.value)
-    }
-    let i: u64 = 0u64
-    while i + 1u64 < n {
-        let a = fc.keyframes[i].clone()
-        let b = fc.keyframes[i + 1u64].clone()
-        if frame >= a.frame && frame <= b.frame {
-            let dx: f32 = b.frame - a.frame
-            if dx == 0.0f32 { return .Some(a.value) }
-            let t: f32 = (frame - a.frame) / dx
-            return .Some(a.value + (b.value - a.value) * t)
-        }
-        i = i + 1u64
-    }
-    .Some(last.value)
+    if fc.mute || fc.keyframes.len() == 0u64 { return .None }
+    .Some(eval_fcurve(fc, frame.to_f64()).to_f32())
 }
 
 priv fn dp_object_at_frame(e: NativeEngine, o_in: ObjectData, frame: f32) -> ObjectData {
@@ -6627,11 +6623,26 @@ priv fn dp_constraints_json_list(o: ObjectData) -> std.json.Value {
     let out = Vec.new<std.json.Value>()
     let i: u64 = 0u64
     while i < o.constraints.len() {
+        let c = o.constraints[i].clone()
         let co = ba_commands.jv.obj()
-        ba_commands.jv.set(mut co, "name", ba_commands.jv.str_v(o.constraints[i].name.clone()))
-        ba_commands.jv.set(mut co, "type", ba_commands.jv.str_v(o.constraints[i].kind.clone()))
-        ba_commands.jv.set(mut co, "mute", .Bool { value: o.constraints[i].mute })
-        ba_commands.jv.set(mut co, "influence", ba_commands.jv.f32_v(o.constraints[i].influence))
+        ba_commands.jv.set(mut co, "name", ba_commands.jv.str_v(c.name.clone()))
+        ba_commands.jv.set(mut co, "type", ba_commands.jv.str_v(c.kind.clone()))
+        ba_commands.jv.set(mut co, "mute", .Bool { value: c.mute })
+        ba_commands.jv.set(mut co, "influence", ba_commands.jv.f32_v(c.influence))
+        ba_commands.jv.set(mut co, "target", dp_opt_str_json(c.target.clone()))
+        ba_commands.jv.set(mut co, "subtarget", ba_commands.jv.str_v(c.subtarget.clone()))
+        ba_commands.jv.set(mut co, "owner_space", ba_commands.jv.str_v(c.owner_space.clone()))
+        ba_commands.jv.set(mut co, "target_space", ba_commands.jv.str_v(c.target_space.clone()))
+        let props = Vec.new<std.json.Value>()
+        let prop_entries = c.props.entries_cloned()
+        let pi: u64 = 0u64
+        while pi < prop_entries.len() {
+            let po = ba_commands.jv.obj()
+            ba_commands.jv.set(mut po, "name", ba_commands.jv.str_v(prop_entries[pi].0.clone()))
+            ba_commands.jv.set(mut po, "value", prop_entries[pi].1.clone())
+            props.push(po)
+            pi = pi + 1u64
+        }
         out.push(co)
         i = i + 1u64
     }
@@ -7050,7 +7061,10 @@ pub fn NativeEngine.inspect_op_json(e: NativeEngine, op: str, payload: str) -> R
             ba_commands.jv.set(mut row, "type", ba_commands.jv.str_v(o.obj_type.clone()))
             ba_commands.jv.set(mut row, "location", dp_f32_3_v(o.location))
             ba_commands.jv.set(mut row, "rotation_euler", dp_f32_3_v(o.rotation_euler))
+            ba_commands.jv.set(mut row, "rotation_mode", ba_commands.jv.str_v(o.rotation_mode.clone()))
             ba_commands.jv.set(mut row, "scale", dp_f32_3_v(o.scale))
+            let wm_val = dp_mat4_rows_v(ba_commands.math.Mat4.to_rows_f32(dp_world_matrix_of(e, o.clone())))
+            ba_commands.jv.set(mut row, "matrix_world", move wm_val)
             ba_commands.jv.set(mut row, "parent", dp_opt_str_json(o.parent.clone()))
             ba_commands.jv.set(mut row, "hide_viewport", .Bool { value: o.hide_viewport })
             ba_commands.jv.set(mut row, "hide_render", .Bool { value: o.hide_render })

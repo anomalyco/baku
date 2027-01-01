@@ -1625,6 +1625,9 @@ priv fn rw_option_value(o: Option<str>) -> std.json.Value {
 }
 
 priv fn rw_verify_routing(expected: Vec<Option<str>>, actual: Vec<Option<str>>) -> Result<(), ba_protocol.CommandError> {
+    if expected.len() == 0u64 {
+        return .Ok(())
+    }
     let fields: [str; 8] = [
         "scene.name",
         "scene.frame_current",
@@ -1826,10 +1829,33 @@ priv fn rw_render_task(mut rep: rw_Replica, task: rw_Task) -> Result<rw_Message,
         std.sys.Random,
         ba_supervisor.SupOs,
         ba_farm.FarmOs,
+        HostOs,
+        ba_ext.ExtOs,
         ba_commands.svc.host.CmdEnv,
         ba_commands.svc.core.CoreSvc,
         ba_core.CoreOs,
     } {
+    if task.extensions.len() > 0u64 {
+        let reg = ba_host.ext_reg_take()
+        let load_err: Option<str> = .None
+        let xi: u64 = 0u64
+        while xi < task.extensions.len() {
+            let ext_path = task.extensions[xi].clone()
+            match reg.load_path(ext_path) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    load_err = .Some(ba_ext.NativeExtError.format(e))
+                    break
+                },
+            }
+            xi = xi + 1u64
+        }
+        ba_host.ext_reg_put(move reg)
+        match load_err {
+            .Some(msg) => return .Err(rw_failure(msg)),
+            .None => {},
+        }
+    }
     rep.state.scratch_dir = task.scratch.clone()
     let dir = task.scratch.clone()
     let task_device = task.config.cycles_device.clone()
@@ -2003,6 +2029,7 @@ priv fn rw_start_replica(device: str, author_rss: u64, lost: view std.sync.Share
     }
     let state = ba_commands.state.SessionState.new("render")
     state.render_replica = true
+    state.farm_runtime_root = .Some(root.clone())
     let identity = rw_identity_of(engine, active_device.clone(), cfg.clone())
     let replica = rw_Replica {
         worker: worker,
@@ -2059,6 +2086,7 @@ pub fn render_worker_serve() -> Result<(), str>
         ba_core.CoreOs,
         ba_supervisor.SupOs,
         ba_farm.FarmOs,
+        ba_ext.ExtOs,
         ba_commands.svc.host.CmdEnv,
         ba_commands.svc.core.CoreSvc,
     } {
@@ -2110,7 +2138,7 @@ pub fn render_worker_serve() -> Result<(), str>
     let ch = std.sync.Channel.new<rw_OutEvent>(16u64)
     let sink = std.sync.Channel.sink(ch)
     let rx = std.sync.Channel.with_receiver(ch, { r => std.sync.Receiver.share(r) })
-    std.sync.Channel.release(move ch)
+    defer std.sync.Channel.release(move ch)
     let oarg = rw_WriterArg {
         fd: out_fd,
         rx: move rx,

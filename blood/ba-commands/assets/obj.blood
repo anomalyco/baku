@@ -747,7 +747,7 @@ pub fn read_with_loader(
 ) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {
     match read_core(bytes, stem, load) {
         .Ok(m) => .Ok(m),
-        .Err(msg) => .Err(ba_commands.jv.err(.ParseError, msg)),
+        .Err(msg) => .Err(ba_commands.jv.err_blender_hint(msg, "Nothing was added to the scene.")),
     }
 }
 

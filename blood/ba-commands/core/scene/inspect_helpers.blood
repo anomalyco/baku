@@ -358,6 +358,27 @@ priv fn all_targets_basic_valid(d: ba_commands.dom.DriverData) -> bool {
     true
 }
 
+priv fn dd_engine_has_id(e: ba_commands.dom.NativeEngine, k: ba_commands.dom.Kind, id: u64) -> bool {
+    if k == ba_commands.dom.Kind.Object { return e.object_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Mesh { return e.mesh_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Material { return e.material_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Camera { return e.camera_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Light { return e.light_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.World { return e.world_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Armature { return e.armature_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Action { return e.action_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Collection { return e.collection_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Scene { return e.scene_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Image { return e.image_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.PointCloud { return e.pointcloud_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Curves || k == ba_commands.dom.Kind.Curve { return e.curves_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Volume { return e.volume_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Text { return e.text_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Library { return e.library_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.ShaderNodeTree || k == ba_commands.dom.Kind.NodeGroup { return e.node_group_idx_by_id(id) is .Some(_) }
+    true
+}
+
 priv fn driver_targets_exist(e: ba_commands.dom.NativeEngine, d: ba_commands.dom.DriverData) -> bool {
     let n = d.variables.len()
     let i: u64 = 0u64
@@ -377,9 +398,18 @@ priv fn driver_targets_exist(e: ba_commands.dom.NativeEngine, d: ba_commands.dom
             }
             match kind_from_target_kind(v.target_kind) {
                 .Some(k) => {
-                    let found = e.find(k, v.target_id)
-                    if found is .Err(_) {
-                        return false
+                    match ba_commands.jv.parse_u64_opt(v.target_id.clone()) {
+                        .Some(num_id) => {
+                            if !dd_engine_has_id(e, k, num_id) {
+                                return false
+                            }
+                        },
+                        .None => {
+                            let found = e.find(k, v.target_id)
+                            if found is .Err(_) {
+                                return false
+                            }
+                        },
                     }
                 },
                 .None => {},
@@ -447,7 +477,31 @@ priv fn driver_variable_row(v: ba_commands.dom.DriverVar) -> std.json.Value {
     out
 }
 
+priv fn driver_owner_collection(kind: str) -> str {
+    let up = ba_commands.jv.upper(kind)
+    match up {
+        "OBJECT" | "OB" => "objects",
+        "MESH" | "ME" => "meshes",
+        "MATERIAL" | "MA" => "materials",
+        "CAMERA" | "CA" => "cameras",
+        "LIGHT" | "LA" => "lights",
+        "WORLD" | "WO" => "worlds",
+        "SCENE" | "SC" => "scenes",
+        "ARMATURE" | "AR" => "armatures",
+        "ACTION" | "AC" => "actions",
+        "COLLECTION" | "GR" => "collections",
+        "IMAGE" | "IM" => "images",
+        "CURVE" | "CURVES" | "CU" | "CV" => "hair_curves",
+        "NODETREE" | "NODEGROUP" | "NT" => "node_groups",
+        _ => "objects",
+    }
+}
+
 pub fn driver_row(d: ba_commands.dom.DriverData) -> std.json.Value {
+    driver_row_at(d, 0i32)
+}
+
+priv fn driver_row_at(d: ba_commands.dom.DriverData, position: i32) -> std.json.Value {
     let out = ba_commands.jv.obj()
     put(mut out, "id", ba_commands.jv.u64_v(d.id))
     put(mut out, "owner_id", ba_commands.jv.u64_v(d.owner_id))
@@ -464,7 +518,8 @@ pub fn driver_row(d: ba_commands.dom.DriverData) -> std.json.Value {
     put(mut out, "is_simple_expression", ba_commands.jv.bool_v(simple))
     let valid = d.is_valid && !needs_interpreter(d) && all_variable_names_valid(d) && all_targets_basic_valid(d)
     put(mut out, "is_valid", ba_commands.jv.bool_v(valid))
-    let rna = "${d.owner_name}.animation_data.drivers"
+    let coll = driver_owner_collection(d.owner_kind)
+    let rna = "${coll}[\"${d.owner_name}\"].animation_data.drivers[${position}]"
     put(mut out, "rna_path", ba_commands.jv.str_v(rna))
     let vars = ba_commands.jv.arr()
     let n = d.variables.len()
@@ -478,12 +533,26 @@ pub fn driver_row(d: ba_commands.dom.DriverData) -> std.json.Value {
     out
 }
 
-priv fn driver_row_engine(e: ba_commands.dom.NativeEngine, d: ba_commands.dom.DriverData) -> std.json.Value {
-    let row = driver_row(d)
+priv fn driver_row_engine(e: ba_commands.dom.NativeEngine, d: ba_commands.dom.DriverData, position: i32) -> std.json.Value {
+    let row = driver_row_at(d, position)
     if !driver_targets_exist(e, d) {
         put(mut row, "is_valid", ba_commands.jv.bool_v(false))
     }
     row
+}
+
+priv fn driver_position(drivers: Vec<ba_commands.dom.DriverData>, idx: u64) -> i32 {
+    let owner_name = drivers[idx].owner_name.clone()
+    let owner_kind = drivers[idx].owner_kind.clone()
+    let pos: i32 = 0i32
+    let k: u64 = 0u64
+    while k < idx {
+        if drivers[k].owner_name == owner_name && drivers[k].owner_kind == owner_kind {
+            pos = pos + 1i32
+        }
+        k = k + 1u64
+    }
+    pos
 }
 
 priv fn fcurve_row(fc: ba_commands.dom.FCurveData, action_name: str) -> std.json.Value {
@@ -504,9 +573,11 @@ pub fn inspect_drivers(e: ba_commands.dom.NativeEngine) -> std.json.Value {
     let out = ba_commands.jv.obj()
     let drivers = e.doc.drivers.clone()
     let darr = ba_commands.jv.arr()
-    for d in drivers {
-        let row = driver_row_engine(e, d)
+    let di: u64 = 0u64
+    while di < drivers.len() {
+        let row = driver_row_engine(e, drivers[di].clone(), driver_position(drivers.clone(), di))
         arr_push(mut darr, row)
+        di = di + 1u64
     }
     put(mut out, "drivers", darr)
     let actions = e.doc.actions.clone()
@@ -525,13 +596,60 @@ pub fn inspect_drivers(e: ba_commands.dom.NativeEngine) -> std.json.Value {
 pub fn inspect_object_drivers(e: ba_commands.dom.NativeEngine, owner_name: str) -> std.json.Value {
     let out = ba_commands.jv.arr()
     let drivers = e.doc.drivers.clone()
-    for d in drivers {
+    let di: u64 = 0u64
+    while di < drivers.len() {
+        let d = drivers[di].clone()
         if d.owner_name == owner_name {
-            let row = driver_row_engine(e, d)
+            let row = driver_row_engine(e, d, driver_position(drivers.clone(), di))
             arr_push(mut out, row)
         }
+        di = di + 1u64
     }
     out
+}
+
+priv fn prop_number_is_int(v: std.json.Value) -> bool {
+    let text = ba_commands.jv.encode(v)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn prop_detailed_type(v: std.json.Value) -> str {
+    match v {
+        .Bool { .. } => "BOOL",
+        .Str { .. } => "STRING",
+        .List { items } => {
+            if items.len() == 0u64 {
+                return "FLOAT_ARRAY"
+            }
+            match items[0] {
+                .Bool { .. } => "BOOL_ARRAY",
+                .Number { .. } => {
+                    if prop_number_is_int(items[0]) { "INT_ARRAY" } else { "FLOAT_ARRAY" }
+                },
+                _ => "FLOAT_ARRAY",
+            }
+        },
+        .Number { .. } => {
+            if prop_number_is_int(v) { "INT" } else { "FLOAT" }
+        },
+        _ => "FLOAT",
+    }
+}
+
+priv fn prop_detailed_entry(v: std.json.Value) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    put(mut o, "value", v.clone())
+    put(mut o, "type", ba_commands.jv.str_v(prop_detailed_type(v)))
+    put(mut o, "subtype", ba_commands.jv.str_v("NONE"))
+    o
 }
 
 pub fn inspect_props(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> Result<std.json.Value, ba_protocol.CommandError> {
@@ -542,9 +660,13 @@ pub fn inspect_props(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle)
     }
     ba_commands.jv.sort_strs(mut keys)
     for k in keys {
-        let get_r = e.idprop_get(h, k)
+        if k == "_RNA_UI" {
+            continue
+        }
+        let get_r = e.idprop_get(h, k.clone())
         if get_r is .Ok(v) {
-            put(mut out, k, v)
+            let entry = prop_detailed_entry(v)
+            put(mut out, k, entry)
         }
     }
     .Ok(out)

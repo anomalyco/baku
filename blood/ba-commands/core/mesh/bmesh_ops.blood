@@ -2239,7 +2239,13 @@ priv fn bmo_vertex_bevel(mut m: BmMesh, selected: Vec<bool>, width: f32) -> Resu
                 }
             }
             if poly.len() >= 3u64 {
-                new_faces.push(poly.clone())
+                let rev_poly = Vec.with_capacity<u32>(poly.len())
+                let rq: u64 = poly.len()
+                while rq > 0u64 {
+                    rq = rq - 1u64
+                    rev_poly.push(poly[rq])
+                }
+                new_faces.push(rev_poly)
                 if m.has_uvs {
                     let zuv = Vec.with_capacity<[f32; 2]>(poly.len())
                     for q in 0..poly.len() {
@@ -2385,6 +2391,18 @@ priv fn bmo_bbox(m: BmMesh) -> std.json.Value {
     ba_commands.jv.set(mut out, "center", move ba_commands.jv.f64_3_v(bmo_round5_3(center)))
     ba_commands.jv.set(mut out, "dimensions", move ba_commands.jv.f64_3_v(bmo_round5_3(dims)))
     out
+}
+
+pub fn bevel_modifier_geometry(g: ba_commands.dom.MeshGeometry, width: f32, _affect_verts: bool) -> ba_commands.dom.MeshGeometry {
+    let m = bmo_from_geometry(g.clone())
+    bmo_recompute_edges(mut m)
+    let selected = Vec.filled<bool>(m.positions.len(), true)
+    match bmo_vertex_bevel(mut m, selected, width) {
+        .Ok(_) => {}
+        .Err(_) => { return g.clone() }
+    }
+    bmo_recompute_edges(mut m)
+    bmo_to_geometry(m)
 }
 
 pub fn handle_bmesh_ops(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {

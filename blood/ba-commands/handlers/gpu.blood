@@ -321,11 +321,10 @@ pub fn set_renderer_state(mut state: ba_commands.state.SessionState, val: Option
 }
 
 pub fn gpu_state(state: ba_commands.state.SessionState, cfg: ba_protocol.BaConfig, engine_gpu: bool, include_renderer: bool) -> std.json.Value needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
-    if include_renderer {
-        match state.gpu_renderer_state {
-            .Some(rsv) => return rsv.clone(),
-            .None => ()
-        }
+    let _ = include_renderer
+    match state.gpu_renderer_state.clone() {
+        .Some(rsv) => return rsv,
+        .None => ()
     }
     let out = ba_commands.jv.obj()
     if !engine_gpu {
@@ -418,21 +417,9 @@ pub fn acquire_slot(mut state: ba_commands.state.SessionState, s: GpuSettings, i
     }
 
     let start_ns = std.sys.Clock.now()
-    let admitted_slot: Option<u64> = .None
-    let admitted_res: Option<u64> = .None
-    let has_reservation: bool = false
-    let final_polled: Option<std.json.Value> = .None
-    let vram_check_str: str = "off"
+    let waiting_for: Option<str> = .None
     let last_reason: str = "slot"
-
-    let admitted_slot = admitted_slot
-    let admitted_res = admitted_res
-    let has_reservation = has_reservation
-    let final_polled = final_polled
-    let vram_check_str = vram_check_str
-    let last_reason = last_reason
-
-    loop {
+    let admitted_polled: Result<std.json.Value, ba_protocol.CommandError> = loop {
         if state.cancelled || ba_commands.svc.host.JobSvc.is_cancelled() {
             ba_supervisor.gs_cancel(handle)
             state.gpu_last_slot = .None
@@ -443,7 +430,7 @@ pub fn acquire_slot(mut state: ba_commands.state.SessionState, s: GpuSettings, i
             } else {
                 "job.cancel"
             }
-            return .Err(cancelled_err(waited_ms_int, last_reason, by))
+            break .Err(cancelled_err(waited_ms_int, last_reason, by))
         }
         let (has_free, free_mib): (bool, u64) = if s.min_free_mib > 0u64 {
             match system_free_mib() {
@@ -459,62 +446,94 @@ pub fn acquire_slot(mut state: ba_commands.state.SessionState, s: GpuSettings, i
             .Ok(v) => v,
             .Err(msg) => {
                 ba_supervisor.gs_cancel(handle)
-                return .Err(io_slot_err(s.slot_prefix, msg))
+                break .Err(io_slot_err(s.slot_prefix, msg))
             }
         }
+        let admitted = polled_pair.0
         let polled = polled_pair.1.clone()
-        let tag = ba_commands.jv.str_or(polled, "tag", "wait")
-        if tag == "wait" {
-            let reason = ba_commands.jv.str_or(polled, "reason", "slot")
-            let position = ba_commands.jv.u64_or(polled, "position", 1u64)
-            let queued = ba_commands.jv.u64_or(polled, "queued", 1u64)
+        if !admitted {
+            let reason = ba_commands.jv.str_or(polled.clone(), "reason", "slot")
+            let position = ba_commands.jv.u64_or(polled.clone(), "position", 1u64)
+            let queued = ba_commands.jv.u64_or(polled.clone(), "queued", 1u64)
             let sleep_ms = ba_commands.jv.u64_or(polled, "sleep_ms", 20u64)
             let waited_ns_now = std.u64.saturating_sub(std.sys.Clock.now(), start_ns)
             let waited_ms_now = ba_commands.jv.ns_to_ms_round2(waited_ns_now)
-            let reason_for_row = reason.clone()
-            let last_reason = reason_for_row
-            state.gpu_last_slot = .Some(wait_row(s, last_reason, position, queued, waited_ms_now))
+            waiting_for = .Some(reason.clone())
+            last_reason = reason.clone()
+            state.gpu_last_slot = .Some(wait_row(s, reason, position, queued, waited_ms_now))
             let clamped = std.f64.clamp(sleep_ms.to_f64(), 20.0, 100.0)
             let sleep_ns = clamped.to_u64() * 1_000_000u64
             std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
             continue
         }
-        if tag == "granted" {
-            let sh = ba_commands.jv.u64_or(polled, "slot_handle", 0u64)
-            let rh = ba_commands.jv.u64_or(polled, "res_handle", 0u64)
-            let has_res = ba_commands.jv.bool_or(polled, "has_reservation", false)
-            let vc = ba_commands.jv.str_or(polled, "vram_check", "off")
-            let admitted_slot: Option<u64> = if sh != 0u64 { Option.Some(sh) } else { Option.None }
-            let admitted_res: Option<u64> = if rh != 0u64 && has_res { Option.Some(rh) } else { Option.None }
-            let has_reservation = has_res
-            let final_polled: Option<std.json.Value> = Option.Some(polled.clone())
-            let vram_check_str = vc
-            let _ = admitted_slot
-            let _ = admitted_res
-            let _ = has_reservation
-            let _ = final_polled
-            let _ = vram_check_str
-            // Loop exit with values captured below via break
-            break
-        }
-        ba_supervisor.gs_cancel(handle)
-        return .Err(io_slot_err(s.slot_prefix, "unknown GPU slot poll reply tag"))
+        break .Ok(polled)
+    }
+    let polled = match admitted_polled {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
     }
 
-    // Re-poll the granted response: the break above ends the loop without
-    // carrying the local bindings. We re-read the last poll result saved
-    // into state.gpu_last_slot semantics via a fresh grant mapping below.
-    // Since Blood does not have a break-value form here, we restructure:
-    // the granted branch stores everything needed on `state` before break.
-    let _ = admitted_slot
-    let _ = admitted_res
-    let _ = has_reservation
-    let _ = final_polled
-    let _ = vram_check_str
+    let sh = ba_commands.jv.u64_or(polled.clone(), "slot_handle", 0u64)
+    let rh = ba_commands.jv.u64_or(polled.clone(), "res_handle", 0u64)
+    let has_res = ba_commands.jv.bool_or(polled.clone(), "has_reservation", false) && rh != 0u64
+    let vc = ba_commands.jv.str_or(polled.clone(), "vram_check", "off")
+    let index = ba_commands.jv.u64_or(polled.clone(), "index", 0u64)
+    let slots_out = ba_commands.jv.u64_or(polled.clone(), "slots", s.slots)
+    let path_out = ba_commands.jv.str_or(polled.clone(), "path", "")
+    let free_mib_opt = ba_commands.jv.u64_at(polled.clone(), "free_mib")
+    let others_opt = ba_commands.jv.u64_at(polled.clone(), "others_reserved_mib")
+    let was_waited = ba_commands.jv.bool_or(polled, "waited", false)
+    let waited_for_final: Option<str> = if was_waited { waiting_for.clone() } else { .None }
     let waited_ns = std.u64.saturating_sub(std.sys.Clock.now(), start_ns)
     let wait_ms = ba_commands.jv.ns_to_ms_round2(waited_ns)
     state.gpu_last_wait_ms = wait_ms
-    .Err(io_slot_err(s.slot_prefix, "acquire loop exited without admission"))
+
+    let warnings = Vec.new<std.json.Value>()
+    if vc == "unknown" && !state.gpu_vram_warned {
+        state.gpu_vram_warned = true
+        let backend_name = ba_commands.engine_os.vram_backend().name()
+        let msg = "Free VRAM could not be measured (GPU memory probe: ${backend_name}; only NVIDIA via NVML is supported), so gpu_min_free_mib (${s.min_free_mib} MiB) is not checked before renders; GPU slots still apply."
+        let w = ba_commands.jv.obj()
+        ba_commands.jv.set(mut w, "code", ba_commands.jv.str_v("VRAM_UNKNOWN"))
+        ba_commands.jv.set(mut w, "message", ba_commands.jv.str_v(msg))
+        warnings.push(w)
+    }
+
+    let report = ba_commands.jv.obj()
+    ba_commands.jv.set(mut report, "slot", ba_commands.jv.u64_v(index))
+    ba_commands.jv.set(mut report, "slots", ba_commands.jv.u64_v(slots_out))
+    ba_commands.jv.set(mut report, "lock", ba_commands.jv.str_v(path_out))
+    ba_commands.jv.set(mut report, "waited_for", ba_commands.jv.opt_str_v(waited_for_final))
+    ba_commands.jv.set(mut report, "min_free_mib", ba_commands.jv.u64_v(s.min_free_mib))
+    match free_mib_opt {
+        .Some(v) => ba_commands.jv.set(mut report, "free_vram_mib", ba_commands.jv.u64_v(v)),
+        .None => ba_commands.jv.set(mut report, "free_vram_mib", ba_commands.jv.null_v())
+    }
+    if has_res {
+        ba_commands.jv.set(mut report, "reserved_mib", ba_commands.jv.u64_v(expected_after_used))
+    } else {
+        ba_commands.jv.set(mut report, "reserved_mib", ba_commands.jv.null_v())
+    }
+    match others_opt {
+        .Some(v) => ba_commands.jv.set(mut report, "others_reserved_mib", ba_commands.jv.u64_v(v)),
+        .None => ba_commands.jv.set(mut report, "others_reserved_mib", ba_commands.jv.null_v())
+    }
+    ba_commands.jv.set(mut report, "vram_check", ba_commands.jv.str_v(vc))
+    let warnings_json = ba_commands.jv.list_v(warnings.clone())
+    ba_commands.jv.set(mut report, "warnings", warnings_json)
+
+    let slot_handle: Option<u64> = if sh != 0u64 { .Some(sh) } else { .None }
+    let res_handle: Option<u64> = if has_res { .Some(rh) } else { .None }
+    state.gpu_active_slot = slot_handle
+    state.gpu_active_res = res_handle
+    state.gpu_last_slot = .Some(report.clone())
+    .Ok(Admission {
+        slot_handle: slot_handle,
+        res_handle: res_handle,
+        info: .Some(report),
+        wait_ms: wait_ms,
+        warnings: warnings
+    })
 }
 
 pub fn release_slot(mut state: ba_commands.state.SessionState, mut adm: Admission) needs { ba_supervisor.SupOs } {

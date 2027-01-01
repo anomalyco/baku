@@ -247,6 +247,7 @@ pub fn run_daemon_body() -> u8 needs {
 } {
     ba_host.install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
     ba_ffi.install_live_farm_hook()
+    ba_ffi.install_live_ext_host_lookup()
     Os.set_thread_entry(std.ffi.CFn.raw(DaemonSyms.thread_entry_sym()))
     Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
     Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))

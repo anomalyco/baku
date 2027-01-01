@@ -17,6 +17,7 @@ pub struct Built {
     pub objects: Vec<str>
     pub bones: u64
     pub datablocks: u64
+    pub db_names: std.BTreeMap<str, Vec<str>>
     pub warnings: Vec<str>
 }
 
@@ -1249,32 +1250,31 @@ priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_com
         ai = ai + 1u64
     }
     if md.shape_keys.len() > 0u64 {
-        let basis_idx: u64 = 0u64
+        let basis_idx_opt: Option<u64> = .None
         let bi: u64 = 0
-        let found_basis = false
         while bi < md.shape_keys.len() {
             if md.shape_keys[bi].name == "Basis" {
-                basis_idx = bi
-                found_basis = true
+                basis_idx_opt = .Some(bi)
                 break
             }
             bi = bi + 1u64
         }
-        if !found_basis {
-            basis_idx = 0u64
+        let basis_pts: Vec<[f32; 3]> = match basis_idx_opt {
+            .Some(bidx) => md.shape_keys[bidx].positions.clone(),
+            .None => geom.positions.clone(),
         }
-        let basis = md.shape_keys[basis_idx]
-        if basis.positions.len() == mesh.positions.len() {
-            mesh.positions = basis.positions.clone()
+        if basis_pts.len() == mesh.positions.len() {
+            mesh.positions = basis_pts.clone()
             let ki: u64 = 0
             while ki < md.shape_keys.len() {
-                if ki != basis_idx {
+                let is_basis = match basis_idx_opt { .Some(bidx) => ki == bidx, .None => false }
+                if !is_basis {
                     let sk = md.shape_keys[ki]
-                    if sk.positions.len() == basis.positions.len() {
+                    if sk.positions.len() == basis_pts.len() {
                         let deltas = Vec.new<[f32; 3]>()
                         let vi: u64 = 0
-                        while vi < basis.positions.len() {
-                            let bp = basis.positions[vi]
+                        while vi < basis_pts.len() {
+                            let bp = basis_pts[vi]
                             let kp = sk.positions[vi]
                             deltas.push([kp[0u64] - bp[0u64], kp[1u64] - bp[1u64], kp[2u64] - bp[2u64]])
                             vi = vi + 1u64
@@ -1432,6 +1432,76 @@ priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_com
     mesh
 }
 
+priv fn collect_evaluated_mesh(mut model: ba_commands.assets.model.Model, e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, em: ba_commands.dom.EvaluatedMesh) -> ba_commands.assets.model.Mesh {
+    let mesh = ba_commands.assets.model.Mesh.new(obj.name)
+    mesh.transform = em.transform
+    mesh.positions = em.positions.clone()
+    for ti in 0..em.triangles.len() {
+        let tri = em.triangles[ti]
+        let ring = Vec.new<u32>()
+        ring.push(tri[0u64])
+        ring.push(tri[1u64])
+        ring.push(tri[2u64])
+        let rv = ring.view_of()
+        mesh.push_face(rv)
+    }
+    let corner_count = mesh.corners.len()
+    if em.normals.len() == corner_count {
+        mesh.normals = em.normals.clone()
+    } else if em.normals.len() == mesh.positions.len() {
+        for k in 0..mesh.corners.len() {
+            let vi = mesh.corners[k].to_u64()
+            if vi < em.normals.len() {
+                mesh.normals.push(em.normals[vi])
+            } else {
+                mesh.normals.push([0.0f32, 0.0f32, 1.0f32])
+            }
+        }
+    } else {
+        let (sharp_face, _) = shading_for_mesh(mesh)
+        let sfv = sharp_face.view_of()
+        mesh.normals = shaded_normals_model(mesh, sfv)
+    }
+    if em.uvs.len() == corner_count {
+        mesh.uvs = em.uvs.clone()
+    } else if em.uvs.len() == mesh.positions.len() {
+        for k in 0..mesh.corners.len() {
+            let vi = mesh.corners[k].to_u64()
+            if vi < em.uvs.len() {
+                mesh.uvs.push(em.uvs[vi])
+            } else {
+                mesh.uvs.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    let any_slot = false
+    for i in 0..em.material_indices.len() {
+        if em.material_indices[i] != 0u32 {
+            any_slot = true
+            break
+        }
+    }
+    if em.material_indices.len() > 0u64 && any_slot {
+        for i in 0..em.material_indices.len() {
+            mesh.face_slots.push(em.material_indices[i])
+        }
+    }
+    let slot_names: Vec<str> = if obj.material_slots.len() > 0u64 { obj.material_slots.clone() } else { em.materials.clone() }
+    for ci in 0..slot_names.len() {
+        let sname = slot_names[ci]
+        if sname.len() == 0u64 {
+            mesh.slots.push(.None)
+        } else {
+            let e_slot = e.clone()
+            match material_index_for_name(mut model, mut e_slot, sname) {
+                .Some(idx) => mesh.slots.push(.Some(idx)),
+                .None => mesh.slots.push(.None),
+            }
+        }
+    }
+    mesh
+}
+
 pub fn collect(e: ba_commands.dom.NativeEngine, sel: Selection) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {
     let wanted_list = match wanted(e, sel) {
         .Ok(v) => v,
@@ -1462,6 +1532,24 @@ pub fn collect(e: ba_commands.dom.NativeEngine, sel: Selection) -> Result<ba_com
         if obj.data_kind != ba_commands.dom.Kind.Mesh {
             oi = oi + 1u64
             continue
+        }
+        let has_apply_mod = false
+        for mdi0 in 0..obj.modifiers.len() {
+            if obj.modifiers[mdi0].kind != "ARMATURE" {
+                has_apply_mod = true
+                break
+            }
+        }
+        if sel.apply_modifiers && has_apply_mod {
+            match e.evaluated_mesh_named(obj.name.clone()) {
+                .Ok(em) => {
+                    let mesh = collect_evaluated_mesh(mut model, e, obj, em)
+                    model.meshes.push(move mesh)
+                    oi = oi + 1u64
+                    continue
+                },
+                .Err(_) => {},
+            }
         }
         match find_mesh_index_by_id(e, obj.data_id) {
             .Some(mi) => {
@@ -3113,6 +3201,13 @@ pub fn build(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.mode
 }
 
 priv fn build_inner(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, opts: BuildOptions) -> Result<Built, ba_protocol.CommandError> {
+    let prev_objects = e.doc.objects.len()
+    let prev_meshes = e.doc.meshes.len()
+    let prev_materials = e.doc.materials.len()
+    let prev_images = e.doc.images.len()
+    let prev_cameras = e.doc.cameras.len()
+    let prev_lights = e.doc.lights.len()
+    let prev_actions = e.doc.actions.len()
     let warnings = Vec.new<str>()
     let created_datablocks: u64 = 0u64
     let bone_count: u64 = 0u64
@@ -3206,6 +3301,16 @@ priv fn build_inner(mut e: ba_commands.dom.NativeEngine, model: ba_commands.asse
     while mi2 < model.meshes.len() {
         let source = model.meshes[mi2]
         let mesh = source.clone()
+        if opts.merge_vertices {
+            match mesh.weld() {
+                .Ok(_) => {}
+                .Err(msg) => return .Err(ba_commands.jv.err_val(msg))
+            }
+            match mesh.sanitize() {
+                .Ok(_) => {}
+                .Err(msg) => return .Err(ba_commands.jv.err_val(msg))
+            }
+        }
         let mat4 = ba_commands.assets.model.matrix(mesh.transform)
         let location = [0.0f32, 0.0f32, 0.0f32]
         let rotation = [0.0f32, 0.0f32, 0.0f32]
@@ -3973,7 +4078,113 @@ priv fn build_inner(mut e: ba_commands.dom.NativeEngine, model: ba_commands.asse
         }
         mgi = mgi + 1u64
     }
-    let built = Built { objects: object_names.clone(), bones: bone_count, datablocks: created_datablocks, warnings: warnings }
+    // Link every object this import created into the active scene's master collection.
+    let sc_idx = e.doc.scenes.len()
+    let si3: u64 = 0
+    let active_sc: Option<u64> = .None
+    while si3 < sc_idx {
+        if e.doc.scenes[si3].name == e.doc.active_scene_name {
+            active_sc = .Some(si3)
+            break
+        }
+        si3 = si3 + 1u64
+    }
+    match active_sc {
+        .None => if sc_idx > 0u64 { active_sc = .Some(0u64) },
+        .Some(_) => {}
+    }
+    match active_sc {
+        .Some(sidx) => {
+            let master = e.doc.scenes[sidx].master_collection.clone()
+            let ci4: Option<u64> = .None
+            let ccount = e.doc.collections.len()
+            let k: u64 = 0
+            while k < ccount {
+                if e.doc.collections[k].name == master {
+                    ci4 = .Some(k)
+                    break
+                }
+                k = k + 1u64
+            }
+            let use_ci: u64 = match ci4 {
+                .Some(v) => v,
+                .None => {
+                    let cid = alloc_id(mut e)
+                    let c = ba_commands.dom.CollectionData.new(cid, master.clone())
+                    e.doc.collections.push(move c)
+                    e.doc.collections.len() - 1u64
+                }
+            }
+            let oi5: u64 = prev_objects
+            while oi5 < e.doc.objects.len() {
+                let oname = e.doc.objects[oi5].name.clone()
+                let exists = contains_name(e.doc.collections[use_ci].objects.view_of(), oname.clone())
+                if !exists {
+                    e.doc.collections[use_ci].objects.push(move oname)
+                }
+                oi5 = oi5 + 1u64
+            }
+        }
+        .None => {}
+    }
+    let db = std.BTreeMap.new<str, Vec<str>>()
+    let db_objects = Vec.new<str>()
+    let oi6: u64 = prev_objects
+    while oi6 < e.doc.objects.len() {
+        db_objects.push(e.doc.objects[oi6].name.clone())
+        oi6 = oi6 + 1u64
+    }
+    if db_objects.len() > 0u64 { db.insert("objects".clone(), move db_objects) }
+    let db_meshes = Vec.new<str>()
+    let mi6: u64 = prev_meshes
+    while mi6 < e.doc.meshes.len() {
+        db_meshes.push(e.doc.meshes[mi6].name.clone())
+        mi6 = mi6 + 1u64
+    }
+    if db_meshes.len() > 0u64 { db.insert("meshes".clone(), move db_meshes) }
+    let db_mats = Vec.new<str>()
+    let mti: u64 = prev_materials
+    while mti < e.doc.materials.len() {
+        db_mats.push(e.doc.materials[mti].name.clone())
+        mti = mti + 1u64
+    }
+    if db_mats.len() > 0u64 { db.insert("materials".clone(), move db_mats) }
+    let db_images = Vec.new<str>()
+    let imi: u64 = prev_images
+    while imi < e.doc.images.len() {
+        db_images.push(e.doc.images[imi].name.clone())
+        imi = imi + 1u64
+    }
+    if db_images.len() > 0u64 { db.insert("images".clone(), move db_images) }
+    let db_cams = Vec.new<str>()
+    let cmi: u64 = prev_cameras
+    while cmi < e.doc.cameras.len() {
+        db_cams.push(e.doc.cameras[cmi].name.clone())
+        cmi = cmi + 1u64
+    }
+    if db_cams.len() > 0u64 { db.insert("cameras".clone(), move db_cams) }
+    let db_lights = Vec.new<str>()
+    let lli: u64 = prev_lights
+    while lli < e.doc.lights.len() {
+        db_lights.push(e.doc.lights[lli].name.clone())
+        lli = lli + 1u64
+    }
+    if db_lights.len() > 0u64 { db.insert("lights".clone(), move db_lights) }
+    let db_arms = Vec.new<str>()
+    let ari: u64 = 0
+    while ari < rig_objects.len() {
+        db_arms.push(rig_objects[ari].clone())
+        ari = ari + 1u64
+    }
+    if db_arms.len() > 0u64 { db.insert("armatures".clone(), move db_arms) }
+    let db_actions = Vec.new<str>()
+    let aci: u64 = prev_actions
+    while aci < e.doc.actions.len() {
+        db_actions.push(e.doc.actions[aci].name.clone())
+        aci = aci + 1u64
+    }
+    if db_actions.len() > 0u64 { db.insert("actions".clone(), move db_actions) }
+    let built = Built { objects: object_names.clone(), bones: bone_count, datablocks: created_datablocks, db_names: db, warnings: warnings }
     if object_names.len() > 0u64 {
         e.doc.selected = object_names.clone()
         e.doc.active_object = .Some(object_names[0u64].clone())

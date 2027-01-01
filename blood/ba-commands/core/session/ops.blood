@@ -209,7 +209,7 @@ priv fn cycles_device_resolved(ctx: ba_commands.state.CommandContext) -> str {
 
 priv fn gpu_state_for(ctx: ba_commands.state.CommandContext) -> std.json.Value needs { ba_commands.svc.host.CmdEnv } {
     let g = ba_commands.handlers.gpu.gpu_state(ctx.state, ctx.config, ctx.engine.gpu_enabled(), false)
-    if ctx.engine.gpu_enabled() && !ba_commands.jv.has(g, "worker_pid") && !ba_commands.jv.has(g, "cycles_device") {
+    if ba_commands.jv.bool_or(g.clone(), "enabled", false) && !ba_commands.jv.has(g, "worker_pid") && !ba_commands.jv.has(g, "cycles_device") {
         let dev = cycles_device_resolved(ctx)
         jput(mut g, "cycles_device", ba_commands.jv.str_v(dev))
     }
@@ -376,7 +376,13 @@ pub fn handle_ping(mut ctx: ba_commands.state.CommandContext, params: std.json.V
                 .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
             }
         } else {
-            return .Err(ba_commands.jv.err_state_hint("init_gpu needs the GPU, but this daemon was started without GPU init (gpu = false)", "Start the daemon with GPU init enabled and retry."))
+            let renderer_enabled = match ctx.state.gpu_renderer_state.clone() {
+                .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
+                .None => false
+            }
+            if !renderer_enabled && !ba_commands.render_executor.enabled() {
+                return .Err(ba_commands.jv.err_state_hint("init_gpu needs the GPU, but this daemon was started without GPU init (gpu = false)", "Start the daemon with GPU init enabled and retry."))
+            }
         }
     }
     let pid = std.os.current_pid()
@@ -803,11 +809,20 @@ priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool,
 }
 
 priv fn write_scene_file(mut ctx: ba_commands.state.CommandContext, dest: str, bytes: Vec<u8>) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    ba_commands.path.ensure_parent(dest)?
+    match ba_commands.path.ensure_parent(dest) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let se = ba_commands.dom.ShimError.io("cannot create parent directory for '${dest}': ${e.message}")
+            return .Err(ba_commands.handlers.session.map_shim_err(se))
+        }
+    }
     let key_opt = ctx.state.before_file_write(dest, ctx.config.file_rollback_max_bytes)?
     match ba_commands.path.write_atomic(dest, bytes.view_of(), "blend") {
         .Ok(_) => (),
-        .Err(e) => return .Err(ba_commands.jv.err_io("save", dest, e))
+        .Err(e) => {
+            let se = ba_commands.dom.ShimError.io("cannot write '${dest}': ${ba_commands.jv.io_kind_str(e.kind)}")
+            return .Err(ba_commands.handlers.session.map_shim_err(se))
+        }
     }
     match key_opt {
         .Some(k) => ctx.state.after_file_write(k),

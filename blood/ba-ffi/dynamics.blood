@@ -2650,7 +2650,17 @@ priv fn dynamics_rigid_inner(mut st: SceneState, scene: u64, cfg: BaRigid, bodie
         }
         if b.shape > 4u32 { fail err_invalid("rigid shape") }
     }
-    let solved = try SimBackend.solve_rigid(cfg, bodies)
+    let meshes = Vec.with_capacity<SimMeshInstance>(bodies.len())
+    for i in 0u64..bodies.len() {
+        let b = bodies[i]
+        let frames: u32 = if b.mass == 0.0f32 && sim_has_object_animation(st, b.id) { cfg.frames } else { 1u32 }
+        meshes.push(sim_mesh_instance(st, b.id, frames)?)
+    }
+    let solved = try SimBackend.solve_rigid_scene(SceneRigidRequest {
+        config: cfg,
+        bodies: bodies.to_vec(),
+        meshes: meshes,
+    })
     match solved {
         .Ok(tracks) => {
             for i in 0u64..bodies.len() {

@@ -202,8 +202,17 @@ priv fn dispatch_inner(
     ba_commands.render_flush.prepare(ctx.engine)?
     ctx.state.inputs.refresh(ctx.engine)?
 
-    if ctx.engine.file_save_exact(path) is .Err(e) {
-        return .Err(ba_commands.dom.ShimError.to_command_error(e, "file_save_exact"))
+    let exact_bytes: Vec<u8> = if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend(ctx.engine, false) {
+            .Ok(b) => b,
+            .Err(msg) => return .Err(ba_commands.jv.err_internal("stage render scene: ${msg}")),
+        }
+    } else {
+        ctx.engine.exact_save()
+    }
+    match ba_commands.path.write_atomic(path.clone(), exact_bytes.view_of(), "render") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ba_commands.jv.err_io("write staged render scene", path.clone(), e)),
     }
 
     let digest: u64 = match staged_digest(path) {

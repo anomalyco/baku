@@ -297,14 +297,96 @@ priv fn farm_device_of(outcome: ba_commands.svc.types.FarmRunOutcome, spec: ba_f
     }
 }
 
+priv fn export_error_to_command(err: ba_commands.render_export.policy.ExportError) -> ba_protocol.CommandError {
+    let reason: str = ba_commands.jv.lower(err.code.clone())
+    let detail: Option<str> = ba_commands.render_export.policy.ExportError.local_detail(err)
+    let d = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(reason.clone()))
+    match detail {
+        .Some(v) => if v.len() > 0u64 {
+            ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v(v.clone()))
+        },
+        .None => (),
+    }
+    let warning = ba_commands.render_plan.export_warning_detail(reason.clone(), detail)
+    let msg = "Farm scene export refused (${reason}): ${warning}"
+    ba_commands.jv.err_state_hint(msg, "Resolve the ineligible scene dependency before sealing a farm scene.").with_details(d)
+}
+
 priv fn export_for_farm(
     ctx: ba_commands.state.CommandContext,
     frames: [i32],
     asset_root: Option<str>,
-) -> Result<Option<ba_commands.render_export.ExportedScene>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+) -> Result<ba_commands.render_export.ExportedScene, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     match ba_commands.render_export.export_scene(ctx.engine, .Sequence, frames, asset_root, false) {
-        .Ok(exp) => .Ok(.Some(exp))
-        .Err(_) => .Ok(.None)
+        .Ok(exp) => .Ok(exp),
+        .Err(err) => .Err(export_error_to_command(err)),
+    }
+}
+
+priv fn new_waiter_id(session: str, worker: str) -> [u8; 16] needs { std.sys.Clock } {
+    let text = "${session}|${worker}|${ba_commands.jv.fmt_u64_pad(std.sys.Clock.now(), 20u64)}"
+    let hash: [u8; 32] = ba_commands.jv.blake3_bytes(std.bytes.of_str(text).view_of())
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = hash[i]
+    }
+    if out[0] == 0u8 { out[0] = 1u8 }
+    out
+}
+
+priv fn ensure_worker_ready(
+    ctx: ba_commands.state.CommandContext,
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    worker_opt: Option<str>,
+    no_wait: bool,
+) -> Result<Option<[u8; 16]>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let selector: str = match worker_opt {
+        .Some(w) => w,
+        .None => return .Ok(.None),
+    }
+    if ba_commands.farm_abi.is_home(selector.clone()) {
+        return .Ok(.None)
+    }
+    let waiter_raw: [u8; 16] = new_waiter_id(session.clone(), selector.clone())
+    let queued = false
+    loop {
+        if ctx.is_cancelled() {
+            return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
+        }
+        let rr = ba_commands.svc.host.FarmSvc.roster(root.clone(), session.clone(), scope)
+        let svc_roster = match rr {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let roster = ba_commands.farm_abi.Roster.from_svc(svc_roster)
+        match ba_commands.farm_abi.Roster.resolve(roster, selector.clone()) {
+            .Ok(_) => {
+                if queued {
+                    return .Ok(.Some(waiter_raw))
+                }
+                return .Ok(.None)
+            },
+            .Err(e) => {
+                let reason: str = match e.details.clone() {
+                    .Some(d) => ba_commands.jv.str_or(d, "reason", ""),
+                    .None => "",
+                }
+                let retryable: bool = reason == "worker_busy" || reason == "worker_offline" || reason == "worker_unavailable" || reason == "local_priority" || reason == "warming" || reason == "broker_busy"
+                if no_wait || !retryable {
+                    return .Err(e)
+                }
+                if !queued {
+                    match ba_commands.svc.host.FarmSvc.queue_worker(root.clone(), session.clone(), scope, selector.clone(), waiter_raw) {
+                        .Ok(_) => queued = true,
+                        .Err(_) => (),
+                    }
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
+            },
+        }
     }
 }
 
@@ -380,7 +462,8 @@ pub fn run_farm_sequence(
     out_dir: str,
     fmt: FarmFrameFormat,
     asset_root: Option<str>,
-    _no_wait: bool,
+    no_wait: bool,
+    explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let root = match farm_root(ctx) {
         .Some(r) => r
@@ -391,18 +474,42 @@ pub fn run_farm_sequence(
         .Some(d) => d
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
-    let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root)? {
-        .Some(v) => v
-        .None => return .Ok(.None)
-    }
     let scope = resolve_farm_scope(root)
+    let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+        .Ok(w) => w,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            return .Ok(.None)
+        },
+    }
+    let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            let reason = match e.details.clone() {
+                .Some(d) => ba_commands.jv.str_or(d, "reason", "export_refused"),
+                .None => "export_refused".clone(),
+            }
+            ba_commands.svc.host.FarmSvc.local_only(root.clone(), session.clone(), reason)
+            return .Ok(.None)
+        },
+    }
     let started = std.sys.Clock.now()
     let fg = acquire_foreground(root)
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene(root, session, scope, spec, exp.bytes.view_of(), .Some(exp.scene_label))
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting(root, session, scope, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
     let outcome = match run {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
+        .Ok(v) => v,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            return .Ok(.None)
+        },
     }
     let pending = outcome.pending_pub
     let already_acked = outcome.published_acked
@@ -430,11 +537,12 @@ pub fn run_farm_sequence(
     ack_farm_publish(root, session, pending, already_acked, true)?
     let now = std.sys.Clock.now()
     let elapsed = ba_commands.jv.elapsed_ns(started, now)
+    let elapsed_ms = ba_commands.jv.ns_to_ms(elapsed)
     let result = ba_commands.jv.obj()
     ba_commands.jv.set(mut result, "out_dir", move ba_commands.jv.str_v(out_dir))
     ba_commands.jv.set(mut result, "frames_rendered", move ba_commands.jv.u64_v(rendered_count))
     ba_commands.jv.set(mut result, "frame_count", move ba_commands.jv.u64_v(requested_count))
-    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(ba_commands.jv.ns_to_ms(elapsed)))
+    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
     ba_commands.jv.set(mut result, "engine", move ba_commands.jv.str_v("CYCLES"))
     ba_commands.jv.set(mut result, "samples", move ba_commands.jv.i64_v(spec.recipe.samples.to_i64()))
     let res = ba_commands.jv.arr()
@@ -448,6 +556,23 @@ pub fn run_farm_sequence(
     ba_commands.jv.set(mut result, "device", move ba_commands.jv.str_v(device))
     ba_commands.jv.set(mut result, "file_format", move ba_commands.jv.str_v(fmt.as_str()))
     ba_commands.jv.set(mut result, "frames", move ba_commands.jv.list_v(move summaries))
+    let chunks = ba_commands.jv.arr()
+    let crow = ba_commands.jv.obj()
+    let first_frame: i32 = match spec.frames.get_cloned(0u64) { .Some(v) => v, .None => 0i32 }
+    let last_index: u64 = if requested_count > 0u64 { requested_count - 1u64 } else { 0u64 }
+    let last_frame: i32 = match spec.frames.get_cloned(last_index) { .Some(v) => v, .None => first_frame }
+    ba_commands.jv.set(mut crow, "frame_start", move ba_commands.jv.i32_v(first_frame))
+    ba_commands.jv.set(mut crow, "frame_end", move ba_commands.jv.i32_v(last_frame))
+    ba_commands.jv.set(mut crow, "frame_count", move ba_commands.jv.u64_v(requested_count))
+    ba_commands.jv.set(mut crow, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
+    ba_commands.jv.set(mut crow, "first_frame_ms", move ba_commands.jv.null_v())
+    ba_commands.jv.push(mut chunks, move crow)
+    ba_commands.jv.set(mut result, "chunks", move chunks)
+    ba_commands.jv.set(mut result, "first_frame_ms", move ba_commands.jv.f64_v(0.0f64))
+    ba_commands.jv.set(mut result, "steady_frame_ms", move ba_commands.jv.f64_v(0.0f64))
+    ba_commands.jv.set(mut result, "warmup_ms", move ba_commands.jv.f64_v(0.0f64))
+    ba_commands.jv.set(mut result, "first_render_in_session", move ba_commands.jv.bool_v(false))
+    ba_commands.jv.set(mut result, "warnings", move ba_commands.jv.arr())
     .Ok(.Some(result))
 }
 
@@ -458,6 +583,8 @@ pub fn run_farm_frame(
     out_path: str,
     fmt: FarmFrameFormat,
     asset_root: Option<str>,
+    no_wait: bool,
+    explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let root = match farm_root(ctx) {
         .Some(r) => r
@@ -468,18 +595,42 @@ pub fn run_farm_frame(
         .Some(d) => d
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
-    let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root)? {
-        .Some(v) => v
-        .None => return .Ok(.None)
-    }
     let scope = resolve_farm_scope(root)
+    let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+        .Ok(w) => w,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            return .Ok(.None)
+        },
+    }
+    let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            let reason = match e.details.clone() {
+                .Some(d) => ba_commands.jv.str_or(d, "reason", "export_refused"),
+                .None => "export_refused".clone(),
+            }
+            ba_commands.svc.host.FarmSvc.local_only(root.clone(), session.clone(), reason)
+            return .Ok(.None)
+        },
+    }
     let started = std.sys.Clock.now()
     let fg = acquire_foreground(root)
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene(root, session, scope, spec, exp.bytes.view_of(), .Some(exp.scene_label))
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting(root, session, scope, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
     let outcome = match run {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
+        .Ok(v) => v,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            return .Ok(.None)
+        },
     }
     let result = finalize_still_outcome(mut ctx, root, session, spec, outcome, out_path, dims, fmt, started)?
     .Ok(.Some(result))
@@ -490,6 +641,8 @@ pub fn run_farm_sheet(
     mut ctx: ba_commands.state.CommandContext,
     spec: ba_farm.RunSpec,
     asset_root: Option<str>,
+    no_wait: bool,
+    explicit: bool,
 ) -> Result<Option<Vec<(i32, Vec<u8>)>>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let root = match farm_root(ctx) {
         .Some(r) => r
@@ -500,17 +653,41 @@ pub fn run_farm_sheet(
         .Some(d) => d
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
-    let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root)? {
-        .Some(v) => v
-        .None => return .Ok(.None)
-    }
     let scope = resolve_farm_scope(root)
+    let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+        .Ok(w) => w,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            return .Ok(.None)
+        },
+    }
+    let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            let reason = match e.details.clone() {
+                .Some(d) => ba_commands.jv.str_or(d, "reason", "export_refused"),
+                .None => "export_refused".clone(),
+            }
+            ba_commands.svc.host.FarmSvc.local_only(root.clone(), session.clone(), reason)
+            return .Ok(.None)
+        },
+    }
     let fg = acquire_foreground(root)
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene(root, session, scope, spec, exp.bytes.view_of(), .Some(exp.scene_label))
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting(root, session, scope, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
     let outcome = match run {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
+        .Ok(v) => v,
+        .Err(e) => {
+            if explicit {
+                return .Err(e)
+            }
+            return .Ok(.None)
+        },
     }
     let pending = outcome.pending_pub
     let already_acked = outcome.published_acked
@@ -619,6 +796,25 @@ priv fn finalize_still_outcome(
     ba_commands.jv.set(mut result, "engine", move ba_commands.jv.str_v("CYCLES"))
     ba_commands.jv.set(mut result, "device", move ba_commands.jv.str_v(device))
     ba_commands.jv.set(mut result, "file_format", move ba_commands.jv.str_v(fmt.as_str()))
+    ba_commands.jv.set(mut result, "sha256", move ba_commands.jv.str_v(ba_commands.jv.sha256_hex(bytes.view_of())))
+    let is_exr: bool = match fmt {
+        .OpenExr => true,
+        .OpenExrMultilayer => true,
+        .Png => false,
+    }
+    if is_exr {
+        match ba_commands.render.window.receipt(out_path.clone(), dims, .None, false) {
+            .Ok(rec) => {
+                for key in ["dataWindow", "displayWindow", "canvas", "border", "render_window"] {
+                    match ba_commands.jv.get(rec.clone(), key) {
+                        .Some(v) => ba_commands.jv.set(mut result, key, move v),
+                        .None => (),
+                    }
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
     ba_commands.jv.set(mut result, "stats", move stats)
     .Ok(result)
 }
@@ -725,13 +921,13 @@ pub fn run_remote_pinned(
 
 /// Decide whether a render should use the farm instead of the ordinary local path.
 pub fn should_use_farm(
-    _ctx: ba_commands.state.CommandContext,
+    ctx: ba_commands.state.CommandContext,
     params: std.json.Value,
     engine_name: str,
     is_preview: bool,
     frame_count: u64,
 ) -> (bool, Option<str>) needs { ba_commands.svc.host.FarmSvc } {
-    if !ba_commands.svc.host.FarmSvc.enabled() {
+    if !ba_commands.svc.host.FarmSvc.enabled() || !ctx.config.farm {
         return (false, .None)
     }
     if is_preview {

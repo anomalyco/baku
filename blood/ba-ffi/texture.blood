@@ -101,6 +101,14 @@ priv fn texture_image_for_save(st: SceneState, image_id: u32) -> ImageData fails
     let pixels = im.pixels
     let data = match pixels {
         .Rgba8 { data } => data,
+        .Rgba32f { data } => {
+            let out = Vec.with_capacity<u8>(data.len())
+            for v in data {
+                let c = if !std.f32.is_finite(v) { 0.0f32 } else if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+                out.push(std.f32.round(c * 255.0f32).to_u8())
+            }
+            out
+        },
         _ => fail err_invalid("${name}: expected an RGBA8 photo"),
     }
     let need = texture_count(width, height)?
@@ -569,6 +577,14 @@ pub fn standalone_save_png(img: ImageData, path: str) needs { std.sys.Fs } fails
     let pixels = img.pixels
     let data = match pixels {
         .Rgba8 { data } => data,
+        .Rgba32f { data } => {
+            let out = Vec.with_capacity<u8>(data.len())
+            for v in data {
+                let c = if !std.f32.is_finite(v) { 0.0f32 } else if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+                out.push(std.f32.round(c * 255.0f32).to_u8())
+            }
+            out
+        },
         _ => fail err_invalid("expected an RGBA8 photo"),
     }
     let need = texture_count(width, height)?
@@ -671,13 +687,22 @@ pub fn impl_ba_image_load(scene: u64, path: u64, space: u64, alpha: u64, id: u64
     write_out_u32(id, new_id)?
 }
 
+priv fn texture_basename(path: str) -> str {
+    let start = 0u64
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+    }
+    path[start..path.len()].clone()
+}
+
 priv fn texture_store_loaded_image(mut st: SceneState, move img: ImageData, resolved: str, space: str, alpha: str) -> u32 fails { FfiError } {
     let width = img.width
     let height = img.height
     let pixels = img.pixels
     let stored = ImageData {
         id: 0u32,
-        name: resolved.clone(),
+        name: texture_basename(resolved.clone()),
         width: width,
         height: height,
         color_space: space.clone(),
@@ -1169,8 +1194,66 @@ priv fn texture_uv_write_named(mut mesh: MeshData, name: str, uv: Vec<[f32; 2]>)
     }
 }
 
+priv fn texture_uv_tri_to_corner(mesh: MeshData, uv: Vec<[f32; 2]>) -> Vec<[f32; 2]> fails { FfiError } {
+    if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
+        let corner_n = mesh.corner_verts.len()
+        if uv.len() == corner_n { return uv.clone() }
+        if (mesh.indices.len() % 3u64) != 0u64 || uv.len() != mesh.indices.len() {
+            fail err_invalid("UV topology changed")
+        }
+        let out = Vec.filled<[f32; 2]>(corner_n, [0.0f32, 0.0f32])
+        let face_count = mesh.face_offsets.len() - 1u64
+        let tri = 0u64
+        for f in 0u64..face_count {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end > corner_n || end <= start { continue }
+            let m = end - start
+            if m < 3u64 { continue }
+            let t = 1u64
+            while t + 1u64 < m {
+                let at = tri * 3u64
+                if at + 2u64 >= uv.len() { fail err_invalid("UV topology changed") }
+                out[start] = uv[at]
+                out[start + t] = uv[at + 1u64]
+                out[start + t + 1u64] = uv[at + 2u64]
+                tri += 1u64
+                t += 1u64
+            }
+        }
+        if tri * 3u64 != uv.len() { fail err_invalid("UV topology changed") }
+        return out
+    }
+    uv.clone()
+}
+
+priv fn texture_uv_corner_to_tri(mesh: MeshData, uv: Vec<[f32; 2]>) -> Vec<[f32; 2]> fails { FfiError } {
+    if uv.len() == mesh.indices.len() { return uv.clone() }
+    if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 && uv.len() == mesh.corner_verts.len() {
+        let out = Vec.with_capacity<[f32; 2]>(mesh.indices.len())
+        let face_count = mesh.face_offsets.len() - 1u64
+        for f in 0u64..face_count {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end > uv.len() || end <= start { continue }
+            let m = end - start
+            if m < 3u64 { continue }
+            let t = 1u64
+            while t + 1u64 < m {
+                out.push(uv[start])
+                out.push(uv[start + t])
+                out.push(uv[start + t + 1u64])
+                t += 1u64
+            }
+        }
+        if out.len() != mesh.indices.len() { fail err_invalid("UV topology changed") }
+        return out
+    }
+    fail err_invalid("UV topology changed")
+}
+
 priv fn texture_uv_apply(mut st: SceneState, mi: u64, name: str, uv: Vec<[f32; 2]>) fails { FfiError } {
-    let corner_count = st.meshes[mi].indices.len()
+    let corner_count = st.meshes[mi].corner_count()
     if uv.len() != corner_count {
         fail err_invalid("expected one finite UV per corner")
     }
@@ -1205,7 +1288,7 @@ pub fn impl_ba_mesh_set_uv_named(scene: u64, mesh: u32, name: u64, uv: u64, corn
 
 priv fn texture_set_uv_named_inner(mut st: SceneState, mesh_id: u32, name: str, uv: Vec<[f32; 2]>) -> () fails { FfiError } {
     let (_oi, mi) = st.resolve_mesh_obj(mesh_id)?
-    if st.meshes[mi].indices.len() != uv.len() {
+    if st.meshes[mi].corner_count() != uv.len() {
         fail err_invalid("UV count")
     }
     for p in uv {
@@ -1377,7 +1460,8 @@ pub fn impl_ba_mesh_uv_unwrap(scene: u64, mesh: u32, name: u64, method: u64, mar
 priv fn texture_unwrap_inner(mut st: SceneState, mesh_id: u32, name: str, method: str, margin: f32) -> () fails { FfiError } {
     let (_oi, mi) = st.resolve_mesh_obj(mesh_id)?
     let mesh_copy = st.meshes[mi].clone()
-    let uv = texture_unwrap_mesh(mesh_copy, method, margin)?
+    let uv_tri = texture_unwrap_mesh(mesh_copy.clone(), method, margin)?
+    let uv = texture_uv_tri_to_corner(mesh_copy, uv_tri)?
     texture_uv_apply(mut st, mi, name, uv)?
 }
 
@@ -2011,20 +2095,22 @@ pub fn impl_ba_texture_delight(scene: u64, image: u32, strength: f32, specular_s
 
 priv fn texture_project_uv(st: SceneState, mi: u64, uv_name: str) -> Vec<[f32; 2]> fails { FfiError } {
     let mesh = st.meshes[mi]
-    let corners = mesh.indices.len()
+    let corners = mesh.corner_count()
     if uv_name == "UVMap" {
         let active = mesh.active_uv.to_u64()
         if active < mesh.uv_layers.len() && !mesh.uv_layers[active].uvs.is_empty() {
             let uv = mesh.uv_layers[active].uvs.clone()
             if uv.len() != corners { fail err_invalid("UV topology changed") }
-            return uv
+            let tri_uv = texture_uv_corner_to_tri(mesh.clone(), uv)?
+            return tri_uv
         }
         let li = 0u64
         while li < mesh.uv_layers.len() {
             if mesh.uv_layers[li].name == "UVMap" && !mesh.uv_layers[li].uvs.is_empty() {
                 let uv = mesh.uv_layers[li].uvs.clone()
                 if uv.len() != corners { fail err_invalid("UV topology changed") }
-                return uv
+                let tri_uv = texture_uv_corner_to_tri(mesh.clone(), uv)?
+                return tri_uv
             }
             li += 1u64
         }
@@ -2034,7 +2120,8 @@ priv fn texture_project_uv(st: SceneState, mi: u64, uv_name: str) -> Vec<[f32; 2
         if mesh.uv_layers[li].name == uv_name {
             let uv = mesh.uv_layers[li].uvs.clone()
             if uv.len() != corners { fail err_invalid("UV topology changed") }
-            return uv
+            let tri_uv = texture_uv_corner_to_tri(mesh.clone(), uv)?
+            return tri_uv
         }
         li += 1u64
     }
@@ -2057,7 +2144,8 @@ priv fn texture_project_uv(st: SceneState, mi: u64, uv_name: str) -> Vec<[f32; 2
                 uv.push([vals[base], vals[base + 1u64]])
                 c += 1u64
             }
-            return uv
+            let tri_uv = texture_uv_corner_to_tri(mesh.clone(), uv)?
+            return tri_uv
         }
         ai += 1u64
     }

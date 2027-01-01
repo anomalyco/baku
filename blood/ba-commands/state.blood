@@ -1409,11 +1409,8 @@ pub fn CommandContext.is_cancelled(ctx: CommandContext) -> bool needs { ba_comma
 }
 
 pub fn CommandContext.emit_progress(mut ctx: CommandContext, stage: str, current: u64, total: u64, message: str) needs { ba_commands.svc.host.JobSvc } {
-    let st = if message.len > 0u64 {
-        "${stage}: ${message}"
-    } else {
-        stage.clone()
-    }
+    let _ = message
+    let st = stage.clone()
     let prog: f32 = if total > 0u64 {
         (current.to_f64() / total.to_f64()).to_f32()
     } else {

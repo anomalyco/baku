@@ -159,7 +159,7 @@ function New-FfiImportLibrary([string] $DllPath, [string] $LibDir) {
     }
     [IO.File]::WriteAllLines($defPath, $defLines, [Text.UTF8Encoding]::new($false))
     try {
-        & lib.exe /nologo /machine:x64 "/def:$defPath" "/out:$dstLib"
+        & lib.exe /nologo /machine:x64 "/def:$defPath" "/out:$dstLib" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "lib.exe failed generating $dstLib (exit $LASTEXITCODE)"
         }

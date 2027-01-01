@@ -2255,8 +2255,49 @@ priv fn garment_cloth_soft_table_material(materials: [BaGarmentMaterial], idx: u
     m
 }
 
+priv fn garment_cloth_soft_gpu_material(m: BaGarmentMaterial, name: str) -> ba_cloth_gpu.garment.Material {
+    ba_cloth_gpu.garment.Material {
+        name: name.clone()
+        kg_m2: m.kg_m2
+        stretch: m.stretch
+        shear: m.shear
+        poisson: m.poisson
+        max_stretch: m.max_stretch
+        bend: m.bend
+        bend_hardening: m.bend_hardening
+        crease_angle: m.crease_angle
+        crease_rate: m.crease_rate
+        damping: m.damping
+        thickness: m.thickness
+        friction: m.friction
+        body_friction: m.body_friction
+        drag: m.drag
+        skin_drag: m.skin_drag
+        lift: m.lift
+    }
+}
+
+priv fn garment_cloth_soft_gpu_wind(w: BaGarmentWind) -> ba_cloth_gpu.garment.Wind {
+    ba_cloth_gpu.garment.Wind {
+        velocity: w.velocity
+        gust: w.gust
+        turbulence: w.turbulence
+        eddy: w.eddy
+        seed: w.seed
+    }
+}
+
 priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garment_cloth_soft_args) -> u32 needs { SimBackend } fails { FfiError } {
     let garment_count = args.garments.len()
+    let frames_n: u32 = if args.cfg.last_frame == std.u32.MAX {
+        fail err_invalid("garment last_frame overflow")
+    } else {
+        args.cfg.last_frame + 1u32
+    }
+    let gunits = Vec.with_capacity<ba_cloth_gpu.garment.Garment>(garment_count)
+    let g_bodies = Vec.with_capacity<ba_cloth_gpu.garment.Body>(args.bodies.len())
+    let cloth_tracks = Vec.with_capacity<ba_cloth_gpu.garment.cache.Track>(garment_count)
+    let body_tracks = Vec.with_capacity<ba_cloth_gpu.garment.cache.Track>(args.bodies.len())
     let built = Vec.with_capacity<garment_cloth_soft_built>(garment_count)
     for gi in 0u64..garment_count {
         let g = args.garments[gi]
@@ -2610,6 +2651,79 @@ priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garmen
         if !warp_world.is_finite() || (warp_world.x == 0.0f32 && warp_world.y == 0.0f32 && warp_world.z == 0.0f32) {
             fail err_invalid("garment '$gname': the warp direction is empty")
         }
+        let track = ba_cloth_gpu.garment.cache.Track.default()
+        for f in 0u32..frames_n {
+            let pm = sim_object_world_matrix_at(st, g.id, f)?
+            track.push(pm.m, mesh.positions.view_of()) catch {
+                e => fail err_engine(e.message)
+            }
+        }
+        let world0 = track.world(0u32)
+        let gmats = Vec.new<ba_cloth_gpu.garment.Material>()
+        let tri_mat = Vec.new<u32>()
+        if g.face_material_count == 0u32 {
+            let raw = garment_cloth_soft_table_material(args.materials.view_of(), g.material, gname)?
+            gmats.push(garment_cloth_soft_gpu_material(raw, gname.clone()))
+        } else {
+            let count = g.face_material_count.to_u64()
+            let slots = Map.new<u32, u32>()
+            for k in 0u64..count {
+                let mid = args.indices[g.first_face_material.to_u64() + k]
+                let slot: u32 = match slots.get_cloned(mid) {
+                    .Some(v) => v,
+                    .None => {
+                        let raw = garment_cloth_soft_table_material(args.materials.view_of(), mid, gname)?
+                        let s_idx = gmats.len().to_u32()
+                        gmats.push(garment_cloth_soft_gpu_material(raw, "mat_${mid}".clone()))
+                        slots.insert(mid, s_idx)
+                        s_idx
+                    },
+                }
+                tri_mat.push(slot)
+            }
+        }
+        let tri_layer = Vec.new<u32>()
+        if g.face_layer_count > 0u32 {
+            for k in 0u64..g.face_layer_count.to_u64() {
+                tri_layer.push(args.indices[g.first_face_layer.to_u64() + k])
+            }
+        }
+        let tri_part = Vec.new<u32>()
+        if g.face_part_count > 0u32 {
+            for k in 0u64..g.face_part_count.to_u64() {
+                tri_part.push(args.indices[g.first_face_part.to_u64() + k])
+            }
+        }
+        let g_pins = Vec.new<f32>()
+        if !pins.is_empty() {
+            for k in 0u64..pins.len() { g_pins.push(pins[k]) }
+        }
+        let rest_shape: ba_cloth_gpu.garment.Rest = .Shape {
+            positions: world0.clone(),
+            warp: warp_world.to_arr(),
+        }
+        let rest_folds: ba_cloth_gpu.garment.RestFold = if g.folds == BA_GARMENT_FOLDS_FLAT { .Flat } else { .FromShape }
+        gunits.push(ba_cloth_gpu.garment.Garment {
+            name: gname.clone(),
+            positions: world0,
+            triangles: tris.clone(),
+            rest: rest_shape,
+            folds: rest_folds,
+            materials: gmats,
+            triangle_material: tri_mat,
+            layer: g.r#layer,
+            triangle_layer: tri_layer,
+            triangle_part: tri_part,
+            pins: g_pins,
+            pin_stiffness: pin_stiff.clone(),
+            elastic: elastic.clone(),
+            stiffness: stiff.clone(),
+            creases: Vec.new<ba_cloth_gpu.garment.Crease>(),
+            seams: Vec.new<ba_cloth_gpu.garment.Seam>(),
+            chambers: Vec.new<ba_cloth_gpu.garment.Chamber>(),
+            attachments: Vec.new<ba_cloth_gpu.garment.Attachment>(),
+        })
+        cloth_tracks.push(move track)
         built.push(garment_cloth_soft_built { name: gname.clone(), verts: n, tris: tri_count })
     }
     // Body meshes.
@@ -2641,6 +2755,27 @@ priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garmen
             }
         }
         body_tri_counts.push(btris)
+        let btrack = ba_cloth_gpu.garment.cache.Track.default()
+        for f in 0u32..frames_n {
+            let bm = sim_object_world_matrix_at(st, b.id, f)?
+            btrack.push(bm.m, bmesh.positions.view_of()) catch {
+                e => fail err_engine(e.message)
+            }
+        }
+        let bworld0 = btrack.world(0u32)
+        let btri_vec = Vec.with_capacity<[u32; 3]>(btris)
+        for ti2 in 0u64..btris {
+            let base_i = ti2 * 3u64
+            btri_vec.push([bmesh.indices[base_i], bmesh.indices[base_i + 1u64], bmesh.indices[base_i + 2u64]])
+        }
+        g_bodies.push(ba_cloth_gpu.garment.Body {
+            name: bname.clone(),
+            positions: bworld0,
+            triangles: btri_vec,
+            friction: b.friction,
+            gap: b.gap,
+        })
+        body_tracks.push(move btrack)
         body_names.push(bname)
     }
     // Config, wind, ties, attachments and bodies validation.
@@ -2732,6 +2867,44 @@ priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garmen
         weft: [0.0f32, 0.0f32],
         solve_ms: 0.0f32,
     }
+    let gwind = garment_cloth_soft_gpu_wind(args.wind)
+    let gcfg = ba_cloth_gpu.garment.Config.default()
+    gcfg.fps = args.cfg.fps
+    gcfg.gravity = args.cfg.gravity
+    gcfg.air_density = args.cfg.air_density
+    gcfg.wind = gwind
+    gcfg.substeps = if args.cfg.substeps == 0u32 { Option<u32>.None } else { Option<u32>.Some(args.cfg.substeps) }
+    gcfg.damping = args.cfg.damping
+    gcfg.self_collision = args.cfg.self_collision != 0u32
+    gcfg.timeout_ns = if args.cfg.timeout_ms != 0u32 && args.cfg.timeout_ms != std.u32.MAX {
+        Option<u64>.Some(args.cfg.timeout_ms.to_u64() * 1000000u64)
+    } else {
+        Option<u64>.None
+    }
+    for ti in 0u64..args.ties.len() {
+        let t = args.ties[ti]
+        gcfg.ties.push(ba_cloth_gpu.garment.Tie {
+            garment_a: t.garment_a,
+            vertex_a: t.vertex_a,
+            garment_b: t.garment_b,
+            vertex_b: t.vertex_b,
+            t: t.t,
+            rest_length: t.rest_length,
+            stiffness: t.stiffness,
+        })
+    }
+    for pi in 0u64..args.disabled.len() {
+        let pair = args.disabled[pi]
+        gcfg.disabled_collisions.push([pair.part_a, pair.part_b])
+    }
+    let gshot = ba_cloth_gpu.garment.cache.Shot {
+        config: gcfg,
+        garments: gunits,
+        bodies: g_bodies,
+        cloth: cloth_tracks,
+        body: body_tracks,
+        settle: args.cfg.settle_frames,
+    }
     let source_id = st.alloc_id()?
     let cache = match args.cache_dir { .Some(s) => Option<str>.Some(s.clone()), .None => Option<str>.None }
     let spec = GarmentSpec {
@@ -2759,10 +2932,31 @@ priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garmen
         frames: Map.new<u32, Vec<Vec<[f32; 3]>>>(),
         spec: Option<GarmentSpec>.Some(spec),
     }
-    solve_garment_source(mut src)?
+    solve_garment_source_with_shot(mut src, gshot)?
     st.garments.push(src)
     st.edited = true
     idx.to_u32()
+}
+
+/// Solve a registered garment source from a complete scene shot into stats and frames.
+pub fn solve_garment_source_with_shot(mut src: GarmentSource, shot: ba_cloth_gpu.garment.cache.Shot) needs { SimBackend } fails { FfiError } {
+    let solved = try SimBackend.solve_garment_scene(GarmentSolveRequest {
+        shot: shot.clone(),
+        cache_dir: src.cache_dir.clone(),
+    })
+    match solved {
+        .Ok(res) => {
+            src.stats = res.stats
+            let frames = Map.new<u32, Vec<Vec<[f32; 3]>>>()
+            for i in 0u64..res.frames.len() {
+                let frame = res.frames[i].0
+                let poses = res.frames[i].1.clone()
+                frames.insert(frame, poses)
+            }
+            src.frames = frames
+        },
+        .Err(e) => fail e.clone(),
+    }
 }
 
 /// Solve a registered garment source's complete GarmentSpec into stats and frames.

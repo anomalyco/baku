@@ -68,7 +68,7 @@ pub fn handle_object_inspect(mut ctx: ba_commands.state.CommandContext, params: 
         ba_commands.jv.bool_or(params, "bones", false)
     let name_opt = ba_commands.jv.text_opt(params, "name")?
     if many || name_opt is .None {
-        return evaluated_rows(ctx.engine, params)
+        return evaluated_rows(mut ctx.engine, params)
     }
     let name = match name_opt {
         .Some(n) => n,
@@ -632,11 +632,7 @@ priv fn object_detail(engine: ba_commands.dom.NativeEngine, name: str) -> Result
     if !is_obj {
         return .Err(ba_commands.jv.err_internal("Object facts are not an object"))
     }
-    let handle = match engine.find(ba_commands.dom.Kind.Object, name) {
-        .Ok(h) => h,
-        .Err(e) => return .Err(shim_err(e))
-    }
-    let props_val = ba_commands.core.scene.inspect_helpers.inspect_props(engine, handle)?
+    let props_val = detailed_props(record.idprops.clone())
     put_val(mut out, "custom_props", move props_val)
     let mesh_opt = ba_commands.jv.get(out, "mesh")
     match mesh_opt {
@@ -816,10 +812,8 @@ priv fn correct_rows(engine: ba_commands.dom.NativeEngine, rows: Vec<std.json.Va
         }
         match matched_idx {
             .Some(idx) => {
-                if ba_commands.jv.has(row_mut, "matrix_world") {
-                    let m = matrix_rows(infos[idx].matrix_world)
-                    put_val(mut row_mut, "matrix_world", move m)
-                }
+                let m = matrix_rows(infos[idx].matrix_world)
+                put_val(mut row_mut, "matrix_world", move m)
                 if include_bounds {
                     match world_bbox(infos[idx]) {
                         .Some(bbox) => {
@@ -839,9 +833,16 @@ priv fn correct_rows(engine: ba_commands.dom.NativeEngine, rows: Vec<std.json.Va
 }
 
 priv fn filter_object_rows(rows: Vec<std.json.Value>, params: std.json.Value, engine: ba_commands.dom.NativeEngine) -> Result<Vec<std.json.Value>, ba_protocol.CommandError> {
-    let type_filter = match ba_commands.jv.opt_str_list(params, "type_filter")? {
-        .Some(xs) => xs,
-        .None => Vec.new<str>()
+    let type_filter = match ba_commands.jv.get(params, "type_filter") {
+        .Some(.Str { value }) => {
+            let xs = Vec.new<str>()
+            if !value.is_empty() { xs.push(value.clone()) }
+            xs
+        },
+        _ => match ba_commands.jv.opt_str_list(params, "type_filter")? {
+            .Some(xs) => xs,
+            .None => Vec.new<str>()
+        }
     }
     let type_single = match ba_commands.jv.text_opt(params, "type")? {
         .Some(s) => s,
@@ -1083,112 +1084,505 @@ priv fn filter_sections(out: std.json.Value, params: std.json.Value) -> Result<s
     .Ok(filtered)
 }
 
-priv fn evaluated_rows(engine: ba_commands.dom.NativeEngine, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
-    let names_opt = ba_commands.jv.opt_str_list(params, "objects")?
-    let names = match names_opt {
-        .Some(xs) => xs,
-        .None => {
-            let n = Vec.new<str>()
-            let name_opt = ba_commands.jv.text_opt(params, "name")?
-            match name_opt {
-                .Some(single) => {
-                    n.push(single)
-                },
-                .None => {
-                    let count = engine.doc.objects.len()
-                    for i in 0..count {
-                        n.push(engine.doc.objects[i].name.clone())
-                    }
-                }
-            }
-            n
+priv fn finite3(a: [f64; 3]) -> [f64; 3] {
+    let out = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0..3u64 {
+        let x = a[i]
+        if std.f64.is_finite(x) {
+            out[i] = x
+        } else {
+            out[i] = 0.0f64
         }
     }
-    let frames = Vec.new<i32>()
-    let frames_opt = ba_commands.jv.opt_i32_list(params, "frames")?
-    match frames_opt {
-        .Some(fs) => {
-            let n = fs.len()
-            for i in 0..n {
-                let f = fs[i]
-                if f < -ba_commands.core.scene.inspect_helpers.MAX_FRAME ||
-                    f > ba_commands.core.scene.inspect_helpers.MAX_FRAME {
-                    return .Err(ba_commands.jv.err_val_hint(
-                        "'frames' must be whole frames between -${ba_commands.core.scene.inspect_helpers.MAX_FRAME} and ${ba_commands.core.scene.inspect_helpers.MAX_FRAME}",
-                        "Pass frames inside the scene's limits."))
-                }
-                frames.push(f)
+    out
+}
+
+priv fn numbers3(a: [f64; 3]) -> std.json.Value {
+    ba_commands.jv.f64_3_v(finite3(a))
+}
+
+priv fn prop_type_name(v: std.json.Value) -> str {
+    match v {
+        .Bool { .. } => "BOOL",
+        .Str { .. } => "STRING",
+        .List { items } => {
+            if items.len() == 0u64 {
+                return "INT_ARRAY"
+            }
+            match prop_type_name(items[0].clone()) {
+                "FLOAT" => "FLOAT_ARRAY",
+                "BOOL" => "BOOL_ARRAY",
+                _ => "INT_ARRAY"
             }
         },
-        .None => match frame_param(params)? {
-            .Some(f) => {
-                frames.push(f)
-            },
-            .None => {
-                frames.push(engine.frame())
+        .Number { .. } => {
+            let text = ba_commands.jv.encode(v)
+            if ba_commands.jv.split_once(text, ".") is .Some(_) ||
+                ba_commands.jv.split_once(text, "e") is .Some(_) ||
+                ba_commands.jv.split_once(text, "E") is .Some(_) {
+                return "FLOAT"
             }
+            "INT"
+        },
+        _ => "FLOAT"
+    }
+}
+
+priv fn plain_props(map: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let ks = map.keys_cloned()
+    for i in 0..ks.len() {
+        match map.get_cloned(ks[i].clone()) {
+            .Some(v) => ba_commands.jv.set(mut out, ks[i].clone(), move v),
+            .None => {}
         }
     }
-    if frames.len() == 0u64 {
-        frames.push(engine.frame())
+    out
+}
+
+priv fn detailed_props(map: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let ks = map.keys_cloned()
+    for i in 0..ks.len() {
+        match map.get_cloned(ks[i].clone()) {
+            .Some(v) => {
+                let entry = ba_commands.jv.obj()
+                let ty = prop_type_name(v.clone())
+                put_val(mut entry, "value", v)
+                put_str(mut entry, "type", ty)
+                ba_commands.jv.set(mut out, ks[i].clone(), move entry)
+            },
+            .None => {}
+        }
     }
-    let include_bones = ba_commands.jv.bool_or(params, "bones", false)
-    let rows = Vec.new<std.json.Value>()
-    let nframes = frames.len()
-    let nnames = names.len()
-    for fi in 0..nframes {
-        let frame = frames[fi]
-        for ni in 0..nnames {
-            let inspected = match engine.object_inspect_at(names[ni], .Some(frame), true) {
-                .Ok(v) => v,
-                .Err(e) => return .Err(shim_err(e))
-            }
-            let is_obj = match inspected {
-                .Object { .. } => true,
-                _ => false
-            }
-            if !is_obj {
-                return .Err(ba_commands.jv.err_internal("Object facts are not an object"))
-            }
-            let row = inspected
-            put_str(mut row, "name", names[ni])
-            put_i32(mut row, "frame", frame)
-            if include_bones {
-                let empty_bones = ba_commands.jv.arr()
-                ba_commands.jv.set(mut row, "bones", move empty_bones)
-                if engine.find(ba_commands.dom.Kind.Object, names[ni]) is .Ok(h) {
-                    match engine.evaluated_bone_matrices(h) {
-                        .Ok(pose) => {
-                            let b_list = Vec.new<std.json.Value>()
-                            let nb = pose.bones.len()
-                            for bi in 0..nb {
-                                let bo = ba_commands.jv.obj()
-                                put_str(mut bo, "name", pose.bones[bi].name)
-                                let mv = Vec.new<f32>()
-                                for mi in 0..16u64 {
-                                    mv.push(pose.bones[bi].matrix[mi])
-                                }
-                                let mval = ba_commands.jv.f32_list_v(mv.view_of())
-                                put_val(mut bo, "matrix", move mval)
-                                b_list.push(bo)
-                            }
-                            put_list(mut row, "bones", move b_list)
-                        },
-                        .Err(_) => {}
+    out
+}
+
+priv fn frame_value(frame: f64) -> std.json.Value {
+    if std.f64.fract(frame) == 0.0f64 {
+        return ba_commands.jv.i64_v(frame.to_i64())
+    }
+    ba_commands.jv.f64_v(r5(frame))
+}
+
+priv fn decompose_rows(m: [f64; 16]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let location = [m[3], m[7], m[11]]
+    let axes = [0.0f64; 9]
+    let scale = [0.0f64; 3]
+    for c in 0..3u64 {
+        let x = m[c]
+        let y = m[4u64 + c]
+        let z = m[8u64 + c]
+        let len = std.f64.sqrt(x * x + y * y + z * z)
+        scale[c] = len
+        if len > 0.0f64 && std.f64.is_finite(len) {
+            axes[c * 3u64] = x / len
+            axes[c * 3u64 + 1u64] = y / len
+            axes[c * 3u64 + 2u64] = z / len
+        }
+    }
+    let det = axes[0] * (axes[4] * axes[8] - axes[5] * axes[7])
+        - axes[3] * (axes[1] * axes[8] - axes[2] * axes[7])
+        + axes[6] * (axes[1] * axes[5] - axes[2] * axes[4])
+    if det < 0.0f64 {
+        for i in 0..9u64 {
+            axes[i] = -axes[i]
+        }
+        for i in 0..3u64 {
+            scale[i] = -scale[i]
+        }
+    }
+    let cy = std.f64.hypot(axes[0], axes[1])
+    let first = [0.0f64, 0.0f64, 0.0f64]
+    let second = [0.0f64, 0.0f64, 0.0f64]
+    let parallel = false
+    if cy > 16.0f64 * 1.1920928955078125e-7f64 {
+        first[0] = std.f64.atan2(axes[5], axes[8])
+        first[1] = std.f64.atan2(-axes[2], cy)
+        first[2] = std.f64.atan2(axes[1], axes[0])
+        second[0] = std.f64.atan2(-axes[5], -axes[8])
+        second[1] = std.f64.atan2(-axes[2], -cy)
+        second[2] = std.f64.atan2(-axes[1], -axes[0])
+    } else {
+        parallel = true
+        first[0] = std.f64.atan2(-axes[7], axes[4])
+        first[1] = std.f64.atan2(-axes[2], cy)
+        first[2] = 0.0f64
+    }
+    let size_first = std.f64.abs(first[0]) + std.f64.abs(first[1]) + std.f64.abs(first[2])
+    let size_second = std.f64.abs(second[0]) + std.f64.abs(second[1]) + std.f64.abs(second[2])
+    let rotation = if !parallel && size_first > size_second {
+        second
+    } else {
+        first
+    }
+    (location, rotation, scale)
+}
+
+priv fn local_row_transform(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+    authored: [[f64; 3]; 3],
+) -> Result<[[f64; 3]; 3], ba_protocol.CommandError> {
+    let detail = match engine.object_inspect(name.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(shim_err(e))
+    }
+    let tr = match ba_commands.jv.get(detail, "transform") {
+        .Some(v) => v,
+        .None => ba_commands.jv.null_v()
+    }
+    let l = read_vec3_field(tr.clone(), "location", authored[0])
+    let r = read_vec3_field(tr.clone(), "rotation_euler", authored[1])
+    let s = read_vec3_field(tr.clone(), "scale", authored[2])
+    .Ok([l, r, s])
+}
+
+priv fn string_array_param(params: std.json.Value, k: str) -> Option<Vec<str>> {
+    match ba_commands.jv.get(params, k) {
+        .Some(v) => match v {
+            .List { items } => {
+                let out = Vec.new<str>()
+                for i in 0..items.len() {
+                    match items[i].as_str() {
+                        .Some(s) => out.push(s),
+                        .None => {}
                     }
                 }
+                .Some(out)
+            },
+            _ => .None
+        },
+        .None => .None
+    }
+}
+
+priv fn row_for(
+    engine: ba_commands.dom.NativeEngine,
+    obj: ba_commands.dom.ObjectData,
+    info: ba_commands.core.geom.capture.ObjectInfo,
+    include_bones: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let name = info.name.clone()
+    let kind = info.kind.clone()
+    let m = ba_commands.math.Mat4.to_rows(info.matrix_world)
+    let (location, rotation, scale) = decompose_rows(m)
+    let authored = [
+        ba_commands.math.Vec3.to_arr(info.location),
+        ba_commands.math.Vec3.to_arr(info.rotation_euler),
+        ba_commands.math.Vec3.to_arr(info.scale)
+    ]
+    let local = local_row_transform(engine, name.clone(), authored)?
+    let out = ba_commands.jv.obj()
+    put_str(mut out, "name", name.clone())
+    put_str(mut out, "type", kind.clone())
+    put_val(mut out, "location", numbers3(location))
+    put_val(mut out, "rotation_euler", numbers3(rotation))
+    put_val(mut out, "scale", numbers3(scale))
+    put_val(mut out, "local_location", numbers3(local[0]))
+    put_val(mut out, "local_rotation_euler", numbers3(local[1]))
+    put_val(mut out, "local_scale", numbers3(local[2]))
+    put_val(mut out, "matrix_world", matrix_rows(info.matrix_world))
+    let bbox_v = match world_bbox(info) {
+        .Some(b) => b,
+        .None => ba_commands.jv.null_v()
+    }
+    put_val(mut out, "world_bbox", move bbox_v)
+    let props_v = plain_props(obj.idprops.clone())
+    put_val(mut out, "custom_props", move props_v)
+    if include_bones && kind == "ARMATURE" {
+        match engine.find(ba_commands.dom.Kind.Object, name.clone()) {
+            .Ok(h) => {
+                match engine.evaluated_bone_matrices(h) {
+                    .Ok(pose) => {
+                        let bone_names = Vec.new<str>()
+                        let bone_lens = Vec.new<f32>()
+                        for ai in 0..engine.doc.armatures.len() {
+                            let arm = engine.doc.armatures[ai]
+                            if arm.id == obj.data_id {
+                                for bi in 0..arm.bones.len() {
+                                    bone_names.push(arm.bones[bi].name.clone())
+                                    bone_lens.push(arm.bones[bi].length)
+                                }
+                            }
+                        }
+                        let world_m = ba_commands.math.Mat4.from_rows_f32(pose.world)
+                        let bones = Vec.new<std.json.Value>()
+                        for bi in 0..pose.bones.len() {
+                            let b = pose.bones[bi]
+                            let bm = ba_commands.math.Mat4.from_rows_f32(b.matrix)
+                            let wm = ba_commands.math.Mat4.mul(world_m, bm)
+                            let wr = ba_commands.math.Mat4.to_rows(wm)
+                            let head = [wr[3], wr[7], wr[11]]
+                            let len = 0.0f32
+                            for k in 0..bone_names.len() {
+                                if bone_names[k] == b.name {
+                                    len = bone_lens[k]
+                                    break
+                                }
+                            }
+                            let lf = len.to_f64()
+                            let tail = [
+                                head[0] + wr[1] * lf,
+                                head[1] + wr[5] * lf,
+                                head[2] + wr[9] * lf
+                            ]
+                            let bo = ba_commands.jv.obj()
+                            put_str(mut bo, "name", b.name.clone())
+                            put_val(mut bo, "head", numbers3(head))
+                            put_val(mut bo, "tail", numbers3(tail))
+                            put_val(mut bo, "matrix_world", matrix_rows(wm))
+                            bones.push(move bo)
+                        }
+                        put_val(mut out, "bones", ba_commands.jv.list_v(move bones))
+                    },
+                    .Err(_) => {}
+                }
+            },
+            .Err(_) => {}
+        }
+    }
+    .Ok(out)
+}
+
+priv fn frame_rows(
+    engine: ba_commands.dom.NativeEngine,
+    frame: f64,
+    has_names: bool,
+    names: Vec<str>,
+    include_bones: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let infos = ba_commands.core.geom.capture.objects(engine)?
+    let chosen: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let n = engine.doc.objects.len()
+    for i in 0..n {
+        if i >= infos.len() {
+            break
+        }
+        let obj = engine.doc.objects[i].clone()
+        let info = infos[i].clone()
+        if obj.name != info.name {
+            continue
+        }
+        let name = obj.name.clone()
+        if has_names && !ba_commands.jv.contains_str(names.view_of(), name.clone()) {
+            continue
+        }
+        let local = match obj.library {
+            .None => true,
+            .Some(_) => false
+        }
+        let keep_existing = false
+        match chosen.get_cloned(name.clone()) {
+            .Some(idx) => {
+                let held = engine.doc.objects[idx].clone()
+                let held_local = match held.library {
+                    .None => true,
+                    .Some(_) => false
+                }
+                if held_local || !local {
+                    keep_existing = true
+                }
+            },
+            .None => {}
+        }
+        if !keep_existing {
+            chosen.insert(name, i)
+        }
+    }
+    let sorted_names = Vec.new<str>()
+    if has_names {
+        for ni in 0..names.len() {
+            if chosen.contains(names[ni].clone()) {
+                sorted_names.push(names[ni].clone())
             }
-            rows.push(row)
+        }
+    } else {
+        for i in 0..n {
+            let nm = engine.doc.objects[i].name.clone()
+            if chosen.contains(nm.clone()) && !ba_commands.jv.contains_str(sorted_names.view_of(), nm.clone()) {
+                sorted_names.push(nm)
+            }
+        }
+        ba_commands.jv.sort_strs(mut sorted_names)
+    }
+    let objects = Vec.new<std.json.Value>()
+    for ni in 0..sorted_names.len() {
+        let nm = sorted_names[ni].clone()
+        match chosen.get_cloned(nm) {
+            .Some(idx) => {
+                let obj = engine.doc.objects[idx].clone()
+                let info = infos[idx].clone()
+                let r = row_for(engine, obj, info, include_bones)?
+                objects.push(move r)
+            },
+            .None => {}
         }
     }
     let out = ba_commands.jv.obj()
-    put_str(mut out, "mode", "evaluated")
-    let frames_v = ba_commands.jv.i32_list_v(frames.view_of())
-    put_val(mut out, "frames", move frames_v)
-    let names_v = ba_commands.jv.str_list_v(names.view_of())
-    put_val(mut out, "objects", move names_v)
-    let count = rows.len()
-    put_u64(mut out, "count", count)
-    put_list(mut out, "rows", move rows)
+    put_val(mut out, "frame", frame_value(frame))
+    put_val(mut out, "objects", ba_commands.jv.list_v(move objects))
+    .Ok(out)
+}
+
+priv fn evaluated_rows(mut engine: ba_commands.dom.NativeEngine, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let name_param = ba_commands.jv.text_opt(params, "name")?
+    let objects_param = string_array_param(params, "objects")
+    let has_name = match name_param { .Some(_) => true, .None => false }
+    let has_objects = match objects_param { .Some(_) => true, .None => false }
+    if has_name && has_objects {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Pass either 'name' (one object) or 'objects', not both",
+            "Put every object in 'objects'."))
+    }
+    let names_opt: Option<Vec<str>> = .None
+    if has_name {
+        match name_param {
+            .Some(single) => {
+                let one = Vec.new<str>()
+                one.push(single)
+                names_opt = .Some(one)
+            },
+            .None => {}
+        }
+    } else if has_objects {
+        match objects_param.clone() {
+            .Some(list_in) => {
+                if list_in.len() > 0u64 {
+                    ba_commands.jv.sort_strs(mut list_in)
+                    let uniq = Vec.new<str>()
+                    for i in 0..list_in.len() {
+                        if i == 0u64 || list_in[i] != list_in[i - 1u64] {
+                            uniq.push(list_in[i].clone())
+                        }
+                    }
+                    names_opt = .Some(uniq)
+                }
+            },
+            .None => {}
+        }
+    }
+    let has_frame = ba_commands.jv.has(params, "frame")
+    let has_frames = ba_commands.jv.has(params, "frames")
+    if has_frame && has_frames {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Pass either 'frame' or 'frames', not both",
+            "Put every frame in 'frames'."))
+    }
+    let frames = Vec.new<f64>()
+    if has_frames {
+        match ba_commands.jv.get(params, "frames") {
+            .Some(v) => match v {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        match items[i].as_f64() {
+                            .Some(x) => frames.push(x),
+                            .None => {}
+                        }
+                    }
+                },
+                _ => {}
+            },
+            .None => {}
+        }
+    } else if has_frame {
+        match ba_commands.jv.get(params, "frame") {
+            .Some(v) => match v.as_f64() {
+                .Some(x) => frames.push(x),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    let limit = ba_commands.core.scene.inspect_helpers.MAX_FRAME.to_f64()
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if !(f >= -limit && f <= limit) {
+            let msg = "Frame ${ba_commands.jv.fmt_f64(f)} is outside the scene's limits (-${ba_commands.core.scene.inspect_helpers.MAX_FRAME} to ${ba_commands.core.scene.inspect_helpers.MAX_FRAME})"
+            return .Err(ba_commands.jv.err_val_hint(msg, "Pass frames inside the scene's limits."))
+        }
+    }
+    if names_opt is .Some(_) {
+        match names_opt.clone() {
+            .Some(ns) => {
+                for ni in 0..ns.len() {
+                    let known = false
+                    for oi in 0..engine.doc.objects.len() {
+                        if engine.doc.objects[oi].name == ns[ni] {
+                            known = true
+                            break
+                        }
+                    }
+                    if !known {
+                        let msg = "Object not found: ${ns[ni]}"
+                        return .Err(ba_commands.jv.err_not_found_hint(msg, "Check object names with scene.inspect."))
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    let include_bones = ba_commands.jv.bool_or(params, "bones", false)
+    if frames.len() == 0u64 {
+        let cf = current_frame(engine)?
+        frames.push(cf)
+    }
+    let current = current_frame(engine)?
+    let all_current = true
+    for fi in 0..frames.len() {
+        if frames[fi] != current {
+            all_current = false
+            break
+        }
+    }
+    let has_names = match names_opt { .Some(_) => true, .None => false }
+    let names_vec: Vec<str> = match names_opt {
+        .Some(ns) => ns,
+        .None => Vec.new<str>()
+    }
+    let rows = Vec.new<std.json.Value>()
+    if all_current {
+        for fi in 0..frames.len() {
+            let r = frame_rows(engine, frames[fi], has_names, names_vec.clone(), include_bones)?
+            rows.push(r)
+        }
+    } else {
+        let cp = engine.checkpoint()
+        let err: Option<ba_protocol.CommandError> = .None
+        for fi in 0..frames.len() {
+            if err is .Some(_) {
+                break
+            }
+            let frame = frames[fi]
+            let whole = std.f64.floor(frame)
+            let sub = (frame - whole).to_f32()
+            match engine.frame_set_subframe(whole.to_i32(), sub) {
+                .Ok(_) => match engine.flush_deferred_eval() {
+                    .Ok(_) => match frame_rows(engine, frame, has_names, names_vec.clone(), include_bones) {
+                        .Ok(r) => rows.push(r),
+                        .Err(e) => {
+                            err = .Some(e)
+                        }
+                    },
+                    .Err(e) => {
+                        err = .Some(shim_err(e))
+                    }
+                },
+                .Err(e) => {
+                    err = .Some(shim_err(e))
+                }
+            }
+        }
+        match engine.restore(cp) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(shim_err(e))
+        }
+        match err {
+            .Some(e) => return .Err(e),
+            .None => {}
+        }
+    }
+    let out = ba_commands.jv.obj()
+    put_val(mut out, "frames", ba_commands.jv.list_v(move rows))
     .Ok(out)
 }

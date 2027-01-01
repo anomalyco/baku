@@ -111,18 +111,19 @@ priv fn objects_flat_to_affine(flat: Vec<f32>, count: u64) -> Vec<[f32; 12]> {
 
 // ---- Names, materials and object/data resolution ----
 
+priv fn objects_obj_removed(o: SceneObject) -> bool {
+    match o.idprops.get_cloned("baku_removed") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
 priv fn objects_name_used(s: SceneState, name: str) -> bool {
     for i in 0u64..s.objects.len() {
-        if s.objects[i].name == name { return true }
-    }
-    for i in 0u64..s.meshes.len() {
-        if s.meshes[i].name == name { return true }
-    }
-    for i in 0u64..s.curves.len() {
-        if s.curves[i].name == name { return true }
-    }
-    for i in 0u64..s.pointclouds.len() {
-        if s.pointclouds[i].name == name { return true }
+        let o = s.objects[i]
+        if objects_obj_removed(o) { continue }
+        if o.hidden_viewport && o.hidden_render { continue }
+        if o.name == name { return true }
     }
     false
 }
@@ -252,16 +253,31 @@ priv fn objects_derived_edges(mesh: MeshData) -> Vec<[u32; 2]> {
         return out
     }
     let out = Vec.new<[u32; 2]>()
-    if (mesh.indices.len() % 3u64) != 0u64 { return out }
-    let face_count = mesh.indices.len() / 3u64
-    for f in 0u64..face_count {
-        let base = f * 3u64
-        let a = mesh.indices[base]
-        let b = mesh.indices[base + 1u64]
-        let c = mesh.indices[base + 2u64]
-        if a != b { objects_push_pair_unique(mut out, objects_canon_pair(a, b)) }
-        if b != c { objects_push_pair_unique(mut out, objects_canon_pair(b, c)) }
-        if c != a { objects_push_pair_unique(mut out, objects_canon_pair(c, a)) }
+    if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
+        let face_count = mesh.face_offsets.len() - 1u64
+        for f in 0u64..face_count {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end > mesh.corner_verts.len() || end <= start { continue }
+            let m = end - start
+            for k in 0u64..m {
+                let a = mesh.corner_verts[start + k]
+                let b = mesh.corner_verts[start + ((k + 1u64) % m)]
+                if a != b { objects_push_pair_unique(mut out, objects_canon_pair(a, b)) }
+            }
+        }
+    } else {
+        if (mesh.indices.len() % 3u64) != 0u64 { return out }
+        let face_count = mesh.indices.len() / 3u64
+        for f in 0u64..face_count {
+            let base = f * 3u64
+            let a = mesh.indices[base]
+            let b = mesh.indices[base + 1u64]
+            let c = mesh.indices[base + 2u64]
+            if a != b { objects_push_pair_unique(mut out, objects_canon_pair(a, b)) }
+            if b != c { objects_push_pair_unique(mut out, objects_canon_pair(b, c)) }
+            if c != a { objects_push_pair_unique(mut out, objects_canon_pair(c, a)) }
+        }
     }
     out.sort_by { x, y =>
         if x[0u64] < y[0u64] {

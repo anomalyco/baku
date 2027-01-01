@@ -248,15 +248,10 @@ pub fn handle_validate(
     let cam_opt: Option<str> = sc.camera.clone()
 
     let objs: Vec<ba_commands.dom.ObjectData> = Vec.new<ba_commands.dom.ObjectData>()
-    let handles: Vec<ba_commands.dom.Handle> = ctx.engine.scene_objects()
-    let hi: u64 = 0u64
-    while hi < handles.len() {
-        let h: ba_commands.dom.Handle = handles[hi]
-        match ctx.engine.object_data_by_handle(h) {
-            .Ok(o) => objs.push(move o)
-            .Err(sh) => return .Err(sh.to_command_error("scene.validate")),
-        }
-        hi = hi + 1u64
+    let oi_all: u64 = 0u64
+    while oi_all < ctx.engine.doc.objects.len() {
+        objs.push(ctx.engine.doc.objects[oi_all].clone())
+        oi_all = oi_all + 1u64
     }
 
     let issues: Vec<std.json.Value> = Vec.new<std.json.Value>()
@@ -301,7 +296,7 @@ pub fn handle_validate(
             let li: u64 = 0u64
             while li < ctx.engine.doc.lights.len() {
                 if ctx.engine.doc.lights[li].id == objs[oi].data_id
-                    && ctx.engine.doc.lights[li].energy == 0.0f32 {
+                    && ctx.engine.doc.lights[li].energy <= 0.0f32 {
                     zero = true
                     break
                 }

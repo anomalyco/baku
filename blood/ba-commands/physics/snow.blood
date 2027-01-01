@@ -204,17 +204,86 @@ pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
     false
 }
 
+priv fn snow_hex_digit(v: u64) -> str {
+    if v < 10u64 {
+        return "${v}"
+    }
+    if v == 10u64 { return "a" }
+    if v == 11u64 { return "b" }
+    if v == 12u64 { return "c" }
+    if v == 13u64 { return "d" }
+    if v == 14u64 { return "e" }
+    "f"
+}
+
+priv fn snow_chunk_file_name(h: [u8; 32]) -> str {
+    let name: str = ""
+    for i in 0..32u64 {
+        let b: u64 = h[i].to_u64()
+        let hi: str = snow_hex_digit(b / 16u64)
+        let lo: str = snow_hex_digit(b % 16u64)
+        name = "${name}${hi}${lo}"
+    }
+    "${name}.bchk"
+}
+
+priv fn decode_snow_frame_from_dir(dir: str, bytes: [u8]) -> Result<ba_commands.codec.sim.BsnowFrame, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let hdr = match ba_commands.codec.sim.decode_bsnow002_header(bytes) {
+        .Ok(h) => h,
+        .Err(msg) => return .Err(corrupt("Decoding snow frame in '${dir}': ${msg}")),
+    }
+    if (hdr.flags & ba_commands.codec.sim.BSNOW_V2_FLAG_DEDUP) == 0u32 {
+        return match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
+            .Ok(f) => .Ok(f),
+            .Err(msg) => .Err(corrupt("Decoding snow frame in '${dir}': ${msg}")),
+        }
+    }
+    let cc: u64 = hdr.chunk_count.to_u64()
+    let table_end: u64 = ba_commands.codec.sim.BSNOW_V2_HEADER_SIZE + cc * 36u64
+    if bytes.len() < table_end {
+        return .Err(corrupt("Decoding snow frame in '${dir}': truncated BSNOW002 chunk table"))
+    }
+    let chunks: Vec<ba_commands.codec.sim.BsnowChunkRef> = Vec.with_capacity<ba_commands.codec.sim.BsnowChunkRef>(cc)
+    let chunks_dir = ba_commands.path.join(dir, "chunks")
+    let off: u64 = ba_commands.codec.sim.BSNOW_V2_HEADER_SIZE
+    for i in 0..cc {
+        let h: [u8; 32] = [0u8; 32]
+        for j in 0..32u64 {
+            h[j] = bytes[off + j]
+        }
+        let len_u32: u32 = (bytes[off + 32u64].to_u32())
+            | (bytes[off + 33u64].to_u32() << 8u32)
+            | (bytes[off + 34u64].to_u32() << 16u32)
+            | (bytes[off + 35u64].to_u32() << 24u32)
+        off = off + 36u64
+        let chunk_name = snow_chunk_file_name(h)
+        let chunk_path = ba_commands.path.join(chunks_dir.clone(), chunk_name.clone())
+        let data = match ba_commands.path.read_bytes(chunk_path.clone()) {
+            .Ok(b) => b,
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.NotFound, "Snow chunk '${chunk_name}' not found in '${dir}'"))
+                }
+                let kind_text = ba_commands.jv.io_kind_str(e.kind)
+                return .Err(ba_commands.jv.err_internal("Reading snow chunk '${chunk_path}': ${kind_text}"))
+            },
+        }
+        chunks.push(ba_commands.codec.sim.BsnowChunkRef { hash: h, len: len_u32, data: data })
+    }
+    match ba_commands.codec.sim.decode_bsnow002_with_chunks(bytes, chunks.view_of()) {
+        .Ok(f) => .Ok(f),
+        .Err(msg) => .Err(corrupt("Decoding snow frame in '${dir}': ${msg}")),
+    }
+}
+
 /// Decode one `.bsnow` frame from bytes and upload it to `target_obj`.
 pub fn load_bsnow_frame(mut e: ba_commands.dom.NativeEngine, target_obj: str, bytes: [u8], cache_dir: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
-    let snow = match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
-        .Ok(frame) => frame,
-        .Err(msg) => return .Err(corrupt("Decoding snow frame in '${cache_dir}': ${msg}")),
-    }
-    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut e, "snow_material") {
+    let snow = decode_snow_frame_from_dir(cache_dir, bytes)?
+    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut e, "BA Snow") {
         .Ok(name) => name,
         .Err(err) => return .Err(err),
     }
-    upload_codec_mesh(mut e, target_obj, snow, "snow_material")?
+    upload_codec_mesh(mut e, target_obj, snow, "BA Snow")?
     let attributes = attribute_names(e, target_obj)?
     let carried: Vec<str> = Vec.new()
     for candidate in ["snow_state", "snow_stain", "snow_glaze", "custom_normal"] {
@@ -235,7 +304,7 @@ pub fn load_bsnow_frame(mut e: ba_commands.dom.NativeEngine, target_obj: str, by
     ba_commands.jv.set(mut result, "triangles", move ba_commands.jv.u64_v(index_count / 3u64))
     ba_commands.jv.set(mut result, "attributes", move carried_json)
     ba_commands.jv.set(mut result, "bounds", move bounds_json)
-    ba_commands.jv.set(mut result, "material", move ba_commands.jv.str_v("snow_material"))
+    ba_commands.jv.set(mut result, "material", move ba_commands.jv.str_v("BA Snow"))
     ba_commands.jv.set(mut result, "uploads", move ba_commands.jv.u64_v(1u64))
     ba_commands.jv.set(mut result, "decode_ms", move ba_commands.jv.f64_v(0.0f64))
     ba_commands.jv.set(mut result, "upload_ms", move ba_commands.jv.f64_v(0.0f64))
@@ -398,7 +467,7 @@ priv fn run_solve(mut ctx: ba_commands.state.CommandContext, plan: SolvePlan) ->
         },
     }
     let fps = ba_commands.physics.scene.fps(ctx.engine).to_f32()
-    if !ctx.engine.gpu_enabled() {
+    if !snow_gpu_enabled(ctx) {
         return .Err(state_cmd("GPU snow needs a GPU, and this session has none enabled", "Enable the GPU for this session, then run the bake again."))
     }
     if ctx.is_cancelled() {
@@ -751,7 +820,7 @@ priv fn import_sequence(mut ctx: ba_commands.state.CommandContext, params: std.j
         let padded = ba_commands.jv.fmt_u64_pad(frame.to_u64(), 4u64)
         names.push("${base}.${padded}")
     }
-    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut ctx.engine, "snow_material") {
+    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut ctx.engine, "BA Snow") {
         .Ok(name) => name,
         .Err(err) => return .Err(err),
     }
@@ -778,7 +847,7 @@ priv fn import_sequence(mut ctx: ba_commands.state.CommandContext, params: std.j
         }
         let name = names[i]
         let frame = frames[i]
-        upload_empty_mesh(mut ctx.engine, name, "snow_material")?
+        upload_empty_mesh(mut ctx.engine, name, "BA Snow")?
         ba_commands.physics.scene.move_to_collection(mut ctx.engine, name, base)?
         set_owner(mut ctx.engine, ba_commands.dom.Kind.Object, name, base)?
         let after: i64 = if i + 1u64 < frames.len() {
@@ -800,14 +869,11 @@ priv fn import_sequence(mut ctx: ba_commands.state.CommandContext, params: std.j
             .Err(e) => return .Err(read_frame_error(dir, frame, path, e)),
         }
         let bytes_view = bytes.view_of()
-        let snow = match ba_commands.codec.sim.decode_bsnow002_inline(bytes_view) {
-            .Ok(f) => f,
-            .Err(msg) => return .Err(corrupt("Decoding snow frame in '${dir}': ${msg}")),
-        }
+        let snow = decode_snow_frame_from_dir(dir.clone(), bytes_view)?
         if snow.frame != frame {
             return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.InvalidState, "Snow frame file for frame ${frame} holds frame ${snow.frame}"))
         }
-        upload_codec_mesh(mut ctx.engine, name, snow, "snow_material")?
+        upload_codec_mesh(mut ctx.engine, name, snow, "BA Snow")?
     }
     let frame_start = frames[0]
     let frame_end = frames[frames.len() - 1u64]
@@ -825,7 +891,7 @@ priv fn import_sequence(mut ctx: ba_commands.state.CommandContext, params: std.j
     ba_commands.jv.set(mut result, "frame_end", move ba_commands.jv.u32_v(frame_end))
     ba_commands.jv.set(mut result, "frames", move ba_commands.jv.u64_v(frames.len()))
     ba_commands.jv.set(mut result, "objects", move names_json)
-    ba_commands.jv.set(mut result, "material", move ba_commands.jv.str_v("snow_material"))
+    ba_commands.jv.set(mut result, "material", move ba_commands.jv.str_v("BA Snow"))
     ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
     .Ok(result)
 }
@@ -1462,7 +1528,130 @@ priv fn names_dedup(params: std.json.Value, key: str) -> Result<Vec<str>, ba_pro
     .Ok(out)
 }
 
+@derive(Copy)
+priv struct SnowMaterialValues {
+    pub density: f32
+    pub youngs: f32
+    pub poisson: f32
+    pub stiffening: f32
+    pub crush: f32
+    pub crush_hardening: f32
+    pub tensile: f32
+    pub cohesion: f32
+    pub strength_hardening: f32
+    pub friction_deg: f32
+    pub crack_opening: f32
+    pub crack_slip: f32
+    pub healing: f32
+    pub sinter_time: f32
+    pub residual: f32
+    pub displacement: f32
+    pub damping: f32
+    pub variation: f32
+    pub wetness: f32
+}
+
+priv fn snow_material_powder() -> SnowMaterialValues {
+    SnowMaterialValues {
+        density: 130.0f32, youngs: 2.4e4f32, poisson: 0.2f32, stiffening: 2.6f32,
+        crush: 700.0f32, crush_hardening: 3.4f32, tensile: 180.0f32, cohesion: 260.0f32,
+        strength_hardening: 3.0f32, friction_deg: 24.0f32, crack_opening: 0.0012f32,
+        crack_slip: 0.006f32, healing: 4.0f32, sinter_time: std.f32.INFINITY,
+        residual: 0.08f32, displacement: 0.15f32, damping: 1.0f32, variation: 0.45f32,
+        wetness: 0.0f32,
+    }
+}
+
+priv fn snow_material_packed() -> SnowMaterialValues {
+    SnowMaterialValues {
+        density: 260.0f32, youngs: 1.0e5f32, poisson: 0.22f32, stiffening: 3.0f32,
+        crush: 2.6e3f32, crush_hardening: 3.0f32, tensile: 1.3e3f32, cohesion: 1.9e3f32,
+        strength_hardening: 3.0f32, friction_deg: 29.0f32, crack_opening: 0.0016f32,
+        crack_slip: 0.006f32, healing: 3.0f32, sinter_time: 40.0f32,
+        residual: 0.14f32, displacement: 0.45f32, damping: 1.0f32, variation: 0.4f32,
+        wetness: 0.05f32,
+    }
+}
+
+priv fn snow_material_slush() -> SnowMaterialValues {
+    SnowMaterialValues {
+        density: 480.0f32, youngs: 6.0e4f32, poisson: 0.3f32, stiffening: 2.0f32,
+        crush: 1.8e3f32, crush_hardening: 5.0f32, tensile: 1.6e3f32, cohesion: 1.1e3f32,
+        strength_hardening: 1.5f32, friction_deg: 17.0f32, crack_opening: 0.012f32,
+        crack_slip: 0.05f32, healing: 10.0f32, sinter_time: 0.6f32,
+        residual: 0.55f32, displacement: 0.7f32, damping: 4.0f32, variation: 0.2f32,
+        wetness: 0.85f32,
+    }
+}
+
+priv fn snow_material_crust() -> SnowMaterialValues {
+    SnowMaterialValues {
+        density: 380.0f32, youngs: 2.2e5f32, poisson: 0.22f32, stiffening: 1.6f32,
+        crush: 1.6e4f32, crush_hardening: 4.0f32, tensile: 6.0e3f32, cohesion: 9.0e3f32,
+        strength_hardening: 2.0f32, friction_deg: 31.0f32, crack_opening: 0.0006f32,
+        crack_slip: 0.002f32, healing: 0.5f32, sinter_time: std.f32.INFINITY,
+        residual: 0.04f32, displacement: 0.4f32, damping: 1.0f32, variation: 0.5f32,
+        wetness: 0.15f32,
+    }
+}
+
+priv fn snow_material_validate(m: SnowMaterialValues) -> Result<(), ba_protocol.CommandError> {
+    if std.f32.is_nan(m.density) || m.density <= 0.0f32 {
+        return .Err(validation("density must be positive, got ${m.density}", "Use a density above zero and below ice (917)."))
+    }
+    if std.f32.is_nan(m.youngs) || m.youngs <= 0.0f32 {
+        return .Err(validation("youngs must be positive, got ${m.youngs}", "Use a positive Young's modulus."))
+    }
+    if std.f32.is_nan(m.crush) || m.crush <= 0.0f32 {
+        return .Err(validation("crush must be positive, got ${m.crush}", "Use a positive crushing pressure."))
+    }
+    if std.f32.is_nan(m.crack_opening) || m.crack_opening <= 0.0f32 {
+        return .Err(validation("crack_opening must be positive, got ${m.crack_opening}", "Use a positive crack opening."))
+    }
+    if std.f32.is_nan(m.crack_slip) || m.crack_slip <= 0.0f32 {
+        return .Err(validation("crack_slip must be positive, got ${m.crack_slip}", "Use a positive crack slip."))
+    }
+    if std.f32.is_nan(m.sinter_time) || m.sinter_time <= 0.0f32 {
+        return .Err(validation("sinter_time must be positive, got ${m.sinter_time}", "Use a positive sintering time, or null for never."))
+    }
+    if !std.f32.is_finite(m.stiffening) || m.stiffening < 0.0f32 {
+        return .Err(validation("stiffening must be zero or more, got ${m.stiffening}", "Use a value >= 0."))
+    }
+    if !std.f32.is_finite(m.crush_hardening) || m.crush_hardening < 0.0f32 {
+        return .Err(validation("crush_hardening must be zero or more, got ${m.crush_hardening}", "Use a value >= 0."))
+    }
+    if !std.f32.is_finite(m.tensile) || m.tensile < 0.0f32 {
+        return .Err(validation("tensile must be zero or more, got ${m.tensile}", "Use a value >= 0."))
+    }
+    if !std.f32.is_finite(m.cohesion) || m.cohesion < 0.0f32 {
+        return .Err(validation("cohesion must be zero or more, got ${m.cohesion}", "Use a value >= 0."))
+    }
+    if !std.f32.is_finite(m.strength_hardening) || m.strength_hardening < 0.0f32 {
+        return .Err(validation("strength_hardening must be zero or more, got ${m.strength_hardening}", "Use a value >= 0."))
+    }
+    if !std.f32.is_finite(m.healing) || m.healing < 0.0f32 {
+        return .Err(validation("healing must be zero or more, got ${m.healing}", "Use a value >= 0."))
+    }
+    if !std.f32.is_finite(m.damping) || m.damping < 0.0f32 {
+        return .Err(validation("damping must be zero or more, got ${m.damping}", "Use a value >= 0."))
+    }
+    if m.density >= 917.0f32 {
+        return .Err(validation("density ${m.density} is not below ice (917)", "Use a density below 917 kg/m^3."))
+    }
+    if !(m.poisson >= 0.0f32 && m.poisson < 0.5f32)
+        || !(m.friction_deg >= 0.0f32 && m.friction_deg < 90.0f32)
+        || !(m.variation >= 0.0f32 && m.variation <= 1.0f32)
+        || !(m.residual >= 0.0f32 && m.residual <= 1.0f32)
+        || !(m.displacement >= 0.0f32 && m.displacement < 1.0f32)
+        || !(m.wetness >= 0.0f32 && m.wetness <= 1.0f32)
+    {
+        return .Err(validation("poisson, friction_deg, variation, residual, displacement or wetness is out of range", "Keep poisson in [0,0.5), friction in [0,90), displacement in [0,1), and variation/residual/wetness in [0,1]."))
+    }
+    .Ok(())
+}
+
 priv fn validate_material(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    let mut_name = "packed"
     match get_non_null(params, "material") {
         .None => {},
         .Some(v) => match v {
@@ -1471,9 +1660,19 @@ priv fn validate_material(params: std.json.Value) -> Result<(), ba_protocol.Comm
                 if !(low == "powder" || low == "packed" || low == "slush" || low == "crust") {
                     return .Err(validation("Unknown snow material '${value}'", "Use powder, packed, slush or crust."))
                 }
+                mut_name = low
             },
             other => return .Err(validation("'material' must be a preset name, got ${ba_commands.jv.encode(other)}", "Use powder, packed, slush or crust.")),
         },
+    }
+    let m: SnowMaterialValues = if mut_name == "powder" {
+        snow_material_powder()
+    } else if mut_name == "slush" {
+        snow_material_slush()
+    } else if mut_name == "crust" {
+        snow_material_crust()
+    } else {
+        snow_material_packed()
     }
     match get_non_null(params, "material_overrides") {
         .None => {},
@@ -1488,16 +1687,54 @@ priv fn validate_material(params: std.json.Value) -> Result<(), ba_protocol.Comm
                     return .Err(validation("Unknown material_overrides.${key}", "Allowed fields: ${joined}."))
                 }
                 if key == "sinter_time" && val_is_null(value) {
+                    m.sinter_time = std.f32.INFINITY
                     continue
                 }
                 let path = "material_overrides.${key}"
                 let number = as_f32(value, path)?
-                if key == "sinter_time" && number < 0.0f32 {
-                    return .Err(validation("'${path}' must be zero or more, got ${number}", "Pass a value >= 0."))
+                if key == "density" {
+                    m.density = number
+                } else if key == "youngs" {
+                    m.youngs = number
+                } else if key == "poisson" {
+                    m.poisson = number
+                } else if key == "stiffening" {
+                    m.stiffening = number
+                } else if key == "crush" {
+                    m.crush = number
+                } else if key == "crush_hardening" {
+                    m.crush_hardening = number
+                } else if key == "tensile" {
+                    m.tensile = number
+                } else if key == "cohesion" {
+                    m.cohesion = number
+                } else if key == "strength_hardening" {
+                    m.strength_hardening = number
+                } else if key == "friction_deg" {
+                    m.friction_deg = number
+                } else if key == "crack_opening" {
+                    m.crack_opening = number
+                } else if key == "crack_slip" {
+                    m.crack_slip = number
+                } else if key == "healing" {
+                    m.healing = number
+                } else if key == "sinter_time" {
+                    m.sinter_time = number
+                } else if key == "residual" {
+                    m.residual = number
+                } else if key == "displacement" {
+                    m.displacement = number
+                } else if key == "damping" {
+                    m.damping = number
+                } else if key == "variation" {
+                    m.variation = number
+                } else if key == "wetness" {
+                    m.wetness = number
                 }
             }
         },
     }
+    snow_material_validate(m)?
     .Ok(())
 }
 
@@ -1860,6 +2097,23 @@ priv fn unique_three(a: [str], b: [str], c: [str]) -> Vec<str> {
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
+
+priv fn snow_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
+    match ctx.config.gpu {
+        .Off => return false,
+        _ => {},
+    }
+    if ctx.engine.gpu_enabled() {
+        return true
+    }
+    match ctx.state.gpu_renderer_state {
+        .Some(rs) => match ba_commands.jv.bool_at(rs, "enabled") {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
 
 priv fn validation(msg: str, hint: str) -> ba_protocol.CommandError {
     ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, msg, hint)

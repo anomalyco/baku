@@ -95,6 +95,8 @@ pub struct ModifierEntry {
     pub target_name: str
     pub params: Vec<f32>
     pub enabled: bool
+    pub show_viewport: bool = true
+    pub show_render: bool = true
 }
 
 pub struct MeshData {
@@ -1016,6 +1018,12 @@ pub struct SceneState {
     pub next_obj_id: u32 = 0u32
     pub next_mat_id: u32 = 0u32
     pub next_img_id: u32 = 0u32
+    pub resolution_x: u32 = 1920u32
+    pub resolution_y: u32 = 1080u32
+    pub resolution_pct: u32 = 100u32
+    pub resolution_percentage: u32 = 100u32
+    pub render_samples: u32 = 16u32
+    pub render_format: str = "PNG"
 }
 
 pub fn default_render_settings() -> BaRenderSettings {
@@ -1523,6 +1531,8 @@ pub struct HostImport {
     pub meshes: Vec<MeshData>
     pub materials: Vec<MaterialData>
     pub joints: Vec<HostJoint>
+    pub rig_name: str = ""
+    pub mesh_names: Vec<str> = Vec.new<str>()
 }
 
 pub struct ExtInfo {

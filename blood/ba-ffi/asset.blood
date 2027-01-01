@@ -977,7 +977,7 @@ priv fn asset_validate_glb_bytes(bytes: [u8]) fails { FfiError } {
     if total != bytes.len() { fail err_engine("invalid GLB length") }
 }
 
-priv fn asset_install_armature(mut st: SceneState, asset_id: u32, joints: Vec<HostJoint>) -> () fails { FfiError } {
+priv fn asset_install_armature(mut st: SceneState, asset_id: u32, joints: Vec<HostJoint>, rig_name: str) -> () fails { FfiError } {
     if joints.is_empty() { return }
     let arm_id = st.alloc_id()?
     let bones = Vec.with_capacity<BoneData>(joints.len())
@@ -1011,8 +1011,12 @@ priv fn asset_install_armature(mut st: SceneState, asset_id: u32, joints: Vec<Ho
             layer_keys: Vec.new<BoneLayerKey>(),
         })
     }
-    let arm_name = "Asset.$asset_id.Rig"
-    st.armatures.push(ArmatureData { id: arm_id, name: arm_name, bones: bones, ik: Vec.new<IkConstraint>() })
+    let base_name = if rig_name.is_empty() { "Rig" } else { rig_name.clone() }
+    let arm_name = st.unique_object_name(base_name)
+    let arm_obj_id = st.alloc_obj_id()?
+    st.armatures.push(ArmatureData { id: arm_id, name: arm_name.clone(), bones: bones, ik: Vec.new<IkConstraint>() })
+    let arm_obj = SceneObject.new(arm_obj_id, arm_name, BA_OBJ_ARMATURE, .Some(arm_id))
+    st.objects.push(move arm_obj)
     let vb = std.bytes.Bytes.new()
     vb.push_u32_le(arm_id)
     st.custom_props.insert(asset_key_rig(asset_id), std.bytes.Bytes.into_vec(move vb))
@@ -1030,6 +1034,8 @@ priv fn asset_install_import(
         fail err_engine("no visible mesh")
     }
     let rigged = !imp.joints.is_empty()
+    let rig_name = imp.rig_name.clone()
+    let mesh_names = imp.mesh_names.clone()
     let any_groups = false
     for mi in 0u64..imp.meshes.len() {
         if !imp.meshes[mi].vertex_groups.is_empty() { any_groups = true }
@@ -1060,8 +1066,15 @@ priv fn asset_install_import(
         let mesh = imp.meshes[i].clone()
         let mesh_id = st.alloc_id()?
         let obj_id = st.alloc_obj_id()?
-        let final_name = "Asset.$id.Mesh.$i"
-        part_names.push(mesh.name.clone())
+        let orig_name = if i < mesh_names.len() && !mesh_names[i].is_empty() {
+            mesh_names[i].clone()
+        } else if !mesh.name.is_empty() {
+            mesh.name.clone()
+        } else {
+            "Mesh".clone()
+        }
+        let final_name = st.unique_object_name(orig_name.clone())
+        part_names.push(orig_name)
         mesh.id = mesh_id
         mesh.name = final_name.clone()
         if mat_ids.is_empty() {
@@ -1110,6 +1123,7 @@ priv fn asset_install_import(
     st.custom_props.insert(asset_key_joints(id), asset_encode_strings(joint_names))
     st.custom_props.insert(asset_key_place(id), asset_encode_placement(asset_default_placement()))
     let display_name = if imp.name.is_empty() { "Asset.$id" } else { imp.name.clone() }
+    let bind_obj_ids = obj_ids.clone()
     st.assets.push(ImportedAsset {
         id: id,
         name: display_name,
@@ -1122,7 +1136,59 @@ priv fn asset_install_import(
         bone_poses: Vec.new<(str, u32, [f32; 3])>(),
         motion_bytes: Vec.new<u8>(),
     })
-    asset_install_armature(mut st, id, asset_joints)?
+    asset_install_armature(mut st, id, asset_joints, rig_name)?
+    if rigged || any_groups {
+        let arm_data_id = match st.custom_props.lookup(asset_key_rig(id)) {
+            .Some(data) => if data.len() >= 4u64 { load_u32_le(data.view_of(), 0u64) } else { BA_INVALID_ID },
+            .None => BA_INVALID_ID,
+        }
+        let arm_obj_id = BA_INVALID_ID
+        let arm_obj_name = ""
+        if arm_data_id != BA_INVALID_ID {
+            for oi in 0u64..st.objects.len() {
+                if st.objects[oi].kind == BA_OBJ_ARMATURE {
+                    if st.objects[oi].data_id is .Some(did) {
+                        if did == arm_data_id {
+                            arm_obj_id = st.objects[oi].id
+                            arm_obj_name = st.objects[oi].name.clone()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if arm_obj_id != BA_INVALID_ID {
+            for k in 0u64..bind_obj_ids.len() {
+                let .Some(oi) = st.find_object_idx(bind_obj_ids[k]) else { continue }
+                let params = Vec.with_capacity<f32>(4u64)
+                params.push(0.0f32)
+                params.push(0.0f32)
+                params.push(0.0f32)
+                params.push(0.0f32)
+                let entry = ModifierEntry {
+                    name: "Armature".clone(),
+                    kind: BA_MOD_ARMATURE,
+                    spec: BaModifierSpec {
+                        kind: BA_MOD_ARMATURE,
+                        param0: 0.0f32,
+                        param1: 0.0f32,
+                        param2: 0.0f32,
+                        param3: 0.0f32,
+                        count: 0u32,
+                        flags: 0u32,
+                        target_id: arm_obj_id,
+                        text: 0u64,
+                    },
+                    target_name: arm_obj_name.clone(),
+                    params: params,
+                    enabled: true,
+                    show_viewport: true,
+                    show_render: true,
+                }
+                st.objects[oi].modifiers.push(move entry)
+            }
+        }
+    }
     st.edited = true
     id
 }
@@ -1589,7 +1655,7 @@ priv fn asset_inner_pose(
         if arm_opt is .None {
             if ai < st.assets.len() && !st.assets[ai].joints.is_empty() {
                 let js = st.assets[ai].joints.clone()
-                asset_install_armature(mut st, asset, js)?
+                asset_install_armature(mut st, asset, js, "")?
                 arm_opt = match st.custom_props.lookup(asset_key_rig(asset)) {
                     .Some(data) => if data.len() >= 4u64 {
                         st.find_armature_idx(load_u32_le(data.view_of(), 0u64))

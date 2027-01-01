@@ -190,13 +190,91 @@ pub fn get_result(cfg: ba_protocol.BaConfig, state: ba_commands.state.SessionSta
     return .Ok(out)
 }
 
+/// An integral number (including an integral float such as 4.0 or 6e4) as a JSON
+/// integer, matching what admission accepts for integer keys.
+priv fn admit_int_value(v: std.json.Value) -> std.json.Value {
+    let txt: str = ba_commands.jv.encode(v)
+    match ba_commands.jv.parse_u64_opt(txt) {
+        .Some(n) => return ba_commands.jv.u64_v(n),
+        .None => (),
+    }
+    match ba_commands.jv.parse_f64_opt(txt) {
+        .Some(x) => {
+            if std.f64.is_finite(x) && x >= 0.0f64 && x < 18446744073709551616.0f64 && std.f64.floor(x) == x {
+                return ba_commands.jv.u64_v(x.to_u64())
+            }
+        },
+        .None => (),
+    }
+    return v.clone()
+}
+
+priv fn admit_i64_value(v: std.json.Value) -> std.json.Value {
+    let txt: str = ba_commands.jv.encode(v)
+    match ba_commands.jv.parse_i64_opt(txt) {
+        .Some(n) => return ba_commands.jv.i64_v(n),
+        .None => (),
+    }
+    match ba_commands.jv.parse_f64_opt(txt) {
+        .Some(x) => {
+            if std.f64.is_finite(x) && std.f64.floor(x) == x && x >= -9223372036854775808.0f64 && x < 9223372036854775808.0f64 {
+                return ba_commands.jv.i64_v(x.to_i64())
+            }
+        },
+        .None => (),
+    }
+    return v.clone()
+}
+
+priv fn normalize_updates(updates: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    let i: u64 = 0u64
+    while i < updates.len() {
+        let key: str = updates[i].0.clone()
+        let val: std.json.Value = updates[i].1.clone()
+        if key == "cache_dir" || key == "gpu_slot_prefix" {
+            match val.as_str() {
+                .Some(s) => {
+                    if trim_of(s).len() == 0u64 {
+                        val = ba_commands.jv.null_v()
+                    }
+                },
+                .None => (),
+            }
+        }
+        if key == "gpu_priority" {
+            if is_json_object(val) {
+                let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(val)
+                let map: std.json.Value = ba_commands.jv.obj()
+                let k: u64 = 0u64
+                while k < entries.len() {
+                    let pv: std.json.Value = admit_i64_value(entries[k].1.clone())
+                    ba_commands.jv.set(mut map, entries[k].0.clone(), move pv)
+                    k = k + 1u64
+                }
+                val = map
+            }
+        } else {
+            val = admit_int_value(val)
+        }
+        out.push((key, val))
+        i = i + 1u64
+    }
+    return out
+}
+
 /// `config.set`: validate the requested keys, apply them to `cfg`, persist them when asked (only
 /// the changed keys are merged into the file's current content) or keep them as session
 /// overrides, and report the new state.
-pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.SessionState, params: std.json.Value, available_devices: [str]) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.SessionState, params: std.json.Value, available_devices: [str]) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
     let persist: bool = ba_commands.jv.flag(params, "persist", false)?
     let apply_engine: bool = ba_commands.jv.flag(params, "apply_engine", true)?
-    let updates: Vec<(str, std.json.Value)> = parse_updates(params)?
+    let parsed_updates: Vec<(str, std.json.Value)> = parse_updates(params)?
+    if parsed_updates.len() == 0u64 {
+        let hint: str = "Pass each key as a parameter, e.g. {\"gpu_slots\": 4}; keys: ${keys_csv()}"
+        return .Err(ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, "config.set received no keys", hint))
+    }
+    let updates: Vec<(str, std.json.Value)> = normalize_updates(parsed_updates)
     let probe: ba_protocol.BaConfig = ba_protocol.BaConfig.default()
     let i: u64 = 0
     while i < updates.len() {
@@ -229,13 +307,28 @@ pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.
             }
         }
     }
+    let persisted: bool = false
+    let written_path: Option<str> = .None
+    let written_bytes: Option<u64> = .None
+    let persist_error: Option<str> = .None
+    cfg = staged.clone()
     if persist {
         let path: str = config_path(state)
-        persist_keys_to(path, staged, changed)?
-        cfg = staged
-        drop_overrides(mut state, changed)
+        match persist_keys_to(path.clone(), staged.clone(), changed.clone()) {
+            .Ok(n) => {
+                persisted = true
+                written_path = .Some(path.clone())
+                written_bytes = .Some(n)
+                drop_overrides(mut state, changed.clone())
+            },
+            .Err(msg) => {
+                persist_error = .Some(msg)
+                if changed.len() > 0 {
+                    record_overrides(mut state, updates.clone())
+                }
+            },
+        }
     } else {
-        cfg = staged
         if changed.len() > 0 {
             record_overrides(mut state, updates)
         }
@@ -257,7 +350,10 @@ pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.
     let out: std.json.Value = get_result(cfg, state, params)?
     ba_commands.jv.set(mut out, "changed", strs_json(changed.clone()))
     ba_commands.jv.set(mut out, "updated", strs_json(changed))
-    ba_commands.jv.set(mut out, "persisted", ba_commands.jv.bool_v(persist))
+    ba_commands.jv.set(mut out, "persisted", ba_commands.jv.bool_v(persisted))
+    ba_commands.jv.set(mut out, "path", ba_commands.jv.opt_str_v(written_path))
+    ba_commands.jv.set(mut out, "bytes", ba_commands.jv.opt_u64_v(written_bytes))
+    ba_commands.jv.set(mut out, "persist_error", ba_commands.jv.opt_str_v(persist_error))
     ba_commands.jv.set(mut out, "applied_engine", ba_commands.jv.bool_v(apply_engine))
     ba_commands.jv.set(mut out, "cycles_device_effective", ba_commands.jv.str_v(effective))
     ba_commands.jv.set(mut out, "warnings", strs_json(warnings))
@@ -267,7 +363,7 @@ pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.
 }
 
 /// Daemon-side entry point for an admitted config command.
-pub fn control(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.core.CoreSvc } {
+pub fn control(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_commands.svc.core.CoreSvc } {
     if !is_control(cmd) {
         return .Err(ba_commands.jv.err_unknown_cmd(cmd))
     }
@@ -424,7 +520,8 @@ pub fn apply_key_value(mut cfg: ba_protocol.BaConfig, key: str, v: std.json.Valu
             let i: u64 = 0
             while i < entries.len() {
                 let pattern: str = entries[i].0.clone()
-                let pj: str = ba_commands.jv.encode(entries[i].1)
+                let pv: std.json.Value = admit_i64_value(entries[i].1.clone())
+                let pj: str = ba_commands.jv.encode(pv)
                 match ba_commands.jv.parse_i64_opt(pj) {
                     .Some(n) => {
                         if n < -100 || n > 100 {
@@ -455,9 +552,38 @@ pub fn apply_key_value(mut cfg: ba_protocol.BaConfig, key: str, v: std.json.Valu
 }
 
 /// Merge the live values of the `set` keys into the config file at `path`, leaving every other
-/// key in the file (unknown ones included) as it was. A file that is not a JSON object is left
-/// untouched and reported.
-pub fn persist_keys_to(path: str, cfg: ba_protocol.BaConfig, set: Vec<str>) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+/// key in the file (unknown ones included) as it was. The read-modify-write runs under an
+/// exclusive lock on a sibling `.<name>.lock` file and writes atomically with mode 0600. A file
+/// that is not a JSON object is left untouched and reported.
+pub fn persist_keys_to(path: str, cfg: ba_protocol.BaConfig, set: Vec<str>) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+    match ba_commands.path.ensure_parent(path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e.message.clone()),
+    }
+    let parent_raw: str = ba_commands.path.parent_or_empty(path)
+    let lock_name: str = match ba_commands.path.file_name(path) {
+        .Some(n) => ".${n}.lock",
+        .None => ".config.json.lock",
+    }
+    let lock_path: str = if parent_raw.len() == 0u64 { lock_name.clone() } else { ba_commands.path.join(parent_raw, lock_name) }
+    let lock_fd: i64 = match ba_supervisor.sos_open_lock(lock_path.clone(), true, true) {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err(e),
+    }
+    match ba_supervisor.sos_flock_ex(lock_fd) {
+        .Ok(_) => (),
+        .Err(e) => {
+            ba_supervisor.sos_close(lock_fd)
+            return .Err(e)
+        },
+    }
+    let res: Result<u64, str> = persist_keys_locked(path, cfg, set)
+    ba_supervisor.sos_flock_unlock(lock_fd)
+    ba_supervisor.sos_close(lock_fd)
+    return res
+}
+
+priv fn persist_keys_locked(path: str, cfg: ba_protocol.BaConfig, set: Vec<str>) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let file_exists: bool = ba_commands.path.exists(path)
     let file_obj: std.json.Value = ba_commands.jv.obj()
     if file_exists {
@@ -468,23 +594,23 @@ pub fn persist_keys_to(path: str, cfg: ba_protocol.BaConfig, set: Vec<str>) -> R
                     match ba_commands.jv.parse(text) {
                         .Ok(parsed) => {
                             if !is_json_object(parsed) {
-                                return .Err(ba_commands.jv.err_internal("$path is not a JSON object; fix or remove it"))
+                                return .Err("$path is not a JSON object; fix or remove it")
                             }
                             file_obj = parsed
                         },
                         .Err(_) => {
-                            return .Err(ba_commands.jv.err_internal("$path is not a JSON object; fix or remove it"))
+                            return .Err("$path is not a JSON object; fix or remove it")
                         },
                     }
                 }
             },
             .Err(e) => {
-                return .Err(ba_commands.jv.err_internal("$path: $e"))
+                return .Err("$path: $e")
             },
         }
     } else {
         if set.len() == 0 {
-            return .Ok(())
+            return .Ok(0u64)
         }
     }
     let live: std.json.Value = ba_protocol.BaConfig.to_json_value(cfg)
@@ -499,21 +625,15 @@ pub fn persist_keys_to(path: str, cfg: ba_protocol.BaConfig, set: Vec<str>) -> R
     }
     let text: str = ba_commands.jv.encode_pretty(file_obj)
     text.push("\n")
-    ba_commands.path.ensure_parent(path)?
-    let wr: Result<(), std.sys.IoError> = ba_commands.path.write_text(path, text)
-    match wr {
+    let data: Vec<u8> = std.bytes.of_str(text)
+    let n: u64 = data.len()
+    match ba_commands.engine_os.write_atomic(path, data.view_of()) {
         .Ok(_) => (),
         .Err(e) => {
-            return .Err(ba_commands.jv.err_io("write config", path, e))
+            return .Err("cannot write config $path: ${ba_commands.jv.io_kind_str(e.kind)}")
         },
     }
-    match ba_commands.path.parent(path) {
-        .Some(p) => {
-            ba_commands.path.sync_dir_quiet(p)
-        },
-        .None => (),
-    }
-    return .Ok(())
+    return .Ok(n)
 }
 
 /// What a daemon logs about a loaded config file: an unreadable file (defaults apply) or keys it
@@ -836,7 +956,8 @@ priv fn as_string(key: str, v: std.json.Value) -> Result<str, ba_protocol.Comman
 }
 
 priv fn as_number(key: str, v: std.json.Value, min: u64, max: u64) -> Result<u64, ba_protocol.CommandError> {
-    let txt: str = ba_commands.jv.encode(v)
+    let norm: std.json.Value = admit_int_value(v)
+    let txt: str = ba_commands.jv.encode(norm)
     match ba_commands.jv.parse_u64_opt(txt) {
         .Some(n) => {
             if n < min || n > max {

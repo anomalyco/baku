@@ -503,208 +503,6 @@ priv fn glb_qa_stats(model: ba_commands.assets.model.Model, y_up: bool) -> std.j
     out
 }
 
-pub fn export_to_outputs(
-    mut e: ba_commands.dom.NativeEngine,
-    path: str,
-    fmt: Format,
-    params: std.json.Value,
-) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.ImagingSvc, ba_commands.svc.media.AssetCodecSvc } {
-    let is_gltf = fmt == .Glb || fmt == .Gltf
-    let pol = parse_policy(params, is_gltf)?
-    match fmt {
-        .Glb | .Gltf => export_gltf(mut e, path, fmt, params, pol)
-        .Obj => export_obj(mut e, path, params)
-        .Stl => export_stl(e, path, params)
-        .Ply => export_ply(e, path, params)
-        .Usd => export_usd(e, path, params)
-        .Fbx => export_fbx(e, path, params)
-        .Bvh => export_bvh(e, path, params)
-        .Abc => {
-            let msg = "Alembic (.abc) is not supported by the native exporter"
-            let hint = "Export to glTF, FBX, OBJ, STL, PLY, USD, or BVH instead."
-            .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint))
-        }
-    }
-}
-
-priv fn export_gltf(
-    mut e: ba_commands.dom.NativeEngine,
-    path: str,
-    fmt: Format,
-    params: std.json.Value,
-    pol: Policy,
-) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.ImagingSvc, ba_commands.svc.media.AssetCodecSvc } {
-    let sel = selection_from_params(params)?
-    let y_up = ba_commands.jv.flag(params, "y_up", true)?
-    let embed = ba_commands.jv.flag(params, "embed_images", true)?
-    let apply_modifiers = ba_commands.jv.flag(params, "apply_modifiers", true)?
-    let model = ba_commands.assets.scene.collect(e, sel)?
-    let obj_names = model_object_names(model)
-    let model_warnings = model.warnings.clone()
-    let (root, bin, images) = ba_commands.assets.gltf.write_model_gltf(model, y_up, embed)?
-
-    let want_rig = ba_commands.jv.flag(params, "skins", true)?
-    let want_morphs = ba_commands.jv.flag(params, "morphs", true)?
-    if want_rig || want_morphs {
-        let _ = ba_commands.assets.gltf_rig.attach(e, mut root, mut bin, y_up)?
-    }
-
-    let final_images = images.clone()
-    if pol.max_texture_edge is .Some(limit) {
-        let limit_u32: u32 = if limit > 4294967295u64 {
-            4294967295u32
-        } else {
-            limit.to_u32()
-        }
-        let new_images = Vec.new<(str, Vec<u8>)>()
-        let count = final_images.len()
-        let idx: u64 = 0
-        while idx < count {
-            let entry = final_images[idx].clone()
-            let name = entry.0
-            let bytes = entry.1
-            let dims_res = ba_commands.codec.img.image_dims(bytes.view_of())
-            match dims_res {
-                .Err(_) => {
-                    new_images.push((name, bytes))
-                    idx += 1
-                    continue
-                }
-                .Ok(dims) => {
-                    let w = dims.0
-                    let h = dims.1
-                    if w.to_u64() <= limit && h.to_u64() <= limit {
-                        new_images.push((name, bytes))
-                        idx += 1
-                        continue
-                    }
-                    let (nw, nh) = ba_commands.codec.img.fit_dims(w, h, limit_u32, limit_u32)
-                    let resized_res = ba_commands.svc.media.ImagingSvc.resize_bytes(
-                        bytes.view_of(), nw, nh, ba_commands.codec.img.Filter.Box, "PNG"
-                    )
-                    match resized_res {
-                        .Ok(rb) => new_images.push((name, rb)),
-                        .Err(msg) => return .Err(ba_commands.jv.err_internal("texture resize: $msg"))
-                    }
-                    idx += 1
-                }
-            }
-        }
-        final_images = new_images
-    }
-
-    let compression = match ba_commands.jv.str_at(params, "gltf_compression") {
-        .Some(s) => s,
-        .None => "none",
-    }
-    if ba_commands.jv.eq_ci(compression, "draco") {
-        let settings = ba_commands.assets.draco.parse_settings(params)
-        let _ = ba_commands.assets.draco.compress(mut root, mut bin, settings)?
-    } else if ba_commands.jv.eq_ci(compression, "meshopt") {
-        match ba_commands.assets.meshopt.compress(mut root, mut bin) {
-            .Ok(()) => {}
-            .Err(msg) => return .Err(ba_commands.jv.err_internal("meshopt: $msg"))
-        }
-    } else if compression != "none" && compression != "" {
-        let msg = "Unknown compression '$compression'"
-        let hint = "Use 'draco', 'meshopt', or 'none'."
-        return .Err(ba_commands.jv.err_val_hint(msg, hint))
-    }
-
-    let outputs = Vec.new<ba_commands.assets.files.Output>()
-    if fmt == .Glb {
-        let glb = ba_commands.assets.gltf.pack_glb(root, bin.view_of())?
-        let glb_len = glb.len()
-        let receipt = ba_commands.assets.gltf.measure(root, bin.view_of(), glb_len)?
-        outputs.push(ba_commands.assets.files.Output.bytes(path, glb))
-        let info = asset_info("glb", path, glb_len, obj_names, apply_modifiers, move receipt, model_warnings)
-        .Ok((outputs, info))
-    } else {
-        let bin_path = match ba_commands.path.with_extension(path, "bin") {
-            .Some(p) => p,
-            .None => return .Err(ba_commands.jv.err_val("Cannot derive .bin path for '$path'"))
-        }
-        let bin_len = bin.len()
-        let bin_name = match ba_commands.path.file_name(bin_path) {
-            .Some(n) => n,
-            .None => "buffer.bin",
-        }
-        let old_bufs = ba_commands.jv.items(ba_commands.jv.get_or_null(root, "buffers"))
-        if old_bufs.len() > 0u64 {
-            let new_bufs = ba_commands.jv.arr()
-            for bi in 0..old_bufs.len() {
-                let bdef = old_bufs[bi].clone()
-                if bi == 0u64 {
-                    let uri_v = ba_commands.jv.str_v(bin_name)
-                    ba_commands.jv.set(mut bdef, "uri", move uri_v)
-                    let bl_v = ba_commands.jv.u64_v(bin_len)
-                    ba_commands.jv.set(mut bdef, "byteLength", move bl_v)
-                }
-                ba_commands.jv.push(mut new_bufs, move bdef)
-            }
-            ba_commands.jv.set(mut root, "buffers", move new_bufs)
-        }
-        let gltf_text = ba_commands.jv.encode(root)
-        let gltf_bytes = str_to_bytes(gltf_text)
-        let gltf_len = gltf_bytes.len()
-        outputs.push(ba_commands.assets.files.Output.bytes(path, gltf_bytes))
-        let base_dir = ba_commands.path.parent_or_empty(path)
-        let total_img_bytes: u64 = 0
-        let img_count: u64 = 0
-        if !embed {
-            let images_count = final_images.len()
-            let i: u64 = 0
-            while i < images_count {
-                let entry = final_images[i].clone()
-                let name = entry.0
-                let bytes = entry.1
-                let img_path = ba_commands.path.join(base_dir, name)
-                total_img_bytes += bytes.len()
-                img_count += 1
-                outputs.push(ba_commands.assets.files.Output.bytes(img_path, bytes))
-                i += 1
-            }
-        }
-        let total_bytes = gltf_len + bin_len + total_img_bytes
-        let receipt = ba_commands.assets.gltf.measure(root, bin.view_of(), total_bytes)?
-        outputs.push(ba_commands.assets.files.Output.bytes(bin_path, bin))
-        let info = asset_info("gltf", path, gltf_len, obj_names, apply_modifiers, move receipt, model_warnings)
-        .Ok((outputs, info))
-    }
-}
-
-pub fn handle_export_glb(
-    mut ctx: ba_commands.state.CommandContext,
-    params: std.json.Value,
-) -> Result<std.json.Value, ba_protocol.CommandError>
-    needs { ba_commands.svc.host.CmdEnv } {
-    let raw_path = ba_commands.jv.text_req(params, "path", "The target .glb path.")?
-    let blend_file = ctx.engine.file_path_val.clone()
-    let expanded = ba_commands.path.expand_path(raw_path, blend_file)?
-    let ext = ba_commands.path.extension_lower(expanded)
-    if ext != "glb" {
-        return .Err(ba_commands.jv.err_val_hint(
-            "export.glb needs a .glb destination",
-            "Pass path ending in .glb.",
-        ))
-    }
-    let sel = selection_from_params(params)?
-    let y_up = ba_commands.jv.flag(params, "y_up", true)?
-    let model = ba_commands.assets.scene.collect(ctx.engine, sel)?
-    let qa = glb_qa_stats(model, y_up)
-    let tri_count = ba_commands.jv.u64_at(qa, "triangles").unwrap_or(0u64)
-    if tri_count == 0u64 {
-        return .Err(ba_commands.jv.err_internal("GLB export: no triangles in exported scene"))
-    }
-    let (outputs, info) = export_to_outputs(mut ctx.engine, expanded, Format.Glb, params)?
-    let bytes = ba_commands.jv.u64_at(info, "bytes").unwrap_or(0u64)
-    ba_commands.jv.set(mut qa, "path", move ba_commands.jv.str_v(expanded))
-    ba_commands.jv.set(mut qa, "bytes", move ba_commands.jv.u64_v(bytes))
-    ctx.publish_outputs(outputs)?
-    .Ok(qa)
-}
 priv fn solid_name(path: str) -> str {
     match ba_commands.path.file_stem(path) {
         .Some(s) => s.clone(),
@@ -712,178 +510,570 @@ priv fn solid_name(path: str) -> str {
     }
 }
 
-priv fn export_obj(
+priv fn export_invalid(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, hint)
+}
+
+priv fn export_failed(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal(msg)
+}
+
+priv fn export_dangling(files: ba_commands.assets.files.FileAccess, path: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let given: str = files.locate(path)?
+    if ba_commands.path.is_symlink(given) && !ba_commands.path.exists(given) {
+        return .Err(export_failed("'${given}' is a symbolic link to nothing; export to its target or remove it"))
+    }
+    .Ok(())
+}
+
+priv fn export_sidecar(files: ba_commands.assets.files.FileAccess, path: str, extension: str) -> Result<(str, str), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let beside: str = match ba_commands.path.with_extension(path, extension) {
+        .Some(p) => p,
+        .None => return .Err(export_invalid("Cannot derive the ${extension} path for '${path}'", "Export under another file name.")),
+    }
+    let name: str = match ba_commands.path.file_name(beside) {
+        .Some(n) => n,
+        .None => "",
+    }
+    export_dangling(files, beside)?
+    let destination: str = files.destination(beside)?
+    if ba_commands.assets.files.same_file(destination, path) {
+        return .Err(export_invalid("'${beside}' is a link to the export's own file", "Remove the link, or export under another name."))
+    }
+    .Ok((destination, name))
+}
+
+priv fn export_scene_span(e: ba_commands.dom.NativeEngine) -> (i64, i64) {
+    match e.active_scene_data() {
+        .Ok(sc) => (sc.frame_start.to_i64(), sc.frame_end.to_i64()),
+        .Err(_) => (1i64, 250i64),
+    }
+}
+
+priv fn export_scene_fps(e: ba_commands.dom.NativeEngine) -> f64 {
+    match e.active_scene_data() {
+        .Ok(sc) => {
+            let base = sc.render.fps_base.to_f64()
+            if base > 0.0f64 {
+                sc.render.fps.to_f64() / base
+            } else {
+                24.0f64
+            }
+        },
+        .Err(_) => 24.0f64,
+    }
+}
+
+priv fn export_budget_error(receipt: std.json.Value, budget: std.json.Value) -> Option<ba_protocol.CommandError> {
+    let over = Vec.new<std.json.Value>()
+    let entries = ba_commands.jv.entries(budget)
+    for ei in 0..entries.len() {
+        let key = entries[ei].0.clone()
+        let max_opt = ba_commands.jv.u64_at(budget, key.clone())
+        let actual_opt = ba_commands.jv.u64_at(receipt, key.clone())
+        match max_opt {
+            .Some(maxv) => match actual_opt {
+                .Some(actual) => {
+                    if actual > maxv {
+                        let entry = ba_commands.jv.obj()
+                        ba_commands.jv.set(mut entry, "limit", move ba_commands.jv.str_v(key.clone()))
+                        ba_commands.jv.set(mut entry, "max", move ba_commands.jv.u64_v(maxv))
+                        ba_commands.jv.set(mut entry, "actual", move ba_commands.jv.u64_v(actual))
+                        over.push(move entry)
+                    }
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    if over.len() == 0u64 {
+        return .None
+    }
+    let details = ba_commands.jv.obj()
+    ba_commands.jv.set(mut details, "violations", move ba_commands.jv.list_v(move over))
+    let receipt_copy = receipt.clone()
+    ba_commands.jv.set(mut details, "gltf", move receipt_copy)
+    let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, "Export over budget")
+        .with_hint("Nothing was written. Reduce what details.violations lists, or raise the limits.")
+        .with_details(details)
+    .Some(err)
+}
+
+priv fn export_plain_json(
+    fmt_name: str,
+    path: str,
+    file_bytes: u64,
+    objects: Vec<str>,
+    apply_modifiers: bool,
+    warnings: Vec<str>,
+) -> std.json.Value {
+    let info = ba_commands.jv.obj()
+    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v(fmt_name))
+    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
+    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(file_bytes))
+    let objs_v = ba_commands.jv.str_list_v(objects.view_of())
+    ba_commands.jv.set(mut info, "objects", move objs_v)
+    let am_v = ba_commands.jv.bool_v(apply_modifiers)
+    ba_commands.jv.set(mut info, "apply_modifiers", move am_v)
+    if warnings.len() > 0u64 {
+        let ws = ba_commands.jv.str_list_v(warnings.view_of())
+        ba_commands.jv.set(mut info, "warnings", move ws)
+    }
+    info
+}
+
+priv fn export_result_json(
+    fmt_name: str,
+    path: str,
+    file_bytes: u64,
+    objects: Vec<str>,
+    apply_modifiers: bool,
+    move receipt: std.json.Value,
+    warnings: Vec<str>,
+) -> std.json.Value {
+    asset_info(fmt_name, path, file_bytes, objects, apply_modifiers, move receipt, warnings)
+}
+
+pub fn export_to_outputs(
     mut e: ba_commands.dom.NativeEngine,
+    files: ba_commands.assets.files.FileAccess,
     path: str,
-    params: std.json.Value,
-) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError> {
-    let frame_start = parse_frame(params, "frame_start")?
-    let orig_frame = e.frame()
-    if frame_start is .Some(fs) {
-        match e.frame_set(fs.to_i32()) {
-            .Ok(()) => {}
-            .Err(err) => return .Err(ba_commands.jv.err_internal("frame_set: ${err.to_str()}"))
-        }
-    }
-    let sel = selection_from_params(params)?
-    let model = ba_commands.assets.scene.collect(e, sel)?
-    let mtl_name = match ba_commands.path.file_stem(path) {
-        .Some(s) => "${s}.mtl",
-        .None => "material.mtl",
-    }
-    let written = ba_commands.assets.obj.write(model, mtl_name)
-    let obj_bytes = written.obj.clone()
-    let obj_len = obj_bytes.len()
-    let outputs = Vec.new<ba_commands.assets.files.Output>()
-    outputs.push(ba_commands.assets.files.Output.bytes(path, obj_bytes))
-    let total_bytes = obj_len
-    let base_dir = ba_commands.path.parent_or_empty(path)
-    match written.mtl.clone() {
-        .Some(m) => {
-            total_bytes += m.len()
-            let mtl_path = ba_commands.path.join(base_dir, mtl_name)
-            outputs.push(ba_commands.assets.files.Output.bytes(mtl_path, m))
-        }
-        .None => {}
-    }
-    let tex_list = written.textures.clone()
-    let tex_count = tex_list.len()
-    let i: u64 = 0
-    while i < tex_count {
-        let entry = tex_list[i].clone()
-        let name = entry.0
-        let bytes = entry.1
-        total_bytes += bytes.len()
-        let tp = ba_commands.path.join(base_dir, name)
-        outputs.push(ba_commands.assets.files.Output.bytes(tp, bytes))
-        i += 1
-    }
-    if frame_start is .Some(_) {
-        let _ = e.frame_set(orig_frame)
-    }
-    let info = ba_commands.jv.obj()
-    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("obj"))
-    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
-    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(total_bytes))
-    .Ok((outputs, info))
-}
-
-priv fn export_stl(
-    e: ba_commands.dom.NativeEngine,
-    path: str,
-    params: std.json.Value,
-) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError> {
-    let sel = selection_from_params(params)?
-    let model = ba_commands.assets.scene.collect(e, sel)?
-    let ascii = ba_commands.jv.flag(params, "ascii", false)?
-    let bytes = if ascii {
-        let sn = solid_name(path)
-        match ba_commands.assets.stl.write_ascii(model, sn) {
-            .Ok(b) => b,
-            .Err(msg) => return .Err(ba_commands.jv.err_internal("stl write: $msg"))
-        }
-    } else {
-        match ba_commands.assets.stl.write(model) {
-            .Ok(b) => b,
-            .Err(msg) => return .Err(ba_commands.jv.err_internal("stl write: $msg"))
-        }
-    }
-    let blen = bytes.len()
-    let outputs = Vec.new<ba_commands.assets.files.Output>()
-    outputs.push(ba_commands.assets.files.Output.bytes(path, bytes))
-    let info = ba_commands.jv.obj()
-    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("stl"))
-    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
-    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(blen))
-    .Ok((outputs, info))
-}
-
-priv fn export_ply(
-    e: ba_commands.dom.NativeEngine,
-    path: str,
-    params: std.json.Value,
-) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError> {
-    let sel = selection_from_params(params)?
-    let model = ba_commands.assets.scene.collect(e, sel)?
-    let ascii = ba_commands.jv.flag(params, "ascii", false)?
-    let bytes = match ba_commands.assets.ply.write(model, ascii) {
-        .Ok(b) => b,
-        .Err(msg) => return .Err(ba_commands.jv.err_internal("ply write: $msg"))
-    }
-    let blen = bytes.len()
-    let outputs = Vec.new<ba_commands.assets.files.Output>()
-    outputs.push(ba_commands.assets.files.Output.bytes(path, bytes))
-    let info = ba_commands.jv.obj()
-    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("ply"))
-    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
-    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(blen))
-    .Ok((outputs, info))
-}
-
-priv fn export_usd(
-    e: ba_commands.dom.NativeEngine,
-    path: str,
-    params: std.json.Value,
-) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError> {
-    let ext = ba_commands.path.extension_lower(path)
-    if ba_commands.jv.eq_ci(ext, "usdc") || ba_commands.jv.eq_ci(ext, "usdz") {
-        let msg = "Cannot write .$ext: only .usda text is supported natively"
-        let hint = "Rename the target path to .usd or .usda."
-        return .Err(ba_commands.jv.err_val_hint(msg, hint))
-    }
-    let sel = selection_from_params(params)?
-    let model = ba_commands.assets.scene.collect(e, sel)?
-    let bytes = match ba_commands.assets.usd.write(model) {
-        .Ok(b) => b,
-        .Err(msg) => return .Err(ba_commands.jv.err_internal("usd write: $msg"))
-    }
-    let blen = bytes.len()
-    let outputs = Vec.new<ba_commands.assets.files.Output>()
-    outputs.push(ba_commands.assets.files.Output.bytes(path, bytes))
-    let info = ba_commands.jv.obj()
-    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("usd"))
-    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
-    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(blen))
-    .Ok((outputs, info))
-}
-
-priv fn export_fbx(
-    e: ba_commands.dom.NativeEngine,
-    path: str,
+    fmt: Format,
     params: std.json.Value,
 ) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError>
-    needs { ba_commands.svc.media.AssetCodecSvc } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.ImagingSvc, ba_commands.svc.media.AssetCodecSvc } {
+    let started: u64 = std.sys.Clock.now()
+    let is_gltf = fmt == .Glb || fmt == .Gltf
+    let pol = parse_policy(params, is_gltf)?
     let sel = selection_from_params(params)?
-    let model = ba_commands.assets.scene.collect(e, sel)?
-    let fps = ba_commands.jv.f64_or(params, "fps", 24.0)
-    let bytes = ba_commands.svc.media.AssetCodecSvc.fbx_write(model, path, fps)?
-    let blen = bytes.len()
-    let outputs = Vec.new<ba_commands.assets.files.Output>()
-    outputs.push(ba_commands.assets.files.Output.bytes(path, bytes))
-    let info = ba_commands.jv.obj()
-    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("fbx"))
-    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
-    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(blen))
-    .Ok((outputs, info))
+    if sel.objects.len() > 0u64 && sel.selected_only {
+        return .Err(export_invalid(
+            "Pass either objects or selected_only, not both",
+            "objects exports exactly the listed objects; selected_only exports the current selection.",
+        ))
+    }
+    let animations_opt: Option<bool> = match ba_commands.jv.get(params, "export_animations") {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            _ => .Some(ba_commands.jv.flag(params, "export_animations", true)?),
+        }
+    }
+    let fs_opt = parse_frame(params, "frame_start")?
+    let fe_opt = parse_frame(params, "frame_end")?
+    let ranged = match fs_opt { .Some(_) => true, .None => match fe_opt { .Some(_) => true, .None => false } }
+    let scene_span = export_scene_span(e)
+    let span_start = match fs_opt { .Some(v) => v, .None => scene_span.0 }
+    let span_end = match fe_opt { .Some(v) => v, .None => scene_span.1 }
+    let span = (span_start, span_end)
+    if ranged && span.0 > span.1 {
+        return .Err(export_invalid(
+            "frame_start ${span.0} is after frame_end ${span.1}",
+            "Pass frame_start <= frame_end.",
+        ))
+    }
+    if ranged && animations_opt is .Some(false) {
+        return .Err(export_invalid(
+            "frame_start/frame_end need export_animations",
+            "Omit export_animations (a frame range turns it on) or drop the frame range for a static export.",
+        ))
+    }
+    let has_actions = e.doc.actions.len() > 0u64
+    let animate = match animations_opt {
+        .Some(v) => v,
+        .None => ranged || ((is_gltf || fmt == .Fbx) && has_actions),
+    }
+    let comp_raw: str = match ba_commands.jv.str_at(params, "gltf_compression") {
+        .Some(s) => s,
+        .None => "none",
+    }
+    let compression = comp_raw
+    if !ba_commands.jv.eq_ci(compression, "none") && !ba_commands.jv.eq_ci(compression, "meshopt") && !ba_commands.jv.eq_ci(compression, "draco") {
+        return .Err(export_invalid("Invalid gltf_compression", "Use none, meshopt or draco."))
+    }
+    if !ba_commands.jv.eq_ci(compression, "none") && !is_gltf {
+        return .Err(export_invalid("gltf_compression needs a glTF file", "Export to .glb or .gltf, or omit gltf_compression."))
+    }
+    if animate && fmt == .Stl {
+        return .Err(export_invalid(
+            "stl files hold no animation",
+            "Omit export_animations and frame_start/frame_end, or export to glb/gltf, fbx, usd, abc or obj.",
+        ))
+    }
+    if (fmt == .Usd || fmt == .Abc) && !sel.apply_modifiers {
+        return .Err(export_invalid(
+            "The ${fmt.name()} exporter always writes modifier results",
+            "Omit apply_modifiers, or export to glb/gltf, fbx, obj or stl to keep modifiers unapplied.",
+        ))
+    }
+    // Validate requested objects before doing any work.
+    let wanted = ba_commands.assets.scene.wanted(e, sel)?
+    let _ = wanted
+    let path_ext = ba_commands.path.extension_lower(path)
+    if fmt == .Abc || path_ext == "usdc" || path_ext == "usdz" {
+        let label: str = if fmt == .Abc { "Alembic" } else { "Binary USD" }
+        let msg = "${label} export is not available: this build has no native ${label} writer"
+        let hint = "Export to .glb, .gltf, .fbx, .obj, .stl, .ply or .usda/.usd instead."
+        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint))
+    }
+    if animate && !is_gltf && fmt != .Fbx && fmt != .Obj {
+        let msg = "The native ${fmt.name()} writer exports the current frame only"
+        let hint = "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb, .gltf, .fbx or .obj."
+        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint))
+    }
+    if animate && span.0 > span.1 {
+        return .Err(export_invalid(
+            "The scene's frame range ${span.0} to ${span.1} is empty",
+            "Pass frame_start and frame_end.",
+        ))
+    }
+    let warnings = Vec.new<str>()
+    if is_gltf {
+        let y_up = ba_commands.jv.flag(params, "y_up", true)?
+        let embed = ba_commands.jv.flag(params, "embed_images", true)?
+        let model0 = ba_commands.assets.scene.collect(e, sel)?
+        let model = model0
+        let _ = ba_commands.assets.scene.collect_optics(e, sel, mut model)?
+        let obj_names = model_object_names(model)
+        if animate {
+            let moving = ba_commands.assets.scene.collect_motions(mut e, mut model, span)?
+            if !moving && (animations_opt is .Some(true) || ranged) {
+                warnings.push("no object moves between frames ${span.0} and ${span.1}: no animation was written")
+            }
+        }
+        let (root, bin, images) = ba_commands.assets.gltf.write_model_gltf(model, y_up, embed)?
+        let want_rig = ba_commands.jv.flag(params, "skins", true)?
+        let want_morphs = ba_commands.jv.flag(params, "morphs", true)?
+        if want_rig || want_morphs {
+            let _ = ba_commands.assets.gltf_rig.attach(e, mut root, mut bin, y_up)?
+        }
+        if pol.max_texture_edge is .Some(limit) {
+            let limit_u32: u32 = if limit > 4294967295u64 { 4294967295u32 } else { limit.to_u32() }
+            let _ = ba_commands.assets.gltf.cap_textures(mut root, mut bin, limit_u32)?
+        }
+        if ba_commands.jv.eq_ci(compression, "draco") {
+            let settings = ba_commands.assets.draco.parse_settings(params)
+            let _ = ba_commands.assets.draco.compress(mut root, mut bin, settings)?
+        } else if ba_commands.jv.eq_ci(compression, "meshopt") {
+            match ba_commands.assets.meshopt.compress(mut root, mut bin) {
+                .Ok(_) => {}
+                .Err(msg) => return .Err(export_failed("meshopt: ${msg}"))
+            }
+        }
+        if !ba_commands.jv.eq_ci(compression, "none") {
+            while bin.len() % 4u64 != 0u64 {
+                bin.push(0u8)
+            }
+        }
+        let outputs = Vec.new<ba_commands.assets.files.Output>()
+        if fmt == .Glb {
+            let glb = ba_commands.assets.gltf.pack_glb(root.clone(), bin.view_of())?
+            let glb_len = glb.len()
+            let receipt = ba_commands.assets.gltf.measure(root.clone(), bin.view_of(), glb_len)?
+            match pol.budget {
+                .Some(budget) => match export_budget_error(receipt.clone(), budget) {
+                    .Some(err) => return .Err(err),
+                    .None => {}
+                },
+                .None => {}
+            }
+            outputs.push(ba_commands.assets.files.Output.bytes(path, glb))
+            let info = export_result_json("glb", path, glb_len, obj_names, sel.apply_modifiers, move receipt, warnings)
+            .Ok((outputs, info))
+        } else {
+            let side = export_sidecar(files, path, "bin")?
+            let bin_path = side.0
+            let bin_name = side.1
+            let bin_len = bin.len()
+            let old_bufs = ba_commands.jv.items(ba_commands.jv.get_or_null(root, "buffers"))
+            let new_bufs = ba_commands.jv.arr()
+            if old_bufs.len() > 0u64 {
+                for bi in 0..old_bufs.len() {
+                    let bdef = old_bufs[bi].clone()
+                    if bi == 0u64 {
+                        ba_commands.jv.set(mut bdef, "uri", move ba_commands.jv.str_v(bin_name.clone()))
+                        ba_commands.jv.set(mut bdef, "byteLength", move ba_commands.jv.u64_v(bin_len))
+                    }
+                    ba_commands.jv.push(mut new_bufs, move bdef)
+                }
+            } else {
+                let bdef = ba_commands.jv.obj()
+                ba_commands.jv.set(mut bdef, "uri", move ba_commands.jv.str_v(bin_name.clone()))
+                ba_commands.jv.set(mut bdef, "byteLength", move ba_commands.jv.u64_v(bin_len))
+                ba_commands.jv.push(mut new_bufs, move bdef)
+            }
+            ba_commands.jv.set(mut root, "buffers", move new_bufs)
+            let gltf_text = ba_commands.jv.encode(root.clone())
+            let gltf_bytes = str_to_bytes(gltf_text)
+            let gltf_len = gltf_bytes.len()
+            outputs.push(ba_commands.assets.files.Output.bytes(path, gltf_bytes))
+            let base_dir = ba_commands.path.parent_or_empty(path)
+            let total_img_bytes: u64 = 0u64
+            if !embed {
+                for ii in 0..images.len() {
+                    let entry = images[ii].clone()
+                    let name = entry.0
+                    let bytes = entry.1
+                    let img_path = ba_commands.path.join(base_dir, name)
+                    let dest = files.destination(img_path)?
+                    total_img_bytes += bytes.len()
+                    outputs.push(ba_commands.assets.files.Output.bytes(dest, bytes))
+                }
+            }
+            let total_bytes = gltf_len + bin_len + total_img_bytes
+            let receipt = ba_commands.assets.gltf.measure(root.clone(), bin.view_of(), total_bytes)?
+            match pol.budget {
+                .Some(budget) => match export_budget_error(receipt.clone(), budget) {
+                    .Some(err) => return .Err(err),
+                    .None => {}
+                },
+                .None => {}
+            }
+            if bin_len > 0u64 {
+                outputs.push(ba_commands.assets.files.Output.bytes(bin_path, bin))
+            }
+            let info = export_result_json("gltf", path, gltf_len, obj_names, sel.apply_modifiers, move receipt, warnings)
+            .Ok((outputs, info))
+        }
+    } else {
+        let model0 = ba_commands.assets.scene.collect(e, sel)?
+        let model = model0
+        if fmt == .Fbx || fmt == .Usd {
+            let _ = ba_commands.assets.scene.collect_optics(e, sel, mut model)?
+        }
+        if model.meshes.len() == 0u64 && model.cameras.len() == 0u64 && model.lights.len() == 0u64 {
+            return .Err(export_invalid(
+                "Nothing to export: the selection has no mesh geometry",
+                "Name mesh objects in 'objects', or omit it to export the whole scene.",
+            ))
+        }
+        let obj_names = model_object_names(model)
+        let outputs = Vec.new<ba_commands.assets.files.Output>()
+        let bytes: u64 = 0u64
+        match fmt {
+            .Obj => {
+                let out_dir = ba_commands.path.parent_or_empty(path)
+                if animate && span.1 > span.0 {
+                    let stem: str = match ba_commands.path.file_stem(path) {
+                        .Some(s) => s,
+                        .None => "export",
+                    }
+                    let saved_doc = e.doc.clone()
+                    let saved_gen = e.doc_gen
+                    let saved_eval = e.eval_dirty
+                    let emitted_tex = Vec.new<str>()
+                    let frame_files = Vec.new<std.json.Value>()
+                    let f = span.0
+                    while f <= span.1 {
+                        let fi = f.to_i32()
+                        match e.frame_set(fi) {
+                            .Ok(_) => {}
+                            .Err(err) => return .Err(export_failed("frame_set: ${err.to_str()}"))
+                        }
+                        let frame_model = ba_commands.assets.scene.collect(e, sel)?
+                        let frame_obj_path_raw = ba_commands.path.join(out_dir, "${stem}_${ba_commands.jv.fmt_u64_pad(fi.to_u64(), 4u64)}.obj")
+                        let frame_obj_path = files.destination(frame_obj_path_raw)?
+                        let side = export_sidecar(files, frame_obj_path, "mtl")?
+                        let mtl_path = side.0
+                        let mtl_name = side.1
+                        let written = ba_commands.assets.obj.write(frame_model, mtl_name)
+                        bytes = bytes + written.obj.len()
+                        frame_files.push(ba_commands.jv.str_v(frame_obj_path.clone()))
+                        outputs.push(ba_commands.assets.files.Output.bytes(frame_obj_path, written.obj))
+                        match written.mtl {
+                            .Some(m) => { outputs.push(ba_commands.assets.files.Output.bytes(mtl_path, m)) },
+                            .None => {}
+                        }
+                        let tex_list = written.textures
+                        for ti in 0..tex_list.len() {
+                            let tname = tex_list[ti].0.clone()
+                            if !ba_commands.jv.contains_str(emitted_tex.view_of(), tname.clone()) {
+                                emitted_tex.push(tname.clone())
+                                let tdest = files.destination(ba_commands.path.join(out_dir, tname))?
+                                let tb = tex_list[ti].1.clone()
+                                outputs.push(ba_commands.assets.files.Output.bytes(tdest, tb))
+                            }
+                        }
+                        f = f + 1i64
+                    }
+                    e.doc = saved_doc
+                    e.doc_gen = saved_gen
+                    e.eval_dirty = saved_eval
+                    let info = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("obj"))
+                    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
+                    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(bytes))
+                    let fs_v = ba_commands.jv.list_v(move frame_files)
+                    ba_commands.jv.set(mut info, "files", move fs_v)
+                    let objs_v = ba_commands.jv.str_list_v(obj_names.view_of())
+                    ba_commands.jv.set(mut info, "objects", move objs_v)
+                    let am_v = ba_commands.jv.bool_v(sel.apply_modifiers)
+                    ba_commands.jv.set(mut info, "apply_modifiers", move am_v)
+                    .Ok((outputs, info))
+                } else {
+                    let orig_frame = e.frame()
+                    if fs_opt is .Some(_) {
+                        match e.frame_set(span.0.to_i32()) {
+                            .Ok(_) => {}
+                            .Err(err) => return .Err(export_failed("frame_set: ${err.to_str()}"))
+                        }
+                    }
+                    let frame_model = if fs_opt is .Some(_) { ba_commands.assets.scene.collect(e, sel)? } else { model }
+                    let side = export_sidecar(files, path, "mtl")?
+                    let mtl_path = side.0
+                    let mtl_name = side.1
+                    let written = ba_commands.assets.obj.write(frame_model, mtl_name)
+                    if written.mtl is .Some(_) && !ba_commands.assets.obj.representable(mtl_name.clone()) {
+                        warnings.push("an OBJ line cannot name '${mtl_name}': readers will not find the material library")
+                    }
+                    bytes = written.obj.len()
+                    outputs.push(ba_commands.assets.files.Output.bytes(path, written.obj))
+                    match written.mtl {
+                        .Some(m) => { outputs.push(ba_commands.assets.files.Output.bytes(mtl_path, m)) },
+                        .None => {}
+                    }
+                    let tex_list = written.textures
+                    for ti in 0..tex_list.len() {
+                        let tname = tex_list[ti].0.clone()
+                        let tb = tex_list[ti].1.clone()
+                        let tdest = files.destination(ba_commands.path.join(out_dir, tname))?
+                        outputs.push(ba_commands.assets.files.Output.bytes(tdest, tb))
+                    }
+                    if fs_opt is .Some(_) {
+                        let _ = e.frame_set(orig_frame)
+                    }
+                    let info = export_plain_json("obj", path, bytes, obj_names, sel.apply_modifiers, warnings)
+                    .Ok((outputs, info))
+                }
+            }
+            .Stl => {
+                let ascii = ba_commands.jv.flag(params, "ascii", false)? || ba_commands.jv.flag(params, "ascii_format", false)?
+                let data = if ascii {
+                    let sn = solid_name(path)
+                    match ba_commands.assets.stl.write_ascii(model, sn) {
+                        .Ok(b) => b,
+                        .Err(msg) => return .Err(export_failed("stl write: ${msg}")),
+                    }
+                } else {
+                    match ba_commands.assets.stl.write(model) {
+                        .Ok(b) => b,
+                        .Err(msg) => return .Err(export_failed("stl write: ${msg}")),
+                    }
+                }
+                bytes = data.len()
+                outputs.push(ba_commands.assets.files.Output.bytes(path, data))
+                let info = export_plain_json("stl", path, bytes, obj_names, sel.apply_modifiers, warnings)
+                .Ok((outputs, info))
+            }
+            .Ply => {
+                let ascii = ba_commands.jv.flag(params, "ascii", false)? || ba_commands.jv.flag(params, "ascii_format", false)?
+                let data = match ba_commands.assets.ply.write(model, ascii) {
+                    .Ok(b) => b,
+                    .Err(msg) => return .Err(export_failed("ply write: ${msg}")),
+                }
+                bytes = data.len()
+                outputs.push(ba_commands.assets.files.Output.bytes(path, data))
+                let info = export_plain_json("ply", path, bytes, obj_names, sel.apply_modifiers, warnings)
+                .Ok((outputs, info))
+            }
+            .Usd => {
+                let data = match ba_commands.assets.usd.write(model) {
+                    .Ok(b) => b,
+                    .Err(msg) => return .Err(export_failed("usd write: ${msg}")),
+                }
+                bytes = data.len()
+                outputs.push(ba_commands.assets.files.Output.bytes(path, data))
+                let info = export_plain_json("usd", path, bytes, obj_names, sel.apply_modifiers, warnings)
+                .Ok((outputs, info))
+            }
+            .Fbx => {
+                if animate {
+                    let moving = ba_commands.assets.scene.collect_motions(mut e, mut model, span)?
+                    if !moving && (animations_opt is .Some(true) || ranged) {
+                        warnings.push("no object moves between frames ${span.0} and ${span.1}: no animation was written")
+                    }
+                }
+                let fps = export_scene_fps(e)
+                let data = ba_commands.svc.media.AssetCodecSvc.fbx_write(model, path, fps)?
+                bytes = data.len()
+                outputs.push(ba_commands.assets.files.Output.bytes(path, data))
+                let info = export_plain_json("fbx", path, bytes, obj_names, sel.apply_modifiers, warnings)
+                .Ok((outputs, info))
+            }
+            .Bvh => {
+                let obj_name = ba_commands.jv.text_req(params, "object", "Name of the armature object to export.")?
+                let opts = ba_commands.assets.bvh.BvhExportOptions.default_options()
+                let text = ba_commands.assets.bvh.export_bvh_str(e, obj_name, opts)?
+                let data = str_to_bytes(text)
+                bytes = data.len()
+                outputs.push(ba_commands.assets.files.Output.bytes(path, data))
+                let info = ba_commands.jv.obj()
+                ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("bvh"))
+                ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
+                ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(bytes))
+                .Ok((outputs, info))
+            }
+            _ => .Err(export_invalid("Unsupported asset format", "Export to .glb, .gltf, .fbx, .obj, .stl, .ply or .usd."))
+        }
+    }
 }
 
-priv fn export_bvh(
-    e: ba_commands.dom.NativeEngine,
-    path: str,
+priv fn export_run(
+    mut ctx: ba_commands.state.CommandContext,
     params: std.json.Value,
-) -> Result<(Vec<ba_commands.assets.files.Output>, std.json.Value), ba_protocol.CommandError> {
-    let obj_name = ba_commands.jv.text_req(params, "object", "Name of the armature object to export.")?
-    let opts = ba_commands.assets.bvh.BvhExportOptions.default_options()
-    let text = ba_commands.assets.bvh.export_bvh_str(e, obj_name, opts)?
-    let bytes = str_to_bytes(text)
-    let blen = bytes.len()
-    let outputs = Vec.new<ba_commands.assets.files.Output>()
-    outputs.push(ba_commands.assets.files.Output.bytes(path, bytes))
-    let info = ba_commands.jv.obj()
-    ba_commands.jv.set(mut info, "format", move ba_commands.jv.str_v("bvh"))
-    ba_commands.jv.set(mut info, "path", move ba_commands.jv.str_v(path))
-    ba_commands.jv.set(mut info, "bytes", move ba_commands.jv.u64_v(blen))
-    .Ok((outputs, info))
+    qa: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.ImagingSvc, ba_commands.svc.media.AssetCodecSvc } {
+    let raw_path = ba_commands.jv.text_req(
+        params,
+        "path",
+        "Pass the absolute file path, e.g. {\"path\": \"/tmp/hero.glb\"}.",
+    )?
+    let files: ba_commands.assets.files.FileAccess = ba_commands.assets.files.FileAccess.direct()
+    let blend_file = ctx.engine.file_path_val.clone()
+    let expanded = ba_commands.path.expand_path(raw_path, blend_file)?
+    if !qa {
+        export_dangling(files, expanded)?
+    }
+    let path = files.destination(expanded)?
+    if qa && Format.from_path(path.clone()) != .Some(.Glb) {
+        return .Err(export_invalid("export.glb needs a .glb destination", "Pass path ending in .glb."))
+    }
+    let fmt = resolve_format(params, path.clone())?
+    if qa {
+        let sel = selection_from_params(params)?
+        if sel.objects.len() > 0u64 && sel.selected_only {
+            return .Err(export_invalid(
+                "Pass either objects or selected_only, not both",
+                "objects exports exactly the listed objects; selected_only exports the current selection.",
+            ))
+        }
+        let y_up = ba_commands.jv.flag(params, "y_up", true)?
+        let model = ba_commands.assets.scene.collect(ctx.engine, sel)?
+        let qa_report = glb_qa_stats(model, y_up)
+        let tri_count = ba_commands.jv.u64_at(qa_report, "triangles").unwrap_or(0u64)
+        if tri_count == 0u64 {
+            return .Err(export_failed("GLB export: no triangles in exported scene"))
+        }
+        let (outputs, info) = export_to_outputs(mut ctx.engine, files, path.clone(), Format.Glb, params)?
+        let bytes = ba_commands.jv.u64_at(info, "bytes").unwrap_or(0u64)
+        ba_commands.jv.set(mut qa_report, "path", move ba_commands.jv.str_v(path))
+        ba_commands.jv.set(mut qa_report, "bytes", move ba_commands.jv.u64_v(bytes))
+        ctx.publish_outputs(outputs)?
+        return .Ok(qa_report)
+    }
+    let (outputs, info) = export_to_outputs(mut ctx.engine, files, path, fmt, params)?
+    ctx.publish_outputs(outputs)?
+    .Ok(info)
+}
+
+pub fn handle_export_glb(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    export_run(mut ctx, params, true)
 }
 
 pub fn handle_asset_export(
@@ -891,15 +1081,5 @@ pub fn handle_asset_export(
     params: std.json.Value,
 ) -> Result<std.json.Value, ba_protocol.CommandError>
     needs { ba_commands.svc.host.CmdEnv } {
-    let raw_path = ba_commands.jv.text_req(
-        params,
-        "path",
-        "The target path; its extension sets the format (e.g. /tmp/scene.glb).",
-    )?
-    let blend_file = ctx.engine.file_path_val.clone()
-    let expanded = ba_commands.path.expand_path(raw_path, blend_file)?
-    let fmt = resolve_format(params, expanded)?
-    let (outputs, info) = export_to_outputs(mut ctx.engine, expanded, fmt, params)?
-    ctx.publish_outputs(outputs)?
-    .Ok(info)
+    export_run(mut ctx, params, false)
 }

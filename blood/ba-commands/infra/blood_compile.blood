@@ -466,14 +466,10 @@ priv fn run_process(program: str, args: Vec<str>, cwd: str, timeout_ns: u64) -> 
         timeout_ns: timeout_ns,
         raw_win_args: .None,
     }
-    let r_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    match r_opt {
-        .Some(out) => .Ok(out),
-        .None => .Ok(std.sys.Output {
-            status: std.sys.Exit.Unknown,
-            stdout: "",
-            stderr: "",
-        }),
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match run_res {
+        .Ok(out) => .Ok(out),
+        .Err(e) => .Err(e),
     }
 }
 

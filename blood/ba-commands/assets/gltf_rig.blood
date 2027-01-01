@@ -539,16 +539,42 @@ priv fn read_vec3_accessor(json: std.json.Value, bin: [u8], acc_idx: u64) -> Opt
 
 priv fn load_shape_keys_by_index(e: ba_commands.dom.NativeEngine, mesh_idx: u64) -> Option<(Vec<[f32; 3]>, Vec<(str, Vec<[f32; 3]>, f32)>)> {
     let mesh = e.doc.meshes[mesh_idx]
-    if mesh.shape_keys.len() < 2u64 {
+    if mesh.shape_keys.len() == 0u64 {
         return .None
     }
-    let basis_pts: Vec<[f32; 3]> = mesh.shape_keys[0].positions.clone()
-    let blocks: Vec<(str, Vec<[f32; 3]>, f32)> = Vec.with_capacity<(str, Vec<[f32; 3]>, f32)>(mesh.shape_keys.len() - 1u64)
-    let i: u64 = 1u64
+    let first_is_basis = false
+    let basis_idx: u64 = 0u64
+    if mesh.shape_keys[0u64].name == "Basis" {
+        first_is_basis = true
+    } else {
+        let bi: u64 = 0u64
+        while bi < mesh.shape_keys.len() {
+            if mesh.shape_keys[bi].name == "Basis" {
+                basis_idx = bi
+                first_is_basis = true
+                break
+            }
+            bi = bi + 1u64
+        }
+    }
+    let basis_pts: Vec<[f32; 3]> = if first_is_basis {
+        mesh.shape_keys[basis_idx].positions.clone()
+    } else {
+        mesh.geom.positions.clone()
+    }
+    let blocks: Vec<(str, Vec<[f32; 3]>, f32)> = Vec.new<(str, Vec<[f32; 3]>, f32)>()
+    let i: u64 = 0u64
     while i < mesh.shape_keys.len() {
-        let sk = mesh.shape_keys[i]
-        blocks.push((sk.name.clone(), sk.positions.clone(), sk.value))
+        if !(first_is_basis && i == basis_idx) {
+            let sk = mesh.shape_keys[i]
+            if sk.positions.len() == basis_pts.len() {
+                blocks.push((sk.name.clone(), sk.positions.clone(), sk.value))
+            }
+        }
         i = i + 1u64
+    }
+    if blocks.len() == 0u64 {
+        return .None
     }
     .Some((basis_pts, blocks))
 }
@@ -767,6 +793,23 @@ priv fn MeshVertexLookup.map(l: MeshVertexLookup, prim_positions: [[f32; 3]]) ->
     out
 }
 
+priv fn rig_node_children(node: std.json.Value) -> Result<Vec<u64>, ba_protocol.CommandError> {
+    match ba_commands.jv.opt_i32_list(node, "children")? {
+        .Some(xs) => {
+            let out = Vec.with_capacity<u64>(xs.len())
+            for i in 0..xs.len() {
+                let v = xs[i]
+                if v < 0 {
+                    return .Err(ba_commands.jv.err_val("node has a negative child index"))
+                }
+                out.push(v.to_u64())
+            }
+            .Ok(out)
+        },
+        .None => .Ok(Vec.new<u64>()),
+    }
+}
+
 pub fn attach(e: ba_commands.dom.NativeEngine, mut root: std.json.Value, mut bin: Vec<u8>, y_up: bool) -> Result<RigExports, ba_protocol.CommandError> {
     let out = RigExports.new()
     let to_gltf = basis(y_up)
@@ -795,6 +838,92 @@ pub fn attach(e: ba_commands.dom.NativeEngine, mut root: std.json.Value, mut bin
         }
     }
     let exported_skins_by_arm: std.BTreeMap<u64, (u64, Vec<(u64, u64, str, Option<u64>)>)> = std.BTreeMap.new<u64, (u64, Vec<(u64, u64, str, Option<u64>)>)>()
+    // Reuse skins already written from the model so the export carries one skin per armature.
+    match ba_commands.jv.get(root, "skins") {
+        .Some(skins_val) => {
+            let skins_list = ba_commands.jv.items(skins_val)
+            let ski: u64 = 0u64
+            while ski < skins_list.len() {
+                let sobj = skins_list[ski].clone()
+                let sname = ba_commands.jv.str_at(sobj, "name").unwrap_or("")
+                let joints_opt = ba_commands.jv.opt_i32_list(sobj, "joints")?
+                match joints_opt {
+                    .Some(jlist) => {
+                        let arm_old_opt: Option<u64> = .None
+                        let oi0: u64 = 0u64
+                        while oi0 < e.doc.objects.len() {
+                            let oo = e.doc.objects[oi0]
+                            if oo.obj_type == "ARMATURE" && oo.name == sname {
+                                arm_old_opt = .Some(oo.id)
+                                break
+                            }
+                            oi0 = oi0 + 1u64
+                        }
+                        match arm_old_opt {
+                            .Some(arm_old) => {
+                                let joint_nodes_local = Vec.with_capacity<u64>(jlist.len())
+                                let ji0: u64 = 0u64
+                                while ji0 < jlist.len() {
+                                    if jlist[ji0] < 0 {
+                                        joint_nodes_local.push(u64.MAX)
+                                    } else {
+                                        joint_nodes_local.push(jlist[ji0].to_u64())
+                                    }
+                                    ji0 = ji0 + 1u64
+                                }
+                                let jinfo: Vec<(u64, u64, str, Option<u64>)> = Vec.with_capacity<(u64, u64, str, Option<u64>)>(jlist.len())
+                                let ja: u64 = 0u64
+                                while ja < jlist.len() {
+                                    let node_i = jlist[ja]
+                                    if node_i >= 0 && node_i.to_u64() < nodes_vec.len() {
+                                        let nidx_j = node_i.to_u64()
+                                        let name_j = ba_commands.jv.str_at(nodes_vec[nidx_j], "name").unwrap_or("")
+                                        let parent_slot: Option<u64> = .None
+                                        let pc: u64 = 0u64
+                                        while pc < nodes_vec.len() {
+                                            let kids = rig_node_children(nodes_vec[pc].clone())?
+                                            let has_child = false
+                                            let kk: u64 = 0u64
+                                            while kk < kids.len() {
+                                                if kids[kk] == nidx_j {
+                                                    has_child = true
+                                                    break
+                                                }
+                                                kk = kk + 1u64
+                                            }
+                                            if has_child {
+                                                let ps: u64 = 0u64
+                                                while ps < joint_nodes_local.len() {
+                                                    if joint_nodes_local[ps] == pc {
+                                                        parent_slot = .Some(ps)
+                                                        break
+                                                    }
+                                                    ps = ps + 1u64
+                                                }
+                                                if parent_slot is .Some(_) {
+                                                    break
+                                                }
+                                            }
+                                            pc = pc + 1u64
+                                        }
+                                        jinfo.push((ja, nidx_j, name_j, parent_slot))
+                                    } else {
+                                        jinfo.push((ja, 0u64, "", .None))
+                                    }
+                                    ja = ja + 1u64
+                                }
+                                exported_skins_by_arm.insert(arm_old, (ski, jinfo))
+                            },
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+                ski = ski + 1u64
+            }
+        },
+        .None => {}
+    }
     let variant_names: Vec<str> = Vec.new<str>()
     let nodes_changed = false
     let meshes_changed = false

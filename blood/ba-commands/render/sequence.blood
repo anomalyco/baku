@@ -764,20 +764,26 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     let is_preview: bool = engine_name == "BLENDER_WORKBENCH"
     let farm_choice: (bool, Option<str>) = ba_commands.render.farm.should_use_farm(ctx, params, engine_name, is_preview, frames.len())
     let explicit_farm: bool = ba_commands.jv.flag(params, "farm", false)?
+    let cloud_only: bool = ba_commands.jv.flag(params, "cloud_only", false)? || ba_commands.jv.bool_or(params, "_cloud_only", false)
     let worker_opt: Option<str> = ba_commands.jv.text_opt(params, "worker")?
+    let home_worker: bool = match worker_opt.clone() {
+        .Some(w) => ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
     let explicit_remote: bool = match worker_opt {
         .Some(w) => !ba_commands.farm_abi.is_home(w),
         .None => false,
     }
-    if farm_choice.0 || explicit_farm || explicit_remote {
+    if !home_worker && (farm_choice.0 || explicit_farm || explicit_remote || cloud_only) {
         let asset_root: Option<str> = ba_commands.jv.text_opt(params, "asset_root")?
         let no_wait: bool = ba_commands.jv.flag(params, "no_wait", false)?
+        let explicit = explicit_farm || explicit_remote || cloud_only
         let farm_dev: ba_farm.Device = ba_commands.farm_abi.device_from_backend(local_device_for_preflight(ctx.engine, requested_device, engine_name)) ?? ba_farm.Device.Cpu
         let spec: ba_farm.RunSpec = build_run_spec(ctx, params, farm_dev, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), chunk_samples, frames.view_of(), chunk_size.to_u32())?
-        match ba_commands.render.farm.run_farm_sequence(mut ctx, spec, out_dir, fmt, asset_root, no_wait)? {
+        match ba_commands.render.farm.run_farm_sequence(mut ctx, spec, out_dir, fmt, asset_root, no_wait, explicit)? {
             .Some(v) => return .Ok(v),
             .None => {
-                if explicit_farm || explicit_remote {
+                if explicit {
                     return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
                 }
             },
