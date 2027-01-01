@@ -771,6 +771,16 @@ pub fn attach(
         }
     }
 
+    attach_loose_armatures(
+        engine,
+        json,
+        bin,
+        y_up,
+        &world_matrices,
+        &exported_skins_by_arm,
+        &mut out,
+    )?;
+
     if !variant_names.is_empty() {
         let variants_json: Vec<Value> = variant_names.iter().map(|n| json!({"name": n})).collect();
         if !json["extensions"].is_object() {
@@ -846,6 +856,146 @@ pub fn sample_morph_weights_at(
         }
     }
     out
+}
+
+/// Export armatures that no mesh is bound to, so a clip library of joints
+/// and actions can round-trip.
+fn attach_loose_armatures(
+    engine: &NativeEngine,
+    json: &mut Value,
+    bin: &mut Vec<u8>,
+    y_up: bool,
+    world_matrices: &HashMap<String, DMat4>,
+    exported: &HashMap<u64, (usize, Vec<(usize, usize, String, Option<usize>)>)>,
+    out: &mut RigExports,
+) -> Result<(), CommandError> {
+    let to_gltf = basis(y_up);
+    for arm_obj in engine.items(Kind::Object) {
+        let Ok(value) = engine.value(arm_obj) else {
+            continue;
+        };
+        if value.int("type") != 25 || exported.contains_key(&arm_obj.old()) {
+            continue;
+        }
+        let Ok(Some(arm_data)) = engine.ptr(arm_obj, "data") else {
+            continue;
+        };
+        let Ok(bones) = engine.bones(arm_data) else {
+            continue;
+        };
+        if bones.is_empty() {
+            continue;
+        }
+        let mut bone_handles = Vec::new();
+        let mut bone_meta = Vec::new();
+        for bone in bones {
+            if let Ok((head, tail, _, _, _, parent)) = engine.edit_bone_info(bone) {
+                let name = engine
+                    .value(bone)
+                    .map(|v| v.string("name").to_owned())
+                    .unwrap_or_else(|_| "Bone".into());
+                bone_handles.push(bone);
+                bone_meta.push((bone, name, head, tail, parent));
+            }
+        }
+        if bone_meta.is_empty() {
+            continue;
+        }
+        let index_of = |h: Handle| bone_handles.iter().position(|&x| x.old() == h.old());
+        let arm_world = object_world_matrix(engine, arm_obj, world_matrices);
+        let arm_world_gltf = to_gltf * arm_world;
+        let mut world_mats_gltf = Vec::with_capacity(bone_meta.len());
+        let mut parent_indices = Vec::with_capacity(bone_meta.len());
+        for (_, _, head, tail, parent) in &bone_meta {
+            let rest_arm = bone_rest_matrix_armature_space(*head, *tail);
+            world_mats_gltf.push(arm_world_gltf * rest_arm);
+            parent_indices.push(parent.and_then(index_of));
+        }
+        let mut joint_node_indices = Vec::with_capacity(bone_meta.len());
+        let mut rest_locals = Vec::with_capacity(bone_meta.len());
+        for (ji, (_, bname, _, _, _)) in bone_meta.iter().enumerate() {
+            let parent_world = parent_indices[ji].map_or(DMat4::IDENTITY, |pi| world_mats_gltf[pi]);
+            let local = parent_world.inverse() * world_mats_gltf[ji];
+            rest_locals.push(local);
+            let (t, r, s) = decompose_trs(local);
+            let mut jnode = json!({"name": bname});
+            if t.iter().any(|&v| v.abs() > 1e-7) {
+                jnode["translation"] = json!(t);
+            }
+            if (r[0].abs() > 1e-7)
+                || (r[1].abs() > 1e-7)
+                || (r[2].abs() > 1e-7)
+                || (r[3] - 1.0).abs() > 1e-7
+            {
+                jnode["rotation"] = json!(r);
+            }
+            if s.iter().any(|&v| (v - 1.0).abs() > 1e-7) {
+                jnode["scale"] = json!(s);
+            }
+            joint_node_indices.push(push_array(json, "nodes", jnode));
+        }
+        let mut root_joints = Vec::new();
+        for (ji, &p_opt) in parent_indices.iter().enumerate() {
+            let child_g = joint_node_indices[ji];
+            if let Some(pi) = p_opt {
+                let parent_g = joint_node_indices[pi];
+                if !json["nodes"][parent_g]["children"].is_array() {
+                    json["nodes"][parent_g]["children"] = json!([]);
+                }
+                json["nodes"][parent_g]["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(child_g));
+            } else {
+                root_joints.push(child_g);
+                if !json["scenes"][0]["nodes"].is_array() {
+                    json["scenes"][0]["nodes"] = json!([]);
+                }
+                json["scenes"][0]["nodes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(child_g));
+            }
+        }
+        let mut ibm_floats = Vec::with_capacity(bone_meta.len() * 16);
+        for wm in &world_mats_gltf {
+            let inv = wm.inverse();
+            for v in inv.to_cols_array() {
+                ibm_floats.push(v as f32);
+            }
+        }
+        let ibm_acc = append_accessor_f32(json, bin, &ibm_floats, "MAT4", 16, false, None);
+        let arm_name = value.id_name().to_owned();
+        let mut skin_obj = json!({
+            "name": arm_name,
+            "joints": joint_node_indices,
+            "inverseBindMatrices": ibm_acc,
+        });
+        if let Some(&first_root) = root_joints.first() {
+            skin_obj["skeleton"] = json!(first_root);
+        }
+        push_array(json, "skins", skin_obj);
+        let joint_info: Vec<(usize, usize, String, Option<usize>)> = bone_meta
+            .iter()
+            .enumerate()
+            .map(|(ji, (_, bname, _, _, _))| {
+                (
+                    ji,
+                    joint_node_indices[ji],
+                    bname.clone(),
+                    parent_indices[ji],
+                )
+            })
+            .collect();
+        out.skins.push(ExportedSkin {
+            armature_obj: arm_obj,
+            armature_name: arm_name,
+            joints: joint_info,
+            rest_local: rest_locals,
+        });
+        out.modified = true;
+    }
+    Ok(())
 }
 
 fn eval_keyframes_linear(keys: &[ba_blend::rig::Keyframe], frame: f32) -> Option<f32> {

@@ -813,6 +813,13 @@ pub fn collect_motions(
             .iter()
             .enumerate()
             .map(|(i, l)| (Target::Light(i), &l.name)),
+    )
+    .chain(
+        model
+            .empties
+            .iter()
+            .enumerate()
+            .map(|(i, empty)| (Target::Empty(i), &empty.name)),
     );
     let mut motions = Vec::new();
     for (target, name) in targets {
@@ -2184,6 +2191,14 @@ pub fn build(
             light_objects.push(object);
             lights.push(name_of(engine, data)?);
         }
+        let mut empty_objects = Vec::new();
+        for empty in &model.empties {
+            let name = id_name(engine, &empty.name, "Empty");
+            let object = engine.create_object(&name, None)?;
+            place(engine, object, &empty.transform, &mut built.warnings)?;
+            objects.push(object);
+            empty_objects.push(object);
+        }
         let before: HashSet<Handle> = engine.items(Kind::Action).into_iter().collect();
         // Each animation is an action of its own per object it moves. The
         // first stays bound; the rest are kept for the user to assign.
@@ -2193,6 +2208,7 @@ pub fn build(
                 Target::Mesh(index) => mesh_objects.get(index),
                 Target::Camera(index) => camera_objects.get(index),
                 Target::Light(index) => light_objects.get(index),
+                Target::Empty(index) => empty_objects.get(index),
             };
             let Some(&object) = object else { continue };
             let name = name_of(engine, object)?;

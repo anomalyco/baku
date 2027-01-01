@@ -3840,7 +3840,100 @@ fn stage_glb(
     let staged = stage_beside(destination)?;
     let report = ba_core::glb::export_with(&scene, &staged, true, notes, entities, options)
         .map_err(error)?;
+    append_empty_nodes(engine, wanted, &staged, params.y_up, &mut written)?;
     Ok((staged, report, written))
+}
+
+/// Write empty objects as transform nodes so a skeleton or clip library can
+/// round-trip after `asset.import`.
+fn append_empty_nodes(
+    engine: &NativeEngine,
+    wanted: Option<&HashSet<String>>,
+    staged: &Path,
+    y_up: bool,
+    written: &mut Vec<String>,
+) -> Result<(), CommandError> {
+    let mut empties = Vec::new();
+    for object in engine.items(Kind::Object) {
+        let value = engine
+            .value(object)
+            .map_err(|e| failed(format!("glTF export failed: {}", e.message)))?;
+        if value.int("type") != 0 {
+            continue;
+        }
+        let name = value.id_name().to_owned();
+        if name.is_empty() || wanted.is_some_and(|wanted| !wanted.contains(&name)) {
+            continue;
+        }
+        empties.push(name);
+    }
+    if empties.is_empty() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(staged)
+        .map_err(|e| failed(format!("Could not read back the exported glTF: {e}")))?;
+    let mut container = gltf::container(&bytes)
+        .map_err(|e| failed(format!("Could not read back the exported glTF: {e}")))?;
+    let bin = container.bin.take().unwrap_or_default();
+    let world = animation::transforms(engine)?;
+    if !container.json["nodes"].is_array() {
+        container.json["nodes"] = json!([]);
+    }
+    if !container.json["scenes"].is_array()
+        || container.json["scenes"]
+            .as_array()
+            .is_some_and(|s| s.is_empty())
+    {
+        container.json["scenes"] = json!([{}]);
+        container.json["scene"] = json!(0);
+    }
+    if !container.json["scenes"][0]["nodes"].is_array() {
+        container.json["scenes"][0]["nodes"] = json!([]);
+    }
+    let to_gltf = if y_up {
+        super::model::z_up_to_y_up()
+    } else {
+        glam::Mat4::IDENTITY
+    };
+    let from_gltf = if y_up {
+        super::model::y_up_to_z_up()
+    } else {
+        glam::Mat4::IDENTITY
+    };
+    for name in empties {
+        let affine = world
+            .get(&name)
+            .copied()
+            .unwrap_or([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]);
+        let blender = super::model::matrix(&affine);
+        let converted = to_gltf * blender * from_gltf;
+        let (scale, rotation, translation) = converted.to_scale_rotation_translation();
+        let mut node = json!({ "name": name });
+        if translation.abs().max_element() > 1e-7 {
+            node["translation"] = json!(translation.to_array());
+        }
+        if rotation != glam::Quat::IDENTITY {
+            node["rotation"] = json!(rotation.to_array());
+        }
+        if (scale - glam::Vec3::ONE).abs().max_element() > 1e-7 {
+            node["scale"] = json!(scale.to_array());
+        }
+        let index = container.json["nodes"].as_array().map_or(0, Vec::len);
+        container.json["nodes"]
+            .as_array_mut()
+            .expect("nodes array")
+            .push(node);
+        container.json["scenes"][0]["nodes"]
+            .as_array_mut()
+            .expect("scene nodes")
+            .push(json!(index));
+        written.push(name);
+    }
+    let packed = gltf::pack(&container.json, &bin)
+        .map_err(|e| failed(format!("Could not write empty nodes: {e}")))?;
+    std::fs::write(staged, packed)
+        .map_err(|e| failed(format!("Could not write empty nodes: {e}")))?;
+    Ok(())
 }
 
 fn violations(receipt: &Value, budget: &Map<String, Value>) -> Vec<Value> {

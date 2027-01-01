@@ -234,6 +234,7 @@ fn write_motions(
                 }
                 Target::Camera(_) => y_up(matrix(transform)) * camera_axes(),
                 Target::Light(_) => y_up(matrix(transform)) * light_axes(),
+                Target::Empty(_) => y_up(matrix(transform)),
             };
             let mut poses = Vec::with_capacity(motion.transforms.len());
             let mut previous: Option<Vec3> = None;
@@ -918,7 +919,7 @@ fn read_motions(
                     .ok_or("an animated FBX scene lost a node")?;
                 transforms.push(affine(match target {
                     Target::Mesh(_) => &node.geometry_to_world,
-                    Target::Camera(_) | Target::Light(_) => &node.node_to_world,
+                    Target::Camera(_) | Target::Light(_) | Target::Empty(_) => &node.node_to_world,
                 }));
             }
             for (&(node_idx, _, _), transforms) in resolved_bones.iter().zip(&mut bone_series) {

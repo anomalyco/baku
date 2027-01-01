@@ -3,7 +3,7 @@
 use super::{
     ktx2,
     model::{
-        BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model, MorphMotion,
+        BoneMotion, Camera, Empty, Joint, Light, LightKind, Material, Mesh, Model, MorphMotion,
         MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform, rows, y_up_to_z_up,
     },
 };
@@ -292,6 +292,22 @@ pub fn read_at(
     // rule out; whatever they still find wrong is an error like any other.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(bytes, load, fps)))
         .unwrap_or_else(|_| Err("the glTF file is malformed".into()))
+}
+
+/// True when this node or a descendant carries a mesh, camera or light.
+fn carries_drawable(node: gltf::Node<'_>) -> bool {
+    let mut stack = vec![node];
+    let mut seen = BTreeSet::new();
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node.index()) {
+            continue;
+        }
+        if node.mesh().is_some() || node.camera().is_some() || node.light().is_some() {
+            return true;
+        }
+        stack.extend(node.children());
+    }
+    false
 }
 
 fn decode(
@@ -727,6 +743,14 @@ fn decode(
         }
     };
     let roots: Vec<usize> = stack.iter().map(|(node, _)| node.index()).collect();
+    // Joints of every skin, including a skin no mesh uses, become bones rather
+    // than empties.
+    let mut joint_nodes = BTreeSet::new();
+    for skin in document.skins() {
+        for joint in skin.joints() {
+            joint_nodes.insert(joint.index());
+        }
+    }
     // Every node's parent and world transform at rest, for the skins.
     let node_count = document.nodes().count();
     let mut parents: Vec<Option<usize>> = vec![None; node_count];
@@ -821,7 +845,23 @@ fn decode(
                 range: light.range(),
             });
         }
-        let Some(source) = node.mesh() else { continue };
+        let Some(source) = node.mesh() else {
+            if node.camera().is_none()
+                && node.light().is_none()
+                && !joint_nodes.contains(&node.index())
+                && !node.children().any(carries_drawable)
+            {
+                // A node that only groups meshes, cameras or lights stays a
+                // transform in the flattened world. A skeleton or helper with
+                // no drawable descendants is kept as an empty.
+                placed.push((node.index(), Target::Empty(model.empties.len())));
+                model.empties.push(Empty {
+                    name: named(None, "Empty"),
+                    transform: rows(up * world * up.transpose()),
+                });
+            }
+            continue;
+        };
         let weighted = source.primitives().all(|primitive| {
             primitive.get(&gltf::Semantic::Joints(0)).is_some()
                 && primitive.get(&gltf::Semantic::Weights(0)).is_some()
@@ -1305,6 +1345,21 @@ fn decode(
             model.meshes.push(mesh);
         }
     }
+    for skin in document.skins() {
+        if skins_read
+            .iter()
+            .any(|(index, _, _)| *index == skin.index())
+        {
+            continue;
+        }
+        let (read, bound) = read_skin(&skin, &buffers, &rest, &parents)?;
+        let model_skin_idx = model.skins.len();
+        for (j_idx, joint) in skin.joints().enumerate() {
+            skin_joints.push((joint.index(), model_skin_idx, j_idx));
+        }
+        model.skins.push(read);
+        skins_read.push((skin.index(), model_skin_idx, bound));
+    }
     for animation in document.animations() {
         if !(fps.is_finite() && fps > 0.) {
             return Err("the frame rate to bake the animation at is not positive".into());
@@ -1332,8 +1387,13 @@ fn decode(
             model.warnings.push(format!("{count} {what}"));
         }
     }
-    if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
-        return Err("the glTF scene has no mesh, camera or light".into());
+    if model.meshes.is_empty()
+        && model.cameras.is_empty()
+        && model.lights.is_empty()
+        && model.empties.is_empty()
+        && model.skins.is_empty()
+    {
+        return Err("the glTF scene has no mesh, camera, light, empty or armature".into());
     }
     // COLOR_0 multiplies the base colour. A material that is also on a mesh without colours
     // is left alone: it would turn black there.
@@ -2070,7 +2130,7 @@ fn bake(
                     return Err(format!("{label}: node {node} has a non-finite transform"));
                 }
                 let transform = match target {
-                    Target::Mesh(_) => up * world * up.transpose(),
+                    Target::Mesh(_) | Target::Empty(_) => up * world * up.transpose(),
                     Target::Camera(_) | Target::Light(_) => up * world,
                 };
                 if let Some(motion) = motion.next() {
