@@ -11,7 +11,7 @@ use ba_core::dom::{
 use ba_fluid_gpu::FluidError;
 use ba_scene_graph::Snapshot;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// Whether an overlay materialization failure is an invalid cached/requested state or an
@@ -356,15 +356,126 @@ pub(crate) fn remove_object_and_orphan_mesh(engine: &mut NativeEngine, name: &st
     };
     let data = engine.ptr(object, "data").map_err(shim_err)?;
     engine.remove_object_unlinking(object).map_err(shim_err)?;
-    if let Some(mesh) = data
-        && engine.kind(mesh).map_err(shim_err)? == Kind::Mesh
-    {
-        let users = engine.value(mesh).map_err(shim_err)?.int("id.us");
-        if users == 0 {
-            engine.remove(mesh).map_err(shim_err)?;
+    if let Some(mesh) = data {
+        let kind = engine.kind(mesh).map_err(shim_err)?;
+        if matches!(kind, Kind::Mesh | Kind::PointCloud) {
+            let users = engine.value(mesh).map_err(shim_err)?.int("id.us");
+            if users == 0 {
+                engine.remove(mesh).map_err(shim_err)?;
+            }
+            if kind == Kind::PointCloud {
+                cleanup_unused_ballistic_sphere_protos(engine);
+            }
         }
     }
     Ok(())
+}
+
+fn ensure_ballistic_sphere_proto(engine: &mut NativeEngine) -> ba_core::dom::Result<String> {
+    use ba_fluid_gpu::mesher::{
+        BALLISTIC_SPHERE_PROTO_MESH, BALLISTIC_SPHERE_PROTO_PROP,
+        smooth_ballistic_sphere_template,
+    };
+    for suffix in 0u32.. {
+        let candidate = if suffix == 0 {
+            BALLISTIC_SPHERE_PROTO_MESH.to_owned()
+        } else {
+            format!("{BALLISTIC_SPHERE_PROTO_MESH}.{suffix:03}")
+        };
+        if engine.find(Kind::Object, &candidate).is_ok() {
+            continue;
+        }
+        if let Ok(existing) = engine.find(Kind::Mesh, &candidate) {
+            let owned = engine
+                .idprop_get(existing, BALLISTIC_SPHERE_PROTO_PROP)
+                .ok()
+                .and_then(|v| v.as_i64())
+                == Some(1);
+            let local = engine
+                .value(existing)
+                .is_ok_and(|v| v.ptr("id.lib") == 0);
+            if owned && local {
+                return Ok(candidate);
+            }
+            continue;
+        }
+        let tpl = smooth_ballistic_sphere_template();
+        let face_count = tpl.indices.len() / 3;
+        let geom = ba_core::dom::mesh::MeshGeometry {
+            positions: tpl.positions.clone(),
+            edges: tpl.edges.clone(),
+            face_offsets: (0..=face_count).map(|i| (i * 3) as i32).collect(),
+            corner_verts: tpl.indices.iter().map(|&i| i as i32).collect(),
+            uvs: Vec::new(),
+            material_indices: vec![0; face_count],
+            sharp_face: vec![false; face_count],
+            sharp_edge: vec![false; tpl.edges.len()],
+        };
+        let mesh = engine.create(Kind::Mesh, &candidate)?;
+        let init = (|| -> ba_core::dom::Result<String> {
+            engine.mesh_replace(mesh, &geom)?;
+            engine.mesh_attribute_set(
+                mesh,
+                "custom_normal",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::FloatVector,
+                MeshAttributeValues::Floats(tpl.positions.as_flattened()),
+            )?;
+            engine.set_json(mesh, "use_fake_user", serde_json::json!(true))?;
+            engine.idprop_set(mesh, BALLISTIC_SPHERE_PROTO_PROP, serde_json::json!(1))?;
+            Ok(engine.value(mesh)?.id_name().to_owned())
+        })();
+        return match init {
+            Ok(name) => Ok(name),
+            Err(error) => {
+                let _ = engine.remove(mesh);
+                Err(error)
+            }
+        };
+    }
+    Err(ShimError::invalid(
+        "could not allocate a unique ballistic sphere prototype mesh name",
+    ))
+}
+
+fn cleanup_unused_ballistic_sphere_protos(engine: &mut NativeEngine) {
+    use ba_fluid_gpu::mesher::BALLISTIC_SPHERE_PROTO_PROP;
+    let mut referenced = BTreeSet::new();
+    for pc in engine.items(Kind::PointCloud) {
+        if let Ok(bytes) = engine.idprop_get_bytes(pc, NativeEngine::INSTANCE_MESH_PROP) {
+            let raw = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
+            if let Ok(name) = std::str::from_utf8(raw)
+                && !name.is_empty()
+            {
+                referenced.insert(name.to_owned());
+            }
+        }
+    }
+    let objects = engine.items(Kind::Object);
+    for mesh in engine.items(Kind::Mesh) {
+        let owned = engine
+            .idprop_get(mesh, BALLISTIC_SPHERE_PROTO_PROP)
+            .ok()
+            .and_then(|v| v.as_i64())
+            == Some(1);
+        if !owned {
+            continue;
+        }
+        let Ok(value) = engine.value(mesh) else {
+            continue;
+        };
+        if value.ptr("id.lib") != 0 || referenced.contains(value.id_name()) {
+            continue;
+        }
+        if objects
+            .iter()
+            .any(|&ob| engine.value(ob).is_ok_and(|v| v.ptr("data") == mesh.old()))
+        {
+            continue;
+        }
+        let _ = engine.set_json(mesh, "use_fake_user", serde_json::json!(false));
+        let _ = engine.remove(mesh);
+    }
 }
 
 fn writer_mesh_geometry(
@@ -390,6 +501,7 @@ type SampledLiquids = (
     ba_blend::writer::Scene,
     Vec<(usize, Vec<[f32; 3]>)>,
     Vec<(usize, &'static str, Vec<[f32; 4]>)>,
+    Vec<film::BallisticCloud>,
 );
 
 /// Classify an error from appending a liquid source at a frame. Corrupt or out-of-range
@@ -460,6 +572,8 @@ fn sample_overlay_liquids(
         rain: Vec::new(),
         velocity: HashMap::new(),
         snow_mist: Vec::new(),
+        split_ballistic: true,
+        ballistic_clouds: Vec::new(),
     };
     for (index, source) in liquids.iter().enumerate() {
         let mut guard = source
@@ -474,9 +588,10 @@ fn sample_overlay_liquids(
         scene,
         normals,
         rain,
+        ballistic_clouds,
         ..
     } = sample;
-    Ok((scene.into_owned(), normals, rain))
+    Ok((scene.into_owned(), normals, rain, ballistic_clouds))
 }
 
 #[cfg(feature = "test-hooks")]
@@ -533,7 +648,8 @@ fn materialize_overlay_to_engine_inner(
         crate::coupling::prepare_coupled_frame(doc, frame)
             .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
     }
-    let (sample, normals, rain) = sample_overlay_liquids(engine, overlay, frame, err_kind)?;
+    let (sample, normals, rain, ballistic_clouds) =
+        sample_overlay_liquids(engine, overlay, frame, err_kind)?;
 
     let mut referenced: HashSet<usize> = HashSet::new();
     for mesh in &sample.meshes {
@@ -543,6 +659,9 @@ fn materialize_overlay_to_engine_inner(
             }
             referenced.insert(material as usize);
         }
+    }
+    for cloud in &ballistic_clouds {
+        referenced.insert(cloud.material as usize);
     }
     let mut material_handles: HashMap<usize, Handle> = HashMap::new();
     let mut material_names: HashMap<usize, String> = HashMap::new();
@@ -774,6 +893,224 @@ fn materialize_overlay_to_engine_inner(
                 .collect::<ba_core::dom::Result<Vec<_>>>()?;
             wanted.push(name.clone());
             mesh_materials.insert(name, slot_names);
+        }
+        for cloud in &ballistic_clouds {
+            if cloud.spheres.is_empty() {
+                continue;
+            }
+            if cloud.spheres.len() > i32::MAX as usize {
+                return Err(ShimError::invalid(format!(
+                    "fluid point cloud '{}' exceeds Blender point limit",
+                    cloud.name
+                )));
+            }
+            const OVERLAY_DROPS_OWNER: &str = "baku_fluid_ballistic_owner";
+            const OVERLAY_DROPS_TAG: &str = "baku_overlay";
+            let existing = eng.find(Kind::Object, &cloud.name).ok();
+            let (object_h, cloud_h) = match existing {
+                Some(object)
+                    if super::object_kind_code(eng, object) == super::BA_OBJ_POINTCLOUD =>
+                {
+                    let owned = eng
+                        .idprop_get(object, OVERLAY_DROPS_OWNER)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .as_deref()
+                        == Some(OVERLAY_DROPS_TAG);
+                    if !owned {
+                        return Err(ShimError::invalid(format!(
+                            "fluid object '{}' already exists and is not owned by the fluid overlay",
+                            cloud.name
+                        )));
+                    }
+                    let data = eng.ptr(object, "data")?.ok_or_else(|| {
+                        ShimError::invalid(format!(
+                            "fluid object '{}' has no point cloud data",
+                            cloud.name
+                        ))
+                    })?;
+                    if eng.kind(data)? != Kind::PointCloud {
+                        return Err(ShimError::invalid(format!(
+                            "fluid object '{}' data is not a point cloud",
+                            cloud.name
+                        )));
+                    }
+                    if eng.value(data)?.int("id.us") > 1 {
+                        return Err(ShimError::invalid(format!(
+                            "fluid object '{}' shares point cloud data with another object",
+                            cloud.name
+                        )));
+                    }
+                    (object, data)
+                }
+                Some(_) => {
+                    return Err(ShimError::invalid(format!(
+                        "fluid object '{}' already exists and is not a point cloud",
+                        cloud.name
+                    )));
+                }
+                None => {
+                    let cloud_h = eng.create(Kind::PointCloud, &cloud.name)?;
+                    let object = match eng.create_object(&cloud.name, Some(cloud_h)) {
+                        Ok(object) => object,
+                        Err(error) => {
+                            let _ = eng.remove(cloud_h);
+                            return Err(error);
+                        }
+                    };
+                    eng.idprop_set(object, OVERLAY_DROPS_OWNER, serde_json::json!(OVERLAY_DROPS_TAG))?;
+                    (object, cloud_h)
+                }
+            };
+            eng.set_json(object_h, "location", serde_json::json!([0.0, 0.0, 0.0]))?;
+            eng.set_json(
+                object_h,
+                "rotation_euler",
+                serde_json::json!([0.0, 0.0, 0.0]),
+            )?;
+            eng.set_json(object_h, "rotation_mode", serde_json::json!("XYZ"))?;
+            eng.set_json(object_h, "scale", serde_json::json!([1.0, 1.0, 1.0]))?;
+            let material = *material_handles
+                .get(&(cloud.material as usize))
+                .ok_or_else(|| ShimError::invalid("missing fluid material handle"))?;
+            eng.clear_materials(cloud_h)?;
+            eng.append_material(cloud_h, material)?;
+
+            let count = cloud.spheres.len();
+            let mut positions = Vec::with_capacity(count);
+            let mut velocities = Vec::with_capacity(count);
+            let mut radii = Vec::with_capacity(count);
+            let mut transforms = Vec::with_capacity(count);
+            for sphere in &cloud.spheres {
+                positions.push(sphere.centre);
+                velocities.push(sphere.velocity);
+                radii.push(sphere.true_radius());
+                let r = sphere.smooth_instance_radius();
+                let [x, y, z] = sphere.centre;
+                transforms.push([r, 0.0, 0.0, x, 0.0, r, 0.0, y, 0.0, 0.0, r, z]);
+            }
+            let zeros = vec![0.0f32; count];
+            let mut columns: BTreeMap<&'static str, &[f32]> = BTreeMap::new();
+            for (name, values) in &cloud.scalars {
+                if values.len() == count {
+                    columns.entry(*name).or_insert(values.as_slice());
+                }
+            }
+            let is_mix_channel = |name: &str| {
+                matches!(
+                    name,
+                    "mix_color_r"
+                        | "mix_color_g"
+                        | "mix_color_b"
+                        | "mix_absorption_r"
+                        | "mix_absorption_g"
+                        | "mix_absorption_b"
+                )
+            };
+            let mut written: BTreeSet<&'static str> = BTreeSet::new();
+            let mut scalar_refs: Vec<(&'static str, &[f32])> = Vec::new();
+            for (name, values) in [
+                ("radius", radii.as_slice()),
+                ("ripple", zeros.as_slice()),
+                ("flow_mix", zeros.as_slice()),
+            ] {
+                if written.insert(name) {
+                    scalar_refs.push((name, values));
+                }
+            }
+            for (&key, &values) in &columns {
+                if is_mix_channel(key) {
+                    continue;
+                }
+                if !cloud.mixed && key.starts_with("mix_") {
+                    continue;
+                }
+                if !cloud.foam && matches!(key, "foam_density" | "foam_edge" | "foam_age") {
+                    continue;
+                }
+                if written.insert(key) {
+                    scalar_refs.push((key, values));
+                }
+            }
+            if cloud.foam {
+                for (source, alias) in [("foam_density", "foam"), ("foam_edge", "edge_foam")] {
+                    if columns.contains_key(alias) || written.contains(alias) {
+                        continue;
+                    }
+                    if let Some(&values) = columns.get(source) {
+                        written.insert(alias);
+                        scalar_refs.push((alias, values));
+                    }
+                }
+            }
+            let proto_mesh = ensure_ballistic_sphere_proto(eng)?;
+            eng.instance_cloud_upload(object_h, &proto_mesh, Some(&proto_mesh), &transforms)?;
+            eng.pointcloud_set_attribute(
+                object_h,
+                "velocity",
+                MeshAttributeType::FloatVector,
+                MeshAttributeValues::Floats(velocities.as_flattened()),
+            )?;
+            for &(name, values) in &scalar_refs {
+                eng.pointcloud_set_attribute(
+                    object_h,
+                    name,
+                    MeshAttributeType::Float,
+                    MeshAttributeValues::Floats(values),
+                )?;
+            }
+            let flat_positions = positions.as_flattened();
+            for name in ["flow_a", "flow_b"] {
+                eng.pointcloud_set_attribute(
+                    object_h,
+                    name,
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(flat_positions),
+                )?;
+            }
+            if cloud.mixed {
+                for (target, channels) in [
+                    ("mix_color", ["mix_color_r", "mix_color_g", "mix_color_b"]),
+                    (
+                        "mix_absorption",
+                        ["mix_absorption_r", "mix_absorption_g", "mix_absorption_b"],
+                    ),
+                ] {
+                    let present = channels
+                        .iter()
+                        .filter(|&&channel| columns.contains_key(channel))
+                        .count();
+                    if present == 0 {
+                        continue;
+                    }
+                    if present != 3 {
+                        return Err(ShimError::invalid(format!(
+                            "incomplete scalar channels for '{target}'"
+                        )));
+                    }
+                    let (red, green, blue) = (
+                        columns[channels[0]],
+                        columns[channels[1]],
+                        columns[channels[2]],
+                    );
+                    let mut rgb = Vec::with_capacity(count * 3);
+                    for index in 0..count {
+                        rgb.extend_from_slice(&[red[index], green[index], blue[index]]);
+                    }
+                    eng.pointcloud_set_attribute(
+                        object_h,
+                        target,
+                        MeshAttributeType::FloatVector,
+                        MeshAttributeValues::Floats(&rgb),
+                    )?;
+                }
+            }
+            let mat_name = material_names
+                .get(&(cloud.material as usize))
+                .cloned()
+                .ok_or_else(|| ShimError::invalid("missing fluid material name"))?;
+            wanted.push(cloud.name.clone());
+            mesh_materials.insert(cloud.name.clone(), vec![mat_name]);
         }
         Ok(())
     });
@@ -1597,8 +1934,8 @@ pub(crate) fn merge_overlay_snapshot(
                 .map_err(|error| (BaStatus::Engine, error.to_string()))?;
         }
         let object_names: HashSet<String> = materialized_objects.into_iter().collect();
-        let mut targets: Vec<(String, ba_scene_graph::Id)> = Vec::new();
-        for entity in scene.entities.values() {
+        let mut targets: Vec<(String, ba_scene_graph::Id, ba_scene_graph::Id)> = Vec::new();
+        for (&entity_id, entity) in &scene.entities {
             if entity.name == ba_scene_graph::NULL {
                 continue;
             }
@@ -1608,33 +1945,55 @@ pub(crate) fn merge_overlay_snapshot(
                 .ok_or_else(|| (BaStatus::Engine, "missing entity name slab".to_owned()))?;
             let name = decode_string_slab(bytes)?;
             if object_names.contains(&name) {
-                targets.push((name, entity.geometry));
+                targets.push((name, entity_id, entity.geometry));
             }
         }
-        for (name, geometry) in targets {
+        for (name, entity_id, geometry) in targets {
             let slot_names = materialized_materials.get(&name).ok_or_else(|| {
                 (
                     BaStatus::Engine,
                     format!("missing material slot mapping for {name}"),
                 )
             })?;
-            let mesh = scene.meshes.get(&geometry).ok_or_else(|| {
-                (
-                    BaStatus::Engine,
-                    format!("missing mesh record for {name}"),
-                )
-            })?;
-            if mesh.slots.len() != slot_names.len() {
+            let slots: Vec<ba_scene_graph::Id> = if geometry == [0; 16] {
+                let Some(bytes) = scene.assets.0.values().find(|bytes| {
+                    bytes.len() >= 40
+                        && bytes.starts_with(b"BAPCLD02")
+                        && bytes.get(8..24) == Some(&entity_id[..])
+                }) else {
+                    continue;
+                };
+                let mat_id: ba_scene_graph::Id = bytes[24..40].try_into().unwrap();
+                vec![mat_id]
+            } else {
+                let mesh = scene.meshes.get(&geometry).ok_or_else(|| {
+                    (
+                        BaStatus::Engine,
+                        format!("missing mesh record for {name}"),
+                    )
+                })?;
+                if mesh.slots.len() != slot_names.len() {
+                    return Err((
+                        BaStatus::Engine,
+                        format!(
+                            "material slot count mismatch for {name}: snapshot {} vs overlay {}",
+                            mesh.slots.len(),
+                            slot_names.len()
+                        ),
+                    ));
+                }
+                mesh.slots.clone()
+            };
+            if slots.len() != slot_names.len() {
                 return Err((
                     BaStatus::Engine,
                     format!(
                         "material slot count mismatch for {name}: snapshot {} vs overlay {}",
-                        mesh.slots.len(),
+                        slots.len(),
                         slot_names.len()
                     ),
                 ));
             }
-            let slots = mesh.slots.clone();
             for (slot, slot_name) in slots.iter().zip(slot_names.iter()) {
                 let Some(&index) = materialized_mat_indices.get(slot_name) else {
                     continue;

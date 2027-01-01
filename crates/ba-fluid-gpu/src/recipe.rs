@@ -90,7 +90,11 @@ fn overlay<T: DeserializeOwned + Serialize>(base: &T, key: &str, v: Value) -> Fl
                 // Left out of the serialized base while they are off.
                 let optional = matches!(
                     (key, k.as_str()),
-                    ("foam", "nucleation_rate") | ("whitewater", "air_shear")
+                    ("foam", "nucleation_rate")
+                        | ("whitewater", "air_shear")
+                        | ("meshing", "closing_iters")
+                        | ("meshing", "cull_interior_cavities")
+                        | ("meshing", "simplify_error_voxels")
                 );
                 if !current.contains_key(&k)
                     && !optional
@@ -543,5 +547,27 @@ mod tests {
         assert!(LiquidRecipe::resolve(None, json!({"foam": {"bubble_radius_mm": 0.0}})).is_err());
         assert!(LiquidRecipe::resolve(None, json!({"foam": {"dissolve_rate_s": 0.0}})).is_err());
         assert!(LiquidRecipe::resolve(None, json!({"foam": {"unknown": 1.0}})).is_err());
+    }
+
+    #[test]
+    fn optional_meshing_fields_resolve_and_validate() {
+        let closing =
+            LiquidRecipe::resolve(None, json!({"meshing": {"closing_iters": 1}})).unwrap();
+        assert_eq!(closing.meshing.closing_iters, Some(1));
+        assert_eq!(closing.meshing.effective_closing_iters(), 1);
+        let simplify =
+            LiquidRecipe::resolve(None, json!({"meshing": {"simplify_error_voxels": 0.5}}))
+                .unwrap();
+        assert_eq!(simplify.meshing.simplify_error_voxels, 0.5);
+        assert!(!simplify.meshing.cull_interior_cavities);
+        let culled =
+            LiquidRecipe::resolve(None, json!({"meshing": {"cull_interior_cavities": true}}))
+                .unwrap();
+        assert!(culled.meshing.cull_interior_cavities);
+        assert!(
+            LiquidRecipe::resolve(None, json!({"meshing": {"simplify_error_voxels": -0.1}}))
+                .is_err()
+        );
+        assert!(LiquidRecipe::resolve(None, json!({"meshing": {"unknown": 1}})).is_err());
     }
 }

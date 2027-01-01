@@ -148,10 +148,40 @@ fn push_f32(out: &mut Vec<u8>, value: f32) {
 }
 
 // ---------------------------------------------------------------------------
-// Independent BFLD v1 (.bfluid) codec
+// Independent BFLD v1/v2 (.bfluid) codec
 // ---------------------------------------------------------------------------
 
 const BFLD_HEADER_LEN: usize = 24;
+const BFLD_V2_PREFIX_LEN: usize = 64;
+const BFLD_V2_HEADER_LEN: usize = 96;
+const BFLD_V2_FLAG_POS_QUANTIZED: u32 = 1 << 0;
+const BFLD_V2_FLAG_RECOMPUTE_NORMALS: u32 = 1 << 1;
+const BFLD_V2_FLAG_NORMALS_OCT16: u32 = 1 << 2;
+const BFLD_V2_FLAG_VEL_F16: u32 = 1 << 3;
+const BFLD_V2_FLAG_INDEX_ROTATIONS: u32 = 1 << 4;
+const BFLD_V2_FLAG_SPHERES_QUANTIZED: u32 = 1 << 5;
+const BFLD_V2_FLAG_WW_POS_QUANTIZED: u32 = 1 << 6;
+const BFLD_V2_FLAG_WW_VEL_F16: u32 = 1 << 7;
+const BFLD_V2_FLAG_WW_RADIUS_U16: u32 = 1 << 8;
+const BFLD_V2_FLAG_WW_LIFETIME_F16: u32 = 1 << 9;
+const BFLD_V2_FLAG_WW_DERIVE_LIFE: u32 = 1 << 10;
+const BFLD_V2_FLAG_WW_SLOT_U32_DELTA: u32 = 1 << 11;
+const BFLD_V2_FLAG_NORMAL_OVERRIDES: u32 = 1 << 12;
+const BFLD_V2_KNOWN_FLAGS: u32 = (1 << 13) - 1;
+const BFLD_V2_MC_VERTEX_FLAGS: u32 = BFLD_V2_FLAG_POS_QUANTIZED
+    | BFLD_V2_FLAG_RECOMPUTE_NORMALS
+    | BFLD_V2_FLAG_NORMALS_OCT16
+    | BFLD_V2_FLAG_NORMAL_OVERRIDES
+    | BFLD_V2_FLAG_VEL_F16;
+const BFLD_V2_WW_FLAGS: u32 = BFLD_V2_FLAG_WW_POS_QUANTIZED
+    | BFLD_V2_FLAG_WW_VEL_F16
+    | BFLD_V2_FLAG_WW_RADIUS_U16
+    | BFLD_V2_FLAG_WW_LIFETIME_F16
+    | BFLD_V2_FLAG_WW_DERIVE_LIFE
+    | BFLD_V2_FLAG_WW_SLOT_U32_DELTA;
+const BFLD_V2_WW_LIFETIME_CAP_SENTINEL: u16 = 0xFFFF;
+const BFLD_SPHERE_VERTS: usize = 42;
+const BFLD_SPHERE_TRIS: usize = 80;
 
 fn encode_bfluid(frame: u32, positions: &[[f32; 3]], indices: &[u32]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -214,11 +244,823 @@ fn vec3_column(bytes: &[u8]) -> Result<Vec<[f32; 3]>, String> {
         .collect())
 }
 
+fn take_f32_le(bytes: &[u8], off: &mut usize) -> Result<f32, String> {
+    let v = f32::from_bits(read_u32_le(bytes, *off)?);
+    *off += 4;
+    Ok(v)
+}
+
+fn read_bfld_chunk(
+    bytes: &[u8],
+    off: &mut usize,
+    expected_len: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let codec = *bytes
+        .get(*off)
+        .ok_or_else(|| format!("{label}: truncated chunk codec"))?;
+    *off += 1;
+    let stored_len = usize::try_from(read_u64_le(bytes, *off)?)
+        .map_err(|_| format!("{label}: chunk length overflow"))?;
+    *off += 8;
+    let end = off
+        .checked_add(stored_len)
+        .ok_or_else(|| format!("{label}: chunk offset overflow"))?;
+    let stored = bytes
+        .get(*off..end)
+        .ok_or_else(|| format!("{label}: truncated chunk payload"))?;
+    *off = end;
+    match codec {
+        0 => {
+            if stored.len() != expected_len {
+                return Err(format!(
+                    "{label}: raw chunk len {} != expected {expected_len}",
+                    stored.len()
+                ));
+            }
+            Ok(stored.to_vec())
+        }
+        1 => {
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(stored)
+                .map_err(|e| format!("{label}: zstd init: {e}"))?;
+            let mut out = Vec::new();
+            let mut scratch = [0u8; 64 * 1024];
+            loop {
+                let got = dec
+                    .read(&mut scratch)
+                    .map_err(|e| format!("{label}: zstd read: {e}"))?;
+                if got == 0 {
+                    break;
+                }
+                if out.len().saturating_add(got) > expected_len {
+                    return Err(format!("{label}: zstd output exceeds {expected_len} bytes"));
+                }
+                out.extend_from_slice(&scratch[..got]);
+            }
+            if out.len() != expected_len {
+                return Err(format!(
+                    "{label}: zstd output len {} != expected {expected_len}",
+                    out.len()
+                ));
+            }
+            Ok(out)
+        }
+        other => Err(format!("{label}: unknown chunk codec {other}")),
+    }
+}
+
+fn unzigzag_u16(v: u16) -> i16 {
+    ((v >> 1) as i16) ^ (-((v & 1) as i16))
+}
+
+fn unzigzag_u32(v: u32) -> i32 {
+    ((v >> 1) as i32) ^ (-((v & 1) as i32))
+}
+
+fn unshuffle_u16(src: &[u8], n: usize) -> Vec<u16> {
+    let (p0, p1) = src.split_at(n);
+    (0..n).map(|i| u16::from_le_bytes([p0[i], p1[i]])).collect()
+}
+
+fn decode_u16_xor_shuf(src: &[u8], n: usize) -> Vec<u16> {
+    let (p0, p1) = src.split_at(n);
+    let mut prev = 0u16;
+    (0..n)
+        .map(|i| {
+            prev ^= u16::from_le_bytes([p0[i], p1[i]]);
+            prev
+        })
+        .collect()
+}
+
+fn decode_i16_delta_shuf(src: &[u8], n: usize) -> Vec<i16> {
+    let (p0, p1) = src.split_at(n);
+    let mut prev = 0i16;
+    (0..n)
+        .map(|i| {
+            prev = prev.wrapping_add(unzigzag_u16(u16::from_le_bytes([p0[i], p1[i]])));
+            prev
+        })
+        .collect()
+}
+
+fn decode_i32_delta_shuf(src: &[u8], n: usize) -> Vec<i32> {
+    let (p0, rest) = src.split_at(n);
+    let (p1, rest) = rest.split_at(n);
+    let (p2, p3) = rest.split_at(n);
+    let mut prev = 0i32;
+    (0..n)
+        .map(|i| {
+            let zz = u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+            prev = prev.wrapping_add(unzigzag_u32(zz));
+            prev
+        })
+        .collect()
+}
+
+fn decode_u32_delta_shuf(src: &[u8], n: usize) -> Vec<u32> {
+    let (p0, rest) = src.split_at(n);
+    let (p1, rest) = rest.split_at(n);
+    let (p2, p3) = rest.split_at(n);
+    let mut prev = 0u32;
+    (0..n)
+        .map(|i| {
+            let zz = u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+            prev = prev.wrapping_add(unzigzag_u32(zz) as u32);
+            prev
+        })
+        .collect()
+}
+
+fn decode_f32_xor_shuf(src: &[u8], n: usize, label: &str) -> Result<Vec<f32>, String> {
+    let (p0, rest) = src.split_at(n);
+    let (p1, rest) = rest.split_at(n);
+    let (p2, p3) = rest.split_at(n);
+    let mut prev = 0u32;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        prev ^= u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+        let v = f32::from_bits(prev);
+        if !v.is_finite() {
+            return Err(format!("{label}: non-finite f32 at {i}"));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn f16_to_f32_finite(bits: u16, label: &str, idx: usize) -> Result<f32, String> {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    if exp == 0x1f {
+        return Err(format!("{label}: non-finite f16 at {idx}"));
+    }
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while m & 0x0400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    Ok(f32::from_bits(f32_bits))
+}
+
+fn decode_f16_xor_shuf(src: &[u8], n: usize, label: &str) -> Result<Vec<f32>, String> {
+    decode_u16_xor_shuf(src, n)
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| f16_to_f32_finite(b, label, i))
+        .collect()
+}
+
+fn read_quant_meta(bytes: &[u8], off: &mut usize, label: &str) -> Result<([f32; 3], f32), String> {
+    let origin = [
+        take_f32_le(bytes, off)?,
+        take_f32_le(bytes, off)?,
+        take_f32_le(bytes, off)?,
+    ];
+    let step = take_f32_le(bytes, off)?;
+    if origin.iter().any(|v| !v.is_finite()) || !step.is_finite() || step <= 0.0 {
+        return Err(format!("{label}: invalid quantization metadata"));
+    }
+    Ok((origin, step))
+}
+
+fn decode_quant_axis(
+    src: &[u8],
+    n: usize,
+    origin: f32,
+    step: f32,
+    label: &str,
+) -> Result<Vec<f32>, String> {
+    let o = f64::from(origin);
+    let s = f64::from(step);
+    decode_i32_delta_shuf(src, n)
+        .into_iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let v = (o + f64::from(q) * s) as f32;
+            if v.is_finite() {
+                Ok(v)
+            } else {
+                Err(format!("{label}: non-finite quantized value at {i}"))
+            }
+        })
+        .collect()
+}
+
+fn decode_meshopt_index_buffer(
+    buffer: &[u8],
+    index_count: usize,
+    vertex_count: usize,
+) -> Result<Vec<u32>, String> {
+    if !index_count.is_multiple_of(3) {
+        return Err("meshopt index count not multiple of 3".into());
+    }
+    let tri_count = index_count / 3;
+    let mut vertex_bits = 1u32;
+    while vertex_bits < 32 && (vertex_count as u64) > (1u64 << vertex_bits) {
+        vertex_bits += 1;
+    }
+    let vertex_groups = (vertex_bits + 1).div_ceil(7) as usize;
+    let min_len = tri_count.checked_add(17).ok_or("meshopt min len overflow")?;
+    let bound = tri_count
+        .checked_mul(2 + 3 * vertex_groups)
+        .and_then(|v| v.checked_add(17))
+        .ok_or("meshopt bound overflow")?;
+    if buffer.len() < min_len || buffer.len() > bound {
+        return Err(format!(
+            "meshopt len {} outside [{min_len}, {bound}]",
+            buffer.len()
+        ));
+    }
+    if (buffer[0] & 0xf0) != 0xe0 || (buffer[0] & 0x0f) > 1 {
+        return Err(format!("invalid meshopt index header {:#x}", buffer[0]));
+    }
+    let version = buffer[0] & 0x0f;
+    let fecmax = if version >= 1 { 13u8 } else { 15u8 };
+    let mut edge_fifo = [[!0u32; 2]; 16];
+    let mut vert_fifo = [!0u32; 16];
+    let mut edge_off = 0usize;
+    let mut vert_off = 0usize;
+    let mut next = 0u32;
+    let mut last = 0u32;
+    let code_end = 1 + tri_count;
+    let mut data = code_end;
+    let data_safe_end = buffer.len() - 16;
+    let codeaux_table = &buffer[data_safe_end..];
+
+    let push_edge = |fifo: &mut [[u32; 2]; 16], a: u32, b: u32, off: &mut usize| {
+        fifo[*off] = [a, b];
+        *off = (*off + 1) & 15;
+    };
+    let push_vert = |fifo: &mut [u32; 16], v: u32, off: &mut usize, cond: bool| {
+        fifo[*off] = v;
+        *off = (*off + usize::from(cond)) & 15;
+    };
+    let decode_idx = |buf: &[u8], pos: &mut usize, prev: u32| -> u32 {
+        let lead = buf[*pos];
+        *pos += 1;
+        let v = if lead < 128 {
+            u32::from(lead)
+        } else {
+            let mut acc = u32::from(lead & 127);
+            let mut shift = 7u32;
+            for _ in 0..4 {
+                let g = buf[*pos];
+                *pos += 1;
+                acc |= u32::from(g & 127).wrapping_shl(shift);
+                shift += 7;
+                if g < 128 {
+                    break;
+                }
+            }
+            acc
+        };
+        let d = (v >> 1) ^ (-((v & 1) as i32)) as u32;
+        prev.wrapping_add(d)
+    };
+
+    let mut out = Vec::with_capacity(index_count);
+    for &codetri in &buffer[1..code_end] {
+        if codetri < 0xf0 {
+            let fe = usize::from(codetri >> 4);
+            let [a, b] = edge_fifo[edge_off.wrapping_sub(1 + fe) & 15];
+            let fec = codetri & 15;
+            let c = if fec < fecmax {
+                let cf = vert_fifo[vert_off.wrapping_sub(1 + usize::from(fec)) & 15];
+                let fec0 = fec == 0;
+                let c = if fec0 { next } else { cf };
+                next = next.wrapping_add(u32::from(fec0));
+                push_vert(&mut vert_fifo, c, &mut vert_off, fec0);
+                c
+            } else {
+                if data > data_safe_end {
+                    return Err("truncated meshopt index stream".into());
+                }
+                let c = if fec != 15 {
+                    last.wrapping_add((i32::from(fec) * 2 - 27) as u32)
+                } else {
+                    decode_idx(buffer, &mut data, last)
+                };
+                last = c;
+                push_vert(&mut vert_fifo, c, &mut vert_off, true);
+                c
+            };
+            push_edge(&mut edge_fifo, c, b, &mut edge_off);
+            push_edge(&mut edge_fifo, a, c, &mut edge_off);
+            out.extend_from_slice(&[a, b, c]);
+        } else if codetri < 0xfe {
+            let codeaux = codeaux_table[usize::from(codetri & 15)];
+            let feb = usize::from(codeaux >> 4);
+            let fec = usize::from(codeaux & 15);
+            let a = next;
+            next = next.wrapping_add(1);
+            let feb0 = feb == 0;
+            let b = if feb0 {
+                next
+            } else {
+                vert_fifo[vert_off.wrapping_sub(feb) & 15]
+            };
+            next = next.wrapping_add(u32::from(feb0));
+            let fec0 = fec == 0;
+            let c = if fec0 {
+                next
+            } else {
+                vert_fifo[vert_off.wrapping_sub(fec) & 15]
+            };
+            next = next.wrapping_add(u32::from(fec0));
+            out.extend_from_slice(&[a, b, c]);
+            push_vert(&mut vert_fifo, a, &mut vert_off, true);
+            push_vert(&mut vert_fifo, b, &mut vert_off, feb0);
+            push_vert(&mut vert_fifo, c, &mut vert_off, fec0);
+            push_edge(&mut edge_fifo, b, a, &mut edge_off);
+            push_edge(&mut edge_fifo, c, b, &mut edge_off);
+            push_edge(&mut edge_fifo, a, c, &mut edge_off);
+        } else {
+            if data > data_safe_end {
+                return Err("truncated meshopt index stream".into());
+            }
+            let codeaux = buffer[data];
+            data += 1;
+            let fea = if codetri == 0xfe { 0usize } else { 15usize };
+            let feb = usize::from(codeaux >> 4);
+            let fec = usize::from(codeaux & 15);
+            if codeaux == 0 {
+                next = 0;
+            }
+            let mut take_next = || {
+                let v = next;
+                next = next.wrapping_add(1);
+                v
+            };
+            let mut a = if fea == 0 { take_next() } else { 0 };
+            let mut b = if feb == 0 {
+                take_next()
+            } else {
+                vert_fifo[vert_off.wrapping_sub(feb) & 15]
+            };
+            let mut c = if fec == 0 {
+                take_next()
+            } else {
+                vert_fifo[vert_off.wrapping_sub(fec) & 15]
+            };
+            if fea == 15 {
+                a = decode_idx(buffer, &mut data, last);
+                last = a;
+            }
+            if feb == 15 {
+                b = decode_idx(buffer, &mut data, last);
+                last = b;
+            }
+            if fec == 15 {
+                c = decode_idx(buffer, &mut data, last);
+                last = c;
+            }
+            out.extend_from_slice(&[a, b, c]);
+            push_vert(&mut vert_fifo, a, &mut vert_off, true);
+            push_vert(&mut vert_fifo, b, &mut vert_off, feb == 0 || feb == 15);
+            push_vert(&mut vert_fifo, c, &mut vert_off, fec == 0 || fec == 15);
+            push_edge(&mut edge_fifo, b, a, &mut edge_off);
+            push_edge(&mut edge_fifo, c, b, &mut edge_off);
+            push_edge(&mut edge_fifo, a, c, &mut edge_off);
+        }
+    }
+    if data != data_safe_end {
+        return Err("meshopt index stream trailing/short bytes".into());
+    }
+    Ok(out)
+}
+
+fn bfld_unit_icosphere_42() -> (Vec<glam::Vec3>, Vec<u32>) {
+    let t = (1.0 + 5_f32.sqrt()) * 0.5;
+    let mut normals = Vec::with_capacity(BFLD_SPHERE_VERTS);
+    for a in [-1.0f32, 1.0] {
+        for b in [-t, t] {
+            normals.extend([
+                glam::Vec3::new(0.0, a, b).normalize(),
+                glam::Vec3::new(b, 0.0, a).normalize(),
+                glam::Vec3::new(a, b, 0.0).normalize(),
+            ]);
+        }
+    }
+    let mut mid = [[0u32; 12]; 12];
+    for i in 0..12 {
+        for j in 0..i {
+            if normals[i].dot(normals[j]) > 0.0 {
+                mid[i][j] = normals.len() as u32;
+                normals.push((normals[i] + normals[j]).normalize());
+            }
+        }
+    }
+    let mut indices = Vec::with_capacity(BFLD_SPHERE_TRIS * 3);
+    for i in 0..12 {
+        for j in 0..i {
+            for k in 0..j {
+                let (a, b, c) = (mid[i][j], mid[j][k], mid[i][k]);
+                if a == 0 || b == 0 || c == 0 {
+                    continue;
+                }
+                for [p, q, r] in [
+                    [i as u32, a, c],
+                    [j as u32, b, a],
+                    [k as u32, c, b],
+                    [a, b, c],
+                ] {
+                    let vol = normals[p as usize]
+                        .dot(normals[q as usize].cross(normals[r as usize]));
+                    indices.extend(if vol > 0.0 { [p, q, r] } else { [p, r, q] });
+                }
+            }
+        }
+    }
+    (normals, indices)
+}
+
+fn decode_bfluid_v2(bytes: &[u8]) -> Result<DecodedBfluid, String> {
+    if bytes.len() < BFLD_V2_HEADER_LEN {
+        return Err("truncated BFLD v2 header".into());
+    }
+    let frame = read_u32_le(bytes, 8)?;
+    let n_u32 = read_u32_le(bytes, 12)?;
+    let m_u32 = read_u32_le(bytes, 16)?;
+    let w_u32 = read_u32_le(bytes, 20)?;
+    let s_u32 = read_u32_le(bytes, 24)?;
+    let flags = read_u32_le(bytes, 28)?;
+    if flags & !BFLD_V2_KNOWN_FLAGS != 0 {
+        return Err(format!("unknown BFLD v2 flags {flags:#x}"));
+    }
+    if flags & BFLD_V2_FLAG_RECOMPUTE_NORMALS != 0 && flags & BFLD_V2_FLAG_NORMALS_OCT16 != 0 {
+        return Err("BFLD v2 sets both recompute and oct16 normals".into());
+    }
+    if flags & BFLD_V2_FLAG_NORMAL_OVERRIDES != 0 && flags & BFLD_V2_FLAG_RECOMPUTE_NORMALS == 0 {
+        return Err("BFLD v2 sets normal overrides without recompute normals".into());
+    }
+    if n_u32 == 0 && flags & BFLD_V2_MC_VERTEX_FLAGS != 0 {
+        return Err("BFLD v2 sets vertex flags with 0 vertices".into());
+    }
+    if m_u32 == 0 && flags & BFLD_V2_FLAG_INDEX_ROTATIONS != 0 {
+        return Err("BFLD v2 sets index rotation flag with 0 indices".into());
+    }
+    if s_u32 == 0 && flags & BFLD_V2_FLAG_SPHERES_QUANTIZED != 0 {
+        return Err("BFLD v2 sets sphere quant flag with 0 spheres".into());
+    }
+    if w_u32 == 0 && flags & BFLD_V2_WW_FLAGS != 0 {
+        return Err("BFLD v2 sets whitewater flags with 0 particles".into());
+    }
+    let mut tf_off = 32usize;
+    let tf_origin = [
+        take_f32_le(bytes, &mut tf_off)?,
+        take_f32_le(bytes, &mut tf_off)?,
+        take_f32_le(bytes, &mut tf_off)?,
+    ];
+    let tf_rot = [
+        take_f32_le(bytes, &mut tf_off)?,
+        take_f32_le(bytes, &mut tf_off)?,
+        take_f32_le(bytes, &mut tf_off)?,
+        take_f32_le(bytes, &mut tf_off)?,
+    ];
+    if tf_origin.iter().any(|v| !v.is_finite()) || tf_rot.iter().any(|v| !v.is_finite()) {
+        return Err("non-finite BFLD v2 transform".into());
+    }
+    let qnorm = tf_rot.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if (qnorm - 1.0).abs() > 1e-3 {
+        return Err(format!("non-unit BFLD v2 rotation quaternion (norm={qnorm})"));
+    }
+    if read_u32_le(bytes, 60)? != 0 {
+        return Err("nonzero BFLD v2 reserved field".into());
+    }
+    if !m_u32.is_multiple_of(3) {
+        return Err("BFLD v2 index count is not a multiple of 3".into());
+    }
+    if m_u32 > 0 && n_u32 == 0 {
+        return Err("BFLD v2 has indices with 0 vertices".into());
+    }
+    s_u32
+        .checked_mul(BFLD_SPHERE_VERTS as u32)
+        .and_then(|extra| n_u32.checked_add(extra))
+        .ok_or("BFLD v2 expanded vertex count overflow")?;
+    let (n, m, w, s) = (n_u32 as usize, m_u32 as usize, w_u32 as usize, s_u32 as usize);
+    s.checked_mul(BFLD_SPHERE_TRIS * 3)
+        .and_then(|extra| m.checked_add(extra))
+        .ok_or("BFLD v2 expanded index count overflow")?;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&bytes[..BFLD_V2_PREFIX_LEN]);
+    hasher.update(&bytes[BFLD_V2_HEADER_LEN..]);
+    if hasher.finalize().as_bytes() != &bytes[BFLD_V2_PREFIX_LEN..BFLD_V2_HEADER_LEN] {
+        return Err(format!("BFLD v2 frame {frame} BLAKE3 checksum mismatch"));
+    }
+
+    let mut off = BFLD_V2_HEADER_LEN;
+    let col = |count: usize, stride: usize| count.checked_mul(stride).ok_or("column size overflow");
+
+    let mut positions = Vec::new();
+    if n > 0 {
+        let (x, y, z) = if flags & BFLD_V2_FLAG_POS_QUANTIZED != 0 {
+            let (origin, step) = read_quant_meta(bytes, &mut off, "mc pos")?;
+            let rx = read_bfld_chunk(bytes, &mut off, col(n, 4)?, "mc pos x")?;
+            let ry = read_bfld_chunk(bytes, &mut off, col(n, 4)?, "mc pos y")?;
+            let rz = read_bfld_chunk(bytes, &mut off, col(n, 4)?, "mc pos z")?;
+            (
+                decode_quant_axis(&rx, n, origin[0], step, "mc pos x")?,
+                decode_quant_axis(&ry, n, origin[1], step, "mc pos y")?,
+                decode_quant_axis(&rz, n, origin[2], step, "mc pos z")?,
+            )
+        } else {
+            let rx = read_bfld_chunk(bytes, &mut off, col(n, 4)?, "mc pos x")?;
+            let ry = read_bfld_chunk(bytes, &mut off, col(n, 4)?, "mc pos y")?;
+            let rz = read_bfld_chunk(bytes, &mut off, col(n, 4)?, "mc pos z")?;
+            (
+                decode_f32_xor_shuf(&rx, n, "mc pos x")?,
+                decode_f32_xor_shuf(&ry, n, "mc pos y")?,
+                decode_f32_xor_shuf(&rz, n, "mc pos z")?,
+            )
+        };
+        positions = (0..n).map(|i| [x[i], y[i], z[i]]).collect();
+
+        let recompute = flags & BFLD_V2_FLAG_RECOMPUTE_NORMALS != 0;
+        if recompute && flags & BFLD_V2_FLAG_NORMAL_OVERRIDES != 0 {
+            let count = read_u32_le(bytes, off)? as usize;
+            off += 4;
+            if count == 0 || count > n {
+                return Err(format!("invalid BFLD v2 normal override count {count}"));
+            }
+            let ridx = read_bfld_chunk(bytes, &mut off, col(count, 4)?, "normal override idx")?;
+            let rox = read_bfld_chunk(bytes, &mut off, col(count, 2)?, "normal override x")?;
+            let roy = read_bfld_chunk(bytes, &mut off, col(count, 2)?, "normal override y")?;
+            let idxs = decode_u32_delta_shuf(&ridx, count);
+            let _ = decode_i16_delta_shuf(&rox, count);
+            let _ = decode_i16_delta_shuf(&roy, count);
+            let mut prev: Option<u32> = None;
+            for &idx in &idxs {
+                if idx as usize >= n || prev.is_some_and(|p| idx <= p) {
+                    return Err(format!("invalid BFLD v2 normal override index {idx}"));
+                }
+                prev = Some(idx);
+            }
+        } else if !recompute {
+            if flags & BFLD_V2_FLAG_NORMALS_OCT16 != 0 {
+                let rox = read_bfld_chunk(bytes, &mut off, col(n, 2)?, "mc norm x")?;
+                let roy = read_bfld_chunk(bytes, &mut off, col(n, 2)?, "mc norm y")?;
+                let _ = decode_i16_delta_shuf(&rox, n);
+                let _ = decode_i16_delta_shuf(&roy, n);
+            } else {
+                for label in ["mc norm x", "mc norm y", "mc norm z"] {
+                    let raw = read_bfld_chunk(bytes, &mut off, col(n, 4)?, label)?;
+                    let _ = decode_f32_xor_shuf(&raw, n, label)?;
+                }
+            }
+        }
+
+        let vel_f16 = flags & BFLD_V2_FLAG_VEL_F16 != 0;
+        for label in ["mc vel x", "mc vel y", "mc vel z"] {
+            let raw = read_bfld_chunk(bytes, &mut off, col(n, if vel_f16 { 2 } else { 4 })?, label)?;
+            if vel_f16 {
+                let _ = decode_f16_xor_shuf(&raw, n, label)?;
+            } else {
+                let _ = decode_f32_xor_shuf(&raw, n, label)?;
+            }
+        }
+    }
+
+    let mut indices = Vec::new();
+    if m > 0 {
+        let meshopt_len = usize::try_from(read_u64_le(bytes, off)?)
+            .map_err(|_| "meshopt length overflow".to_owned())?;
+        off += 8;
+        let raw = read_bfld_chunk(bytes, &mut off, meshopt_len, "mc indices")?;
+        let mut decoded = decode_meshopt_index_buffer(&raw, m, n)?;
+        if flags & BFLD_V2_FLAG_INDEX_ROTATIONS != 0 {
+            let tri_count = m / 3;
+            let rots = read_bfld_chunk(bytes, &mut off, tri_count.div_ceil(4), "index rotations")?;
+            let rem = tri_count % 4;
+            if rem != 0 && rots.last().is_some_and(|&b| b & !((1u8 << (rem * 2)) - 1) != 0) {
+                return Err("nonzero BFLD v2 index rotation padding".into());
+            }
+            for t in 0..tri_count {
+                let rot = (rots[t >> 2] >> ((t & 3) * 2)) & 3;
+                let base = t * 3;
+                let [d0, d1, d2] = [decoded[base], decoded[base + 1], decoded[base + 2]];
+                match rot {
+                    0 => {}
+                    1 => decoded[base..base + 3].copy_from_slice(&[d1, d2, d0]),
+                    2 => decoded[base..base + 3].copy_from_slice(&[d2, d0, d1]),
+                    _ => return Err(format!("invalid BFLD v2 index rotation 3 at tri {t}")),
+                }
+            }
+        }
+        for &idx in &decoded {
+            if idx as usize >= n {
+                return Err(format!("BFLD v2 index {idx} out of range {n}"));
+            }
+        }
+        indices = decoded;
+    }
+
+    if s > 0 {
+        let (cx, cy, cz, radii) = if flags & BFLD_V2_FLAG_SPHERES_QUANTIZED != 0 {
+            let (origin, step) = read_quant_meta(bytes, &mut off, "sphere centres")?;
+            let radius_scale = take_f32_le(bytes, &mut off)?;
+            if !radius_scale.is_finite() || radius_scale <= 0.0 {
+                return Err("invalid BFLD v2 sphere radius_scale".into());
+            }
+            let rcx = read_bfld_chunk(bytes, &mut off, col(s, 4)?, "sphere cx")?;
+            let rcy = read_bfld_chunk(bytes, &mut off, col(s, 4)?, "sphere cy")?;
+            let rcz = read_bfld_chunk(bytes, &mut off, col(s, 4)?, "sphere cz")?;
+            let rr = read_bfld_chunk(bytes, &mut off, col(s, 2)?, "sphere r")?;
+            for label in ["sphere vx", "sphere vy", "sphere vz"] {
+                let rv = read_bfld_chunk(bytes, &mut off, col(s, 2)?, label)?;
+                let _ = decode_f16_xor_shuf(&rv, s, label)?;
+            }
+            let radii = decode_u16_xor_shuf(&rr, s)
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let h = f16_to_f32_finite(b, "sphere r", i)?;
+                    let r = (f64::from(h) * f64::from(radius_scale)) as f32;
+                    if r.is_finite() && r >= 0.0 {
+                        Ok(r)
+                    } else {
+                        Err(format!("invalid BFLD v2 sphere radius {r} at {i}"))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                decode_quant_axis(&rcx, s, origin[0], step, "sphere cx")?,
+                decode_quant_axis(&rcy, s, origin[1], step, "sphere cy")?,
+                decode_quant_axis(&rcz, s, origin[2], step, "sphere cz")?,
+                radii,
+            )
+        } else {
+            let rcx = read_bfld_chunk(bytes, &mut off, col(s, 4)?, "sphere cx")?;
+            let rcy = read_bfld_chunk(bytes, &mut off, col(s, 4)?, "sphere cy")?;
+            let rcz = read_bfld_chunk(bytes, &mut off, col(s, 4)?, "sphere cz")?;
+            let rr = read_bfld_chunk(bytes, &mut off, col(s, 4)?, "sphere r")?;
+            for label in ["sphere vx", "sphere vy", "sphere vz"] {
+                let rv = read_bfld_chunk(bytes, &mut off, col(s, 4)?, label)?;
+                let _ = decode_f32_xor_shuf(&rv, s, label)?;
+            }
+            let radii = decode_f32_xor_shuf(&rr, s, "sphere r")?;
+            if radii.iter().any(|&r| r < 0.0) {
+                return Err("negative BFLD v2 sphere radius".into());
+            }
+            (
+                decode_f32_xor_shuf(&rcx, s, "sphere cx")?,
+                decode_f32_xor_shuf(&rcy, s, "sphere cy")?,
+                decode_f32_xor_shuf(&rcz, s, "sphere cz")?,
+                radii,
+            )
+        };
+        let (unit_dirs, unit_idx) = bfld_unit_icosphere_42();
+        let quat = glam::Quat::from_xyzw(tf_rot[0], tf_rot[1], tf_rot[2], tf_rot[3]).normalize();
+        let dirs: Vec<glam::Vec3> = unit_dirs.into_iter().map(|d| quat * d).collect();
+        positions.reserve(s * BFLD_SPHERE_VERTS);
+        indices.reserve(s * BFLD_SPHERE_TRIS * 3);
+        for i in 0..s {
+            let base = positions.len() as u32;
+            let centre = glam::Vec3::new(cx[i], cy[i], cz[i]);
+            let radius = radii[i];
+            for &d in &dirs {
+                let p = (centre + d * radius).to_array();
+                if !p.iter().all(|c| c.is_finite()) {
+                    return Err(format!("non-finite expanded BFLD v2 sphere vertex at {i}"));
+                }
+                positions.push(p);
+            }
+            for &idx in &unit_idx {
+                indices.push(base + idx);
+            }
+        }
+    }
+
+    let mut whitewater_kinds = Vec::with_capacity(w);
+    if w > 0 {
+        if flags & BFLD_V2_FLAG_WW_POS_QUANTIZED != 0 {
+            let (origin, step) = read_quant_meta(bytes, &mut off, "ww pos")?;
+            for (axis, label) in ["ww pos x", "ww pos y", "ww pos z"].into_iter().enumerate() {
+                let raw = read_bfld_chunk(bytes, &mut off, col(w, 4)?, label)?;
+                let _ = decode_quant_axis(&raw, w, origin[axis], step, label)?;
+            }
+        } else {
+            for label in ["ww pos x", "ww pos y", "ww pos z"] {
+                let raw = read_bfld_chunk(bytes, &mut off, col(w, 4)?, label)?;
+                let _ = decode_f32_xor_shuf(&raw, w, label)?;
+            }
+        }
+        let ww_vel_f16 = flags & BFLD_V2_FLAG_WW_VEL_F16 != 0;
+        for label in ["ww vel x", "ww vel y", "ww vel z"] {
+            let raw = read_bfld_chunk(
+                bytes,
+                &mut off,
+                col(w, if ww_vel_f16 { 2 } else { 4 })?,
+                label,
+            )?;
+            if ww_vel_f16 {
+                let _ = decode_f16_xor_shuf(&raw, w, label)?;
+            } else {
+                let _ = decode_f32_xor_shuf(&raw, w, label)?;
+            }
+        }
+        let kinds = read_bfld_chunk(bytes, &mut off, w, "ww kinds")?;
+        for &k in &kinds {
+            if k > 2 {
+                return Err(format!("invalid whitewater kind {k}"));
+            }
+            whitewater_kinds.push(f32::from(k));
+        }
+        if flags & BFLD_V2_FLAG_WW_RADIUS_U16 != 0 {
+            let step = take_f32_le(bytes, &mut off)?;
+            if !step.is_finite() || step <= 0.0 {
+                return Err("invalid BFLD v2 whitewater radius_step".into());
+            }
+            let raw = read_bfld_chunk(bytes, &mut off, col(w, 2)?, "ww radii")?;
+            for code in unshuffle_u16(&raw, w) {
+                if !(f32::from(code) * step).is_finite() {
+                    return Err("non-finite BFLD v2 whitewater radius".into());
+                }
+            }
+        } else {
+            let raw = read_bfld_chunk(bytes, &mut off, col(w, 4)?, "ww radii")?;
+            let _ = decode_f32_xor_shuf(&raw, w, "ww radii")?;
+        }
+        let lifetimes = if flags & BFLD_V2_FLAG_WW_LIFETIME_F16 != 0 {
+            let cap = take_f32_le(bytes, &mut off)?;
+            if !cap.is_finite() {
+                return Err("non-finite BFLD v2 whitewater lifetime_cap".into());
+            }
+            let raw = read_bfld_chunk(bytes, &mut off, col(w, 2)?, "ww lifetimes")?;
+            unshuffle_u16(&raw, w)
+                .into_iter()
+                .enumerate()
+                .map(|(i, code)| {
+                    if code == BFLD_V2_WW_LIFETIME_CAP_SENTINEL {
+                        Ok(cap)
+                    } else {
+                        f16_to_f32_finite(code, "ww lifetimes", i)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let raw = read_bfld_chunk(bytes, &mut off, col(w, 4)?, "ww lifetimes")?;
+            decode_f32_xor_shuf(&raw, w, "ww lifetimes")?
+        };
+        let raw_birth = read_bfld_chunk(bytes, &mut off, col(w, 4)?, "ww birth")?;
+        let birth = decode_f32_xor_shuf(&raw_birth, w, "ww birth")?;
+        if flags & BFLD_V2_FLAG_WW_DERIVE_LIFE != 0 {
+            let drop_time = take_f32_le(bytes, &mut off)?;
+            if !drop_time.is_finite() {
+                return Err("non-finite BFLD v2 whitewater drop_time".into());
+            }
+            for (lt, b) in lifetimes.iter().zip(&birth) {
+                if !(lt - (drop_time - b).max(0.0)).is_finite() {
+                    return Err("non-finite BFLD v2 derived whitewater life".into());
+                }
+            }
+        } else {
+            let raw_life = read_bfld_chunk(bytes, &mut off, col(w, 4)?, "ww life")?;
+            let _ = decode_f32_xor_shuf(&raw_life, w, "ww life")?;
+        }
+        let raw_slots = read_bfld_chunk(bytes, &mut off, col(w, 4)?, "ww slots")?;
+        if flags & BFLD_V2_FLAG_WW_SLOT_U32_DELTA != 0 {
+            let _ = decode_u32_delta_shuf(&raw_slots, w);
+        } else {
+            let _ = decode_f32_xor_shuf(&raw_slots, w, "ww slots")?;
+        }
+    }
+
+    if off != bytes.len() {
+        return Err(format!(
+            "BFLD v2 trailing bytes: ended at {off}, len {}",
+            bytes.len()
+        ));
+    }
+    Ok(DecodedBfluid {
+        frame,
+        positions,
+        indices,
+        whitewater_kinds,
+    })
+}
+
 fn decode_bfluid(bytes: &[u8]) -> Result<DecodedBfluid, String> {
     if bytes.len() < BFLD_HEADER_LEN || &bytes[..4] != b"BFLD" {
         return Err("bad BFLD magic or truncated header".into());
     }
     let version = read_u32_le(bytes, 4)?;
+    if version == 2 {
+        return decode_bfluid_v2(bytes);
+    }
     if version != 1 {
         return Err(format!("unsupported BFLD version {version}"));
     }

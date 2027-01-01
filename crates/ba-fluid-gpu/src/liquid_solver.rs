@@ -2093,6 +2093,17 @@ impl GpuLiquidSolver {
             .max(1e-5)
     }
 
+    /// Solver-side encoding hints `(drop_time, radius_step, lifetime_cap)` that
+    /// let `BFLD` v2 store whitewater radii, lifetimes, and derived remaining
+    /// life bit-exactly in compact form.
+    pub(crate) fn whitewater_cache_hints(&self) -> (f32, f32, f32) {
+        (
+            self.drop_time,
+            self.radius_limit() / 4095.0,
+            self.liquid.whitewater.lifetime_s,
+        )
+    }
+
     fn unpack_drop(&self, slot: usize, p: PackedDrop) -> Option<TrackedDrop> {
         let [x, y, z, vxy, vzt, birth] = p;
         if vzt >> 16 == 0 {

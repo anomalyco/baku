@@ -19,7 +19,7 @@
 //! smooth triangles; spray is a mesh of loose vertices.
 
 pub(crate) mod material;
-mod playback;
+pub(crate) mod playback;
 /// Synthetic sequences for tests and the property suite.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod synthetic;
@@ -2623,8 +2623,9 @@ fn run_gpu_fluid_bake(
             } else {
                 sample_mesh
             };
+            let tessellate_spray = playback == Playback::Last && sample_mesh.is_none();
             let Some(surface) = sequence
-                .capture(&mut session, layer, frame, dir)
+                .capture_with_options(&mut session, layer, frame, dir, tessellate_spray)
                 .map_err(fluid_error)?
             else {
                 continue;
@@ -2745,7 +2746,63 @@ fn run_gpu_fluid_bake(
                 vdb_dir.as_deref(),
             )?,
             Playback::Last if !final_surfaces.is_empty() => {
-                playback::last(ctx, &sequence, &output_object, final_surfaces, &materials)?
+                let mut surfaces = final_surfaces;
+                let mut liquid_spheres: Option<(
+                    Vec<ba_fluid_gpu::mesher::BallisticSphere>,
+                    ba_fluid_gpu::sequence::PointFields,
+                )> = None;
+                if let Some(dir) = mesh_dir {
+                    // Publish the exact decoded cache representation when a
+                    // cache was written so scene geometry matches disk replay.
+                    for (&layer, slot) in &mut surfaces {
+                        if let Some(sample) = sequence.layers.get(&layer).and_then(|s| s.last()) {
+                            if layer == Layer::Liquid {
+                                let parts = sequence
+                                    .load_liquid_parts(dir, sample.frame)
+                                    .map_err(fluid_error)?;
+                                *slot = parts.surface;
+                                liquid_spheres = Some((parts.spheres, parts.sphere_scalars));
+                            } else {
+                                *slot = sequence
+                                    .load(dir, layer, sample.frame)
+                                    .map_err(fluid_error)?;
+                            }
+                        }
+                    }
+                } else if domain.liquid.v6
+                    && let Some(slot) = surfaces.get_mut(&Layer::Liquid)
+                {
+                    let (mc_v, mc_i, spheres) =
+                        ba_fluid_gpu::mesher::split_trailing_ballistic_spheres(
+                            &slot.mesh,
+                            &domain.transform,
+                            false,
+                        );
+                    if !spheres.is_empty() {
+                        let stride = ba_fluid_gpu::mesher::BALLISTIC_SPHERE_VERTICES;
+                        slot.mesh.positions.truncate(mc_v);
+                        slot.mesh.normals.truncate(mc_v);
+                        slot.mesh.velocities.truncate(mc_v);
+                        slot.mesh.indices.truncate(mc_i);
+                        let mut tail = Vec::with_capacity(slot.scalars.len());
+                        for (name, values) in &mut slot.scalars {
+                            if values.len() == mc_v + spheres.len() * stride {
+                                let raw = values.split_off(mc_v);
+                                let per_sphere = raw.into_iter().step_by(stride).collect();
+                                tail.push((*name, per_sphere));
+                            }
+                        }
+                        liquid_spheres = Some((spheres, tail));
+                    }
+                }
+                playback::last(
+                    ctx,
+                    &sequence,
+                    &output_object,
+                    surfaces,
+                    liquid_spheres.as_ref(),
+                    &materials,
+                )?
             }
             _ => vec![],
         };

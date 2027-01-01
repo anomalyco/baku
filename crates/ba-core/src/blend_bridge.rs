@@ -2816,7 +2816,7 @@ fn lower_impl(
         &mut remaining,
         &nodes_context,
     )?;
-    pointcloud_instances::stage(blend, namespace, &mut scene, &objects)?;
+    pointcloud_instances::stage(blend, namespace, &mut scene, &objects, &reused_slots)?;
     grease_pencil::stage(
         blend,
         dir,

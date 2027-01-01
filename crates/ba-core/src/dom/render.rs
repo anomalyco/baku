@@ -600,9 +600,23 @@ fn preview_scene_with_sidecar(
             .entry(mat_id)
             .or_insert_with(|| is_volume_only_material(snapshot, mat_id))
     };
+    let asset_hashes = snapshot
+        .directory_hashes(snapshot.root_record().assets)
+        .unwrap_or_default();
+    let instance_cloud_entities: std::collections::HashSet<ba_scene_graph::Id> = asset_hashes
+        .iter()
+        .filter_map(|(_, &asset_hash)| {
+            let data = snapshot.bytes(asset_hash)?;
+            (data.starts_with(b"BAINST01") && data.len() >= 40)
+                .then(|| data[8..24].try_into().unwrap())
+        })
+        .collect();
     let mut scene = preview_raster::PreparedScene::default();
     for entity in crate::scene::entities(snapshot) {
-        if entity.visibility & 1 == 0 || entity.geometry == [0; 16] {
+        if entity.visibility & 1 == 0
+            || entity.geometry == [0; 16]
+            || instance_cloud_entities.contains(&entity.id)
+        {
             continue;
         }
         let Some(mesh) = cached_preview_mesh(
@@ -630,9 +644,6 @@ fn preview_scene_with_sidecar(
     }
 
     use crate::blend_bridge::pointcloud_instances::{decode_bainst01, decode_bapcld02};
-    let asset_hashes = snapshot
-        .directory_hashes(snapshot.root_record().assets)
-        .unwrap_or_default();
     for (_, asset_hash) in asset_hashes {
         let key = preview_raster::MeshKey(asset_hash);
         let Some(data) = snapshot.bytes(asset_hash) else {

@@ -1161,12 +1161,15 @@ fn render_view_with_cache<'a>(
     let actors = render_view_actors(snapshot);
     let mut used = HashMap::new();
     let mut instanced_geoms = HashSet::new();
+    let mut instance_cloud_entities = HashSet::new();
     for id in ids(snapshot, root.assets) {
         let Some(data) = snapshot.asset(id) else {
             continue;
         };
         if data.starts_with(b"BAINST01") && data.len() >= 40 {
+            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
             let geometry: ba_scene_graph::Id = data[24..40].try_into().unwrap();
+            instance_cloud_entities.insert(entity);
             if snapshot
                 .mesh(geometry)
                 .is_some_and(|mesh| mesh.triangles != 0)
@@ -1191,20 +1194,39 @@ fn render_view_with_cache<'a>(
     }
     let mut needs_mesh_rewrite = false;
     let mut remove_entities = Vec::new();
-    let mut clear_parent_entities = Vec::new();
+    let mut patched_entities = Vec::new();
     for entity in entities(snapshot) {
         if entity.visibility == 0 && !actors.contains(&entity.id) {
             project = true;
             remove_entities.push(entity.id);
             continue;
         }
-        if entity.parent != [0; 16] {
+        // Source BSG1 keeps the prototype mesh ID on a BAINST01 carrier entity
+        // for inspection and bounds queries, but the Cycles worker turns any
+        // entity with non-zero geometry into an extra ordinary Object at the
+        // carrier's origin. Detach the carrier's geometry in the private render
+        // view so the worker treats it as a standalone pose actor while keeping
+        // the prototype mesh alive via `instanced_geoms`.
+        let is_instance_cloud = instance_cloud_entities.contains(&entity.id);
+        let clear_parent = entity.parent != [0; 16];
+        let clear_geom = is_instance_cloud
+            && (entity.geometry != [0; 16] || entity.override_slots != ba_scene_graph::NULL);
+        if clear_parent || clear_geom {
             project = true;
-            clear_parent_entities.push(entity.clone());
+            let mut patched = entity.clone();
+            patched.parent = [0; 16];
+            if is_instance_cloud {
+                patched.geometry = [0; 16];
+                patched.override_slots = ba_scene_graph::NULL;
+            }
+            patched_entities.push(patched);
         }
-        if entity.override_slots != ba_scene_graph::NULL {
+        if !is_instance_cloud && entity.override_slots != ba_scene_graph::NULL {
             project = true;
             needs_mesh_rewrite = true;
+        }
+        if is_instance_cloud {
+            continue;
         }
         if entity.geometry == [0; 16] {
             if !actors.contains(&entity.id) {
@@ -1265,9 +1287,8 @@ fn render_view_with_cache<'a>(
         let mut patch = ba_scene_graph::SnapshotPatch::default();
         let remove_set: HashSet<_> = remove_entities.iter().copied().collect();
         patch.entities_remove = remove_entities;
-        for mut e in clear_parent_entities {
+        for e in patched_entities {
             if !remove_set.contains(&e.id) {
-                e.parent = [0; 16];
                 patch.entities_put.push(e);
             }
         }
@@ -1311,6 +1332,10 @@ fn render_view_with_cache<'a>(
     scene.entities.retain(|id, e| {
         // BSG1 transforms are already world space.
         e.parent = [0; 16];
+        if instance_cloud_entities.contains(id) {
+            e.geometry = [0; 16];
+            e.override_slots = ba_scene_graph::NULL;
+        }
         actors.contains(id) || (e.visibility != 0 && used.contains_key(&e.geometry))
     });
     {
@@ -3920,6 +3945,84 @@ mod projection_tests {
         assert!(view.entity([2u8; 16]).is_none());
         assert!(view.mesh([3u8; 16]).is_some());
         assert!(view.mesh([4u8; 16]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn instance_cloud_carrier_detaches_geometry_in_render_view() -> Result<()> {
+        for force_rewrite in [false, true] {
+            let mut scene = Scene::default();
+            let material = [5u8; 16];
+            scene
+                .materials
+                .insert(material, MaterialGraph::principled([0.8; 3]));
+            let proto_mesh = [3u8; 16];
+            scene.meshes.insert(
+                proto_mesh,
+                Mesh {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                    indices: vec![[0, 1, 2]],
+                    tri_material: vec![0],
+                    tri_flags: vec![1],
+                    slots: vec![material],
+                    ..Default::default()
+                },
+            );
+            let parent_id = [9u8; 16];
+            let mut parent = Entity::new(parent_id);
+            parent.visibility = 63;
+            if force_rewrite {
+                let mini_mesh = [7u8; 16];
+                scene.meshes.insert(
+                    mini_mesh,
+                    Mesh {
+                        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                        indices: vec![[0, 1, 2]],
+                        tri_material: vec![0],
+                        tri_flags: vec![0],
+                        slots: vec![material],
+                        ..Default::default()
+                    },
+                );
+                parent.geometry = mini_mesh;
+                parent.transform = [
+                    1e-4, 0., 0., 0., 0., 1e-4, 0., 0., 0., 0., 1e-4, 0.,
+                ];
+            }
+            scene.entities.insert(parent_id, parent);
+
+            let carrier_id = [1u8; 16];
+            let mut carrier = Entity::new(carrier_id);
+            carrier.parent = parent_id;
+            carrier.geometry = proto_mesh;
+            carrier.visibility = 63;
+            scene.entities.insert(carrier_id, carrier);
+
+            let transforms = [[0.1f32, 0., 0., 2., 0., 0.1, 0., 0., 0., 0., 0.1, 0.]];
+            let payload = crate::blend_bridge::pointcloud_instances::encode_bainst01(
+                carrier_id,
+                proto_mesh,
+                &transforms,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .expect("BAINST01 payload");
+            scene.assets.0.insert([6u8; 16], payload);
+
+            let snapshot = scene.build()?;
+            assert_eq!(snapshot.entity(carrier_id).unwrap().geometry, proto_mesh);
+            let view = render_view(&snapshot)?;
+            let projected = view.entity(carrier_id).expect("carrier retained as actor");
+            assert_eq!(projected.geometry, [0; 16], "force_rewrite={force_rewrite}");
+            assert_eq!(projected.parent, [0; 16], "force_rewrite={force_rewrite}");
+            assert_eq!(projected.override_slots, ba_scene_graph::NULL);
+            assert!(
+                view.mesh(proto_mesh).is_some(),
+                "prototype mesh kept for BAINST01 (force_rewrite={force_rewrite})"
+            );
+        }
         Ok(())
     }
 

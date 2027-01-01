@@ -16,20 +16,26 @@ use ba_core::dom::{
 use ba_fluid_gpu::FluidError;
 use glam::Vec3;
 use ba_fluid_gpu::gpu_context::GpuContext;
-use ba_fluid_gpu::mesher::FluidMesh;
+use ba_core::dom::mesh::MeshGeometry;
+use ba_fluid_gpu::mesher::{
+    BALLISTIC_SPHERE_PROTO_MESH, BALLISTIC_SPHERE_PROTO_PROP, BallisticSphere, FluidMesh,
+    smooth_ballistic_sphere_template,
+};
 #[cfg(test)]
 use ba_fluid_gpu::precipitation::Streak;
 use ba_fluid_gpu::precipitation::{DropletMesher, RainConfig, RainFrame, RainSequence, streak_surface};
-use ba_fluid_gpu::sequence::{Layer, Sequence, Surface};
+use ba_fluid_gpu::sequence::{Layer, LiquidParts, PointFields, Sequence, Surface};
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 /// Custom property on a keyed collection and its objects: the take's output name.
 const OWNER: &str = "baku_fluid_sequence";
+/// Custom property marking a ballistic droplet `POINTCLOUD` object's owner.
+pub(crate) const BALLISTIC_OWNER: &str = "baku_fluid_ballistic_owner";
 /// The object properties a keyed sample is shown and hidden with.
 const VISIBILITY: [&str; 2] = ["hide_render", "hide_viewport"];
 
@@ -509,6 +515,434 @@ fn upload_with_options(
     Ok(())
 }
 
+pub(crate) fn ballistic_object_name(object: &str) -> String {
+    const SUFFIX: &str = ".drops";
+    if object.len() + SUFFIX.len() <= MAX_NAME {
+        return format!("{object}{SUFFIX}");
+    }
+    let hash = blake3::hash(object.as_bytes()).to_hex();
+    let tail = format!(".{}{SUFFIX}", &hash[..8]);
+    let mut cut = MAX_NAME - tail.len();
+    while cut > 0 && !object.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{tail}", &object[..cut])
+}
+
+/// Ensure the single shared, closed, smooth-shaded subdivision-3 unit icosphere
+/// `Mesh` datablock (642v/1,280t, exact analytical radial `custom_normal`, no
+/// scene `Object`) exists and return its datablock name.
+pub(crate) fn ensure_ballistic_sphere_proto(
+    engine: &mut NativeEngine,
+) -> ba_core::dom::Result<String> {
+    for suffix in 0u32.. {
+        let candidate = if suffix == 0 {
+            BALLISTIC_SPHERE_PROTO_MESH.to_owned()
+        } else {
+            format!("{BALLISTIC_SPHERE_PROTO_MESH}.{suffix:03}")
+        };
+        // Avoid colliding with any scene Object of the same name so
+        // `prepare_instance_cloud` always resolves the standalone `ME` block.
+        if engine.find(Kind::Object, &candidate).is_ok() {
+            continue;
+        }
+        if let Ok(existing) = engine.find(Kind::Mesh, &candidate) {
+            let owned = engine
+                .idprop_get(existing, BALLISTIC_SPHERE_PROTO_PROP)
+                .ok()
+                .and_then(|v| v.as_i64())
+                == Some(1);
+            let local = engine
+                .value(existing)
+                .is_ok_and(|v| v.ptr("id.lib") == 0);
+            if owned && local {
+                return Ok(candidate);
+            }
+            continue;
+        }
+        let tpl = smooth_ballistic_sphere_template();
+        let face_count = tpl.indices.len() / 3;
+        let geom = MeshGeometry {
+            positions: tpl.positions.clone(),
+            edges: tpl.edges.clone(),
+            face_offsets: (0..=face_count).map(|i| (i * 3) as i32).collect(),
+            corner_verts: tpl.indices.iter().map(|&i| i as i32).collect(),
+            uvs: Vec::new(),
+            material_indices: vec![0; face_count],
+            sharp_face: vec![false; face_count],
+            sharp_edge: vec![false; tpl.edges.len()],
+        };
+        let mesh = engine.create(Kind::Mesh, &candidate)?;
+        let init = (|| -> ba_core::dom::Result<String> {
+            engine.mesh_replace(mesh, &geom)?;
+            engine.mesh_attribute_set(
+                mesh,
+                "custom_normal",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::FloatVector,
+                MeshAttributeValues::Floats(tpl.positions.as_flattened()),
+            )?;
+            engine.set_json(mesh, "use_fake_user", json!(true))?;
+            engine.idprop_set(mesh, BALLISTIC_SPHERE_PROTO_PROP, json!(1))?;
+            Ok(engine.value(mesh)?.id_name().to_owned())
+        })();
+        return match init {
+            Ok(name) => Ok(name),
+            Err(failure) => {
+                let _ = engine.remove(mesh);
+                Err(failure)
+            }
+        };
+    }
+    Err(ShimError::invalid(
+        "could not allocate a unique ballistic sphere prototype mesh name",
+    ))
+}
+
+/// Remove any engine-owned ballistic sphere prototype `Mesh` datablock that is
+/// no longer referenced by any `PointCloud` instance cloud or `Object`.
+pub(crate) fn cleanup_unused_ballistic_sphere_protos(engine: &mut NativeEngine) {
+    let mut referenced = BTreeSet::new();
+    for pc in engine.items(Kind::PointCloud) {
+        if let Ok(bytes) = engine.idprop_get_bytes(pc, NativeEngine::INSTANCE_MESH_PROP) {
+            let raw = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
+            if let Ok(name) = std::str::from_utf8(raw)
+                && !name.is_empty()
+            {
+                referenced.insert(name.to_owned());
+            }
+        }
+    }
+    let objects = engine.items(Kind::Object);
+    for mesh in engine.items(Kind::Mesh) {
+        let owned = engine
+            .idprop_get(mesh, BALLISTIC_SPHERE_PROTO_PROP)
+            .ok()
+            .and_then(|v| v.as_i64())
+            == Some(1);
+        if !owned {
+            continue;
+        }
+        let Ok(value) = engine.value(mesh) else {
+            continue;
+        };
+        if value.ptr("id.lib") != 0 || referenced.contains(value.id_name()) {
+            continue;
+        }
+        if objects
+            .iter()
+            .any(|&ob| engine.value(ob).is_ok_and(|v| v.ptr("data") == mesh.old()))
+        {
+            continue;
+        }
+        let _ = engine.set_json(mesh, "use_fake_user", json!(false));
+        let _ = engine.remove(mesh);
+    }
+}
+
+pub(crate) fn upload_ballistic_pointcloud_data(
+    engine: &mut NativeEngine,
+    target: Handle,
+    spheres: &[BallisticSphere],
+    scalars: &[(&'static str, Vec<f32>)],
+    mixed: bool,
+    foam: bool,
+) -> ba_core::dom::Result<()> {
+    let n = spheres.len();
+    if n > i32::MAX as usize {
+        return Err(ShimError::invalid(
+            "ballistic sphere count exceeds Blender point cloud limit",
+        ));
+    }
+    if n == 0 {
+        engine.pointcloud_upload(target, &[], &[], &[], None)?;
+        cleanup_unused_ballistic_sphere_protos(engine);
+        return Ok(());
+    }
+    let positions: Vec<[f32; 3]> = spheres.iter().map(|s| s.centre).collect();
+    let velocities: Vec<[f32; 3]> = spheres.iter().map(|s| s.velocity).collect();
+    let radii: Vec<f32> = spheres.iter().map(BallisticSphere::true_radius).collect();
+    let transforms: Vec<[f32; 12]> = spheres
+        .iter()
+        .map(|s| {
+            let r = s.smooth_instance_radius();
+            let [x, y, z] = s.centre;
+            [r, 0.0, 0.0, x, 0.0, r, 0.0, y, 0.0, 0.0, r, z]
+        })
+        .collect();
+    let zeros = vec![0.0f32; n];
+    let mut columns: BTreeMap<&str, &[f32]> = BTreeMap::new();
+    for (name, values) in scalars {
+        if values.len() != n {
+            return Err(ShimError::value(format!(
+                "point cloud attribute '{name}' count {} does not match point count {n}",
+                values.len()
+            )));
+        }
+        columns.entry(*name).or_insert(values.as_slice());
+    }
+    let mut scalar_refs: Vec<(&str, &[f32])> = vec![
+        ("radius", radii.as_slice()),
+        ("ripple", zeros.as_slice()),
+        ("flow_mix", zeros.as_slice()),
+    ];
+    let mut written: BTreeSet<&str> = [
+        "position",
+        "velocity",
+        "drop_axes",
+        "radius",
+        "ripple",
+        "flow_mix",
+    ]
+    .into_iter()
+    .collect();
+    for (&key, &values) in &columns {
+        if is_mix_channel(key) {
+            continue;
+        }
+        if !mixed && key.starts_with("mix_") {
+            continue;
+        }
+        if !foam && matches!(key, "foam_density" | "foam_edge" | "foam_age") {
+            continue;
+        }
+        if written.insert(key) {
+            scalar_refs.push((key, values));
+        }
+    }
+    if foam {
+        for (source, alias) in [("foam_density", "foam"), ("foam_edge", "edge_foam")] {
+            if !columns.contains_key(alias)
+                && !written.contains(alias)
+                && let Some(&values) = columns.get(source)
+            {
+                written.insert(alias);
+                scalar_refs.push((alias, values));
+            }
+        }
+    }
+    let proto_mesh = ensure_ballistic_sphere_proto(engine)?;
+    engine.instance_cloud_upload(target, &proto_mesh, Some(&proto_mesh), &transforms)?;
+    if !positions.is_empty() {
+        engine.pointcloud_set_attribute(
+            target,
+            "velocity",
+            MeshAttributeType::FloatVector,
+            MeshAttributeValues::Floats(velocities.as_flattened()),
+        )?;
+        for &(name, values) in &scalar_refs {
+            engine.pointcloud_set_attribute(
+                target,
+                name,
+                MeshAttributeType::Float,
+                MeshAttributeValues::Floats(values),
+            )?;
+        }
+        for name in ["flow_a", "flow_b"] {
+            engine.pointcloud_set_attribute(
+                target,
+                name,
+                MeshAttributeType::FloatVector,
+                MeshAttributeValues::Floats(positions.as_flattened()),
+            )?;
+        }
+        if mixed {
+            for (attr, channels) in [
+                ("mix_color", ["mix_color_r", "mix_color_g", "mix_color_b"]),
+                (
+                    "mix_absorption",
+                    [
+                        "mix_absorption_r",
+                        "mix_absorption_g",
+                        "mix_absorption_b",
+                    ],
+                ),
+            ] {
+                let present = channels
+                    .iter()
+                    .filter(|&&channel| columns.contains_key(channel))
+                    .count();
+                if present == 0 {
+                    continue;
+                }
+                if present != 3 {
+                    return Err(ShimError::value(format!(
+                        "incomplete scalar channels for '{attr}'"
+                    )));
+                }
+                let red = columns[channels[0]];
+                let green = columns[channels[1]];
+                let blue = columns[channels[2]];
+                let mut rgb = Vec::with_capacity(n * 3);
+                for i in 0..n {
+                    rgb.extend_from_slice(&[red[i], green[i], blue[i]]);
+                }
+                engine.pointcloud_set_attribute(
+                    target,
+                    attr,
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(rgb.as_slice()),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_pointcloud_object(
+    engine: &mut NativeEngine,
+    name: &str,
+    owner: &str,
+) -> ba_core::dom::Result<Handle> {
+    if name.len() > MAX_NAME {
+        return Err(ShimError::invalid(format!(
+            "ballistic droplet object name '{name}' exceeds {MAX_NAME} bytes"
+        )));
+    }
+    if let Ok(existing) = engine.find(Kind::Object, name) {
+        let is_cloud = engine
+            .ptr(existing, "data")
+            .ok()
+            .flatten()
+            .is_some_and(|data| engine.kind(data).is_ok_and(|kind| kind == Kind::PointCloud));
+        let owned = engine
+            .idprop_get(existing, BALLISTIC_OWNER)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .as_deref()
+            == Some(owner);
+        if !is_cloud || !owned {
+            return Err(ShimError::invalid(format!(
+                "object '{name}' is in use; cannot attach ballistic droplets"
+            )));
+        }
+        return Ok(existing);
+    }
+    let cloud = engine.create(Kind::PointCloud, name)?;
+    let object = match engine.create_object(name, Some(cloud)) {
+        Ok(object) => object,
+        Err(failure) => {
+            let _ = engine.remove(cloud);
+            return Err(failure);
+        }
+    };
+    engine.idprop_set(object, BALLISTIC_OWNER, json!(owner))?;
+    Ok(object)
+}
+
+pub(crate) fn remove_owned_ballistic_pointcloud(
+    engine: &mut NativeEngine,
+    owner: &str,
+) -> ba_core::dom::Result<()> {
+    let name = ballistic_object_name(owner);
+    if let Ok(object) = engine.find(Kind::Object, &name) {
+        let owned = engine
+            .idprop_get(object, BALLISTIC_OWNER)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .as_deref()
+            == Some(owner);
+        let is_cloud = engine
+            .ptr(object, "data")
+            .ok()
+            .flatten()
+            .is_some_and(|data| engine.kind(data).is_ok_and(|kind| kind == Kind::PointCloud));
+        if !owned || !is_cloud {
+            return Ok(());
+        }
+        let data = engine.ptr(object, "data")?;
+        engine.remove_object_unlinking(object)?;
+        if let Some(cloud) = data {
+            let removable =
+                engine.kind(cloud)? == Kind::PointCloud && engine.value(cloud)?.int("id.us") == 0;
+            if removable {
+                engine.remove(cloud)?;
+            }
+        }
+        cleanup_unused_ballistic_sphere_protos(engine);
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_ballistic_pointcloud(
+    engine: &mut NativeEngine,
+    owner_object: &str,
+    spheres: &[BallisticSphere],
+    scalars: &[(&'static str, Vec<f32>)],
+    mixed: bool,
+    foam: bool,
+) -> ba_core::dom::Result<Option<String>> {
+    if spheres.is_empty() {
+        remove_owned_ballistic_pointcloud(engine, owner_object)?;
+        return Ok(None);
+    }
+    let owner = engine.find(Kind::Object, owner_object)?;
+    let name = ballistic_object_name(owner_object);
+    let drops = ensure_pointcloud_object(engine, &name, owner_object)?;
+    // Parent the companion cloud directly to the liquid object with an
+    // identity local transform (and identity parent inverse) so it inherits
+    // the owner's full world transform, including parent-inverse offsets,
+    // axis-angle rotations, delta transforms, animation, and constraints.
+    engine.set_ptr(drops, "parent", Some(owner))?;
+    engine.set_json(drops, "location", json!([0.0, 0.0, 0.0]))?;
+    engine.set_json(drops, "rotation_mode", json!("XYZ"))?;
+    engine.set_json(drops, "rotation_euler", json!([0.0, 0.0, 0.0]))?;
+    engine.set_json(drops, "scale", json!([1.0, 1.0, 1.0]))?;
+    for property in [
+        "hide_render",
+        "hide_viewport",
+        "visible_camera",
+        "visible_diffuse",
+        "visible_glossy",
+        "visible_transmission",
+        "visible_volume_scatter",
+        "visible_shadow",
+    ] {
+        if let Ok(value) = engine.get_json(owner, property) {
+            engine.set_json(drops, property, value)?;
+        }
+    }
+    // Mirror the owner's collection memberships so collection-level render
+    // hiding, view-layer exclusion, and holdout flags affect both objects.
+    let mut collections = engine.items(Kind::Collection);
+    for sc in engine.items(Kind::Scene) {
+        if let Some(master) = engine.ptr(sc, "master_collection")?
+            && !collections.contains(&master)
+        {
+            collections.push(master);
+        }
+    }
+    for collection in collections {
+        let members = engine.collection_items(collection, "objects")?;
+        let owner_in = members.contains(&owner);
+        let drops_in = members.contains(&drops);
+        if owner_in && !drops_in {
+            engine.link_object(collection, drops)?;
+        } else if !owner_in && drops_in {
+            engine.unlink_object(collection, drops)?;
+        }
+    }
+    let owner_material = engine.material_slots(owner)?.first().copied().flatten();
+    match (
+        owner_material,
+        engine.material_slots(drops)?.first().copied(),
+    ) {
+        (Some(material), None) => engine.append_material(drops, material)?,
+        (Some(material), Some(Some(current))) if current == material => {}
+        (Some(material), Some(_)) => {
+            engine.set_material_slot(drops, 0, Some(material))?;
+        }
+        (None, Some(_)) => {
+            if let Some(data) = engine.ptr(drops, "data")? {
+                engine.clear_materials(data)?;
+            }
+        }
+        (None, None) => {}
+    }
+    upload_ballistic_pointcloud_data(engine, drops, spheres, scalars, mixed, foam)?;
+    Ok(Some(name))
+}
+
 /// Upload the last sample of each layer: the liquid into `base`, every other layer into
 /// `<base>.<layer>`.
 pub(super) fn last(
@@ -516,6 +950,7 @@ pub(super) fn last(
     seq: &Sequence,
     base: &str,
     surfaces: BTreeMap<Layer, Surface>,
+    liquid_spheres: Option<&(Vec<BallisticSphere>, PointFields)>,
     materials: &BTreeMap<Layer, String>,
 ) -> Result<Vec<String>, CommandError> {
     let engine = &mut *ctx.engine;
@@ -527,7 +962,29 @@ pub(super) fn last(
         let opts = UploadOptions::for_sequence(seq, layer, seq.frame_end);
         upload_with_options(engine, &name, &surface, None, opts)?;
         materials.bind(engine, &name, layer, user).map_err(error)?;
+        let drops_name = if layer == Layer::Liquid {
+            if let Some((spheres, sphere_scalars)) = liquid_spheres {
+                sync_ballistic_pointcloud(
+                    engine,
+                    &name,
+                    spheres,
+                    sphere_scalars,
+                    opts.mixed,
+                    opts.foam,
+                )
+                .map_err(|failure| error(text(failure)))?
+            } else {
+                remove_owned_ballistic_pointcloud(engine, &name)
+                    .map_err(|failure| error(text(failure)))?;
+                None
+            }
+        } else {
+            None
+        };
         names.push(name);
+        if let Some(drops) = drops_name {
+            names.push(drops);
+        }
     }
     Ok(names)
 }
@@ -617,7 +1074,9 @@ fn replaceable(engine: &NativeEngine, group: Handle, base: &str) -> Result<bool,
     others.push(master);
     for object in objects(group)? {
         let kind = scene::object_type(engine, object).map_err(|e| e.message)?;
-        if !owned(engine, object, base) || !matches!(kind.as_str(), "MESH" | "VOLUME") {
+        if !owned(engine, object, base)
+            || !matches!(kind.as_str(), "MESH" | "VOLUME" | "POINTCLOUD")
+        {
             return Ok(false);
         }
         for &other in &others {
@@ -634,17 +1093,28 @@ fn remove_mesh(engine: &mut NativeEngine, object: Handle) -> Result<(), String> 
     let value = engine.value(object).map_err(text)?;
     // The addresses are the references we have actually checked. Names can be shared
     // between local IDs and a linked library.
-    let mesh = value.ptr("data");
-    let volume = value
-        .follow("data")
+    let data = value.follow("data");
+    let mesh = data
+        .as_ref()
+        .filter(|data| data.ty() == "Mesh")
+        .map(|data| data.old())
+        .unwrap_or(0);
+    let volume = data
+        .as_ref()
         .filter(|data| data.ty() == "Volume")
-        .map(|data| data.old());
+        .map(|data| data.old())
+        .unwrap_or(0);
+    let pointcloud = data
+        .as_ref()
+        .filter(|data| data.ty() == "PointCloud")
+        .map(|data| data.old())
+        .unwrap_or(0);
     let action = value.follow("adt").map_or(0, |adt| adt.ptr("action"));
     engine.remove(object).map_err(text)?;
     let in_use = |engine: &NativeEngine, kind: Kind, id: Handle| {
         engine.items(Kind::Object).into_iter().any(|other| {
             engine.value(other).is_ok_and(|other| match kind {
-                Kind::Mesh | Kind::Volume => other.ptr("data") == id.old(),
+                Kind::Mesh | Kind::Volume | Kind::PointCloud => other.ptr("data") == id.old(),
                 _ => other
                     .follow("adt")
                     .is_some_and(|adt| adt.ptr("action") == id.old()),
@@ -653,7 +1123,8 @@ fn remove_mesh(engine: &mut NativeEngine, object: Handle) -> Result<(), String> 
     };
     for (kind, id) in [
         (Kind::Mesh, mesh),
-        (Kind::Volume, volume.unwrap_or(0)),
+        (Kind::Volume, volume),
+        (Kind::PointCloud, pointcloud),
         (Kind::Action, action),
     ] {
         if id != 0
@@ -669,6 +1140,9 @@ fn remove_mesh(engine: &mut NativeEngine, object: Handle) -> Result<(), String> 
                 eprintln!("Fluid playback: keeping referenced data: {failure}");
             }
         }
+    }
+    if pointcloud != 0 {
+        cleanup_unused_ballistic_sphere_protos(engine);
     }
     Ok(())
 }
@@ -991,6 +1465,28 @@ pub(super) fn keyed(
         }
         for sample in track {
             cancelled()?;
+            if layer == Layer::Liquid {
+                let parts = seq
+                    .load_liquid_parts(dir, sample.frame)
+                    .map_err(|e| error(e.to_string()))?;
+                if !parts.surface.mesh.positions.is_empty() {
+                    samples.push((
+                        Layer::Liquid,
+                        sample.frame,
+                        format!("{base}.liquid.{:04}", sample.frame),
+                        false,
+                    ));
+                }
+                if !parts.spheres.is_empty() {
+                    samples.push((
+                        Layer::Liquid,
+                        sample.frame,
+                        format!("{base}.drops.{:04}", sample.frame),
+                        true,
+                    ));
+                }
+                continue;
+            }
             let surface = seq
                 .load(dir, layer, sample.frame)
                 .map_err(|e| error(e.to_string()))?;
@@ -998,11 +1494,11 @@ pub(super) fn keyed(
                 continue;
             }
             let name = format!("{base}.{}.{:04}", layer.name(), sample.frame);
-            samples.push((layer, sample.frame, name));
+            samples.push((layer, sample.frame, name, false));
         }
     }
     let looks = take_previous(engine, base)?;
-    for (_, _, name) in &samples {
+    for (_, _, name, _) in &samples {
         if engine.find(Kind::Object, name).is_ok() {
             return Err(error(format!(
                 "object '{name}' is in use; choose a new output_object"
@@ -1019,13 +1515,33 @@ pub(super) fn keyed(
     let materials = Materials::resolve(engine, seq, materials).map_err(error)?;
     scene::ensure_collection(engine, base)?;
     set_owner(engine, Kind::Collection, base, base).map_err(error)?;
-    for (layer, frame, name) in &samples {
+    for (layer, frame, name, is_drops) in &samples {
         cancelled()?;
-        upload(engine, name, &Surface::default())?;
+        if *is_drops {
+            let cloud = engine
+                .create(Kind::PointCloud, name)
+                .map_err(|e| error(text(e)))?;
+            let object = match engine.create_object(name, Some(cloud)) {
+                Ok(object) => object,
+                Err(failure) => {
+                    let _ = engine.remove(cloud);
+                    return Err(error(text(failure)));
+                }
+            };
+            engine
+                .idprop_set(object, BALLISTIC_OWNER, json!(base))
+                .map_err(|e| error(text(e)))?;
+        } else {
+            upload(engine, name, &Surface::default())?;
+        }
         scene::move_to_collection(engine, name, base)?;
         set_owner(engine, Kind::Object, name, base).map_err(error)?;
+        let material_layer = if *is_drops { Layer::Liquid } else { *layer };
+        let saved_look = looks.get(name).copied().or_else(|| {
+            is_drops.then(|| looks.get(&format!("{base}.liquid.{frame:04}")).copied())?
+        });
         materials
-            .bind(engine, name, *layer, looks.get(name).copied())
+            .bind(engine, name, material_layer, saved_look)
             .map_err(error)?;
         let after = frame
             .saturating_add(seq.output.stride)
@@ -1045,18 +1561,52 @@ pub(super) fn keyed(
             Some(base),
         )?;
     }
-    for (layer, frame, name) in &samples {
+    let mut liquid_parts: Option<(u32, LiquidParts)> = None;
+    for (layer, frame, name, is_drops) in &samples {
         cancelled()?;
-        let surface = seq
-            .load(dir, *layer, *frame)
-            .map_err(|e| error(e.to_string()))?;
-        let opts = UploadOptions::for_sequence(seq, *layer, *frame);
-        upload_with_options(engine, name, &surface, None, opts)?;
+        if *layer == Layer::Liquid {
+            if liquid_parts
+                .as_ref()
+                .is_none_or(|(cached, _)| cached != frame)
+            {
+                liquid_parts = Some((
+                    *frame,
+                    seq.load_liquid_parts(dir, *frame)
+                        .map_err(|e| error(e.to_string()))?,
+                ));
+            }
+            let (_, parts) = liquid_parts
+                .as_ref()
+                .expect("liquid parts loaded for the sample");
+            let opts = UploadOptions::for_sequence(seq, *layer, *frame);
+            if *is_drops {
+                let object = engine
+                    .find(Kind::Object, name)
+                    .map_err(|e| error(text(e)))?;
+                upload_ballistic_pointcloud_data(
+                    engine,
+                    object,
+                    &parts.spheres,
+                    &parts.sphere_scalars,
+                    opts.mixed,
+                    opts.foam,
+                )
+                .map_err(|e| error(text(e)))?;
+            } else {
+                upload_with_options(engine, name, &parts.surface, None, opts)?;
+            }
+        } else {
+            let surface = seq
+                .load(dir, *layer, *frame)
+                .map_err(|e| error(e.to_string()))?;
+            let opts = UploadOptions::for_sequence(seq, *layer, *frame);
+            upload_with_options(engine, name, &surface, None, opts)?;
+        }
     }
     // A visibility key holds until the next one: without that, a sample that plays for
     // several frames would fade to hidden between its keys.
     let mut patches = engine.field_edits();
-    for (_, _, name) in &samples {
+    for (_, _, name, _) in &samples {
         scene::shape_keys(
             engine,
             &mut patches,
@@ -1066,7 +1616,7 @@ pub(super) fn keyed(
         )?;
     }
     engine.apply_fields(patches)?;
-    let mut names: Vec<String> = samples.into_iter().map(|(_, _, name)| name).collect();
+    let mut names: Vec<String> = samples.into_iter().map(|(_, _, name, _)| name).collect();
     if let Some(name) = volume_name {
         names.push(name);
     }
@@ -1652,13 +2202,49 @@ pub(super) fn load(
             "elapsed_ms": round_ms(elapsed.as_secs_f64() * 1000.0),
         }));
     }
-    let surface = seq.load(dir, layer, frame).map_err(fluid_error)?;
-    let vertices = surface.mesh.vertex_count();
-    let triangles = surface.mesh.triangle_count();
-    let bounds = bounds(&surface.mesh.positions);
-    let decoded = started.elapsed();
+    let decoded;
+    let (vertices, triangles, bounds, drops) = if layer == Layer::Liquid {
+        let parts = seq.load_liquid_parts(dir, frame).map_err(fluid_error)?;
+        let vertices = parts.surface.mesh.vertex_count();
+        let triangles = parts.surface.mesh.triangle_count();
+        let bounds = if parts.surface.mesh.positions.is_empty() {
+            let centres: Vec<[f32; 3]> = parts.spheres.iter().map(|s| s.centre).collect();
+            bounds(&centres)
+        } else {
+            bounds(&parts.surface.mesh.positions)
+        };
+        decoded = started.elapsed();
+        let engine = &mut *ctx.engine;
+        seek_frame(engine, &seq, &materials, &object, layer, frame, &parts.surface)?;
+        let opts = UploadOptions::for_sequence(&seq, layer, frame);
+        let drops_object = sync_ballistic_pointcloud(
+            engine,
+            &object,
+            &parts.spheres,
+            &parts.sphere_scalars,
+            opts.mixed,
+            opts.foam,
+        )
+        .map_err(|failure| error(text(failure)))?;
+        let drops = if parts.spheres.is_empty() {
+            None
+        } else {
+            Some((parts.spheres.len(), drops_object))
+        };
+        (vertices, triangles, bounds, drops)
+    } else {
+        let surface = seq.load(dir, layer, frame).map_err(fluid_error)?;
+        let vertices = surface.mesh.vertex_count();
+        let triangles = surface.mesh.triangle_count();
+        let bounds = bounds(&surface.mesh.positions);
+        decoded = started.elapsed();
+        let engine = &mut *ctx.engine;
+        seek_frame(engine, &seq, &materials, &object, layer, frame, &surface)?;
+        remove_owned_ballistic_pointcloud(engine, &object)
+            .map_err(|failure| error(text(failure)))?;
+        (vertices, triangles, bounds, None)
+    };
     let engine = &mut *ctx.engine;
-    seek_frame(engine, &seq, &materials, &object, layer, frame, &surface)?;
     // Only what the uploaded mesh really carries is reported.
     let carried = mesh_attributes(engine, &object)?;
     let attributes: Vec<&str> = seq
@@ -1667,13 +2253,18 @@ pub(super) fn load(
         .filter(|name| carried.iter().any(|found| found == name))
         .collect();
     let elapsed = started.elapsed();
-    Ok(json!({
+    let mut result = json!({
         "object":object, "frame":frame, "layer":layer, "vertices":vertices, "triangles":triangles,
         "attributes": attributes, "bounds":bounds, "uploads":1,
         "decode_ms":round_ms(decoded.as_secs_f64()*1000.0),
         "upload_ms":round_ms((elapsed-decoded).as_secs_f64()*1000.0),
         "elapsed_ms":round_ms(elapsed.as_secs_f64()*1000.0),
-    }))
+    });
+    if let Some((count, drops_object)) = drops {
+        result["ballistic_spheres"] = json!(count);
+        result["drops_object"] = json!(drops_object);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2734,6 +3325,375 @@ mod tests {
             session.engine.value(again).unwrap().id_name(),
             bound.as_str()
         );
+    }
+
+    fn written_ballistic(root: &Path, name: &str) -> (PathBuf, Vec<BallisticSphere>) {
+        use ba_fluid_gpu::export::{BfluidFrame, BfluidWriteOptions, write_bfluid_v2_bytes};
+        use ba_fluid_gpu::mesher::{
+            BALLISTIC_SPHERE_TRIANGLES, BALLISTIC_SPHERE_VERTICES, FluidMesh,
+        };
+        use ba_fluid_gpu::sequence::encode_scalars_v2_bytes;
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spheres = vec![
+            BallisticSphere {
+                centre: [0.5, 0.25, 0.75],
+                radius: 0.04,
+                velocity: [1.0, -2.0, 0.5],
+            },
+            BallisticSphere {
+                centre: [1.5, -0.5, 0.25],
+                radius: 0.03,
+                velocity: [-0.5, 0.25, 3.0],
+            },
+            BallisticSphere {
+                centre: [-0.25, 0.75, 1.25],
+                radius: 0.05,
+                velocity: [0.0, 1.5, -1.0],
+            },
+        ];
+        let mesh = || FluidMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            velocities: vec![[0.25, 0.5, -0.75]; 3],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        let empty: &[BallisticSphere] = &[];
+        let mut rows = Vec::new();
+        for (frame, frame_spheres) in [(1u32, spheres.as_slice()), (2u32, empty)] {
+            let frame_data = BfluidFrame {
+                frame,
+                mesh: mesh(),
+                whitewater: vec![],
+            };
+            let bytes = write_bfluid_v2_bytes(
+                &frame_data,
+                frame_spheres,
+                &BfluidWriteOptions::lossless(),
+            )
+            .unwrap();
+            std::fs::write(dir.join(Layer::Liquid.file(frame)), &bytes).unwrap();
+            let compact = 3 + frame_spheres.len();
+            let columns: Vec<(&'static str, Vec<f32>)> = [
+                ("foam_density", 0.1f32),
+                ("foam_edge", 0.2f32),
+                ("foam_age", 0.3f32),
+            ]
+            .into_iter()
+            .map(|(column, base)| {
+                (
+                    column,
+                    (0..compact)
+                        .map(|i| base + i as f32 * 0.05)
+                        .collect::<Vec<f32>>(),
+                )
+            })
+            .collect();
+            let scalar_bytes = encode_scalars_v2_bytes(
+                frame,
+                compact,
+                &columns,
+                ba_fluid_gpu::CacheCompression::Lossless,
+            )
+            .unwrap();
+            std::fs::write(dir.join(format!("frame_{frame:04}.scalars")), &scalar_bytes).unwrap();
+            rows.push(json!({
+                "frame": frame,
+                "vertices": 3 + frame_spheres.len() * BALLISTIC_SPHERE_VERTICES,
+                "triangles": 1 + frame_spheres.len() * BALLISTIC_SPHERE_TRIANGLES,
+                "bytes": bytes.len(),
+                "blake3": blake3::hash(&bytes).to_hex().to_string(),
+                "scalars": {
+                    "bytes": scalar_bytes.len(),
+                    "blake3": blake3::hash(&scalar_bytes).to_hex().to_string(),
+                },
+            }));
+        }
+        let manifest = json!({
+            "version": 9,
+            "recipe": "ballistic-test",
+            "frame_start": 1,
+            "frame_end": 2,
+            "output": {
+                "layers": null, "preroll": 0, "stride": 1,
+                "include_velocity": true, "no_mesh": false, "sidecar": null,
+            },
+            "fps": 24.0,
+            "resolution": [16, 16, 16],
+            "domain_min": [-1.0, -1.0, -3.0],
+            "domain_max": [7.0, 7.0, 1.0],
+            "thin_film": null,
+            "shallow_water": null,
+            "look": "water",
+            "auto_material": false,
+            "foam": serde_json::to_value(ba_fluid_gpu::FoamConfig::default()).unwrap(),
+            "layers": {"liquid": rows},
+        });
+        let sequence: Sequence = serde_json::from_value(manifest).unwrap();
+        sequence.seal(&dir).unwrap();
+        (dir, spheres)
+    }
+
+    fn assert_ballistic_cloud(engine: &NativeEngine, object: &str, spheres: &[BallisticSphere]) {
+        use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
+        let handle = engine.find(Kind::Object, object).unwrap();
+        assert_eq!(scene::object_type(engine, handle).unwrap(), "POINTCLOUD");
+        assert_eq!(
+            engine.pointcloud_point_count(handle).unwrap(),
+            spheres.len()
+        );
+        let names = engine.pointcloud_attribute_names(handle).unwrap();
+        for required in [
+            "position",
+            "velocity",
+            "radius",
+            "ripple",
+            "flow_mix",
+            "flow_a",
+            "flow_b",
+            "foam_density",
+            "foam_edge",
+            "foam_age",
+            "foam",
+            "edge_foam",
+        ] {
+            assert!(
+                names.iter().any(|name| name == required),
+                "{object}: missing {required}: {names:?}"
+            );
+        }
+        let data = engine.ptr(handle, "data").unwrap().unwrap();
+        let cloud = read_pointcloud_data(engine.document(), data.old()).unwrap();
+        assert_eq!(cloud.count, spheres.len());
+        let positions: Vec<[f32; 3]> = spheres.iter().map(|s| s.centre).collect();
+        assert_eq!(cloud.positions, positions);
+        assert_eq!(
+            cloud.radii,
+            spheres
+                .iter()
+                .map(BallisticSphere::true_radius)
+                .collect::<Vec<_>>()
+        );
+        let float = |name: &str| -> Vec<f32> {
+            match cloud
+                .attrs
+                .iter()
+                .find_map(|(attr, values)| (attr == name).then_some(values))
+            {
+                Some(PointAttrValues::Float(values)) => values.clone(),
+                other => panic!("{object}: attribute {name}: {other:?}"),
+            }
+        };
+        let float3 = |name: &str| -> Vec<[f32; 3]> {
+            match cloud
+                .attrs
+                .iter()
+                .find_map(|(attr, values)| (attr == name).then_some(values))
+            {
+                Some(PointAttrValues::Float3(values)) => values.clone(),
+                other => panic!("{object}: attribute {name}: {other:?}"),
+            }
+        };
+        let velocities: Vec<[f32; 3]> = spheres.iter().map(|s| s.velocity).collect();
+        assert_eq!(float3("velocity"), velocities);
+        assert_eq!(float3("flow_a"), positions);
+        assert_eq!(float3("flow_b"), positions);
+        assert_eq!(float("ripple"), vec![0.0; spheres.len()]);
+        assert_eq!(float("flow_mix"), vec![0.0; spheres.len()]);
+        let density = float("foam_density");
+        let edge = float("foam_edge");
+        let age = float("foam_age");
+        let expected = |base: f32| -> Vec<f32> {
+            (0..spheres.len())
+                .map(|i| base + (3 + i) as f32 * 0.05)
+                .collect()
+        };
+        assert_eq!(density, expected(0.1));
+        assert_eq!(edge, expected(0.2));
+        assert_eq!(age, expected(0.3));
+        assert_eq!(float("foam"), density);
+        assert_eq!(float("edge_foam"), edge);
+        assert!(engine.is_instance_cloud(handle));
+        let proto_bytes = engine
+            .idprop_get_bytes(data, NativeEngine::INSTANCE_MESH_PROP)
+            .unwrap();
+        let proto_name = std::str::from_utf8(
+            proto_bytes.split(|&b| b == 0).next().unwrap_or(&proto_bytes),
+        )
+        .unwrap();
+        assert_eq!(proto_name, BALLISTIC_SPHERE_PROTO_MESH);
+        assert!(
+            engine.find(Kind::Object, proto_name).is_err(),
+            "prototype mesh must not create a scene Object"
+        );
+        let proto = engine.find(Kind::Mesh, proto_name).unwrap();
+        assert_eq!(
+            engine.get_json(proto, "use_fake_user").unwrap(),
+            json!(true)
+        );
+        let geom = engine.mesh_geometry(proto).unwrap();
+        assert_eq!(
+            geom.positions.len(),
+            ba_fluid_gpu::mesher::SMOOTH_BALLISTIC_SPHERE_VERTICES
+        );
+        assert_eq!(
+            geom.corner_verts.len(),
+            ba_fluid_gpu::mesher::SMOOTH_BALLISTIC_SPHERE_TRIANGLES * 3
+        );
+        assert!(geom.sharp_face.iter().all(|&sharp| !sharp));
+        let expected_x: Vec<[f32; 3]> = spheres
+            .iter()
+            .map(|s| [s.smooth_instance_radius(), 0.0, 0.0])
+            .collect();
+        let expected_y: Vec<[f32; 3]> = spheres
+            .iter()
+            .map(|s| [0.0, s.smooth_instance_radius(), 0.0])
+            .collect();
+        let expected_z: Vec<[f32; 3]> = spheres
+            .iter()
+            .map(|s| [0.0, 0.0, s.smooth_instance_radius()])
+            .collect();
+        assert_eq!(float3(".baku_inst_x"), expected_x);
+        assert_eq!(float3(".baku_inst_y"), expected_y);
+        assert_eq!(float3(".baku_inst_z"), expected_z);
+    }
+
+    #[test]
+    fn ballistic_droplets_publish_as_pointclouds_and_clean_up() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let (_dir, spheres) = written_ballistic(root.path(), "ballistic");
+        session.engine.create(Kind::Material, "Looks").unwrap();
+        let seek = |session: &mut Session, frame: u32| -> Value {
+            session
+                .run(
+                    "fluid.load_sequence_frame",
+                    json!({"sequence_dir": "ballistic", "frame": frame, "object": "Seek",
+                        "materials": {"liquid": "Looks"}}),
+                )
+                .unwrap()
+        };
+        let result = seek(&mut session, 1);
+        assert_eq!(result["ballistic_spheres"], json!(3));
+        assert_eq!(result["drops_object"], json!("Seek.drops"));
+        assert_eq!(result["vertices"], json!(3));
+        assert_eq!(result["triangles"], json!(1));
+        assert_eq!(
+            result["bounds"],
+            json!(bounds(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+        );
+        let owner = session.engine.find(Kind::Object, "Seek").unwrap();
+        let drops = session.engine.find(Kind::Object, "Seek.drops").unwrap();
+        let material = session.engine.find(Kind::Material, "Looks").unwrap();
+        assert_eq!(
+            session.engine.material_slots(owner).unwrap(),
+            vec![Some(material)]
+        );
+        assert_eq!(
+            session.engine.material_slots(drops).unwrap(),
+            vec![Some(material)]
+        );
+        assert_eq!(
+            session.engine.idprop_get(drops, BALLISTIC_OWNER).unwrap(),
+            json!("Seek")
+        );
+        assert_eq!(count(&session.engine, Kind::PointCloud), 1);
+        assert_ballistic_cloud(&session.engine, "Seek.drops", &spheres);
+
+        let result = seek(&mut session, 2);
+        assert!(result.get("ballistic_spheres").is_none());
+        assert!(result.get("drops_object").is_none());
+        assert!(session.engine.find(Kind::Object, "Seek.drops").is_err());
+        assert_eq!(count(&session.engine, Kind::PointCloud), 0);
+        assert!(
+            session
+                .engine
+                .find(Kind::Mesh, BALLISTIC_SPHERE_PROTO_MESH)
+                .is_err(),
+            "unused ballistic sphere prototype mesh must be removed"
+        );
+
+        let imported = session
+            .run(
+                "fluid.import_sequence",
+                json!({"sequence_dir": "ballistic", "output_object": "Take",
+                    "materials": {"liquid": "Looks"}}),
+            )
+            .unwrap();
+        assert_eq!(imported["uploads"], json!(3));
+        let collection_names = |engine: &NativeEngine| -> Vec<String> {
+            let collection = engine.find(Kind::Collection, "Take").unwrap();
+            let mut names: Vec<String> = engine
+                .collection_items(collection, "objects")
+                .unwrap()
+                .into_iter()
+                .map(|object| scene::name(engine, object).unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            collection_names(&session.engine),
+            ["Take.drops.0001", "Take.liquid.0001", "Take.liquid.0002"]
+        );
+        assert!(
+            session
+                .engine
+                .find(Kind::Object, "Take.drops.0002")
+                .is_err()
+        );
+        let drops = session.engine.find(Kind::Object, "Take.drops.0001").unwrap();
+        assert_eq!(
+            session.engine.idprop_get(drops, BALLISTIC_OWNER).unwrap(),
+            json!("Take")
+        );
+        assert_ballistic_cloud(&session.engine, "Take.drops.0001", &spheres);
+        let liquid = session
+            .engine
+            .find(Kind::Object, "Take.liquid.0001")
+            .unwrap();
+        assert_eq!(
+            session.engine.material_slots(drops).unwrap(),
+            vec![Some(material)]
+        );
+        assert_eq!(
+            session.engine.material_slots(liquid).unwrap(),
+            vec![Some(material)]
+        );
+        for property in ["hide_render", "hide_viewport"] {
+            assert_eq!(
+                synthetic::keys(&session.engine, "Take.drops.0001", property),
+                [(0, true), (1, false), (2, true)]
+            );
+            synthetic::assert_held(&session.engine, "Take.drops.0001", property);
+        }
+        assert_eq!(count(&session.engine, Kind::PointCloud), 1);
+
+        session
+            .run(
+                "fluid.import_sequence",
+                json!({"sequence_dir": "ballistic", "output_object": "Take",
+                    "materials": {"liquid": "Looks"}}),
+            )
+            .unwrap();
+        assert_eq!(count(&session.engine, Kind::PointCloud), 1);
+        assert_eq!(
+            collection_names(&session.engine),
+            ["Take.drops.0001", "Take.liquid.0001", "Take.liquid.0002"]
+        );
+        assert!(
+            session
+                .engine
+                .find(Kind::Object, "Take.drops.0002")
+                .is_err()
+        );
+        assert_ballistic_cloud(&session.engine, "Take.drops.0001", &spheres);
+        // Standalone prototype mesh survives a .blend save/reload and orphan purge.
+        let saved = session.engine.exact_save();
+        let mut reloaded = NativeEngine::from_bytes(saved).unwrap();
+        let _ = reloaded.orphans_purge(true, false, true).unwrap();
+        assert_ballistic_cloud(&reloaded, "Take.drops.0001", &spheres);
     }
 
     #[test]
