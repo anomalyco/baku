@@ -544,6 +544,95 @@ pub fn discover_local(
     }))
 }
 
+pub fn preflight_local(
+    e: ba_commands.dom.NativeEngine,
+    frames: [i32],
+) -> Result<(), ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    let local_opt = match discover_local(e, frames) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.LOCAL_ONLY)),
+    }
+    let .Some(local) = local_opt else { return .Ok(()) }
+    preflight_local_tracks(local, frames)
+}
+
+priv fn preflight_required_file(path: str) -> Result<(), ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    if !ba_commands.path.is_abs(path.clone()) {
+        if !ba_commands.path.exists(path.clone()) {
+            return .Err(ba_commands.render_export.policy.ExportError.missing_path("file not found", path))
+        }
+        return .Ok(())
+    }
+    match ba_commands.render_export.policy.check_home_asset(path.clone(), true) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn preflight_local_tracks(
+    local: Local,
+    frames: [i32],
+) -> Result<(), ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    let ti: u64 = 0u64
+    while ti < local.tracks.len() {
+        let track = local.tracks[ti]
+        let fi: u64 = 0u64
+        while fi < frames.len() {
+            let frame: i32 = frames[fi]
+            if track.layer == LAYER_VDB {
+                preflight_required_file(track.path.clone())?
+            } else {
+                let mapped_opt: Option<i32> = map_sample_frame(track.frames, frame)
+                let .Some(mapped) = mapped_opt else {
+                    let msg: str = "${track.name}: scene frame ${frame} outside baku_fluid_frames"
+                    return .Err(ba_commands.render_export.policy.ExportError.missing(msg))
+                }
+                let sample_opt: Option<str> = if track.indexed {
+                    sequence_sample_path(track.dir.clone(), track.layer, mapped)
+                } else {
+                    unindexed_sample_path(track.path.clone(), track.direct, track.layer, mapped)
+                }
+                match sample_opt {
+                    .Some(p) => preflight_required_file(p)?,
+                    .None => (),
+                }
+            }
+            fi = fi + 1u64
+        }
+        ti = ti + 1u64
+    }
+    let si: u64 = 0u64
+    while si < local.snow.len() {
+        let track = local.snow[si]
+        let fi: u64 = 0u64
+        while fi < frames.len() {
+            let frame: i32 = frames[fi]
+            let fpath: str = match snow_frame_path(track.path.clone(), frame) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    return .Err(ba_commands.render_export.policy.ExportError.missing("${track.target_object}: ${msg}"))
+                },
+            }
+            preflight_required_file(fpath)?
+            fi = fi + 1u64
+        }
+        si = si + 1u64
+    }
+    let li: u64 = 0u64
+    while li < local.liquid01.len() {
+        let track = local.liquid01[li]
+        let fi: u64 = 0u64
+        while fi < frames.len() {
+            let frame: i32 = frames[fi]
+            let number: u32 = std.num.max(frame, 0i32).to_u32()
+            let p: str = ba_commands.path.join(track.path.clone(), liquid_frame_name(number))
+            preflight_required_file(p)?
+            fi = fi + 1u64
+        }
+        li = li + 1u64
+    }
+    .Ok(())
+}
 // ---------------------------------------------------------------------------
 // Public pack: emit BASIM001 trailer + inline BFLD/BSAT/BSNOW002/BCHK payloads
 // ---------------------------------------------------------------------------
@@ -2729,10 +2818,22 @@ fn unindexed_sample_path(path: str, direct: bool, layer_u8: u8, frame: i32) -> O
     }
 }
 
+fn sim_missing_data(path: str, cause: str) -> ba_protocol.CommandError {
+    let msg: str = "missing simulation cache data: '${path}' (${cause})"
+    let d = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v("missing_data"))
+    ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v("${path}: ${cause}"))
+    let hint: str = "Restore or regenerate the missing or corrupt simulation cache frame, then retry."
+    ba_commands.jv.err_state_hint(msg, hint).with_details(d)
+}
+
 fn append_file_span(path: str, mut out: Vec<u8>) -> Result<(u64, u64), ba_protocol.CommandError> needs { std.sys.Fs } {
-    let data: Vec<u8> = match ba_commands.path.read_bytes(path) {
+    let data: Vec<u8> = match ba_commands.path.read_bytes(path.clone()) {
         .Ok(b) => b,
-        .Err(err) => return .Err(ba_commands.jv.err_io("append file span", path, err)),
+        .Err(err) => {
+            let cause: str = "file is missing or unreadable (${ba_commands.jv.io_kind_str(err.kind)})"
+            return .Err(sim_missing_data(path, cause))
+        },
     }
     let start: u64 = out.len()
     for i in 0..data.len() {
@@ -2834,23 +2935,22 @@ priv fn snow_chunk_file_name(h: [u8; 32]) -> str {
 }
 
 fn inspect_bsnow_chunks(path: str) -> Result<Vec<[u8; 32]>, ba_protocol.CommandError> needs { std.sys.Fs } {
-    let bytes: Vec<u8> = match ba_commands.path.read_bytes(path) {
+    let bytes: Vec<u8> = match ba_commands.path.read_bytes(path.clone()) {
         .Ok(b) => b,
-        .Err(err) => return .Err(ba_commands.jv.err_io("read bsnow", path, err)),
+        .Err(err) => {
+            let cause: str = "file is missing or unreadable (${ba_commands.jv.io_kind_str(err.kind)})"
+            return .Err(sim_missing_data(path, cause))
+        },
     }
     if bytes.len() < 16u64 {
-        return .Err(ba_commands.jv.err_state_hint(
-            "truncated BSNOW header", "BSNOW002 headers are >= 160 bytes."))
+        return .Err(sim_missing_data(path, "truncated BSNOW header"))
     }
     let head: [u8; 8] = [0u8; 8]
     for i in 0..8u64 {
         head[i] = bytes[i]
     }
     if head != BSNOW_OUTER_MAGIC {
-        return .Err(ba_commands.jv.err_state_hint(
-            "unsupported .bsnow format (expected BSNOW002)",
-            "BSNOW002 caches are required; legacy BSNOW001 files are unsupported.",
-        ))
+        return .Err(sim_missing_data(path, "unsupported .bsnow format (expected BSNOW002)"))
     }
     match ba_commands.codec.sim.decode_bsnow002_header(bytes.view_of()) {
         .Ok(hdr) => {
@@ -2870,8 +2970,7 @@ fn inspect_bsnow_chunks(path: str) -> Result<Vec<[u8; 32]>, ba_protocol.CommandE
             }
             .Ok(hashes)
         },
-        .Err(msg) => .Err(ba_commands.jv.err_state_hint(
-            "BSNOW002 chunk scan failed: $msg", ""))
+        .Err(msg) => .Err(sim_missing_data(path, "BSNOW002 chunk scan failed: ${msg}")),
     }
 }
 

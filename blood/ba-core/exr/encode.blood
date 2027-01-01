@@ -350,19 +350,22 @@ priv fn extract_tile_block(
         let rem = lw - x0
         if rem < tw { rem } else { tw }
     }
+    let copy_h = if y0 >= lh { 0u64 } else {
+        let rem = lh - y0
+        if rem < th { rem } else { th }
+    }
     let nch = channels.len()
-    let total = block_raw_size(channels, tile_width, tile_height)?
+    let total = block_raw_size(channels, copy_w.to_u32(), copy_h.to_u32())?
     let raw: Vec<u8> = Vec.with_capacity<u8>(total)
     let py: u64 = 0u64
-    while py < th {
+    while py < copy_h {
         let gy = y0 + py
-        let inside = gy < lh
         let c: u64 = 0u64
         while c < nch {
             let ch = channels[c]
             let bsz = ch.pixel_type.byte_size()
             let copy_bytes = mul_checked(copy_w, bsz)?
-            let copied: u64 = if inside && copy_w > 0u64 {
+            if copy_w > 0u64 {
                 let slot = channel_slot(level, ch.name)?
                 let lc = match level.channels.get_view(slot) {
                     .Some(v) => v,
@@ -370,15 +373,6 @@ priv fn extract_tile_block(
                 }
                 let off = mul_checked(mul_checked(gy, lw)? + x0, bsz)?
                 raw.push_bytes(lc.samples.view_range(off, off + copy_bytes))
-                copy_bytes
-            } else {
-                0u64
-            }
-            let pad = mul_checked(tw, bsz)? - copied
-            let z: u64 = 0u64
-            while z < pad {
-                raw.push_byte(0u8)
-                z += 1u64
             }
             c += 1u64
         }
@@ -547,13 +541,17 @@ pub fn encode(image: Image, options: Options) -> Vec<u8> fails { Error } {
                     .Some(v) => v,
                     .None => { fail Error.InvalidChunk },
                 }
+                let td = match plan.header.tiles {
+                    .Some(t) => t,
+                    .None => { fail Error.InvalidTile },
+                }
                 extract_tile_block(
                     lv,
                     plan.channels,
                     pos.tile_x,
                     pos.tile_y,
-                    pos.block_width,
-                    pos.block_height,
+                    td.width,
+                    td.height,
                 )?
             } else {
                 let row0_i = pos.block_y.to_i64() - plan.header.data_window.min_y.to_i64()

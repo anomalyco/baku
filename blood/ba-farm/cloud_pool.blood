@@ -52,6 +52,7 @@ pub struct PoolEstimate {
     pub r#region: str,
     pub volume_id: str,
     pub image: str,
+    pub volume_mount: str = "",
 }
 
 pub struct PoolInstance {
@@ -1892,6 +1893,14 @@ pub fn pool_estimate(ctx: CloudCtx, sel: PoolSelection) -> PoolEstimate
             reserve_s: reserve_s,
         }
         let img = if s.image is .Some(i) { i.clone() } else { p.image.clone() }
+        let vol_id = first.volume_id.clone()
+        let vol_mount = if first.volume_mount.len() > 0u64 {
+            first.volume_mount.clone()
+        } else if vol_id.len() > 0u64 {
+            "/runpod-volume"
+        } else {
+            ""
+        }
         Result.Ok(PoolEstimate {
             dry_run: true,
             provider: s.provider.clone(),
@@ -1901,8 +1910,9 @@ pub fn pool_estimate(ctx: CloudCtx, sel: PoolSelection) -> PoolEstimate
             reservation: est,
             max_lifetime_s: p.max_lifetime_s,
             r#region: first.r#region.clone(),
-            volume_id: first.volume_id.clone(),
+            volume_id: vol_id,
             image: img,
+            volume_mount: vol_mount,
         })
     } catch { e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix }) }
     led_close(move store)

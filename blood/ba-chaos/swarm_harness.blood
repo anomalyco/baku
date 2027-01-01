@@ -897,6 +897,10 @@ pub fn IsolatedHome.admin_ok(mut ih: IsolatedHome, args: [str]) -> str needs { C
     if !out.success {
         let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "cmd" }
         let st = swm_fmt_status(out.status_code)
+        let diag = swm_redact_diagnostic(out.stdout, out.stderr)
+        if diag.len() > 0u64 {
+            fail cerr("ba-daemon --farm-admin ${cmd} failed (${st}): ${diag}")
+        }
         fail cerr("ba-daemon --farm-admin ${cmd} failed (${st})")
     }
     out.stdout

@@ -1707,7 +1707,11 @@ priv fn lc_shader_props_to_graph(
     }
     if ty == "uvmap" {
         if props.contains("uv_map") { lc_gparam_str(mut gn, "attribute", lc_dom_prop_str(props.clone(), "uv_map", "")) }
-        if props.contains("from_instancer") { lc_gparam_bool(mut gn, "from_dupli", lc_dom_prop_bool(props.clone(), "from_instancer", false)) }
+        if props.contains("from_instancer") {
+            lc_gparam_bool(mut gn, "from_dupli", lc_dom_prop_bool(props.clone(), "from_instancer", false))
+        } else if props.contains("from_dupli") {
+            lc_gparam_bool(mut gn, "from_dupli", lc_dom_prop_bool(props.clone(), "from_dupli", false))
+        }
         return
     }
     if ty == "principled_bsdf" {
@@ -2460,6 +2464,7 @@ priv fn lc_fill_node_sockets(mut dn: ba_commands.dom.ShaderNode, idname: str, mu
         sid = lc_in_f(mut dn, sid, "Scale", 0.05f32)
         sid = lc_in_v3(mut dn, sid, "Radius", [1.0f32, 0.2f32, 0.1f32])
         sid = lc_in_f(mut dn, sid, "IOR", 1.4f32)
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
         sid = lc_in_f(mut dn, sid, "Anisotropy", 0.0f32)
         sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
         sid = lc_out_sh(mut dn, sid, "BSSRDF", "BSSRDF")
@@ -2495,6 +2500,7 @@ priv fn lc_fill_node_sockets(mut dn: ba_commands.dom.ShaderNode, idname: str, mu
     if idname == "ShaderNodeUVMap" {
         sid = lc_out_v3(mut dn, sid, "UV")
         dn.props.insert("uv_map", ba_commands.jv.str_v(""))
+        dn.props.insert("from_instancer", ba_commands.jv.bool_v(false))
         return sid
     }
     if idname == "ShaderNodeVertexColor" {
@@ -2516,6 +2522,15 @@ priv fn lc_fill_node_sockets(mut dn: ba_commands.dom.ShaderNode, idname: str, mu
         sid = lc_out_v3(mut dn, sid, "View Vector")
         sid = lc_out_f(mut dn, sid, "View Z Depth")
         sid = lc_out_f(mut dn, sid, "View Distance")
+        return sid
+    }
+    if idname == "ShaderNodeHairInfo" {
+        sid = lc_out_f(mut dn, sid, "Is Strand")
+        sid = lc_out_f(mut dn, sid, "Intercept")
+        sid = lc_out_f(mut dn, sid, "Length")
+        sid = lc_out_f(mut dn, sid, "Thickness")
+        sid = lc_out_v3(mut dn, sid, "Tangent Normal")
+        sid = lc_out_f(mut dn, sid, "Random")
         return sid
     }
     if idname == "ShaderNodeRGB" || idname == "CompositorNodeRGB" {
@@ -2569,15 +2584,26 @@ priv fn lc_fill_node_sockets(mut dn: ba_commands.dom.ShaderNode, idname: str, mu
         return sid
     }
     if idname == "ShaderNodeBsdfHairPrincipled" {
-        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
-        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
-        sid = lc_in_f(mut dn, sid, "Radial Roughness", 0.5f32)
+        sid = lc_in_c(mut dn, sid, "Color", [0.017513f32, 0.005763f32, 0.002059f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Melanin", 0.8f32)
+        sid = lc_in_f(mut dn, sid, "Melanin Redness", 1.0f32)
+        sid = lc_in_c(mut dn, sid, "Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_v3(mut dn, sid, "Absorption Coefficient", [0.245531f32, 0.52f32, 1.365f32])
+        sid = lc_in_f(mut dn, sid, "Aspect Ratio", 0.85f32)
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.3f32)
+        sid = lc_in_f(mut dn, sid, "Radial Roughness", 0.3f32)
         sid = lc_in_f(mut dn, sid, "Coat", 0.0f32)
         sid = lc_in_f(mut dn, sid, "IOR", 1.55f32)
-        sid = lc_in_f(mut dn, sid, "Random Roughness", 0.2f32)
+        sid = lc_in_f(mut dn, sid, "Offset", 0.034906585f32)
+        sid = lc_in_f(mut dn, sid, "Random Color", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Random Roughness", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "R lobe", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "TT lobe", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "TRT lobe", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Random", 0.0f32)
         sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        dn.props.insert("model", ba_commands.jv.str_v("CHIANG"))
         dn.props.insert("parametrization", ba_commands.jv.str_v("COLOR"))
-        dn.props.insert("distribution", ba_commands.jv.str_v("GGX"))
         return sid
     }
     if idname == "ShaderNodeBsdfMetallic" {
@@ -2682,6 +2708,18 @@ priv fn lc_fill_node_sockets(mut dn: ba_commands.dom.ShaderNode, idname: str, mu
         sid = lc_in_c(mut dn, sid, "Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
         sid = lc_in_f(mut dn, sid, "Fac", 1.0f32)
         sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeVectorCurve" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.5f32, 0.5f32, 0.5f32])
+        sid = lc_in_f(mut dn, sid, "Fac", 1.0f32)
+        sid = lc_out_v3(mut dn, sid, "Vector")
+        return sid
+    }
+    if idname == "ShaderNodeFloatCurve" {
+        sid = lc_in_f(mut dn, sid, "Value", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Fac", 1.0f32)
+        sid = lc_out_f(mut dn, sid, "Value")
         return sid
     }
     if idname == "CompositorNodeRLayers" {
@@ -2914,6 +2952,9 @@ priv fn lc_node_output_sock(ty: str, key: str) -> (str, str, str) {
         if key == "fac" { return ("Fac".clone(), "Factor".clone(), "NodeSocketFloat".clone()) }
         if key == "color" { return ("Color".clone(), "Color".clone(), "NodeSocketColor".clone()) }
     }
+    if ty == "bevel" {
+        return ("Normal".clone(), "Normal".clone(), "NodeSocketVector".clone())
+    }
     if ty == "gabor_texture" {
         if key == "value" { return ("Value".clone(), "Value".clone(), "NodeSocketFloat".clone()) }
         if key == "phase" { return ("Phase".clone(), "Phase".clone(), "NodeSocketFloat".clone()) }
@@ -3073,6 +3114,26 @@ priv fn lc_input_ident_for_key(ty: str, key: str) -> str {
         let p2 = lc_principled_sock_meta(lc_snake_lower(key.clone()))
         if !p2.0.is_empty() { return p2.0.clone() }
     }
+    if ty == "principled_hair_bsdf" {
+        if k == "r" || k == "rlobe" { return "R lobe".clone() }
+        if k == "tt" || k == "ttlobe" { return "TT lobe".clone() }
+        if k == "trt" || k == "trtlobe" { return "TRT lobe".clone() }
+        if k == "parameterization" || k == "parametrization" { return "Parametrization".clone() }
+    }
+    if ty == "subsurface_scattering" {
+        if k == "subsurfaceior" { return "IOR".clone() }
+        if k == "subsurfaceroughness" { return "Roughness".clone() }
+        if k == "subsurfaceanisotropy" { return "Anisotropy".clone() }
+    }
+    if ty == "rgb_curves" {
+        if k == "value" { return "Color".clone() }
+    }
+    if ty == "vector_curves" {
+        if k == "value" { return "Vector".clone() }
+    }
+    if ty == "float_curve" {
+        if k == "value" { return "Value".clone() }
+    }
     if ty == "mix_color" {
         if k == "fac" || k == "factor" || k == "factorfloat" { return "Factor_Float".clone() }
         if k == "a" || k == "acolor" || k == "avector" || k == "afloat" { return "A_Color".clone() }
@@ -3147,6 +3208,17 @@ priv fn lc_output_ident_for_key(ty: str, key: str) -> str {
     }
     if ty == "bevel" && (k == "bevel" || k == "normal") {
         return "Normal".clone()
+    }
+    if ty == "rgb_curves" && (k == "value" || k == "color") { return "Color".clone() }
+    if ty == "vector_curves" && (k == "value" || k == "vector") { return "Vector".clone() }
+    if ty == "float_curve" && k == "value" { return "Value".clone() }
+    if ty == "hair_info" {
+        if k == "size" || k == "length" { return "Length".clone() }
+        if k == "index" || k == "random" { return "Random".clone() }
+        if k == "isstrand" { return "Is Strand".clone() }
+        if k == "intercept" { return "Intercept".clone() }
+        if k == "thickness" { return "Thickness".clone() }
+        if k == "tangentnormal" { return "Tangent Normal".clone() }
     }
     if ty == "separate_color" {
         if k == "r" || k == "red" { return "Red".clone() }
@@ -3584,6 +3656,9 @@ priv fn lc_image_from_dom(img: ba_commands.dom.ImageData) -> ImageData {
         source_path: sp,
         packed: img.packed,
         pixels: pix,
+        library: img.library.clone(),
+        is_override: lc_dom_prop_bool(img.props.clone(), "is_override", false),
+        override_ref: lc_dom_prop_str(img.props.clone(), "override_ref", ""),
     }
 }
 
@@ -3598,6 +3673,9 @@ priv fn lc_image_to_dom(img: ImageData) -> ba_commands.dom.ImageData {
     md.colorspace = img.color_space.clone()
     md.alpha_mode = img.alpha_mode.clone()
     md.packed = img.packed
+    md.library = img.library.clone()
+    if img.is_override { md.props.insert("is_override".clone(), ba_commands.jv.bool_v(true)) }
+    if !img.override_ref.is_empty() { md.props.insert("override_ref".clone(), ba_commands.jv.str_v(img.override_ref.clone())) }
     match img.pixels {
         .Rgba8 { data } => {
             let rgba = Vec.with_capacity<f32>(data.len())
@@ -3606,10 +3684,44 @@ priv fn lc_image_to_dom(img: ImageData) -> ba_commands.dom.ImageData {
             }
             md.is_float = false
             md.pixels = .Some(ba_commands.dom.ImagePixels { width: img.width, height: img.height, rgba: move rgba })
+            if img.packed && md.packed_bytes.is_empty() {
+                let need = img.width.to_u64() * img.height.to_u64() * 4u64
+                if img.width > 0u32 && img.height > 0u32 && data.len() == need {
+                    let enc = ba_commands.codec.img.encode_png_rgba8(ba_commands.codec.img.Rgba8 {
+                        width: img.width,
+                        height: img.height,
+                        data: data.clone(),
+                    })
+                    match enc {
+                        .Ok(bytes) => { md.packed_bytes = bytes },
+                        .Err(_) => {},
+                    }
+                }
+            }
         },
         .Rgba32f { data } => {
             md.is_float = true
             md.pixels = .Some(ba_commands.dom.ImagePixels { width: img.width, height: img.height, rgba: data.clone() })
+            if img.packed && md.packed_bytes.is_empty() {
+                let need = img.width.to_u64() * img.height.to_u64() * 4u64
+                if img.width > 0u32 && img.height > 0u32 && data.len() == need {
+                    let bytes = Vec.with_capacity<u8>(data.len())
+                    for i in 0u64..data.len() {
+                        let x = data[i]
+                        let c = if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+                        bytes.push(std.f32.round(c * 255.0f32).to_u8())
+                    }
+                    let enc = ba_commands.codec.img.encode_png_rgba8(ba_commands.codec.img.Rgba8 {
+                        width: img.width,
+                        height: img.height,
+                        data: bytes,
+                    })
+                    match enc {
+                        .Ok(out) => { md.packed_bytes = out },
+                        .Err(_) => {},
+                    }
+                }
+            }
         },
         .Udim { tiles: _ } => {
             md.is_float = false
@@ -3619,6 +3731,9 @@ priv fn lc_image_to_dom(img: ImageData) -> ba_commands.dom.ImageData {
             md.is_float = false
             md.pixels = .None
         },
+    }
+    if md.packed && md.packed_bytes.is_empty() {
+        md.packed = false
     }
     md
 }
@@ -3780,6 +3895,9 @@ priv fn lc_light_from_dom(
         keys_target: keys_target,
         keys_energy: keys_energy,
         keys_color: keys_color,
+        library: ld.library.clone(),
+        is_override: lc_dom_prop_bool(ld.props.clone(), "is_override", false),
+        override_ref: lc_dom_prop_str(ld.props.clone(), "override_ref", ""),
     }
 }
 
@@ -3801,6 +3919,9 @@ priv fn lc_light_to_dom(ld: LightData) -> ba_commands.dom.LightData {
     md.props.insert("baku_light_rot".clone(), ba_commands.jv.f32_3_v(ld.rotation.clone()))
     md.props.insert("baku_light_target".clone(), ba_commands.jv.f32_3_v(ld.target.clone()))
     md.props.insert("baku_light_rayvis".clone(), ba_commands.jv.i64_v(ld.ray_visibility.to_i64()))
+    md.library = ld.library.clone()
+    if ld.is_override { md.props.insert("is_override".clone(), ba_commands.jv.bool_v(true)) }
+    if !ld.override_ref.is_empty() { md.props.insert("override_ref".clone(), ba_commands.jv.str_v(ld.override_ref.clone())) }
     md
 }
 
@@ -3890,6 +4011,9 @@ priv fn lc_camera_from_dom(
         keys_lens: Vec.new<(u32, f32)>(),
         keys_focus: Vec.new<(u32, f32)>(),
         keys_fstop: Vec.new<(u32, f32)>(),
+        library: cd.library.clone(),
+        is_override: lc_dom_prop_bool(cd.props.clone(), "is_override", false),
+        override_ref: lc_dom_prop_str(cd.props.clone(), "override_ref", ""),
     }
 }
 
@@ -3923,6 +4047,9 @@ priv fn lc_camera_to_dom(cd: CameraData) -> ba_commands.dom.CameraData {
     md.dof_fstop = if cd.dof_fstop != 0.0f32 { cd.dof_fstop } else { cd.cam.fstop }
     md.props.insert("baku_cam_eye".clone(), ba_commands.jv.f32_3_v(cd.cam.eye.clone()))
     md.props.insert("baku_cam_target".clone(), ba_commands.jv.f32_3_v(cd.cam.target.clone()))
+    md.library = cd.library.clone()
+    if cd.is_override { md.props.insert("is_override".clone(), ba_commands.jv.bool_v(true)) }
+    if !cd.override_ref.is_empty() { md.props.insert("override_ref".clone(), ba_commands.jv.str_v(cd.override_ref.clone())) }
     md
 }
 
@@ -4011,7 +4138,15 @@ priv fn lc_armature_from_dom(arm: ba_commands.dom.ArmatureData, doc: ba_commands
             })
         }
     }
-    ArmatureData { id: lc_u32(arm.id), name: arm.name.clone(), bones: bones, ik: iks }
+    ArmatureData {
+        id: lc_u32(arm.id),
+        name: arm.name.clone(),
+        bones: bones,
+        ik: iks,
+        library: arm.library.clone(),
+        is_override: lc_dom_prop_bool(arm.props.clone(), "is_override", false),
+        override_ref: lc_dom_prop_str(arm.props.clone(), "override_ref", ""),
+    }
 }
 
 priv fn lc_armature_to_dom(arm: ArmatureData) -> ba_commands.dom.ArmatureData {
@@ -4033,6 +4168,9 @@ priv fn lc_armature_to_dom(arm: ArmatureData) -> ba_commands.dom.ArmatureData {
         bd.length = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
         md.bones.push(move bd)
     }
+    md.library = arm.library.clone()
+    if arm.is_override { md.props.insert("is_override".clone(), ba_commands.jv.bool_v(true)) }
+    if !arm.override_ref.is_empty() { md.props.insert("override_ref".clone(), ba_commands.jv.str_v(arm.override_ref.clone())) }
     md
 }
 
@@ -4111,6 +4249,14 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
     p3 = lc_dom_prop_f64(props.clone(), "param3", p3.to_f64()).to_f32()
     let c2 = lc_dom_prop_i64(props.clone(), "count", count.to_i64())
     if c2 > 0i64 { count = c2.to_u32() }
+    let mut_render_count = count
+    if props.contains("renderLevels") {
+        let rl = lc_dom_prop_i64(props.clone(), "renderLevels", count.to_i64())
+        if rl > 0i64 { mut_render_count = rl.to_u32() }
+    } else if props.contains("render_levels") {
+        let rl = lc_dom_prop_i64(props.clone(), "render_levels", count.to_i64())
+        if rl > 0i64 { mut_render_count = rl.to_u32() }
+    }
     let target_name = if !md.vertex_group.is_empty() {
         md.vertex_group.clone()
     } else {
@@ -4143,6 +4289,7 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
         enabled: md.show_viewport || md.show_render,
         show_viewport: md.show_viewport,
         show_render: md.show_render,
+        render_count: mut_render_count,
     }
 }
 
@@ -4158,7 +4305,11 @@ priv fn lc_modifier_to_dom(entry: ModifierEntry, id: u64) -> ba_commands.dom.Mod
     let spec = entry.spec
     if entry.kind == BA_MOD_SUBSURF {
         md.props.insert("levels".clone(), ba_commands.jv.i64_v(spec.count.to_i64()))
-        md.props.insert("renderLevels".clone(), ba_commands.jv.i64_v(spec.count.to_i64()))
+        let rl = if entry.render_count > 0u32 { entry.render_count } else { spec.count }
+        md.props.insert("renderLevels".clone(), ba_commands.jv.i64_v(rl.to_i64()))
+        if rl != spec.count {
+            md.props.insert("render_levels".clone(), ba_commands.jv.i64_v(rl.to_i64()))
+        }
     } else if entry.kind == BA_MOD_BEVEL {
         md.props.insert("width".clone(), ba_commands.jv.f64_v(spec.param0.to_f64()))
         md.props.insert("profile".clone(), ba_commands.jv.f64_v(spec.param1.to_f64()))
@@ -4324,6 +4475,17 @@ priv fn lc_curve_type_from_kind(k: u32) -> str {
     "CATMULL_ROM"
 }
 
+priv fn lc_sim_material_referenced(scene: SceneState, id: u32) -> bool {
+    for i in 0u64..scene.liquids.len() {
+        if scene.liquids[i].material == id || scene.liquids[i].spray_material == id { return true }
+    }
+    for i in 0u64..scene.snows.len() {
+        let l = scene.snows[i].look
+        if l.snow_material == id || l.flake_material == id || l.powder_material == id { return true }
+    }
+    false
+}
+
 priv fn lc_material_id_by_name(doc: ba_commands.dom.MemDoc, name: str) -> u32 {
     for i in 0u64..doc.materials.len() {
         if doc.materials[i].name == name { return lc_u32(doc.materials[i].id) }
@@ -4449,6 +4611,9 @@ priv fn lc_curve_from_dom(cv: ba_commands.dom.CurvesData, doc: ba_commands.dom.M
         attrs: attrs,
         frames: Map.new<u32, Vec<[f32; 3]>>(),
         idprops: lc_idprops_from_dom(cv.idprops.clone(), cv.idprop_bytes.clone()),
+        library: cv.library.clone(),
+        is_override: false,
+        override_ref: "",
     }
 }
 
@@ -4504,6 +4669,7 @@ priv fn lc_curve_to_dom(cv: CurveData, scene: SceneState) -> ba_commands.dom.Cur
     let (jm, bm) = maps
     md.idprops = move jm
     md.idprop_bytes = move bm
+    md.library = cv.library.clone()
     md
 }
 
@@ -4979,6 +5145,9 @@ priv fn lc_collection_from_dom(c: ba_commands.dom.CollectionData, doc: ba_comman
         objects: objs,
         hidden_viewport: c.hide_viewport,
         hidden_render: c.hide_render,
+        library: c.library.clone(),
+        is_override: c.is_override,
+        override_ref: "",
     }
 }
 
@@ -4999,6 +5168,8 @@ priv fn lc_collection_to_dom(c: CollectionData, scene: SceneState) -> ba_command
             .None => {},
         }
     }
+    md.library = c.library.clone()
+    md.is_override = c.is_override
     md
 }
 
@@ -6263,6 +6434,23 @@ priv fn lc_aux_decode(doc: ba_commands.dom.MemDoc) -> Option<SceneState> {
     Option<SceneState>.None
 }
 
+priv fn lc_aux_remap_id(map: std.BTreeMap<u32, u32>, old: u32) -> u32 {
+    match map.get_cloned(old) {
+        .Some(v) => v,
+        .None => old,
+    }
+}
+
+priv fn lc_aux_remap_obj_ref(obj_map: std.BTreeMap<u32, u32>, mesh_map: std.BTreeMap<u32, u32>, old: u32) -> u32 {
+    match obj_map.get_cloned(old) {
+        .Some(v) => v,
+        .None => match mesh_map.get_cloned(old) {
+            .Some(v) => v,
+            .None => old,
+        },
+    }
+}
+
 priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
     let aux_opt = lc_aux_decode(doc)
     let aux = match aux_opt {
@@ -6296,6 +6484,149 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
     if aux.world.atmosphere is .Some(_) { st.world.atmosphere = aux.world.atmosphere }
     if aux.world.fog is .Some(_) { st.world.fog = aux.world.fog.clone() }
     if aux.world.sky is .Some(_) { st.world.sky = aux.world.sky.clone() }
+    let mat_id_map = std.BTreeMap.new<u32, u32>()
+    for ai in 0u64..aux.materials.len() {
+        let old_id = aux.materials[ai].id
+        let nm = aux.materials[ai].name.clone()
+        if nm.is_empty() { continue }
+        for si in 0u64..st.materials.len() {
+            if st.materials[si].name == nm {
+                if st.materials[si].id != old_id { let _ = mat_id_map.insert(old_id, st.materials[si].id) }
+                break
+            }
+        }
+    }
+    let obj_id_map = std.BTreeMap.new<u32, u32>()
+    for ai in 0u64..aux.objects.len() {
+        let old_id = aux.objects[ai].id
+        let nm = aux.objects[ai].name.clone()
+        if nm.is_empty() { continue }
+        for si in 0u64..st.objects.len() {
+            if st.objects[si].name == nm {
+                if st.objects[si].id != old_id { let _ = obj_id_map.insert(old_id, st.objects[si].id) }
+                break
+            }
+        }
+    }
+    let mesh_id_map = std.BTreeMap.new<u32, u32>()
+    for ai in 0u64..aux.meshes.len() {
+        let old_id = aux.meshes[ai].id
+        let nm = aux.meshes[ai].name.clone()
+        if nm.is_empty() { continue }
+        for si in 0u64..st.meshes.len() {
+            if st.meshes[si].name == nm {
+                if st.meshes[si].id != old_id { let _ = mesh_id_map.insert(old_id, st.meshes[si].id) }
+                break
+            }
+        }
+    }
+    for li in 0u64..st.liquids.len() {
+        let mut_src = st.liquids[li].clone()
+        mut_src.material = lc_aux_remap_id(mat_id_map.clone(), mut_src.material)
+        mut_src.spray_material = lc_aux_remap_id(mat_id_map.clone(), mut_src.spray_material)
+        match mut_src.spec {
+            .Some(sp0) => {
+                let mut_sp = sp0.clone()
+                for oi in 0u64..mut_sp.obstacles.len() {
+                    let mut_ob = mut_sp.obstacles[oi].clone()
+                    mut_ob.id = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_ob.id)
+                    mut_sp.obstacles[oi] = mut_ob
+                }
+                for ei in 0u64..mut_sp.emitters.len() {
+                    let mut_em = mut_sp.emitters[ei].clone()
+                    mut_em.id = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_em.id)
+                    mut_sp.emitters[ei] = mut_em
+                }
+                mut_src.spec = .Some(mut_sp)
+            },
+            .None => {},
+        }
+        st.liquids[li] = mut_src
+    }
+    for si in 0u64..st.snows.len() {
+        let mut_snow = st.snows[si].clone()
+        let mut_look = mut_snow.look
+        mut_look.snow_material = lc_aux_remap_id(mat_id_map.clone(), mut_look.snow_material)
+        mut_look.flake_material = lc_aux_remap_id(mat_id_map.clone(), mut_look.flake_material)
+        mut_look.powder_material = lc_aux_remap_id(mat_id_map.clone(), mut_look.powder_material)
+        mut_snow.look = mut_look
+        match mut_snow.spec {
+            .Some(sp0) => {
+                let mut_sp = sp0.clone()
+                for oi in 0u64..mut_sp.solids.len() {
+                    let mut_sd = mut_sp.solids[oi].clone()
+                    mut_sd.id = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_sd.id)
+                    mut_sp.solids[oi] = mut_sd
+                }
+                for ci in 0u64..mut_sp.covers.len() {
+                    let mut_cv = mut_sp.covers[ci].clone()
+                    mut_cv.material = lc_aux_remap_id(mat_id_map.clone(), mut_cv.material)
+                    mut_sp.covers[ci] = mut_cv
+                }
+                for vi in 0u64..mut_sp.volumes.len() {
+                    let mut_vl = mut_sp.volumes[vi].clone()
+                    mut_vl.id = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_vl.id)
+                    mut_vl.material = lc_aux_remap_id(mat_id_map.clone(), mut_vl.material)
+                    mut_sp.volumes[vi] = mut_vl
+                }
+                match mut_sp.fall {
+                    .Some(fall0) => {
+                        let mut_fall = fall0.clone()
+                        mut_fall.material = lc_aux_remap_id(mat_id_map.clone(), mut_fall.material)
+                        mut_sp.fall = .Some(mut_fall)
+                    },
+                    .None => {},
+                }
+                mut_snow.spec = .Some(mut_sp)
+            },
+            .None => {},
+        }
+        st.snows[si] = mut_snow
+    }
+    for gi in 0u64..st.garments.len() {
+        let mut_g = st.garments[gi].clone()
+        for mi in 0u64..mut_g.mesh_ids.len() {
+            let old_id = mut_g.mesh_ids[mi]
+            mut_g.mesh_ids[mi] = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), old_id)
+        }
+        match mut_g.spec {
+            .Some(sp0) => {
+                let mut_sp = sp0.clone()
+                for gj in 0u64..mut_sp.garments.len() {
+                    let mut_gg = mut_sp.garments[gj].clone()
+                    mut_gg.id = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_gg.id)
+                    mut_sp.garments[gj] = mut_gg
+                }
+                for bi in 0u64..mut_sp.bodies.len() {
+                    let mut_bd = mut_sp.bodies[bi].clone()
+                    mut_bd.id = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_bd.id)
+                    mut_sp.bodies[bi] = mut_bd
+                }
+                mut_g.spec = .Some(mut_sp)
+            },
+            .None => {},
+        }
+        st.garments[gi] = mut_g
+    }
+    for ai in 0u64..st.actors.len() {
+        let mut_a = st.actors[ai].clone()
+        for pi in 0u64..mut_a.parts.len() {
+            let pn = mut_a.parts[pi].0.clone()
+            let pid = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_a.parts[pi].1)
+            mut_a.parts[pi] = (pn, pid)
+        }
+        for di in 0u64..mut_a.deleted_records.len() {
+            let dn = mut_a.deleted_records[di].0.clone()
+            let did = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_a.deleted_records[di].1)
+            mut_a.deleted_records[di] = (dn, did)
+        }
+        for hi in 0u64..mut_a.actor_hidden_records.len() {
+            let hn = mut_a.actor_hidden_records[hi].0.clone()
+            let hid = lc_aux_remap_obj_ref(obj_id_map.clone(), mesh_id_map.clone(), mut_a.actor_hidden_records[hi].1)
+            mut_a.actor_hidden_records[hi] = (hn, hid)
+        }
+        st.actors[ai] = mut_a
+    }
     let obj_idx = std.BTreeMap.new<u64, u64>()
     let obj_by_name = std.BTreeMap.new<str, u64>()
     for ai in 0u64..aux.objects.len() {
@@ -7397,6 +7728,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     for i in 0u64..scene.materials.len() {
         if lc_shadow_dropped(mat_names.view_of(), mat_shadow.view_of(), i) { continue }
         let md = lc_material_to_dom(scene.materials[i].clone(), all_images.view_of())
+        if lc_sim_material_referenced(scene.clone(), md.id.to_u32()) { md.use_fake_user = true }
         lc_note_id(mut doc, md.id)
         doc.materials.push(move md)
     }
@@ -7448,6 +7780,29 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         let md = lc_object_to_dom(scene.clone(), scene.objects[i].clone(), mut doc)
         lc_note_id(mut doc, md.id)
         doc.objects.push(move md)
+    }
+    // Seed mesh material slots from non-override owning objects so mesh
+    // material indices and shared linked data stay consistent.
+    for mi in 0u64..doc.meshes.len() {
+        if !doc.meshes[mi].materials.is_empty() { continue }
+        let mid = doc.meshes[mi].id.to_u32()
+        let found = false
+        for oi in 0u64..scene.objects.len() {
+            let o = scene.objects[oi]
+            if o.kind != BA_OBJ_MESH || o.is_override { continue }
+            match o.data_id {
+                .Some(did) => if did == mid {
+                    for si in 0u64..o.materials.len() {
+                        let nm = lc_material_name_by_id(scene.clone(), o.materials[si])
+                        doc.meshes[mi].materials.push(nm)
+                    }
+                    found = true
+                    break
+                },
+                .None => {},
+            }
+        }
+        if found { continue }
     }
     // Synthesise missing CAMERA/LIGHT scene objects so authored camera/light data
     // remains addressable by name, collection and render evaluation.
@@ -7875,7 +8230,276 @@ priv fn lc_build_persisted_sim_sources(scene: SceneState) -> Option<PersistedSim
     Option.Some(out)
 }
 
+priv fn lc_doc_obj_data_name(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData) -> str {
+    let t = std.text.ascii_upper_str(o.obj_type.clone().trim())
+    if t == "MESH" || o.data_kind is .Mesh {
+        for i in 0u64..doc.meshes.len() { if doc.meshes[i].id == o.data_id { return doc.meshes[i].name.clone() } }
+        return "".clone()
+    }
+    if t == "LIGHT" || t == "LAMP" || o.data_kind is .Light {
+        for i in 0u64..doc.lights.len() { if doc.lights[i].id == o.data_id { return doc.lights[i].name.clone() } }
+        return "".clone()
+    }
+    if t == "CAMERA" || o.data_kind is .Camera {
+        for i in 0u64..doc.cameras.len() { if doc.cameras[i].id == o.data_id { return doc.cameras[i].name.clone() } }
+        return "".clone()
+    }
+    if t == "ARMATURE" || o.data_kind is .Armature {
+        for i in 0u64..doc.armatures.len() { if doc.armatures[i].id == o.data_id { return doc.armatures[i].name.clone() } }
+        return "".clone()
+    }
+    if t == "CURVE" || t == "CURVES" || o.data_kind is .Curves {
+        for i in 0u64..doc.curves.len() { if doc.curves[i].id == o.data_id { return doc.curves[i].name.clone() } }
+        return "".clone()
+    }
+    if t == "POINTCLOUD" || t == "POINT_CLOUD" || o.data_kind is .PointCloud {
+        for i in 0u64..doc.pointclouds.len() { if doc.pointclouds[i].id == o.data_id { return doc.pointclouds[i].name.clone() } }
+        return "".clone()
+    }
+    "".clone()
+}
+
+priv fn lc_doc_data_id_by_name(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData, name: str) -> u64 {
+    if name.is_empty() { return 0u64 }
+    let t = std.text.ascii_upper_str(o.obj_type.clone().trim())
+    if t == "MESH" || o.data_kind is .Mesh {
+        for i in 0u64..doc.meshes.len() { if doc.meshes[i].name == name { return doc.meshes[i].id } }
+        return 0u64
+    }
+    if t == "LIGHT" || t == "LAMP" || o.data_kind is .Light {
+        for i in 0u64..doc.lights.len() { if doc.lights[i].name == name { return doc.lights[i].id } }
+        return 0u64
+    }
+    if t == "CAMERA" || o.data_kind is .Camera {
+        for i in 0u64..doc.cameras.len() { if doc.cameras[i].name == name { return doc.cameras[i].id } }
+        return 0u64
+    }
+    if t == "ARMATURE" || o.data_kind is .Armature {
+        for i in 0u64..doc.armatures.len() { if doc.armatures[i].name == name { return doc.armatures[i].id } }
+        return 0u64
+    }
+    if t == "CURVE" || t == "CURVES" || o.data_kind is .Curves {
+        for i in 0u64..doc.curves.len() { if doc.curves[i].name == name { return doc.curves[i].id } }
+        return 0u64
+    }
+    if t == "POINTCLOUD" || t == "POINT_CLOUD" || o.data_kind is .PointCloud {
+        for i in 0u64..doc.pointclouds.len() { if doc.pointclouds[i].name == name { return doc.pointclouds[i].id } }
+        return 0u64
+    }
+    0u64
+}
+
+priv fn lc_doc_slot_lists_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn lc_apply_old_doc_meta(mut doc: ba_commands.dom.MemDoc, old_doc: ba_commands.dom.MemDoc) {
+    for i in 0u64..doc.images.len() {
+        let nm = doc.images[i].name.clone()
+        for j in 0u64..old_doc.images.len() {
+            if old_doc.images[j].name != nm { continue }
+            let od = old_doc.images[j].clone()
+            if doc.images[i].library is .None && od.library is .Some(_) { doc.images[i].library = od.library.clone() }
+            if doc.images[i].filepath.is_empty() && !od.filepath.is_empty() { doc.images[i].filepath = od.filepath.clone() }
+            if doc.images[i].packed_bytes.is_empty() && !od.packed_bytes.is_empty()
+                && (doc.images[i].filepath == od.filepath || doc.images[i].filepath.is_empty()) {
+                doc.images[i].packed_bytes = od.packed_bytes.clone()
+                doc.images[i].packed = true
+            }
+            if !doc.images[i].props.contains("is_override") {
+                match od.props.get_cloned("is_override".clone()) {
+                    .Some(v) => { let _ = doc.images[i].props.insert("is_override".clone(), v) },
+                    .None => {},
+                }
+            }
+            if !doc.images[i].props.contains("override_ref") {
+                match od.props.get_cloned("override_ref".clone()) {
+                    .Some(v) => { let _ = doc.images[i].props.insert("override_ref".clone(), v) },
+                    .None => {},
+                }
+            }
+        }
+    }
+    for i in 0u64..doc.lights.len() {
+        let nm = doc.lights[i].name.clone()
+        for j in 0u64..old_doc.lights.len() {
+            if old_doc.lights[j].name != nm { continue }
+            let od = old_doc.lights[j].clone()
+            if doc.lights[i].library is .None && od.library is .Some(_) { doc.lights[i].library = od.library.clone() }
+            break
+        }
+    }
+    for i in 0u64..doc.cameras.len() {
+        let nm = doc.cameras[i].name.clone()
+        for j in 0u64..old_doc.cameras.len() {
+            if old_doc.cameras[j].name != nm { continue }
+            let od = old_doc.cameras[j].clone()
+            if doc.cameras[i].library is .None && od.library is .Some(_) { doc.cameras[i].library = od.library.clone() }
+            break
+        }
+    }
+    for i in 0u64..doc.armatures.len() {
+        let nm = doc.armatures[i].name.clone()
+        for j in 0u64..old_doc.armatures.len() {
+            if old_doc.armatures[j].name != nm { continue }
+            let od = old_doc.armatures[j].clone()
+            if doc.armatures[i].library is .None && od.library is .Some(_) { doc.armatures[i].library = od.library.clone() }
+            break
+        }
+    }
+    for i in 0u64..doc.curves.len() {
+        let nm = doc.curves[i].name.clone()
+        for j in 0u64..old_doc.curves.len() {
+            if old_doc.curves[j].name != nm { continue }
+            let od = old_doc.curves[j].clone()
+            if doc.curves[i].library is .None && od.library is .Some(_) { doc.curves[i].library = od.library.clone() }
+            break
+        }
+    }
+    for i in 0u64..doc.collections.len() {
+        let nm = doc.collections[i].name.clone()
+        for j in 0u64..old_doc.collections.len() {
+            if old_doc.collections[j].name != nm { continue }
+            let od = old_doc.collections[j].clone()
+            if doc.collections[i].library is .None && od.library is .Some(_) { doc.collections[i].library = od.library.clone() }
+            if !doc.collections[i].is_override && od.is_override { doc.collections[i].is_override = true }
+            break
+        }
+    }
+    for i in 0u64..doc.meshes.len() {
+        let nm = doc.meshes[i].name.clone()
+        for j in 0u64..old_doc.meshes.len() {
+            if old_doc.meshes[j].name != nm { continue }
+            let od = old_doc.meshes[j].clone()
+            if doc.meshes[i].library is .None && od.library is .Some(_) { doc.meshes[i].library = od.library.clone() }
+            if doc.meshes[i].materials.is_empty() && !od.materials.is_empty() {
+                doc.meshes[i].materials = od.materials.clone()
+            }
+            if !doc.meshes[i].props.contains("is_override") {
+                match od.props.get_cloned("is_override".clone()) {
+                    .Some(v) => { let _ = doc.meshes[i].props.insert("is_override".clone(), v) },
+                    .None => {},
+                }
+            }
+            if !doc.meshes[i].props.contains("override_ref") {
+                match od.props.get_cloned("override_ref".clone()) {
+                    .Some(v) => { let _ = doc.meshes[i].props.insert("override_ref".clone(), v) },
+                    .None => {},
+                }
+            }
+        }
+    }
+    for i in 0u64..doc.materials.len() {
+        let nm = doc.materials[i].name.clone()
+        for j in 0u64..old_doc.materials.len() {
+            if old_doc.materials[j].name != nm { continue }
+            let od = old_doc.materials[j].clone()
+            if doc.materials[i].library is .None && od.library is .Some(_) { doc.materials[i].library = od.library.clone() }
+            if od.use_fake_user { doc.materials[i].use_fake_user = true }
+            if !doc.materials[i].props.contains("is_override") {
+                match od.props.get_cloned("is_override".clone()) {
+                    .Some(v) => { let _ = doc.materials[i].props.insert("is_override".clone(), v) },
+                    .None => {},
+                }
+            }
+            if !doc.materials[i].props.contains("override_ref") {
+                match od.props.get_cloned("override_ref".clone()) {
+                    .Some(v) => { let _ = doc.materials[i].props.insert("override_ref".clone(), v) },
+                    .None => {},
+                }
+            }
+        }
+    }
+    for i in 0u64..doc.objects.len() {
+        let nm = doc.objects[i].name.clone()
+        let is_ov = doc.objects[i].is_override
+        let mut_found = false
+        for j in 0u64..old_doc.objects.len() {
+            if old_doc.objects[j].name != nm || old_doc.objects[j].is_override != is_ov { continue }
+            let od = old_doc.objects[j].clone()
+            if doc.objects[i].library is .None && od.library is .Some(_) { doc.objects[i].library = od.library.clone() }
+            if doc.objects[i].override_ref is .None && od.override_ref is .Some(_) { doc.objects[i].override_ref = od.override_ref.clone() }
+            mut_found = true
+            break
+        }
+        if mut_found { continue }
+        for j in 0u64..old_doc.objects.len() {
+            if old_doc.objects[j].name != nm { continue }
+            let od = old_doc.objects[j].clone()
+            if doc.objects[i].library is .None && od.library is .Some(_) { doc.objects[i].library = od.library.clone() }
+            if doc.objects[i].override_ref is .None && od.override_ref is .Some(_) { doc.objects[i].override_ref = od.override_ref.clone() }
+            break
+        }
+    }
+    // Fallback mesh material slots for solely-owned meshes (unique override data).
+    for i in 0u64..doc.meshes.len() {
+        if !doc.meshes[i].materials.is_empty() { continue }
+        let mid = doc.meshes[i].id
+        let count = 0u64
+        let first_slots = Vec.new<str>()
+        let mut_ok = true
+        for oi in 0u64..doc.objects.len() {
+            let o = doc.objects[oi].clone()
+            if !(o.obj_type == "MESH" || o.data_kind is .Mesh) { continue }
+            if o.data_id != mid || o.material_slots.is_empty() { continue }
+            if count == 0u64 {
+                first_slots = o.material_slots.clone()
+            } else if !lc_doc_slot_lists_equal(first_slots.clone(), o.material_slots.clone()) {
+                mut_ok = false
+            }
+            count = count + 1u64
+        }
+        if count > 0u64 && mut_ok {
+            doc.meshes[i].materials = first_slots
+        }
+    }
+}
+
+priv fn lc_preserve_shadow_objects(mut doc: ba_commands.dom.MemDoc, old_doc: ba_commands.dom.MemDoc) {
+    for i in 0u64..old_doc.objects.len() {
+        let so = old_doc.objects[i].clone()
+        if so.is_override { continue }
+        match so.library {
+            .Some(_) => {},
+            .None => continue,
+        }
+        let needed = false
+        let exists = false
+        for j in 0u64..doc.objects.len() {
+            if doc.objects[j].name != so.name { continue }
+            if doc.objects[j].is_override { needed = true }
+            match doc.objects[j].library {
+                .Some(_) => if !doc.objects[j].is_override { exists = true },
+                .None => {},
+            }
+        }
+        if !needed || exists { continue }
+        let mut_sh = so.clone()
+        let dname = lc_doc_obj_data_name(old_doc.clone(), so.clone())
+        let nid = lc_doc_data_id_by_name(doc.clone(), so.clone(), dname)
+        mut_sh.data_id = nid
+        mut_sh.id = lc_alloc_doc_id(mut doc)
+        if mut_sh.data_id != 0u64 {
+            match so.data_kind {
+                .Mesh => mut_sh.data_kind = .Mesh,
+                .Light => mut_sh.data_kind = .Light,
+                .Camera => mut_sh.data_kind = .Camera,
+                .Armature => mut_sh.data_kind = .Armature,
+                .Curves => mut_sh.data_kind = .Curves,
+                .PointCloud => mut_sh.data_kind = .PointCloud,
+                _ => {},
+            }
+        }
+        doc.objects.push(move mut_sh)
+    }
+}
+
 pub fn apply_scene_to_cmd_engine(scene: SceneState, mut e: ba_commands.dom.NativeEngine) -> Result<(), str> needs { std.sys.Env } {
+    let old_doc = e.doc.clone()
     let scv = scene.clone()
     if !scv.snows.is_empty() || !scv.liquids.is_empty() {
         match lc_build_persisted_sim_sources(scv.clone()) {
@@ -7889,6 +8513,8 @@ pub fn apply_scene_to_cmd_engine(scene: SceneState, mut e: ba_commands.dom.Nativ
         }
     }
     let doc = lc_build_doc_from_scene(scv)
+    lc_apply_old_doc_meta(mut doc, old_doc.clone())
+    lc_preserve_shadow_objects(mut doc, old_doc)
     e.doc = move doc
     e.doc_gen = std.u64.saturating_add(e.doc_gen, 1u64)
     e.doc.generation = e.doc_gen
@@ -9624,6 +10250,425 @@ priv fn lc_link_collection_tree(src: ba_blend.Blend, cols: Vec<u64>) -> (Vec<u64
     (all_roots, col_objs)
 }
 
+priv fn lc_link_id_key(name: str, lib: Option<str>, kind: str) -> str {
+    let _ = lib
+    "${kind}::${name}"
+}
+
+priv fn lc_restore_link_ids(st: SceneState, old: SceneState) -> SceneState {
+    let st2 = st.clone()
+    let old_obj = std.BTreeMap.new<str, u32>()
+    let old_mesh = std.BTreeMap.new<str, u32>()
+    let old_light = std.BTreeMap.new<str, u32>()
+    let old_cam = std.BTreeMap.new<str, u32>()
+    let old_arm = std.BTreeMap.new<str, u32>()
+    let old_curve = std.BTreeMap.new<str, u32>()
+    let old_pc = std.BTreeMap.new<str, u32>()
+    let old_mat = std.BTreeMap.new<str, u32>()
+    let old_img = std.BTreeMap.new<str, u32>()
+    let old_col = std.BTreeMap.new<str, u32>()
+    let max_obj = 0u32
+    let max_data = 0u32
+    let max_mat = 0u32
+    let max_img = 0u32
+    let max_col = 0u32
+    for i in 0u64..old.objects.len() {
+        let e = old.objects[i]
+        let _ = old_obj.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "obj".clone()), e.id)
+        if e.id > max_obj { max_obj = e.id }
+    }
+    for i in 0u64..old.meshes.len() {
+        let e = old.meshes[i]
+        let _ = old_mesh.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "mesh".clone()), e.id)
+        if e.id > max_data { max_data = e.id }
+    }
+    for i in 0u64..old.lights.len() {
+        let e = old.lights[i]
+        let _ = old_light.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "light".clone()), e.id)
+        if e.id > max_data { max_data = e.id }
+    }
+    for i in 0u64..old.cameras.len() {
+        let e = old.cameras[i]
+        let _ = old_cam.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "cam".clone()), e.id)
+        if e.id > max_data { max_data = e.id }
+    }
+    for i in 0u64..old.armatures.len() {
+        let e = old.armatures[i]
+        let _ = old_arm.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "arm".clone()), e.id)
+        if e.id > max_data { max_data = e.id }
+    }
+    for i in 0u64..old.curves.len() {
+        let e = old.curves[i]
+        let _ = old_curve.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "curve".clone()), e.id)
+        if e.id > max_data { max_data = e.id }
+    }
+    for i in 0u64..old.pointclouds.len() {
+        let e = old.pointclouds[i]
+        let lib_opt: Option<str> = .None
+        let _ = old_pc.insert(lc_link_id_key(e.name.clone(), lib_opt, "pc".clone()), e.id)
+        if e.id > max_data { max_data = e.id }
+    }
+    for i in 0u64..old.materials.len() {
+        let e = old.materials[i]
+        let _ = old_mat.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "mat".clone()), e.id)
+        if e.id > max_mat { max_mat = e.id }
+    }
+    for i in 0u64..old.images.len() {
+        let e = old.images[i]
+        let _ = old_img.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "img".clone()), e.id)
+        if e.id > max_img { max_img = e.id }
+    }
+    for i in 0u64..old.collections.len() {
+        let e = old.collections[i]
+        let _ = old_col.insert(lc_link_id_key(e.name.clone(), e.library.clone(), "col".clone()), e.id)
+        if e.id > max_col { max_col = e.id }
+    }
+    let obj_tmp = std.BTreeMap.new<u32, u32>()
+    let data_tmp = std.BTreeMap.new<u32, u32>()
+    let mat_tmp = std.BTreeMap.new<u32, u32>()
+    let img_tmp = std.BTreeMap.new<u32, u32>()
+    let col_tmp = std.BTreeMap.new<u32, u32>()
+    let next_obj = std.u32.saturating_add(max_obj, 1u32)
+    let next_data = std.u32.saturating_add(max_data, 1u32)
+    let next_mat = std.u32.saturating_add(max_mat, 1u32)
+    let next_img = std.u32.saturating_add(max_img, 1u32)
+    let next_col = std.u32.saturating_add(max_col, 1u32)
+    for i in 0u64..st2.objects.len() {
+        let tmp = st2.objects[i].id
+        let key = lc_link_id_key(st2.objects[i].name.clone(), st2.objects[i].library.clone(), "obj".clone())
+        match old_obj.get_cloned(key) {
+            .Some(id) => { let _ = obj_tmp.insert(tmp, id); st2.objects[i].id = id },
+            .None => { let nid = next_obj; next_obj = std.u32.saturating_add(next_obj, 1u32); let _ = obj_tmp.insert(tmp, nid); st2.objects[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.meshes.len() {
+        let tmp = st2.meshes[i].id
+        let key = lc_link_id_key(st2.meshes[i].name.clone(), st2.meshes[i].library.clone(), "mesh".clone())
+        match old_mesh.get_cloned(key) {
+            .Some(id) => { let _ = data_tmp.insert(tmp, id); st2.meshes[i].id = id },
+            .None => { let nid = next_data; next_data = std.u32.saturating_add(next_data, 1u32); let _ = data_tmp.insert(tmp, nid); st2.meshes[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.lights.len() {
+        let tmp = st2.lights[i].id
+        let key = lc_link_id_key(st2.lights[i].name.clone(), st2.lights[i].library.clone(), "light".clone())
+        match old_light.get_cloned(key) {
+            .Some(id) => { let _ = data_tmp.insert(tmp, id); st2.lights[i].id = id },
+            .None => { let nid = next_data; next_data = std.u32.saturating_add(next_data, 1u32); let _ = data_tmp.insert(tmp, nid); st2.lights[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.cameras.len() {
+        let tmp = st2.cameras[i].id
+        let key = lc_link_id_key(st2.cameras[i].name.clone(), st2.cameras[i].library.clone(), "cam".clone())
+        match old_cam.get_cloned(key) {
+            .Some(id) => { let _ = data_tmp.insert(tmp, id); st2.cameras[i].id = id },
+            .None => { let nid = next_data; next_data = std.u32.saturating_add(next_data, 1u32); let _ = data_tmp.insert(tmp, nid); st2.cameras[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.armatures.len() {
+        let tmp = st2.armatures[i].id
+        let key = lc_link_id_key(st2.armatures[i].name.clone(), st2.armatures[i].library.clone(), "arm".clone())
+        match old_arm.get_cloned(key) {
+            .Some(id) => { let _ = data_tmp.insert(tmp, id); st2.armatures[i].id = id },
+            .None => { let nid = next_data; next_data = std.u32.saturating_add(next_data, 1u32); let _ = data_tmp.insert(tmp, nid); st2.armatures[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.curves.len() {
+        let tmp = st2.curves[i].id
+        let key = lc_link_id_key(st2.curves[i].name.clone(), st2.curves[i].library.clone(), "curve".clone())
+        match old_curve.get_cloned(key) {
+            .Some(id) => { let _ = data_tmp.insert(tmp, id); st2.curves[i].id = id },
+            .None => { let nid = next_data; next_data = std.u32.saturating_add(next_data, 1u32); let _ = data_tmp.insert(tmp, nid); st2.curves[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.pointclouds.len() {
+        let tmp = st2.pointclouds[i].id
+        let lib_opt: Option<str> = .None
+        let key = lc_link_id_key(st2.pointclouds[i].name.clone(), lib_opt, "pc".clone())
+        match old_pc.get_cloned(key) {
+            .Some(id) => { let _ = data_tmp.insert(tmp, id); st2.pointclouds[i].id = id },
+            .None => { let nid = next_data; next_data = std.u32.saturating_add(next_data, 1u32); let _ = data_tmp.insert(tmp, nid); st2.pointclouds[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.materials.len() {
+        let tmp = st2.materials[i].id
+        let key = lc_link_id_key(st2.materials[i].name.clone(), st2.materials[i].library.clone(), "mat".clone())
+        match old_mat.get_cloned(key) {
+            .Some(id) => { let _ = mat_tmp.insert(tmp, id); st2.materials[i].id = id },
+            .None => { let nid = next_mat; next_mat = std.u32.saturating_add(next_mat, 1u32); let _ = mat_tmp.insert(tmp, nid); st2.materials[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.images.len() {
+        let tmp = st2.images[i].id
+        let key = lc_link_id_key(st2.images[i].name.clone(), st2.images[i].library.clone(), "img".clone())
+        match old_img.get_cloned(key) {
+            .Some(id) => { let _ = img_tmp.insert(tmp, id); st2.images[i].id = id },
+            .None => { let nid = next_img; next_img = std.u32.saturating_add(next_img, 1u32); let _ = img_tmp.insert(tmp, nid); st2.images[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.collections.len() {
+        let tmp = st2.collections[i].id
+        let key = lc_link_id_key(st2.collections[i].name.clone(), st2.collections[i].library.clone(), "col".clone())
+        match old_col.get_cloned(key) {
+            .Some(id) => { let _ = col_tmp.insert(tmp, id); st2.collections[i].id = id },
+            .None => { let nid = next_col; next_col = std.u32.saturating_add(next_col, 1u32); let _ = col_tmp.insert(tmp, nid); st2.collections[i].id = nid },
+        }
+    }
+    for i in 0u64..st2.objects.len() {
+        match st2.objects[i].data_id {
+            .Some(did) => match data_tmp.get_cloned(did) {
+                .Some(nid) => st2.objects[i].data_id = .Some(nid),
+                .None => {},
+            },
+            .None => {},
+        }
+        match st2.objects[i].parent {
+            .Some(pid) => match obj_tmp.get_cloned(pid) {
+                .Some(nid) => st2.objects[i].parent = .Some(nid),
+                .None => {},
+            },
+            .None => {},
+        }
+        for mi in 0u64..st2.objects[i].materials.len() {
+            let old_m = st2.objects[i].materials[mi]
+            match mat_tmp.get_cloned(old_m) {
+                .Some(nid) => st2.objects[i].materials[mi] = nid,
+                .None => {},
+            }
+        }
+        for ci in 0u64..st2.objects[i].collections.len() {
+            let old_c = st2.objects[i].collections[ci]
+            match col_tmp.get_cloned(old_c) {
+                .Some(nid) => st2.objects[i].collections[ci] = nid,
+                .None => {},
+            }
+        }
+        for mi in 0u64..st2.objects[i].modifiers.len() {
+            let tid = st2.objects[i].modifiers[mi].spec.target_id
+            if tid != BA_INVALID_ID {
+                match obj_tmp.get_cloned(tid) {
+                    .Some(nid) => st2.objects[i].modifiers[mi].spec.target_id = nid,
+                    .None => {},
+                }
+            }
+        }
+        for ci in 0u64..st2.objects[i].constraints.len() {
+            let tid = st2.objects[i].constraints[ci].target
+            if tid != BA_INVALID_ID {
+                match obj_tmp.get_cloned(tid) {
+                    .Some(nid) => st2.objects[i].constraints[ci].target = nid,
+                    .None => {},
+                }
+            }
+        }
+    }
+    for i in 0u64..st2.lights.len() {
+        for k in 0u64..st2.lights[i].links.len() {
+            let pair = st2.lights[i].links[k]
+            match obj_tmp.get_cloned(pair.0) {
+                .Some(nid) => st2.lights[i].links[k] = (nid, pair.1),
+                .None => {},
+            }
+        }
+    }
+    for i in 0u64..st2.cameras.len() {
+        match st2.cameras[i].dof_target {
+            .Some(tid) => match obj_tmp.get_cloned(tid) {
+                .Some(nid) => st2.cameras[i].dof_target = .Some(nid),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    for i in 0u64..st2.curves.len() {
+        let m = st2.curves[i].material
+        if m != BA_INVALID_ID {
+            match mat_tmp.get_cloned(m) {
+                .Some(nid) => st2.curves[i].material = nid,
+                .None => {},
+            }
+        }
+    }
+    for i in 0u64..st2.materials.len() {
+        for k in 0u64..st2.materials[i].maps.len() {
+            match st2.materials[i].maps[k].image_id {
+                .Some(iid) => match img_tmp.get_cloned(iid) {
+                    .Some(nid) => st2.materials[i].maps[k].image_id = .Some(nid),
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        for ni in 0u64..st2.materials[i].graph.nodes.len() {
+            let ps = st2.materials[i].graph.nodes[ni].params.clone()
+            let entries = ps.into_entries()
+            for ei in 0u64..entries.len() {
+                match entries[ei].1 {
+                    .ImageId { id } => match img_tmp.get_cloned(id) {
+                        .Some(nid) => { let _ = st2.materials[i].graph.nodes[ni].params.insert(entries[ei].0.clone(), ShaderVal.ImageId { id: nid }) },
+                        .None => {},
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    for i in 0u64..st2.collections.len() {
+        for oi in 0u64..st2.collections[i].objects.len() {
+            let oid = st2.collections[i].objects[oi]
+            match obj_tmp.get_cloned(oid) {
+                .Some(nid) => st2.collections[i].objects[oi] = nid,
+                .None => {},
+            }
+        }
+        match st2.collections[i].parent {
+            .Some(pid) => match col_tmp.get_cloned(pid) {
+                .Some(nid) => st2.collections[i].parent = .Some(nid),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    match st2.active_object {
+        .Some(oid) => match obj_tmp.get_cloned(oid) {
+            .Some(nid) => st2.active_object = .Some(nid),
+            .None => {},
+        },
+        .None => {},
+    }
+    match st2.active_camera {
+        .Some(cid) => match data_tmp.get_cloned(cid) {
+            .Some(nid) => st2.active_camera = .Some(nid),
+            .None => {},
+        },
+        .None => {},
+    }
+    for i in 0u64..st2.shots.len() {
+        let cid = st2.shots[i].camera_id
+        match data_tmp.get_cloned(cid) {
+            .Some(nid) => st2.shots[i].camera_id = nid,
+            .None => {},
+        }
+    }
+    // Remap simulation/actor records that may have been merged from the aux blob.
+    for li in 0u64..st2.liquids.len() {
+        match mat_tmp.get_cloned(st2.liquids[li].material) {
+            .Some(nid) => st2.liquids[li].material = nid,
+            .None => {},
+        }
+        match mat_tmp.get_cloned(st2.liquids[li].spray_material) {
+            .Some(nid) => st2.liquids[li].spray_material = nid,
+            .None => {},
+        }
+        match st2.liquids[li].spec {
+            .Some(sp0) => {
+                let mut_sp = sp0.clone()
+                for oi in 0u64..mut_sp.obstacles.len() {
+                    let mut_ob = mut_sp.obstacles[oi].clone()
+                    match obj_tmp.get_cloned(mut_ob.id) {
+                        .Some(nid) => mut_ob.id = nid,
+                        .None => match data_tmp.get_cloned(mut_ob.id) { .Some(nid) => mut_ob.id = nid, .None => {} },
+                    }
+                    mut_sp.obstacles[oi] = mut_ob
+                }
+                for ei in 0u64..mut_sp.emitters.len() {
+                    let mut_em = mut_sp.emitters[ei].clone()
+                    match obj_tmp.get_cloned(mut_em.id) {
+                        .Some(nid) => mut_em.id = nid,
+                        .None => match data_tmp.get_cloned(mut_em.id) { .Some(nid) => mut_em.id = nid, .None => {} },
+                    }
+                    mut_sp.emitters[ei] = mut_em
+                }
+                st2.liquids[li].spec = .Some(mut_sp)
+            },
+            .None => {},
+        }
+    }
+    for si in 0u64..st2.snows.len() {
+        match mat_tmp.get_cloned(st2.snows[si].look.snow_material) {
+            .Some(nid) => st2.snows[si].look.snow_material = nid,
+            .None => {},
+        }
+        match mat_tmp.get_cloned(st2.snows[si].look.flake_material) {
+            .Some(nid) => st2.snows[si].look.flake_material = nid,
+            .None => {},
+        }
+        match mat_tmp.get_cloned(st2.snows[si].look.powder_material) {
+            .Some(nid) => st2.snows[si].look.powder_material = nid,
+            .None => {},
+        }
+        match st2.snows[si].spec {
+            .Some(sp0) => {
+                let mut_sp = sp0.clone()
+                for oi in 0u64..mut_sp.solids.len() {
+                    let mut_sd = mut_sp.solids[oi].clone()
+                    match obj_tmp.get_cloned(mut_sd.id) {
+                        .Some(nid) => mut_sd.id = nid,
+                        .None => match data_tmp.get_cloned(mut_sd.id) { .Some(nid) => mut_sd.id = nid, .None => {} },
+                    }
+                    mut_sp.solids[oi] = mut_sd
+                }
+                st2.snows[si].spec = .Some(mut_sp)
+            },
+            .None => {},
+        }
+    }
+    for gi in 0u64..st2.garments.len() {
+        for mi in 0u64..st2.garments[gi].mesh_ids.len() {
+            let oid = st2.garments[gi].mesh_ids[mi]
+            match obj_tmp.get_cloned(oid) {
+                .Some(nid) => st2.garments[gi].mesh_ids[mi] = nid,
+                .None => match data_tmp.get_cloned(oid) { .Some(nid) => st2.garments[gi].mesh_ids[mi] = nid, .None => {} },
+            }
+        }
+        match st2.garments[gi].spec {
+            .Some(sp0) => {
+                let mut_sp = sp0.clone()
+                for gj in 0u64..mut_sp.garments.len() {
+                    let mut_gg = mut_sp.garments[gj].clone()
+                    match obj_tmp.get_cloned(mut_gg.id) {
+                        .Some(nid) => mut_gg.id = nid,
+                        .None => match data_tmp.get_cloned(mut_gg.id) { .Some(nid) => mut_gg.id = nid, .None => {} },
+                    }
+                    mut_sp.garments[gj] = mut_gg
+                }
+                for bi in 0u64..mut_sp.bodies.len() {
+                    let mut_bd = mut_sp.bodies[bi].clone()
+                    match obj_tmp.get_cloned(mut_bd.id) {
+                        .Some(nid) => mut_bd.id = nid,
+                        .None => match data_tmp.get_cloned(mut_bd.id) { .Some(nid) => mut_bd.id = nid, .None => {} },
+                    }
+                    mut_sp.bodies[bi] = mut_bd
+                }
+                st2.garments[gi].spec = .Some(mut_sp)
+            },
+            .None => {},
+        }
+    }
+    for ai in 0u64..st2.actors.len() {
+        for pi in 0u64..st2.actors[ai].parts.len() {
+            let oid = st2.actors[ai].parts[pi].1
+            match obj_tmp.get_cloned(oid) {
+                .Some(nid) => st2.actors[ai].parts[pi] = (st2.actors[ai].parts[pi].0.clone(), nid),
+                .None => match data_tmp.get_cloned(oid) {
+                    .Some(nid) => st2.actors[ai].parts[pi] = (st2.actors[ai].parts[pi].0.clone(), nid),
+                    .None => {},
+                },
+            }
+        }
+    }
+    st2.next_obj_id = next_obj
+    st2.next_mat_id = next_mat
+    st2.next_img_id = next_img
+    let mut_max = next_obj
+    if next_data > mut_max { mut_max = next_data }
+    if next_mat > mut_max { mut_max = next_mat }
+    if next_img > mut_max { mut_max = next_img }
+    if next_col > mut_max { mut_max = next_col }
+    st2.next_id = mut_max
+    st2
+}
+
 priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } fails { FfiError } {
     let make_override = kind == "override"
     let src_path = match st.source_path { .Some(p) => p.clone(), .None => "".clone() }
@@ -9811,7 +10856,9 @@ priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) 
         .Ok(v) => v,
         .Err(msg) => fail err_engine(msg),
     }
+    let st_old = st.clone()
     st = scene_from_cmd_engine(ce2)
+    st = lc_restore_link_ids(st.clone(), st_old)
     st.edited = true
     if make_override {
         for oi in 0u64..st.objects.len() {

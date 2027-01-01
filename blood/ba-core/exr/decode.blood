@@ -85,11 +85,15 @@ priv fn scatter_block(
         bps += ch.pixel_type.byte_size()
     }
     if pos.is_tile {
+        let td = match header.tiles {
+            .Some(t) => t,
+            .None => { fail Error.InvalidTile },
+        }
         let tile_w = pos.block_width.to_u64()
         let tile_h = pos.block_height.to_u64()
         let row_stride = mul_checked(tile_w, bps)?
-        let x0 = pos.tile_x.to_u64() * tile_w
-        let y0 = pos.tile_y.to_u64() * tile_h
+        let x0 = pos.tile_x.to_u64() * td.width.to_u64()
+        let y0 = pos.tile_y.to_u64() * td.height.to_u64()
         let copy_w = if x0 >= lw { 0u64 } else {
             let rem = lw - x0
             if rem < tile_w { rem } else { tile_w }

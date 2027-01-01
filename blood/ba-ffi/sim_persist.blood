@@ -524,18 +524,69 @@ priv fn sim_persist_liquid_key_hex(src: LiquidSource) -> str {
     sim_persist_key16(src.config_hash)
 }
 
-priv fn sim_persist_snow_keyed_dir(snow: SnowSource) -> Option<str> {
-    if snow.cache_dir is .Some(root) {
+priv fn sim_persist_name_is_hex16(name: str) -> bool {
+    if name.len() != 16u64 { return false }
+    for i in 0u64..16u64 {
+        let c = name.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let lower = c >= 97u8 && c <= 102u8
+        let upper = c >= 65u8 && c <= 70u8
+        if !digit && !lower && !upper { return false }
+    }
+    true
+}
+
+priv fn sim_persist_dir_has_frames(dir: str, is_snow: bool) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match entries_res {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let nm = entries[i].name.clone()
+                if is_snow {
+                    if nm.starts_with("snow_") && nm.ends_with(".bsnow") { return true }
+                } else {
+                    if nm.starts_with("fluid_") && nm.ends_with(".bfluid") { return true }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    false
+}
+
+priv fn sim_persist_snow_keyed_dir(snow: SnowSource) -> Option<str> needs { std.sys.Fs } {
+    if snow.cache_dir is .Some(root0) {
+        let root = root0.clone()
         if root.is_empty() { return .None }
+        // A cache_dir that already is a keyed/self-contained frame directory
+        // must not be re-keyed with a second nested hash folder.
+        if path_file_name(root.clone()) is .Some(nm) {
+            if sim_persist_name_is_hex16(nm) {
+                return .Some(root)
+            }
+        }
+        if sim_persist_dir_has_frames(root.clone(), true) {
+            return .Some(root)
+        }
         let key = sim_persist_snow_key_hex(snow)
         return .Some(path_join(root, key))
     }
     .None
 }
 
-priv fn sim_persist_liquid_keyed_dir(src: LiquidSource) -> Option<str> {
-    if src.cache_dir is .Some(root) {
+priv fn sim_persist_liquid_keyed_dir(src: LiquidSource) -> Option<str> needs { std.sys.Fs } {
+    if src.cache_dir is .Some(root0) {
+        let root = root0.clone()
         if root.is_empty() { return .None }
+        if path_file_name(root.clone()) is .Some(nm) {
+            if sim_persist_name_is_hex16(nm) {
+                return .Some(root)
+            }
+        }
+        if sim_persist_dir_has_frames(root.clone(), false) {
+            return .Some(root)
+        }
         let key = sim_persist_liquid_key_hex(src)
         return .Some(path_join(root, key))
     }
@@ -694,7 +745,7 @@ priv fn sim_persist_persist_inner(
     mut s: SceneState,
     auto_root: str,
     cwd: Option<str>,
-) fails { FfiError } {
+) needs { std.sys.Fs } fails { FfiError } {
     if s.snows.is_empty() && s.liquids.is_empty() {
         write_persisted_sim_sources(mut s, PersistedSimSources.new())?
         return
@@ -857,7 +908,7 @@ priv fn sim_persist_persist_for_save(
     write_persisted_sim_sources(mut s, out)?
 }
 
-pub fn engine_persist_sim_sources(mut s: SceneState) needs { std.sys.Env, FfiOs } fails { FfiError } {
+pub fn engine_persist_sim_sources(mut s: SceneState) needs { std.sys.Env, std.sys.Fs, FfiOs } fails { FfiError } {
     let auto_root = sim_persist_resolve_auto_root(s)
     let cwd = sim_persist_current_dir_env()
     sim_persist_persist_inner(mut s, auto_root, cwd)?
@@ -940,8 +991,45 @@ priv fn sim_persist_couple_hash(liq_hash: [u8; 32], snow_hash: [u8; 32], cfg: Ba
     h.finish()
 }
 
+priv fn sim_persist_bounds_overlap(
+    a_min: [f32; 3],
+    a_max: [f32; 3],
+    b_min: [f32; 3],
+    b_max: [f32; 3],
+) -> bool {
+    for axis in 0u64..3u64 {
+        if a_max[axis] < b_min[axis] || b_max[axis] < a_min[axis] { return false }
+    }
+    true
+}
+
+pub fn sim_persist_has_coupled_overlap(s: SceneState) -> bool {
+    for si in 0u64..s.snows.len() {
+        let snow = s.snows[si].clone()
+        for li in 0u64..s.liquids.len() {
+            if s.liquids[li].kind != "jet" { continue }
+            let domain_opt: Option<BaLiquidDomain> = match s.liquids[li].spec.clone() {
+                .Some(sp) => sp.domain,
+                .None => Option<BaLiquidDomain>.None,
+            }
+            match domain_opt {
+                .Some(d) => {
+                    if sim_persist_bounds_overlap(snow.config.min, snow.config.max, d.min, d.max) {
+                        return true
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    false
+}
+
 priv fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
     if s.snows.is_empty() || s.liquids.is_empty() { return false }
+    let cfg = if s.couplings.is_empty() { sim_persist_default_coupling() } else { s.couplings[0u64].spec }
+    if cfg.enabled == 0u32 { return false }
+    if !sim_persist_has_coupled_overlap(s.clone()) { return false }
     let liq_count = 0u64
     let first_liq: [u8; 32] = [0u8; 32]
     for i in 0u64..s.liquids.len() {
@@ -967,7 +1055,6 @@ priv fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
         }
         if all_same { return false }
     }
-    let cfg = if s.couplings.is_empty() { sim_persist_default_coupling() } else { s.couplings[0u64].spec }
     let ch = sim_persist_couple_hash(first_liq, first_snow, cfg)
     for i in 0u64..s.liquids.len() {
         if s.liquids[i].kind == "jet" {

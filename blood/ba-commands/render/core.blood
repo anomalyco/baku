@@ -460,7 +460,7 @@ pub fn write_journaled(
 // --------------------------------------------------------------------------- //
 
 pub fn collect_shader_warnings(mut e: ba_commands.dom.NativeEngine) -> Vec<str> {
-    e.take_shader_limit_warnings()
+    e.warnings()
 }
 
 pub fn render_device_report(

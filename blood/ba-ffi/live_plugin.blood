@@ -362,6 +362,7 @@ priv fn lp_exec_plugin(
     let out_trapped: i32 = 0i32
     let out_trap_code: i32 = 0i32
     if cap_started && out_ptr != 0u64 {
+        clear_last_error()
         invoke_rc = FfiOs.invoke_plugin(
             if is_direct { 1u32 } else { 0u32 },
             entry_fn,
@@ -535,56 +536,209 @@ priv fn lp_prepare_has_live_aux(e: ba_commands.dom.NativeEngine) -> bool {
     false
 }
 
-priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) {
+priv fn lp_prepare_key_hash_from_name(name: str) -> Option<[u8; 32]> {
+    if name.len() != 16u64 { return .None }
+    let hash: [u8; 32] = [0u8; 32]
+    let ok = false
+    let dec = try std.enc.hex_decode_vec(name)
+    match dec {
+        .Ok(key_bytes) => {
+            if key_bytes.len() == 16u64 {
+                for ki in 0u64..16u64 { hash[ki] = key_bytes[ki] }
+                ok = true
+            }
+        },
+        .Err(_) => {},
+    }
+    if ok { .Some(hash) } else { .None }
+}
+
+priv fn lp_prepare_dir_has_frames(dir: str, is_snow: bool) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match entries_res {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let nm = entries[i].name.clone()
+                if is_snow {
+                    if nm.starts_with("snow_") && nm.ends_with(".bsnow") { return true }
+                } else {
+                    if nm.starts_with("fluid_") && nm.ends_with(".bfluid") { return true }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    false
+}
+
+priv fn lp_prepare_ensure_snow_material(
+    mut st: SceneState,
+    name: str,
+    kind: u32,
+    fallback: u32,
+) -> u32 {
+    if name.is_empty() { return fallback }
+    let res: Result<u32, FfiError> = try snow_material_install(mut st, name.clone(), kind)
+    match res {
+        .Ok(id) => {
+            match st.find_material_idx(id) {
+                .Some(mi) => {
+                    if st.materials[mi].users == 0u32 {
+                        st.materials[mi].users = 1u32
+                        st.edited = true
+                    }
+                },
+                .None => {},
+            }
+            id
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn lp_prepare_snow_material_kind(name: str) -> u32 {
+    if std.text.contains(name.clone(), "Flake") || std.text.contains(name.clone(), "flake") {
+        return 1u32
+    }
+    if std.text.contains(name.clone(), "Cling") || std.text.contains(name.clone(), "cling")
+        || std.text.contains(name.clone(), "Powder") || std.text.contains(name.clone(), "powder") {
+        return 2u32
+    }
+    0u32
+}
+
+priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) -> bool needs { std.sys.Fs } {
     let prop = match st.idprops.get_cloned(SIM_SOURCES_PROP.clone()) {
         .Some(v) => v,
-        .None => return,
+        .None => return false,
     }
     let decoded = match prop {
         .Bytes { value } => {
             let res = try decode_persisted_sim_sources(value.view_of())
             match res {
                 .Ok(p) => p,
-                .Err(_) => return,
+                .Err(_) => return false,
             }
         },
-        _ => return,
+        _ => return false,
     }
+    let changed = false
     for i in 0u64..decoded.snow.len() {
         let ps = decoded.snow[i]
         if ps.cache_dir.is_empty() { continue }
-        if path_parent(ps.cache_dir.clone()) is .Some(root) {
-            if !root.is_empty() {
-                let idx = ps.index.to_u64()
-                if idx < st.snows.len() {
-                    st.snows[idx].cache_dir = .Some(root)
-                    if st.snows[idx].spec is .None {
-                        let hash: [u8; 32] = [0u8; 32]
-                        match path_file_name(ps.cache_dir.clone()) {
-                            .Some(key_name) => {
-                                let dec = try std.enc.hex_decode_vec(key_name.clone())
-                                match dec {
-                                    .Ok(key_bytes) => {
-                                        let n = if key_bytes.len() < 32u64 { key_bytes.len() } else { 32u64 }
-                                        for ki in 0u64..n { hash[ki] = key_bytes[ki] }
-                                    },
-                                    .Err(_) => {},
-                                }
-                            },
-                            .None => {},
-                        }
-                        st.snows[idx].spec = .Some(SnowSpec {
-                            config_hash: hash
-                            materials: Vec.new<BaSnowMaterial>()
-                            solids: Vec.new<BaSnowSolid>()
-                            covers: Vec.new<BaSnowCover>()
-                            volumes: Vec.new<BaSnowVolume>()
-                            wind: .None
-                            fall: .None
-                            powder: .None
-                            coupling: .None
-                        })
+        let idx = ps.index.to_u64()
+        if idx < st.snows.len() {
+            let key_opt: Option<[u8; 32]> = match path_file_name(ps.cache_dir.clone()) {
+                .Some(key_name) => lp_prepare_key_hash_from_name(key_name),
+                .None => Option<[u8; 32]>.None,
+            }
+            let direct_frames = lp_prepare_dir_has_frames(ps.cache_dir.clone(), true)
+            let cache_root_opt: Option<str> = if key_opt is .Some(_) || direct_frames {
+                if direct_frames && key_opt is .None {
+                    Option<str>.Some(ps.cache_dir.clone())
+                } else {
+                    match path_parent(ps.cache_dir.clone()) {
+                        .Some(root) => if root.is_empty() { Option<str>.Some(ps.cache_dir.clone()) } else { Option<str>.Some(root) },
+                        .None => Option<str>.Some(ps.cache_dir.clone()),
                     }
+                }
+            } else {
+                match path_parent(ps.cache_dir.clone()) {
+                    .Some(root) => if root.is_empty() { Option<str>.None } else { Option<str>.Some(root) },
+                    .None => Option<str>.None,
+                }
+            }
+            match cache_root_opt {
+                .Some(root) => {
+                    let same_dir = match st.snows[idx].cache_dir.clone() {
+                        .Some(cur) => cur == root,
+                        .None => false,
+                    }
+                    if !same_dir {
+                        st.snows[idx].cache_dir = .Some(root)
+                        st.edited = true
+                        changed = true
+                    }
+                    match key_opt {
+                        .Some(hash) => {
+                            match st.snows[idx].spec.clone() {
+                                .Some(sp0) => {
+                                    let sp = sp0.clone()
+                                    if sp.config_hash != hash {
+                                        sp.config_hash = hash
+                                        st.snows[idx].spec = .Some(sp)
+                                        st.edited = true
+                                        changed = true
+                                    }
+                                },
+                                .None => {
+                                    st.snows[idx].spec = .Some(SnowSpec {
+                                        config_hash: hash
+                                        materials: Vec.new<BaSnowMaterial>()
+                                        solids: Vec.new<BaSnowSolid>()
+                                        covers: Vec.new<BaSnowCover>()
+                                        volumes: Vec.new<BaSnowVolume>()
+                                        wind: .None
+                                        fall: .None
+                                        powder: .None
+                                        coupling: .None
+                                    })
+                                    st.edited = true
+                                    changed = true
+                                },
+                            }
+                        },
+                        .None => {
+                            if st.snows[idx].spec is .None {
+                                let hash: [u8; 32] = [0u8; 32]
+                                st.snows[idx].spec = .Some(SnowSpec {
+                                    config_hash: hash
+                                    materials: Vec.new<BaSnowMaterial>()
+                                    solids: Vec.new<BaSnowSolid>()
+                                    covers: Vec.new<BaSnowCover>()
+                                    volumes: Vec.new<BaSnowVolume>()
+                                    wind: .None
+                                    fall: .None
+                                    powder: .None
+                                    coupling: .None
+                                })
+                                st.edited = true
+                                changed = true
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+            if !ps.snow_material.is_empty() {
+                let kind = lp_prepare_snow_material_kind(ps.snow_material.clone())
+                let old_id = st.snows[idx].look.snow_material
+                let new_id = lp_prepare_ensure_snow_material(mut st, ps.snow_material.clone(), kind, old_id)
+                if new_id != old_id {
+                    st.snows[idx].look.snow_material = new_id
+                    st.edited = true
+                    changed = true
+                }
+            }
+            if !ps.flake_material.is_empty() {
+                let kind = lp_prepare_snow_material_kind(ps.flake_material.clone())
+                let old_id = st.snows[idx].look.flake_material
+                let new_id = lp_prepare_ensure_snow_material(mut st, ps.flake_material.clone(), kind, old_id)
+                if new_id != old_id {
+                    st.snows[idx].look.flake_material = new_id
+                    st.edited = true
+                    changed = true
+                }
+            }
+            if !ps.powder_material.is_empty() {
+                let kind = lp_prepare_snow_material_kind(ps.powder_material.clone())
+                let old_id = st.snows[idx].look.powder_material
+                let new_id = lp_prepare_ensure_snow_material(mut st, ps.powder_material.clone(), kind, old_id)
+                if new_id != old_id {
+                    st.snows[idx].look.powder_material = new_id
+                    st.edited = true
+                    changed = true
                 }
             }
         }
@@ -592,15 +746,106 @@ priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) {
     for i in 0u64..decoded.liquids.len() {
         let pl = decoded.liquids[i]
         if pl.cache_dir.is_empty() { continue }
-        if path_parent(pl.cache_dir.clone()) is .Some(root) {
-            if !root.is_empty() {
-                let idx = pl.index.to_u64()
-                if idx < st.liquids.len() {
-                    st.liquids[idx].cache_dir = .Some(root)
+        let idx = pl.index.to_u64()
+        if idx < st.liquids.len() {
+            let key_opt: Option<[u8; 32]> = match path_file_name(pl.cache_dir.clone()) {
+                .Some(key_name) => lp_prepare_key_hash_from_name(key_name),
+                .None => Option<[u8; 32]>.None,
+            }
+            let direct_frames = lp_prepare_dir_has_frames(pl.cache_dir.clone(), false)
+            let cache_root_opt: Option<str> = if key_opt is .Some(_) || direct_frames {
+                if direct_frames && key_opt is .None {
+                    Option<str>.Some(pl.cache_dir.clone())
+                } else {
+                    match path_parent(pl.cache_dir.clone()) {
+                        .Some(root) => if root.is_empty() { Option<str>.Some(pl.cache_dir.clone()) } else { Option<str>.Some(root) },
+                        .None => Option<str>.Some(pl.cache_dir.clone()),
+                    }
+                }
+            } else {
+                match path_parent(pl.cache_dir.clone()) {
+                    .Some(root) => if root.is_empty() { Option<str>.None } else { Option<str>.Some(root) },
+                    .None => Option<str>.None,
                 }
             }
+            match cache_root_opt {
+                .Some(root) => {
+                    let same_dir = match st.liquids[idx].cache_dir.clone() {
+                        .Some(cur) => cur == root,
+                        .None => false,
+                    }
+                    if !same_dir {
+                        st.liquids[idx].cache_dir = .Some(root)
+                        st.edited = true
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            match key_opt {
+                .Some(hash) => {
+                    if st.liquids[idx].config_hash != hash {
+                        st.liquids[idx].config_hash = hash
+                        st.edited = true
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            let before_edited = st.edited
+            liquid_reconcile_materials_by_name(mut st, idx, pl.body_material.clone(), pl.spray_material.clone())
+            if st.edited != before_edited { changed = true }
         }
     }
+    changed
+}
+
+priv fn lp_prepare_cache_dir_present(cache_dir: Option<str>, keyed_dir: Option<str>) -> bool needs { std.sys.Fs } {
+    match cache_dir {
+        .Some(d) => if !d.is_empty() && sim_persist_fs_exists(d) { return true },
+        .None => {},
+    }
+    match keyed_dir {
+        .Some(d) => if !d.is_empty() && sim_persist_fs_exists(d) { return true },
+        .None => {},
+    }
+    false
+}
+
+priv fn lp_prepare_has_object_prefix(st: SceneState, prefix: str) -> bool {
+    for i in 0u64..st.objects.len() {
+        let nm = st.objects[i].name.clone()
+        if nm == prefix { return true }
+        if nm.starts_with(prefix.clone()) { return true }
+    }
+    false
+}
+
+priv fn lp_prepare_can_skip_liquid(st: SceneState) -> bool needs { std.sys.Fs } {
+    if st.liquids.is_empty() { return false }
+    for li in 0u64..st.liquids.len() {
+        let src = st.liquids[li].clone()
+        let keyed = sim_persist_liquid_keyed_dir(src.clone())
+        if lp_prepare_cache_dir_present(src.cache_dir.clone(), keyed) { return false }
+        let prefix = "Fluid.${li}."
+        if !lp_prepare_has_object_prefix(st.clone(), prefix) { return false }
+    }
+    true
+}
+
+priv fn lp_prepare_can_skip_snow(st: SceneState) -> bool needs { std.sys.Fs } {
+    if st.snows.is_empty() { return false }
+    for si in 0u64..st.snows.len() {
+        let src = st.snows[si].clone()
+        let keyed = sim_persist_snow_keyed_dir(src.clone())
+        if lp_prepare_cache_dir_present(src.cache_dir.clone(), keyed) { return false }
+        let prefix = "Snow.${si}"
+        if !lp_prepare_has_object_prefix(st.clone(), "SnowGPU")
+            && !lp_prepare_has_object_prefix(st.clone(), prefix) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn lp_prepare_render_frames_inner(
@@ -646,8 +891,7 @@ priv fn lp_prepare_render_frames_inner(
         }
     }
     let reopened = st.source_bytes is .Some(_)
-    lp_prepare_reconcile_cache_dirs(mut st)
-    let changed = false
+    let changed = lp_prepare_reconcile_cache_dirs(mut st)
     let has_solvable = !st.snows.is_empty() || lp_prepare_has_jet_liquid(st.clone())
     if allow_solve && !reopened && !frames.is_empty() && has_solvable {
         let solved = try engine_ensure_sim_frames(mut st, frames)
@@ -684,44 +928,50 @@ priv fn lp_prepare_render_frames_inner(
                         st.liquids[li0].frames = Map.new<u32, CachedJetSurface>()
                     }
                 }
-                match engine_materialize_overlay_classified(mut st, mf) {
-                    .Ok(did) => {
-                        if did { changed = true }
-                    },
-                    .Err((kind, err)) => {
-                        let msg = "failed to materialize Blood fluid overlay at frame ${mf}: ${err}"
-                        let ce = match kind {
-                            .InvalidState => ba_commands.jv.err_state_hint(
-                                msg,
-                                "Check that the fluid cache files are intact and that the requested frame is inside the cached sequence range.",
-                            ),
-                            .Internal => ba_commands.jv.err_internal(msg),
-                        }
-                        return .Err(ce)
-                    },
+                let skip_liquids = !allow_solve && lp_prepare_can_skip_liquid(st.clone())
+                if !skip_liquids {
+                    match engine_materialize_overlay_classified(mut st, mf) {
+                        .Ok(did) => {
+                            if did { changed = true }
+                        },
+                        .Err((kind, err)) => {
+                            let msg = "failed to materialize Blood fluid overlay at frame ${mf}: ${err}"
+                            let ce = match kind {
+                                .InvalidState => ba_commands.jv.err_state_hint(
+                                    msg,
+                                    "Check that the fluid cache files are intact and that the requested frame is inside the cached sequence range.",
+                                ),
+                                .Internal => ba_commands.jv.err_internal(msg),
+                            }
+                            return .Err(ce)
+                        },
+                    }
                 }
             }
             if !st.snows.is_empty() {
-                let snowed = try engine_materialize_snow_overlay(mut st, mf)
-                match snowed {
-                    .Ok(did) => {
-                        if did { changed = true }
-                    },
-                    .Err(err) => {
-                        let msg = "failed to materialize Blood snow overlay at frame ${mf}: ${err.message}"
-                        let ce = match err.status {
-                            .InvalidArgument => ba_commands.jv.err_state_hint(
-                                msg,
-                                "Check that the snow cache files exist for the requested frame.",
-                            ),
-                            .Io => ba_commands.jv.err_state_hint(
-                                msg,
-                                "Check that the snow cache files exist for the requested frame.",
-                            ),
-                            _ => ba_commands.jv.err_internal(msg),
-                        }
-                        return .Err(ce)
-                    },
+                let skip_snow = !allow_solve && lp_prepare_can_skip_snow(st.clone())
+                if !skip_snow {
+                    let snowed = try engine_materialize_snow_overlay(mut st, mf)
+                    match snowed {
+                        .Ok(did) => {
+                            if did { changed = true }
+                        },
+                        .Err(err) => {
+                            let msg = "failed to materialize Blood snow overlay at frame ${mf}: ${err.message}"
+                            let ce = match err.status {
+                                .InvalidArgument => ba_commands.jv.err_state_hint(
+                                    msg,
+                                    "Check that the snow cache files exist for the requested frame.",
+                                ),
+                                .Io => ba_commands.jv.err_state_hint(
+                                    msg,
+                                    "Check that the snow cache files exist for the requested frame.",
+                                ),
+                                _ => ba_commands.jv.err_internal(msg),
+                            }
+                            return .Err(ce)
+                        },
+                    }
                 }
             }
             if !st.garments.is_empty() {

@@ -97,6 +97,8 @@ pub struct ModifierEntry {
     pub enabled: bool
     pub show_viewport: bool = true
     pub show_render: bool = true
+    /// Distinct render subdivision level (0 = same as spec.count).
+    pub render_count: u32 = 0u32
 }
 
 pub struct MeshData {
@@ -240,6 +242,9 @@ pub struct CurveData {
     pub attrs: Vec<MeshAttr>
     pub frames: Map<u32, Vec<[f32; 3]>>
     pub idprops: Map<str, IdProp>
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 pub struct PointCloudData {
@@ -463,6 +468,9 @@ pub struct ImageData {
     pub source_path: Option<str>
     pub packed: bool
     pub pixels: ImagePixels
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 // ---- Lights, Cameras, Armatures, Objects, Collections ----
@@ -493,6 +501,9 @@ pub struct LightData {
     pub keys_target: Vec<(u32, [f32; 3])>
     pub keys_energy: Vec<(u32, f32)>
     pub keys_color: Vec<(u32, [f32; 3])>
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 pub struct CameraData {
@@ -520,6 +531,9 @@ pub struct CameraData {
     pub keys_lens: Vec<(u32, f32)>
     pub keys_focus: Vec<(u32, f32)>
     pub keys_fstop: Vec<(u32, f32)>
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 pub struct BoneData {
@@ -563,6 +577,9 @@ pub struct ArmatureData {
     pub name: str
     pub bones: Vec<BoneData>
     pub ik: Vec<IkConstraint>
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 pub struct ConstraintSpec {
@@ -647,6 +664,9 @@ pub struct CollectionData {
     pub objects: Vec<u32>
     pub hidden_viewport: bool
     pub hidden_render: bool
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 // ---- Simulation records (fluid, snow, garment, smoke, force fields) ----

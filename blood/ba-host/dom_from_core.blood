@@ -1724,7 +1724,6 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
     g.material_indices = mesh.material_indices.clone()
     g.sharp_face = mesh.sharp_face.clone()
     g.sharp_edge = mesh.sharp_edge.clone()
-    g.point_normals = mesh.normals.clone()
     match mesh.custom_normals.clone() {
         .Some(cn) => {
             match cn {

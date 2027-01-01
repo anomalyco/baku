@@ -2229,7 +2229,7 @@ pub fn render_worker_serve() -> Result<(), str>
     }
     defer rw_writer_close(move sink, move writer_thread)
     let started = rw_start_replica(device, author_rss, lost)
-    let (permit, rep) = match started {
+    let (permit, started_rep) = match started {
         .Ok(pair) => pair,
         .Err(e) => {
             let body = e.to_body().to_json_value()
@@ -2241,6 +2241,8 @@ pub fn render_worker_serve() -> Result<(), str>
             return .Ok(())
         },
     }
+    let rep = started_rep
+    rep.state.session_id = owner.session.clone()
     defer rw_permit_release(permit)
     defer { let _ = ba_host.atomic_set(ba_host.ATOMIC_ENGINE_READY, 0u64) }
     let _ = ba_host.atomic_set(ba_host.ATOMIC_ENGINE_READY, 1u64)

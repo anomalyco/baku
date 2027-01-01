@@ -66,6 +66,19 @@ pub fn dispatch(
     frames: Option<(i32, i32)>,
 ) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     ba_commands.render_flush.prepare(ctx.engine)?
+    let prep_cp: ba_commands.dom.Checkpoint = ctx.engine.checkpoint()
+    let prep_pair: (bool, Option<Vec<u8>>) = match prepare_executor_frames(mut ctx, op, params.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _restored = ctx.engine.restore(prep_cp)
+            return .Err(e)
+        },
+    }
+    let prepared: bool = prep_pair.0
+    let prep_prop: Option<Vec<u8>> = prep_pair.1
+    if prepared {
+        ctx.state.replica_sync = .None
+    }
     ctx.state.inputs.refresh(ctx.engine)?
     ctx.state.inputs.verify(ctx.engine)?
 
@@ -81,11 +94,23 @@ pub fn dispatch(
     ba_commands.path.remove_quiet(render_path)
     let pixels_dir: str = ba_commands.path.join(ctx.state.scratch_dir, ".render-pixels")
     ba_commands.path.remove_tree_quiet(pixels_dir)
+    let _restored = ctx.engine.restore(prep_cp)
+    match prep_prop {
+        .Some(bytes) => {
+            match ctx.engine.active_scene() {
+                .Ok(h) => {
+                    let _ = ctx.engine.idprop_set_bytes(h, ba_commands.state.SIM_SOURCES_PROP, bytes.view_of())
+                },
+                .Err(_) => ()
+            }
+        },
+        .None => ()
+    }
 
     match dr_res {
         .Ok(dr) => {
             let active_cap: Option<i32> = dr.active_tile_cap
-            ctx.state.replica_sync = if bake { .None } else { dr.synced_next }
+            ctx.state.replica_sync = if bake || prepared { .None } else { dr.synced_next }
             let reply: Result<std.json.Value, ba_protocol.CommandError> = dr.reply
             match reply {
                 .Ok(value) => {
@@ -103,6 +128,68 @@ pub fn dispatch(
             .Err(err)
         },
     }
+}
+
+priv fn prepare_executor_frames(
+    mut ctx: ba_commands.state.CommandContext,
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+) -> Result<(bool, Option<Vec<u8>>), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let allow_solve: bool = !ctx.state.render_replica
+    let prepared: bool = false
+    match op {
+        .Frame => {
+            let frame_opt: Option<i32> = ba_commands.jv.opt_i32(params.clone(), "frame")?
+            let frame: i32 = match frame_opt {
+                .Some(f) => f,
+                .None => ctx.engine.frame(),
+            }
+            if frame >= 0i32 {
+                let uf: u32 = frame.to_u32()
+                let arr: [u32; 1] = [uf]
+                prepared = ba_commands.svc.host.PluginSvc.prepare_render_frames(mut ctx.engine, arr, .Some(uf), allow_solve)?
+            }
+        },
+        .Sequence => {
+            let frames_v: Vec<i32> = ba_commands.render.sequence.resolved_sequence_frames(ctx.engine, params.clone())?
+            let uframes: Vec<u32> = Vec.with_capacity<u32>(frames_v.len())
+            for i in 0..frames_v.len() {
+                if frames_v[i] >= 0i32 {
+                    uframes.push(frames_v[i].to_u32())
+                }
+            }
+            if uframes.len() > 0u64 {
+                prepared = ba_commands.svc.host.PluginSvc.prepare_render_frames(mut ctx.engine, uframes.view_of(), .None, allow_solve)?
+            }
+        },
+        _ => (),
+    }
+    let prop_opt: Option<Vec<u8>> = .None
+    if prepared {
+        match ctx.engine.active_scene() {
+            .Ok(h) => {
+                match ctx.engine.idprop_get_bytes(h, ba_commands.state.SIM_SOURCES_PROP) {
+                    .Ok(bytes) => {
+                        prop_opt = .Some(bytes.clone())
+                        match ba_commands.state.EngineOverlay.decode_basimsrc(bytes.view_of()) {
+                            .Ok(ov) => {
+                                if ov.has_snow() || ov.has_liquids() {
+                                    ctx.state.blood_scene = .Some(ba_commands.state.BloodSceneState {
+                                        overlay: ov,
+                                        last_hash: "",
+                                    })
+                                }
+                            },
+                            .Err(_) => ()
+                        }
+                    },
+                    .Err(_) => ()
+                }
+            },
+            .Err(_) => ()
+        }
+    }
+    .Ok((prepared, prop_opt))
 }
 
 pub fn tick_with_engine(mut _ctx: ba_commands.state.CommandContext) needs { ba_commands.svc.host.RenderExecSvc } {

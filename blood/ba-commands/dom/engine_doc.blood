@@ -1603,7 +1603,7 @@ priv fn dd_library_dir_depth(doc: MemDoc, lib_name: str, doc_path: str, depth: u
     }
     let lib = doc.libraries[li].clone()
     if lib.filepath.len() == 0u64 { return doc_dir }
-    if ba_commands.path.is_abs(lib.filepath.clone()) {
+    if !std.text.starts_with(lib.filepath.clone(), "//") && ba_commands.path.is_abs(lib.filepath.clone()) {
         return ba_commands.path.parent_or_empty(ba_commands.path.normalize(lib.filepath.clone()))
     }
     let parent_base: str = match lib.parent {
@@ -1633,11 +1633,16 @@ priv fn dd_library_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
 
 priv fn dd_expand_external_for(doc: MemDoc, raw: str, lib_name: Option<str>, doc_path: str) -> str {
     if raw.len() == 0u64 { return "" }
+    if std.text.starts_with(raw.clone(), "//") {
+        let rel: str = raw[2u64..raw.len()].clone()
+        let base: str = dd_library_dir(doc, lib_name, doc_path)
+        if base.len() > 0u64 { return ba_commands.path.normalize(ba_commands.path.join(base, rel)) }
+        return rel
+    }
     if ba_commands.path.is_abs(raw.clone()) { return ba_commands.path.normalize(raw.clone()) }
     let base: str = dd_library_dir(doc, lib_name, doc_path)
-    let rel: str = if std.text.starts_with(raw.clone(), "//") { raw[2u64..raw.len()].clone() } else { raw.clone() }
-    if base.len() > 0u64 { return ba_commands.path.normalize(ba_commands.path.join(base, rel)) }
-    rel
+    if base.len() > 0u64 { return ba_commands.path.normalize(ba_commands.path.join(base, raw.clone())) }
+    raw.clone()
 }
 
 priv fn dd_expand_external(raw: str, file_path: str) -> str {

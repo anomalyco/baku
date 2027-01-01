@@ -2304,7 +2304,7 @@ pub fn cfarm_up(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
             }
             if est.volume_id.len() > 0u64 {
                 out.field_str("volume_id", est.volume_id)
-                out.field_str("volume_mount", selection.sel.volume_mount ?? "")
+                out.field_str("volume_mount", est.volume_mount.clone())
             }
             if selection.sel.image is .Some(img) {
                 out.field_str("image", img)
@@ -2853,7 +2853,7 @@ priv fn cfarm_local_estimate_w(cenv: CfarmEnv, g: CfarmGlobals, selection: Cfarm
     }
     if est.volume_id.len() > 0u64 {
         out.field_str("volume_id", est.volume_id)
-        out.field_str("volume_mount", selection.sel.volume_mount ?? "")
+        out.field_str("volume_mount", est.volume_mount.clone())
     }
     if selection.sel.image is .Some(img) {
         out.field_str("image", img)

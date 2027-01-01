@@ -920,6 +920,34 @@ pub fn materialize_ballistic_clouds(mut s: SceneState, clouds: [BallisticCloud])
 
 // ---- Overlay frame materialization ----
 
+priv fn engine_overlay_ensure_liquid_material(
+    mut s: SceneState,
+    material_id: u32,
+    is_body: bool,
+) -> u32 fails { FfiError } {
+    if s.find_material_idx(material_id) is .Some(_) { return material_id }
+    let suffix = if is_body { ".Body".clone() } else { ".Spray".clone() }
+    for i in 0u64..s.materials.len() {
+        let nm = s.materials[i].name.clone()
+        if is_body && nm == "Liquid.Body" { return s.materials[i].id }
+        if !is_body && nm == "Liquid.Spray" { return s.materials[i].id }
+        if nm.starts_with("Liquid.") && nm.ends_with(suffix.clone()) {
+            return s.materials[i].id
+        }
+    }
+    let new_id = s.alloc_mat_id()?
+    let fallback_name = if is_body { "Liquid.Body".clone() } else { "Liquid.Spray".clone() }
+    let mat = MaterialData.new(new_id, fallback_name)
+    mat.users = 1u32
+    mat.ior = 1.33f32
+    mat.roughness = 0.04f32
+    mat.transmission = if is_body { 0.98f32 } else { 0.90f32 }
+    mat.base_color = [0.80f32, 0.90f32, 1.0f32, 1.0f32]
+    s.materials.push(move mat)
+    s.edited = true
+    new_id
+}
+
 priv fn engine_overlay_materialize_liquid_mesh(
     mut s: SceneState,
     name: str,
@@ -931,7 +959,12 @@ priv fn engine_overlay_materialize_liquid_mesh(
     if face_count == 0u64 || mesh.positions.is_empty() || mesh.indices.len() % 3u64 != 0u64 {
         fail err_invalid("fluid mesh is empty")
     }
-    let .Some(mat_idx) = s.find_material_idx(material_id) else {
+    let mat_id_use = if s.find_material_idx(material_id) is .Some(_) {
+        material_id
+    } else {
+        engine_overlay_ensure_liquid_material(mut s, material_id, true)?
+    }
+    let .Some(mat_idx) = s.find_material_idx(mat_id_use) else {
         fail err_invalid("missing fluid material")
     }
     let flat_positions = Vec.new<f32>()
@@ -1058,7 +1091,7 @@ priv fn engine_overlay_materialize_liquid_mesh(
     let o2 = s.objects[oi_final].clone()
     o2.transform = Transform.identity()
     o2.materials = Vec.new<u32>()
-    o2.materials.push(material_id)
+    o2.materials.push(mat_id_use)
     o2.idprops.insert(engine_overlay_MESH_OWNER_PROP.clone(), IdProp.Text { value: OVERLAY_DROPS_OWNER_TAG })
     if wet_disabled {
         o2.ray_visibility = o2.ray_visibility & 4294967263u32
@@ -1149,7 +1182,7 @@ pub fn engine_materialize_overlay(mut s: SceneState, frame: u32) -> bool fails {
         .None => false,
     }
     if same_frame && !s.overlay.dirty {
-        let all_present = true
+        let all_present = !s.overlay.materialized_objects.is_empty()
         for i in 0u64..s.overlay.materialized_objects.len() {
             let nm = s.overlay.materialized_objects[i].clone()
             match s.find_object_by_name(nm) {
@@ -1162,6 +1195,16 @@ pub fn engine_materialize_overlay(mut s: SceneState, frame: u32) -> bool fails {
         }
     }
 
+    for li in 0u64..s.liquids.len() {
+        let src0 = s.liquids[li].clone()
+        let body_id = engine_overlay_ensure_liquid_material(mut s, src0.material, true)?
+        let spray_id = engine_overlay_ensure_liquid_material(mut s, src0.spray_material, false)?
+        if s.liquids[li].material != body_id || s.liquids[li].spray_material != spray_id {
+            s.liquids[li].material = body_id
+            s.liquids[li].spray_material = spray_id
+            s.edited = true
+        }
+    }
     let wanted = Vec.new<str>()
     let mesh_materials = Vec.new<(str, Vec<str>)>()
     let clouds = Vec.new<BallisticCloud>()

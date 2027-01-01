@@ -1195,6 +1195,10 @@ pub fn cb_pool_estimate(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<Brok
         r#region: sel.r#region.clone() ?? "",
         volume_id: sel.volume_id.clone() ?? "",
         image: sel.image.clone() ?? p.image.clone(),
+        volume_mount: match sel.volume_mount.clone() {
+            .Some(vm) => vm,
+            .None => if (sel.volume_id ?? "").len() > 0u64 { "/runpod-volume".clone() } else { "".clone() },
+        },
     }
 }
 

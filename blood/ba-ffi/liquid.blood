@@ -4167,8 +4167,13 @@ priv fn liquid_do_couple(mut st: SceneState, cfg: u64) needs { std.Unsafe } fail
         next.push(SnowLiquidCoupling { spec: parsed })
     }
     st.couplings = next
+    // A disabled coupling keeps persisted cache hashes untouched so existing
+    // uncoupled .bsnow/.bfluid frames keep resolving to their recorded dirs.
+    let mutate_hashes = !has_cfg || raw.enabled != 0u32
     for i in 0u64..st.liquids.len() {
-        st.liquids[i].config_hash = liquid_mix_coupling_hash(st.liquids[i].config_hash, has_cfg, raw)
+        if mutate_hashes {
+            st.liquids[i].config_hash = liquid_mix_coupling_hash(st.liquids[i].config_hash, has_cfg, raw)
+        }
         let cur_spec = st.liquids[i].spec.clone()
         if cur_spec is .Some(ls0) {
             let ls = ls0.clone()
@@ -4184,7 +4189,9 @@ priv fn liquid_do_couple(mut st: SceneState, cfg: u64) needs { std.Unsafe } fail
         let cur_spec = st.snows[i].spec.clone()
         if cur_spec is .Some(ss0) {
             let ss = ss0.clone()
-            ss.config_hash = liquid_mix_coupling_hash(ss.config_hash, has_cfg, raw)
+            if mutate_hashes {
+                ss.config_hash = liquid_mix_coupling_hash(ss.config_hash, has_cfg, raw)
+            }
             if has_cfg {
                 ss.coupling = Option<BaSnowLiquidCoupling>.Some(raw)
             } else {
@@ -4196,5 +4203,119 @@ priv fn liquid_do_couple(mut st: SceneState, cfg: u64) needs { std.Unsafe } fail
     st.edited = true
     if st.is_engine {
         st.overlay.dirty = true
+    }
+}
+
+/// Reconcile persisted BASIMSRC material names against the loaded SceneState.
+/// Existing materials are matched by name; missing body/spray materials are
+/// reconstructed from the liquid's preset/look so reopened fluid overlays keep
+/// their Beer-Lambert shading instead of failing with "missing fluid material".
+pub fn liquid_reconcile_materials_by_name(
+    mut st: SceneState,
+    idx: u64,
+    body_name: str,
+    spray_name: str,
+) {
+    if idx >= st.liquids.len() { return }
+    let body_opt: Option<u32> = if body_name.is_empty() {
+        Option<u32>.None
+    } else {
+        match st.find_material_by_name(body_name.clone()) {
+            .Some(mi) => Option<u32>.Some(st.materials[mi].id),
+            .None => Option<u32>.None,
+        }
+    }
+    let spray_opt: Option<u32> = if spray_name.is_empty() {
+        Option<u32>.None
+    } else {
+        match st.find_material_by_name(spray_name.clone()) {
+            .Some(mi) => Option<u32>.Some(st.materials[mi].id),
+            .None => Option<u32>.None,
+        }
+    }
+    let body_id = match body_opt {
+        .Some(v) => v,
+        .None => st.liquids[idx].material,
+    }
+    let spray_id = match spray_opt {
+        .Some(v) => v,
+        .None => st.liquids[idx].spray_material,
+    }
+    let out_body = body_id
+    let out_spray = spray_id
+    if body_opt is .None || spray_opt is .None {
+        let old_len = st.materials.len()
+        let preset = match liquid_preset_parse(st.liquids[idx].preset.clone()) {
+            .Some(p) => p,
+            .None => liquid_Preset.Water,
+        }
+        let look_opt: Option<BaLiquidLook> = match st.liquids[idx].spec.clone() {
+            .Some(sp) => sp.look,
+            .None => Option<BaLiquidLook>.None,
+        }
+        let res: Result<(u32, u32), FfiError> = try install_liquid_materials(
+            mut st,
+            liquid_preset_optics(preset),
+            look_opt,
+            BA_NATIVE_OPTICS,
+        )
+        match res {
+            .Ok(pair) => {
+                let new_body = pair.0
+                let new_spray = pair.1
+                let new_wet = if st.materials.len() >= old_len + 3u64 { st.materials[old_len + 2u64].id } else { std.u32.MAX }
+                if body_opt is .None {
+                    match st.find_material_idx(new_body) {
+                        .Some(mi) => {
+                            if !body_name.is_empty() { st.materials[mi].name = body_name.clone() }
+                            st.materials[mi].users = 1u32
+                            st.edited = true
+                        },
+                        .None => {},
+                    }
+                    out_body = new_body
+                }
+                if spray_opt is .None {
+                    match st.find_material_idx(new_spray) {
+                        .Some(mi) => {
+                            if !spray_name.is_empty() { st.materials[mi].name = spray_name.clone() }
+                            st.materials[mi].users = 1u32
+                            st.edited = true
+                        },
+                        .None => {},
+                    }
+                    out_spray = new_spray
+                }
+                let drop_body = body_opt is .Some(_)
+                let drop_spray = spray_opt is .Some(_)
+                let drop_wet = body_opt is .Some(_) || spray_opt is .Some(_)
+                let keep = Vec.with_capacity<MaterialData>(st.materials.len())
+                for i in 0u64..st.materials.len() {
+                    let mid = st.materials[i].id
+                    let drop = (mid == new_body && drop_body)
+                        || (mid == new_spray && drop_spray)
+                        || (new_wet != std.u32.MAX && mid == new_wet && drop_wet)
+                    if !drop {
+                        keep.push(st.materials[i].clone())
+                    }
+                }
+                st.materials = keep
+            },
+            .Err(_) => {},
+        }
+    } else {
+        match st.find_material_idx(out_body) {
+            .Some(mi) => { if st.materials[mi].users == 0u32 { st.materials[mi].users = 1u32; st.edited = true } },
+            .None => {},
+        }
+        match st.find_material_idx(out_spray) {
+            .Some(mi) => { if st.materials[mi].users == 0u32 { st.materials[mi].users = 1u32; st.edited = true } },
+            .None => {},
+        }
+    }
+    if st.liquids[idx].material != out_body || st.liquids[idx].spray_material != out_spray {
+        st.liquids[idx].material = out_body
+        st.liquids[idx].spray_material = out_spray
+        st.edited = true
     }
 }

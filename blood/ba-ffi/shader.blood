@@ -12,9 +12,9 @@ priv fn shader_node_spec(ty: str) -> Option<str> {
         "absorption_volume" => .Some("color:Color,density:F32^volume:Closure"),
         "add_closure" => .Some("closure1:Closure,closure2:Closure^closure:Closure"),
         "ambient_occlusion" => .Some("color:Color,distance:F32,inside:Bool,normal:Vector,only_local:Bool,samples:I32!^ao:F32,color:Color"),
-        "attribute" => .Some("attribute:Str,missing:Color,missing_alpha:F32^alpha:F32,color:Color,fac:F32,vector:Vector"),
+        "attribute" => .Some("attribute:Str,attribute_type:Str,missing:Color,missing_alpha:F32^alpha:F32,color:Color,fac:F32,vector:Vector"),
         "background_shader" => .Some("color:Color,strength:F32^background:Closure"),
-        "bevel" => .Some("normal:Vector,radius:F32,samples:I32!^bevel:Vector"),
+        "bevel" => .Some("normal:Vector,radius:F32,samples:I32!^normal:Vector"),
         "blackbody" => .Some("temperature:F32^color:Color"),
         "boolean_math" => .Some("boolean1:I32,boolean2:I32,math_type:Enum[and~imply~nand~nimply~nor~not~or~xnor~xor]^boolean:I32"),
         "brick_texture" => .Some("bias:F32,brick_width:F32,color1:Color,color2:Color,mortar:Color,mortar_size:F32,mortar_smooth:F32,offset:F32!,offset_frequency:I32!,row_height:F32,scale:F32,squash:F32!,squash_frequency:I32!,vector:Vector^color:Color,fac:F32"),
@@ -65,7 +65,7 @@ priv fn shader_node_spec(ty: str) -> Option<str> {
         "diffuse_bsdf" => .Some("color:Color,normal:Vector,roughness:F32^BSDF:Closure"),
         "displacement" => .Some("displacement_method:Enum[both~bump~true],height:F32,midlevel:F32,normal:Vector,scale:F32,space:Enum[object~world]^displacement:Vector"),
         "emission" => .Some("color:Color,strength:F32^emission:Closure"),
-        "environment_texture" => .Some("alpha_type:Enum[auto~straight~premul],colorspace:Str,filename:Asset,interpolation:Enum[closest~cubic~linear~smart],projection:Enum[equirectangular~mirror_ball],vector:Vector^alpha:F32,color:Color"),
+        "environment_texture" => .Some("alpha_type:Enum[auto~none~premul~straight],colorspace:Str,filename:Asset,interpolation:Enum[closest~cubic~linear~smart],projection:Enum[equirectangular~mirror_ball],vector:Vector^alpha:F32,color:Color"),
         "float_curve" => .Some("extrapolate:Bool,fac:F32,max_x:F32!,min_x:F32!,value:F32^value:F32"),
         "fresnel" => .Some("IOR:F32,normal:Vector^fac:F32"),
         "gabor_texture" => .Some("anisotropy:F32,frequency:F32,orientation_2d:F32,orientation_3d:Vector,scale:F32,type:Enum[2D~3D],vector:Vector^intensity:F32,phase:F32,value:F32"),
@@ -76,18 +76,18 @@ priv fn shader_node_spec(ty: str) -> Option<str> {
         "glossy_bsdf" => .Some("anisotropy:F32,color:Color,distribution:Enum[ashikhmin_shirley~beckmann~ggx~multi_ggx],normal:Vector,rotation:F32,roughness:F32,tangent:Vector^BSDF:Closure"),
         "gradient_texture" => .Some("gradient_type:Enum[diagonal~easing~linear~quadratic~quadratic_sphere~radial~spherical],vector:Vector^color:Color,fac:F32"),
         "hair_bsdf" => .Some("color:Color,component:Enum[reflection~transmission],offset:F32,roughness_u:F32,roughness_v:F32,tangent:Vector^BSDF:Closure"),
-        "hair_info" => .Some("^index:F32,intercept:F32,is_strand:F32,size:F32,tangent_normal:Vector,thickness:F32"),
+        "hair_info" => .Some("^is_strand:F32,intercept:F32,length:F32,thickness:F32,tangent_normal:Vector,random:F32"),
         "holdout" => .Some("^holdout:Closure"),
         "hsv" => .Some("color:Color,fac:F32,hue:F32,saturation:F32,value:F32^color:Color"),
-        "ies_light" => .Some("ies:Asset,strength:F32,vector:Vector^fac:F32"),
-        "image_texture" => .Some("alpha_type:Enum[auto~straight~premul],colorspace:Str,extension:Enum[black~clamp~mirror~periodic],filename:Asset,interpolation:Enum[closest~cubic~linear~smart],projection:Enum[box~flat~sphere~tube],projection_blend:F32!,vector:Vector^alpha:F32,color:Color"),
+        "ies_light" => .Some("ies:Asset,mode:Str,strength:F32,vector:Vector^fac:F32"),
+        "image_texture" => .Some("alpha_type:Enum[auto~none~premul~straight],colorspace:Str,extension:Enum[black~clamp~mirror~periodic],filename:Asset,interpolation:Enum[closest~cubic~linear~smart],projection:Enum[box~flat~sphere~tube],projection_blend:F32!,vector:Vector^alpha:F32,color:Color"),
         "integer_math" => .Some("math_type:Enum[absolute~add~divide~divide_ceil~divide_floor~divide_round~floored_modulo~gcd~lcm~maximum~minimum~modulo~multiply~multiply_add~negate~power~sign~subtract],value1:I32,value2:I32,value3:I32^value:I32"),
         "invert" => .Some("color:Color,fac:F32^color:Color"),
         "layer_weight" => .Some("blend:F32,normal:Vector^facing:F32,fresnel:F32"),
         "light_falloff" => .Some("strength:F32,smooth:F32^constant:F32,linear:F32,quadratic:F32"),
         "light_path" => .Some("^diffuse_depth:F32,glossy_depth:F32,is_camera_ray:F32,is_diffuse_ray:F32,is_glossy_ray:F32,is_reflection_ray:F32,is_shadow_ray:F32,is_singular_ray:F32,is_transmission_ray:F32,is_volume_scatter_ray:F32,portal_depth:F32,ray_depth:F32,ray_length:F32,transmission_depth:F32,transparent_depth:F32"),
         "magic_texture" => .Some("depth:I32!,distortion:F32,scale:F32,vector:Vector^color:Color,fac:F32"),
-        "map_range" => .Some("clamp:Bool,from_max:F32,from_min:F32,range_type:Enum[linear~smootherstep~smoothstep~stepped],steps:F32,to_max:F32,to_min:F32,value:F32^result:F32"),
+        "map_range" => .Some("clamp:Bool,data_type:Str,from_max:F32,from_max_vector:Vector,from_min:F32,from_min_vector:Vector,range_type:Enum[linear~smootherstep~smoothstep~stepped],steps:F32,steps_vector:Vector,to_max:F32,to_max_vector:Vector,to_min:F32,to_min_vector:Vector,value:F32,vector:Vector^result:F32,vector:Vector"),
         "mapping" => .Some("location:Vector,mapping_type:Enum[normal~point~texture~vector],rotation:Vector,scale:Vector,vector:Vector^vector:Vector"),
         "math" => .Some("math_type:Enum[absolute~add~arccosine~arcsine~arctan2~arctangent~ceil~compare~cosh~cosine~degrees~divide~exponent~floor~floored_modulo~fraction~greater_than~inversesqrt~less_than~logarithm~maximum~minimum~modulo~multiply~multiply_add~pingpong~power~radians~round~sign~sine~sinh~smoothmax~smoothmin~snap~sqrt~subtract~tangent~tanh~trunc~wrap],use_clamp:Bool,value1:F32,value2:F32,value3:F32^value:F32"),
         "metallic_bsdf" => .Some("anisotropy:F32,color:Color,distribution:Enum[beckmann~ggx~multi_ggx],edge_tint:Color,fresnel_type:Enum[f82~physical_conductor],ior:Vector,k:Vector,normal:Vector,rotation:F32,roughness:F32,tangent:Vector,thin_film_ior:F32,thin_film_thickness:F32^BSDF:Closure"),
@@ -95,17 +95,17 @@ priv fn shader_node_spec(ty: str) -> Option<str> {
         "mix_closure" => .Some("closure1:Closure,closure2:Closure,fac:F32^closure:Closure"),
         "mix_closure_weight" => .Some("fac:F32,weight:F32^weight1:F32,weight2:F32"),
         "mix_color" => .Some("a:Color,b:Color,blend_type:Enum[add~burn~color~darken~difference~divide~dodge~exclusion~hue~lighten~linear_light~mix~multiply~overlay~saturation~screen~soft_light~subtract~value],fac:F32,use_clamp:Bool,use_clamp_result:Bool^result:Color"),
-        "mix_float" => .Some("a:F32,b:F32,fac:F32,use_clamp:Bool^result:F32"),
-        "mix_vector" => .Some("a:Vector,b:Vector,fac:F32,use_clamp:Bool^result:Vector"),
-        "mix_vector_non_uniform" => .Some("a:Vector,b:Vector,fac:Vector,use_clamp:Bool^result:Vector"),
+        "mix_float" => .Some("a:F32,b:F32,fac:F32,use_clamp:Bool,use_clamp_result:Bool^result:F32"),
+        "mix_vector" => .Some("a:Vector,b:Vector,fac:F32,use_clamp:Bool,use_clamp_result:Bool^result:Vector"),
+        "mix_vector_non_uniform" => .Some("a:Vector,b:Vector,fac:Vector,use_clamp:Bool,use_clamp_result:Bool^result:Vector"),
         "noise_texture" => .Some("detail:F32,dimensions:Enum[1D~2D~3D~4D],distortion:F32,gain:F32,lacunarity:F32,offset:F32,roughness:F32,scale:F32,type:Enum[fBM~hetero_terrain~hybrid_multifractal~multifractal~ridged_multifractal],use_normalize:Bool,vector:Vector,w:F32^color:Color,fac:F32"),
         "normal" => .Some("direction:Vector,normal:Vector^dot:F32,normal:Vector"),
         "normal_map" => .Some("attribute:Str,base:Enum[displaced~original],color:Color,convention:Enum[directx~opengl],space:Enum[blender_object~blender_world~object~tangent~world],strength:F32^normal:Vector"),
         "object_info" => .Some("^alpha:F32,color:Color,location:Vector,material_index:F32,object_index:F32,random:F32"),
         "particle_info" => .Some("^age:F32,angular_velocity:Vector,index:F32,lifetime:F32,location:Vector,random:F32,size:F32,velocity:Vector"),
         "point_info" => .Some("^position:Vector,radius:F32,random:F32"),
-        "principled_bsdf" => .Some("alpha:F32,anisotropic:F32,anisotropic_rotation:F32,base_color:Color,coat_ior:F32,coat_normal:Vector,coat_roughness:F32,coat_tint:Color,coat:F32,diffuse_roughness:F32,distribution:Enum[ggx~multi_ggx],emission_color:Color,emission_strength:F32,ior:F32,metallic:F32,normal:Vector,roughness:F32,sheen_roughness:F32,sheen_tint:Color,sheen_weight:F32,specular_ior_level:F32,specular_tint:Color,subsurface_anisotropy:F32,subsurface_ior:F32,subsurface_method:Enum[burley~random_walk~random_walk_legacy~random_walk_skin],subsurface_radius:Vector,subsurface_scale:F32,subsurface_weight:F32,tangent:Vector,thin_film_ior:F32,thin_film_thickness:F32,thin_wall:I32,transmission_dispersion_abbe_number:F32,transmission_dispersion_scale:F32,transmission:F32^BSDF:Closure"),
-        "principled_hair_bsdf" => .Some("R:F32,TRT:F32,TT:F32,absorption_coefficient:Vector,aspect_ratio:F32,coat:F32,color:Color,ior:F32,melanin:F32,melanin_redness:F32,model:Enum[Chiang~Huang],offset:F32,parametrization:Enum[Absorption coefficient~Direct coloring~Melanin concentration],radial_roughness:F32,random:F32,random_color:F32,random_roughness:F32,roughness:F32,tint:Color^BSDF:Closure"),
+        "principled_bsdf" => .Some("alpha:F32,anisotropic:F32,anisotropic_rotation:F32,base_color:Color,coat_ior:F32,coat_normal:Vector,coat_roughness:F32,coat_tint:Color,coat:F32,diffuse_roughness:F32,distribution:Enum[ggx~multi_ggx],emission_color:Color,emission_strength:F32,ior:F32,metallic:F32,normal:Vector,roughness:F32,sheen_roughness:F32,sheen_tint:Color,sheen_weight:F32,specular_ior_level:F32,specular_tint:Color,subsurface_anisotropy:F32,subsurface_ior:F32,subsurface_method:Enum[burley~random_walk~random_walk_legacy~random_walk_skin],subsurface_radius:Vector,subsurface_scale:F32,subsurface_weight:F32,tangent:Vector,thin_film_ior:F32,thin_film_thickness:F32,thin_wall:I32,transmission_dispersion_abbe_number:F32,transmission_dispersion_scale:F32,transmission:F32,weight:F32^BSDF:Closure"),
+        "principled_hair_bsdf" => .Some("absorption_coefficient:Vector,aspect_ratio:F32,coat:F32,color:Color,ior:F32,melanin:F32,melanin_redness:F32,model:Enum[Chiang~Huang],offset:F32,parametrization:Enum[Absorption coefficient~Direct coloring~Melanin concentration],r_lobe:F32,radial_roughness:F32,random:F32,random_color:F32,random_roughness:F32,roughness:F32,tint:Color,trt_lobe:F32,tt_lobe:F32^BSDF:Closure"),
         "principled_volume" => .Some("absorption_color:Color,anisotropy:F32,blackbody_intensity:F32,blackbody_tint:Color,color:Color,color_attribute:Str,density:F32,density_attribute:Str,emission_color:Color,emission_strength:F32,temperature:F32,temperature_attribute:Str^volume:Closure"),
         "radial_tiling" => .Some("r_gon_roundness:F32,r_gon_sides:F32,use_normalize:Bool,vector:Vector^max_unit_parameter:F32,segment_coordinates:Vector,segment_id:F32,x_axis_A_angle_bisector:F32"),
         "ray_portal_bsdf" => .Some("color:Color,direction:Vector,position:Vector^BSDF:Closure"),
@@ -117,7 +117,7 @@ priv fn shader_node_spec(ty: str) -> Option<str> {
         "scatter_volume" => .Some("IOR:F32,alpha:F32,anisotropy:F32,backscatter:F32,color:Color,density:F32,diameter:F32,phase:Enum[Draine~Fournier-Forand~Henyey-Greenstein~Mie~Rayleigh]^volume:Closure"),
         "scene_time" => .Some("^frame:F32,seconds:F32"),
         "separate_color" => .Some("color:Color,color_type:Enum[hsl~hsv~rgb]^b:F32,g:F32,r:F32"),
-        "separate_xyz" => .Some("vector:Color^x:F32,y:F32,z:F32"),
+        "separate_xyz" => .Some("vector:Vector^x:F32,y:F32,z:F32"),
         "set_normal" => .Some("direction:Vector^normal:Vector"),
         "sheen_bsdf" => .Some("color:Color,distribution:Enum[ashikhmin~microfiber],normal:Vector,roughness:F32^BSDF:Closure"),
         "sky_texture" => .Some("aerosol_density:F32,air_density:F32,altitude:F32,ground_albedo:F32,ozone_density:F32,sky_type:Enum[hosek_wilkie~multiple_scattering~preetham~single_scattering],sun_direction:Vector,sun_disc:Bool,sun_elevation:F32,sun_intensity:F32,sun_rotation:F32,sun_size:F32,turbidity:F32,vector:Vector^color:Color"),
@@ -134,7 +134,7 @@ priv fn shader_node_spec(ty: str) -> Option<str> {
         "vector_map_range" => .Some("from_max:Vector,from_min:Vector,range_type:Enum[linear~smootherstep~smoothstep~stepped],steps:Vector,to_max:Vector,to_min:Vector,use_clamp:Bool,vector:Vector^vector:Vector"),
         "vector_math" => .Some("math_type:Enum[absolute~add~ceil~cosine~cross_product~distance~divide~dot_product~faceforward~floor~fraction~length~maximum~minimum~modulo~multiply~multiply_add~normalize~power~project~reflect~refract~round~scale~sign~sine~snap~subtract~tangent~wrap],scale:F32,vector1:Vector,vector2:Vector,vector3:Vector^value:F32,vector:Vector"),
         "vector_rotate" => .Some("angle:F32,axis:Vector,center:Vector,invert:Bool,rotate_type:Enum[axis~euler_xyz~x_axis~y_axis~z_axis],rotation:Vector,vector:Vector^vector:Vector"),
-        "vector_transform" => .Some("convert_from:Enum[camera~object~world],convert_to:Enum[camera~object~world],transform_type:Enum[normal~point~vector],vector:Vector^vector:Vector"),
+        "vector_transform" => .Some("convert_from:Enum[camera~object~world],convert_to:Enum[camera~object~world],light_index:I32,transform_type:Enum[normal~point~vector],vector:Vector^vector:Vector"),
         "vertex_color" => .Some("layer_name:Str^alpha:F32,color:Color"),
         "volume_coefficients" => .Some("IOR:F32,absorption_coeffs:Vector,alpha:F32,anisotropy:F32,backscatter:F32,diameter:F32,emission_coeffs:Vector,phase:Enum[Draine~Fournier-Forand~Henyey-Greenstein~Mie~Rayleigh],scatter_coeffs:Vector^volume:Closure"),
         "volume_info" => .Some("^color:Color,density:F32,flame:F32,temperature:F32"),
@@ -205,38 +205,149 @@ priv fn shader_input_alias(ty: str, key: str) -> str {
     let k = shader_norm_key(key.clone())
     if ty == "combine_color" || ty == "separate_color" {
         if k == "mode" { return "color_type".clone() }
-        if k == "red" { return "r".clone() }
+        if k == "red" || k == "colorr" { return "r".clone() }
         if k == "green" { return "g".clone() }
         if k == "blue" { return "b".clone() }
         if k == "color1" { return "color".clone() }
     }
-    if ty == "mix_color" {
-        if k == "clampfactor" || k == "clamp" { return "use_clamp".clone() }
-        if k == "clampresult" { return "use_clamp_result".clone() }
-        if k == "factor" { return "fac".clone() }
+    if ty == "mix_color" || ty == "mix_float" || ty == "mix_vector" || ty == "mix_vector_non_uniform" {
+        if k == "factor" || k == "factorfloat" || k == "factorvector" { return "fac".clone() }
+        if k == "color1" || k == "acolor" || k == "afloat" || k == "avector" { return "a".clone() }
+        if k == "color2" || k == "bcolor" || k == "bfloat" || k == "bvector" { return "b".clone() }
+        if k == "clamp" || k == "clampfactor" || k == "useclamp" { return "use_clamp".clone() }
+        if k == "clampresult" || k == "useclampresult" { return "use_clamp_result".clone() }
+        if ty == "mix_color" && (k == "blend" || k == "mixtype") { return "blend_type".clone() }
+    }
+    if ty == "mix" {
+        if k == "factor" || k == "factorfloat" { return "fac".clone() }
+        if k == "a" { return "color1".clone() }
+        if k == "b" { return "color2".clone() }
+        if k == "blend" || k == "blendtype" { return "mix_type".clone() }
+        if k == "clamp" || k == "clampresult" || k == "useclampresult" { return "use_clamp".clone() }
     }
     if ty == "mix_closure" || ty == "add_closure" {
         if k == "shader" || k == "shader1" || k == "closure" { return "closure1".clone() }
         if k == "shader001" || k == "shader2" { return "closure2".clone() }
         if k == "factor" { return "fac".clone() }
     }
-    if ty == "math" || ty == "vector_math" {
-        if k == "operation" { return "math_type".clone() }
-    }
-    if ty == "vector_math" {
-        if k == "vector" { return "vector1".clone() }
-        if k == "vector001" { return "vector2".clone() }
-        if k == "vector002" { return "vector3".clone() }
-    }
     if ty == "math" {
+        if k == "operation" { return "math_type".clone() }
         if k == "value" { return "value1".clone() }
         if k == "value001" { return "value2".clone() }
         if k == "value002" { return "value3".clone() }
+        if k == "clamp" || k == "doclamp" { return "use_clamp".clone() }
+    }
+    if ty == "vector_math" {
+        if k == "operation" { return "math_type".clone() }
+        if k == "vector" { return "vector1".clone() }
+        if k == "vector001" { return "vector2".clone() }
+        if k == "vector002" { return "vector3".clone() }
     }
     if ty == "image_texture" || ty == "environment_texture" {
         if k == "alpha" { return "alpha_type".clone() }
         if k == "path" { return "filename".clone() }
     }
+    if ty == "principled_bsdf" {
+        if k == "transmissionweight" { return "transmission".clone() }
+        if k == "coatweight" { return "coat".clone() }
+        if k == "specular" { return "specular_ior_level".clone() }
+        if k == "subsurface" { return "subsurface_weight".clone() }
+        if k == "sheen" { return "sheen_weight".clone() }
+        if k == "emission" { return "emission_color".clone() }
+        if k == "method" { return "subsurface_method".clone() }
+    }
+    if ty == "principled_hair_bsdf" {
+        if k == "r" { return "r_lobe".clone() }
+        if k == "tt" { return "tt_lobe".clone() }
+        if k == "trt" { return "trt_lobe".clone() }
+        if k == "parameterization" { return "parametrization".clone() }
+    }
+    if ty == "subsurface_scattering" {
+        if k == "ior" { return "subsurface_ior".clone() }
+        if k == "roughness" { return "subsurface_roughness".clone() }
+        if k == "anisotropy" { return "subsurface_anisotropy".clone() }
+        if k == "falloff" || k == "subsurfacemethod" { return "method".clone() }
+    }
+    if ty == "metallic_bsdf" {
+        if k == "basecolor" { return "color".clone() }
+        if k == "extinction" { return "k".clone() }
+    }
+    if ty == "rgb_curves" {
+        if k == "color" { return "value".clone() }
+    }
+    if ty == "vector_curves" {
+        if k == "vector" { return "value".clone() }
+    }
+    if ty == "noise_texture" {
+        if k == "noisedimensions" { return "dimensions".clone() }
+        if k == "noisetype" { return "type".clone() }
+        if k == "normalize" { return "use_normalize".clone() }
+    }
+    if ty == "voronoi_texture" {
+        if k == "voronoidimensions" { return "dimensions".clone() }
+        if k == "distance" { return "metric".clone() }
+        if k == "normalize" { return "use_normalize".clone() }
+    }
+    if ty == "white_noise_texture" {
+        if k == "noisedimensions" { return "dimensions".clone() }
+    }
+    if ty == "wave_texture" {
+        if k == "phaseoffset" { return "phase".clone() }
+        if k == "waveprofile" { return "profile".clone() }
+    }
+    if ty == "brick_texture" {
+        if k == "offsetfreq" || k == "offsetfrequency" { return "offset_frequency".clone() }
+        if k == "squashfreq" || k == "squashfrequency" { return "squash_frequency".clone() }
+    }
+    if ty == "map_range" {
+        if k == "useclamp" || k == "doclamp" { return "clamp".clone() }
+        if k == "interpolation" || k == "interpolationtype" { return "range_type".clone() }
+    }
+    if ty == "vector_map_range" {
+        if k == "clamp" || k == "doclamp" { return "use_clamp".clone() }
+        if k == "interpolation" || k == "interpolationtype" { return "range_type".clone() }
+    }
+    if ty == "uvmap" {
+        if k == "frominstancer" { return "from_dupli".clone() }
+        if k == "uvmap" || k == "uv_map" || k == "name" { return "attribute".clone() }
+    }
+    if ty == "vertex_color" {
+        if k == "attributename" || k == "name" { return "layer_name".clone() }
+    }
+    if ty == "attribute" {
+        if k == "attributename" || k == "name" { return "attribute".clone() }
+    }
+    if ty == "normal_map" {
+        if k == "uvmap" || k == "uv_map" { return "attribute".clone() }
+    }
+    if ty == "sky_texture" {
+        if k == "dustdensity" { return "aerosol_density".clone() }
+        if k == "skymodel" { return "sky_type".clone() }
+    }
+    if ty == "gabor_texture" {
+        if k == "gabortype" { return "type".clone() }
+        if k == "orientation" { return "orientation_2d".clone() }
+    }
+    if ty == "vector_rotate" {
+        if k == "rotationtype" { return "rotate_type".clone() }
+    }
+    if ty == "vector_transform" {
+        if k == "vectortype" { return "transform_type".clone() }
+    }
+    if ty == "mapping" {
+        if k == "vectortype" { return "mapping_type".clone() }
+    }
+    if ty == "brightness_contrast" && k == "brightness" { return "bright".clone() }
+    if ty == "magic_texture" && k == "turbulencedepth" { return "depth".clone() }
+    if ty == "ies_light" && (k == "filepath" || k == "path") { return "ies".clone() }
+    if ty == "vector_map_range" {
+        if k == "fromminvector" { return "from_min".clone() }
+        if k == "frommaxvector" { return "from_max".clone() }
+        if k == "tominvector" { return "to_min".clone() }
+        if k == "tomaxvector" { return "to_max".clone() }
+        if k == "stepsvector" { return "steps".clone() }
+    }
+    if k == "factor" || k == "factorfloat" { return "fac".clone() }
     key.clone()
 }
 
@@ -264,11 +375,29 @@ priv fn shader_input_item(ty: str, key: str) -> Option<str> {
 }
 
 priv fn shader_output_alias(ty: str, name: str) -> str {
+    let k = shader_norm_key(name.clone())
     if ty == "separate_color" {
-        let k = shader_norm_key(name.clone())
         if k == "red" { return "r".clone() }
         if k == "green" { return "g".clone() }
         if k == "blue" { return "b".clone() }
+    }
+    if k == "factor" { return "fac".clone() }
+    if ty == "bevel" && k == "bevel" { return "normal".clone() }
+    if ty == "hair_info" {
+        if k == "size" { return "length".clone() }
+        if k == "index" { return "random".clone() }
+    }
+    if ty == "rgb_curves" && k == "color" { return "value".clone() }
+    if ty == "vector_curves" && k == "vector" { return "value".clone() }
+    if ty == "texture_coordinate" {
+        if k == "uvmap" || k == "uv" || k == "uv_map" { return "UV".clone() }
+    }
+    if ty == "wireframe" && k == "factor" { return "fac".clone() }
+    if ty == "mix" && k == "result" { return "color".clone() }
+    if ty == "mix_color" || ty == "mix_float" || ty == "mix_vector" || ty == "mix_vector_non_uniform" {
+        if k == "result" || k == "resultcolor" || k == "resultfloat" || k == "resultvector" { return "result".clone() }
+        if ty == "mix_color" && k == "color" { return "result".clone() }
+        if (ty == "mix_vector" || ty == "mix_vector_non_uniform") && k == "vector" { return "result".clone() }
     }
     name.clone()
 }
@@ -308,6 +437,20 @@ priv fn shader_input_linkable(item: str) -> bool {
     !item.ends_with("!")
 }
 
+priv fn shader_enum_fold(s: str) -> str {
+    let low = std.text.ascii_lower_str(s.clone())
+    let out = ""
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if b == 45u8 || b == 95u8 {
+            std.text.push_scalar(mut out, 32u32)
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    out
+}
+
 priv fn shader_enum_has(item: str, label: str) -> bool {
     let .Some(open) = shader_find_byte(item, 91u8, 0u64, item.len()) else { return false }
     let .Some(close) = shader_find_byte(item, 93u8, open + 1u64, item.len()) else { return false }
@@ -315,9 +458,9 @@ priv fn shader_enum_has(item: str, label: str) -> bool {
         return false
     }
     let inside = item[(open + 1u64)..close].clone()
-    let want_l = std.text.ascii_lower_str(label.clone())
+    let want_f = shader_enum_fold(label.clone())
     for part in inside.split("~") {
-        if part == label || std.text.ascii_lower_str(part.clone()) == want_l {
+        if part == label || shader_enum_fold(part.clone()) == want_f {
             return true
         }
     }
@@ -352,6 +495,20 @@ priv fn shader_enum_alias_candidates(lower: str) -> Vec<str> {
         out.push("absorption".clone())
     } else if lower == "visible" || lower == "is camera ray" {
         out.push("is_camera_ray".clone())
+    } else if lower == "axis angle" {
+        out.push("axis".clone())
+    } else if lower == "fract" {
+        out.push("fraction".clone())
+    } else if lower == "arctan" {
+        out.push("arctangent".clone())
+    } else if lower == "inverse sqrt" || lower == "inversesqrt" {
+        out.push("inversesqrt".clone())
+    } else if lower == "smooth min" {
+        out.push("smoothmin".clone())
+    } else if lower == "smooth max" {
+        out.push("smoothmax".clone())
+    } else if lower == "chebyshev" {
+        out.push("chebychev".clone())
     }
     out
 }
@@ -363,21 +520,21 @@ priv fn shader_enum_canonical(item: str, text: str) -> Option<str> {
         return .None
     }
     let inside = item[(open + 1u64)..close].clone()
-    let want_l = std.text.ascii_lower_str(text.clone())
+    let want_f = shader_enum_fold(text.clone())
     let ci: Option<str> = .None
     for part in inside.split("~") {
         if part == text {
             return .Some(part.clone())
         }
-        if std.text.ascii_lower_str(part.clone()) == want_l {
+        if shader_enum_fold(part.clone()) == want_f {
             ci = .Some(part.clone())
         }
     }
     if ci is .Some(v) { return .Some(v) }
-    for cand in shader_enum_alias_candidates(want_l) {
-        let cand_l = std.text.ascii_lower_str(cand.clone())
+    for cand in shader_enum_alias_candidates(want_f) {
+        let cand_f = shader_enum_fold(cand.clone())
         for part in inside.split("~") {
-            if part == cand || std.text.ascii_lower_str(part.clone()) == cand_l {
+            if part == cand || shader_enum_fold(part.clone()) == cand_f {
                 return .Some(part.clone())
             }
         }
@@ -564,22 +721,42 @@ priv fn shader_canonical_type(name: str) -> str {
         "principled_hair" => "principled_hair_bsdf",
         "glass" => "glass_bsdf",
         "transparent" => "transparent_bsdf",
+        "diffuse" => "diffuse_bsdf",
+        "glossy" => "glossy_bsdf",
+        "refraction" => "refraction_bsdf",
+        "translucent" => "translucent_bsdf",
+        "toon" => "toon_bsdf",
+        "sheen" => "sheen_bsdf",
+        "subsurface_scattering_bsdf" => "subsurface_scattering",
+        "background" => "background_shader",
         "noise" => "noise_texture",
         "voronoi" => "voronoi_texture",
         "wave" => "wave_texture",
         "brick" => "brick_texture",
         "checker" => "checker_texture",
+        "gradient" => "gradient_texture",
         "white_noise" => "white_noise_texture",
         "gabor" => "gabor_texture",
+        "magic" => "magic_texture",
         "color_ramp" => "rgb_ramp",
         "curve_rgb" => "rgb_curves",
+        "vector_curve" => "vector_curves",
         "curve_float" => "float_curve",
         "ao" => "ambient_occlusion",
         "bevel_node" => "bevel",
         "tex_coord" => "texture_coordinate",
+        "uv_map" => "uvmap",
         "image_tex" => "image_texture",
         "mix_shader" => "mix_closure",
+        "mix_shader_color" => "mix_closure",
         "add_shader" => "add_closure",
+        "mix_rgb" => "mix_color",
+        "mix_rgb_legacy" => "mix",
+        "combine_rgb" => "combine_color",
+        "separate_rgb" => "separate_color",
+        "hue_saturation" => "hsv",
+        "new_geometry" => "geometry",
+        "rgb" => "color",
         "volume_scatter" => "scatter_volume",
         "volume_absorption" => "absorption_volume",
         "bright_contrast" => "brightness_contrast",
@@ -617,11 +794,23 @@ priv fn shader_apply_defaults(mut g: MaterialGraph, id: u32, ty: str) {
         return
     }
     if ty == "principled_hair_bsdf" {
+        shader_put_f3(mut g, id, "color", [0.017513f32, 0.005763f32, 0.002059f32])
         shader_put_f32(mut g, id, "melanin", 0.8f32)
         shader_put_f32(mut g, id, "melanin_redness", 1.0f32)
+        shader_put_f3(mut g, id, "tint", [1.0f32, 1.0f32, 1.0f32])
+        shader_put_f3(mut g, id, "absorption_coefficient", [0.245531f32, 0.52f32, 1.365f32])
+        shader_put_f32(mut g, id, "aspect_ratio", 0.85f32)
         shader_put_f32(mut g, id, "roughness", 0.3f32)
         shader_put_f32(mut g, id, "radial_roughness", 0.3f32)
+        shader_put_f32(mut g, id, "coat", 0.0f32)
         shader_put_f32(mut g, id, "ior", 1.55f32)
+        shader_put_f32(mut g, id, "offset", 0.034906585f32)
+        shader_put_f32(mut g, id, "random_color", 0.0f32)
+        shader_put_f32(mut g, id, "random_roughness", 0.0f32)
+        shader_put_f32(mut g, id, "random", 0.0f32)
+        shader_put_f32(mut g, id, "r_lobe", 1.0f32)
+        shader_put_f32(mut g, id, "tt_lobe", 1.0f32)
+        shader_put_f32(mut g, id, "trt_lobe", 1.0f32)
         return
     }
     if ty == "glass_bsdf" {
@@ -854,6 +1043,74 @@ priv fn shader_add_node_core(mut st: SceneState, mi: u64, ty_name: str) -> u32 f
     id
 }
 
+priv fn shader_val_coerce(item_ty: str, tag: u32, move val: ShaderVal) -> Option<ShaderVal> {
+    match val {
+        .Vec3 { v } => if tag == 6u32 && (item_ty == "Color" || item_ty == "Vector") {
+            .Some(.Vec3 { v: v })
+        } else {
+            .None
+        },
+        .F32 { v } => if tag != 4u32 {
+            .None
+        } else if item_ty == "F32" {
+            .Some(.F32 { v: v })
+        } else if item_ty == "I32" {
+            .Some(.I32 { v: v.to_i32() })
+        } else if item_ty == "Bool" {
+            .Some(.Bool { v: v != 0.0f32 })
+        } else {
+            .None
+        },
+        .I32 { v } => if tag != 2u32 {
+            .None
+        } else if item_ty == "I32" {
+            .Some(.I32 { v: v })
+        } else if item_ty == "Bool" {
+            .Some(.Bool { v: v != 0i32 })
+        } else if item_ty == "F32" {
+            .Some(.F32 { v: v.to_f32() })
+        } else {
+            .None
+        },
+        .Bool { v } => if tag != 1u32 {
+            .None
+        } else if item_ty == "Bool" {
+            .Some(.Bool { v: v })
+        } else if item_ty == "I32" {
+            .Some(.I32 { v: if v { 1i32 } else { 0i32 } })
+        } else if item_ty == "F32" {
+            .Some(.F32 { v: if v { 1.0f32 } else { 0.0f32 } })
+        } else {
+            .None
+        },
+        .Str { v } => if tag != 8u32 {
+            .None
+        } else if item_ty == "Str" {
+            .Some(.Str { v: v })
+        } else if item_ty == "Asset" && !v.is_empty() {
+            .Some(.ImagePath { path: v })
+        } else {
+            .None
+        },
+        .ImagePath { path } => if tag == 10u32 && item_ty == "Asset" {
+            .Some(.ImagePath { path: path })
+        } else {
+            .None
+        },
+        .ImageId { id } => if tag == 10u32 && item_ty == "Asset" {
+            .Some(.ImageId { id: id })
+        } else {
+            .None
+        },
+        .Ramp { stops } => if tag == 11u32 && item_ty == "Array" {
+            .Some(.Ramp { stops: stops })
+        } else {
+            .None
+        },
+        .Vec4 { v } => .None,
+    }
+}
+
 priv fn shader_set_param_core(
     mut st: SceneState,
     mi: u64,
@@ -869,39 +1126,84 @@ priv fn shader_set_param_core(
         .None => fail err_invalid("unknown shader node"),
     }
     let ty = st.materials[mi].graph.nodes[idx].node_type.clone()
-    if ty == "rgb_ramp" && key == "interpolation" {
+    let key_norm = shader_norm_key(key.clone())
+    if ty == "rgb_ramp" && (key_norm == "interpolation" || key_norm == "colormode" || key_norm == "hueinterpolation") {
         if tag != 8u32 {
             let valid = shader_input_names(ty, false)
             fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
         }
         let up = std.text.ascii_upper_str(text)
-        if !(up == "LINEAR" || up == "CONSTANT" || up == "EASE" || up == "B_SPLINE" || up == "CARDINAL") {
-            fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [LINEAR, CONSTANT, EASE]")
+        let store_key = "interpolation".clone()
+        if key_norm == "interpolation" {
+            if !(up == "LINEAR" || up == "CONSTANT" || up == "EASE" || up == "B_SPLINE" || up == "CARDINAL") {
+                fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [LINEAR, CONSTANT, EASE]")
+            }
+        } else if key_norm == "colormode" {
+            if up.is_empty() {
+                fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$key]")
+            }
+            store_key = "color_mode".clone()
+        } else {
+            if up.is_empty() {
+                fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$key]")
+            }
+            store_key = "hue_interpolation".clone()
         }
-        shader_remove_incoming(mut st.materials[mi].graph, node, "interpolation")
+        shader_remove_incoming(mut st.materials[mi].graph, node, store_key.clone())
         let idx2 = match shader_node_index(st.materials[mi].graph, node) {
             .Some(i) => i,
             .None => fail err_invalid("unknown shader node"),
         }
-        st.materials[mi].graph.nodes[idx2].params.insert("interpolation", ShaderVal.Str { v: up })
+        st.materials[mi].graph.nodes[idx2].params.insert(store_key, ShaderVal.Str { v: up })
         return
     }
-    if (ty == "mix_float" || ty == "mix_vector") && key == "blend_type" {
+    if (ty == "mix_float" || ty == "mix_vector" || ty == "mix_vector_non_uniform") && (key_norm == "blendtype" || key_norm == "mixtype" || key_norm == "blend" || key_norm == "datatype" || key_norm == "factormode") {
         if tag != 8u32 {
             let valid = shader_input_names(ty, false)
             fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
         }
         return
     }
-    let item = match shader_input_item(ty, key) {
+    if ty == "mix_color" && (key_norm == "datatype" || key_norm == "factormode") {
+        if tag != 8u32 {
+            let valid = shader_input_names(ty, false)
+            fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
+        }
+        return
+    }
+    if (ty == "map_range" || ty == "vector_map_range") && key_norm == "datatype" {
+        if tag != 8u32 {
+            let valid = shader_input_names(ty, false)
+            fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
+        }
+        let up = std.text.ascii_upper_str(text)
+        shader_remove_incoming(mut st.materials[mi].graph, node, "data_type")
+        let idx2 = match shader_node_index(st.materials[mi].graph, node) {
+            .Some(i) => i,
+            .None => fail err_invalid("unknown shader node"),
+        }
+        st.materials[mi].graph.nodes[idx2].params.insert("data_type", ShaderVal.Str { v: up })
+        return
+    }
+    let alias_key = shader_input_alias(ty, key.clone())
+    let alias_norm = shader_norm_key(alias_key.clone())
+    let lookup_key = if ty == "normal_map" && alias_norm == "attribute" && tag != 8u32 {
+        "color".clone()
+    } else if ty == "gabor_texture" && alias_norm == "orientation2d" && tag == 6u32 {
+        "orientation_3d".clone()
+    } else {
+        key.clone()
+    }
+    let item = match shader_input_item(ty, lookup_key) {
         .Some(it) => it,
         .None => {
             let valid = shader_input_names(ty, false)
             fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
         },
     }
+    let item_ty = shader_item_type(item)
     let canonical = text.clone()
-    let allowed = if shader_item_type(item) == "Enum" {
+    let allowed = if item_ty == "Enum" {
         if tag != 8u32 {
             false
         } else {
@@ -914,7 +1216,9 @@ priv fn shader_set_param_core(
             }
         }
     } else {
-        shader_input_allows(item, tag, text)
+        let numeric = (tag == 1u32 || tag == 2u32 || tag == 4u32)
+            && (item_ty == "F32" || item_ty == "I32" || item_ty == "Bool")
+        numeric || shader_input_allows(item, tag, text)
     }
     if !allowed {
         let valid = shader_input_names(ty, false)
@@ -924,15 +1228,23 @@ priv fn shader_set_param_core(
         .Some(k) => k,
         .None => key.clone(),
     }
-    shader_remove_incoming(mut st.materials[mi].graph, node, key_name)
+    shader_remove_incoming(mut st.materials[mi].graph, node, key_name.clone())
     let idx2 = match shader_node_index(st.materials[mi].graph, node) {
         .Some(i) => i,
         .None => fail err_invalid("unknown shader node"),
-    }
-    if shader_item_type(item) == "Enum" {
+    };
+    if item_ty == "Enum" {
         st.materials[mi].graph.nodes[idx2].params.insert(key_name, ShaderVal.Str { v: canonical })
     } else {
-        st.materials[mi].graph.nodes[idx2].params.insert(key_name, move val)
+        match shader_val_coerce(item_ty, tag, move val) {
+            .Some(v) => {
+                st.materials[mi].graph.nodes[idx2].params.insert(key_name, move v)
+            },
+            .None => {
+                let valid = shader_input_names(ty, false)
+                fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
+            },
+        }
     }
 }
 
@@ -963,23 +1275,24 @@ priv fn shader_link_core(
     let closure = shader_output_is_closure(out_item)
     if dst == 0u32 {
         let slot = input.clone()
-        if slot == "surface" {
+        let slot_l = shader_norm_key(slot.clone())
+        if slot_l == "surface" {
             if !closure {
-                fail err_invalid("material output has no compatible slot \"surface\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
+                fail err_invalid("material output has no compatible slot \"$slot\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
             }
             st.materials[mi].graph.surface_out = .Some((src, out_name.clone()))
             return
         }
-        if slot == "volume" {
+        if slot_l == "volume" {
             if !closure {
-                fail err_invalid("material output has no compatible slot \"volume\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
+                fail err_invalid("material output has no compatible slot \"$slot\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
             }
             st.materials[mi].graph.volume_out = .Some((src, out_name.clone()))
             return
         }
-        if slot == "displacement" {
+        if slot_l == "displacement" {
             if closure {
-                fail err_invalid("material output has no compatible slot \"displacement\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
+                fail err_invalid("material output has no compatible slot \"$slot\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
             }
             st.materials[mi].graph.displacement_out = .Some((src, out_name.clone()))
             return
@@ -1000,12 +1313,6 @@ priv fn shader_link_core(
         fail err_invalid("node $dst ($dst_ty) has no input \"$input\"; valid inputs: [$valid_in]")
     }
     if closure != shader_input_is_closure(in_item) {
-        fail err_invalid("incompatible shader sockets")
-    }
-    let from_ty = shader_item_type(out_item)
-    let to_ty = shader_item_type(in_item)
-    if (from_ty == "Color" && (to_ty == "F32" || to_ty == "I32" || to_ty == "Bool"))
-        || (from_ty == "Vector" && (to_ty == "I32" || to_ty == "Bool")) {
         fail err_invalid("incompatible shader sockets")
     }
     let stack = Vec.new<u32>()
@@ -1622,6 +1929,17 @@ priv fn shader_set_str_inner(
     let key_name = read_text(key)?
     let value_text = read_text(value)?
     let mi = shader_material_index(st, mat)?
+    shader_ensure_graph(mut st, mi)?
+    let idx = match shader_node_index(st.materials[mi].graph, node) {
+        .Some(i) => i,
+        .None => fail err_invalid("unknown shader node"),
+    }
+    let ty = st.materials[mi].graph.nodes[idx].node_type.clone()
+    if (ty == "image_texture" || ty == "environment_texture")
+        && shader_norm_key(key_name.clone()) == "colorspace"
+        && value_text.is_empty() {
+        fail err_invalid("the color space is empty | fix: pass \"sRGB\" for colors or \"Non-Color\" for data")
+    }
     shader_set_param_core(mut st, mi, node, key_name, 8u32, value_text, ShaderVal.Str { v: value_text.clone() })?
 }
 

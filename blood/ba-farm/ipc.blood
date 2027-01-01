@@ -1417,6 +1417,22 @@ pub fn ipc_client_queue_worker(c: IpcClient, scope: Hash32, worker: str, waiter:
     .Some(pos)
 }
 
+pub fn ipc_client_release_waiter(c: IpcClient, scope: Hash32, worker: str, waiter: Id16) -> ()
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let w = BinWriter.with_cap(128u64)
+    w.put_raw(scope.raw)
+    w.put_le_str(c.session)
+    w.put_le_str(worker)
+    w.put_raw(waiter.raw)
+    let body = BinWriter.into_vec(move w)
+    ipc_frame_write(c.stream, ipc_TAG_RELEASE_WAITER, 1u32, body)?
+    let fr = ipc_frame_read(c.stream, ipc_MAX_FRAME)?
+    let frame = fr ?? fail farm_err_at(.Closed, "farm broker closed before the release waiter reply", "read RELEASE_WAITER reply", "Restart the broker and retry.")
+    if frame.tag != ipc_TAG_RELEASE_WAITER {
+        fail farm_err_at(.Protocol, "unexpected release waiter reply tag ${frame.tag}", "read RELEASE_WAITER reply", "Use matching broker and client builds.")
+    }
+}
+
 pub fn ipc_client_local_only(c: IpcClient, reason: str) -> ()
     needs { FarmOs, std.sys.Clock } {
     let w = BinWriter.with_cap(64u64)
@@ -2244,7 +2260,7 @@ priv fn ipc_wait_published(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipc_cur_finish(mut c, frame.body, "decode CLIENT_PUBLISHED")?
             let accepted = broker_finish_publication(h, run_id, published)?
             let refu: Option<BrokerRefusal> = if accepted {
-                ipc_run_refusal(h, run_id)
+                .None
             } else {
                 .Some(BrokerRefusal {
                     reason: "publication_failed",
@@ -2393,7 +2409,7 @@ priv fn ipc_async_client_frame(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
         ipc_cur_finish(mut c, frame.body, "decode CLIENT_PUBLISHED")?
         let accepted = broker_finish_publication(h, run_id, published)?
         let refu: Option<BrokerRefusal> = if accepted {
-            ipc_run_refusal(h, run_id)
+            .None
         } else {
             .Some(BrokerRefusal {
                 reason: "publication_failed",
@@ -2536,6 +2552,11 @@ priv fn ipc_drive_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                         let ok = ipc_wait_published(h, s, id, run_id, stop)?
                         if !ok {
                             return
+                        }
+                        let done_ev: Option<BrokerEvent> = try { broker_next_event(h, run_id, 100u64)? } catch { _ => Option.None }
+                        match done_ev {
+                            .Some(.Complete { .. }) => {},
+                            _ => {},
                         }
                         return
                     },

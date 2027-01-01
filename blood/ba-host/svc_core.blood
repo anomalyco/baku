@@ -3089,6 +3089,7 @@ priv fn sc_core_library_load(bytes: [u8], path: str, gpu: bool)
         .Ok(e) => e,
         .Err(msg) => return .Err("8|${msg}"),
     }
+    next.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
     next.doc.extra_props.insert(sc_LIBRARY_LOAD_RESULT_KEY.clone(), std.json.Value.Str { value: raw.clone() })
     .Ok(next)
 }

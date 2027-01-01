@@ -83,12 +83,6 @@ pub fn failure_site_record_raised(message: str) needs { FfiOs } {
     if bid != 0u64 {
         let same = std.hot.try_with_box<RecordedSite, bool>(bid) { r => fs_msg_matches(r, message) } ?? false
         if same { return }
-        let h = std.hash.blake3(std.bytes.of_str(message))
-        let _ = std.hot.try_with_box_mut<RecordedSite, ()>(bid) { mut r =>
-            r.msg_hash = h
-            r.msg_len = message.len()
-        }
-        return
     }
     failure_site_record(message)
 }
@@ -162,20 +156,60 @@ priv fn rfind_str(hay: str, needle: str) -> Option<u64> {
     last
 }
 
+priv fn fs_demangle_function(raw: str) -> str {
+    if !raw.starts_with("blood$") { return raw.clone() }
+    let rest = raw[6u64..raw.len()].clone()
+    let base = match rfind_str(rest, "$") {
+        .Some(pos) => rest[0u64..pos].clone(),
+        .None => rest.clone(),
+    }
+    let dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < base.len() {
+        if base.byte(i) == 46u8 {
+            dot = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    match dot {
+        .Some(dpos) => {
+            let scope = base[0u64..dpos].clone()
+            let tail = base[dpos + 1u64..base.len()].clone()
+            let us: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < scope.len() {
+                if scope.byte(j) == 95u8 { us = .Some(j) }
+                j = j + 1u64
+            }
+            let pkg = match us {
+                .Some(pos) => scope[0u64..pos].clone(),
+                .None => scope.clone(),
+            }
+            if pkg.len() > 0u64 && tail.len() > 0u64 {
+                return "${pkg}.${tail}"
+            }
+            base.clone()
+        }
+        .None => base.clone(),
+    }
+}
+
 pub fn script_site(stack: [RawStackFrame]) -> Option<FailureSite> {
     let call = ""
     let frames = Vec.new<ScriptFrame>()
     for fr in stack {
         let .Some(idx) = rfind_str(fr.path, SCRIPT_DIR_MARKER) else {
             if frames.is_empty() && fr.path.ends_with(".blood") {
-                let name = if fr.function.starts_with("baku.") {
-                    fr.function[5u64..fr.function.len()].clone()
+                let raw_name = fs_demangle_function(fr.function)
+                let name = if raw_name.starts_with("baku.") {
+                    raw_name[5u64..raw_name.len()].clone()
                 } else {
-                    fr.function.clone()
+                    raw_name.clone()
                 }
                 if name.starts_with("Scene.") {
                     let method = name[6u64..name.len()]
-                    call = "s.$method"
+                    call = "s.${method}"
                 } else {
                     call = name
                 }

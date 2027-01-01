@@ -2960,6 +2960,68 @@ priv fn lv_step_core(
         }
     }
 
+    // Recompute rod-derived masses, lengths, and stiffness bounds from the edge rest
+    // lengths every step: a caller that rebuilds the solver with moved node positions
+    // and restores the original edge rest keeps the rest-pose inertia and joint stiffness
+    // instead of the current deformed segment lengths.
+    let ni0 = 0u64
+    while ni0 < l.node_meta.len() {
+        let nm = l.node_meta[ni0]
+        nm.mass = 0.0f64
+        nm.length = 0.0f64
+        l.node_meta[ni0] = nm
+        ni0 += 1u64
+    }
+    let ei0 = 0u64
+    while ei0 < l.all_edges.len() {
+        let e = l.all_edges[ei0]
+        let rod = l.rods[l.node_meta[e.a].rod]
+        let half_m = 0.5 * rod.kg_m.to_f64() * e.rest
+        let half_l = 0.5 * e.rest
+        let ma = l.node_meta[e.a]
+        ma.mass = ma.mass + half_m
+        ma.length = ma.length + half_l
+        l.node_meta[e.a] = ma
+        let mb = l.node_meta[e.b]
+        mb.mass = mb.mass + half_m
+        mb.length = mb.length + half_l
+        l.node_meta[e.b] = mb
+        ei0 += 1u64
+    }
+    let ii0 = 0u64
+    while ii0 < l.islands.len() {
+        let tm = 0.0f64
+        let mm = std.f64.INFINITY
+        let ni1 = 0u64
+        while ni1 < l.islands[ii0].nodes.len() {
+            let gn = l.islands[ii0].nodes[ni1]
+            let m = l.node_meta[gn].mass
+            tm = tm + m
+            if m < mm { mm = m }
+            ni1 += 1u64
+        }
+        let bi0 = 0u64
+        while bi0 < l.islands[ii0].bodies.len() {
+            let gb = l.islands[ii0].bodies[bi0]
+            let m = l.bodies[gb].mass
+            tm = tm + m
+            if m < mm { mm = m }
+            bi0 += 1u64
+        }
+        let minm = if std.f64.is_finite(mm) { mm } else { 1e-3f64 }
+        let mk = 0.0f64
+        let ee0 = 0u64
+        while ee0 < l.islands[ii0].edges.len() {
+            let kk = l.islands[ii0].edges[ee0].3
+            if kk > mk { mk = kk }
+            ee0 += 1u64
+        }
+        l.islands[ii0].total_mass = tm
+        l.islands[ii0].min_mass = minm
+        l.islands[ii0].max_stretch_k = mk
+        ii0 += 1u64
+    }
+
     let old_islands = l.islands.clone()
     let old_bvhs = l.bvhs.clone()
     let old_prev_verts = l.prev_verts.clone()

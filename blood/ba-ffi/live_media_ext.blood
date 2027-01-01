@@ -1392,6 +1392,12 @@ pub layer ExtBackendLive: ExtBackend needs {
         let reg = lm_reg_take()
         let tgt = reg.lookup_eval(ext_id.clone())
         if tgt is .None {
+            let empty_dirs = Vec.new<str>()
+            let disc = reg.discover_and_load(empty_dirs.view_of(), .None)
+            let _ = disc
+            tgt = reg.lookup_eval(ext_id.clone())
+        }
+        if tgt is .None {
             if reg.get_extension(ext_id.clone()) is .Some(info) {
                 if info.evaluators.len() > 0u64 {
                     tgt = reg.lookup_eval(info.evaluators[0u64].eval_id.clone())
@@ -1555,6 +1561,12 @@ pub layer ExtBackendLive: ExtBackend needs {
         let reg = lm_reg_take()
         let actor_opt = reg.actor(ext_id.clone())
         let tgt = reg.lookup_eval(ext_id.clone())
+        if tgt is .None {
+            let empty_dirs = Vec.new<str>()
+            let disc = reg.discover_and_load(empty_dirs.view_of(), .None)
+            let _ = disc
+            tgt = reg.lookup_eval(ext_id.clone())
+        }
         lm_reg_put(move reg)
         let target = match tgt {
             .Some(t) => t,
@@ -1608,6 +1620,12 @@ pub layer ExtBackendLive: ExtBackend needs {
     fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError } {
         let reg = lm_reg_take()
         let tgt = reg.lookup_actor_setup(eval_id.clone())
+        if tgt is .None {
+            let empty_dirs = Vec.new<str>()
+            let disc = reg.discover_and_load(empty_dirs.view_of(), .None)
+            let _ = disc
+            tgt = reg.lookup_actor_setup(eval_id.clone())
+        }
         lm_reg_put(move reg)
         match tgt {
             .Some(t) => match t.actor_setup(scene_handle, entity, state) {

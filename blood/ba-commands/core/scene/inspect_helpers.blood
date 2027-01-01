@@ -965,41 +965,17 @@ priv fn markers_json(scene: ba_commands.dom.SceneData) -> std.json.Value {
 }
 
 priv fn shots_json(e: ba_commands.dom.NativeEngine, scene: ba_commands.dom.SceneData, frame_start: i32, frame_end: i32) -> std.json.Value {
+    let _ = scene
     let out = ba_commands.jv.arr()
-    let markers = scene.markers.clone()
-    let n = markers.len()
+    let lim = ba_commands.shots.MAX_FRAME
+    let start = min_i32(max_i32(frame_start, -lim), lim)
+    let end = min_i32(max_i32(frame_end, -lim), lim)
+    let resolved = ba_commands.shots.shots(e, start, end)
+    let shots = resolved.0
     let i: u64 = 0u64
-    while i < n {
-        let m = markers[i].clone()
-        if m.camera is .Some(cam) {
-            if !cam.is_empty() && e.is_object_visible_render(cam) {
-                let start = max_i32(m.frame, frame_start)
-                let next_frame = frame_end + 1i32
-                let j: u64 = i + 1u64
-                while j < n {
-                    let mj = markers[j].clone()
-                    if mj.camera is .Some(cam2) {
-                        if !cam2.is_empty() && mj.frame > m.frame {
-                            next_frame = mj.frame
-                            break
-                        }
-                    }
-                    j = j + 1u64
-                }
-                let end = min_i32(next_frame - 1i32, frame_end)
-                if start <= end {
-                    let shot = ba_commands.jv.obj()
-                    put(mut shot, "index", ba_commands.jv.u64_v(i))
-                    put(mut shot, "name", ba_commands.jv.str_v(m.name))
-                    put(mut shot, "camera", ba_commands.jv.str_v(cam))
-                    put(mut shot, "marker_frame", ba_commands.jv.i32_v(m.frame))
-                    put(mut shot, "frame_start", ba_commands.jv.i32_v(start))
-                    put(mut shot, "frame_end", ba_commands.jv.i32_v(end))
-                    put(mut shot, "frame_count", ba_commands.jv.i64_v((end - start + 1i32).to_i64()))
-                    arr_push(mut out, shot)
-                }
-            }
-        }
+    while i < shots.len() {
+        let row = ba_commands.shots.Shot.to_json(shots[i])
+        arr_push(mut out, row)
         i = i + 1u64
     }
     out

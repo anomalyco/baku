@@ -232,7 +232,7 @@ pub fn export_scene(
     asset_root: Option<str>,
     compress: bool,
 ) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
-    export_scene_with_sim(e, mode, frames, asset_root, .None, compress)
+    export_scene_impl(e, mode, frames, asset_root, .None, compress, true)
 }
 
 pub fn export_scene_with_sim(
@@ -242,6 +242,18 @@ pub fn export_scene_with_sim(
     asset_root: Option<str>,
     sim_bytes_opt: Option<Vec<u8>>,
     compress: bool,
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
+    export_scene_impl(e, mode, frames, asset_root, sim_bytes_opt, compress, false)
+}
+
+priv fn export_scene_impl(
+    e: ba_commands.dom.NativeEngine,
+    mode: ExportMode,
+    frames: [i32],
+    asset_root: Option<str>,
+    sim_bytes_opt: Option<Vec<u8>>,
+    compress: bool,
+    auto_sim: bool,
 ) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
     let (root_opt, is_home) = match resolve_export_mode(asset_root) {
         .Ok(v) => v,
@@ -288,22 +300,37 @@ pub fn export_scene_with_sim(
         .Ok(b) => b,
         .Err(err) => return .Err(err),
     }
-    let sim_bytes: u64 = match sim_bytes_opt {
-        .Some(sb) => sb.len(),
-        .None => 0u64,
-    }
-    let has_sim: bool = sim_bytes > 0u64
-    let with_sim: Vec<u8> = match sim_bytes_opt {
+    let sealed_len: u64 = sealed.len()
+    let sim_bytes: u64 = 0u64
+    let with_sim: Vec<u8> = match sim_bytes_opt.clone() {
         .Some(sb) => {
-            if sb.is_empty() {
-                sealed
-            } else {
+            sim_bytes = sb.len()
+            if !sb.is_empty() {
                 sealed.append_copy(sb)
+            }
+            sealed
+        },
+        .None => {
+            if auto_sim {
+                match ba_commands.render_export.fluids.discover_local(e, frames) {
+                    .Ok(.Some(local)) => {
+                        match ba_commands.render_export.fluids.pack_sim_bundle(sealed.view_of(), local, frames) {
+                            .Ok(packed) => {
+                                sim_bytes = if packed.len() > sealed_len { packed.len() - sealed_len } else { 0u64 }
+                                packed
+                            },
+                            .Err(ce) => return .Err(command_error_to_export(ce)),
+                        }
+                    },
+                    .Ok(.None) => sealed,
+                    .Err(ce) => return .Err(command_error_to_export(ce)),
+                }
+            } else {
                 sealed
             }
-        }
-        .None => sealed,
+        },
     }
+    let has_sim: bool = sim_bytes > 0u64
     let digest: [u8; 32] = match ba_commands.blend_digest.sequence_digest(with_sim.view_of()) {
         .Ok(d) => d,
         .Err(_) => return .Err(ba_commands.render_export.policy.ExportError.reason("unverified_digest")),
@@ -377,18 +404,21 @@ pub fn eligible_rooted(
 
 pub fn preflight_home(
     engine: ba_commands.dom.NativeEngine,
-    _frames: [i32],
+    frames: [i32],
 ) -> Result<Vec<str>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
     let vols: Vec<str> = Vec.new<str>()
-    match inspect_engine(engine, .Remote, .None, true, vols.view_of()) {
-        .Ok(collected) => {
-            let warnings: Vec<str> = collected.warnings.clone()
-            let mw = metal_texture_warnings(engine)
-            warnings.append_move(mw)
-            .Ok(warnings)
-        }
-        .Err(qe) => .Err(qual_to_export(qe)),
+    let collected: Collected = match inspect_engine(engine, .Remote, .None, true, vols.view_of()) {
+        .Ok(c) => c,
+        .Err(qe) => return .Err(qual_to_export(qe)),
     }
+    match ba_commands.render_export.fluids.preflight_local(engine, frames) {
+        .Ok(_) => (),
+        .Err(err) => return .Err(err),
+    }
+    let warnings: Vec<str> = collected.warnings.clone()
+    let mw = metal_texture_warnings(engine)
+    warnings.append_move(mw)
+    .Ok(warnings)
 }
 
 pub fn collect_home(
@@ -712,6 +742,23 @@ priv fn qual_to_export(e: QualError) -> ba_commands.render_export.policy.ExportE
     match e.detail {
         .Some(d) => base.with_detail(d),
         .None => base,
+    }
+}
+
+priv fn command_error_to_export(ce: ba_protocol.CommandError) -> ba_commands.render_export.policy.ExportError {
+    let fallback: str = ba_commands.jv.lower(ce.code.as_str())
+    let reason: str = match ce.details.clone() {
+        .Some(d) => ba_commands.jv.str_or(d, "reason", fallback.clone()),
+        .None => fallback,
+    }
+    let detail_opt: Option<str> = match ce.details {
+        .Some(d) => ba_commands.jv.str_at(d, "detail"),
+        .None => .None,
+    }
+    let base = ba_commands.render_export.policy.ExportError.reason(reason)
+    match detail_opt {
+        .Some(d) => if d.len() > 0u64 { base.with_detail(d) } else { base.with_detail(ce.message.clone()) },
+        .None => base.with_detail(ce.message.clone()),
     }
 }
 
@@ -1076,8 +1123,8 @@ priv fn home_check_asset(owner: str, raw: str, resolved: str) -> Result<str, Qua
     match ba_commands.render_export.policy.check_home_asset(resolved, true) {
         .Ok(canon) => .Ok(canon),
         .Err(err) => {
-            let detail: str = ba_commands.render_export.policy.ExportError.to_str(err)
-            if !ba_commands.path.exists(resolved) {
+            let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())
+            if err.code == ba_commands.render_export.policy.MISSING_DATA {
                 return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: missing asset '${raw}' ($detail)"))
             }
             if ba_commands.render_export.policy.is_protected_path(resolved) {

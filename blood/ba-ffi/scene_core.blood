@@ -3897,6 +3897,14 @@ priv fn scene_core_update_mesh_inner(
             if !next.uv_layers.is_empty() && next.uv_layers[0u64].uvs.len() != new_corners {
                 next.uv_layers = Vec.new<UvLayer>()
             }
+            let old_sharp = next.sharp_faces.clone()
+            if old_sharp.len() == tri_count {
+                next.sharp_faces = old_sharp
+            } else {
+                next.sharp_faces = Vec.new<bool>()
+            }
+            next.sharp_edges = Vec.new<bool>()
+            next.edge_creases = Vec.new<f32>()
             next.indices = tris
             next.edges = Vec.new<[i32; 2]>()
             next.face_offsets = Vec.new<u32>()

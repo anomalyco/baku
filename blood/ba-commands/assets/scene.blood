@@ -1751,7 +1751,28 @@ priv fn collect_impl(e: ba_commands.dom.NativeEngine, sel: Selection, read_disk:
             .Some(md) => md.shape_keys.len() > 0u64,
             .None => false
         }
-        if sel.apply_modifiers && (has_apply_mod || has_shape_keys) {
+        if sel.apply_modifiers && !has_apply_mod && has_shape_keys {
+            match e.evaluated_mesh_named(obj.name.clone()) {
+                .Ok(em) => {
+                    match mut_md_opt.clone() {
+                        .Some(raw_md) => {
+                            let md2 = raw_md.clone()
+                            md2.geom.positions = em.positions.clone()
+                            md2.geom.corner_normals = Vec.new<[f32; 3]>()
+                            md2.geom.point_normals = Vec.new<[f32; 3]>()
+                            md2.shape_keys = Vec.new<ba_commands.dom.ShapeKey>()
+                            let mesh = collect_object_mesh(mut model, e, obj, md2, read_disk)
+                            model.meshes.push(move mesh)
+                            oi = oi + 1u64
+                            continue
+                        },
+                        .None => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        if sel.apply_modifiers && has_apply_mod {
             match e.evaluated_mesh_named(obj.name.clone()) {
                 .Ok(em) => {
                     let mesh = collect_evaluated_mesh(mut model, e, obj, em, read_disk)

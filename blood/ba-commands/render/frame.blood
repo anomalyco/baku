@@ -551,12 +551,9 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     let requested: Option<str> = if is_preview {
         .Some(preview_engine(preset))
     } else {
-        match ba_commands.jv.text_opt(params, "engine")? {
-            .Some(req) => .Some(req),
-            .None => .Some(scene_engine_default.clone()),
-        }
+        ba_commands.jv.text_opt(params, "engine")?
     }
-    let engine_opt: Option<str> = match requested {
+    let canonical_req: Option<str> = match requested {
         .Some(req) => {
             let norm = ba_commands.render.core.normalize_engine(req)?
             if !ba_commands.render.core.allowed_engine(norm) {
@@ -566,12 +563,23 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
         }
         .None => .None,
     }
-    let engine_name: str = if engine_opt is .Some(e) {
-        e.clone()
-    } else {
-        scene_engine_default.clone()
+    let daemon_gpu_free: bool = !ctx.engine.gpu_enabled()
+        && !ba_commands.render_executor.enabled()
+        && ba_commands.handlers.gpu.has_daemon_session(ctx.state)
+    let explicit_eevee_fallback: bool = match canonical_req.clone() {
+        .Some(e) => !daemon_gpu_free && e == "BLENDER_EEVEE",
+        .None => false,
     }
-    let fallback = false
+    let scene_eevee_omitted_fallback: bool = canonical_req is .None && scene_engine == "BLENDER_EEVEE"
+    let fallback: bool = explicit_eevee_fallback || scene_eevee_omitted_fallback
+    let engine_name: str = if fallback {
+        "CYCLES".clone()
+    } else {
+        match canonical_req.clone() {
+            .Some(e) => e,
+            .None => scene_engine_default.clone(),
+        }
+    }
     let samples_opt: Option<i32> = ba_commands.jv.opt_i32(params, "samples")?
     if samples_opt is .Some(n) {
         check_range("samples", n, 1i32, 16777216i32)?
@@ -582,7 +590,9 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
         } else {
             let sc_samples: i32 = match ctx.engine.active_scene_data() {
                 .Ok(sc) => {
-                    if engine_name == "CYCLES" {
+                    if fallback {
+                        sc.render.eevee_samples
+                    } else if engine_name == "CYCLES" {
                         sc.render.cycles_samples
                     } else {
                         sc.render.eevee_samples
@@ -619,7 +629,11 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     }
     let worker_opt: Option<str> = ba_commands.jv.text_opt(params, "worker")?
     let use_farm = ba_commands.jv.flag(params, "farm", false)?
-    let cloud_only = ba_commands.jv.flag(params, "cloud_only", false)? || ba_commands.jv.bool_or(params, "_cloud_only", false)
+    let permit_skip_home: bool = ctx.state.active_cloud_skip_home || match ctx.state.active_cloud_permit.clone() {
+        .Some(p) => std.text.starts_with(p.clone(), "cloud-only:") || std.text.starts_with(p.clone(), "cloud-forward:"),
+        .None => false,
+    }
+    let cloud_only = ba_commands.jv.flag(params, "cloud_only", false)? || ba_commands.jv.bool_or(params, "_cloud_only", false) || permit_skip_home
     let home_worker = match worker_opt.clone() {
         .Some(w) => selector_is_home(w),
         .None => false,
@@ -628,8 +642,7 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
         .Some(w) => !selector_is_home(w),
         .None => false,
     }
-    let (should_farm, _farm_reason) = ba_commands.render.farm.should_use_farm(ctx, params, engine_name, is_preview, 1u64)
-    let wants_farm = !home_worker && (use_farm || remote_worker || cloud_only || should_farm)
+    let wants_farm = !home_worker && (use_farm || remote_worker || cloud_only)
     if wants_farm && is_preview {
         return .Err(invalid("Farm rendering requires preset 'scene', not '$preset'", "Pass preset 'scene' (the default) with CYCLES, or omit --worker/--farm."))
     }

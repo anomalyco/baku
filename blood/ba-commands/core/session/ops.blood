@@ -801,6 +801,17 @@ priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool,
     if engine.has_raw_blend() && engine.raw_blend_unmodified() {
         let raw = engine.exact_save()
         let is_zstd = ba_commands.dom.is_zstd_bytes(raw.view_of())
+        if ba_commands.dom.is_gzip_bytes(raw.view_of()) {
+            let plain = match gunzip_bytes(raw.view_of()) {
+                .Some(p) => p,
+                .None => return .Err(ba_commands.jv.err_blender("failed to decompress gzip .blend payload")),
+            }
+            if compress {
+                let compressed = ba_commands.svc.core.BlendSvc.compress_zstd(plain.view_of())
+                return .Ok(compressed)
+            }
+            return .Ok(plain)
+        }
         if compress && !is_zstd {
             let compressed = ba_commands.svc.core.BlendSvc.compress_zstd(raw.view_of())
             return .Ok(compressed)
@@ -1066,6 +1077,36 @@ priv fn relocate_cache_dir(old_dir: str, new_dir: str, copy: bool) -> Result<(),
     .Ok(())
 }
 
+priv fn ensure_sim_materials_fake_user(mut ctx: ba_commands.state.CommandContext, doc: ba_commands.state.BasimsrcDoc) -> Result<(), ba_protocol.CommandError> {
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..doc.snow.len() {
+        let s = doc.snow[i]
+        if s.snow_material.len() > 0u64 { names.push(s.snow_material.clone()) }
+        if s.flake_material.len() > 0u64 { names.push(s.flake_material.clone()) }
+        if s.powder_material.len() > 0u64 { names.push(s.powder_material.clone()) }
+    }
+    for i in 0..doc.liquids.len() {
+        let l = doc.liquids[i]
+        if l.body_material.len() > 0u64 { names.push(l.body_material.clone()) }
+        if l.spray_material.len() > 0u64 { names.push(l.spray_material.clone()) }
+        if l.pool_material.len() > 0u64 { names.push(l.pool_material.clone()) }
+    }
+    for i in 0..names.len() {
+        let nm = names[i].clone()
+        let h: ba_commands.dom.Handle = match ctx.engine.find(ba_commands.dom.Kind.Material, nm.clone()) {
+            .Ok(h) => h,
+            .Err(_) => match ctx.engine.create(ba_commands.dom.Kind.Material, nm.clone()) {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.handlers.session.map_shim_err(err)),
+            },
+        }
+        match ctx.engine.set_bool(h, "use_fake_user", true) {
+            .Ok(_) => (),
+            .Err(err) => return .Err(ba_commands.handlers.session.map_shim_err(err)),
+        }
+    }
+    .Ok(())
+}
 priv fn sync_auto_cache(mut ctx: ba_commands.state.CommandContext, dest: str, copy: bool) -> Result<bool, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
     let parent = match ba_commands.path.parent(dest) {
         .Some(p) => p,
@@ -1189,6 +1230,11 @@ priv fn sync_auto_cache(mut ctx: ba_commands.state.CommandContext, dest: str, co
             },
             .None => ()
         }
+    }
+
+    match final_doc.clone() {
+        .Some(d) => ensure_sim_materials_fake_user(mut ctx, d)?,
+        .None => (),
     }
 
     let persisted = match final_doc {

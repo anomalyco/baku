@@ -1873,6 +1873,48 @@ priv fn dtc_make_meshes(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
         dtc_try_bool(mut eng, h, "use_fake_user", m.use_fake_user)
         dtc_try_raw_i32(mut eng, h, "id.us", m.users.to_i64())
         let mut_mats = dtc_mesh_slot_names(doc.clone(), m.id)
+        if mut_mats.is_empty() {
+            let fallback_owner: Option<u64> = .None
+            let oi = 0u64
+            while oi < doc.objects.len() {
+                let o = doc.objects[oi].clone()
+                if o.data_id == m.id && (o.data_kind == .Mesh || o.obj_type == "MESH") {
+                    if !o.is_override {
+                        mut_mats = o.material_slots.clone()
+                        fallback_owner = Option<u64>.None
+                        break
+                    }
+                    if fallback_owner is .None { fallback_owner = .Some(oi) }
+                }
+                oi += 1u64
+            }
+            match fallback_owner {
+                .Some(fi) => {
+                    if mut_mats.is_empty() { mut_mats = doc.objects[fi].material_slots.clone() }
+                }
+                .None => {}
+            }
+        }
+        let need_slots = 0u64
+        let mi_scan = 0u64
+        while mi_scan < m.geom.material_indices.len() {
+            let idx = m.geom.material_indices[mi_scan]
+            if idx >= 0i32 {
+                let want = idx.to_u64() + 1u64
+                if want > need_slots { need_slots = want }
+            }
+            mi_scan += 1u64
+        }
+        let oi2 = 0u64
+        while oi2 < doc.objects.len() {
+            let o = doc.objects[oi2].clone()
+            if o.data_id == m.id && (o.data_kind == .Mesh || o.obj_type == "MESH") {
+                let sl = o.material_slots.len()
+                if sl > need_slots { need_slots = sl }
+            }
+            oi2 += 1u64
+        }
+        while mut_mats.len() < need_slots { mut_mats.push("".clone()) }
         let mat_i = 0u64
         while mat_i < mut_mats.len() {
             match refs.materials.lookup_str(mut_mats[mat_i].clone()) {
@@ -2815,7 +2857,207 @@ priv fn dtc_parent_ref(refs: dtc_Refs, name: str, is_override: bool) -> Option<b
     refs.objects.lookup_str(name)
 }
 
-priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, mut refs: dtc_Refs) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+priv struct dtc_MasterObj {
+    pub location: [f32; 3]
+    pub rotation_mode: str
+    pub rotation_euler: [f32; 3]
+    pub rotation_quaternion: [f32; 4]
+    pub rotation_axis_angle: [f32; 4]
+    pub scale: [f32; 3]
+    pub hide_viewport: bool
+    pub hide_render: bool
+    pub hide_select: bool
+    pub pass_index: i32
+    pub instance_type: str
+    pub color: [f32; 4]
+    pub material_slots: Vec<str>
+}
+
+priv fn dtc_rotation_mode_name(mode: i32) -> str {
+    if mode == -1i32 { return "AXIS_ANGLE" }
+    if mode == 0i32 { return "QUATERNION" }
+    if mode == 2i32 { return "XZY" }
+    if mode == 3i32 { return "YXZ" }
+    if mode == 4i32 { return "YZX" }
+    if mode == 5i32 { return "ZXY" }
+    if mode == 6i32 { return "ZYX" }
+    return "XYZ"
+}
+
+priv fn dtc_master_base_name(name: str) -> str {
+    let n = name.len()
+    if n < 3u64 { return name.clone() }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let b = name.byte(i)
+        if b == 46u8 {
+            if i + 1u64 < n {
+                let j = i + 1u64
+                let ok = true
+                while j < n {
+                    if !std.text.is_ascii_digit(name.byte(j)) {
+                        ok = false
+                        break
+                    }
+                    j += 1u64
+                }
+                if ok { return name[0u64..i].clone() }
+            }
+            break
+        }
+        if !std.text.is_ascii_digit(b) { break }
+    }
+    return name.clone()
+}
+
+priv fn dtc_master_from_object_data(o: ba_commands.dom.ObjectData) -> dtc_MasterObj {
+    return dtc_MasterObj {
+        location: o.location.clone()
+        rotation_mode: o.rotation_mode.clone()
+        rotation_euler: o.rotation_euler.clone()
+        rotation_quaternion: o.rotation_quaternion.clone()
+        rotation_axis_angle: o.rotation_axis_angle.clone()
+        scale: o.scale.clone()
+        hide_viewport: o.hide_viewport || o.hide_set
+        hide_render: o.hide_render
+        hide_select: o.hide_select
+        pass_index: o.pass_index
+        instance_type: o.instance_type.clone()
+        color: o.color.clone()
+        material_slots: o.material_slots.clone()
+    }
+}
+
+priv fn dtc_override_library_filepath(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData, file_path: str) -> str {
+    let parts = dtc_override_ref_parts(o.override_ref.clone())
+    let key = parts.0
+    let raw_opt: Option<str> = .None
+    let oi = 0u64
+    while oi < doc.libraries.len() {
+        let lib = doc.libraries[oi].clone()
+        oi += 1u64
+        if key.len() > 0u64 && (lib.name == key || lib.filepath == key) {
+            raw_opt = .Some(lib.filepath.clone())
+            break
+        }
+    }
+    if raw_opt is .None {
+        match o.library {
+            .Some(l) => {
+                if l.len() > 0u64 {
+                    let li = 0u64
+                    while li < doc.libraries.len() {
+                        let lib = doc.libraries[li].clone()
+                        li += 1u64
+                        if lib.name == l || lib.filepath == l {
+                            raw_opt = .Some(lib.filepath.clone())
+                            break
+                        }
+                    }
+                    if raw_opt is .None { raw_opt = .Some(l.clone()) }
+                }
+            }
+            .None => {}
+        }
+    }
+    let raw_path = match raw_opt {
+        .Some(v) => v
+        .None => return "".clone()
+    }
+    if raw_path.len() == 0u64 { return "".clone() }
+    if file_path.len() > 0u64 {
+        return ba_blend.resolve_library_path(.Some(file_path.clone()), raw_path)
+    }
+    return ba_blend.resolve_library_path(.None, raw_path)
+}
+
+priv fn dtc_load_master_object(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData, file_path: str) -> Option<dtc_MasterObj> needs { std.sys.Env, std.sys.Fs } {
+    let si = 0u64
+    while si < doc.objects.len() {
+        let s = doc.objects[si].clone()
+        si += 1u64
+        if !s.is_override && s.library is .Some(_) && s.name == o.name {
+            return .Some(dtc_master_from_object_data(s))
+        }
+    }
+    let path = dtc_override_library_filepath(doc.clone(), o.clone(), file_path)
+    if path.len() == 0u64 { return Option<dtc_MasterObj>.None }
+    let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path.clone())?) } catch { _ => .None }
+    let bytes = match bytes_opt {
+        .Some(b) => b
+        .None => return Option<dtc_MasterObj>.None
+    }
+    let owned_res = ba_blend.BlendOwned.parse(bytes.view_of())
+    let owned = match owned_res {
+        .Ok(v) => v
+        .Err(_) => return Option<dtc_MasterObj>.None
+    }
+    let blend = ba_blend.BlendOwned.as_view(owned)
+    let base = dtc_master_base_name(o.name.clone())
+    let ob_ids = blend.ids("OB")
+    let obi = 0u64
+    let found: Option<dtc_MasterObj> = .None
+    while obi < ob_ids.len() {
+        let raw = ob_ids[obi]
+        obi += 1u64
+        if raw.ptr("id.lib") != 0u64 { continue }
+        let nm = raw.id_name()
+        if nm == o.name || nm == base {
+            let obj = ba_blend.scn_object_from_value(blend, raw)
+            let aa: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+            if raw.field("rotAxis") is .Some(_) {
+                let ax = raw.floats3("rotAxis")
+                aa[0u64] = ax[0u64]
+                aa[1u64] = ax[1u64]
+                aa[2u64] = ax[2u64]
+            }
+            if raw.field("rotAngle") is .Some(_) {
+                aa[3u64] = raw.float("rotAngle")
+            }
+            let pass_i = if raw.field("index") is .Some(_) { raw.int("index").to_i32() } else { 0i32 }
+            let tf = raw.int("transflag")
+            let inst_type = if (tf & 256i64) != 0i64 { "COLLECTION" } else if (tf & 16i64) != 0i64 { "VERTS" } else if (tf & 512i64) != 0i64 { "FACES" } else { "NONE" }
+            let col: [f32; 4] = if raw.field("col") is .Some(_) { raw.floats4("col") } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+            let ms_names = Vec.new<str>()
+            let msi = 0u64
+            while msi < obj.material_slots.len() {
+                ms_names.push(obj.material_slots[msi].name.clone())
+                msi += 1u64
+            }
+            found = .Some(dtc_MasterObj {
+                location: obj.loc.clone()
+                rotation_mode: dtc_rotation_mode_name(obj.rotmode)
+                rotation_euler: obj.rot.clone()
+                rotation_quaternion: obj.quat.clone()
+                rotation_axis_angle: aa
+                scale: obj.scale.clone()
+                hide_viewport: obj.hide_viewport
+                hide_render: obj.hide_render
+                hide_select: obj.hide_select
+                pass_index: pass_i
+                instance_type: inst_type
+                color: col
+                material_slots: ms_names
+            })
+            break
+        }
+    }
+    return found
+}
+priv fn dtc_mod_prop_key(kind: str, key: str) -> str {
+    if key == "renderLevels" { return "render_levels" }
+    if key == "subdivType" { return "subdivision_type" }
+    if kind == "BEVEL" && key == "value" { return "width" }
+    if kind == "BEVEL" && key == "res" { return "segments" }
+    if kind == "BEVEL" && key == "bevel_angle" { return "angle_limit" }
+    if kind == "MIRROR" && key == "tolerance" { return "merge_threshold" }
+    if kind == "SOLIDIFY" && key == "offset" { return "thickness" }
+    if kind == "SOLIDIFY" && key == "offset_fac" { return "offset" }
+    return key.clone()
+}
+
+priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, mut refs: dtc_Refs, file_path: str) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
     let seen_names = Set.new<str>()
     let multi_names = Set.new<str>()
     let ni = 0u64
@@ -2981,17 +3223,27 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                 .None => { refs.object_ids.insert(parts.1, sh) }
             }
         }
-        dtc_try_json(mut eng, sh, "location", ba_core.j_f32_3(o.location))
-        dtc_try_json(mut eng, sh, "rotation_mode", ba_core.j_str(o.rotation_mode.clone()))
-        dtc_try_json(mut eng, sh, "rotation_euler", ba_core.j_f32_3(o.rotation_euler))
-        dtc_try_json(mut eng, sh, "rotation_quaternion", ba_core.j_f32_4(o.rotation_quaternion))
-        dtc_try_json(mut eng, sh, "scale", ba_core.j_f32_3(o.scale))
-        dtc_try_bool(mut eng, sh, "hide_viewport", o.hide_viewport || o.hide_set)
-        dtc_try_bool(mut eng, sh, "hide_render", o.hide_render)
-        dtc_try_i32(mut eng, sh, "pass_index", o.pass_index)
-        dtc_try_str(mut eng, sh, "instance_type", o.instance_type.clone())
-        dtc_try_bool(mut eng, sh, "use_fake_user", false)
-        dtc_apply_props(mut eng, sh, o.props.clone())
+        let master_opt = dtc_load_master_object(doc.clone(), o.clone(), file_path.clone())
+        match master_opt {
+            .Some(mo) => {
+                dtc_try_json(mut eng, sh, "location", ba_core.j_f32_3(mo.location))
+                dtc_try_json(mut eng, sh, "rotation_mode", ba_core.j_str(mo.rotation_mode.clone()))
+                dtc_try_json(mut eng, sh, "rotation_euler", ba_core.j_f32_3(mo.rotation_euler))
+                dtc_try_json(mut eng, sh, "rotation_quaternion", ba_core.j_f32_4(mo.rotation_quaternion))
+                dtc_try_json(mut eng, sh, "rotation_axis_angle", ba_core.j_f32_4(mo.rotation_axis_angle))
+                dtc_try_json(mut eng, sh, "scale", ba_core.j_f32_3(mo.scale))
+                dtc_try_bool(mut eng, sh, "hide_viewport", mo.hide_viewport)
+                dtc_try_bool(mut eng, sh, "hide_render", mo.hide_render)
+                dtc_try_bool(mut eng, sh, "hide_select", mo.hide_select)
+                dtc_try_i32(mut eng, sh, "pass_index", mo.pass_index)
+                dtc_try_str(mut eng, sh, "instance_type", mo.instance_type.clone())
+                dtc_try_json(mut eng, sh, "color", ba_core.j_f32_4(mo.color))
+                dtc_try_bool(mut eng, sh, "use_fake_user", false)
+            }
+            .None => {
+                dtc_try_bool(mut eng, sh, "use_fake_user", false)
+            }
+        }
         match lib_opt {
             .Some(lib_name) => dtc_set_id_library(mut eng, sh, .Some(lib_name), refs)
             .None => {}
@@ -3141,6 +3393,34 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                     }
                 }
             }
+            if o.is_override && !o.material_slots.is_empty() {
+                let master_loaded = dtc_load_master_object(doc.clone(), o.clone(), file_path.clone())
+                let have_master = master_loaded is .Some(_)
+                let master_slots = match master_loaded {
+                    .Some(mo) => mo.material_slots.clone()
+                    .None => Vec.new<str>()
+                }
+                let oi3 = 0u64
+                while oi3 < desired.len() {
+                    let need_object = if have_master {
+                        let mname = if oi3 < master_slots.len() { master_slots[oi3].clone() } else { "".clone() }
+                        o.material_slots[oi3] != mname
+                    } else {
+                        true
+                    }
+                    if need_object {
+                        match eng.set_material_slot_link(obj_h, oi3, "OBJECT") {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        match eng.set_material_slot(obj_h, oi3, desired[oi3]) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                    oi3 += 1u64
+                }
+            }
         } else if !o.material_slots.is_empty() {
             let skip = false
             if o.data_kind == .Curves || o.obj_type == "CURVES" {
@@ -3233,8 +3513,9 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                     let pi = 0u64
                     while pi < pk.len() {
                         let k = pk[pi].clone()
+                        let core_k = dtc_mod_prop_key(md.kind.clone(), k.clone())
                         match md.props.get_cloned(k.clone()) {
-                            .Some(v) => { dtc_try_json(mut eng, mh, k, v) }
+                            .Some(v) => { dtc_try_json(mut eng, mh, core_k, v) }
                             .None => {}
                         }
                         pi += 1u64
@@ -3439,6 +3720,15 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
             .Ok(_) => {}
             .Err(_) => {}
         }
+    }
+    let mu_i = 0u64
+    while mu_i < doc.meshes.len() {
+        let m = doc.meshes[mu_i].clone()
+        match refs.meshes.lookup(m.id) {
+            .Some(mh) => dtc_try_raw_i32(mut eng, mh, "id.us", m.users.to_i64())
+            .None => {}
+        }
+        mu_i += 1u64
     }
     .Ok(())
 }
@@ -4012,7 +4302,7 @@ priv fn dtc_apply_id_links(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.d
     }
 }
 
-priv fn dtc_populate(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+priv fn dtc_populate(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, file_path: str) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
     let scene_h = dtc_e(eng.active_scene())?
     let refs = dtc_refs_new(scene_h)
     dtc_make_images(mut eng, doc.clone(), mut refs)?
@@ -4031,7 +4321,7 @@ priv fn dtc_populate(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.Mem
     dtc_make_volumes(mut eng, doc.clone(), mut refs)?
     dtc_make_texts(mut eng, doc.clone(), mut refs)?
     dtc_make_collections(mut eng, doc.clone(), mut refs)?
-    dtc_make_objects(mut eng, doc.clone(), mut refs)?
+    dtc_make_objects(mut eng, doc.clone(), mut refs, file_path)?
     dtc_apply_id_links(mut eng, doc.clone(), refs)
     dtc_apply_scene(mut eng, doc.clone(), refs, scene_h)?
     dtc_make_actions(mut eng, doc.clone(), refs)?
@@ -4114,26 +4404,12 @@ priv fn dtc_raw_scene_matches(doc: ba_commands.dom.MemDoc, ce: ba_core.dom.Nativ
 }
 
 pub fn core_engine_from_cmd(e: ba_commands.dom.NativeEngine) -> Result<ba_core.dom.NativeEngine, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
-    if e.doc.raw_blend is .Some(raw) && e.raw_blend_unmodified() {
-        let loaded = if e.file_path_val.len() > 0u64 {
-            let l = dtc_e(ba_core.dom.NativeEngine.load(raw, e.file_path_val))?
-            l
-        } else {
-            let l = dtc_e(ba_core.dom.NativeEngine.from_bytes(raw))?
-            l
-        }
-        if dtc_raw_scene_matches(e.doc.clone(), loaded) {
-            loaded.gpu = e.gpu_on
-            let _ = loaded.set_denoise_use_gpu_override(e.denoise_use_gpu_override)
-            return .Ok(loaded)
-        }
-    }
     let doc = e.doc.clone()
     let ce = dtc_e(ba_core.dom.NativeEngine.init_default(e.gpu_on))?
     let path = e.file_path_val.clone()
     let gpu_on = e.gpu_on
     let denoise_override = e.denoise_use_gpu_override
-    dtc_populate(mut ce, doc)?
+    dtc_populate(mut ce, doc, path.clone())?
     ce.gpu = gpu_on
     let _ = ce.set_denoise_use_gpu_override(denoise_override)
     if path.len() > 0u64 {

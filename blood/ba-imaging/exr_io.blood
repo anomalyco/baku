@@ -552,7 +552,7 @@ priv fn exri_make_part_header2(
             max_x: dx1.to_i32(),
             max_y: dy1.to_i32(),
         },
-        line_order: .Unspecified,
+        line_order: .Increasing,
         pixel_aspect_ratio: 1.0f32,
         screen_window_center: [0.0f32, 0.0f32],
         screen_window_width: 1.0f32,

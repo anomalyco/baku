@@ -2313,7 +2313,8 @@ priv fn home_release_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                     },
                     .None => {},
                 }
-                if st.runs[rj].refusal is .None || reason_s == "worker_render_failed" {
+                let terminal_failure = reason != .LocalPriority && !restart
+                if terminal_failure && (st.runs[rj].refusal is .None || reason_s == "worker_render_failed") {
                     st.runs[rj].refusal = .Some(BrokerRefusal {
                         reason: reason_s.clone(),
                         detail: detail.clone(),

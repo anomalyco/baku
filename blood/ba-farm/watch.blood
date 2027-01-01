@@ -1149,9 +1149,8 @@ pub fn watch_handle_local(mut s: WatchHub, stream: IpcStream, control: bool,
             watch_push_frame(mut fr, 0xb0u8, id, b)
             watch_fd_write_all(fd, fr.view_of(), 2000i32)?
             seq = seq + 1u64
-            fos_sleep_ms(watch_PERIOD_MS)
-            let p = FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32)
-            if p > 0i32 {
+            let p = FarmOs.fd_poll(fd, FOS_POLL_IN, watch_PERIOD_MS.to_i32())
+            if p != 0i32 {
                 break
             }
         }

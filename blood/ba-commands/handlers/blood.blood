@@ -1317,6 +1317,23 @@ priv fn prepare_sequence_frames(mut req: std.json.Value) -> Result<(), ba_protoc
     .Ok(())
 }
 
+priv fn collect_artifact_warnings(mut out: Vec<str>, art: std.json.Value) {
+    match ba_commands.jv.get(art, "warnings") {
+        .Some(wv) => {
+            if wv is .List { items: _ } {
+                let items = ba_commands.jv.items(wv)
+                for i in 0..items.len() {
+                    let ws = match items[i].as_str() { .Some(s) => s.clone(), .None => "" }
+                    if !ws.is_empty() && !ba_commands.jv.contains_str(out.view_of(), ws.clone()) {
+                        out.push(move ws)
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
 priv fn normalize_render_artifact(mut art: std.json.Value, req: std.json.Value, denoise: bool) -> std.json.Value {
     promote_stats(mut art)
     copy_field_if_missing(mut art, req, "samples")
@@ -1372,6 +1389,12 @@ priv fn normalize_sequence_artifact(res: std.json.Value) -> std.json.Value {
     ba_commands.jv.set(mut art, "out_dir", ba_commands.jv.str_v(out_dir))
     ba_commands.jv.set(mut art, "frames", ba_commands.jv.u64_v(count))
     ba_commands.jv.set(mut art, "files", ba_commands.jv.str_list_v(paths.view_of()))
+    match ba_commands.jv.get(res, "warnings") {
+        .Some(wv) => if !wv.is_null() {
+            ba_commands.jv.set(mut art, "warnings", move wv)
+        },
+        .None => (),
+    }
     art
 }
 
@@ -1767,6 +1790,7 @@ priv fn run_inner(
         ba_commands.jv.set(mut sheet_params, "denoise", ba_commands.jv.bool_v(input.denoise))
         match ba_commands.render.sheet.handle_contact_sheet(mut ctx, sheet_params.clone()) {
             .Ok(res) => {
+                collect_artifact_warnings(mut exec_warnings, res.clone())
                 let norm = normalize_sheet_artifact(mut res, sheet_params, views_preset, input.denoise)
                 ba_commands.jv.set(mut artifacts, "contact_sheet", norm)
             },
@@ -1782,6 +1806,7 @@ priv fn run_inner(
         ba_commands.jv.set(mut frame_params, "denoise", ba_commands.jv.bool_v(input.denoise))
         match ba_commands.render.frame.handle_frame(mut ctx, frame_params.clone()) {
             .Ok(res) => {
+                collect_artifact_warnings(mut exec_warnings, res.clone())
                 let norm = normalize_render_artifact(mut res, frame_params, input.denoise)
                 ba_commands.jv.set(mut artifacts, "render", norm)
             },
@@ -1792,6 +1817,7 @@ priv fn run_inner(
     if input.post_render is .Some(pr) {
         let post_items = run_post_render(mut ctx, pr, input.denoise)?
         for item in post_items {
+            collect_artifact_warnings(mut exec_warnings, item.1.clone())
             ba_commands.jv.set(mut artifacts, item.0.clone(), item.1.clone())
         }
     }

@@ -517,6 +517,16 @@ priv fn new_waiter_id(session: str, worker: str) -> [u8; 16] needs { std.sys.Clo
     out
 }
 
+priv fn release_worker_ticket(root: str, session: str, scope: [u8; 32],
+  ticket: Option<(str, [u8; 16])>) -> () needs { ba_commands.svc.host.FarmSvc } {
+    match ticket {
+        .Some(t) => {
+            let _ = ba_commands.svc.host.FarmSvc.release_waiter(root, session, scope, t.0, t.1)
+        },
+        .None => {},
+    }
+}
+
 priv fn ensure_worker_ready(
     mut ctx: ba_commands.state.CommandContext,
     root: str,
@@ -524,7 +534,7 @@ priv fn ensure_worker_ready(
     scope: [u8; 32],
     worker_opt: Option<str>,
     no_wait: bool,
-) -> Result<Option<[u8; 16]>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+) -> Result<Option<(str, [u8; 16], bool)>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let selector: str = match worker_opt {
         .Some(w) => w,
         .None => return .Ok(.None),
@@ -534,14 +544,22 @@ priv fn ensure_worker_ready(
     }
     let waiter_raw: [u8; 16] = new_waiter_id(session.clone(), selector.clone())
     let queued = false
+    let worker_id: str = selector.clone()
     loop {
         if ctx.is_cancelled() {
+            if queued {
+                let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+            }
             return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
         }
-        let rr = ba_commands.svc.host.FarmSvc.roster(root.clone(), session.clone(), scope)
+        let roster_waiter: Option<[u8; 16]> = if queued { .Some(waiter_raw) } else { .None }
+        let rr = ba_commands.svc.host.FarmSvc.roster(root.clone(), session.clone(), scope, roster_waiter)
         let svc_roster = match rr {
             .Ok(v) => v,
             .Err(e) => {
+                if queued {
+                    let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+                }
                 if std.text.contains(e.message.clone(), "farm roster refused: session_not_granted") {
                     let det = ba_commands.jv.obj()
                     ba_commands.jv.set(mut det, "reason", ba_commands.jv.str_v("session_not_granted"))
@@ -559,26 +577,40 @@ priv fn ensure_worker_ready(
         }
         let roster = ba_commands.farm_abi.Roster.from_svc(svc_roster)
         match ba_commands.farm_abi.Roster.resolve(roster, selector.clone()) {
-            .Ok(_) => {
+            .Ok(w) => {
+                worker_id = w.id.clone()
                 if queued {
-                    return .Ok(.Some(waiter_raw))
+                    match ba_commands.svc.host.FarmSvc.queue_worker(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    return .Ok(.Some((worker_id, waiter_raw, true)))
                 }
-                return .Ok(.None)
+                return .Ok(.Some((worker_id, waiter_raw, false)))
             },
             .Err(e) => {
                 let reason: str = match e.details.clone() {
                     .Some(d) => ba_commands.jv.str_or(d, "reason", ""),
                     .None => "",
                 }
+                let detail_worker: str = match e.details.clone() {
+                    .Some(d) => ba_commands.jv.str_or(d, "worker", ""),
+                    .None => "",
+                }
+                if detail_worker.len() > 0u64 {
+                    worker_id = detail_worker.clone()
+                }
                 let retryable: bool = reason == "worker_busy" || reason == "worker_offline" || reason == "worker_unavailable" || reason == "local_priority" || reason == "warming" || reason == "broker_busy"
                 if no_wait || !retryable {
+                    if queued {
+                        let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+                    }
                     return .Err(e)
                 }
-                if !queued {
-                    match ba_commands.svc.host.FarmSvc.queue_worker(root.clone(), session.clone(), scope, selector.clone(), waiter_raw) {
-                        .Ok(_) => queued = true,
-                        .Err(_) => (),
-                    }
+                match ba_commands.svc.host.FarmSvc.queue_worker(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw) {
+                    .Ok(.Some(_)) => { queued = true },
+                    .Ok(.None) => (),
+                    .Err(_) => (),
                 }
                 if queued {
                     ctx.emit_progress("waiting_for_worker", 0u64, 0u64, "waiting for farm worker")
@@ -687,7 +719,7 @@ pub fn run_farm_sequence(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
-    let waiter = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
             if forbid_local {
@@ -696,6 +728,20 @@ pub fn run_farm_sequence(
             return .Ok(.None)
         },
     }
+    let waiter: Option<[u8; 16]> = .None
+    let release_ticket: Option<(str, [u8; 16])> = .None
+    let resolved_worker: Option<str> = .None
+    match ticket {
+        .Some(t) => {
+            resolved_worker = .Some(t.0.clone())
+            if t.2 {
+                waiter = .Some(t.1)
+                release_ticket = .Some((t.0.clone(), t.1))
+            }
+        },
+        .None => {},
+    }
+    defer release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let prev_fmt = set_scene_format_for_farm(mut ctx.engine, fmt)?
     let exp_res = export_for_farm(ctx, spec.frames.view_of(), asset_root)
     restore_scene_format(mut ctx.engine, prev_fmt)
@@ -725,6 +771,10 @@ pub fn run_farm_sequence(
     }
     let run_spec = spec.clone()
     run_spec.frames = missing.clone()
+    match resolved_worker.clone() {
+        .Some(w) => run_spec.worker = .Some(w),
+        .None => {},
+    }
     ensure_dir(out_dir.clone())?
     let started = std.sys.Clock.now()
     let fg: Option<u64> = if foreground_eligible(spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
@@ -746,12 +796,11 @@ pub fn run_farm_sequence(
     let outcome = match run {
         .Ok(v) => v,
         .Err(e) => {
-            if forbid_local {
-                return .Err(e)
-            }
-            return .Ok(.None)
+            release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+            return .Err(e)
         },
     }
+    release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let pending = outcome.pending_pub
     let already_acked = outcome.published_acked
     match check_publish_refusal(outcome.clone()) {
@@ -865,7 +914,7 @@ pub fn run_farm_frame(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
-    let waiter = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
             if forbid_local {
@@ -874,6 +923,20 @@ pub fn run_farm_frame(
             return .Ok(.None)
         },
     }
+    let waiter: Option<[u8; 16]> = .None
+    let release_ticket: Option<(str, [u8; 16])> = .None
+    let resolved_worker: Option<str> = .None
+    match ticket {
+        .Some(t) => {
+            resolved_worker = .Some(t.0.clone())
+            if t.2 {
+                waiter = .Some(t.1)
+                release_ticket = .Some((t.0.clone(), t.1))
+            }
+        },
+        .None => {},
+    }
+    defer release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let prev_fmt = set_scene_format_for_farm(mut ctx.engine, fmt)?
     let exp_res = export_for_farm(ctx, spec.frames.view_of(), asset_root)
     restore_scene_format(mut ctx.engine, prev_fmt)
@@ -891,10 +954,15 @@ pub fn run_farm_frame(
             return .Ok(.None)
         },
     }
+    let run_spec = spec.clone()
+    match resolved_worker.clone() {
+        .Some(w) => run_spec.worker = .Some(w),
+        .None => {},
+    }
     let started = std.sys.Clock.now()
-    let fg: Option<u64> = if foreground_eligible(spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
+    let fg: Option<u64> = if foreground_eligible(run_spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, run_spec, exp.bytes.view_of(), .Some(exp.scene_label), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
         if tag == 0u8 {
             match render_farm_unit(mut ctx, recipe, unit, fmt, .None) {
                 .Ok(pair) => .Ok(pair.0),
@@ -908,12 +976,11 @@ pub fn run_farm_frame(
     let outcome = match run {
         .Ok(v) => v,
         .Err(e) => {
-            if forbid_local {
-                return .Err(e)
-            }
-            return .Ok(.None)
+            release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+            return .Err(e)
         },
     }
+    release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let result = finalize_still_outcome(mut ctx, root, session, spec, outcome, out_path, dims, fmt, started)?
     .Ok(.Some(result))
 }
@@ -944,7 +1011,7 @@ pub fn run_farm_sheet(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
-    let waiter = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
             if forbid_local {
@@ -953,6 +1020,20 @@ pub fn run_farm_sheet(
             return .Ok(.None)
         },
     }
+    let waiter: Option<[u8; 16]> = .None
+    let release_ticket: Option<(str, [u8; 16])> = .None
+    let resolved_worker: Option<str> = .None
+    match ticket {
+        .Some(t) => {
+            resolved_worker = .Some(t.0.clone())
+            if t.2 {
+                waiter = .Some(t.1)
+                release_ticket = .Some((t.0.clone(), t.1))
+            }
+        },
+        .None => {},
+    }
+    defer release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root) {
         .Ok(v) => v,
         .Err(e) => {
@@ -967,9 +1048,14 @@ pub fn run_farm_sheet(
             return .Ok(.None)
         },
     }
-    let fg: Option<u64> = if foreground_eligible(spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
+    let run_spec = spec.clone()
+    match resolved_worker.clone() {
+        .Some(w) => run_spec.worker = .Some(w),
+        .None => {},
+    }
+    let fg: Option<u64> = if foreground_eligible(run_spec.clone(), skip_home) { acquire_foreground(root) } else { .None }
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, run_spec, exp.bytes.view_of(), .Some(exp.scene_label), { (tag: u8, recipe: ba_farm.Recipe, unit: ba_farm.Unit, bytes: [u8], elapsed: u64) -> Result<Vec<u8>, ba_protocol.CommandError> => {
         if tag == 0u8 {
             match render_farm_unit(mut ctx, recipe, unit, .Png, .None) {
                 .Ok(pair) => .Ok(pair.0),
@@ -983,12 +1069,11 @@ pub fn run_farm_sheet(
     let outcome = match run {
         .Ok(v) => v,
         .Err(e) => {
-            if forbid_local {
-                return .Err(e)
-            }
-            return .Ok(.None)
+            release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+            return .Err(e)
         },
     }
+    release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
     let pending = outcome.pending_pub
     let already_acked = outcome.published_acked
     match check_publish_refusal(outcome) {

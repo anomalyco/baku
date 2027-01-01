@@ -903,6 +903,40 @@ pub fn run_bake(
 ) -> Result<std.json.Value, ba_protocol.CommandError>
 needs { ba_commands.svc.host.CmdEnv } {
     let started = std.sys.Clock.now()
+    let req_step: i64 = 1i64
+    let req_objects = Vec.new<str>()
+    match ctx.state.oracle_cache {
+        .Some(cache) => {
+            match ba_commands.jv.get(cache, "__baku_rigid_request") {
+                .Some(rv) => {
+                    match ba_commands.jv.i64_at(rv, "frame_step") {
+                        .Some(n) => {
+                            if n >= 1i64 {
+                                req_step = n
+                            }
+                        }
+                        .None => {}
+                    }
+                    match ba_commands.jv.get(rv, "objects") {
+                        .Some(ov) => {
+                            let items = ba_commands.jv.items(ov)
+                            let oi = 0u64
+                            while oi < items.len() {
+                                match items[oi] {
+                                    .Str { value } => req_objects.push(value.clone()),
+                                    _ => {}
+                                }
+                                oi = oi + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
     let preset_name = match preset {
         .Some(n) => n.clone(),
         .None => "balanced",
@@ -967,13 +1001,18 @@ needs { ba_commands.svc.host.CmdEnv } {
             "Add objects to the rigid-body world with an ACTIVE or PASSIVE rigid body.",
         ))
     }
-    let frame_span: i32 = frame_end - frame_start
-    let frame_count: u64 = (frame_span + 1i32).to_u64()
-    let simulation_frames: u32 = frame_count.to_u32()
-    let frames = Vec.with_capacity<i64>(frame_count)
-    for i in 0..frame_count {
-        frames.push((frame_start + i.to_i32()).to_i64())
+    let step_i64: i64 = if req_step < 1i64 { 1i64 } else { req_step }
+    let span_i64: i64 = frame_end.to_i64() - frame_start.to_i64()
+    let samples: i64 = span_i64 / step_i64 + 1i64
+    let sim_count_i64: i64 = (samples - 1i64) * step_i64 + 1i64
+    let simulation_frames: u32 = sim_count_i64.to_u32()
+    let frames = Vec.new<i64>()
+    let key_frame: i64 = frame_start.to_i64()
+    while key_frame <= frame_end.to_i64() {
+        frames.push(key_frame)
+        key_frame = key_frame + step_i64
     }
+    let frame_count: u64 = frames.len()
     let init_frames = Vec.with_capacity<i64>(1u64)
     init_frames.push(frames[0])
     let init_sample = ba_commands.physics.scene.world_matrices(
@@ -1172,24 +1211,33 @@ needs { ba_commands.svc.host.CmdEnv } {
         ))
     }
     let solved = std.BTreeMap.new<str, Vec<[[f64; 4]; 4]>>()
+    let step_u64: u64 = step_i64.to_u64()
     for i in 0..names.len() {
         let name = names[i]
-        let rows = Vec.with_capacity<[[f64; 4]; 4]>(resp.frames.len())
-        for fi in 0..resp.frames.len() {
+        let rows = Vec.with_capacity<[[f64; 4]; 4]>(frame_count)
+        let fi: u64 = 0u64
+        while fi < resp.frames.len() {
             let frame_row = match resp.frames.get_cloned(fi) {
                 .Some(v) => v,
-                .None => continue,
+                .None => {
+                    fi = fi + step_u64
+                    continue
+                }
             }
             let pose = match frame_row.get_cloned(i) {
                 .Some(p) => p,
-                .None => continue,
+                .None => {
+                    fi = fi + step_u64
+                    continue
+                }
             }
             let m = matrix_from_pose(pose, scales[i])
             rows.push(m)
+            fi = fi + step_u64
         }
         solved.insert(move name.clone(), move rows)
     }
-    let keyed_objects = active_bodies(ctx.engine, [])
+    let keyed_objects = active_bodies(ctx.engine, req_objects.view_of())
     let keys_result = ba_commands.physics.scene.write_transform_keys(
         mut ctx.engine, keyed_objects.view_of(), frames.view_of(), solved)
     let keys = match keys_result {
@@ -1241,7 +1289,7 @@ needs { ba_commands.svc.host.CmdEnv } {
     ba_commands.jv.set(mut res, "errors", ba_commands.jv.arr())
     ba_commands.jv.set(mut res, "frame_start", ba_commands.jv.i32_v(frame_start))
     ba_commands.jv.set(mut res, "frame_end", ba_commands.jv.i32_v(frame_end))
-    ba_commands.jv.set(mut res, "frame_step", ba_commands.jv.i32_v(1i32))
+    ba_commands.jv.set(mut res, "frame_step", ba_commands.jv.i64_v(req_step))
     ba_commands.jv.set(mut res, "total_frames", ba_commands.jv.u64_v(frame_count))
     ba_commands.jv.set(mut res, "rigid_preset", ba_commands.jv.str_v(preset_name))
     ba_commands.jv.set(mut res, "solver", ba_commands.jv.str_v("GPU"))
@@ -1292,7 +1340,13 @@ needs { ba_commands.svc.host.CmdEnv } {
     if !ba_commands.jv.has_non_null(p, "solver") {
         ba_commands.jv.set(mut p, "solver", ba_commands.jv.str_v("AUTO"))
     }
-    ba_commands.physics.bake.handle_physics(mut ctx, p)
+    let prev_cache: Option<std.json.Value> = ctx.state.oracle_cache.clone()
+    let wrapper = ba_commands.jv.obj()
+    ba_commands.jv.set(mut wrapper, "__baku_rigid_request", p.clone())
+    ctx.state.oracle_cache = .Some(wrapper)
+    let result = ba_commands.physics.bake.handle_physics(mut ctx, p)
+    ctx.state.oracle_cache = prev_cache
+    result
 }
 
 priv fn clear_baked_flag(mut e: ba_commands.dom.NativeEngine) {

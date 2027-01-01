@@ -1363,13 +1363,36 @@ pub fn preflight_scene_eligibility_for(
     }
 }
 
+pub fn preflight_refusal(reason: str) -> ba_protocol.CommandError {
+    let hint: str = if reason == "cpu_only_device" {
+        "Set scene.cycles.device = 'GPU' or pass --device GPU before renting cloud GPU workers."
+    } else if reason == "not_cycles" {
+        "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES before renting cloud workers."
+    } else {
+        "Fix the scene or render parameters before renting cloud workers."
+    }
+    preflight_refusal_error(reason, .None, hint)
+}
+
 priv fn preflight_refusal_error(
     reason: str,
     detail: Option<str>,
     hint: str,
 ) -> ba_protocol.CommandError {
-    let warning: str = ba_commands.render_plan.export_warning_detail(reason.clone(), detail.clone())
-    let msg: str = "Farm preflight refused render (${reason}): ${warning}"
+    let is_skip: bool = match reason.clone() {
+        "preview" | "warmup" | "cameras" | "not_cycles" | "png_settings" | "multiview"
+        | "border" | "single_frame" | "small" | "settings" | "unknown_device" => true,
+        _ => false,
+    }
+    let msg: str = if reason == "cpu_only_device" {
+        "Farm preflight refused render (cpu_only_device): cloud GPU preset requires Cycles GPU, but this scene resolves to CPU".clone()
+    } else if is_skip {
+        let warning: str = ba_commands.render_plan.skip_warning(reason.clone())
+        "Farm preflight refused render (${reason}): ${warning}"
+    } else {
+        let warning: str = ba_commands.render_plan.export_warning_detail(reason.clone(), detail.clone())
+        "Farm preflight refused render (${reason}): ${warning}"
+    }
     let d: std.json.Value = ba_commands.jv.obj()
     ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(reason.clone()))
     match detail.clone() {
@@ -1403,7 +1426,6 @@ pub fn resolve_farm_device(
     requested: str,
     engine_name: str,
 ) -> Result<ba_farm.Device, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, ba_commands.svc.host.RenderExecSvc, std.sys.Fs, std.sys.Env } {
-    let _elig = preflight_scene_eligibility_for(e, [], engine_name.clone())?
     let eng_eff: str = ba_commands.jv.upper(engine_name.clone())
     let req = ba_commands.jv.upper(requested.clone())
     if req == "CPU" { return .Ok(ba_farm.Device.Cpu) }

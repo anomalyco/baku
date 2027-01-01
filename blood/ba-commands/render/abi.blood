@@ -925,17 +925,6 @@ priv fn render_body(
         .Ok(o) => o,
         .Err(e) => return .Err(e),
     }
-    let shader_warnings = ctx.engine.take_shader_limit_warnings()
-    for i in 0..shader_warnings.len() {
-        match shader_warnings.get_cloned(i) {
-            .Some(sw) => {
-                if sw != "" {
-                    warnings.push(move sw)
-                }
-            }
-            .None => (),
-        }
-    }
     let bloom_val = ov.bloom.clone()
     match bloom_val {
         .Some(bv) => {

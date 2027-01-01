@@ -967,6 +967,7 @@ priv fn fe_child_render_unit_state(
     let expected_format = fe_farm_unit_format(state.engine, recipe.product)
     let scratch = state.scratch_dir.clone()
     let fresh_state = ba_commands.state.SessionState.new_in_path("render-child", scratch.clone(), 0u64)
+    fresh_state.render_replica = true
     match state.farm_runtime_root {
         .Some(rt) => {
             fresh_state.farm_runtime_root = .Some(rt.clone())
@@ -974,6 +975,7 @@ priv fn fe_child_render_unit_state(
         .None => {}
     }
     let cfg = ba_protocol.BaConfig.default()
+    cfg.gpu_slots = 0u64
     let specs = ba_commands.spec_abi.SpecRegistry.load_all()
     let handlers = ba_commands.HandlerRegistry.new()
     let names = ba_commands.HandlerRegistry.names(handlers)

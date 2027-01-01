@@ -8,16 +8,104 @@ namespace ba_chaos
 @derive(Copy)
 pub struct Process {
     pub child: ChildProc,
+    pub out_pipe: bool,
+    pub err_pipe: bool,
 }
 
 pub fn Process.spawn(spec: CmdSpec) -> Process needs { ChaosOs } fails { ChaosError } {
     let s = spec.clone()
-    s.stdout_mode = IO_TEMPFILE
-    s.stderr_mode = IO_TEMPFILE
+    let out_pipe = s.stdout_mode == IO_PIPE
+    let err_pipe = s.stderr_mode == IO_PIPE
     s.stdout_path = ""
     s.stderr_path = ""
     let child = os_spawn(s)?
-    Process { child: child }
+    Process { child: child, out_pipe: out_pipe, err_pipe: err_pipe }
+}
+
+priv fn proc_drain_stream(handle: i64, which: i32, eof: bool, mut buf: Vec<u8>) -> bool needs { ChaosOs } {
+    if eof {
+        return true
+    }
+    let chunk = Vec.filled(65536u64, 0u8)
+    let done = false
+    loop {
+        let n = ChaosOs.child_read_pipe(handle, which, mut chunk, 0i32)
+        if n > 0i64 {
+            buf.push_bytes(chunk.view_of()[0u64..n.to_u64()])
+            continue
+        }
+        if n == 0i64 {
+            done = true
+            break
+        }
+        let ec = ChaosOs.last_errno()
+        if ec == 9i32 {
+            continue
+        }
+        if ec == 7i32 {
+            break
+        }
+        done = true
+        break
+    }
+    done
+}
+
+priv fn proc_wait_drain(mut p: Process, deadline_ns: u64, cleanup: bool) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
+    let out = Vec.new<u8>()
+    let err = Vec.new<u8>()
+    let out_eof = false
+    let err_eof = false
+    let code: i32 = 0i32
+    loop {
+        if p.out_pipe && !out_eof {
+            out_eof = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out)
+        }
+        if p.err_pipe && !err_eof {
+            err_eof = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err)
+        }
+        if cleanup {
+            if now_mono_ns() >= deadline_ns {
+                p.kill()
+                p.close()
+                fail cerr("run deadline reached")
+            }
+        } else {
+            try {
+                check_until(deadline_ns)?
+            } catch {
+                e => {
+                    p.kill()
+                    p.close()
+                    fail e
+                }
+            }
+        }
+        let tw = try {
+            p.try_wait()?
+        } catch {
+            e => {
+                p.kill()
+                p.close()
+                fail e
+            }
+        }
+        match tw {
+            .Some(c) => {
+                code = c
+                break
+            }
+            .None => {}
+        }
+        sleep_ms(5u64)
+    }
+    if p.out_pipe && !out_eof {
+        out_eof = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out)
+    }
+    if p.err_pipe && !err_eof {
+        err_eof = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err)
+    }
+    (code, out, err)
 }
 
 pub fn Process.try_wait(mut p: Process) -> Option<i32> needs { ChaosOs } fails { ChaosError } {
@@ -38,21 +126,32 @@ pub fn Process.pid(p: Process) -> u32 {
 }
 
 pub fn Process.wait_output(mut p: Process, deadline_ns: u64) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
-    let code = proc_wait_deadline(mut p, deadline_ns)?
-    let out = try {
-        p.child.read_stdout_all()?
-    } catch {
-        e => {
-            p.close()
-            fail e
+    let r = proc_wait_drain(mut p, deadline_ns, false)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
+    let out = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
         }
     }
-    let err = try {
-        p.child.read_stderr_all()?
-    } catch {
-        e => {
-            p.close()
-            fail e
+    let err = if p.err_pipe {
+        drained_err
+    } else {
+        try {
+            p.child.read_stderr_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
         }
     }
     p.close()
@@ -60,21 +159,32 @@ pub fn Process.wait_output(mut p: Process, deadline_ns: u64) -> (i32, Vec<u8>, V
 }
 
 pub fn Process.wait_output_cleanup(mut p: Process, deadline_ns: u64) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
-    let code = proc_wait_deadline_cleanup(mut p, deadline_ns)?
-    let out = try {
-        p.child.read_stdout_all()?
-    } catch {
-        e => {
-            p.close()
-            fail e
+    let r = proc_wait_drain(mut p, deadline_ns, true)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
+    let out = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
         }
     }
-    let err = try {
-        p.child.read_stderr_all()?
-    } catch {
-        e => {
-            p.close()
-            fail e
+    let err = if p.err_pipe {
+        drained_err
+    } else {
+        try {
+            p.child.read_stderr_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
         }
     }
     p.close()
@@ -82,14 +192,22 @@ pub fn Process.wait_output_cleanup(mut p: Process, deadline_ns: u64) -> (i32, Ve
 }
 
 pub fn Process.wait(mut p: Process, deadline_ns: u64) -> str needs { ChaosOs } fails { ChaosError } {
-    let code = proc_wait_deadline(mut p, deadline_ns)?
+    let r = proc_wait_drain(mut p, deadline_ns, false)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
     if code != 0i32 {
-        let head = try {
-            p.child.read_stderr_head(4096u64)?
-        } catch {
-            e => {
-                p.close()
-                fail e
+        let head = if p.err_pipe {
+            let n = if drained_err.len() > 4096u64 { 4096u64 } else { drained_err.len() }
+            drained_err[0u64..n].to_vec()
+        } else {
+            try {
+                p.child.read_stderr_head(4096u64)?
+            } catch {
+                e => {
+                    p.close()
+                    fail e
+                }
             }
         }
         p.close()
@@ -116,12 +234,16 @@ pub fn Process.wait(mut p: Process, deadline_ns: u64) -> str needs { ChaosOs } f
         }
         fail cerr(message)
     }
-    let out = try {
-        p.child.read_stdout_all()?
-    } catch {
-        e => {
-            p.close()
-            fail e
+    let out = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
         }
     }
     p.close()
@@ -137,22 +259,34 @@ pub fn proc_capture(spec: CmdSpec, deadline_ns: u64) -> str needs { ChaosOs } fa
 
 pub fn proc_capture_diag(spec: CmdSpec, deadline_ns: u64) -> str needs { ChaosOs } fails { ChaosError } {
     let p = Process.spawn(spec)?
-    let code = proc_wait_deadline(mut p, deadline_ns)?
-    let out_bytes = try {
-        p.child.read_stdout_all()?
-    } catch {
-        e => {
-            p.close()
-            fail e
-        }
-    }
-    if code != 0i32 {
-        let err_head = try {
-            p.child.read_stderr_head(16384u64)?
+    let r = proc_wait_drain(mut p, deadline_ns, false)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
+    let out_bytes = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
         } catch {
             e => {
                 p.close()
                 fail e
+            }
+        }
+    }
+    if code != 0i32 {
+        let err_head = if p.err_pipe {
+            let n = if drained_err.len() > 16384u64 { 16384u64 } else { drained_err.len() }
+            drained_err[0u64..n].to_vec()
+        } else {
+            try {
+                p.child.read_stderr_head(16384u64)?
+            } catch {
+                e => {
+                    p.close()
+                    fail e
+                }
             }
         }
         p.close()
@@ -164,58 +298,6 @@ pub fn proc_capture_diag(spec: CmdSpec, deadline_ns: u64) -> str needs { ChaosOs
     p.close()
     let stdout = proc_utf8(out_bytes)?
     stdout
-}
-
-priv fn proc_wait_deadline_cleanup(mut p: Process, deadline_ns: u64) -> i32 needs { ChaosOs } fails { ChaosError } {
-    loop {
-        if now_mono_ns() >= deadline_ns {
-            p.kill()
-            p.close()
-            fail cerr("run deadline reached")
-        }
-        let tw = try {
-            p.try_wait()?
-        } catch {
-            e => {
-                p.kill()
-                p.close()
-                fail e
-            }
-        }
-        match tw {
-            .Some(code) => { return code }
-            .None => {}
-        }
-        sleep_ms(5u64)
-    }
-}
-
-priv fn proc_wait_deadline(mut p: Process, deadline_ns: u64) -> i32 needs { ChaosOs } fails { ChaosError } {
-    loop {
-        try {
-            check_until(deadline_ns)?
-        } catch {
-            e => {
-                p.kill()
-                p.close()
-                fail e
-            }
-        }
-        let tw = try {
-            p.try_wait()?
-        } catch {
-            e => {
-                p.kill()
-                p.close()
-                fail e
-            }
-        }
-        match tw {
-            .Some(code) => { return code }
-            .None => {}
-        }
-        sleep_ms(5u64)
-    }
 }
 
 priv fn proc_env_reserved(k: str) -> bool {

@@ -360,6 +360,80 @@ priv fn broker_parse_hash32(s: str) -> Option<Hash32> {
     .Some(Hash32 { raw: out })
 }
 
+priv fn broker_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn broker_hex_prefix_ci(s: str) -> bool {
+    if s.len() < 8u64 || s.len() > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn broker_id_prefix_ci(id: Hash32, prefix: str) -> bool {
+    if prefix.len() > 64u64 { return false }
+    let hex = hex_encode_32(id.raw)
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if broker_ascii_lower_byte(hex.byte(i)) != broker_ascii_lower_byte(prefix.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn broker_resolve_worker(st: BrokerState, s: str) -> (Option<Hash32>, bool) {
+    if s.len() == 64u64 {
+        let low = std.text.ascii_lower_str(s)
+        match broker_parse_hash32(low) {
+            .Some(h) => return (.Some(h), false),
+            .None => return (.None, false),
+        }
+    }
+    if !broker_hex_prefix_ci(s) { return (.None, false) }
+    let found: Option<Hash32> = .None
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.peers.len() {
+        let id = st.peers[i].id
+        if broker_id_prefix_ci(id, s) {
+            let same = match found {
+                .Some(f) => hash32_eq(f, id),
+                .None => false,
+            }
+            if !same {
+                count = count + 1u64
+                if count == 1u64 { found = .Some(id) }
+            }
+        }
+        i = i + 1u64
+    }
+    let tpeers = trust_peers(st.trust)
+    let j: u64 = 0u64
+    while j < tpeers.len() {
+        let id = tpeers[j]
+        if broker_id_prefix_ci(id, s) {
+            let same = match found {
+                .Some(f) => hash32_eq(f, id),
+                .None => false,
+            }
+            if !same {
+                count = count + 1u64
+                if count == 1u64 { found = .Some(id) }
+            }
+        }
+        j = j + 1u64
+    }
+    if count == 1u64 { return (found, false) }
+    if count > 1u64 { return (.None, true) }
+    (.None, false)
+}
+
 priv fn broker_clamp_u32(v: u64) -> u32 {
     if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
 }
@@ -889,7 +963,9 @@ priv fn broker_pinned_reason(st: BrokerState, generation: Id16, spec: RunSpec,
   waiter: Option<Id16>, now_ms: u64) -> Option<str> needs { std.sys.Clock } {
     if spec.worker is .None { return .None }
     let Some(worker_s) = spec.worker else { return .None }
-    let Some(worker) = broker_parse_hash32(worker_s) else { return .Some("no_compatible_worker") }
+    let (wopt, amb) = broker_resolve_worker(st, worker_s)
+    if amb { return .Some("no_compatible_worker") }
+    let Some(worker) = wopt else { return .Some("no_compatible_worker") }
     if !trust_allowed(st.trust, worker, generation) {
         return .Some("no_compatible_worker")
     }
@@ -1068,6 +1144,51 @@ priv fn broker_finish_waiter_run(mut st: BrokerState, worker: Hash32, run_id: Id
         }
         i = i + 1u64
     }
+}
+
+priv fn broker_finish_waiters_run(mut st: BrokerState, run_id: Id16, done: bool, now_ms: u64) -> () {
+    let workers = Vec.new<Hash32>()
+    let i: u64 = 0u64
+    while i < st.waiters.len() {
+        let w = st.waiters[i].clone()
+        match w.active_run {
+            .Some(ar) => if id16_eq(ar, run_id) { workers.push(w.worker) },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < workers.len() {
+        broker_finish_waiter_run(mut st, workers[j], run_id, done, now_ms)
+        j = j + 1u64
+    }
+}
+
+priv fn broker_prune_expired_waiters(mut st: BrokerState, now_ms: u64) -> () {
+    let kept = Vec.new<BrokerPinnedWaiter>()
+    let i: u64 = 0u64
+    while i < st.waiters.len() {
+        let w = st.waiters[i].clone()
+        match w.active_run {
+            .Some(rid) => {
+                match broker_run_idx(st, rid) {
+                    .Some(ri) => {
+                        let r = st.runs[ri].clone()
+                        if !r.cancelled && !sched_complete(r.scheduler) {
+                            kept.push(BrokerPinnedWaiter {
+                                id: w.id, worker: w.worker, generation: w.generation, session: w.session.clone(),
+                                seq: w.seq, active_run: w.active_run, expires_ms: now_ms + broker_WAITER_TTL_MS,
+                            })
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => if now_ms < w.expires_ms { kept.push(w) },
+        }
+        i = i + 1u64
+    }
+    st.waiters = kept
 }
 
 priv fn broker_known_name(st: BrokerState, peer: Hash32) -> (str, str) {
@@ -1276,8 +1397,10 @@ pub fn broker_release_upload(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
 // ---------------------------------------------------------------------------
 
 pub fn broker_roster(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  generation: Id16, waiter: Option<Id16>) -> Roster needs {} {
+  generation: Id16, waiter: Option<Id16>) -> Roster needs { std.sys.Clock } {
+    let now_ms = fos_now_ms()
     h.with_mutex { mut st =>
+        broker_prune_expired_waiters(mut st, now_ms)
         let workers = Vec.new<WorkerSummary>()
         let i: u64 = 0u64
         while i < st.peers.len() {
@@ -1342,9 +1465,11 @@ pub fn broker_roster(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
 pub fn broker_enqueue_waiter(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   generation: Id16, session: str, worker: str, waiter: Id16) -> Option<u64>
   needs { std.sys.Clock } fails { FarmError } {
-    let Some(wid) = broker_parse_hash32(worker) else { return .None }
     let now = fos_now_ms()
     let out = h.with_mutex { mut st =>
+        let (wopt, amb) = broker_resolve_worker(st, worker)
+        if amb { return .None }
+        let Some(wid) = wopt else { return .None }
         if !trust_allowed(st.trust, wid, generation) { return .None }
         broker_prune_waiters(mut st, wid, now)
         let peer_idle = false
@@ -1403,8 +1528,10 @@ pub fn broker_enqueue_waiter(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
 
 pub fn broker_release_waiter(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   generation: Id16, worker: str, waiter: Id16) -> () needs {} {
-    let Some(wid) = broker_parse_hash32(worker) else { return }
     let _ = h.with_mutex { mut st =>
+        let (wopt, amb) = broker_resolve_worker(st, worker)
+        if amb { return }
+        let Some(wid) = wopt else { return }
         let kept = Vec.new<BrokerPinnedWaiter>()
         let changed = false
         let i: u64 = 0u64
@@ -1455,7 +1582,9 @@ pub fn broker_can_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     let out = h.with_mutex { mut st =>
         if st.upgrading { return false }
         if spec.worker is .Some(w) {
-            let Some(wid) = broker_parse_hash32(w) else { return false }
+            let (wopt, amb) = broker_resolve_worker(st, w)
+            if amb { return false }
+            let Some(wid) = wopt else { return false }
             broker_prune_waiters(mut st, wid, now)
             if broker_blocked_by_waiter(st, wid, generation, waiter) { return false }
         }
@@ -1506,12 +1635,19 @@ pub fn broker_explain_refusal(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         if spec.worker is .Some(_) {
             if spec.calibration == .Strict {
                 let exact = match spec.worker {
-                    .Some(ws) => match broker_parse_hash32(ws) {
-                        .Some(wid) => match broker_peer_idx(st, wid) {
-                            .Some(pi) => broker_cohort_exact(st, broker_cohort_of_peer(st.peers[pi].clone()), spec.recipe.device),
-                            .None => false,
-                        },
-                        .None => false,
+                    .Some(ws) => {
+                        let (wopt, amb) = broker_resolve_worker(st, ws)
+                        if amb {
+                            false
+                        } else {
+                            match wopt {
+                                .Some(wid) => match broker_peer_idx(st, wid) {
+                                    .Some(pi) => broker_cohort_exact(st, broker_cohort_of_peer(st.peers[pi].clone()), spec.recipe.device),
+                                    .None => false,
+                                },
+                                .None => false,
+                            }
+                        }
                     },
                     .None => false,
                 }
@@ -1581,9 +1717,16 @@ priv fn broker_pending_match(mut st: BrokerState, spec: RunSpec, generation: Opt
             && p.frame_count == spec.frames.len()
         {
             let wok = match spec.worker {
-                .Some(ws) => match broker_parse_hash32(ws) {
-                    .Some(ph) => p.has_worker && hash32_eq(ph, p.worker),
-                    .None => false,
+                .Some(ws) => {
+                    let (wopt, amb) = broker_resolve_worker(st, ws)
+                    if amb {
+                        false
+                    } else {
+                        match wopt {
+                            .Some(ph) => p.has_worker && hash32_eq(ph, p.worker),
+                            .None => false,
+                        }
+                    }
                 },
                 .None => !p.has_worker,
             }
@@ -1624,6 +1767,7 @@ priv fn broker_prune_finalized(mut st: BrokerState, now_ms: u64) -> () {
             .None => false,
         }
         if terminal {
+            broker_finish_waiters_run(mut st, r.id, true, now_ms)
             let stats = broker_stats_of_run(r.clone())
             let refusal: Option<BrokerRefusal> = r.refusal.clone()
             let scene_label = ""
@@ -1753,7 +1897,11 @@ priv fn broker_plan_core(mut st: BrokerState, eff_spec: RunSpec, access_lan: Opt
     let direct: Option<Owner> = .None
     let worker_peer: Option<Hash32> = .None
     if eff_spec.worker is .Some(ws) {
-        let Some(wid) = broker_parse_hash32(ws) else {
+        let (wopt, amb) = broker_resolve_worker(st, ws)
+        if amb {
+            return BrokerStartPlan { ok: false, start: broker_refused("no_compatible_worker", "ambiguous worker ID prefix", "Pass a longer worker ID prefix shown by ba status."), id: ZERO_ID16, generation: ZERO_ID16, access_lan: .None, access_cloud: .None, skip_home: false, doc: ZERO_ID16, lan_unchecked: false, direct: .None, worker_peer: .None, eff_spec: eff_spec.clone(), pending_id: .None, lanes: 1u32 }
+        }
+        let Some(wid) = wopt else {
             return BrokerStartPlan { ok: false, start: broker_refused("no_compatible_worker", "invalid worker ID", "Pass the 64-hex worker ID shown by ba status."), id: ZERO_ID16, generation: ZERO_ID16, access_lan: .None, access_cloud: .None, skip_home: false, doc: ZERO_ID16, lan_unchecked: false, direct: .None, worker_peer: .None, eff_spec: eff_spec.clone(), pending_id: .None, lanes: 1u32 }
         }
         broker_prune_waiters(mut st, wid, now_ms)
@@ -2051,6 +2199,10 @@ priv fn broker_start_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
     let id = plan.id
     let eff_spec = plan.eff_spec.clone()
+    match plan.worker_peer {
+        .Some(wid) => eff_spec.worker = .Some(hex_encode_32(wid.raw)),
+        .None => {},
+    }
     let bundle_path = ""
     let bundle_len: u64 = 0u64
     let sample_bytes: u64 = 0u64
@@ -2330,7 +2482,7 @@ pub fn broker_start_stream(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             permit_op: match permit { .Some(p) => p.operation, .None => ZERO_HASH32 },
             permit_scope: match permit { .Some(p) => p.scope, .None => ZERO_HASH32 },
             has_worker: match plan.eff_spec.worker { .Some(_) => true, .None => false },
-            worker: match plan.eff_spec.worker { .Some(ws) => broker_parse_hash32(ws) ?? ZERO_HASH32, .None => ZERO_HASH32 },
+            worker: plan.worker_peer ?? ZERO_HASH32,
             frame_count: plan.eff_spec.frames.len(),
             expires_ms: now_ms + broker_PENDING_UPLOAD_TTL_MS,
         })
@@ -2990,6 +3142,13 @@ pub fn broker_next_event(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         }
         match step {
             .Event { ev, cleanup } => {
+                match ev {
+                    .Complete { .. } => {
+                        let now = fos_now_ms()
+                        let _ = h.with_mutex { mut st => broker_finish_waiters_run(mut st, run_id, true, now) }
+                    },
+                    _ => {},
+                }
                 match cleanup {
                     .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () }; broker_remove_bundle_file(h, run_id) },
                     .None => {},
@@ -2997,6 +3156,8 @@ pub fn broker_next_event(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 return .Some(ev)
             },
             .Fail { err, cleanup } => {
+                let now = fos_now_ms()
+                let _ = h.with_mutex { mut st => broker_finish_waiters_run(mut st, run_id, true, now) }
                 match cleanup {
                     .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () }; broker_remove_bundle_file(h, run_id) },
                     .None => {},
@@ -3317,7 +3478,7 @@ priv fn broker_next_event_step(mut st: BrokerState, run_id: Id16) -> BrokerStep 
         if r2.publication == 2u8 {
             st.run_extra[ei].complete_sent = true
             st.run_extra[ei].terminal = true
-            let refusal: Option<BrokerRefusal> = match r2.refusal { .Some(rsn) => .Some(rsn.clone()), .None => .None }
+            let refusal: Option<BrokerRefusal> = .None
             let cleanup: Option<JnlWriter> = if ex2.journal_cleaned { .None } else {
                 st.run_extra[ei].journal_cleaned = true
                 .Some(st.runs[ri].journal.clone())
@@ -3399,7 +3560,7 @@ pub fn broker_fail_publication(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
 }
 
 pub fn broker_cancel(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  run_id: Id16) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+  run_id: Id16) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let cleanup: Option<JnlWriter> = h.with_mutex { mut st =>
         let Some(ri) = broker_run_idx(st, run_id) else { return .None }
         if sched_complete(st.runs[ri].scheduler) && (st.runs[ri].publication == 0u8 || st.runs[ri].publication == 2u8) {
@@ -3407,6 +3568,7 @@ pub fn broker_cancel(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         }
         st.runs[ri].cancelled = true
         sched_cancel(mut st.runs[ri].scheduler)
+        broker_finish_waiters_run(mut st, run_id, true, fos_now_ms())
         broker_bump(mut st)
         match broker_extra_idx(st, run_id) {
             .Some(ei) => {
@@ -4921,7 +5083,10 @@ pub fn broker_remote_run_start(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
         let sep_opt: Option<Id16> = if perm_opt is .Some(_) { Option.None } else { gen_opt }
         let worker_opt: Option<Hash32> = match worker {
             .Some(ws) => {
-                let wid_opt = broker_parse_hash32(ws)
+                let (wid_opt, amb) = broker_resolve_worker(st, ws)
+                if amb {
+                    return broker_remote_start_fail("invalid_worker", "ambiguous worker ID prefix", "Pass a longer worker ID prefix shown by ba status.")
+                }
                 let Some(wid) = wid_opt else {
                     return broker_remote_start_fail("invalid_worker", "invalid worker ID", "Pass a 64-hex worker ID.")
                 }

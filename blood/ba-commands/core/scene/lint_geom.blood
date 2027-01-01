@@ -2632,7 +2632,9 @@ pub fn check_pair(a: Mesh, b: Mesh, mm_per_unit: f64, frame: i32) -> Vec<GeomFin
     let out: Vec<GeomFinding> = Vec.new<GeomFinding>()
     let pairs = ba_commands.math.Bvh.overlaps_bvh(a.surface.bvh, b.surface.bvh)
     let crossings: u64 = 0
+    let coplanar_pairs: u64 = 0
     let first_cross_loc: Option<[f64; 3]> = .None
+    let first_coplanar_loc: Option<[f64; 3]> = .None
     for pi in 0..pairs.len() {
         let (ia, ib) = pairs[pi]
         let ta = triangle_of(a.surface, ia.to_u64())
@@ -2647,6 +2649,15 @@ pub fn check_pair(a: Mesh, b: Mesh, mm_per_unit: f64, frame: i32) -> Vec<GeomFin
             }
             .None => {}
         }
+        if coplanar_overlap(ta, tb) {
+            coplanar_pairs += 1
+            if match first_coplanar_loc { .None => true, .Some(_) => false } {
+                let ca = vscale(vadd(vadd(ta[0], ta[1]), ta[2]), 1.0 / 3.0)
+                let cb = vscale(vadd(vadd(tb[0], tb[1]), tb[2]), 1.0 / 3.0)
+                let mid = vscale(vadd(ca, cb), 0.5)
+                first_coplanar_loc = .Some([mid.x, mid.y, mid.z])
+            }
+        }
     }
     let mm = mm_per_unit
     let scratch = Scratch.new()
@@ -2660,8 +2671,14 @@ pub fn check_pair(a: Mesh, b: Mesh, mm_per_unit: f64, frame: i32) -> Vec<GeomFin
             } else {
                 RULE_CLIPPING
             }
+            let reported_crossings: u64 = crossings
+            let reported_loc: Option<[f64; 3]> = first_cross_loc
+            if crossings == 0u64 && kind0 == RULE_CLIPPING && coplanar_pairs > 0u64 {
+                reported_crossings = coplanar_pairs
+                reported_loc = first_coplanar_loc
+            }
             let details = ba_commands.jv.obj()
-            ba_commands.jv.set(mut details, "intersecting_tris", ba_commands.jv.u64_v(crossings))
+            ba_commands.jv.set(mut details, "intersecting_tris", ba_commands.jv.u64_v(reported_crossings))
             let depth = ba_commands.jv.obj()
             match meas.max {
                 .Some(m) => ba_commands.jv.set(mut depth, "max", ba_commands.jv.f64_v(m)),
@@ -2710,7 +2727,7 @@ pub fn check_pair(a: Mesh, b: Mesh, mm_per_unit: f64, frame: i32) -> Vec<GeomFin
             let cat = if kind == RULE_FITTED_ATTACHMENT { "fitted" } else { "geometry" }
             out.push(GeomFinding.new(
                 kind, cat, sev, msg, a.name, .Some(b.name.clone()), frame,
-                first_cross_loc, .Some(value), .Some(SEAM_MM), move details,
+                reported_loc, .Some(value), .Some(SEAM_MM), move details,
             ))
         }
         .None => {}

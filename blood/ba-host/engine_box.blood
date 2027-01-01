@@ -1344,6 +1344,12 @@ priv fn eb_update_cmd_response(mut eb: eb_Box, req: ba_protocol.Request, parsed:
                     let ctx = eb_take_ctx(mut eb)
                     let mut_ctx = ctx
                     let cparams = adm_check.params_val.clone()
+                    if cloud_only_param {
+                        ba_commands.jv.set(mut cparams, "_cloud_only", ba_commands.jv.bool_v(true))
+                    }
+                    if req_gpu_param {
+                        ba_commands.jv.set(mut cparams, "_cloud_require_gpu", ba_commands.jv.bool_v(true))
+                    }
                     let res = ba_commands.render.sequence.preflight_farm_sequence_with_targets(mut mut_ctx, cparams, targets.view_of())
                     eb_store_ctx(mut eb, mut mut_ctx)
                     let elapsed_ms = (std.sys.Clock.now() - started).to_f64() / 1000000.0f64
