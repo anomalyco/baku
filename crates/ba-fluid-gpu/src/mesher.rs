@@ -61,7 +61,10 @@
 mod droplets;
 pub(crate) use droplets::{ballistic_sphere_unit_normals, sphere_expansion_is_finite};
 pub use droplets::{
-    append_ballistic_spheres, infer_trailing_sphere_transform, split_trailing_ballistic_spheres,
+    BALLISTIC_SPHERE_PROTO_MESH, BALLISTIC_SPHERE_PROTO_PROP, SMOOTH_BALLISTIC_SPHERE_TRIANGLES,
+    SMOOTH_BALLISTIC_SPHERE_VERTICES, SmoothBallisticSphereTemplate, append_ballistic_spheres,
+    infer_trailing_sphere_transform, smooth_ballistic_sphere_template,
+    split_trailing_ballistic_spheres,
 };
 pub(crate) mod foam;
 mod pages;
@@ -446,6 +449,14 @@ impl BallisticSphere {
     #[must_use]
     pub fn true_radius(&self) -> f32 {
         self.radius * droplets::ballistic_sphere_true_radius_scale()
+    }
+
+    /// Volume-preserving uniform scale for an instance of
+    /// [`smooth_ballistic_sphere_template`] (642v/1,280t closed icosphere).
+    /// Strictly less than `self.radius`, preserving collider clearance.
+    #[must_use]
+    pub fn smooth_instance_radius(&self) -> f32 {
+        self.radius * droplets::ballistic_sphere_smooth_radius_scale()
     }
 }
 
@@ -1062,6 +1073,197 @@ impl FluidMesh {
 
     /// Error-bounded absolute-position QEM simplification, compacting unused
     /// vertices and rebuilding smooth normals.
+    /// Remove closed, consistently oriented, edge-manifold connected components
+    /// with strictly negative signed volume (inward-facing interior air
+    /// cavities), returning the number of culled components.
+    ///
+    /// Every surviving vertex position, normal, velocity, and triangle winding
+    /// is left bit-for-bit untouched in its original relative order. Open
+    /// shells, non-manifold components, and positive/zero-volume components
+    /// are preserved.
+    pub fn cull_interior_cavities(&mut self) -> usize {
+        let n = self.positions.len();
+        if n == 0 || self.indices.is_empty() || !self.indices.len().is_multiple_of(3) {
+            return 0;
+        }
+        let tris = self.indices.as_chunks::<3>().0;
+        if tris.iter().any(|t| t.iter().any(|&i| i as usize >= n)) {
+            return 0;
+        }
+
+        let mut parent: Vec<u32> = (0..n as u32).collect();
+        let mut rank = vec![0u8; n];
+        fn find(parent: &mut [u32], mut x: u32) -> u32 {
+            while parent[x as usize] != x {
+                let gp = parent[parent[x as usize] as usize];
+                parent[x as usize] = gp;
+                x = gp;
+            }
+            x
+        }
+        let union = |parent: &mut [u32], rank: &mut [u8], a: u32, b: u32| {
+            let mut ra = find(parent, a);
+            let mut rb = find(parent, b);
+            if ra == rb {
+                return;
+            }
+            if rank[ra as usize] < rank[rb as usize] {
+                std::mem::swap(&mut ra, &mut rb);
+            }
+            parent[rb as usize] = ra;
+            if rank[ra as usize] == rank[rb as usize] {
+                rank[ra as usize] = rank[ra as usize].saturating_add(1);
+            }
+        };
+        for &[a, b, c] in tris {
+            union(&mut parent, &mut rank, a, b);
+            union(&mut parent, &mut rank, b, c);
+        }
+
+        let mut root_to_comp = vec![u32::MAX; n];
+        let mut vert_comp = vec![0u32; n];
+        let mut num_comps = 0usize;
+        for (v, slot) in vert_comp.iter_mut().enumerate() {
+            let r = find(&mut parent, v as u32) as usize;
+            let mut cid = root_to_comp[r];
+            if cid == u32::MAX {
+                cid = num_comps as u32;
+                root_to_comp[r] = cid;
+                num_comps += 1;
+            }
+            *slot = cid;
+        }
+        drop(root_to_comp);
+        drop(parent);
+        drop(rank);
+
+        let mut tri_count = vec![0u32; num_comps];
+        let mut origin = vec![[0.0f64; 3]; num_comps];
+        let mut vol6 = vec![0.0f64; num_comps];
+        let mut degenerate = vec![false; num_comps];
+        for &[a, b, c] in tris {
+            let cid = vert_comp[a as usize] as usize;
+            if a == b || b == c || c == a {
+                degenerate[cid] = true;
+            }
+            let pa = self.positions[a as usize].map(f64::from);
+            if tri_count[cid] == 0 {
+                origin[cid] = pa;
+            }
+            tri_count[cid] += 1;
+            let o = origin[cid];
+            let pb = self.positions[b as usize].map(f64::from);
+            let pc = self.positions[c as usize].map(f64::from);
+            let ax = pa[0] - o[0];
+            let ay = pa[1] - o[1];
+            let az = pa[2] - o[2];
+            let bx = pb[0] - o[0];
+            let by = pb[1] - o[1];
+            let bz = pb[2] - o[2];
+            let cx = pc[0] - o[0];
+            let cy = pc[1] - o[1];
+            let cz = pc[2] - o[2];
+            vol6[cid] += ax * (by * cz - bz * cy)
+                + ay * (bz * cx - bx * cz)
+                + az * (bx * cy - by * cx);
+        }
+
+        let mut drop_comp = vec![false; num_comps];
+        let mut candidate_edges = 0usize;
+        for cid in 0..num_comps {
+            if tri_count[cid] >= 4
+                && !degenerate[cid]
+                && vol6[cid].is_finite()
+                && vol6[cid] < 0.0
+            {
+                drop_comp[cid] = true;
+                candidate_edges = candidate_edges.saturating_add(tri_count[cid] as usize * 3);
+            }
+        }
+        if candidate_edges == 0 {
+            return 0;
+        }
+
+        // Verify closure and oriented 2-manifoldness only on negative-volume
+        // candidates so the exterior shell is never hashed or sorted.
+        let mut half_edges: Vec<(u64, u8)> = Vec::with_capacity(candidate_edges);
+        for &[a, b, c] in tris {
+            let cid = vert_comp[a as usize] as usize;
+            if !drop_comp[cid] {
+                continue;
+            }
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let (lo, hi, dir) = if u < v { (u, v, 0u8) } else { (v, u, 1u8) };
+                half_edges.push(((u64::from(lo) << 32) | u64::from(hi), dir));
+            }
+        }
+        half_edges.sort_unstable_by_key(|&(key, _)| key);
+        let mut i = 0usize;
+        while i < half_edges.len() {
+            let key = half_edges[i].0;
+            let mut j = i + 1;
+            while j < half_edges.len() && half_edges[j].0 == key {
+                j += 1;
+            }
+            if j - i != 2 || half_edges[i].1 == half_edges[i + 1].1 {
+                let lo = (key >> 32) as usize;
+                drop_comp[vert_comp[lo] as usize] = false;
+            }
+            i = j;
+        }
+
+        let culled = drop_comp.iter().filter(|&&d| d).count();
+        if culled == 0 {
+            return 0;
+        }
+
+        let mut remap = vec![u32::MAX; n];
+        let mut new_n = 0usize;
+        let has_normals = self.normals.len() == n;
+        let has_velocities = self.velocities.len() == n;
+        for v in 0..n {
+            if drop_comp[vert_comp[v] as usize] {
+                continue;
+            }
+            remap[v] = new_n as u32;
+            if new_n != v {
+                self.positions[new_n] = self.positions[v];
+                if has_normals {
+                    self.normals[new_n] = self.normals[v];
+                }
+                if has_velocities {
+                    self.velocities[new_n] = self.velocities[v];
+                }
+            }
+            new_n += 1;
+        }
+        self.positions.truncate(new_n);
+        if has_normals {
+            self.normals.truncate(new_n);
+        }
+        if has_velocities {
+            self.velocities.truncate(new_n);
+        }
+
+        let mut write = 0usize;
+        let total_tris = self.indices.len() / 3;
+        for t in 0..total_tris {
+            let base = t * 3;
+            let a = self.indices[base];
+            if drop_comp[vert_comp[a as usize] as usize] {
+                continue;
+            }
+            let b = self.indices[base + 1];
+            let c = self.indices[base + 2];
+            self.indices[write] = remap[a as usize];
+            self.indices[write + 1] = remap[b as usize];
+            self.indices[write + 2] = remap[c as usize];
+            write += 3;
+        }
+        self.indices.truncate(write);
+        culled
+    }
+
     pub fn simplify_absolute(&mut self, target_error: f32) -> FluidResult<()> {
         if !target_error.is_finite() || target_error < 0.0 {
             return Err(FluidError::InvalidConfig(
@@ -2635,6 +2837,13 @@ impl GpuMesher {
         }
         if self.config.liquid.v6 && !shapes.is_empty() {
             self.keep_pane_side(&mut mesh, support, shapes);
+        }
+        if self.config.meshing.cull_interior_cavities
+            && !mesh.is_empty()
+            && !mesh.vertex_overflow
+            && !mesh.triangle_overflow
+        {
+            mesh.cull_interior_cavities();
         }
         if self.config.meshing.simplify_error_voxels > 0.0
             && !mesh.is_empty()

@@ -93,6 +93,7 @@ fn overlay<T: DeserializeOwned + Serialize>(base: &T, key: &str, v: Value) -> Fl
                     ("foam", "nucleation_rate")
                         | ("whitewater", "air_shear")
                         | ("meshing", "closing_iters")
+                        | ("meshing", "cull_interior_cavities")
                         | ("meshing", "simplify_error_voxels")
                 );
                 if !current.contains_key(&k)
@@ -558,6 +559,11 @@ mod tests {
             LiquidRecipe::resolve(None, json!({"meshing": {"simplify_error_voxels": 0.5}}))
                 .unwrap();
         assert_eq!(simplify.meshing.simplify_error_voxels, 0.5);
+        assert!(!simplify.meshing.cull_interior_cavities);
+        let culled =
+            LiquidRecipe::resolve(None, json!({"meshing": {"cull_interior_cavities": true}}))
+                .unwrap();
+        assert!(culled.meshing.cull_interior_cavities);
         assert!(
             LiquidRecipe::resolve(None, json!({"meshing": {"simplify_error_voxels": -0.1}}))
                 .is_err()

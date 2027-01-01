@@ -3135,15 +3135,21 @@ fn liquid_proxy_emits_ballistic_spheres_as_native_pointcloud_and_restores() {
         snapshot.entity(proxy_entity).unwrap().transform
     );
     let root = snapshot.root_record();
+    assert!(
+        ba_core::scene::ids(&snapshot, root.assets)
+            .filter_map(|id| snapshot.asset(id))
+            .all(|bytes| !(bytes.starts_with(b"BAPCLD02") && bytes.get(8..24) == Some(&entity[..]))),
+        "ballistic drops must use closed smooth BAINST01 instances, not single-sided BAPCLD02"
+    );
     let asset = ba_core::scene::ids(&snapshot, root.assets)
         .filter_map(|id| snapshot.asset(id))
-        .find(|bytes| bytes.starts_with(b"BAPCLD02") && bytes.get(8..24) == Some(&entity[..]))
-        .expect("BAPCLD02 asset for ballistic drops point cloud");
+        .find(|bytes| bytes.starts_with(b"BAINST01") && bytes.get(8..24) == Some(&entity[..]))
+        .expect("BAINST01 asset for ballistic drops instance cloud");
 
     fn take<'a>(rest: &mut &'a [u8], len: usize) -> &'a [u8] {
         let (head, tail) = rest
             .split_at_checked(len)
-            .expect("truncated BAPCLD02 asset");
+            .expect("truncated BAINST01 asset");
         *rest = tail;
         head
     }
@@ -3157,29 +3163,68 @@ fn liquid_proxy_emits_ballistic_spheres_as_native_pointcloud_and_restores() {
     };
 
     let mut rest = asset;
-    assert_eq!(take(&mut rest, 8), b"BAPCLD02");
+    assert_eq!(take(&mut rest, 8), b"BAINST01");
     assert_eq!(take(&mut rest, 16), &entity[..]);
-    let _material = take(&mut rest, 16);
+    let proto_geom_id: [u8; 16] = take(&mut rest, 16).try_into().unwrap();
+    let proto_mesh = snapshot
+        .mesh(proto_geom_id)
+        .expect("shared smooth sphere prototype mesh in BSG1");
+    assert_eq!(
+        proto_mesh.vertices as usize,
+        ba_fluid_gpu::mesher::SMOOTH_BALLISTIC_SPHERE_VERTICES
+    );
+    assert_eq!(
+        proto_mesh.triangles as usize,
+        ba_fluid_gpu::mesher::SMOOTH_BALLISTIC_SPHERE_TRIANGLES
+    );
+    assert_eq!(
+        proto_mesh.flags, 0,
+        "prototype uses smooth per-vertex analytical normals, not corner normals"
+    );
+    let proxy_geom_id = snapshot.entity(proxy_entity).unwrap().geometry;
+    let proxy_bsg_mesh = snapshot.mesh(proxy_geom_id).unwrap();
+    assert_eq!(
+        snapshot.bytes(proto_mesh.slots),
+        snapshot.bytes(proxy_bsg_mesh.slots),
+        "prototype instance binding must share the liquid material slot"
+    );
+    let tri_flags = snapshot.bytes(proto_mesh.tri_flags).unwrap();
+    assert!(tri_flags.iter().all(|&f| f == 1), "all prototype faces smooth");
+    let proto_pos = floats(snapshot.bytes(proto_mesh.positions).unwrap());
+    let proto_nrm = floats(snapshot.bytes(proto_mesh.normals).unwrap());
+    assert_eq!(proto_pos.len(), proto_nrm.len());
+    for (p, n) in proto_pos.iter().zip(&proto_nrm) {
+        assert!((p - n).abs() < 1e-6, "expected exact radial normal: {p} vs {n}");
+    }
+    let render_view = ba_core::cycles_live::render_view(&snapshot).unwrap();
+    assert_eq!(
+        render_view.entity(entity).unwrap().geometry,
+        [0; 16],
+        "render_view must detach carrier geometry to prevent a stray sphere at the origin"
+    );
+    assert!(render_view.mesh(proto_geom_id).is_some());
+
     let flags = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
     let count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
     assert_eq!(count, 2);
-    assert_ne!(flags & 4, 0, "expected BAPCLD02 velocity flag: {flags:#x}");
+    assert_ne!(flags & 4, 0, "expected BAINST01 velocity flag: {flags:#x}");
+    assert_ne!(flags & 8, 0, "expected BAINST01 attrs flag: {flags:#x}");
     let count = count as usize;
-    let points = floats(take(&mut rest, count * 16));
-    let expected_points: Vec<f32> = spheres
+    let transforms = floats(take(&mut rest, count * 48));
+    let expected_transforms: Vec<f32> = spheres
         .iter()
         .flat_map(|sphere| {
-            [
-                sphere.centre[0],
-                sphere.centre[1],
-                sphere.centre[2],
-                sphere.true_radius(),
-            ]
+            let r = sphere.smooth_instance_radius();
+            let [x, y, z] = sphere.centre;
+            [r, 0.0, 0.0, x, 0.0, r, 0.0, y, 0.0, 0.0, r, z]
         })
         .collect();
-    assert_eq!(points, expected_points);
+    assert_eq!(transforms, expected_transforms);
+    if flags & 1 != 0 {
+        let _random_ids = take(&mut rest, count * 4);
+    }
     if flags & 2 != 0 {
-        let _random = take(&mut rest, count * 4);
+        let _colors = take(&mut rest, count * 16);
     }
     let velocities = floats(take(&mut rest, count * 12));
     let expected_velocities: Vec<f32> = spheres
@@ -3198,7 +3243,7 @@ fn liquid_proxy_emits_ballistic_spheres_as_native_pointcloud_and_restores() {
         let values = floats(take(&mut rest, count * components as usize * 4));
         attrs.insert(name, (components, values));
     }
-    assert!(rest.is_empty(), "trailing bytes in BAPCLD02 asset");
+    assert!(rest.is_empty(), "trailing bytes in BAINST01 asset");
     for (name, expected) in [
         ("foam_density", [0.5_f32, 0.75]),
         ("foam_edge", [0.4375_f32, 0.6875]),
@@ -3207,7 +3252,7 @@ fn liquid_proxy_emits_ballistic_spheres_as_native_pointcloud_and_restores() {
     ] {
         let (components, values) = attrs.get(name).unwrap_or_else(|| {
             panic!(
-                "missing BAPCLD02 attribute {name}: {:?}",
+                "missing BAINST01 attribute {name}: {:?}",
                 attrs.keys().collect::<Vec<_>>()
             )
         });
@@ -3223,6 +3268,11 @@ fn liquid_proxy_emits_ballistic_spheres_as_native_pointcloud_and_restores() {
     assert!(
         eng.items(Kind::PointCloud).is_empty(),
         "orphan PointCloud datablock remained after restore"
+    );
+    assert!(
+        eng.find(Kind::Mesh, ba_fluid_gpu::mesher::BALLISTIC_SPHERE_PROTO_MESH)
+            .is_err(),
+        "orphan ballistic sphere prototype mesh remained after restore"
     );
 
     let bound = local.bind(&mut eng, 2).expect("bind liquid proxy frame 2");

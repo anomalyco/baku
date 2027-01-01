@@ -242,6 +242,91 @@ fn coalesce(records: &[DropRecord], walls: &[Barrier<'_>]) -> FluidResult<Vec<Dr
     Ok(drops)
 }
 
+/// Vertex count of the shared smooth subdivision-3 unit icosphere prototype.
+pub const SMOOTH_BALLISTIC_SPHERE_VERTICES: usize = 642;
+/// Triangle count of the shared smooth subdivision-3 unit icosphere prototype.
+pub const SMOOTH_BALLISTIC_SPHERE_TRIANGLES: usize = 1280;
+/// Default `Mesh` datablock name for the shared ballistic droplet prototype.
+pub const BALLISTIC_SPHERE_PROTO_MESH: &str = ".baku_fluid_drop_sphere";
+/// Custom property marking an engine-owned ballistic droplet prototype `Mesh`.
+pub const BALLISTIC_SPHERE_PROTO_PROP: &str = "baku_fluid_drop_proto";
+
+/// Closed, outward-wound, subdivision-3 unit icosphere (642 vertices, 1,920
+/// edges, 1,280 triangles) shared as a single instanced `Mesh` datablock for
+/// ballistic droplets. Every position is also its exact analytical unit normal.
+#[derive(Debug)]
+pub struct SmoothBallisticSphereTemplate {
+    pub positions: Vec<[f32; 3]>,
+    pub edges: Vec<[i32; 2]>,
+    pub indices: Vec<u32>,
+    pub unit_volume: f64,
+}
+
+/// Return the lazily constructed shared smooth unit-sphere prototype.
+pub fn smooth_ballistic_sphere_template() -> &'static SmoothBallisticSphereTemplate {
+    static TEMPLATE: OnceLock<SmoothBallisticSphereTemplate> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let base = sphere();
+        let mut verts: Vec<DVec3> = base
+            .normals
+            .iter()
+            .map(|n| n.as_dvec3().normalize())
+            .collect();
+        let mut tris: Vec<u32> = base.indices.clone();
+        // Subdivide the 42v/80t (level-1) icosphere twice more -> 642v/1,280t (level-3).
+        for _ in 0..2 {
+            let mut midpoints: std::collections::BTreeMap<(u32, u32), u32> =
+                std::collections::BTreeMap::new();
+            let mut next = Vec::with_capacity(tris.len() * 4);
+            let mut midpoint = |u: u32, v: u32, verts: &mut Vec<DVec3>| -> u32 {
+                let key = (u.min(v), u.max(v));
+                if let Some(&idx) = midpoints.get(&key) {
+                    return idx;
+                }
+                let idx = verts.len() as u32;
+                let m = (verts[u as usize] + verts[v as usize]).normalize();
+                verts.push(m);
+                midpoints.insert(key, idx);
+                idx
+            };
+            for &[i, j, k] in tris.as_chunks::<3>().0 {
+                let a = midpoint(i, j, &mut verts);
+                let b = midpoint(j, k, &mut verts);
+                let c = midpoint(k, i, &mut verts);
+                next.extend([i, a, c, j, b, a, k, c, b, a, b, c]);
+            }
+            tris = next;
+        }
+        let positions: Vec<[f32; 3]> = verts
+            .into_iter()
+            .map(|v| v.as_vec3().normalize().to_array())
+            .collect();
+        let mut indices = Vec::with_capacity(tris.len());
+        let mut edge_set = std::collections::BTreeSet::new();
+        let mut unit_volume = 0.0f64;
+        for &[p, q, r] in tris.as_chunks::<3>().0 {
+            let pa = DVec3::from(positions[p as usize].map(f64::from));
+            let pb = DVec3::from(positions[q as usize].map(f64::from));
+            let pc = DVec3::from(positions[r as usize].map(f64::from));
+            let vol = pa.dot(pb.cross(pc)) / 6.0;
+            unit_volume += vol.abs();
+            let tri = if vol > 0.0 { [p, q, r] } else { [p, r, q] };
+            indices.extend(tri);
+            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                edge_set.insert([u.min(v) as i32, u.max(v) as i32]);
+            }
+        }
+        debug_assert_eq!(positions.len(), SMOOTH_BALLISTIC_SPHERE_VERTICES);
+        debug_assert_eq!(indices.len(), SMOOTH_BALLISTIC_SPHERE_TRIANGLES * 3);
+        SmoothBallisticSphereTemplate {
+            positions,
+            edges: edge_set.into_iter().collect(),
+            indices,
+            unit_volume,
+        }
+    })
+}
+
 /// Scale factor converting a 42v/80t subdivided-icosahedron circumradius into
 /// the radius of a mathematically smooth sphere with the exact same volume.
 /// Strictly less than 1.0, so the smooth sphere stays inside the collider
@@ -251,6 +336,17 @@ pub(crate) fn ballistic_sphere_true_radius_scale() -> f32 {
     *SCALE.get_or_init(|| {
         let smooth_unit = (4.0 / 3.0) * std::f64::consts::PI;
         (sphere().unit_volume / smooth_unit).cbrt() as f32
+    })
+}
+
+/// Scale factor converting a 42v/80t subdivided-icosahedron circumradius into
+/// the uniform instance scale of [`smooth_ballistic_sphere_template`] with the
+/// exact same enclosed volume. Strictly less than 1.0, preserving collider
+/// clearance.
+pub(crate) fn ballistic_sphere_smooth_radius_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        (sphere().unit_volume / smooth_ballistic_sphere_template().unit_volume).cbrt() as f32
     })
 }
 

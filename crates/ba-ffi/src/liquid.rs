@@ -188,6 +188,7 @@ pub const BA_LIQUID_WINDOW_ENABLED: u32 = 1 << 4;
 pub const BA_LIQUID_WINDOW_OUTFLOW_ONLY: u32 = 1 << 5;
 pub const BA_LIQUID_NESTED_ENABLED: u32 = 1 << 6;
 pub const BA_LIQUID_HAS_CLOSING_ITERS: u32 = 1 << 7;
+pub const BA_LIQUID_CULL_INTERIOR_CAVITIES: u32 = 1 << 8;
 
 const BA_LIQUID_KNOWN_FLAGS: u32 = BA_LIQUID_HAS_TRANSFORM
     | BA_LIQUID_HAS_BOUNDARIES
@@ -196,7 +197,8 @@ const BA_LIQUID_KNOWN_FLAGS: u32 = BA_LIQUID_HAS_TRANSFORM
     | BA_LIQUID_WINDOW_ENABLED
     | BA_LIQUID_WINDOW_OUTFLOW_ONLY
     | BA_LIQUID_NESTED_ENABLED
-    | BA_LIQUID_HAS_CLOSING_ITERS;
+    | BA_LIQUID_HAS_CLOSING_ITERS
+    | BA_LIQUID_CULL_INTERIOR_CAVITIES;
 
 /// Extended native liquid domain options (92 bytes, 23 packed 4-byte fields).
 /// Mirrors `BaLiquidOptions` in `baku.h`; every field is 4-byte aligned with zero
@@ -415,6 +417,9 @@ fn apply_liquid_options(
     }
     if flags & BA_LIQUID_HAS_CLOSING_ITERS != 0 {
         domain.meshing.closing_iters = Some(opts.reserved);
+    }
+    if flags & BA_LIQUID_CULL_INTERIOR_CAVITIES != 0 {
+        domain.meshing.cull_interior_cavities = true;
     }
     Ok(())
 }
@@ -3831,8 +3836,19 @@ mod tests {
         };
         assert_ne!(digest(&base), digest(&two));
 
+        let culled = BaLiquidOptions {
+            flags: BA_LIQUID_CULL_INTERIOR_CAVITIES,
+            ..Default::default()
+        };
+        assert!(culled.validate().is_ok());
+        let mut culled_domain = DomainConfig::default();
+        assert!(!culled_domain.meshing.cull_interior_cavities);
+        apply_liquid_options(&mut culled_domain, &culled, &[], None, None).unwrap();
+        assert!(culled_domain.meshing.cull_interior_cavities);
+        assert_ne!(digest(&BaLiquidOptions::default()), digest(&culled));
+
         let unknown = BaLiquidOptions {
-            flags: 1 << 8,
+            flags: 1 << 9,
             ..Default::default()
         };
         assert!(unknown.validate().is_err());

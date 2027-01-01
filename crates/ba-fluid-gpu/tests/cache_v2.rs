@@ -1985,6 +1985,7 @@ fn meshing_config_closing_and_simplify_defaults_and_cpu_qem() {
     let default_json = serde_json::to_value(MeshingConfig::default()).unwrap();
     let object = default_json.as_object().unwrap();
     assert!(!object.contains_key("closing_iters"));
+    assert!(!object.contains_key("cull_interior_cavities"));
     assert!(!object.contains_key("simplify_error_voxels"));
     let reparsed: MeshingConfig = serde_json::from_value(default_json).unwrap();
     assert_eq!(reparsed, MeshingConfig::default());
@@ -2065,6 +2066,158 @@ fn meshing_config_closing_and_simplify_defaults_and_cpu_qem() {
 }
 
 // ---------------------------------------------------------------------------
+#[test]
+fn smooth_ballistic_sphere_template_is_closed_manifold_and_volume_preserving() {
+    use ba_fluid_gpu::mesher::{
+        SMOOTH_BALLISTIC_SPHERE_TRIANGLES, SMOOTH_BALLISTIC_SPHERE_VERTICES,
+        smooth_ballistic_sphere_template,
+    };
+    let tpl = smooth_ballistic_sphere_template();
+    assert_eq!(tpl.positions.len(), SMOOTH_BALLISTIC_SPHERE_VERTICES);
+    assert_eq!(tpl.indices.len(), SMOOTH_BALLISTIC_SPHERE_TRIANGLES * 3);
+    assert_eq!(tpl.edges.len(), 1920);
+    // Euler characteristic V - E + F = 2 for a closed genus-0 sphere.
+    assert_eq!(
+        tpl.positions.len() as isize - tpl.edges.len() as isize
+            + SMOOTH_BALLISTIC_SPHERE_TRIANGLES as isize,
+        2
+    );
+    for p in &tpl.positions {
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-6, "non-unit vertex/normal {p:?}");
+    }
+    let mesh = FluidMesh {
+        positions: tpl.positions.clone(),
+        normals: tpl.positions.clone(),
+        velocities: vec![[0.0; 3]; tpl.positions.len()],
+        indices: tpl.indices.clone(),
+        ..FluidMesh::default()
+    };
+    assert_eq!(mesh.open_boundary_stats(), (0, 0));
+    let vol = mesh.signed_volume();
+    assert!(vol > 0.0 && (vol - tpl.unit_volume).abs() < 1e-12);
+    let analytic_unit = (4.0 / 3.0) * std::f64::consts::PI;
+    assert!(tpl.unit_volume < analytic_unit && tpl.unit_volume > 0.99 * analytic_unit);
+
+    let s = BallisticSphere {
+        centre: [1.25, -0.5, 0.75],
+        radius: 0.0065,
+        velocity: [1.0, -2.0, 3.0],
+    };
+    let r_true = s.true_radius();
+    let r_inst = s.smooth_instance_radius();
+    assert!(r_true < r_inst && r_inst < s.radius, "{r_true} < {r_inst} < {}", s.radius);
+    let mut expanded = FluidMesh::default();
+    ba_fluid_gpu::mesher::append_ballistic_spheres(&mut expanded, &[s], &DomainTransform::identity())
+        .unwrap();
+    let vol_42 = expanded.signed_volume();
+    let vol_inst = tpl.unit_volume * f64::from(r_inst).powi(3);
+    assert!(
+        ((vol_inst - vol_42) / vol_42).abs() < 1e-5,
+        "volume mismatch: inst={vol_inst} vs 42v={vol_42}"
+    );
+}
+
+#[test]
+fn cull_interior_cavities_drops_only_closed_negative_shells_bit_exact() {
+    let push_tet = |mesh: &mut FluidMesh, origin: [f32; 3], scale: f32, inward: bool, tag: f32| {
+        let base = mesh.positions.len() as u32;
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        for (k, p) in pts.into_iter().enumerate() {
+            mesh.positions.push([
+                origin[0] + p[0] * scale,
+                origin[1] + p[1] * scale,
+                origin[2] + p[2] * scale,
+            ]);
+            // Distinct non-unit-aligned bit patterns to verify normals/velocities are untouched.
+            mesh.normals.push([tag + k as f32 * 0.125, -0.375, 0.8125]);
+            mesh.velocities.push([tag * 2.0, k as f32 * -0.5, 1.333_333_4]);
+        }
+        // Outward-wound unit tetrahedron faces (positive signed volume = 1/6).
+        let faces = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        for [a, b, c] in faces {
+            if inward {
+                mesh.indices.extend([base + a, base + c, base + b]);
+            } else {
+                mesh.indices.extend([base + a, base + b, base + c]);
+            }
+        }
+    };
+
+    let mut mesh = FluidMesh::default();
+    // 0: exterior shell (keep)
+    push_tet(&mut mesh, [-2.0, -2.0, -2.0], 10.0, false, 1.0);
+    // 1: closed inward cavity inside shell (cull)
+    push_tet(&mut mesh, [0.5, 0.5, 0.5], 0.25, true, 2.0);
+    // 2: tiny outward tendril/droplet (keep)
+    push_tet(&mut mesh, [12.0, 0.0, 0.0], 0.01, false, 3.0);
+    // 3: tiny closed inward cavity far from origin (cull; tests origin-shifted volume)
+    push_tet(&mut mesh, [10_000.0, -5_000.0, 2_500.0], 0.005, true, 4.0);
+    // 4: open 4-triangle shell with negative signed volume (keep: has boundary edges)
+    let open_base = mesh.positions.len() as u32;
+    for (k, p) in [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mesh.positions.push([50.0 + p[0], p[1], p[2]]);
+        mesh.normals.push([5.0, k as f32, -0.25]);
+        mesh.velocities.push([-5.0, 0.25, k as f32]);
+    }
+    for [a, b, c] in [[0, 1, 2], [0, 3, 1], [1, 3, 2], [1, 4, 2]] {
+        mesh.indices.extend([open_base + a, open_base + b, open_base + c]);
+    }
+    // 5: non-manifold inward tet with a duplicate face (keep: edge count != 2)
+    let nm_base = mesh.positions.len() as u32;
+    push_tet(&mut mesh, [-50.0, 0.0, 0.0], 1.0, true, 6.0);
+    mesh.indices.extend([nm_base, nm_base + 1, nm_base + 2]);
+
+    // Build expected surviving mesh directly (components 0, 2, 4, 5) with exact bits.
+    let mut expected = FluidMesh::default();
+    push_tet(&mut expected, [-2.0, -2.0, -2.0], 10.0, false, 1.0);
+    push_tet(&mut expected, [12.0, 0.0, 0.0], 0.01, false, 3.0);
+    let eo = expected.positions.len() as u32;
+    for (k, p) in [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        expected.positions.push([50.0 + p[0], p[1], p[2]]);
+        expected.normals.push([5.0, k as f32, -0.25]);
+        expected.velocities.push([-5.0, 0.25, k as f32]);
+    }
+    for [a, b, c] in [[0, 1, 2], [0, 3, 1], [1, 3, 2], [1, 4, 2]] {
+        expected.indices.extend([eo + a, eo + b, eo + c]);
+    }
+    let enm = expected.positions.len() as u32;
+    push_tet(&mut expected, [-50.0, 0.0, 0.0], 1.0, true, 6.0);
+    expected.indices.extend([enm, enm + 1, enm + 2]);
+
+    assert_eq!(mesh.cull_interior_cavities(), 2);
+    let bits = |v: &[[f32; 3]]| -> Vec<[u32; 3]> { v.iter().map(|a| a.map(f32::to_bits)).collect() };
+    assert_eq!(bits(&mesh.positions), bits(&expected.positions));
+    assert_eq!(bits(&mesh.normals), bits(&expected.normals));
+    assert_eq!(bits(&mesh.velocities), bits(&expected.velocities));
+    assert_eq!(mesh.indices, expected.indices);
+    // Idempotent.
+    assert_eq!(mesh.cull_interior_cavities(), 0);
+}
+
 // 10. GPU capture / spray tessellation skip / decoupled closing and QEM
 // ---------------------------------------------------------------------------
 

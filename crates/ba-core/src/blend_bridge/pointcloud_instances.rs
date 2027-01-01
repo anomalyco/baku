@@ -1049,12 +1049,35 @@ fn fill_bainst_transforms(
     }
 }
 
+fn collect_cycles_attr_aliases(
+    scene: &Scene,
+    materials: impl IntoIterator<Item = Id>,
+) -> Vec<String> {
+    let mut wanted = std::collections::BTreeSet::new();
+    for material in materials {
+        let Some(graph) = scene.materials.get(&material) else {
+            continue;
+        };
+        for node in graph.nodes.values() {
+            if node.ty == "attribute"
+                && let Some(ba_scene_graph::shader::Value::Str(label)) =
+                    node.params.get("attribute")
+                && label.starts_with(".cycles.attr.")
+            {
+                wanted.insert(label.clone());
+            }
+        }
+    }
+    wanted.into_iter().collect()
+}
+
 /// Stage `BAINST01` and `BAPCLD02` assets for every point cloud object.
 pub(crate) fn stage(
     blend: &Blend<'_>,
     namespace: Id,
     scene: &mut Scene,
     objects: &[Object],
+    reused_slots: &HashMap<Id, &[Id]>,
 ) -> Result<()> {
     for object in objects {
         if object.ty != ObjectType::PointCloud {
@@ -1160,7 +1183,50 @@ pub(crate) fn stage(
                 Some(PointAttrValues::Float3(values)) => Some(values.as_slice()),
                 _ => None,
             };
-            let extras = extra_attrs(&data.attrs, &["position", "color", "velocity", "random_id"]);
+            let mut extras =
+                extra_attrs(&data.attrs, &["position", "color", "velocity", "random_id"]);
+            // Mirror `.cycles.attr.<name>` aliases when an instance cloud shares
+            // a material with an attributed Mesh (e.g. liquid surface + smooth
+            // instanced ballistic droplets). `ba-cycles-worker` attaches every
+            // extra attribute as `ba:<name>` on each Cycles `Object`, so Cycles
+            // resolves `ba:.cycles.attr.<name>` via `ATTR_ELEMENT_OBJECT`.
+            let alias_names = if let Some(slots) = scene
+                .meshes
+                .get(&geometry)
+                .map(|mesh| mesh.slots.as_slice())
+                .or_else(|| reused_slots.get(&geometry).copied())
+            {
+                collect_cycles_attr_aliases(scene, slots.iter().copied())
+            } else {
+                collect_cycles_attr_aliases(
+                    scene,
+                    object
+                        .material_slots
+                        .iter()
+                        .map(|slot| key(namespace, b"MA", slot.material)),
+                )
+            };
+            if !alias_names.is_empty() {
+                let base_len = extras.len();
+                for alias in &alias_names {
+                    let Some(raw) = alias.strip_prefix(".cycles.attr.") else {
+                        continue;
+                    };
+                    if let Some(&(_, comps, vals)) =
+                        extras[..base_len].iter().find(|&&(name, _, _)| name == raw)
+                    {
+                        extras.push((alias.as_str(), comps, vals));
+                    } else if raw == "velocity"
+                        && let Some(vels) = velocities
+                    {
+                        extras.push((alias.as_str(), 3, vels.as_flattened()));
+                    } else if raw == "color"
+                        && let Some(cols) = colors
+                    {
+                        extras.push((alias.as_str(), 4, cols.as_flattened()));
+                    }
+                }
+            }
             if let Some(bytes) = encode_bainst01(
                 entity,
                 geometry,
@@ -1209,23 +1275,7 @@ pub(crate) fn stage(
             // Attribute node labels to `.cycles.attr.<name>`. Mirror those
             // aliases on the BAPCLD02 payload so Cycles reads the same
             // per-point attributes on both the Mesh and the PointCloud.
-            let alias_names: Vec<String> = scene
-                .materials
-                .get(&material)
-                .map(|graph| {
-                    let mut wanted = std::collections::BTreeSet::new();
-                    for node in graph.nodes.values() {
-                        if node.ty == "attribute"
-                            && let Some(ba_scene_graph::shader::Value::Str(label)) =
-                                node.params.get("attribute")
-                            && label.starts_with(".cycles.attr.")
-                        {
-                            wanted.insert(label.clone());
-                        }
-                    }
-                    wanted.into_iter().collect()
-                })
-                .unwrap_or_default();
+            let alias_names = collect_cycles_attr_aliases(scene, [material]);
             if !alias_names.is_empty() {
                 let base_len = extras.len();
                 for alias in &alias_names {

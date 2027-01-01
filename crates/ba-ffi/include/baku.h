@@ -1183,6 +1183,7 @@ typedef struct {
 #define BA_LIQUID_WINDOW_OUTFLOW_ONLY (1u << 5)
 #define BA_LIQUID_NESTED_ENABLED (1u << 6)
 #define BA_LIQUID_HAS_CLOSING_ITERS (1u << 7)
+#define BA_LIQUID_CULL_INTERIOR_CAVITIES (1u << 8)
 
 typedef struct {
   uint32_t abi_size;

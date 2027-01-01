@@ -16,7 +16,11 @@ use ba_core::dom::{
 use ba_fluid_gpu::FluidError;
 use glam::Vec3;
 use ba_fluid_gpu::gpu_context::GpuContext;
-use ba_fluid_gpu::mesher::{BallisticSphere, FluidMesh};
+use ba_core::dom::mesh::MeshGeometry;
+use ba_fluid_gpu::mesher::{
+    BALLISTIC_SPHERE_PROTO_MESH, BALLISTIC_SPHERE_PROTO_PROP, BallisticSphere, FluidMesh,
+    smooth_ballistic_sphere_template,
+};
 #[cfg(test)]
 use ba_fluid_gpu::precipitation::Streak;
 use ba_fluid_gpu::precipitation::{DropletMesher, RainConfig, RainFrame, RainSequence, streak_surface};
@@ -525,6 +529,117 @@ pub(crate) fn ballistic_object_name(object: &str) -> String {
     format!("{}{tail}", &object[..cut])
 }
 
+/// Ensure the single shared, closed, smooth-shaded subdivision-3 unit icosphere
+/// `Mesh` datablock (642v/1,280t, exact analytical radial `custom_normal`, no
+/// scene `Object`) exists and return its datablock name.
+pub(crate) fn ensure_ballistic_sphere_proto(
+    engine: &mut NativeEngine,
+) -> ba_core::dom::Result<String> {
+    for suffix in 0u32.. {
+        let candidate = if suffix == 0 {
+            BALLISTIC_SPHERE_PROTO_MESH.to_owned()
+        } else {
+            format!("{BALLISTIC_SPHERE_PROTO_MESH}.{suffix:03}")
+        };
+        // Avoid colliding with any scene Object of the same name so
+        // `prepare_instance_cloud` always resolves the standalone `ME` block.
+        if engine.find(Kind::Object, &candidate).is_ok() {
+            continue;
+        }
+        if let Ok(existing) = engine.find(Kind::Mesh, &candidate) {
+            let owned = engine
+                .idprop_get(existing, BALLISTIC_SPHERE_PROTO_PROP)
+                .ok()
+                .and_then(|v| v.as_i64())
+                == Some(1);
+            let local = engine
+                .value(existing)
+                .is_ok_and(|v| v.ptr("id.lib") == 0);
+            if owned && local {
+                return Ok(candidate);
+            }
+            continue;
+        }
+        let tpl = smooth_ballistic_sphere_template();
+        let face_count = tpl.indices.len() / 3;
+        let geom = MeshGeometry {
+            positions: tpl.positions.clone(),
+            edges: tpl.edges.clone(),
+            face_offsets: (0..=face_count).map(|i| (i * 3) as i32).collect(),
+            corner_verts: tpl.indices.iter().map(|&i| i as i32).collect(),
+            uvs: Vec::new(),
+            material_indices: vec![0; face_count],
+            sharp_face: vec![false; face_count],
+            sharp_edge: vec![false; tpl.edges.len()],
+        };
+        let mesh = engine.create(Kind::Mesh, &candidate)?;
+        let init = (|| -> ba_core::dom::Result<String> {
+            engine.mesh_replace(mesh, &geom)?;
+            engine.mesh_attribute_set(
+                mesh,
+                "custom_normal",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::FloatVector,
+                MeshAttributeValues::Floats(tpl.positions.as_flattened()),
+            )?;
+            engine.set_json(mesh, "use_fake_user", json!(true))?;
+            engine.idprop_set(mesh, BALLISTIC_SPHERE_PROTO_PROP, json!(1))?;
+            Ok(engine.value(mesh)?.id_name().to_owned())
+        })();
+        return match init {
+            Ok(name) => Ok(name),
+            Err(failure) => {
+                let _ = engine.remove(mesh);
+                Err(failure)
+            }
+        };
+    }
+    Err(ShimError::invalid(
+        "could not allocate a unique ballistic sphere prototype mesh name",
+    ))
+}
+
+/// Remove any engine-owned ballistic sphere prototype `Mesh` datablock that is
+/// no longer referenced by any `PointCloud` instance cloud or `Object`.
+pub(crate) fn cleanup_unused_ballistic_sphere_protos(engine: &mut NativeEngine) {
+    let mut referenced = BTreeSet::new();
+    for pc in engine.items(Kind::PointCloud) {
+        if let Ok(bytes) = engine.idprop_get_bytes(pc, NativeEngine::INSTANCE_MESH_PROP) {
+            let raw = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
+            if let Ok(name) = std::str::from_utf8(raw)
+                && !name.is_empty()
+            {
+                referenced.insert(name.to_owned());
+            }
+        }
+    }
+    let objects = engine.items(Kind::Object);
+    for mesh in engine.items(Kind::Mesh) {
+        let owned = engine
+            .idprop_get(mesh, BALLISTIC_SPHERE_PROTO_PROP)
+            .ok()
+            .and_then(|v| v.as_i64())
+            == Some(1);
+        if !owned {
+            continue;
+        }
+        let Ok(value) = engine.value(mesh) else {
+            continue;
+        };
+        if value.ptr("id.lib") != 0 || referenced.contains(value.id_name()) {
+            continue;
+        }
+        if objects
+            .iter()
+            .any(|&ob| engine.value(ob).is_ok_and(|v| v.ptr("data") == mesh.old()))
+        {
+            continue;
+        }
+        let _ = engine.set_json(mesh, "use_fake_user", json!(false));
+        let _ = engine.remove(mesh);
+    }
+}
+
 pub(crate) fn upload_ballistic_pointcloud_data(
     engine: &mut NativeEngine,
     target: Handle,
@@ -539,9 +654,22 @@ pub(crate) fn upload_ballistic_pointcloud_data(
             "ballistic sphere count exceeds Blender point cloud limit",
         ));
     }
+    if n == 0 {
+        engine.pointcloud_upload(target, &[], &[], &[], None)?;
+        cleanup_unused_ballistic_sphere_protos(engine);
+        return Ok(());
+    }
     let positions: Vec<[f32; 3]> = spheres.iter().map(|s| s.centre).collect();
     let velocities: Vec<[f32; 3]> = spheres.iter().map(|s| s.velocity).collect();
     let radii: Vec<f32> = spheres.iter().map(BallisticSphere::true_radius).collect();
+    let transforms: Vec<[f32; 12]> = spheres
+        .iter()
+        .map(|s| {
+            let r = s.smooth_instance_radius();
+            let [x, y, z] = s.centre;
+            [r, 0.0, 0.0, x, 0.0, r, 0.0, y, 0.0, 0.0, r, z]
+        })
+        .collect();
     let zeros = vec![0.0f32; n];
     let mut columns: BTreeMap<&str, &[f32]> = BTreeMap::new();
     for (name, values) in scalars {
@@ -593,8 +721,23 @@ pub(crate) fn upload_ballistic_pointcloud_data(
             }
         }
     }
-    engine.pointcloud_upload(target, &positions, &velocities, &scalar_refs, None)?;
+    let proto_mesh = ensure_ballistic_sphere_proto(engine)?;
+    engine.instance_cloud_upload(target, &proto_mesh, Some(&proto_mesh), &transforms)?;
     if !positions.is_empty() {
+        engine.pointcloud_set_attribute(
+            target,
+            "velocity",
+            MeshAttributeType::FloatVector,
+            MeshAttributeValues::Floats(velocities.as_flattened()),
+        )?;
+        for &(name, values) in &scalar_refs {
+            engine.pointcloud_set_attribute(
+                target,
+                name,
+                MeshAttributeType::Float,
+                MeshAttributeValues::Floats(values),
+            )?;
+        }
         for name in ["flow_a", "flow_b"] {
             engine.pointcloud_set_attribute(
                 target,
@@ -716,6 +859,7 @@ pub(crate) fn remove_owned_ballistic_pointcloud(
                 engine.remove(cloud)?;
             }
         }
+        cleanup_unused_ballistic_sphere_protos(engine);
     }
     Ok(())
 }
@@ -996,6 +1140,9 @@ fn remove_mesh(engine: &mut NativeEngine, object: Handle) -> Result<(), String> 
                 eprintln!("Fluid playback: keeping referenced data: {failure}");
             }
         }
+    }
+    if pointcloud != 0 {
+        cleanup_unused_ballistic_sphere_protos(engine);
     }
     Ok(())
 }
@@ -3367,6 +3514,49 @@ mod tests {
         assert_eq!(age, expected(0.3));
         assert_eq!(float("foam"), density);
         assert_eq!(float("edge_foam"), edge);
+        assert!(engine.is_instance_cloud(handle));
+        let proto_bytes = engine
+            .idprop_get_bytes(data, NativeEngine::INSTANCE_MESH_PROP)
+            .unwrap();
+        let proto_name = std::str::from_utf8(
+            proto_bytes.split(|&b| b == 0).next().unwrap_or(&proto_bytes),
+        )
+        .unwrap();
+        assert_eq!(proto_name, BALLISTIC_SPHERE_PROTO_MESH);
+        assert!(
+            engine.find(Kind::Object, proto_name).is_err(),
+            "prototype mesh must not create a scene Object"
+        );
+        let proto = engine.find(Kind::Mesh, proto_name).unwrap();
+        assert_eq!(
+            engine.get_json(proto, "use_fake_user").unwrap(),
+            json!(true)
+        );
+        let geom = engine.mesh_geometry(proto).unwrap();
+        assert_eq!(
+            geom.positions.len(),
+            ba_fluid_gpu::mesher::SMOOTH_BALLISTIC_SPHERE_VERTICES
+        );
+        assert_eq!(
+            geom.corner_verts.len(),
+            ba_fluid_gpu::mesher::SMOOTH_BALLISTIC_SPHERE_TRIANGLES * 3
+        );
+        assert!(geom.sharp_face.iter().all(|&sharp| !sharp));
+        let expected_x: Vec<[f32; 3]> = spheres
+            .iter()
+            .map(|s| [s.smooth_instance_radius(), 0.0, 0.0])
+            .collect();
+        let expected_y: Vec<[f32; 3]> = spheres
+            .iter()
+            .map(|s| [0.0, s.smooth_instance_radius(), 0.0])
+            .collect();
+        let expected_z: Vec<[f32; 3]> = spheres
+            .iter()
+            .map(|s| [0.0, 0.0, s.smooth_instance_radius()])
+            .collect();
+        assert_eq!(float3(".baku_inst_x"), expected_x);
+        assert_eq!(float3(".baku_inst_y"), expected_y);
+        assert_eq!(float3(".baku_inst_z"), expected_z);
     }
 
     #[test]
@@ -3416,6 +3606,13 @@ mod tests {
         assert!(result.get("drops_object").is_none());
         assert!(session.engine.find(Kind::Object, "Seek.drops").is_err());
         assert_eq!(count(&session.engine, Kind::PointCloud), 0);
+        assert!(
+            session
+                .engine
+                .find(Kind::Mesh, BALLISTIC_SPHERE_PROTO_MESH)
+                .is_err(),
+            "unused ballistic sphere prototype mesh must be removed"
+        );
 
         let imported = session
             .run(
@@ -3492,6 +3689,11 @@ mod tests {
                 .is_err()
         );
         assert_ballistic_cloud(&session.engine, "Take.drops.0001", &spheres);
+        // Standalone prototype mesh survives a .blend save/reload and orphan purge.
+        let saved = session.engine.exact_save();
+        let mut reloaded = NativeEngine::from_bytes(saved).unwrap();
+        let _ = reloaded.orphans_purge(true, false, true).unwrap();
+        assert_ballistic_cloud(&reloaded, "Take.drops.0001", &spheres);
     }
 
     #[test]

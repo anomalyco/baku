@@ -1144,6 +1144,12 @@ pub struct MeshingConfig {
     /// even when `sdf_smoothing_iters == 0`, or `Some(0)` to disable it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closing_iters: Option<u32>,
+    /// Remove closed, oriented, edge-manifold connected components with
+    /// negative signed volume (interior air cavities) after surface finishing,
+    /// leaving exterior vertices, normals, ripples, and tendrils bit-for-bit
+    /// untouched (default `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cull_interior_cavities: bool,
     /// Post-extraction Taubin volume-preserving mesh smoothing iterations (default 2).
     pub taubin_iters: u32,
     /// Optional error-bounded QEM mesh simplification threshold in surface
@@ -1169,6 +1175,7 @@ impl Default for MeshingConfig {
             iso_level: 0.48,
             sdf_smoothing_iters: 3,
             closing_iters: None,
+            cull_interior_cavities: false,
             taubin_iters: 2,
             simplify_error_voxels: 0.0,
             max_vertices: 3_000_000,

@@ -211,6 +211,7 @@ pub const BA_LIQUID_FLAG_WINDOW_ENABLED: u32 = 16u32
 pub const BA_LIQUID_FLAG_WINDOW_OUTFLOW_ONLY: u32 = 32u32
 pub const BA_LIQUID_FLAG_NESTED_ENABLED: u32 = 64u32
 pub const BA_LIQUID_FLAG_HAS_CLOSING_ITERS: u32 = 128u32
+pub const BA_LIQUID_FLAG_CULL_INTERIOR_CAVITIES: u32 = 256u32
 
 /// Moving simulation window keyframe mirroring BaWindowKey (16 bytes).
 @derive(Copy) @repr(C)
@@ -301,6 +302,7 @@ pub struct Fluid {
     pub window: Option<FluidWindow> = .None
     pub nested: Option<FluidNested> = .None
     pub closing_iters: Option<u32> = .None
+    pub cull_interior_cavities: bool = false
 }
 @repr(C) pub struct BaJet {
     pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
@@ -421,6 +423,9 @@ priv fn liquid_flags(j: Fluid) -> u32 {
     if j.closing_iters.is_some() {
         flags = flags | BA_LIQUID_FLAG_HAS_CLOSING_ITERS
     }
+    if j.cull_interior_cavities {
+        flags = flags | BA_LIQUID_FLAG_CULL_INTERIOR_CAVITIES
+    }
     flags
 }
 priv fn pack_liquid_options(j: Fluid) -> BaLiquidOptions {
@@ -503,7 +508,7 @@ pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
     let use_ex = j.domain_origin[0] != 0.0 || j.domain_origin[1] != 0.0 || j.domain_origin[2] != 0.0
         || j.rotation.is_some() || j.rotation_quat.is_some() || j.boundaries.is_some()
         || j.sparse.is_some() || j.window.is_some() || j.nested.is_some()
-        || j.closing_iters.is_some()
+        || j.closing_iters.is_some() || j.cull_interior_cavities
     provide { std.mem.Arena } {
         let preset = cstr(j.look.preset)?
         let mat = material_id(s, j.material)?
