@@ -1571,6 +1571,20 @@ priv fn worker_drain_link_drops(mut link: WorkerLink, mut w: WorkerState) -> () 
     }
 }
 
+priv fn worker_drop_pending_swarm(mut w: WorkerState, run: Id16) -> () {
+    if w.pending.len() == 0u64 { return }
+    let kept = Vec.new<WorkerMsg>()
+    let i: u64 = 0u64
+    while i < w.pending.len() {
+        let pm = w.pending[i].clone()
+        if !((pm.tag == 30u8 || pm.tag == 32u8) && pm.run == run) {
+            kept.push(move pm)
+        }
+        i = i + 1u64
+    }
+    w.pending = kept
+}
+
 pub fn worker_pump_control(mut link: WorkerLink, mut w: WorkerState, mut ss: WorkerSession, timeout_ms: i64) -> () needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs } fails { FarmError } {
     let m_opt = worker_link_recv(mut link, timeout_ms)?
     match m_opt {
@@ -1580,10 +1594,12 @@ pub fn worker_pump_control(mut link: WorkerLink, mut w: WorkerState, mut ss: Wor
             } else if m.tag == 7u8 || m.tag == 19u8 || m.tag == 18u8 || m.tag == 14u8 {
                 ()
             } else if m.tag == 30u8 {
+                worker_drop_pending_swarm(mut w, m.run)
                 worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
             } else if m.tag == 53u8 {
                 let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
             } else if m.tag == 32u8 {
+                worker_drop_pending_swarm(mut w, m.run)
                 worker_swarm_apply_revoke(mut ss, m.run)
             } else {
                 w.pending.push(m)
@@ -2057,7 +2073,10 @@ priv fn worker_swarm_replace(mut ss: WorkerSession, move hub: SwarmHub) needs { 
     let taken = ss.swarm
     ss.swarm = .None
     match move taken {
-        .Some(prev) => { swarm_hub_close(mut prev) },
+        .Some(prev) => {
+            swarm_hub_inherit_revocations(mut hub, prev)
+            swarm_hub_close(mut prev)
+        },
         .None => (),
     }
     ss.swarm = .Some(hub)
@@ -2697,6 +2716,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     let _ = ping_sent
     let confirmed = false
     let confirm_deadline = worker_now_ms() + 10000u64
+    let init_grants = Vec.new<WorkerGrant>()
     while !confirmed {
         if worker_now_ms() >= confirm_deadline {
             let denied = worker_connect_denied(conn, pairing, "capabilities refused".clone())
@@ -2767,6 +2787,19 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             confirmed = true
             continue
         }
+        if m.tag == 30u8 || m.tag == 32u8 {
+            let kept = Vec.new<WorkerGrant>()
+            let old = std.mem.replace(mut init_grants, Vec.new<WorkerGrant>())
+            for g in move old {
+                if g.run != m.run { kept.push(g) }
+            }
+            if m.tag == 30u8 {
+                kept.push(WorkerGrant { run: m.run, grant: m.bytes.clone() })
+            }
+            init_grants = kept
+            confirmed = true
+            continue
+        }
         w.pending.push(m)
         confirmed = true
     }
@@ -2818,7 +2851,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         metered: link.metered,
         alpn: alpn,
         local_id: local,
-        grants: Vec.new<WorkerGrant>(),
+        grants: init_grants,
         staged_exts: Vec.new<WorkerStagedExt>(),
         staged_run: .None,
         staged_chunks: Vec.new<ManChunk>(),
@@ -3881,23 +3914,43 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
         worker_drain_link_drops(mut link, mut w)
         if worker_take_drop(mut link, mut w, attempt, ordinal) { return 3 }
         if worker_conn_closed(link.conn) { return 1 }
-        worker_accept_poll(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
-        let pre = worker_now_ms()
-        if pre >= deadline { fail farm_err(.Timeout, "upload feedback deadline exceeded") }
-        if pre >= link.last_ping_ms + HEARTBEAT_MS {
-            let active = Vec.new<Id16>()
-            let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
-            if !sent { return 1 }
-            link.last_ping_ms = pre
-        }
-        let left = deadline - pre
-        let wait: i64 = if left > 250u64 { 250i64 } else { left.to_i64() }
-        let r = try { worker_link_recv(mut link, wait)? } catch {
+        let pre_rx = swarm_home_rx_total(link.conn)
+        let r = try { worker_link_recv(mut link, 0i64)? } catch {
             FarmError { kind, message, where_at, fix } => {
                 if worker_conn_closed(link.conn) || kind == .Closed || kind == .Timeout || kind == .Io || kind == .Cancelled || kind == .Unavailable {
                     return 1
                 }
                 fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+        }
+        if r is .None {
+            let pre0 = worker_now_ms()
+            if pre0 >= deadline { fail farm_err(.Timeout, "upload feedback deadline exceeded") }
+            worker_accept_poll_inner(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone(), pre_rx, true)
+            if worker_conn_closed(link.conn) { return 1 }
+            let pre = worker_now_ms()
+            if pre >= link.last_ping_ms + HEARTBEAT_MS {
+                let active = Vec.new<Id16>()
+                let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
+                if !sent { return 1 }
+                link.last_ping_ms = pre
+            }
+            let wait: i64 = if pre >= deadline {
+                0i64
+            } else {
+                let left = deadline - pre
+                if left > 250u64 { 250i64 } else { left.to_i64() }
+            }
+            r = try { worker_link_recv(mut link, wait)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    if worker_conn_closed(link.conn) || kind == .Closed || kind == .Timeout || kind == .Io || kind == .Cancelled || kind == .Unavailable {
+                        return 1
+                    }
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            if r is .None && worker_now_ms() >= deadline {
+                fail farm_err(.Timeout, "upload feedback deadline exceeded")
             }
         }
         let now = worker_now_ms()
@@ -4333,7 +4386,7 @@ priv fn worker_accept_watch(conn: u64, peer: Hash32, stop: view std.sync.Shared<
 
 pub fn worker_accept_poll(mut link: WorkerLink, ep: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {
     let entry_home_rx = swarm_home_rx_total(link.conn)
-    worker_accept_poll_inner(mut link, ep, cache, cloud_home, local_id, home_id, mut ss, stop, root, entry_home_rx, false)
+    worker_accept_poll_inner(mut link, ep, cache, cloud_home, local_id, home_id, mut ss, stop, root, entry_home_rx, true)
 }
 
 priv fn worker_accept_poll_inner(mut link: WorkerLink, ep: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str, entry_home_rx: u64, preempt_mid_stream: bool) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } {
@@ -4415,7 +4468,7 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
     if stop_is_set(stop) {
         return 1u8
     }
-    worker_accept_poll(mut link, ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, runtime_root.clone())
+    let pre_rx = swarm_home_rx_total(link.conn)
     let recv_ok = true
     let msg_opt = try {
         worker_link_recv(mut link, 0i64)?
@@ -4424,6 +4477,17 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
             recv_ok = false
             Option<WorkerMsg>.None
         },
+    }
+    if recv_ok && msg_opt is .None {
+        worker_accept_poll_inner(mut link, ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, runtime_root.clone(), pre_rx, true)
+        msg_opt = try {
+            worker_link_recv(mut link, 0i64)?
+        } catch {
+            FarmError { .. } => {
+                recv_ok = false
+                Option<WorkerMsg>.None
+            },
+        }
     }
     if !recv_ok {
         return 2u8
@@ -5593,14 +5657,24 @@ pub fn worker_remote_run_inner(mut link: WorkerLink, mut w: WorkerState, cache: 
     let cancelled_by_home = false
     while done_opt is .None && err_opt is .None && !cancelled_by_home {
         if stop_is_set(stop) { break }
-        worker_accept_poll(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, pool.cfg.runtime_root.clone())
+        let pre_rx = swarm_home_rx_total(link.conn)
         let ctl_opt = worker_link_recv(mut link, 0i64)?
+        if ctl_opt is .None {
+            worker_accept_poll_inner(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, pool.cfg.runtime_root.clone(), pre_rx, true)
+            ctl_opt = worker_link_recv(mut link, 0i64)?
+        }
         match ctl_opt {
             .Some(m) => {
                 if m.tag == 6u8 {
                     worker_link_reply_ping(mut link, m)?
                 } else if m.tag == 7u8 || m.tag == 19u8 || m.tag == 18u8 || m.tag == 14u8 {
                     ()
+                } else if m.tag == 30u8 {
+                    worker_drop_pending_swarm(mut w, m.run)
+                    worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
+                } else if m.tag == 32u8 {
+                    worker_drop_pending_swarm(mut w, m.run)
+                    worker_swarm_apply_revoke(mut ss, m.run)
                 } else if m.tag == 53u8 {
                     let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
                 } else if m.tag == 25u8 && m.run == run {
@@ -5793,7 +5867,6 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
         }
         worker_apply_conn_telemetry(mut w, s.conn)
         worker_publish_status(mut w, cache, root.clone(), false)
-        worker_accept_poll(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut mut2, stop, root.clone())
         let busy = try { launch_pool_busy(pool)? } catch { _ => false }
         if busy && warmed {
             let _ = try { launch_pool_retire(mut pool)? } catch { _ => () }
@@ -5856,12 +5929,17 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
         if w.pending.len() > 0u64 {
             worker_pump_control(mut link, mut w, mut mut2, 0i64)?
         }
+        let pre_rx = swarm_home_rx_total(link.conn)
         let maybe: Option<WorkerMsg> = .None
         if w.pending.len() > 0u64 {
             let pm = w.pending[0u64].clone()
             let _ = w.pending.remove(0u64) ?? WorkerMsg.empty()
             maybe = .Some(pm)
         } else {
+            maybe = worker_link_recv(mut link, 0i64)?
+        }
+        if maybe is .None {
+            worker_accept_poll_inner(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut mut2, stop, root.clone(), pre_rx, true)
             maybe = worker_link_recv(mut link, 250i64)?
         }
         let now = worker_now_ms()

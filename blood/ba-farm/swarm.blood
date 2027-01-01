@@ -406,6 +406,58 @@ priv fn swarm_clear_run_revoked(mut s: SwarmHub, run: Id16) {
     s.extra.revoked_runs = kept
 }
 
+priv fn swarm_record_revoked_sig(mut s: SwarmHub, sig: [u8; 64]) -> () {
+    if !swarm_sig_revoked(s, sig) {
+        if s.extra.revoked_sigs.len() >= 512u64 {
+            s.extra.revoked_sigs.drop_front(1u64)
+        }
+        s.extra.revoked_sigs.push(sig)
+    }
+}
+
+pub fn swarm_hub_inherit_revocations(mut dst: SwarmHub, prev: SwarmHub) -> () {
+    for sig in prev.extra.revoked_sigs {
+        swarm_record_revoked_sig(mut dst, sig)
+    }
+    for r in prev.extra.revoked_runs {
+        if !id16_eq(r, dst.active.run) && !swarm_run_revoked(dst, r) {
+            if dst.extra.revoked_runs.len() >= 256u64 {
+                dst.extra.revoked_runs.drop_front(1u64)
+            }
+            dst.extra.revoked_runs.push(r)
+        }
+    }
+    // If the replacement token itself was previously revoked, keep it revoked.
+    if swarm_token_sig(dst.active.token.view_of()) is .Some(new_sig) {
+        if swarm_sig_revoked(dst, new_sig) {
+            dst.active.revoked = true
+            dst.extra.leaves.clear()
+            dst.extra.expected.clear()
+        }
+    }
+}
+
+priv fn swarm_roster_has_caller(peers: Vec<SwarmPeer>, caller: Option<Hash32>, caller_epoch: u64) -> bool {
+    match caller {
+        .Some(cid) => {
+            for peer in peers {
+                if peer.epoch == caller_epoch && swarm_hash_eq(peer.id, cid) {
+                    return true
+                }
+            }
+            false
+        },
+        .None => {
+            for peer in peers {
+                if peer.epoch == caller_epoch {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
 priv fn swarm_sig_revoked(s: SwarmHub, sig: [u8; 64]) -> bool {
     for old in s.extra.revoked_sigs {
         if ct_eq_bytes(old, sig) {
@@ -599,13 +651,10 @@ pub fn swarm_session_revoke(mut s: SwarmHub, run: Id16) -> () {
     if id16_eq(s.active.run, run) {
         s.active.revoked = true
         if swarm_token_sig(s.active.token.view_of()) is .Some(sig) {
-            if !swarm_sig_revoked(s, sig) {
-                if s.extra.revoked_sigs.len() >= 512u64 {
-                    s.extra.revoked_sigs.drop_front(1u64)
-                }
-                s.extra.revoked_sigs.push(sig)
-            }
+            swarm_record_revoked_sig(mut s, sig)
         }
+        s.extra.leaves.clear()
+        s.extra.expected.clear()
     }
     let found = swarm_run_revoked(s, run)
     if !found {
@@ -614,8 +663,6 @@ pub fn swarm_session_revoke(mut s: SwarmHub, run: Id16) -> () {
         }
         s.extra.revoked_runs.push(run)
     }
-    s.extra.leaves.clear()
-    s.extra.expected.clear()
 }
 
 pub fn swarm_session_live(s: SwarmHub, now_ms: u64) -> bool {
@@ -1040,27 +1087,23 @@ pub fn swarm_session_reply_status(s: SwarmHub, req: CSyncReq, caller: Option<Has
     if swarm_run_revoked(s, s.active.run) {
         return swarm_STATUS_REVOKED
     }
-    let caller_ok = false
-    match caller {
-        .Some(cid) => {
-            for peer in tok.peers {
-                if peer.epoch == req.caller_epoch && swarm_hash_eq(peer.id, cid) {
-                    caller_ok = true
-                    break
-                }
-            }
-        },
-        .None => {
-            for peer in tok.peers {
-                if peer.epoch == req.caller_epoch {
-                    caller_ok = true
-                    break
-                }
-            }
-        },
-    }
-    if !caller_ok {
+    if !swarm_roster_has_caller(tok.peers, caller, req.caller_epoch) {
         return swarm_STATUS_UNAUTHORIZED
+    }
+    // Also require the caller to remain in the hub's current active roster so
+    // a fenced peer holding an earlier valid token cannot keep pulling chunks
+    // after Home replaces the run's grant.
+    let active_verified = try {
+        Option.Some(swarm_token_verify(s.active.token.view_of(), s.home, .Some(s.active.run), owner)?)
+    } catch {
+        FarmError { .. } => .None,
+    }
+    let active_tok = match active_verified {
+        .Some(v) => v,
+        .None => return swarm_STATUS_REVOKED,
+    }
+    if !swarm_roster_has_caller(active_tok.peers, caller, req.caller_epoch) {
+        return swarm_STATUS_REVOKED
     }
     if s.extra.leaves.len() == 0u64 && s.extra.expected.len() == 0u64 {
         return swarm_STATUS_NOT_FOUND
