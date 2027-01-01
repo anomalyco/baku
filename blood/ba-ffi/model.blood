@@ -3212,21 +3212,44 @@ priv fn model_scene_mesh_add_modifier(
         }
         target_name = label.clone()
     }
+    let p0 = spec.param0
+    let p1 = spec.param1
+    let p2 = spec.param2
+    let count = spec.count
+    match spec.kind {
+        BA_MOD_SUBSURF => {
+            if count == 0u32 { count = 1u32 }
+        },
+        BA_MOD_BEVEL => {
+            if p0 <= 0.0f32 { p0 = 0.05f32 }
+            if p1 <= 0.0f32 { p1 = 0.5f32 }
+            if p2 == 0.0f32 { p2 = 0.5235988f32 }
+            if count == 0u32 { count = 1u32 }
+        },
+        BA_MOD_SOLIDIFY => {
+            if p0 == 0.0f32 { p0 = 0.02f32 }
+        },
+        BA_MOD_DISPLACE => {
+            p1 = 0.5f32
+            if count == 0u32 { count = 1u32 }
+        },
+        _ => {},
+    }
     let stored_spec = BaModifierSpec {
         kind: spec.kind,
-        param0: spec.param0,
-        param1: spec.param1,
-        param2: spec.param2,
+        param0: p0,
+        param1: p1,
+        param2: p2,
         param3: spec.param3,
-        count: spec.count,
+        count: count,
         flags: spec.flags,
         target_id: spec.target_id,
         text: 0u64,
     }
     let params = Vec.with_capacity<f32>(4u64)
-    params.push(spec.param0)
-    params.push(spec.param1)
-    params.push(spec.param2)
+    params.push(p0)
+    params.push(p1)
+    params.push(p2)
     params.push(spec.param3)
     let entry = ModifierEntry {
         name: name.clone(),

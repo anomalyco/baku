@@ -152,6 +152,9 @@ pub fn capture_status_snapshot(ctx: ba_commands.state.CommandContext) -> std.jso
     let v_objects = ba_commands.jv.u64_v(ctx.engine.doc.objects.len())
     ba_commands.jv.set(mut o, "objects", move v_objects)
 
+    let v_entities = ba_commands.jv.u64_v(ctx.engine.doc.objects.len())
+    ba_commands.jv.set(mut o, "entities", move v_entities)
+
     let v_meshes = ba_commands.jv.u64_v(ctx.engine.doc.meshes.len())
     ba_commands.jv.set(mut o, "meshes", move v_meshes)
 

@@ -690,6 +690,20 @@ priv fn jq_materialize_raw_event(
     }
 }
 
+/// Encode a callback progress event as a `ProgressEvent` JSON blob carrying the job id.
+priv fn jq_cb_progress_json(job_id: str, frame: i32, frames_done: i32, total_frames: i32, progress_bits: u64, stage: str) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("job_id", std.json.Value.Str { value: job_id.clone() })
+    o.push("frame", std.json.Value.from_i64(frame.to_i64()))
+    o.push("frames_done", std.json.Value.from_i64(frames_done.to_i64()))
+    o.push("total_frames", std.json.Value.from_i64(total_frames.to_i64()))
+    let prog: f64 = std.f64.from_bits(progress_bits)
+    let prog_v: std.json.Value = .Number { value: std.json.Number { text: std.json.encode(prog.to_f32()) } }
+    o.push("progress", prog_v)
+    o.push("stage", std.json.Value.Str { value: stage.clone() })
+    std.bytes.of_str(ba_protocol.json_encode_sorted(o.finish()))
+}
+
 /// Exact `JobViewBin` matching `crates/ba-daemon/src/engine_ops.rs::decode_job_view_bin`.
 priv fn jq_write_view(mut w: BinWriter, rec: JqRecord, has_qpos: bool, qpos: u64, fallback_session: str, include_blobs: bool) {
     let sid = if rec.session_id.is_empty() { fallback_session } else { rec.session_id }
@@ -2115,7 +2129,7 @@ pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
     let .Some(has_prog) = r.read_u8() else { return }
     let .Some(stage) = r.read_lp_str() else { return }
     let .Some(_message) = r.read_lp_str() else { return }
-    let .Some(raw_ev) = r.read_lp() else { return }
+    let .Some(_raw_ev) = r.read_lp() else { return }
     let has_frames = r.remaining() >= 12u64
     let frame: i32 = 0i32
     let frames_done: i32 = 0i32
@@ -2167,7 +2181,8 @@ pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
     let ev_done = rec.frames_done
     let ev_total = rec.total_frames
     let ev_prog = rec.progress_bits
-    jq_append_and_fanout_locked(h, mut rec, ev_frame, ev_done, ev_total, ev_prog, stage, move raw_ev)
+    let raw_ev_fixed = jq_cb_progress_json(target_id.clone(), ev_frame, ev_done, ev_total, ev_prog, stage.clone())
+    jq_append_and_fanout_locked(h, mut rec, ev_frame, ev_done, ev_total, ev_prog, stage, move raw_ev_fixed)
     jq_save_record(h, rec)
     Os.cond_broadcast(h.cond)
     Os.mutex_unlock(h.mtx)

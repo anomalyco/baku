@@ -141,11 +141,30 @@ priv fn lp_ok_payload(stdout_text: str) -> Vec<u8> {
     b.view_of().to_vec()
 }
 
-priv fn lp_fail_resp(
+priv fn lp_site_value(site: FailureSite) -> std.json.Value {
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "call", ba_commands.jv.str_v(site.call.clone()))
+    let frames = ba_commands.jv.arr()
+    for fr in site.frames.view_of() {
+        let fo = ba_commands.jv.obj()
+        match fr.file.clone() {
+            .Some(f) => ba_commands.jv.set(mut fo, "file", ba_commands.jv.str_v(f)),
+            .None => (),
+        }
+        ba_commands.jv.set(mut fo, "line", ba_commands.jv.u32_v(fr.line))
+        ba_commands.jv.set(mut fo, "column", ba_commands.jv.u32_v(fr.column))
+        ba_commands.jv.push(mut frames, fo)
+    }
+    ba_commands.jv.set(mut obj, "frames", frames)
+    obj
+}
+
+priv fn lp_fail_resp_site(
     message: str,
     stdout_text: str,
     trapped: bool,
     status: i32,
+    site: Option<FailureSite>,
 ) -> ba_commands.svc.types.PluginExecResp {
     let obj = ba_commands.jv.obj()
     ba_commands.jv.set(mut obj, "ok", ba_commands.jv.bool_v(false))
@@ -153,6 +172,13 @@ priv fn lp_fail_resp(
     ba_commands.jv.set(mut obj, "stdout", ba_commands.jv.str_v(stdout_text))
     ba_commands.jv.set(mut obj, "trapped", ba_commands.jv.bool_v(trapped))
     ba_commands.jv.set(mut obj, "status", ba_commands.jv.i32_v(status))
+    match site {
+        .Some(fs) => {
+            let sv = lp_site_value(fs)
+            ba_commands.jv.set(mut obj, "site", sv)
+        },
+        .None => (),
+    }
     let b = std.bytes.Bytes.new()
     b.push_str(ba_commands.jv.encode(obj))
     ba_commands.svc.types.PluginExecResp {
@@ -161,6 +187,15 @@ priv fn lp_fail_resp(
         state_bytes: .None,
         warnings: Vec.new<str>(),
     }
+}
+
+priv fn lp_fail_resp(
+    message: str,
+    stdout_text: str,
+    trapped: bool,
+    status: i32,
+) -> ba_commands.svc.types.PluginExecResp {
+    lp_fail_resp_site(message, stdout_text, trapped, status, .None)
 }
 
 priv fn lp_trap_message() -> str needs { FfiOs } {
@@ -211,6 +246,8 @@ priv fn lp_exec_plugin(
     ba_host.HostOs,
     std.sys.Fs,
     std.sys.Env,
+    ba_core.CoreOs,
+    graphics.gpu.Gpu,
 } {
     let payload_val: std.json.Value = match ba_commands.jv.parse_bytes(req.payload.view_of()) {
         .Ok(v) => v,
@@ -345,6 +382,14 @@ priv fn lp_exec_plugin(
         FfiOs.free(out_ptr)
     }
 
+    let invoke_site: Option<FailureSite> = if out_status != 0i32 || out_trapped != 0i32 || out_trap_code != 0i32 || invoke_rc != 0i32 {
+        provide { CoreBackendLive } {
+            resolve_last_failure_site()
+        }
+    } else {
+        .None
+    }
+
     let stdout_text = ""
     let cap_error = ""
     if cap_started {
@@ -409,7 +454,7 @@ priv fn lp_exec_plugin(
     }
 
     if !fail_msg.is_empty() {
-        return .Ok(lp_fail_resp(fail_msg, stdout_text, trapped, effective_status))
+        return .Ok(lp_fail_resp_site(fail_msg, stdout_text, trapped, effective_status, invoke_site))
     }
 
     match out_scene {
@@ -439,6 +484,8 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
     ba_host.HostOs,
     std.sys.Fs,
     std.sys.Env,
+    ba_core.CoreOs,
+    graphics.gpu.Gpu,
 } {
     fn supports_dlopen() -> bool {
         lp_supports_dlopen()

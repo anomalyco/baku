@@ -38,6 +38,28 @@ pub struct BloodPackageSpec {
     pub version: str
 }
 
+pub struct ExtOpInfo {
+    pub name: str
+    pub doc: str
+    pub req_schema_tag: u32
+    pub resp_schema_tag: u32
+    pub flags: u32
+}
+
+pub struct ExtSlotInfo {
+    pub slot_id: str
+    pub magic: u32
+    pub version: u32
+    pub byte_size: u32
+    pub blendable: bool
+}
+
+pub struct ExtEvaluatorInfo {
+    pub eval_id: str
+    pub slot_id: str
+    pub flags: u32
+}
+
 pub struct ExtManifest {
     pub id: str
     pub name: str
@@ -49,6 +71,9 @@ pub struct ExtManifest {
     pub blood_pkg: Option<BloodPackageSpec>
     pub capabilities: Vec<str>
     pub commands: Vec<str>
+    pub ops: Vec<ExtOpInfo> = Vec.new<ExtOpInfo>()
+    pub state_slots: Vec<ExtSlotInfo> = Vec.new<ExtSlotInfo>()
+    pub evaluators: Vec<ExtEvaluatorInfo> = Vec.new<ExtEvaluatorInfo>()
     pub panels: Vec<str>
     pub overlays: Vec<str>
     pub loaded: bool

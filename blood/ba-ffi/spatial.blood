@@ -1935,18 +1935,25 @@ priv fn spatial_find_mesh_id(st: SceneState, name: str) -> u32 fails { FfiError 
     if st.is_engine {
         let i: u64 = 0u64
         while i < st.objects.len() {
-            if st.objects[i].name == name {
-                if st.objects[i].kind == BA_OBJ_MESH {
-                    return st.objects[i].id
+            let o = st.objects[i]
+            if o.name == name {
+                let hidden = o.hidden_viewport || o.hidden_render || film_obj_removed(o)
+                if !hidden {
+                    if o.kind == BA_OBJ_MESH {
+                        return o.id
+                    }
+                    fail err_invalid("'$name' is not a mesh, which this call needs | fix: pass the name of a mesh object")
                 }
-                fail err_invalid("'$name' is not a mesh, which this call needs | fix: pass the name of a mesh object")
             }
             i += 1u64
         }
         let names = Vec.new<str>()
         let j: u64 = 0u64
         while j < st.objects.len() {
-            names.push(st.objects[j].name.clone())
+            let o = st.objects[j]
+            if !(o.hidden_viewport || o.hidden_render || film_obj_removed(o)) {
+                names.push(o.name.clone())
+            }
             j += 1u64
         }
         fail unknown_name("object", name, names.view_of())

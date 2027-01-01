@@ -1766,7 +1766,7 @@ priv fn eb_bku1_remote_call(mut eb: eb_Box, call: ba_ui_rpc.Call, id: u32) -> Re
                 },
             }
             let worker_opt: Option<str> = if worker.len() > 0u64 { .Some(worker.clone()) } else { .None }
-            let run_res = ba_commands.render_plan.run_remote_program(eb.opts.runtime_root.clone(), eb.state.session_id.clone(), worker_opt, spec_bytes.view_of(), bundle_path.clone())
+            let run_res = ba_commands.render_plan.run_remote_program(eb.opts.runtime_root.clone(), eb.state.session_id.clone(), permit.clone(), worker_opt, spec_bytes.view_of(), bundle_path.clone())
             let outcome = match run_res {
                 .Ok(o) => o
                 .Err(e) => return .Ok(eb_bku1_err_from_command(id, move e)),
@@ -1833,7 +1833,7 @@ priv fn eb_bku1_remote_call(mut eb: eb_Box, call: ba_ui_rpc.Call, id: u32) -> Re
                     return .Ok(eb_bku1_err_from_command(id, move ce))
                 },
             }
-            let pull_res = ba_commands.render_plan.pull_remote_scene(eb.opts.runtime_root.clone(), eb.state.session_id.clone(), pin_bytes.view_of(), dest_path.clone())
+            let pull_res = ba_commands.render_plan.pull_remote_scene(eb.opts.runtime_root.clone(), eb.state.session_id.clone(), permit.clone(), pin_bytes.view_of(), dest_path.clone())
             match pull_res {
                 .Ok(pair) => {
                     let bytes_n = pair.0
@@ -1984,7 +1984,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
             .Ok((wire, true, false))
         },
         .RenderFrame { frame, width, height, percentage, samples, engine, device, file_format, film_transparent, camera, scene, passes, path, use_cache, .. } => {
-            let _ = (percentage, passes, scene, use_cache)
+            let _ = (passes, scene)
             ba_commands.handlers.session.work_started(mut eb.state)
             if eb_cancelled(cancel_ptr) {
                 ba_commands.handlers.session.work_finished(mut eb.state)
@@ -1997,6 +1997,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
                 frame: frame,
                 width: width,
                 height: height,
+                percentage: percentage,
                 samples: samples,
                 engine_tag: engine,
                 device_tag: device,
@@ -2006,6 +2007,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
                 path: path_s,
                 camera: cam_s,
                 preset: "",
+                use_cache: use_cache,
             }
             let ctx = eb_take_ctx(mut eb)
             let mut_ctx = ctx
@@ -2021,8 +2023,8 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
                         height: rep.height,
                         file_format: file_format,
                         bytes: rep.bytes,
-                        producer_generation: eb.state.producer_generation,
-                        cached: false,
+                        producer_generation: rep.producer_generation,
+                        cached: rep.cached,
                     }
                     let empty = Vec.new<u8>()
                     let wire = eb_bku1_resp_frame(id, resp, empty.view_of())?

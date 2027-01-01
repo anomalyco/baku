@@ -663,7 +663,11 @@ priv fn objects_set_attribute_inner(
                 fail err_invalid("object $mesh is not a point cloud object")
             }
             let pc = st.pointclouds[pi].clone()
-            let expected = pc.positions.len()
+            let expected = if pc.positions.is_empty() && !pc.instance_transforms.is_empty() {
+                pc.instance_transforms.len()
+            } else {
+                pc.positions.len()
+            }
             if count != expected {
                 fail err_invalid("attribute tuple count or width")
             }

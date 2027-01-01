@@ -6847,6 +6847,33 @@ pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, 
         mi2 = mi2 + 1u64
     }
     ba_commands.jv.set(mut out, "modifiers", mod_out)
+    let slot_counts = std.BTreeMap.new<str, i64>()
+    let soi: u64 = 0u64
+    while soi < e.doc.objects.len() {
+        let o = e.doc.objects[soi].clone()
+        let osi: u64 = 0u64
+        while osi < o.material_slots.len() {
+            let mn = o.material_slots[osi].clone()
+            if mn.len() > 0u64 {
+                let prev: i64 = match slot_counts.get_cloned(mn.clone()) { .Some(v) => v, .None => 0i64 }
+                slot_counts.insert(mn, prev + 1i64)
+            }
+            osi = osi + 1u64
+        }
+        soi = soi + 1u64
+    }
+    let mats_out = Vec.new<std.json.Value>()
+    let mi3: u64 = 0u64
+    while mi3 < e.doc.materials.len() {
+        let m = e.doc.materials[mi3].clone()
+        let slots: i64 = match slot_counts.get_cloned(m.name.clone()) { .Some(x) => x, .None => 0i64 }
+        let mo = ba_commands.jv.obj()
+        ba_commands.jv.set(mut mo, "name", ba_commands.jv.str_v(m.name.clone()))
+        ba_commands.jv.set(mut mo, "slots", ba_commands.jv.i64_v(slots))
+        mats_out.push(mo)
+        mi3 = mi3 + 1u64
+    }
+    ba_commands.jv.set(mut out, "materials", ba_commands.jv.list_v(move mats_out))
     let cols = Vec.new<std.json.Value>()
     let k: u64 = 0u64
     while k < e.doc.collections.len() {

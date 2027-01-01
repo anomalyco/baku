@@ -247,12 +247,21 @@ priv fn snapshot_rows(state: ba_commands.state.SessionState) -> std.json.Value {
             .Some(meta) => {
                 let row = ba_commands.jv.obj()
                 jput(mut row, "name", ba_commands.jv.str_v(meta.name))
-                jput(mut row, "path", ba_commands.jv.str_v(meta.path))
-                jput(mut row, "parent", ba_commands.jv.opt_str_v(meta.parent.clone()))
-                jput(mut row, "note", ba_commands.jv.str_v(meta.note))
-                jput(mut row, "created_at", ba_commands.jv.f64_v(meta.created_at))
+                let note_out: std.json.Value = if meta.note.len() == 0u64 {
+                    ba_commands.jv.null_v()
+                } else {
+                    ba_commands.jv.str_v(meta.note)
+                }
+                jput(mut row, "note", note_out)
+                let created_str = ba_commands.core.snapshot.iso_utc(meta.created_at)
+                jput(mut row, "created_at", ba_commands.jv.str_v(created_str))
                 jput(mut row, "bytes", ba_commands.jv.u64_v(meta.bytes))
-                jput(mut row, "objects", ba_commands.jv.u64_v(meta.objects))
+                jput(mut row, "object_count", ba_commands.jv.u64_v(meta.objects))
+                let is_current = match state.current_snapshot {
+                    .Some(c) => c == meta.name,
+                    .None => false
+                }
+                jput(mut row, "current", ba_commands.jv.bool_v(is_current))
                 jpush(mut arr, row)
             }
             .None => ()
@@ -620,7 +629,7 @@ pub fn open_engine_file(mut e: ba_commands.dom.NativeEngine, file: str) -> Resul
         if is_real_blend_bytes(bytes.view_of()) {
             let next = match ba_commands.svc.core.BlendSvc.open_engine_blend(bytes.view_of(), file, e.gpu_on) {
                 .Ok(n) => n,
-                .Err(msg) => return .Err(ba_commands.dom.ShimError.invalid(msg)),
+                .Err(msg) => return .Err(ba_commands.dom.ShimError.new(ba_commands.dom.BA_ERR_BLENDER, ba_commands.dom.RNA_ERROR, msg)),
             }
             let next_raw_unmod: bool = next.raw_blend_unmodified()
             let count: i32 = next.doc.objects.len().to_i32()

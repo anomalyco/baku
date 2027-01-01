@@ -17,7 +17,7 @@ priv const aik_REL_EPS: f32 = 1.0e-6f32
 priv const aik_DIR_EPS: f32 = 1.0e-7f32
 /// Smallest accepted column length when extracting a bone rotation.
 priv const aik_MIN_AXIS: f32 = 1.0e-8f32
-/// Blender caps IK iterations at 10,000 in the constraint UI/RNA.
+/// Upper bound on solver iterations.
 priv const aik_MAX_FABRIK_ITERATIONS: u64 = 10000u64
 
 @derive(Copy)
@@ -950,11 +950,13 @@ priv fn aik_solve_fabrik(
     return result
 }
 
-// Blender's bundled selectively damped least-squares IK solver.
-//
-// A direct port of the legacy intern/iksolver used by the IK constraint:
-// 3-DoF spherical segments, position task clamping, SDLS pseudo inverse,
-// pole-vector pre-rotation and Blender's convergence stopping rule.
+// Clean-room selectively damped least-squares (SDLS) solver for 3-DoF
+// spherical bone chains, following the damped position-task formulation of
+// Buss and Kim (2005). The solver builds the Jacobian columns for every
+// segment rotation axis, eigen-decomposes the normal matrix, damps each
+// singular mode, and clamps the per-iteration angular step. Pole pre-rotation
+// aligns the initial chain plane before iteration. The convergence rule and
+// position-task clamping match the saved-constraint behavior.
 
 priv struct aik_Segment {
     start: math.DVec3

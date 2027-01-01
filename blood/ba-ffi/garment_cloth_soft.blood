@@ -2932,7 +2932,22 @@ priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garmen
         frames: Map.new<u32, Vec<Vec<[f32; 3]>>>(),
         spec: Option<GarmentSpec>.Some(spec),
     }
-    solve_garment_source_with_shot(mut src, gshot)?
+    let solve_attempt: Result<(), FfiError> = try {
+        solve_garment_source_with_shot(mut src, gshot)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match solve_attempt {
+        .Ok(_) => {},
+        .Err(e) => {
+            if !SimBackend.gpu_available() && e.message == "garment simulation requires a hardware GPU" {
+                // Declaration stores the validated spec; frames are solved lazily when rendering needs them.
+            } else {
+                fail e.clone()
+            }
+        },
+    }
     st.garments.push(src)
     st.edited = true
     idx.to_u32()

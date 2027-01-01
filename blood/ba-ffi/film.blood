@@ -1200,25 +1200,37 @@ priv fn film_geo_box(a: f32, b: f32, c: f32) -> film_geo {
     let hx = a * 0.5f32
     let hy = b * 0.5f32
     let hz = c * 0.5f32
-    let inv = 1.0f32 / std.f32.sqrt(3.0f32)
-    let v0 = film_geo_vertex(mut g, [-hx, -hy, -hz], [-inv, -inv, -inv])
-    let v1 = film_geo_vertex(mut g, [hx, -hy, -hz], [inv, -inv, -inv])
-    let v2 = film_geo_vertex(mut g, [hx, hy, -hz], [inv, inv, -inv])
-    let v3 = film_geo_vertex(mut g, [-hx, hy, -hz], [-inv, inv, -inv])
-    let v4 = film_geo_vertex(mut g, [-hx, -hy, hz], [-inv, -inv, inv])
-    let v5 = film_geo_vertex(mut g, [hx, -hy, hz], [inv, -inv, inv])
-    let v6 = film_geo_vertex(mut g, [hx, hy, hz], [inv, inv, inv])
-    let v7 = film_geo_vertex(mut g, [-hx, hy, hz], [-inv, inv, inv])
-    let u0: [f32; 2] = [0.0f32, 0.0f32]
-    let u1: [f32; 2] = [1.0f32, 0.0f32]
-    let u2: [f32; 2] = [1.0f32, 1.0f32]
-    let u3: [f32; 2] = [0.0f32, 1.0f32]
-    film_geo_quad_poly(mut g, v1, v2, v6, v5, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v4, v7, v3, v0, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v2, v3, v7, v6, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v0, v1, v5, v4, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v4, v5, v6, v7, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v3, v2, v1, v0, u0, u1, u2, u3)
+    g.positions.push([-hx, -hy, -hz])
+    g.positions.push([hx, -hy, -hz])
+    g.positions.push([hx, hy, -hz])
+    g.positions.push([-hx, hy, -hz])
+    g.positions.push([-hx, -hy, hz])
+    g.positions.push([hx, -hy, hz])
+    g.positions.push([hx, hy, hz])
+    g.positions.push([-hx, hy, hz])
+    g.face_offsets.push(0u32)
+    let tris: [u32; 36] = [
+        0u32, 3u32, 2u32, 0u32, 2u32, 1u32,
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        3u32, 7u32, 6u32, 3u32, 6u32, 2u32,
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+    ]
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        let a0 = tris[ti * 3u64]
+        let b0 = tris[ti * 3u64 + 1u64]
+        let c0 = tris[ti * 3u64 + 2u64]
+        g.indices.push(a0)
+        g.indices.push(b0)
+        g.indices.push(c0)
+        g.corner_verts.push(a0)
+        g.corner_verts.push(b0)
+        g.corner_verts.push(c0)
+        g.face_offsets.push(((ti + 1u64) * 3u64).to_u32())
+        ti += 1u64
+    }
     g
 }
 

@@ -14,6 +14,7 @@ pub struct BinaryRenderFrameReq {
     pub frame: i32,
     pub width: u32,
     pub height: u32,
+    pub percentage: u32,
     pub samples: u32,
     pub engine_tag: u8,
     pub device_tag: u8,
@@ -23,6 +24,7 @@ pub struct BinaryRenderFrameReq {
     pub path: str,
     pub camera: str,
     pub preset: str,
+    pub use_cache: bool,
 }
 
 pub struct BinaryRenderFrameReply {
@@ -35,6 +37,8 @@ pub struct BinaryRenderFrameReply {
     pub elapsed_ms: f64,
     pub engine: str,
     pub device: str,
+    pub producer_generation: u64,
+    pub cached: bool,
 }
 
 pub struct BinaryRenderSequenceReq {
@@ -1248,6 +1252,90 @@ pub fn render_sequence_remote(mut ctx: ba_commands.state.CommandContext, pin: ba
     .Ok(res)
 }
 
+priv fn bin_frame_read_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match ba_commands.path.read_bytes(path) {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}
+
+priv fn bin_frame_store_root() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_FRAME_STORE") {
+        .Some(p) => if p.len() > 0u64 { .Some(p) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn bin_frame_cache_key(
+    mut ctx: ba_commands.state.CommandContext,
+    req: BinaryRenderFrameReq,
+    engine_name: str,
+    device_name: str,
+    fmt: ba_commands.render.farm.FarmFrameFormat,
+) -> Option<str> needs { ba_commands.svc.host.CmdEnv } {
+    let digest: [u8; 32] = match ctx.state.cached_sequence_digest(ctx.engine) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let w = ba_commands.jv.BinWriter.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        w.put_u8(digest[i])
+        i = i + 1u64
+    }
+    w.put_u64_le(ctx.state.producer_generation)
+    w.lp_str(engine_name)
+    w.lp_str(device_name)
+    w.lp_str(fmt.as_str())
+    w.put_i32_le(req.frame)
+    w.put_u32_le(req.width)
+    w.put_u32_le(req.height)
+    w.put_u32_le(req.percentage)
+    w.put_u32_le(req.samples)
+    w.put_bool(req.denoise)
+    w.put_bool(req.film_transparent)
+    w.lp_str(req.camera)
+    w.lp_str(req.preset)
+    let payload = ba_commands.jv.BinWriter.into_vec(move w)
+    .Some(ba_commands.svc.core.FramesSvc.cache_key("bin-frame:v1", payload.view_of()))
+}
+
+priv fn bin_frame_cache_dest(
+    mut ctx: ba_commands.state.CommandContext,
+    req: BinaryRenderFrameReq,
+    fmt: ba_commands.render.farm.FarmFrameFormat,
+) -> Result<(str, str, str), ba_protocol.CommandError> needs { ba_commands.svc.core.FramesSvc, std.sys.Fs } {
+    let base = ba_commands.path.join(ctx.state.scratch_dir.clone(), "bin-frame-cache")
+    let cache_dir = ba_commands.path.join(base, "engine-${req.engine_tag}")
+    let mut_out = cache_dir.clone()
+    let final_out = "".clone()
+    if !req.path.is_empty() {
+        let abs = abs_path(req.path.clone())?
+        if ba_commands.path.is_dir(abs.clone()) {
+            mut_out = abs
+        } else {
+            final_out = abs
+        }
+    }
+    let frame_path = ba_commands.svc.core.FramesSvc.frame_path(mut_out.clone(), req.frame, fmt.to_frame_format())
+    let mut_final = final_out
+    if mut_final.is_empty() {
+        mut_final = frame_path.clone()
+    }
+    .Ok((mut_out, frame_path, mut_final))
+}
+
+priv fn bin_frame_materialize(frame_path: str, final_path: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.core.FramesSvc, std.sys.Fs } {
+    if final_path != frame_path {
+        ba_commands.path.ensure_parent(final_path.clone())?
+        match ba_commands.svc.core.FramesSvc.write_atomic(final_path.clone(), bytes) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(ba_commands.jv.err_internal("write cached frame ${final_path}: ${e}")),
+        }
+    }
+    .Ok(())
+}
+
 pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: BinaryRenderFrameReq) -> Result<BinaryRenderFrameReply, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let remote_pinned: bool = match ctx.state.active_remote_scene(ctx.engine) {
         .Some(_) => true,
@@ -1261,6 +1349,142 @@ pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: Binar
     let _wireframe: bool = engine_info.1
     let device_name: str = bin_device_str(req.device_tag)?
     let fmt: ba_commands.render.farm.FarmFrameFormat = bin_format(req.format_tag)?
+    let store_root_opt: Option<str> = if !remote_pinned && req.use_cache { bin_frame_store_root() } else { .None }
+    if store_root_opt is .Some(store_root) {
+        if bin_frame_cache_key(mut ctx, req.clone(), engine_name.clone(), device_name.clone(), fmt) is .Some(key) {
+            let dest = bin_frame_cache_dest(mut ctx, req.clone(), fmt)?
+            let out_dir = dest.0
+            let frame_path = dest.1
+            let final_path = dest.2
+            let _ = out_dir
+            let cache_dir = ba_commands.path.join(store_root.clone(), "bin-frame-v1")
+            let cache_path = ba_commands.path.join(cache_dir, "${key}.${fmt.extension()}")
+            if ba_commands.path.is_file(cache_path.clone()) {
+                match bin_frame_read_opt(cache_path.clone()) {
+                    .Some(cached_bytes) => if cached_bytes.len() > 0u64 {
+                        bin_frame_materialize(frame_path.clone(), final_path.clone(), cached_bytes.view_of())?
+                        if frame_path != final_path {
+                            let _ = ba_commands.path.ensure_parent(frame_path.clone())
+                            match ba_commands.svc.core.FramesSvc.write_atomic(frame_path.clone(), cached_bytes.view_of()) {
+                                .Ok(_) => (),
+                                .Err(_) => (),
+                            }
+                        }
+                        let w_raw = or_scene_i32(ctx.engine, match req.width > 0u32 { true => req.width.to_i32(), false => 0i32 }, "scene.render.resolution_x", 1920i32)
+                        let h_raw = or_scene_i32(ctx.engine, match req.height > 0u32 { true => req.height.to_i32(), false => 0i32 }, "scene.render.resolution_y", 1080i32)
+                        let pct_raw = or_scene_i32(ctx.engine, match req.percentage > 0u32 { true => req.percentage.to_i32(), false => 0i32 }, "scene.render.resolution_percentage", 100i32)
+                        let dims: (u32, u32) = ba_commands.render.core.scale_dims(w_raw, h_raw, pct_raw)?
+                        return .Ok(BinaryRenderFrameReply {
+                            path: final_path,
+                            frame: req.frame,
+                            width: dims.0,
+                            height: dims.1,
+                            bytes: cached_bytes.len(),
+                            render_ms: 0.0,
+                            elapsed_ms: 0.0,
+                            engine: engine_name,
+                            device: device_name,
+                            producer_generation: ctx.state.producer_generation,
+                            cached: true,
+                        })
+                    },
+                    .None => (),
+                }
+            }
+            let fp: std.json.Value = ba_commands.jv.obj()
+            ba_commands.jv.set(mut fp, "frame", ba_commands.jv.i32_v(req.frame))
+            ba_commands.jv.set(mut fp, "engine", ba_commands.jv.str_v(engine_name.clone()))
+            ba_commands.jv.set(mut fp, "device", ba_commands.jv.str_v(device_name.clone()))
+            ba_commands.jv.set(mut fp, "file_format", ba_commands.jv.str_v(fmt.as_str()))
+            ba_commands.jv.set(mut fp, "film_transparent", ba_commands.jv.bool_v(req.film_transparent))
+            ba_commands.jv.set(mut fp, "denoise", ba_commands.jv.bool_v(req.denoise))
+            ba_commands.jv.set(mut fp, "attach", ba_commands.jv.str_v("none"))
+            if req.width > 0u32 {
+                ba_commands.jv.set(mut fp, "width", ba_commands.jv.u32_v(req.width))
+            }
+            if req.height > 0u32 {
+                ba_commands.jv.set(mut fp, "height", ba_commands.jv.u32_v(req.height))
+            }
+            if req.percentage > 0u32 {
+                ba_commands.jv.set(mut fp, "percentage", ba_commands.jv.u32_v(req.percentage))
+            }
+            if req.samples > 0u32 {
+                ba_commands.jv.set(mut fp, "samples", ba_commands.jv.u32_v(req.samples))
+            }
+            if !req.camera.is_empty() {
+                ba_commands.jv.set(mut fp, "camera", ba_commands.jv.str_v(req.camera))
+            }
+            if !req.preset.is_empty() {
+                ba_commands.jv.set(mut fp, "preset", ba_commands.jv.str_v(req.preset))
+            }
+            ba_commands.jv.set(mut fp, "path", ba_commands.jv.str_v(frame_path.clone()))
+            let _ = ba_commands.path.ensure_parent(frame_path.clone())?
+            let started: u64 = std.sys.Clock.now()
+            let res: std.json.Value = ba_commands.render.frame.handle_frame(mut ctx, fp)?
+            let elapsed_ms: f64 = ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, std.sys.Clock.now()))
+            let rendered_path: str = ba_commands.jv.str_or(res, "path", frame_path.clone())
+            let stored: Vec<u8> = match bin_frame_read_opt(rendered_path.clone()) {
+                .Some(b) => b,
+                .None => Vec.new<u8>(),
+            }
+            if stored.len() > 0u64 {
+                match ba_commands.path.ensure_parent(cache_path.clone()) {
+                    .Ok(_) => match ba_commands.svc.core.FramesSvc.write_atomic(cache_path.clone(), stored.view_of()) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    },
+                    .Err(_) => (),
+                }
+            }
+            if final_path != rendered_path {
+                if stored.len() > 0u64 {
+                    ba_commands.path.ensure_parent(final_path.clone())?
+                    match ba_commands.svc.core.FramesSvc.write_atomic(final_path.clone(), stored.view_of()) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(ba_commands.jv.err_internal("write rendered frame ${final_path}: ${e}")),
+                    }
+                }
+            }
+            if frame_path != rendered_path && frame_path != final_path && stored.len() > 0u64 {
+                match ba_commands.svc.core.FramesSvc.write_atomic(frame_path.clone(), stored.view_of()) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            let w_u64: u64 = match ba_commands.jv.u64_at(res, "width") {
+                .Some(v) => v,
+                .None => req.width.to_u64(),
+            }
+            let h_u64: u64 = match ba_commands.jv.u64_at(res, "height") {
+                .Some(v) => v,
+                .None => req.height.to_u64(),
+            }
+            let bytes: u64 = if stored.len() > 0u64 {
+                stored.len()
+            } else {
+                match ba_commands.jv.u64_at(res, "bytes") {
+                    .Some(v) => v,
+                    .None => file_size_or(final_path.clone(), 0u64),
+                }
+            }
+            let render_ms: f64 = ba_commands.jv.f64_or(res, "render_ms", elapsed_ms)
+            let engine_used: str = ba_commands.jv.str_or(res, "engine", engine_name)
+            let device_used: str = ba_commands.jv.str_or(res, "device", device_name)
+            return .Ok(BinaryRenderFrameReply {
+                path: final_path,
+                frame: req.frame,
+                width: w_u64.to_u32(),
+                height: h_u64.to_u32(),
+                bytes: bytes,
+                render_ms: render_ms,
+                elapsed_ms: elapsed_ms,
+                engine: engine_used,
+                device: device_used,
+                producer_generation: ctx.state.producer_generation,
+                cached: false,
+            })
+        }
+    }
     let fp: std.json.Value = ba_commands.jv.obj()
     ba_commands.jv.set(mut fp, "frame", ba_commands.jv.i32_v(req.frame))
     ba_commands.jv.set(mut fp, "engine", ba_commands.jv.str_v(engine_name))
@@ -1274,6 +1498,9 @@ pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: Binar
     }
     if req.height > 0u32 {
         ba_commands.jv.set(mut fp, "height", ba_commands.jv.u32_v(req.height))
+    }
+    if req.percentage > 0u32 {
+        ba_commands.jv.set(mut fp, "percentage", ba_commands.jv.u32_v(req.percentage))
     }
     if req.samples > 0u32 {
         ba_commands.jv.set(mut fp, "samples", ba_commands.jv.u32_v(req.samples))
@@ -1316,6 +1543,8 @@ pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: Binar
         elapsed_ms: elapsed_ms,
         engine: engine_used,
         device: device_used,
+        producer_generation: ctx.state.producer_generation,
+        cached: false,
     })
 }
 

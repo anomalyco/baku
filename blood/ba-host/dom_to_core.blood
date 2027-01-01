@@ -2086,7 +2086,7 @@ priv fn dtc_pc_set_extra_attrs(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom
     let ai = 0u64
     while ai < attrs.len() {
         let a = attrs[ai].clone()
-        let skip = a.name == "position" || a.name == "velocity" || a.name == "drop_axes" || a.name == "radius" || std.text.starts_with(a.name.clone(), ".baku_inst_")
+        let skip = a.name == "position" || a.name == "drop_axes" || a.name == "radius" || std.text.starts_with(a.name.clone(), ".baku_inst_")
         if !skip {
             let t = dtc_core_attr_type(a.data_type)
             let vals = dtc_core_attr_values(a.values.clone())
@@ -2112,17 +2112,23 @@ priv fn dtc_make_pointclouds(mut eng: ba_core.dom.NativeEngine, doc: ba_commands
                     .Ok(_) => {}
                     .Err(_) => {}
                 }
+                if p.velocities.len() > 0u64 {
+                    let vflat = dtc_flat_f32_3(p.velocities.view_of())
+                    match eng.pointcloud_set_attribute(h, "velocity", .FloatVector, .Floats(move vflat)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
                 dtc_pc_set_extra_attrs(mut eng, h, p.attributes.clone())
             }
             .None => {
                 let scalars = Vec.new<(str, [f32])>()
-                let empty_vel = Vec.new<[f32; 3]>()
                 let drop_arg: Option<[[f32; 3]]> = if p.drop_axes.len() > 0u64 {
                     .Some(p.drop_axes.view_of())
                 } else {
                     .None
                 }
-                match eng.pointcloud_upload(h, p.positions.view_of(), empty_vel.view_of(), scalars.view_of(), drop_arg) {
+                match eng.pointcloud_upload(h, p.positions.view_of(), p.velocities.view_of(), scalars.view_of(), drop_arg) {
                     .Ok(_) => {}
                     .Err(_) => {}
                 }
@@ -2135,6 +2141,27 @@ priv fn dtc_make_pointclouds(mut eng: ba_core.dom.NativeEngine, doc: ba_commands
                 }
                 dtc_pc_set_extra_attrs(mut eng, h, p.attributes.clone())
             }
+        }
+        match p.idprop_bytes.get_cloned("__ba_ffi_instance_ids".clone()) {
+            .Some(raw) => {
+                if raw.len() >= 4u64 {
+                    let count = std.bytes.load_u32_le(raw.view_of(), 0u64).to_u64()
+                    if raw.len() >= 4u64 + count * 4u64 {
+                        let ids = Vec.with_capacity<i32>(count)
+                        let vi = 0u64
+                        while vi < count {
+                            let v = std.bytes.load_u32_le(raw.view_of(), 4u64 + vi * 4u64)
+                            ids.push(v.to_i32())
+                            vi = vi + 1u64
+                        }
+                        match eng.pointcloud_set_attribute(h, "random_id", .Int, .Ints(move ids)) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
         }
         let mats = p.materials.clone()
         let mi = 0u64
@@ -2374,6 +2401,29 @@ priv fn dtc_make_collections(mut eng: ba_core.dom.NativeEngine, doc: ba_commands
             .None => {}
         }
         ci += 1u64
+    }
+    match master_h_opt {
+        .Some(mh) => {
+            ci = 0u64
+            while ci < doc.collections.len() {
+                let c = doc.collections[ci].clone()
+                if c.name != master_name && !linked.contains_str(c.name.clone()) {
+                    match refs.collections.lookup_str(c.name.clone()) {
+                        .Some(ch) => {
+                            if ch.old() != mh.old() {
+                                match eng.link_child(mh, ch) {
+                                    .Ok(_) => {}
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                ci += 1u64
+            }
+        }
+        .None => {}
     }
     .Ok(())
 }

@@ -35,6 +35,7 @@ pub service ExtSvc default ExtSvc.Ref {
     fn panel(ext_id: str, panel_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError>;
     fn overlay(ext_id: str, overlay_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError>;
     fn eval(ext_id: str, frame: i32, state_bytes: Option<Vec<u8>>, params: std.json.Value) -> Result<ba_commands.svc.types.ExtCallResult, ba_protocol.CommandError>;
+    fn validate_state(slot_id: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError>;
     fn blood_packages(manifests: [ba_commands.svc.types.ExtManifest]) -> Vec<ba_commands.svc.types.BloodPackageSpec>;
 }
 
@@ -377,6 +378,9 @@ priv fn rig_ext_parse_toml(text: str, dir: str, manifest_path: str) -> ba_comman
         blood_pkg: bp,
         capabilities: capabilities,
         commands: commands,
+        ops: Vec.new<ba_commands.svc.types.ExtOpInfo>(),
+        state_slots: Vec.new<ba_commands.svc.types.ExtSlotInfo>(),
+        evaluators: Vec.new<ba_commands.svc.types.ExtEvaluatorInfo>(),
         panels: panels,
         overlays: overlays,
         loaded: false,
@@ -2568,6 +2572,12 @@ pub layer ExtSvc.Ref: ExtSvc needs { std.sys.Fs, std.sys.Env } {
             })
         }
         return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' was not found", "check installed extensions"))
+    }
+
+    fn validate_state(slot_id: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError> {
+        let _ = slot_id
+        let _ = bytes
+        return .Ok(())
     }
 
     fn blood_packages(manifests: [ba_commands.svc.types.ExtManifest]) -> Vec<ba_commands.svc.types.BloodPackageSpec> {

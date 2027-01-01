@@ -2953,6 +2953,466 @@ priv fn mem_select_scene(sc: ba_commands.dom.SceneData, mode: DigestMode) -> ba_
     out
 }
 
+priv fn bd_snake_lower(s: str) -> str {
+    let out: str = ""
+    let prev_sep: bool = true
+    let n = s.len
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if !prev_sep && out.len > 0u64 {
+                std.text.push_byte(mut out, 95u8)
+            }
+            std.text.push_byte(mut out, b + 32u8)
+            prev_sep = false
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            std.text.push_byte(mut out, b)
+            prev_sep = false
+        } else {
+            if !prev_sep && out.len > 0u64 {
+                std.text.push_byte(mut out, 95u8)
+            }
+            prev_sep = true
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn bd_canon_socket_name(s: str) -> str {
+    let k = bd_snake_lower(s)
+    if k == "coat_weight" {
+        return "coat"
+    }
+    if k == "transmission_weight" {
+        return "transmission"
+    }
+    return k
+}
+
+priv fn bd_canon_node_tree(tree: ba_commands.dom.NodeTreeData) -> ba_commands.dom.NodeTreeData {
+    let out = tree.clone()
+    let node_map = std.BTreeMap.new<u64, u64>()
+    let ni: u64 = 0u64
+    while ni < out.nodes.len() {
+        let node = out.nodes[ni].clone()
+        if node.label.len == 0u64 {
+            node.label = node.name.clone()
+        }
+        node_map.insert(node.id, ni)
+        node.id = ni
+        let ii: u64 = 0u64
+        while ii < node.inputs.len() {
+            let sock = node.inputs[ii].clone()
+            sock.id = 0u64
+            sock.name = bd_canon_socket_name(sock.name.clone())
+            sock.identifier = bd_canon_socket_name(sock.identifier.clone())
+            node.inputs[ii] = sock
+            ii = ii + 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < node.outputs.len() {
+            let sock = node.outputs[oi].clone()
+            sock.id = 0u64
+            sock.name = bd_canon_socket_name(sock.name.clone())
+            sock.identifier = bd_canon_socket_name(sock.identifier.clone())
+            node.outputs[oi] = sock
+            oi = oi + 1u64
+        }
+        out.nodes[ni] = node
+        ni = ni + 1u64
+    }
+    let li: u64 = 0u64
+    while li < out.links.len() {
+        let lk = out.links[li].clone()
+        match node_map.get_cloned(lk.src_node) {
+            .Some(v) => lk.src_node = v,
+            .None => lk.src_node = 0u64
+        }
+        match node_map.get_cloned(lk.dst_node) {
+            .Some(v) => lk.dst_node = v,
+            .None => lk.dst_node = 0u64
+        }
+        lk.src_socket = bd_canon_socket_name(lk.src_socket.clone())
+        lk.dst_socket = bd_canon_socket_name(lk.dst_socket.clone())
+        lk.src_index = 0u32
+        lk.dst_index = 0u32
+        out.links[li] = lk
+        li = li + 1u64
+    }
+    return out
+}
+
+priv fn bd_ref_token(code: str, name: str) -> u64 {
+    let h: u64 = FNV_OFFSET
+    h = ba_commands.jv.fnv1a64_str(h, code)
+    h = ba_commands.jv.fnv1a64_str(h, name)
+    return h
+}
+
+priv fn bd_ref_lookup(refs: std.BTreeMap<u64, u64>, old_id: u64, fallback: u64) -> u64 {
+    if old_id == 0u64 {
+        return fallback
+    }
+    match refs.get_cloned(old_id) {
+        .Some(tok) => return tok,
+        .None => return fallback
+    }
+}
+
+priv fn bd_canon_bound_action(ba: ba_commands.dom.BoundAction, refs: std.BTreeMap<u64, u64>) -> ba_commands.dom.BoundAction {
+    let h = ba.action
+    h.id = bd_ref_lookup(refs, h.id, h.id)
+    h.generation = 0u64
+    h.owner_id = 0u64
+    return ba_commands.dom.BoundAction.new(h, ba.slot)
+}
+
+priv fn bd_canon_doc(doc: ba_commands.dom.MemDoc) -> ba_commands.dom.MemDoc {
+    let out = doc.clone()
+    let refs = std.BTreeMap.new<u64, u64>()
+    let i: u64 = 0u64
+    while i < out.scenes.len() {
+        let it = out.scenes[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("SC", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.objects.len() {
+        let it = out.objects[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("OB", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.meshes.len() {
+        let it = out.meshes[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("ME", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.materials.len() {
+        let it = out.materials[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("MA", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.node_groups.len() {
+        let it = out.node_groups[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("NT", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.cameras.len() {
+        let it = out.cameras[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("CA", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.lights.len() {
+        let it = out.lights[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("LA", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.worlds.len() {
+        let it = out.worlds[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("WO", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.armatures.len() {
+        let it = out.armatures[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("AR", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.actions.len() {
+        let it = out.actions[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("AC", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.collections.len() {
+        let it = out.collections[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("GR", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.images.len() {
+        let it = out.images[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("IM", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.texts.len() {
+        let it = out.texts[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("TX", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.volumes.len() {
+        let it = out.volumes[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("VO", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.pointclouds.len() {
+        let it = out.pointclouds[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("PT", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.curves.len() {
+        let it = out.curves[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("CV", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.libraries.len() {
+        let it = out.libraries[i]
+        if it.id != 0u64 {
+            refs.insert(it.id, bd_ref_token("LI", it.name.clone()))
+        }
+        i = i + 1u64
+    }
+
+    i = 0u64
+    while i < out.scenes.len() {
+        let sc = out.scenes[i].clone()
+        match sc.action {
+            .Some(ba) => {
+                sc.action = .Some(bd_canon_bound_action(ba, refs.clone()))
+            }
+            .None => {}
+        }
+        match sc.compositor_tree {
+            .Some(nt) => {
+                let cn = bd_canon_node_tree(nt)
+                cn.id = bd_ref_lookup(refs, sc.id, 0u64)
+                sc.compositor_tree = .Some(cn)
+            }
+            .None => {}
+        }
+        sc.id = 0u64
+        out.scenes[i] = sc
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.objects.len() {
+        let obj = out.objects[i].clone()
+        obj.data_id = bd_ref_lookup(refs, obj.data_id, obj.data_id)
+        match obj.action {
+            .Some(ba) => {
+                obj.action = .Some(bd_canon_bound_action(ba, refs.clone()))
+            }
+            .None => {}
+        }
+        let mi: u64 = 0u64
+        while mi < obj.modifiers.len() {
+            let md = obj.modifiers[mi].clone()
+            md.id = 0u64
+            obj.modifiers[mi] = md
+            mi = mi + 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < obj.constraints.len() {
+            let cd = obj.constraints[ci].clone()
+            cd.id = 0u64
+            obj.constraints[ci] = cd
+            ci = ci + 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < obj.pose_bones.len() {
+            let pb = obj.pose_bones[pi].clone()
+            let pci: u64 = 0u64
+            while pci < pb.constraints.len() {
+                let cd = pb.constraints[pci].clone()
+                cd.id = 0u64
+                pb.constraints[pci] = cd
+                pci = pci + 1u64
+            }
+            obj.pose_bones[pi] = pb
+            pi = pi + 1u64
+        }
+        obj.id = 0u64
+        out.objects[i] = obj
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.meshes.len() {
+        let it = out.meshes[i].clone()
+        it.id = 0u64
+        out.meshes[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.materials.len() {
+        let mat = out.materials[i].clone()
+        let old_id = mat.id
+        let nt = bd_canon_node_tree(mat.node_tree.clone())
+        nt.id = bd_ref_lookup(refs, old_id, nt.id)
+        mat.node_tree = nt
+        mat.id = 0u64
+        out.materials[i] = mat
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.node_groups.len() {
+        let old_id = out.node_groups[i].id
+        let nt = bd_canon_node_tree(out.node_groups[i].clone())
+        nt.id = bd_ref_lookup(refs, old_id, nt.id)
+        nt.id = 0u64
+        out.node_groups[i] = nt
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.cameras.len() {
+        let it = out.cameras[i].clone()
+        it.id = 0u64
+        out.cameras[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.lights.len() {
+        let lt = out.lights[i].clone()
+        let old_id = lt.id
+        match lt.node_tree {
+            .Some(nt) => {
+                let cn = bd_canon_node_tree(nt)
+                cn.id = bd_ref_lookup(refs, old_id, cn.id)
+                lt.node_tree = .Some(cn)
+            }
+            .None => {}
+        }
+        lt.id = 0u64
+        out.lights[i] = lt
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.worlds.len() {
+        let wd = out.worlds[i].clone()
+        let old_id = wd.id
+        let nt = bd_canon_node_tree(wd.node_tree.clone())
+        nt.id = bd_ref_lookup(refs, old_id, nt.id)
+        wd.node_tree = nt
+        wd.id = 0u64
+        out.worlds[i] = wd
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.armatures.len() {
+        let it = out.armatures[i].clone()
+        it.id = 0u64
+        out.armatures[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.actions.len() {
+        let ac = out.actions[i].clone()
+        let fi: u64 = 0u64
+        while fi < ac.fcurves.len() {
+            let fc = ac.fcurves[fi].clone()
+            fc.id = 0u64
+            ac.fcurves[fi] = fc
+            fi = fi + 1u64
+        }
+        ac.id = 0u64
+        out.actions[i] = ac
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.drivers.len() {
+        let dr = out.drivers[i].clone()
+        dr.owner_id = bd_ref_lookup(refs, dr.owner_id, dr.owner_id)
+        dr.id = 0u64
+        out.drivers[i] = dr
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.collections.len() {
+        let it = out.collections[i].clone()
+        it.id = 0u64
+        out.collections[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.images.len() {
+        let it = out.images[i].clone()
+        it.id = 0u64
+        out.images[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.texts.len() {
+        let it = out.texts[i].clone()
+        it.id = 0u64
+        out.texts[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.volumes.len() {
+        let it = out.volumes[i].clone()
+        it.id = 0u64
+        out.volumes[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.pointclouds.len() {
+        let it = out.pointclouds[i].clone()
+        it.id = 0u64
+        out.pointclouds[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.curves.len() {
+        let it = out.curves[i].clone()
+        it.id = 0u64
+        out.curves[i] = it
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < out.libraries.len() {
+        let it = out.libraries[i].clone()
+        it.id = 0u64
+        out.libraries[i] = it
+        i = i + 1u64
+    }
+    return out
+}
+
 priv fn push_driver_matches(mut min: ba_commands.dom.MemDoc, doc: ba_commands.dom.MemDoc, item: MemItem) {
     for i in 0..doc.drivers.len() {
         let dr = doc.drivers[i]
@@ -3248,6 +3708,7 @@ priv fn blend_id_digests(p: Parsed, raw: [u8]) -> IdDigest {
 }
 
 priv fn memdoc_id_digests(doc: ba_commands.dom.MemDoc) -> IdDigest {
+    let doc = bd_canon_doc(doc)
     let out: IdDigest = IdDigest.new()
     let items: Vec<MemItem> = memdoc_items(doc)
     for i in 0..items.len() {
@@ -3319,6 +3780,7 @@ priv fn blend_digest_scene(p: Parsed, raw: [u8], include_routing: bool) -> Scene
 }
 
 priv fn memdoc_digest_scene(doc: ba_commands.dom.MemDoc, mode: DigestMode) -> SceneDigest {
+    let doc = bd_canon_doc(doc)
     let unc: Option<str> = uncacheable_mem(doc)
     let items: Vec<MemItem> = memdoc_items(doc)
     let group_hash: Vec<u64> = Vec.with_capacity<u64>(items.len())
@@ -3387,6 +3849,7 @@ pub fn worker_digest(bytes: [u8]) -> Result<u64, str> {
             .Ok(d) => d,
             .Err(e) => return .Err(e)
         }
+        let doc = bd_canon_doc(doc)
         let items: Vec<MemItem> = memdoc_items(doc)
         let h: u64 = FNV_OFFSET
         h = ba_commands.jv.fnv1a64_str(h, "MEMDOC")
@@ -3421,6 +3884,7 @@ pub fn producer_digest(bytes: [u8]) -> Result<u64, str> {
             .Some(why) => return .Err("Cannot cache a derivative: ${why}"),
             .None => {}
         }
+        let doc = bd_canon_doc(doc)
         let items: Vec<MemItem> = memdoc_items(doc)
         let h: u64 = FNV_OFFSET
         h = ba_commands.jv.fnv1a64_str(h, "MEMDOC")
@@ -3503,6 +3967,7 @@ priv fn sort_blend_indices(mut idxs: Vec<u64>, p: Parsed) {
 }
 
 priv fn memdoc_sequence_digest(doc: ba_commands.dom.MemDoc) -> [u8; 32] {
+    let doc = bd_canon_doc(doc)
     let items: Vec<MemItem> = memdoc_items(doc)
     let idxs: Vec<u64> = Vec.new<u64>()
     for i in 0..items.len() {
@@ -3607,6 +4072,7 @@ priv fn blend_sequence_camera_digests(p: Parsed, raw: [u8]) -> SequenceCameraDig
 }
 
 priv fn memdoc_sequence_camera_digests(doc: ba_commands.dom.MemDoc) -> SequenceCameraDigests {
+    let doc = bd_canon_doc(doc)
     let items: Vec<MemItem> = memdoc_items(doc)
     let group_hash: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(items.len())
     for i in 0..items.len() {

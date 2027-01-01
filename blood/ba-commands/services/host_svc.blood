@@ -66,6 +66,15 @@ needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
     (scope, gen)
 }
 
+priv fn resolve_remote_scope_gen(root: str, session: str, permit: str) -> ([u8; 32], Option<[u8; 16]>)
+needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let pair = resolve_scope_gen(root, session)
+    if std.text.starts_with(permit.clone(), "cloud-only:") || std.text.starts_with(permit.clone(), "cloud-forward:") {
+        return (pair.0, .None)
+    }
+    pair
+}
+
 priv fn farm_connect(root: str, session: str) -> Result<ba_farm.IpcClient, ba_protocol.CommandError>
 needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
     let paths = ba_farm.FarmPaths.new(root.clone(), "", "")
@@ -483,6 +492,7 @@ priv fn run_remote_live(
     rscope: [u8; 32],
     gen_raw: Option<[u8; 16]>,
     session: str,
+    permit: str,
     worker: Option<str>,
     spec_bytes: [u8],
     bundle_path: str,
@@ -505,7 +515,7 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock } {
             w.put_u8(0u8)
         },
     }
-    w.lp_str("")
+    w.lp_str(permit)
     w.opt_str(worker)
     w.lp_bytes(spec_bytes)
     w.put_u64_le(bundle_len)
@@ -729,6 +739,7 @@ priv fn pull_remote_live(
     rscope: [u8; 32],
     gen_raw: Option<[u8; 16]>,
     session: str,
+    permit: str,
     pin_bytes: [u8],
     fd: std.os.Fd,
     tmp_path: str,
@@ -750,7 +761,7 @@ needs { ba_farm.FarmOs, std.sys.Clock, std.sys.Fs } {
             w.put_u8(0u8)
         },
     }
-    w.lp_str("")
+    w.lp_str(permit)
     w.lp_bytes(pin_bytes)
     let body = ba_commands.jv.BinWriter.into_vec(move w)
     match send_bfi1_frame(c, ba_farm.ipcb_TAG_PULL_SCENE, body.view_of()) {
@@ -916,9 +927,9 @@ pub service FarmSvc default FarmSvc.Off {
     fn run_scene(root: str, session: str, scope: [u8; 32], spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
     fn run_scene_waiting(root: str, session: str, scope: [u8; 32], waiter: Option<[u8; 16]>, spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
     fn queue_worker(root: str, session: str, scope: [u8; 32], worker: str, waiter: [u8; 16]) -> Result<Option<u64>, ba_protocol.CommandError>;
-    fn run_remote_program(root: str, session: str, worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError>;
+    fn run_remote_program(root: str, session: str, permit: str, worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError>;
     fn start_remote_render(root: str, session: str, pin_bytes: [u8], spec: ba_farm.RunSpec) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
-    fn pull_remote_scene(root: str, session: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError>;
+    fn pull_remote_scene(root: str, session: str, permit: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError>;
     fn publish_ack(root: str, session: str, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
     fn finish_publish(root: str, session: str, pending: ba_commands.svc.types.FarmPendingPub, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
     fn local_only(root: str, session: str, reason: str) -> ();
@@ -949,13 +960,13 @@ pub layer FarmSvc.Off: FarmSvc {
     fn queue_worker(_root: str, _session: str, _scope: [u8; 32], _worker: str, _waiter: [u8; 16]) -> Result<Option<u64>, ba_protocol.CommandError> {
         .Err(ba_commands.jv.err_state("farm service is disabled"))
     }
-    fn run_remote_program(_root: str, _session: str, _worker: Option<str>, _spec_bytes: [u8], _bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> {
+    fn run_remote_program(_root: str, _session: str, _permit: str, _worker: Option<str>, _spec_bytes: [u8], _bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> {
         .Err(ba_commands.jv.err_state("farm service is disabled"))
     }
     fn start_remote_render(_root: str, _session: str, _pin_bytes: [u8], _spec: ba_farm.RunSpec) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
         .Err(ba_commands.jv.err_state("farm service is disabled"))
     }
-    fn pull_remote_scene(_root: str, _session: str, _pin_bytes: [u8], _dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> {
+    fn pull_remote_scene(_root: str, _session: str, _permit: str, _pin_bytes: [u8], _dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> {
         .Err(ba_commands.jv.err_state("farm service is disabled"))
     }
     fn publish_ack(_root: str, _session: str, _published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
@@ -1050,15 +1061,15 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
             .Err(e) => .Err(farm_ipc_err("queueing a farm worker", ba_farm.FarmError.format(e))),
         }
     }
-    fn run_remote_program(root: str, session: str, _worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> {
+    fn run_remote_program(root: str, session: str, permit: str, _worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> {
         let stat_r = ba_commands.path.stat_follow(bundle_path)
         let bundle_len = match stat_r {
             .Ok(st) => st.len,
             .Err(e) => return .Err(ba_commands.jv.err_io("stat remote bundle", bundle_path, e)),
         }
         let c = farm_connect(root, session)?
-        let (rscope, gen_raw) = resolve_scope_gen(root, session)
-        let res = run_remote_live(c, rscope, gen_raw, session, _worker, spec_bytes, bundle_path, bundle_len)
+        let (rscope, gen_raw) = resolve_remote_scope_gen(root, session, permit.clone())
+        let res = run_remote_live(c, rscope, gen_raw, session, permit, _worker, spec_bytes, bundle_path, bundle_len)
         close_client(c)
         res
     }
@@ -1075,9 +1086,9 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
         }
         res
     }
-    fn pull_remote_scene(root: str, session: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> {
+    fn pull_remote_scene(root: str, session: str, permit: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> {
         let c = farm_connect(root, session)?
-        let (rscope, gen_raw) = resolve_scope_gen(root, session)
+        let (rscope, gen_raw) = resolve_remote_scope_gen(root, session, permit.clone())
         let seq = std.sys.Clock.now()
         let tmp = "${dest_path}.tmp.${seq}"
         let open_r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(tmp, .Truncate)
@@ -1088,7 +1099,7 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
                 return .Err(ba_commands.jv.err_io("create pulled scene temp", tmp, e))
             },
         }
-        let pull_r = pull_remote_live(c, rscope, gen_raw, session, pin_bytes, fd, tmp)
+        let pull_r = pull_remote_live(c, rscope, gen_raw, session, permit, pin_bytes, fd, tmp)
         let _: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
         close_client(c)
         match pull_r {

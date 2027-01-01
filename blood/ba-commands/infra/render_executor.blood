@@ -5,8 +5,27 @@ pub fn enabled() -> bool needs { ba_commands.svc.host.RenderExecSvc } {
     ba_commands.svc.host.RenderExecSvc.enabled()
 }
 
-pub fn routing() -> Vec<Option<str>> needs { ba_commands.svc.host.RenderExecSvc } {
-    ba_commands.svc.host.RenderExecSvc.routing()
+pub fn routing(engine: ba_commands.dom.NativeEngine) -> Vec<Option<str>> {
+    let paths: [str; 8] = [
+        "scene.name",
+        "scene.frame_current",
+        "scene.frame_subframe",
+        "scene.camera.name",
+        "scene.render.engine",
+        "scene.render.resolution_x",
+        "scene.render.resolution_y",
+        "scene.render.resolution_percentage",
+    ]
+    let out = Vec.new<Option<str>>()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        match engine.rna_get_json(paths[i].clone()) {
+            .Ok(s) => out.push(.Some(s)),
+            .Err(_) => out.push(.None),
+        }
+        i = i + 1u64
+    }
+    out
 }
 
 pub fn staged_digest(path: str) -> Result<u64, str> needs { std.sys.Fs } {
@@ -147,7 +166,7 @@ priv fn dispatch_inner(
         let cur_authored_rev: u64 = ctx.engine.authored_rev()
         let cur_generation: u64 = ctx.engine.file_generation()
         let revision: u64 = ctx.engine.snapshot().revision
-        let routing_v: Vec<Option<str>> = ba_commands.svc.host.RenderExecSvc.routing()
+        let routing_v: Vec<Option<str>> = routing(ctx.engine)
         let task: ba_commands.svc.types.RenderExecTask = ba_commands.svc.types.RenderExecTask {
             op: op,
             params: params.clone(),
@@ -225,7 +244,7 @@ priv fn dispatch_inner(
     let exact_authored_rev: u64 = ctx.engine.authored_rev()
     let exact_generation: u64 = ctx.engine.file_generation()
     let revision: u64 = ctx.engine.snapshot().revision
-    let routing_v: Vec<Option<str>> = ba_commands.svc.host.RenderExecSvc.routing()
+    let routing_v: Vec<Option<str>> = routing(ctx.engine)
 
     loop {
         let task: ba_commands.svc.types.RenderExecTask = ba_commands.svc.types.RenderExecTask {

@@ -519,7 +519,8 @@ priv fn lc_node_type_from_bl(bl: str) -> str {
     if bl == "ShaderNodeNewGeometry" { return "geometry" }
     if bl == "ShaderNodeMath" { return "math" }
     if bl == "ShaderNodeVectorMath" { return "vector_math" }
-    if bl == "ShaderNodeMix" { return "mix" }
+    if bl == "ShaderNodeMix" { return "mix_color" }
+    if bl == "ShaderNodeMixRGB" { return "mix" }
     if bl == "ShaderNodeValToRGB" { return "rgb_ramp" }
     if bl == "ShaderNodeMapRange" { return "map_range" }
     if bl == "ShaderNodeClamp" { return "clamp" }
@@ -599,7 +600,8 @@ priv fn lc_bl_from_node_type(ty: str) -> str {
         "geometry" => "ShaderNodeNewGeometry"
         "math" => "ShaderNodeMath"
         "vector_math" => "ShaderNodeVectorMath"
-        "mix" => "ShaderNodeMix"
+        "mix" => "ShaderNodeMixRGB"
+        "mix_color" => "ShaderNodeMix"
         "rgb_ramp" => "ShaderNodeValToRGB"
         "map_range" => "ShaderNodeMapRange"
         "clamp" => "ShaderNodeClamp"
@@ -748,6 +750,885 @@ priv fn lc_shader_socket_type(v: ShaderVal) -> str {
     }
 }
 
+priv fn lc_shader_val_str_of(v: ShaderVal) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(s.clone()),
+        .ImagePath { path } => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+priv fn lc_shader_val_bool_of(v: ShaderVal) -> Option<bool> {
+    match v {
+        .Bool { v: b } => .Some(b),
+        .I32 { v: n } => .Some(n != 0i32),
+        .F32 { v: x } => .Some(x != 0.0f32),
+        _ => .None,
+    }
+}
+
+priv fn lc_shader_val_i64_of(v: ShaderVal) -> Option<i64> {
+    match v {
+        .I32 { v: n } => .Some(n.to_i64()),
+        .F32 { v: x } => .Some(std.f32.round(x).to_i64()),
+        .Bool { v: b } => .Some(if b { 1i64 } else { 0i64 }),
+        _ => .None,
+    }
+}
+
+priv fn lc_shader_val_f32_of(v: ShaderVal) -> Option<f32> {
+    match v {
+        .F32 { v: x } => .Some(x),
+        .I32 { v: n } => .Some(n.to_f32()),
+        _ => .None,
+    }
+}
+
+priv fn lc_shader_low(s: str) -> str {
+    std.text.ascii_lower_str(s.clone().trim())
+}
+
+priv fn lc_shader_up(s: str) -> str {
+    std.text.ascii_upper_str(s.clone().trim())
+}
+
+priv fn lc_dom_interp_title(s: str) -> str {
+    let l = lc_shader_low(s)
+    if l == "closest" { return "Closest" }
+    if l == "cubic" { return "Cubic" }
+    if l == "smart" { return "Smart" }
+    "Linear"
+}
+
+priv fn lc_dom_image_extension(s: str) -> str {
+    let l = lc_shader_low(s)
+    if l == "periodic" || l == "repeat" { return "REPEAT" }
+    if l == "clamp" || l == "extend" { return "EXTEND" }
+    if l == "black" || l == "clip" { return "CLIP" }
+    if l == "mirror" { return "MIRROR" }
+    lc_shader_up(s)
+}
+
+priv fn lc_dom_image_projection(s: str) -> str {
+    let l = lc_shader_low(s)
+    if l == "box" { return "BOX" }
+    if l == "sphere" { return "SPHERE" }
+    if l == "tube" { return "TUBE" }
+    "FLAT"
+}
+
+priv fn lc_dom_env_projection(s: str) -> str {
+    let l = lc_shader_low(s)
+    if l == "mirror_ball" { return "MIRROR_BALL" }
+    "EQUIRECTANGULAR"
+}
+
+priv fn lc_dom_noise_type(s: str) -> str {
+    let l = lc_shader_low(s)
+    if l == "multifractal" { return "MULTIFRACTAL" }
+    if l == "fbm" { return "FBM" }
+    if l == "hybrid_multifractal" { return "HYBRID_MULTIFRACTAL" }
+    if l == "ridged_multifractal" { return "RIDGED_MULTIFRACTAL" }
+    if l == "hetero_terrain" { return "HETERO_TERRAIN" }
+    "FBM"
+}
+
+priv fn lc_dom_wave_profile(s: str) -> str {
+    let l = lc_shader_low(s)
+    if l == "sine" || l == "sin" { return "SIN" }
+    if l == "saw" { return "SAW" }
+    if l == "tri" { return "TRI" }
+    lc_shader_up(s)
+}
+
+priv fn lc_dom_vec_rot_type(s: str) -> str {
+    let l = lc_shader_low(s)
+    if l == "axis" || l == "axis_angle" { return "AXIS_ANGLE" }
+    if l == "euler_xyz" { return "EULER_XYZ" }
+    if l == "x_axis" { return "X_AXIS" }
+    if l == "y_axis" { return "Y_AXIS" }
+    if l == "z_axis" { return "Z_AXIS" }
+    lc_shader_up(s)
+}
+
+priv fn lc_shader_prop_apply(
+    mut dn: ba_commands.dom.ShaderNode,
+    ty: str,
+    key: str,
+    val: ShaderVal,
+) -> bool {
+    if ty == "image_texture" {
+        if key == "extension" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("extension".clone(), ba_commands.jv.str_v(lc_dom_image_extension(s)))
+            return true
+        }
+        if key == "interpolation" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("interpolation".clone(), ba_commands.jv.str_v(lc_dom_interp_title(s)))
+            return true
+        }
+        if key == "projection" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("projection".clone(), ba_commands.jv.str_v(lc_dom_image_projection(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "environment_texture" {
+        if key == "interpolation" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("interpolation".clone(), ba_commands.jv.str_v(lc_dom_interp_title(s)))
+            return true
+        }
+        if key == "projection" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("projection".clone(), ba_commands.jv.str_v(lc_dom_env_projection(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "noise_texture" {
+        if key == "dimensions" || key == "noise_dimensions" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("noise_dimensions".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "type" || key == "noise_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("noise_type".clone(), ba_commands.jv.str_v(lc_dom_noise_type(s)))
+            return true
+        }
+        if key == "use_normalize" || key == "normalize" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("normalize".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "voronoi_texture" {
+        if key == "dimensions" || key == "voronoi_dimensions" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("voronoi_dimensions".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "feature" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("feature".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "metric" || key == "distance" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("distance".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "use_normalize" || key == "normalize" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("normalize".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "wave_texture" {
+        if key == "wave_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("wave_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "bands_direction" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("bands_direction".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "rings_direction" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("rings_direction".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "profile" || key == "wave_profile" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("wave_profile".clone(), ba_commands.jv.str_v(lc_dom_wave_profile(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "gradient_texture" {
+        if key == "gradient_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("gradient_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "white_noise_texture" {
+        if key == "dimensions" || key == "noise_dimensions" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("noise_dimensions".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "gabor_texture" {
+        if key == "type" || key == "gabor_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("gabor_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "sky_texture" {
+        if key == "sky_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("sky_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "sun_disc" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("sun_disc".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        if key == "sun_direction" {
+            dn.props.insert("sun_direction".clone(), lc_shader_val_json(val.clone()))
+            return true
+        }
+        if key == "aerosol_density" {
+            let .Some(x) = lc_shader_val_f32_of(val.clone()) else { return false }
+            dn.props.insert("dust_density".clone(), ba_commands.jv.f32_v(x))
+            return true
+        }
+        if key == "dust_density" || key == "air_density" || key == "altitude" || key == "ozone_density" || key == "turbidity" || key == "ground_albedo" || key == "sun_size" || key == "sun_intensity" || key == "sun_elevation" || key == "sun_rotation" {
+            let .Some(x) = lc_shader_val_f32_of(val.clone()) else { return false }
+            dn.props.insert(key.clone(), ba_commands.jv.f32_v(x))
+            return true
+        }
+        return false
+    }
+    if ty == "map_range" {
+        if key == "clamp" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("clamp".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        if key == "range_type" || key == "interpolation_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            let l = lc_shader_low(s)
+            let out = if l == "stepped" { "STEPPED" } else if l == "smoothstep" { "SMOOTHSTEP" } else if l == "smootherstep" { "SMOOTHERSTEP" } else { "LINEAR" }
+            dn.props.insert("interpolation_type".clone(), ba_commands.jv.str_v(out))
+            return true
+        }
+        if key == "data_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("data_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "math" {
+        if key == "math_type" || key == "operation" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("operation".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "use_clamp" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("use_clamp".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "vector_math" {
+        if key == "math_type" || key == "operation" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("operation".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "mix_color" {
+        if key == "blend_type" || key == "mix_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("blend_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "use_clamp" || key == "clamp_factor" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("clamp_factor".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        if key == "use_clamp_result" || key == "clamp_result" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("clamp_result".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        if key == "data_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("data_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "factor_mode" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            let l = lc_shader_low(s)
+            dn.props.insert("factor_mode".clone(), ba_commands.jv.str_v(if l == "non_uniform" { "NON_UNIFORM" } else { "UNIFORM" }))
+            return true
+        }
+        return false
+    }
+    if ty == "mix" {
+        if key == "mix_type" || key == "blend_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("blend_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "use_clamp" || key == "clamp_factor" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("use_clamp".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "normal_map" {
+        if key == "space" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("space".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "attribute" || key == "uv_map" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("uv_map".clone(), ba_commands.jv.str_v(s))
+            return true
+        }
+        if key == "convention" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("convention".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "base" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("base".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "bump" {
+        if key == "invert" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("invert".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "mapping" {
+        if key == "mapping_type" || key == "vector_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("vector_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "displacement" || ty == "vector_displacement" {
+        if key == "space" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("space".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "separate_color" || ty == "combine_color" {
+        if key == "color_type" || key == "mode" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("mode".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "clamp" {
+        if key == "clamp_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("clamp_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "vector_rotate" {
+        if key == "rotate_type" || key == "rotation_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("rotation_type".clone(), ba_commands.jv.str_v(lc_dom_vec_rot_type(s)))
+            return true
+        }
+        if key == "invert" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("invert".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "vector_transform" {
+        if key == "transform_type" || key == "vector_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("vector_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "convert_from" || key == "convert_to" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert(key.clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "attribute" {
+        if key == "attribute" || key == "attribute_name" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("attribute_name".clone(), ba_commands.jv.str_v(s))
+            return true
+        }
+        if key == "attribute_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("attribute_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "vertex_color" {
+        if key == "layer_name" || key == "attribute_name" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("layer_name".clone(), ba_commands.jv.str_v(s.clone()))
+            dn.props.insert("attribute_name".clone(), ba_commands.jv.str_v(s))
+            return true
+        }
+        return false
+    }
+    if ty == "uvmap" {
+        if key == "attribute" || key == "uv_map" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("uv_map".clone(), ba_commands.jv.str_v(s))
+            return true
+        }
+        if key == "from_dupli" || key == "from_instancer" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("from_instancer".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "principled_bsdf" {
+        if key == "distribution" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            let l = lc_shader_low(s)
+            dn.props.insert("distribution".clone(), ba_commands.jv.str_v(if l == "ggx" { "GGX" } else { "MULTI_GGX" }))
+            return true
+        }
+        if key == "subsurface_method" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("subsurface_method".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "glass_bsdf" || ty == "glossy_bsdf" || ty == "refraction_bsdf" || ty == "metallic_bsdf" || ty == "sheen_bsdf" {
+        if key == "distribution" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("distribution".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if ty == "metallic_bsdf" && key == "fresnel_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("fresnel_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "principled_hair_bsdf" {
+        if key == "model" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("model".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        if key == "parametrization" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            let l = lc_shader_low(s)
+            let out = if l == "melanin" || l == "melanin concentration" {
+                "MELANIN"
+            } else if l == "absorption" || l == "absorption coefficient" {
+                "ABSORPTION"
+            } else {
+                "COLOR"
+            }
+            dn.props.insert("parametrization".clone(), ba_commands.jv.str_v(out))
+            return true
+        }
+        return false
+    }
+    if ty == "toon_bsdf" {
+        if key == "component" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("component".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "hair_bsdf" {
+        if key == "component" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            let l = lc_shader_low(s)
+            dn.props.insert("component".clone(), ba_commands.jv.str_v(if l == "transmission" { "Transmission" } else { "Reflection" }))
+            return true
+        }
+        return false
+    }
+    if ty == "subsurface_scattering" {
+        if key == "method" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert("falloff".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
+            return true
+        }
+        return false
+    }
+    if ty == "ambient_occlusion" {
+        if key == "samples" {
+            let .Some(n) = lc_shader_val_i64_of(val.clone()) else { return false }
+            dn.props.insert("samples".clone(), ba_commands.jv.i64_v(n))
+            return true
+        }
+        if key == "inside" || key == "only_local" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert(key.clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "bevel" {
+        if key == "samples" {
+            let .Some(n) = lc_shader_val_i64_of(val.clone()) else { return false }
+            dn.props.insert("samples".clone(), ba_commands.jv.i64_v(n))
+            return true
+        }
+        return false
+    }
+    if ty == "wireframe" {
+        if key == "use_pixel_size" {
+            let .Some(b) = lc_shader_val_bool_of(val.clone()) else { return false }
+            dn.props.insert("use_pixel_size".clone(), ba_commands.jv.bool_v(b))
+            return true
+        }
+        return false
+    }
+    if ty == "brick_texture" {
+        if key == "offset" || key == "squash" {
+            let .Some(x) = lc_shader_val_f32_of(val.clone()) else { return false }
+            dn.props.insert(key.clone(), ba_commands.jv.f32_v(x))
+            return true
+        }
+        if key == "offset_frequency" || key == "squash_frequency" {
+            let .Some(n) = lc_shader_val_i64_of(val.clone()) else { return false }
+            dn.props.insert(key.clone(), ba_commands.jv.i64_v(n))
+            return true
+        }
+        return false
+    }
+    if ty == "magic_texture" {
+        if key == "depth" {
+            let .Some(n) = lc_shader_val_i64_of(val.clone()) else { return false }
+            dn.props.insert("turbulence_depth".clone(), ba_commands.jv.i64_v(n))
+            return true
+        }
+        return false
+    }
+    if ty == "rgb_ramp" {
+        if key == "interpolation" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.color_ramp_interp = lc_shader_up(s)
+            return true
+        }
+        if key == "color_ramp" {
+            match val {
+                .Ramp { stops } => {
+                    dn.color_ramp = stops.clone()
+                    return true
+                },
+                _ => {},
+            }
+            return false
+        }
+        return false
+    }
+    if key == "color_ramp" {
+        match val {
+            .Ramp { stops } => {
+                dn.color_ramp = stops.clone()
+                return true
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn lc_gparam_str(mut gn: ShaderNode, key: str, v: str) {
+    gn.params.insert(key.clone(), ShaderVal.Str { v: v.clone() })
+}
+
+priv fn lc_gparam_bool(mut gn: ShaderNode, key: str, v: bool) {
+    gn.params.insert(key.clone(), ShaderVal.Bool { v: v })
+}
+
+priv fn lc_gparam_i32(mut gn: ShaderNode, key: str, v: i32) {
+    gn.params.insert(key.clone(), ShaderVal.I32 { v: v })
+}
+
+priv fn lc_gparam_f32(mut gn: ShaderNode, key: str, v: f32) {
+    gn.params.insert(key.clone(), ShaderVal.F32 { v: v })
+}
+
+priv fn lc_gparam_f3(mut gn: ShaderNode, key: str, v: [f32; 3]) {
+    gn.params.insert(key.clone(), ShaderVal.Vec3 { v: v })
+}
+
+priv fn lc_shader_props_to_graph(
+    mut gn: ShaderNode,
+    ty: str,
+    props: std.BTreeMap<str, std.json.Value>,
+) {
+    if props.is_empty() { return }
+    if ty == "image_texture" {
+        if props.contains("extension") {
+            let raw = lc_dom_prop_str(props.clone(), "extension", "")
+            let u = lc_shader_up(raw)
+            let out = if u == "REPEAT" { "periodic" } else if u == "EXTEND" { "clamp" } else if u == "CLIP" { "black" } else if u == "MIRROR" { "mirror" } else { "periodic" }
+            lc_gparam_str(mut gn, "extension", out)
+        }
+        if props.contains("interpolation") {
+            let l = lc_shader_low(lc_dom_prop_str(props.clone(), "interpolation", "Linear"))
+            lc_gparam_str(mut gn, "interpolation", l)
+        }
+        if props.contains("projection") {
+            let l = lc_shader_low(lc_dom_prop_str(props.clone(), "projection", "FLAT"))
+            lc_gparam_str(mut gn, "projection", l)
+        }
+        return
+    }
+    if ty == "environment_texture" {
+        if props.contains("interpolation") {
+            let l = lc_shader_low(lc_dom_prop_str(props.clone(), "interpolation", "Linear"))
+            lc_gparam_str(mut gn, "interpolation", l)
+        }
+        if props.contains("projection") {
+            let l = lc_shader_low(lc_dom_prop_str(props.clone(), "projection", "EQUIRECTANGULAR"))
+            lc_gparam_str(mut gn, "projection", l)
+        }
+        return
+    }
+    if ty == "noise_texture" {
+        if props.contains("noise_dimensions") {
+            lc_gparam_str(mut gn, "dimensions", lc_shader_up(lc_dom_prop_str(props.clone(), "noise_dimensions", "3D")))
+        }
+        if props.contains("noise_type") {
+            let u = lc_shader_up(lc_dom_prop_str(props.clone(), "noise_type", "FBM"))
+            let out = if u == "MULTIFRACTAL" { "multifractal" } else if u == "HYBRID_MULTIFRACTAL" { "hybrid_multifractal" } else if u == "RIDGED_MULTIFRACTAL" { "ridged_multifractal" } else if u == "HETERO_TERRAIN" { "hetero_terrain" } else { "fBM" }
+            lc_gparam_str(mut gn, "type", out)
+        }
+        if props.contains("normalize") {
+            lc_gparam_bool(mut gn, "use_normalize", lc_dom_prop_bool(props.clone(), "normalize", true))
+        }
+        return
+    }
+    if ty == "voronoi_texture" {
+        if props.contains("voronoi_dimensions") {
+            lc_gparam_str(mut gn, "dimensions", lc_shader_up(lc_dom_prop_str(props.clone(), "voronoi_dimensions", "3D")))
+        }
+        if props.contains("feature") {
+            lc_gparam_str(mut gn, "feature", lc_shader_low(lc_dom_prop_str(props.clone(), "feature", "F1")))
+        }
+        if props.contains("distance") {
+            lc_gparam_str(mut gn, "metric", lc_shader_low(lc_dom_prop_str(props.clone(), "distance", "EUCLIDEAN")))
+        }
+        if props.contains("normalize") {
+            lc_gparam_bool(mut gn, "use_normalize", lc_dom_prop_bool(props.clone(), "normalize", false))
+        }
+        return
+    }
+    if ty == "wave_texture" {
+        if props.contains("wave_type") { lc_gparam_str(mut gn, "wave_type", lc_shader_low(lc_dom_prop_str(props.clone(), "wave_type", "BANDS"))) }
+        if props.contains("bands_direction") { lc_gparam_str(mut gn, "bands_direction", lc_shader_low(lc_dom_prop_str(props.clone(), "bands_direction", "X"))) }
+        if props.contains("rings_direction") { lc_gparam_str(mut gn, "rings_direction", lc_shader_low(lc_dom_prop_str(props.clone(), "rings_direction", "X"))) }
+        if props.contains("wave_profile") {
+            let u = lc_shader_up(lc_dom_prop_str(props.clone(), "wave_profile", "SIN"))
+            let out = if u == "SAW" { "saw" } else if u == "TRI" { "tri" } else { "sine" }
+            lc_gparam_str(mut gn, "profile", out)
+        }
+        return
+    }
+    if ty == "gradient_texture" {
+        if props.contains("gradient_type") { lc_gparam_str(mut gn, "gradient_type", lc_shader_low(lc_dom_prop_str(props.clone(), "gradient_type", "LINEAR"))) }
+        return
+    }
+    if ty == "white_noise_texture" {
+        if props.contains("noise_dimensions") { lc_gparam_str(mut gn, "dimensions", lc_shader_up(lc_dom_prop_str(props.clone(), "noise_dimensions", "3D"))) }
+        return
+    }
+    if ty == "gabor_texture" {
+        if props.contains("gabor_type") { lc_gparam_str(mut gn, "type", lc_shader_up(lc_dom_prop_str(props.clone(), "gabor_type", "2D"))) }
+        return
+    }
+    if ty == "sky_texture" {
+        if props.contains("sky_type") { lc_gparam_str(mut gn, "sky_type", lc_shader_low(lc_dom_prop_str(props.clone(), "sky_type", "PREETHAM"))) }
+        if props.contains("sun_disc") { lc_gparam_bool(mut gn, "sun_disc", lc_dom_prop_bool(props.clone(), "sun_disc", true)) }
+        if props.contains("sun_direction") { lc_gparam_f3(mut gn, "sun_direction", lc_dom_prop_f3(props.clone(), "sun_direction", [0.0f32, 0.0f32, 1.0f32])) }
+        if props.contains("dust_density") { lc_gparam_f32(mut gn, "aerosol_density", lc_dom_prop_f64(props.clone(), "dust_density", 1.0f64).to_f32()) }
+        if props.contains("air_density") { lc_gparam_f32(mut gn, "air_density", lc_dom_prop_f64(props.clone(), "air_density", 1.0f64).to_f32()) }
+        if props.contains("altitude") { lc_gparam_f32(mut gn, "altitude", lc_dom_prop_f64(props.clone(), "altitude", 0.0f64).to_f32()) }
+        if props.contains("ozone_density") { lc_gparam_f32(mut gn, "ozone_density", lc_dom_prop_f64(props.clone(), "ozone_density", 1.0f64).to_f32()) }
+        if props.contains("turbidity") { lc_gparam_f32(mut gn, "turbidity", lc_dom_prop_f64(props.clone(), "turbidity", 2.2f64).to_f32()) }
+        if props.contains("ground_albedo") { lc_gparam_f32(mut gn, "ground_albedo", lc_dom_prop_f64(props.clone(), "ground_albedo", 0.0f64).to_f32()) }
+        if props.contains("sun_size") { lc_gparam_f32(mut gn, "sun_size", lc_dom_prop_f64(props.clone(), "sun_size", 0.545f64).to_f32()) }
+        if props.contains("sun_intensity") { lc_gparam_f32(mut gn, "sun_intensity", lc_dom_prop_f64(props.clone(), "sun_intensity", 1.0f64).to_f32()) }
+        if props.contains("sun_elevation") { lc_gparam_f32(mut gn, "sun_elevation", lc_dom_prop_f64(props.clone(), "sun_elevation", 0.0f64).to_f32()) }
+        if props.contains("sun_rotation") { lc_gparam_f32(mut gn, "sun_rotation", lc_dom_prop_f64(props.clone(), "sun_rotation", 0.0f64).to_f32()) }
+        return
+    }
+    if ty == "map_range" {
+        if props.contains("clamp") { lc_gparam_bool(mut gn, "clamp", lc_dom_prop_bool(props.clone(), "clamp", true)) }
+        if props.contains("interpolation_type") { lc_gparam_str(mut gn, "range_type", lc_shader_low(lc_dom_prop_str(props.clone(), "interpolation_type", "LINEAR"))) }
+        if props.contains("data_type") { lc_gparam_str(mut gn, "data_type", lc_shader_low(lc_dom_prop_str(props.clone(), "data_type", "FLOAT"))) }
+        return
+    }
+    if ty == "math" {
+        if props.contains("operation") { lc_gparam_str(mut gn, "math_type", lc_shader_low(lc_dom_prop_str(props.clone(), "operation", "ADD"))) }
+        if props.contains("use_clamp") { lc_gparam_bool(mut gn, "use_clamp", lc_dom_prop_bool(props.clone(), "use_clamp", false)) }
+        return
+    }
+    if ty == "vector_math" {
+        if props.contains("operation") { lc_gparam_str(mut gn, "math_type", lc_shader_low(lc_dom_prop_str(props.clone(), "operation", "ADD"))) }
+        return
+    }
+    if ty == "mix_color" {
+        if props.contains("blend_type") { lc_gparam_str(mut gn, "blend_type", lc_shader_low(lc_dom_prop_str(props.clone(), "blend_type", "MIX"))) }
+        if props.contains("clamp_factor") { lc_gparam_bool(mut gn, "use_clamp", lc_dom_prop_bool(props.clone(), "clamp_factor", true)) }
+        if props.contains("clamp_result") { lc_gparam_bool(mut gn, "use_clamp_result", lc_dom_prop_bool(props.clone(), "clamp_result", false)) }
+        return
+    }
+    if ty == "mix" {
+        if props.contains("blend_type") { lc_gparam_str(mut gn, "mix_type", lc_shader_low(lc_dom_prop_str(props.clone(), "blend_type", "MIX"))) }
+        if props.contains("use_clamp") { lc_gparam_bool(mut gn, "use_clamp", lc_dom_prop_bool(props.clone(), "use_clamp", false)) }
+        return
+    }
+    if ty == "normal_map" {
+        if props.contains("space") { lc_gparam_str(mut gn, "space", lc_shader_low(lc_dom_prop_str(props.clone(), "space", "TANGENT"))) }
+        if props.contains("uv_map") { lc_gparam_str(mut gn, "attribute", lc_dom_prop_str(props.clone(), "uv_map", "")) }
+        if props.contains("convention") { lc_gparam_str(mut gn, "convention", lc_shader_low(lc_dom_prop_str(props.clone(), "convention", "OPENGL"))) }
+        if props.contains("base") { lc_gparam_str(mut gn, "base", lc_shader_low(lc_dom_prop_str(props.clone(), "base", "DISPLACED"))) }
+        return
+    }
+    if ty == "bump" {
+        if props.contains("invert") { lc_gparam_bool(mut gn, "invert", lc_dom_prop_bool(props.clone(), "invert", false)) }
+        return
+    }
+    if ty == "mapping" {
+        if props.contains("vector_type") { lc_gparam_str(mut gn, "mapping_type", lc_shader_low(lc_dom_prop_str(props.clone(), "vector_type", "POINT"))) }
+        return
+    }
+    if ty == "displacement" || ty == "vector_displacement" {
+        if props.contains("space") { lc_gparam_str(mut gn, "space", lc_shader_low(lc_dom_prop_str(props.clone(), "space", "OBJECT"))) }
+        return
+    }
+    if ty == "separate_color" || ty == "combine_color" {
+        if props.contains("mode") { lc_gparam_str(mut gn, "color_type", lc_shader_low(lc_dom_prop_str(props.clone(), "mode", "RGB"))) }
+        return
+    }
+    if ty == "clamp" {
+        if props.contains("clamp_type") { lc_gparam_str(mut gn, "clamp_type", lc_shader_low(lc_dom_prop_str(props.clone(), "clamp_type", "MINMAX"))) }
+        return
+    }
+    if ty == "vector_rotate" {
+        if props.contains("rotation_type") {
+            let u = lc_shader_up(lc_dom_prop_str(props.clone(), "rotation_type", "AXIS_ANGLE"))
+            let out = if u == "AXIS_ANGLE" { "axis" } else if u == "EULER_XYZ" { "euler_xyz" } else if u == "X_AXIS" { "x_axis" } else if u == "Y_AXIS" { "y_axis" } else if u == "Z_AXIS" { "z_axis" } else { "axis" }
+            lc_gparam_str(mut gn, "rotate_type", out)
+        }
+        if props.contains("invert") { lc_gparam_bool(mut gn, "invert", lc_dom_prop_bool(props.clone(), "invert", false)) }
+        return
+    }
+    if ty == "vector_transform" {
+        if props.contains("vector_type") { lc_gparam_str(mut gn, "transform_type", lc_shader_low(lc_dom_prop_str(props.clone(), "vector_type", "VECTOR"))) }
+        if props.contains("convert_from") { lc_gparam_str(mut gn, "convert_from", lc_shader_low(lc_dom_prop_str(props.clone(), "convert_from", "WORLD"))) }
+        if props.contains("convert_to") { lc_gparam_str(mut gn, "convert_to", lc_shader_low(lc_dom_prop_str(props.clone(), "convert_to", "OBJECT"))) }
+        return
+    }
+    if ty == "attribute" {
+        if props.contains("attribute_name") { lc_gparam_str(mut gn, "attribute", lc_dom_prop_str(props.clone(), "attribute_name", "")) }
+        if props.contains("attribute_type") { lc_gparam_str(mut gn, "attribute_type", lc_shader_low(lc_dom_prop_str(props.clone(), "attribute_type", "GEOMETRY"))) }
+        return
+    }
+    if ty == "vertex_color" {
+        if props.contains("layer_name") { lc_gparam_str(mut gn, "layer_name", lc_dom_prop_str(props.clone(), "layer_name", "")) }
+        else if props.contains("attribute_name") { lc_gparam_str(mut gn, "layer_name", lc_dom_prop_str(props.clone(), "attribute_name", "")) }
+        return
+    }
+    if ty == "uvmap" {
+        if props.contains("uv_map") { lc_gparam_str(mut gn, "attribute", lc_dom_prop_str(props.clone(), "uv_map", "")) }
+        if props.contains("from_instancer") { lc_gparam_bool(mut gn, "from_dupli", lc_dom_prop_bool(props.clone(), "from_instancer", false)) }
+        return
+    }
+    if ty == "principled_bsdf" {
+        if props.contains("distribution") { lc_gparam_str(mut gn, "distribution", lc_shader_low(lc_dom_prop_str(props.clone(), "distribution", "MULTI_GGX"))) }
+        if props.contains("subsurface_method") { lc_gparam_str(mut gn, "subsurface_method", lc_shader_low(lc_dom_prop_str(props.clone(), "subsurface_method", "RANDOM_WALK"))) }
+        return
+    }
+    if ty == "glass_bsdf" || ty == "glossy_bsdf" || ty == "refraction_bsdf" || ty == "metallic_bsdf" || ty == "sheen_bsdf" {
+        if props.contains("distribution") { lc_gparam_str(mut gn, "distribution", lc_shader_low(lc_dom_prop_str(props.clone(), "distribution", "GGX"))) }
+        if ty == "metallic_bsdf" && props.contains("fresnel_type") { lc_gparam_str(mut gn, "fresnel_type", lc_shader_low(lc_dom_prop_str(props.clone(), "fresnel_type", "F82"))) }
+        return
+    }
+    if ty == "principled_hair_bsdf" {
+        if props.contains("model") {
+            let u = lc_shader_up(lc_dom_prop_str(props.clone(), "model", "CHIANG"))
+            lc_gparam_str(mut gn, "model", if u == "HUANG" { "Huang" } else { "Chiang" })
+        }
+        if props.contains("parametrization") {
+            let u = lc_shader_up(lc_dom_prop_str(props.clone(), "parametrization", "COLOR"))
+            let out = if u == "MELANIN" { "Melanin concentration" } else if u == "ABSORPTION" { "Absorption coefficient" } else { "Direct coloring" }
+            lc_gparam_str(mut gn, "parametrization", out)
+        }
+        return
+    }
+    if ty == "toon_bsdf" {
+        if props.contains("component") { lc_gparam_str(mut gn, "component", lc_shader_low(lc_dom_prop_str(props.clone(), "component", "DIFFUSE"))) }
+        return
+    }
+    if ty == "hair_bsdf" {
+        if props.contains("component") { lc_gparam_str(mut gn, "component", lc_shader_low(lc_dom_prop_str(props.clone(), "component", "Reflection"))) }
+        return
+    }
+    if ty == "subsurface_scattering" {
+        if props.contains("falloff") { lc_gparam_str(mut gn, "method", lc_shader_low(lc_dom_prop_str(props.clone(), "falloff", "BURLEY"))) }
+        return
+    }
+    if ty == "ambient_occlusion" {
+        if props.contains("samples") { lc_gparam_i32(mut gn, "samples", lc_dom_prop_i64(props.clone(), "samples", 16i64).to_i32()) }
+        if props.contains("inside") { lc_gparam_bool(mut gn, "inside", lc_dom_prop_bool(props.clone(), "inside", false)) }
+        if props.contains("only_local") { lc_gparam_bool(mut gn, "only_local", lc_dom_prop_bool(props.clone(), "only_local", false)) }
+        return
+    }
+    if ty == "bevel" {
+        if props.contains("samples") { lc_gparam_i32(mut gn, "samples", lc_dom_prop_i64(props.clone(), "samples", 4i64).to_i32()) }
+        return
+    }
+    if ty == "wireframe" {
+        if props.contains("use_pixel_size") { lc_gparam_bool(mut gn, "use_pixel_size", lc_dom_prop_bool(props.clone(), "use_pixel_size", false)) }
+        return
+    }
+    if ty == "brick_texture" {
+        if props.contains("offset") { lc_gparam_f32(mut gn, "offset", lc_dom_prop_f64(props.clone(), "offset", 0.5f64).to_f32()) }
+        if props.contains("offset_frequency") { lc_gparam_i32(mut gn, "offset_frequency", lc_dom_prop_i64(props.clone(), "offset_frequency", 2i64).to_i32()) }
+        if props.contains("squash") { lc_gparam_f32(mut gn, "squash", lc_dom_prop_f64(props.clone(), "squash", 1.0f64).to_f32()) }
+        if props.contains("squash_frequency") { lc_gparam_i32(mut gn, "squash_frequency", lc_dom_prop_i64(props.clone(), "squash_frequency", 2i64).to_i32()) }
+        return
+    }
+    if ty == "magic_texture" {
+        if props.contains("turbulence_depth") { lc_gparam_i32(mut gn, "depth", lc_dom_prop_i64(props.clone(), "turbulence_depth", 2i64).to_i32()) }
+        return
+    }
+}
+
 priv fn lc_u64_contains(list: [u64], needle: u64) -> bool {
     for i in 0u64..list.len() {
         if list[i] == needle { return true }
@@ -776,7 +1657,13 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
         }
         for j in 0u64..dn.inputs.len() {
             let sock = dn.inputs[j]
-            let key = lc_param_key_from_socket(sock.name.clone(), sock.identifier.clone())
+            let key0 = lc_param_key_from_socket(sock.name.clone(), sock.identifier.clone())
+            let key = key0.clone()
+            if ty == "mix_color" {
+                if key0 == "a_color" || key0 == "a_vector" || key0 == "a_float" { key = "a".clone() }
+                else if key0 == "b_color" || key0 == "b_vector" || key0 == "b_float" { key = "b".clone() }
+                else if key0 == "factor_float" || key0 == "factor_vector" { key = "fac".clone() }
+            }
             let img: Option<str> = if key == "filename" || key == "ies" { dn.image.clone() } else { .None }
             match lc_shader_val_from_json(sock.default_value.clone(), sock.socket_type.clone(), key.clone(), img) {
                 .Some(val) => gn.params.insert(key, move val),
@@ -786,6 +1673,9 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
         if !dn.color_ramp.is_empty() {
             gn.params.insert("color_ramp".clone(), move ShaderVal.Ramp { stops: dn.color_ramp.clone() })
         }
+        if ty == "rgb_ramp" && !dn.color_ramp_interp.is_empty() {
+            gn.params.insert("interpolation".clone(), ShaderVal.Str { v: dn.color_ramp_interp.clone() })
+        }
         match dn.image {
             .Some(path) => {
                 if !gn.params.contains("filename") {
@@ -794,6 +1684,7 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
             },
             .None => {},
         }
+        lc_shader_props_to_graph(mut gn, ty.clone(), dn.props.clone())
         g.nodes.push(move gn)
     }
     g.next_node_id = if max_id == std.u32.MAX { std.u32.MAX } else { max_id + 1u32 }
@@ -896,11 +1787,25 @@ priv fn lc_node_tree_from_graph(
         let nm = if gn.label.is_empty() { gn.node_type.clone() } else { gn.label.clone() }
         let dn = ba_commands.dom.ShaderNode.new(gn.id.to_u64(), nm.clone(), bl.clone())
         dn.label = gn.label.clone()
+        if gn.node_type == "mix_color" {
+            dn.props.insert("data_type".clone(), ba_commands.jv.str_v("RGBA".clone()))
+            dn.props.insert("factor_mode".clone(), ba_commands.jv.str_v("UNIFORM".clone()))
+            dn.props.insert("blend_type".clone(), ba_commands.jv.str_v("MIX".clone()))
+            dn.props.insert("clamp_factor".clone(), ba_commands.jv.bool_v(true))
+            dn.props.insert("clamp_result".clone(), ba_commands.jv.bool_v(false))
+        }
+        if gn.node_type == "mix" {
+            dn.props.insert("blend_type".clone(), ba_commands.jv.str_v("MIX".clone()))
+            dn.props.insert("use_clamp".clone(), ba_commands.jv.bool_v(false))
+        }
         let entries = gn.params.clone().into_entries()
         for ei in 0u64..entries.len() {
             let entry = entries[ei]
             let key = entry.0.clone()
             let val = entry.1.clone()
+            if lc_shader_prop_apply(mut dn, gn.node_type.clone(), key.clone(), val.clone()) {
+                continue
+            }
             let ty = lc_shader_socket_type(val.clone())
             let sock = ba_commands.dom.ShaderSocket.new(sid, key.clone(), key.clone(), ty.clone(), false)
             sid = sid + 1u64
@@ -1603,7 +2508,7 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
         },
         target_name: target_name,
         params: params,
-        enabled: md.show_viewport,
+        enabled: md.show_viewport || md.show_render,
         show_viewport: md.show_viewport,
         show_render: md.show_render,
     }
@@ -1611,8 +2516,13 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
 
 priv fn lc_modifier_to_dom(entry: ModifierEntry, id: u64) -> ba_commands.dom.ModifierData {
     let md = ba_commands.dom.ModifierData.new(id, entry.name.clone(), lc_modifier_kind_to_str(entry.kind))
-    md.show_viewport = entry.show_viewport && entry.enabled
-    md.show_render = entry.show_render
+    if !entry.enabled && entry.show_viewport && entry.show_render {
+        md.show_viewport = false
+        md.show_render = false
+    } else {
+        md.show_viewport = entry.show_viewport
+        md.show_render = entry.show_render
+    }
     let spec = entry.spec
     if entry.kind == BA_MOD_SUBSURF {
         md.props.insert("levels".clone(), ba_commands.jv.i64_v(spec.count.to_i64()))
@@ -3000,6 +3910,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
     }
     // Remove reserved keys from idprops to keep round-trip clean
     let _ = st.idprops.remove("ba_extensions".clone())
+    let _ = st.idprops.remove(lc_AUX_KEY.clone())
     for oi in 0u64..st.objects.len() {
         let _ = st.objects[oi].idprops.remove("ba_actor".clone())
         let keys = st.objects[oi].idprops.clone().into_entries()
@@ -3109,28 +4020,60 @@ priv fn lc_aux_encode_hex(scene: SceneState) -> Option<str> {
     }
 }
 
+priv fn lc_aux_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Option<u8>.Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return Option<u8>.Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return Option<u8>.Some(b - 55u8) }
+    Option<u8>.None
+}
+
+priv fn lc_aux_decode_hex_bytes(raw: [u8]) -> Option<SceneState> {
+    if raw.len() % 2u64 != 0u64 { return Option<SceneState>.None }
+    let decoded = Vec.with_capacity<u8>(raw.len() / 2u64)
+    let i = 0u64
+    while i < raw.len() {
+        let hi = lc_aux_hex_nibble(raw[i])
+        let lo = lc_aux_hex_nibble(raw[i + 1u64])
+        let hv = match hi { .Some(v) => v, .None => return Option<SceneState>.None }
+        let lv = match lo { .Some(v) => v, .None => return Option<SceneState>.None }
+        decoded.push(hv * 16u8 + lv)
+        i = i + 2u64
+    }
+    let sr = try standalone_decode_scene_or_fail(decoded.view_of(), true)
+    match sr {
+        .Ok(scene) => Option<SceneState>.Some(scene),
+        .Err(_) => Option<SceneState>.None,
+    }
+}
+
 priv fn lc_aux_decode(doc: ba_commands.dom.MemDoc) -> Option<SceneState> {
     match doc.extra_props.get_cloned(lc_AUX_KEY.clone()) {
-        .Some(v) => {
-            match v {
-                .Str { value } => {
-                    let hr = try std.enc.hex_decode_vec(value.clone())
-                    match hr {
-                        .Ok(bytes) => {
-                            let sr = try standalone_decode_scene_or_fail(bytes.view_of(), true)
-                            match sr {
-                                .Ok(scene) => Option<SceneState>.Some(scene),
-                                .Err(_) => Option<SceneState>.None,
-                            }
-                        },
-                        .Err(_) => Option<SceneState>.None,
-                    }
-                },
-                _ => Option<SceneState>.None,
-            }
+        .Some(v) => match v {
+            .Str { value } => {
+                let hr = try std.enc.hex_decode_vec(value.clone())
+                match hr {
+                    .Ok(bytes) => {
+                        let sr = try standalone_decode_scene_or_fail(bytes.view_of(), true)
+                        match sr {
+                            .Ok(scene) => return Option<SceneState>.Some(scene),
+                            .Err(_) => {},
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            },
+            _ => {},
         },
-        .None => Option<SceneState>.None,
+        .None => {},
     }
+    match lc_active_scene_idx(doc.clone()) {
+        .Some(si) => match doc.scenes[si].idprop_bytes.get_cloned(lc_AUX_KEY.clone()) {
+            .Some(raw) => return lc_aux_decode_hex_bytes(raw.view_of()),
+            .None => {},
+        },
+        .None => {},
+    }
+    Option<SceneState>.None
 }
 
 priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
@@ -4000,10 +4943,14 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         },
         .None => {},
     }
-    // Auxiliary blob
+    // Auxiliary blob (also persisted as scene idprop bytes for .blend round trips)
     if lc_aux_needs(scene.clone()) {
         match lc_aux_encode_hex(scene.clone()) {
-            .Some(h) => doc.extra_props.insert(lc_AUX_KEY.clone(), ba_commands.jv.str_v(h)),
+            .Some(h) => {
+                doc.extra_props.insert(lc_AUX_KEY.clone(), ba_commands.jv.str_v(h.clone()))
+                let hb = std.bytes.of_str(h).view_of()
+                doc.scenes[doc.scenes.len() - 1u64].idprop_bytes.insert(lc_AUX_KEY.clone(), lc_vec_u8_copy(hb))
+            },
             .None => {},
         }
     }
@@ -4180,9 +5127,20 @@ priv fn lc_host_import_from_model(model: ba_commands.assets.model.Model, stem: s
     }
     let skins = model.skins.clone()
     let meshes = Vec.new<MeshData>()
+    let mesh_names = Vec.new<str>()
     for mi in 0u64..model.meshes.len() {
         let m = model.meshes[mi].clone()
-        let md = MeshData.new(lc_u32(mi), m.name.clone())
+        let md_name = if !m.name.is_empty() {
+            m.name.clone()
+        } else if model.meshes.len() == 1u64 && !stem.is_empty() {
+            stem.clone()
+        } else if !stem.is_empty() {
+            "${stem}.${mi}"
+        } else {
+            "Mesh_${mi}".clone()
+        }
+        let md = MeshData.new(lc_u32(mi), md_name)
+        mesh_names.push(md.name.clone())
         md.positions = m.positions.clone()
         for i in 0u64..m.edges.len() {
             md.edges.push([m.edges[i][0u64].to_i32(), m.edges[i][1u64].to_i32()])
@@ -4269,7 +5227,11 @@ priv fn lc_host_import_from_model(model: ba_commands.assets.model.Model, stem: s
                 })
             }
         }
-        if !m.weights.is_empty() {
+        let has_any_weight = false
+        for vi in 0u64..m.weights.len() {
+            if m.weights[vi].len() > 0u64 { has_any_weight = true; break }
+        }
+        if has_any_weight {
             let joint_names = Vec.new<str>()
             match m.skin {
                 .Some(si) => {
@@ -4324,6 +5286,7 @@ priv fn lc_host_import_from_model(model: ba_commands.assets.model.Model, stem: s
         materials: mats,
         joints: joints,
         rig_name: rig_name,
+        mesh_names: move mesh_names,
     }
 }
 
@@ -5019,6 +5982,57 @@ priv fn lc_gltf_accessor_u32(root: std.json.Value, buffers: Vec<Vec<u8>>, idx: u
     .Ok(out)
 }
 
+priv fn lc_gltf_accessor_u32_vec(root: std.json.Value, buffers: Vec<Vec<u8>>, idx: u64) -> Result<Vec<u32>, str> {
+    let accs = ba_commands.jv.items(ba_commands.jv.get_or_null(root.clone(), "accessors"))
+    if idx >= accs.len() { return .Err("glTF accessor index out of range") }
+    let acc = accs[idx].clone()
+    let count = ba_commands.jv.u64_at(acc.clone(), "count") ?? 0u64
+    let ty = ba_commands.jv.str_at(acc.clone(), "type") ?? "SCALAR".clone()
+    let comps = lc_gltf_comps(ty)
+    let comp = ba_commands.jv.u64_at(acc.clone(), "componentType") ?? 5125u64
+    let csize = lc_gltf_comp_size(comp)
+    if !ba_commands.jv.has_non_null(acc.clone(), "bufferView") {
+        let out = Vec.new<u32>()
+        for _ in 0u64..(count * comps) { out.push(0u32) }
+        return .Ok(out)
+    }
+    let bvi = ba_commands.jv.u64_at(acc.clone(), "bufferView") ?? 0u64
+    let bvs = ba_commands.jv.items(ba_commands.jv.get_or_null(root.clone(), "bufferViews"))
+    if bvi >= bvs.len() { return .Err("glTF bufferView index out of range") }
+    let bv = bvs[bvi].clone()
+    let bfi = ba_commands.jv.u64_at(bv.clone(), "buffer") ?? 0u64
+    if bfi >= buffers.len() { return .Err("glTF buffer index out of range") }
+    let buf = buffers[bfi].clone()
+    let bv_off = ba_commands.jv.u64_at(bv.clone(), "byteOffset") ?? 0u64
+    let acc_off = ba_commands.jv.u64_at(acc.clone(), "byteOffset") ?? 0u64
+    let elem = comps * csize
+    let stride_raw = ba_commands.jv.u64_at(bv.clone(), "byteStride") ?? 0u64
+    let stride = if stride_raw == 0u64 { elem } else { stride_raw }
+    let out = Vec.with_capacity<u32>(count * comps)
+    for i in 0u64..count {
+        let base = bv_off + acc_off + i * stride
+        if base + elem > buf.len() || base < bv_off {
+            return .Err("truncated glTF integer accessor")
+        }
+        for k in 0u64..comps {
+            let at = base + k * csize
+            if comp == 5125u64 {
+                out.push(load_u32_le(buf.view_of(), at))
+            } else if comp == 5123u64 {
+                out.push(load_u16_le(buf.view_of(), at).to_u32())
+            } else if comp == 5121u64 {
+                out.push(buf[at].to_u32())
+            } else if comp == 5122u64 {
+                let x = load_u16_le(buf.view_of(), at).to_i32()
+                out.push(if x < 0i32 { 0u32 } else { x.to_u32() })
+            } else {
+                out.push(buf[at].to_u32())
+            }
+        }
+    }
+    .Ok(out)
+}
+
 priv fn lc_gltf_load_buffers(root: std.json.Value, bin_opt: Option<Vec<u8>>, dir: str) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs } {
     let bufs = Vec.new<Vec<u8>>()
     let arr = ba_commands.jv.items(ba_commands.jv.get_or_null(root.clone(), "buffers"))
@@ -5138,6 +6152,12 @@ priv fn lc_gltf_import_model_basic(bytes: [u8], stem: str, dir: str) -> Result<b
             joints: Vec.new<ba_commands.assets.model.Joint>(),
         }
         let js = ba_commands.jv.items(ba_commands.jv.get_or_null(sj.clone(), "joints"))
+        let joint_node_map = Map.new<u64, u64>()
+        for ji in 0u64..js.len() {
+            let nidx = js[ji].as_i64() ?? 0i64
+            let nidx_u = if nidx < 0i64 { 0u64 } else { nidx.to_u64() }
+            joint_node_map.insert(nidx_u, ji)
+        }
         for ji in 0u64..js.len() {
             let nidx = js[ji].as_i64() ?? 0i64
             let nidx_u = if nidx < 0i64 { 0u64 } else { nidx.to_u64() }
@@ -5149,7 +6169,10 @@ priv fn lc_gltf_import_model_basic(bytes: [u8], stem: str, dir: str) -> Result<b
             }
             let jname = ba_commands.jv.str_at(node.clone(), "name") ?? "Joint_$ji".clone()
             let parent: Option<u64> = if nidx_u < parent_of.len() && parent_of[nidx_u] >= 0i64 {
-                Option<u64>.Some(parent_of[nidx_u].to_u64())
+                match joint_node_map.get_cloned(parent_of[nidx_u].to_u64()) {
+                    .Some(pji) => Option<u64>.Some(pji),
+                    .None => Option<u64>.None,
+                }
             } else {
                 Option<u64>.None
             }
@@ -5164,9 +6187,35 @@ priv fn lc_gltf_import_model_basic(bytes: [u8], stem: str, dir: str) -> Result<b
         model.skins.push(move sk)
     }
     let meshes_json = ba_commands.jv.items(ba_commands.jv.get_or_null(root.clone(), "meshes"))
+    let mesh_node_names = Vec.new<Option<str>>()
+    for _i in 0u64..meshes_json.len() { mesh_node_names.push(Option<str>.None) }
+    for ni in 0u64..nodes_json.len() {
+        let nj = nodes_json[ni].clone()
+        match ba_commands.jv.u64_at(nj.clone(), "mesh") {
+            .Some(midx) => {
+                if midx < mesh_node_names.len() {
+                    let empty_slot = match mesh_node_names[midx] { .Some(_) => false, .None => true }
+                    if empty_slot {
+                        let nn = ba_commands.jv.str_at(nj.clone(), "name") ?? "".clone()
+                        if !nn.is_empty() { mesh_node_names[midx] = Option<str>.Some(nn) }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
     for mi in 0u64..meshes_json.len() {
         let mj = meshes_json[mi].clone()
-        let mm = ba_commands.assets.model.Mesh.new(ba_commands.jv.str_at(mj.clone(), "name") ?? "Mesh_$mi".clone())
+        let mesh_name_raw = ba_commands.jv.str_at(mj.clone(), "name") ?? "".clone()
+        let node_name = match mesh_node_names[mi] { .Some(v) => v, .None => "".clone() }
+        let picked_name = if !node_name.is_empty() {
+            node_name
+        } else if !mesh_name_raw.is_empty() {
+            mesh_name_raw
+        } else {
+            "Mesh_$mi".clone()
+        }
+        let mm = ba_commands.assets.model.Mesh.new(picked_name)
         mm.face_offsets.push(0u32)
         let color_out = Vec.new<[f32; 4]>()
         let prims = ba_commands.jv.items(ba_commands.jv.get_or_null(mj.clone(), "primitives"))
@@ -5219,12 +6268,12 @@ priv fn lc_gltf_import_model_basic(bytes: [u8], stem: str, dir: str) -> Result<b
             let has_colors = colors.len() >= pcount * 3u64
             let joints_f = if ba_commands.jv.has_non_null(attrs.clone(), "JOINTS_0") {
                 let ji = ba_commands.jv.u64_at(attrs.clone(), "JOINTS_0") ?? 0u64
-                match lc_gltf_accessor_f32(root.clone(), buffers.clone(), ji) {
+                match lc_gltf_accessor_u32_vec(root.clone(), buffers.clone(), ji) {
                     .Ok(v) => v,
                     .Err(e) => return .Err(e),
                 }
             } else {
-                Vec.new<f32>()
+                Vec.new<u32>()
             }
             let weights_f = if ba_commands.jv.has_non_null(attrs.clone(), "WEIGHTS_0") {
                 let wi = ba_commands.jv.u64_at(attrs.clone(), "WEIGHTS_0") ?? 0u64
@@ -5242,7 +6291,7 @@ priv fn lc_gltf_import_model_basic(bytes: [u8], stem: str, dir: str) -> Result<b
                     for k in 0u64..4u64 {
                         let w = weights_f[v * 4u64 + k]
                         if w > 0.0f32 {
-                            let j = joints_f[v * 4u64 + k].to_u32()
+                            let j = joints_f[v * 4u64 + k]
                             wv.push((j, w))
                         }
                     }

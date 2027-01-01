@@ -844,7 +844,20 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
                     if value != 0.0f32 { flags = flags | 32u32 } else { flags = flags & 4294967263u32 }
                     known = true
                 },
-                "use_quality_normals" | "use_rim_only" => {
+                "use_quality_normals" => {
+                    if value != 0.0f32 { flags = flags | 4u32 } else { flags = flags & 4294967291u32 }
+                    known = true
+                },
+                "invert_vertex_group" => {
+                    if value != 0.0f32 { flags = flags | 8u32 } else { flags = flags & 4294967287u32 }
+                    known = true
+                },
+                "use_flat_faces" => {
+                    if value != 0.0f32 { flags = flags | 16u32 } else { flags = flags & 4294967279u32 }
+                    known = true
+                },
+                "use_rim_only" => {
+                    if value != 0.0f32 { flags = flags | 64u32 } else { flags = flags & 4294967231u32 }
                     known = true
                 },
                 "flags" => {

@@ -231,6 +231,7 @@ pub fn handle_state_set(mut ctx: ba_commands.state.CommandContext, params: std.j
     let slot = required_slot(params, "ext.v2.state_set requires 'slot_id'")?
     let entity_out = ba_commands.jv.str_or(params, "entity", "")
     let bytes = decode_bytes_param(params, "bytes")?
+    ba_commands.svc.rig.ExtSvc.validate_state(slot.clone(), bytes.view_of())?
     write_engine_state_slot(mut ctx.engine, entity_out.clone(), slot.clone(), bytes.view_of())?
     ctx.state.dirty = true
     let hash = ba_commands.jv.blake3_hex(bytes.view_of())
@@ -495,22 +496,57 @@ priv fn ext_info_json(m: ba_commands.svc.types.ExtManifest) -> std.json.Value {
     ba_commands.jv.set(mut o, "commands", move cmds_v)
     let ops_v = Vec.new<std.json.Value>()
     let op_i: u64 = 0u64
-    while op_i < m.commands.len() {
+    while op_i < m.ops.len() {
+        let opa = m.ops[op_i].clone()
         let oo = ba_commands.jv.obj()
-        let nm_v = ba_commands.jv.str_v(m.commands[op_i].clone())
+        let nm_v = ba_commands.jv.str_v(opa.name)
         ba_commands.jv.set(mut oo, "name", move nm_v)
-        let doc_v = ba_commands.jv.str_v("")
+        let doc_v = ba_commands.jv.str_v(opa.doc)
         ba_commands.jv.set(mut oo, "doc", move doc_v)
-        let rq_v = ba_commands.jv.u32_v(0u32)
+        let rq_v = ba_commands.jv.u32_v(opa.req_schema_tag)
         ba_commands.jv.set(mut oo, "req_schema_tag", move rq_v)
-        let rs_v = ba_commands.jv.u32_v(0u32)
+        let rs_v = ba_commands.jv.u32_v(opa.resp_schema_tag)
         ba_commands.jv.set(mut oo, "resp_schema_tag", move rs_v)
-        let fl_v = ba_commands.jv.u32_v(0u32)
+        let fl_v = ba_commands.jv.u32_v(opa.flags)
         ba_commands.jv.set(mut oo, "flags", move fl_v)
         ops_v.push(oo)
         op_i = op_i + 1u64
     }
     ba_commands.jv.set(mut o, "ops", ba_commands.jv.list_v(move ops_v))
+    let slots_v = Vec.new<std.json.Value>()
+    let si: u64 = 0u64
+    while si < m.state_slots.len() {
+        let sla = m.state_slots[si].clone()
+        let so = ba_commands.jv.obj()
+        let sid_v = ba_commands.jv.str_v(sla.slot_id)
+        ba_commands.jv.set(mut so, "slot_id", move sid_v)
+        let mg_v = ba_commands.jv.u32_v(sla.magic)
+        ba_commands.jv.set(mut so, "magic", move mg_v)
+        let sv_v = ba_commands.jv.u32_v(sla.version)
+        ba_commands.jv.set(mut so, "version", move sv_v)
+        let sz_v = ba_commands.jv.u32_v(sla.byte_size)
+        ba_commands.jv.set(mut so, "byte_size", move sz_v)
+        let bl_v = ba_commands.jv.bool_v(sla.blendable)
+        ba_commands.jv.set(mut so, "blendable", move bl_v)
+        slots_v.push(so)
+        si = si + 1u64
+    }
+    ba_commands.jv.set(mut o, "state_slots", ba_commands.jv.list_v(move slots_v))
+    let evals_v = Vec.new<std.json.Value>()
+    let ei: u64 = 0u64
+    while ei < m.evaluators.len() {
+        let eva = m.evaluators[ei].clone()
+        let eo = ba_commands.jv.obj()
+        let eid_v = ba_commands.jv.str_v(eva.eval_id)
+        ba_commands.jv.set(mut eo, "eval_id", move eid_v)
+        let esid_v = ba_commands.jv.str_v(eva.slot_id)
+        ba_commands.jv.set(mut eo, "slot_id", move esid_v)
+        let efl_v = ba_commands.jv.u32_v(eva.flags)
+        ba_commands.jv.set(mut eo, "flags", move efl_v)
+        evals_v.push(eo)
+        ei = ei + 1u64
+    }
+    ba_commands.jv.set(mut o, "evaluators", ba_commands.jv.list_v(move evals_v))
     let panels_v = ba_commands.jv.str_list_v(m.panels.view_of())
     ba_commands.jv.set(mut o, "panels", move panels_v)
     let overlays_v = ba_commands.jv.str_list_v(m.overlays.view_of())
@@ -630,6 +666,9 @@ priv fn fallback_manifest(path: str, parent: str) -> ba_commands.svc.types.ExtMa
         blood_pkg: .None,
         capabilities: Vec.new<str>(),
         commands: Vec.new<str>(),
+        ops: Vec.new<ba_commands.svc.types.ExtOpInfo>(),
+        state_slots: Vec.new<ba_commands.svc.types.ExtSlotInfo>(),
+        evaluators: Vec.new<ba_commands.svc.types.ExtEvaluatorInfo>(),
         panels: Vec.new<str>(),
         overlays: Vec.new<str>(),
         loaded: false,

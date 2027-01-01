@@ -918,7 +918,15 @@ pub fn opt_i32_list(p: std.json.Value, k: str) -> Result<Option<Vec<i32>>, ba_pr
                         }
                         out.push(n.to_i32())
                     },
-                    .None => return .Err(err_val("params.${k}: expected an array of 32-bit integers"))
+                    .None => match items[i].as_f64() {
+                        .Some(x) => {
+                            if !std.f64.is_finite(x) || std.f64.floor(x) != x || x < -2147483648.0f64 || x > 2147483647.0f64 {
+                                return .Err(err_val("params.${k}: expected an array of 32-bit integers"))
+                            }
+                            out.push(x.to_i32())
+                        },
+                        .None => return .Err(err_val("params.${k}: expected an array of 32-bit integers"))
+                    }
                 }
                 i = i + 1u64
             }

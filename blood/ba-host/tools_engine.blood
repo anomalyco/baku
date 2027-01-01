@@ -348,6 +348,15 @@ priv fn te_ferr_parse(message: str, hint: Option<str>) -> te_FErr {
     }
 }
 
+priv fn te_ferr_validation(message: str, hint: Option<str>) -> te_FErr {
+    te_FErr {
+        code: "VALIDATION_ERROR".clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+        details: .None,
+    }
+}
+
 priv fn te_ferr_internal(message: str) -> te_FErr {
     te_FErr {
         code: "INTERNAL_ERROR".clone(),
@@ -1376,21 +1385,21 @@ priv fn te_run_rain(options: te_SolveOptions, end: u32) -> std.json.Value needs 
     match stat_res {
         .Ok(st) => {
             if !(st.kind is .Dir) {
-                fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint)
+                fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint)
             }
             let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir.clone())
             match list_res {
                 .Ok(entries) => {
                     if entries.len() != 0u64 {
-                        fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint)
+                        fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint)
                     }
                 }
-                .Err(_) => fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint),
+                .Err(_) => fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint),
             }
         }
         .Err(e) => {
             if !(e.kind is .NotFound) {
-                fail te_ferr_parse("rain needs a new or empty directory", rain_dir_hint)
+                fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint)
             }
         }
     }
@@ -1524,6 +1533,25 @@ priv fn te_run_solve(options: te_SolveOptions) -> std.json.Value needs { graphic
     let scene: te_Scene = match options.scene {
         .Rain => return te_run_rain(options, end)?,
         .Session(s) => s,
+    }
+    match options.output.layers.clone() {
+        .Some(layers) => {
+            if layers.len() == 0u64 {
+                fail te_ferr_validation("layers must be nonempty and unique", .Some(te_fluid_usage))
+            }
+            let li = 0u64
+            while li < layers.len() {
+                let lj = 0u64
+                while lj < li {
+                    if layers[lj] == layers[li] {
+                        fail te_ferr_validation("layers must be nonempty and unique", .Some(te_fluid_usage))
+                    }
+                    lj = lj + 1u64
+                }
+                li = li + 1u64
+            }
+        }
+        .None => {}
     }
     let gas = te_scene_is_gas(scene)
     let plan = te_scene_plan_build(scene, options.resolution, options.particles, options.preset)?

@@ -416,18 +416,18 @@ priv fn dlb_idprop_equals(a: ba_blend.Value, b: ba_blend.Value) -> bool {
             && dlb_opt_bytes_eq(a.data_bytes("data.pointer"), b.data_bytes("data.pointer"))
     }
     if ta == 6i64 {
-        let am = std.BTreeMap.new<str, ba_blend.Value>()
+        let am = std.BTreeMap.new<str, u64>()
         let a_items = a.list("data.group")
         let ai = 0u64
         while ai < a_items.len() {
-            am.insert(a_items[ai].string("name"), a_items[ai])
+            am.insert(a_items[ai].string("name"), ai)
             ai += 1u64
         }
-        let bm = std.BTreeMap.new<str, ba_blend.Value>()
+        let bm = std.BTreeMap.new<str, u64>()
         let b_items = b.list("data.group")
         let bi = 0u64
         while bi < b_items.len() {
-            bm.insert(b_items[bi].string("name"), b_items[bi])
+            bm.insert(b_items[bi].string("name"), bi)
             bi += 1u64
         }
         if am.len() != bm.len() {
@@ -436,10 +436,10 @@ priv fn dlb_idprop_equals(a: ba_blend.Value, b: ba_blend.Value) -> bool {
         let entries = am.entries_cloned()
         for entry in move entries {
             let k = entry.0
-            let av = entry.1
+            let a_idx = entry.1
             match bm.get_cloned(k) {
-                .Some(bv) => {
-                    if !dlb_idprop_equals(av, bv) {
+                .Some(b_idx) => {
+                    if !dlb_idprop_equals(a_items[a_idx], b_items[b_idx]) {
                         return false
                     }
                 }
@@ -925,6 +925,37 @@ priv fn dlb_list_library(engine: NativeEngine, payload: std.json.Value) -> Resul
     .Ok(ba_core.j_encode(ba_core.j_obj(move pairs)))
 }
 
+priv fn dlb_apply_merged(
+    mut engine: NativeEngine,
+    merged_bytes: Vec<u8>,
+    make_override: bool,
+    linked_kinds: Vec<(u64, str)>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return engine.transaction { mut staged => {
+        staged.replace_bytes(merged_bytes.clone())?
+        if make_override {
+            let scene = staged.active_scene()?
+            let master_opt = staged.ptr(scene, "master_collection")?
+            let .Some(master) = master_opt else {
+                return .Err(ShimError.missing("scene has no master collection"))
+            }
+            let oi = 0u64
+            while oi < linked_kinds.len() {
+                let old = linked_kinds[oi].0
+                let code = linked_kinds[oi].1.clone()
+                oi += 1u64
+                let handle = staged.handle(Key.id(old))?
+                if code == "GR" {
+                    staged.link_child(master, handle)?
+                } else if code == "OB" {
+                    staged.link_object(master, handle)?
+                }
+            }
+        }
+        .Ok(())
+    }}
+}
+
 priv fn dlb_load_library(mut engine: NativeEngine, payload: std.json.Value) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
     let raw_path: str = match ba_core.j_get_str(payload, "path") {
         .Some(s) => s
@@ -1127,29 +1158,7 @@ priv fn dlb_load_library(mut engine: NativeEngine, payload: std.json.Value) -> R
             linked_kinds.push((merged_roots[lki], code))
             lki += 1u64
         }
-        engine.transaction { mut staged => {
-            staged.replace_bytes(merged.bytes.clone())?
-            if make_override {
-                let scene = staged.active_scene()?
-                let master_opt = staged.ptr(scene, "master_collection")?
-                let .Some(master) = master_opt else {
-                    return .Err(ShimError.missing("scene has no master collection"))
-                }
-                let oi = 0u64
-                while oi < linked_kinds.len() {
-                    let old = linked_kinds[oi].0
-                    let code = linked_kinds[oi].1
-                    oi += 1u64
-                    let handle = staged.handle(Key.id(old))?
-                    if code == "GR" {
-                        staged.link_child(master, handle)?
-                    } else if code == "OB" {
-                        staged.link_object(master, handle)?
-                    }
-                }
-            }
-            .Ok(())
-        }}?
+        dlb_apply_merged(mut engine, merged.bytes.clone(), make_override, linked_kinds)?
     }
     let ri2 = 0u64
     while ri2 < requests.len() {

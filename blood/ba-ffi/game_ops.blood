@@ -656,11 +656,23 @@ priv struct game_ops_face {
     priv area: f32
 }
 
-priv fn game_ops_point_at(positions: [[f32; 3]], corner_verts: [u32], corner: u64) -> Vec3 fails { FfiError } {
-    if corner >= corner_verts.len() { fail err_invalid("corner vertex out of range") }
-    let vi = corner_verts[corner].to_u64()
-    if vi >= positions.len() { fail err_invalid("corner vertex out of range") }
-    Vec3.from_arr(positions[vi])
+priv fn game_ops_mesh_has_polygons(mesh: MeshData) -> bool {
+    mesh.face_offsets.len() >= 2u64 && !mesh.corner_verts.is_empty()
+}
+
+priv fn game_ops_mesh_corner(mesh: MeshData, corner: u64) -> u32 fails { FfiError } {
+    if game_ops_mesh_has_polygons(mesh) {
+        if corner >= mesh.corner_verts.len() { fail err_invalid("corner vertex out of range") }
+        return mesh.corner_verts[corner]
+    }
+    if corner >= mesh.indices.len() { fail err_invalid("corner vertex out of range") }
+    mesh.indices[corner]
+}
+
+priv fn game_ops_mesh_point(mesh: MeshData, corner: u64) -> Vec3 fails { FfiError } {
+    let vi = game_ops_mesh_corner(mesh, corner)?.to_u64()
+    if vi >= mesh.positions.len() { fail err_invalid("corner vertex out of range") }
+    Vec3.from_arr(mesh.positions[vi])
 }
 
 priv fn game_ops_build_faces(mesh: MeshData) -> Vec<game_ops_face> fails { FfiError } {
@@ -670,6 +682,33 @@ priv fn game_ops_build_faces(mesh: MeshData) -> Vec<game_ops_face> fails { FfiEr
             fail err_invalid("non-finite vertex position")
         }
     }
+    if game_ops_mesh_has_polygons(mesh) {
+        let face_count = mesh.face_offsets.len() - 1u64
+        let faces = Vec.with_capacity<game_ops_face>(face_count)
+        for f in 0u64..face_count {
+            let start = mesh.face_offsets[f].to_u64()
+            let a_end = mesh.face_offsets[f + 1u64].to_u64()
+            if start > a_end || a_end > mesh.corner_verts.len() || a_end < start + 3u64 {
+                fail err_invalid("malformed face topology")
+            }
+            let p0 = game_ops_mesh_point(mesh, start)?
+            let sum = Vec3.zero()
+            let k: u64 = start + 1u64
+            while k + 1u64 < a_end {
+                let p1 = game_ops_mesh_point(mesh, k)?
+                let p2 = game_ops_mesh_point(mesh, k + 1u64)?
+                sum = Vec3.add(sum, Vec3.cross(Vec3.sub(p1, p0), Vec3.sub(p2, p0)))
+                k += 1u64
+            }
+            let area = Vec3.length(sum) * 0.5f32
+            let normal = match Vec3.try_normalize(sum) {
+                .Some(n) => n,
+                .None => Vec3.unit_z(),
+            }
+            faces.push(game_ops_face { start: start, end: a_end, normal: normal, area: area })
+        }
+        return faces
+    }
     if (mesh.indices.len() % 3u64) != 0u64 {
         fail err_invalid("malformed face topology")
     }
@@ -678,9 +717,9 @@ priv fn game_ops_build_faces(mesh: MeshData) -> Vec<game_ops_face> fails { FfiEr
     for f in 0u64..face_count {
         let start = f * 3u64
         let a_end = start + 3u64
-        let p0 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start)?
-        let p1 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 1u64)?
-        let p2 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 2u64)?
+        let p0 = game_ops_mesh_point(mesh, start)?
+        let p1 = game_ops_mesh_point(mesh, start + 1u64)?
+        let p2 = game_ops_mesh_point(mesh, start + 2u64)?
         let sum = Vec3.cross(Vec3.sub(p1, p0), Vec3.sub(p2, p0))
         let area = Vec3.length(sum) * 0.5f32
         let normal = match Vec3.try_normalize(sum) {
@@ -692,11 +731,11 @@ priv fn game_ops_build_faces(mesh: MeshData) -> Vec<game_ops_face> fails { FfiEr
     faces
 }
 
-priv fn game_ops_fallback_face_coords(positions: [[f32; 3]], corner_verts: [u32], start: u64, a_end: u64) -> Vec<[f32; 2]> fails { FfiError } {
+priv fn game_ops_fallback_face_coords(mesh: MeshData, start: u64, a_end: u64) -> Vec<[f32; 2]> fails { FfiError } {
     let mut_lo = Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
     let mut_hi = Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
     for corner in start..a_end {
-        let point = game_ops_point_at(positions, corner_verts, corner)?
+        let point = game_ops_mesh_point(mesh, corner)?
         mut_lo = Vec3.min(mut_lo, point)
         mut_hi = Vec3.max(mut_hi, point)
     }
@@ -866,6 +905,24 @@ priv fn game_ops_edge_key(a: u32, b: u32) -> u64 {
 priv fn game_ops_edge_count(mesh: MeshData) -> u64 {
     if !mesh.edges.is_empty() { return mesh.edges.len() }
     let seen = Map.new<u64, u8>()
+    if game_ops_mesh_has_polygons(mesh) {
+        let face_count = mesh.face_offsets.len() - 1u64
+        for f in 0u64..face_count {
+            let start = mesh.face_offsets[f].to_u64()
+            let a_end = mesh.face_offsets[f + 1u64].to_u64()
+            if start > a_end || a_end > mesh.corner_verts.len() || a_end < start + 3u64 { continue }
+            let len = a_end - start
+            for k in 0u64..len {
+                let a = mesh.corner_verts[start + k]
+                let b = mesh.corner_verts[start + ((k + 1u64) % len)]
+                if a != b {
+                    let key = game_ops_edge_key(a, b)
+                    if !seen.contains(key) { seen.insert(key, 1u8) }
+                }
+            }
+        }
+        return seen.len()
+    }
     if (mesh.indices.len() % 3u64) != 0u64 { return 0u64 }
     let face_count = mesh.indices.len() / 3u64
     for f in 0u64..face_count {
@@ -918,8 +975,8 @@ priv fn game_ops_kind_width(kind: u32) -> u64 {
 priv fn game_ops_domain_count(mesh: MeshData, domain: u32) -> u64 {
     match domain {
         0u32 => mesh.positions.len(),
-        1u32 => mesh.indices.len(),
-        2u32 => mesh.indices.len() / 3u64,
+        1u32 => mesh.corner_count(),
+        2u32 => mesh.face_count(),
         3u32 => game_ops_edge_count(mesh),
         _ => 0u64,
     }
@@ -927,7 +984,7 @@ priv fn game_ops_domain_count(mesh: MeshData, domain: u32) -> u64 {
 
 priv fn game_ops_smart_project_uv(mesh: MeshData, angle_deg: f32, margin: f32) -> Vec<[f32; 2]> fails { FfiError } {
     let faces = game_ops_build_faces(mesh)?
-    let corner_count = mesh.indices.len()
+    let corner_count = mesh.corner_count()
     if faces.is_empty() {
         return Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
     }
@@ -937,8 +994,8 @@ priv fn game_ops_smart_project_uv(mesh: MeshData, angle_deg: f32, margin: f32) -
         let face = faces[fi]
         let len = face.end - face.start
         for k in 0u64..len {
-            let a = mesh.indices[face.start + k]
-            let b = mesh.indices[face.start + ((k + 1u64) % len)]
+            let a = game_ops_mesh_corner(mesh, face.start + k)?
+            let b = game_ops_mesh_corner(mesh, face.start + ((k + 1u64) % len))?
             if a == b { continue }
             let key = game_ops_edge_key(a, b)
             match edge_index.lookup(key) {
@@ -993,8 +1050,8 @@ priv fn game_ops_smart_project_uv(mesh: MeshData, angle_deg: f32, margin: f32) -
             if face.area <= 1e-20f32 { continue }
             let len = face.end - face.start
             for k in 0u64..len {
-                let a = mesh.indices[face.start + k]
-                let b = mesh.indices[face.start + ((k + 1u64) % len)]
+                let a = game_ops_mesh_corner(mesh, face.start + k)?
+                let b = game_ops_mesh_corner(mesh, face.start + ((k + 1u64) % len))?
                 if a == b { continue }
                 let key = game_ops_edge_key(a, b)
                 match edge_index.lookup(key) {
@@ -1043,7 +1100,7 @@ priv fn game_ops_smart_project_uv(mesh: MeshData, angle_deg: f32, margin: f32) -
         for mi in 0u64..members.len() {
             let face = faces[members[mi]]
             if face.area <= 1e-12f32 {
-                let fallback = game_ops_fallback_face_coords(mesh.positions.view_of(), mesh.indices.view_of(), face.start, face.end)?
+                let fallback = game_ops_fallback_face_coords(mesh, face.start, face.end)?
                 for offset in 0u64..(face.end - face.start) {
                     let corner = face.start + offset
                     let projected = fallback[offset]
@@ -1060,7 +1117,7 @@ priv fn game_ops_smart_project_uv(mesh: MeshData, angle_deg: f32, margin: f32) -
                 continue
             }
             for corner in face.start..face.end {
-                let point = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), corner)?
+                let point = game_ops_mesh_point(mesh, corner)?
                 let projected = [Vec3.dot(tangent, point), Vec3.dot(bitangent, point)]
                 if !std.f32.is_finite(projected[0u64]) || !std.f32.is_finite(projected[1u64]) {
                     fail err_invalid("non-finite UV projection")
@@ -1107,7 +1164,7 @@ priv fn game_ops_smart_project_uv(mesh: MeshData, angle_deg: f32, margin: f32) -
 
 priv fn game_ops_lightmap_pack_uv(mesh: MeshData, margin: f32) -> Vec<[f32; 2]> fails { FfiError } {
     let faces = game_ops_build_faces(mesh)?
-    let corner_count = mesh.indices.len()
+    let corner_count = mesh.corner_count()
     if faces.is_empty() {
         return Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
     }
@@ -1125,7 +1182,7 @@ priv fn game_ops_lightmap_pack_uv(mesh: MeshData, margin: f32) -> Vec<[f32; 2]> 
         let corners = Vec.new<u64>()
         let has_fallback = face.area <= 1e-12f32
         let fallback = if has_fallback {
-            game_ops_fallback_face_coords(mesh.positions.view_of(), mesh.indices.view_of(), face.start, face.end)?
+            game_ops_fallback_face_coords(mesh, face.start, face.end)?
         } else {
             Vec.new<[f32; 2]>()
         }
@@ -1134,7 +1191,7 @@ priv fn game_ops_lightmap_pack_uv(mesh: MeshData, margin: f32) -> Vec<[f32; 2]> 
             let projected = if has_fallback {
                 fallback[offset]
             } else {
-                let point = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), corner)?
+                let point = game_ops_mesh_point(mesh, corner)?
                 [Vec3.dot(tangent, point), Vec3.dot(bitangent, point)]
             }
             if !std.f32.is_finite(projected[0u64]) || !std.f32.is_finite(projected[1u64]) {
@@ -1198,21 +1255,26 @@ pub fn box_project_uvs(mesh: MeshData, method: str, margin: f32) -> Vec<[f32; 2]
     if !std.f32.is_finite(margin) || margin < 0.0f32 || margin >= 0.5f32 || (method != "smart" && method != "angle" && method != "box") {
         fail err_invalid("UV unwrap got method \"$method\" and margin $margin | fix: pass \"smart\", \"angle\" or \"box\" and a margin from 0 to below 0.5")
     }
-    if (mesh.indices.len() % 3u64) != 0u64 {
-        fail err_invalid("malformed face topology")
-    }
-    let face_count = mesh.indices.len() / 3u64
-    if face_count == 0u64 { return Vec.new<[f32; 2]>() }
+    let faces = game_ops_build_faces(mesh)?
+    if faces.is_empty() { return Vec.new<[f32; 2]>() }
     let projected = Vec.new<(u64, [f32; 2])>()
     let bounds_keys = Vec.new<u64>()
     let bounds_lo = Vec.new<[f32; 2]>()
     let bounds_hi = Vec.new<[f32; 2]>()
-    for fi in 0u64..face_count {
-        let start = fi * 3u64
-        let p0 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start)?
-        let p1 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 1u64)?
-        let p2 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 2u64)?
-        let sum = Vec3.cross(Vec3.sub(p1, p0), Vec3.sub(p2, p0))
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        let start = face.start
+        let a_end = face.end
+        let p0 = game_ops_mesh_point(mesh, start)?
+        let p1 = game_ops_mesh_point(mesh, start + 1u64)?
+        let sum = Vec3.zero()
+        let k: u64 = start + 1u64
+        while k + 1u64 < a_end {
+            let q1 = game_ops_mesh_point(mesh, k)?
+            let q2 = game_ops_mesh_point(mesh, k + 1u64)?
+            sum = Vec3.add(sum, Vec3.cross(Vec3.sub(q1, p0), Vec3.sub(q2, p0)))
+            k += 1u64
+        }
         let normal = match Vec3.try_normalize(sum) {
             .Some(n) => n,
             .None => fail err_invalid("a face has zero area, so it cannot be unwrapped | fix: call .merge_by_distance(0.0001) first"),
@@ -1252,8 +1314,8 @@ pub fn box_project_uvs(mesh: MeshData, method: str, margin: f32) -> Vec<[f32; 2]
             mut_u = Vec3.scale(mut_u, sign * flip)
             chart = 2u64 * axis + (if sign < 0.0f32 { 1u64 } else { 0u64 })
         }
-        for corner in 0u64..3u64 {
-            let point = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + corner)?
+        for corner in start..a_end {
+            let point = game_ops_mesh_point(mesh, corner)?
             let p = [Vec3.dot(mut_u, point), Vec3.dot(mut_v, point)]
             let found = for bi in 0u64..bounds_keys.len() {
                 if bounds_keys[bi] == chart {
@@ -1333,7 +1395,7 @@ priv fn game_ops_resolve_obj_index(st: SceneState, id: u32) -> u64 fails { FfiEr
 }
 
 priv fn game_ops_uv_write(mut mesh: MeshData, name: str, uv: Vec<[f32; 2]>) fails { FfiError } {
-    let corner_count = mesh.indices.len()
+    let corner_count = mesh.corner_count()
     if uv.len() != corner_count {
         fail err_invalid("expected one UV per corner")
     }
@@ -1392,7 +1454,7 @@ priv fn game_ops_inner_uv_add(mut st: SceneState, id: u32, name: str) -> () fail
             fail err_invalid("UV layer '$name' already exists")
         }
     }
-    let corners = st.meshes[mi].indices.len()
+    let corners = st.meshes[mi].corner_count()
     st.meshes[mi].uv_layers.push(UvLayer {
         name: name.clone(),
         uvs: Vec.filled<[f32; 2]>(corners, [0.0f32, 0.0f32]),

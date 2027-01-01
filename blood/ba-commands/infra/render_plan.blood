@@ -219,11 +219,12 @@ pub fn run_scene(
 pub fn run_remote_program(
     root: str,
     session: str,
+    permit: str,
     worker: Option<str>,
     spec_bytes: [u8],
     bundle_path: str,
 ) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
-    ba_commands.svc.host.FarmSvc.run_remote_program(root, session, worker, spec_bytes, bundle_path)
+    ba_commands.svc.host.FarmSvc.run_remote_program(root, session, permit, worker, spec_bytes, bundle_path)
 }
 
 /// Dispatch a render run against an already-pinned remote CAS manifest.
@@ -240,10 +241,11 @@ pub fn start_remote_render(
 pub fn pull_remote_scene(
     root: str,
     session: str,
+    permit: str,
     pin_bytes: [u8],
     dest_path: str,
 ) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
-    ba_commands.svc.host.FarmSvc.pull_remote_scene(root, session, pin_bytes, dest_path)
+    ba_commands.svc.host.FarmSvc.pull_remote_scene(root, session, permit, pin_bytes, dest_path)
 }
 
 /// Acknowledge that the invocation's frame stage was published durably.

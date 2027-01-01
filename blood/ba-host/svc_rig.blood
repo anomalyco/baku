@@ -83,18 +83,43 @@ priv fn sr_ext_manifest_from_info(
         sr_ext_caps_push(mut capabilities, nm)
         i = i + 1u64
     }
-    let slots = Vec.with_capacity<str>(info.state_slots.len())
+    let ops = Vec.with_capacity<ba_commands.svc.types.ExtOpInfo>(info.ops.len())
     i = 0u64
-    while i < info.state_slots.len() {
-        let nm = info.state_slots[i].slot_id.clone()
-        slots.push(nm.clone())
-        sr_ext_caps_push(mut capabilities, nm)
+    while i < info.ops.len() {
+        let op = info.ops[i].clone()
+        ops.push(ba_commands.svc.types.ExtOpInfo {
+            name: op.name.clone(),
+            doc: op.doc.clone(),
+            req_schema_tag: op.req_schema_tag,
+            resp_schema_tag: op.resp_schema_tag,
+            flags: op.flags,
+        })
         i = i + 1u64
     }
-    let _ = slots
+    let state_slots = Vec.with_capacity<ba_commands.svc.types.ExtSlotInfo>(info.state_slots.len())
+    i = 0u64
+    while i < info.state_slots.len() {
+        let sl = info.state_slots[i].clone()
+        state_slots.push(ba_commands.svc.types.ExtSlotInfo {
+            slot_id: sl.slot_id.clone(),
+            magic: sl.magic,
+            version: sl.version,
+            byte_size: sl.byte_size,
+            blendable: sl.blendable,
+        })
+        sr_ext_caps_push(mut capabilities, sl.slot_id.clone())
+        i = i + 1u64
+    }
+    let evaluators = Vec.with_capacity<ba_commands.svc.types.ExtEvaluatorInfo>(info.evaluators.len())
     i = 0u64
     while i < info.evaluators.len() {
-        sr_ext_caps_push(mut capabilities, info.evaluators[i].eval_id.clone())
+        let ev = info.evaluators[i].clone()
+        evaluators.push(ba_commands.svc.types.ExtEvaluatorInfo {
+            eval_id: ev.eval_id.clone(),
+            slot_id: ev.slot_id.clone(),
+            flags: ev.flags,
+        })
+        sr_ext_caps_push(mut capabilities, ev.eval_id.clone())
         i = i + 1u64
     }
     let panels = Vec.with_capacity<str>(info.panels.len())
@@ -171,6 +196,9 @@ priv fn sr_ext_manifest_from_info(
         blood_pkg: pkg,
         capabilities: capabilities,
         commands: commands,
+        ops: ops,
+        state_slots: state_slots,
+        evaluators: evaluators,
         panels: panels,
         overlays: overlays,
         loaded: loaded,
@@ -448,6 +476,23 @@ pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, s
                 })
             },
             .Err(e) => .Err(sr_ext_err(e)),
+        }
+    }
+
+    fn validate_state(slot_id: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError> {
+        let reg = ext_reg_take()
+        let target = reg.lookup_slot_validate(slot_id.clone())
+        ext_reg_put(move reg)
+        let res: Result<(), ba_ext.NativeExtError> = match target {
+            .Some(t) => t.slot_validate(bytes),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() }),
+        }
+        match res {
+            .Ok(()) => .Ok(()),
+            .Err(e) => match e {
+                .NotFound { .. } => .Ok(()),
+                _ => .Err(ba_commands.jv.err_val(ba_ext.NativeExtError.format(e))),
+            },
         }
     }
 
