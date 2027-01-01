@@ -6,6 +6,7 @@ pub service ImagingSvc default ImagingSvc.Ref {
     fn decode_f32(bytes: [u8]) -> Result<ba_commands.codec.img.RgbaF32, str>;
     fn encode_png(img: ba_commands.codec.img.Rgba8, level: u8) -> Result<Vec<u8>, str>;
     fn encode_exr(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str>;
+    fn encode_exr_beauty(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str>;
     fn encode_exr_multilayer(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str>;
     fn encode_format(img: ba_commands.codec.img.Rgba8, fmt: str) -> Result<Vec<u8>, str>;
     fn resize_rgba8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32, filter: ba_commands.codec.img.Filter) -> Result<ba_commands.codec.img.Rgba8, str>;
@@ -1064,6 +1065,33 @@ pub layer ImagingSvc.Ref: ImagingSvc {
 
     fn encode_exr(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
         ba_commands.codec.img.encode_exr_rgba(img, half, zip)
+    }
+
+    fn encode_exr_beauty(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
+        let pixels = img.width.to_u64() * img.height.to_u64()
+        if img.width == 0u32 || img.height == 0u32 || img.data.len() != pixels * 4u64 {
+            return .Err("RGBA f32 buffer does not match its dimensions")
+        }
+        let vr = Vec.with_capacity<f32>(pixels)
+        let vg = Vec.with_capacity<f32>(pixels)
+        let vb = Vec.with_capacity<f32>(pixels)
+        let va = Vec.with_capacity<f32>(pixels)
+        let p: u64 = 0u64
+        while p < pixels {
+            let off = p * 4u64
+            vr.push(img.data[off])
+            vg.push(img.data[off + 1u64])
+            vb.push(img.data[off + 2u64])
+            va.push(img.data[off + 3u64])
+            p += 1u64
+        }
+        let chans = Vec.with_capacity<ba_commands.codec.img.ExrChannel>(4u64)
+        chans.push(ba_commands.codec.img.ExrChannel { name: "beauty.A", values: va, half: half })
+        chans.push(ba_commands.codec.img.ExrChannel { name: "beauty.B", values: vb, half: half })
+        chans.push(ba_commands.codec.img.ExrChannel { name: "beauty.G", values: vg, half: half })
+        chans.push(ba_commands.codec.img.ExrChannel { name: "beauty.R", values: vr, half: half })
+        let exr = ba_commands.codec.img.ExrImage { width: img.width, height: img.height, channels: chans, attrs: Vec.new<(str, str)>() }
+        ba_commands.codec.img.encode_exr_channels(exr, zip)
     }
 
     fn encode_exr_multilayer(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str> {

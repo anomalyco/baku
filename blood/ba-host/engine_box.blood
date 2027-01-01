@@ -1504,6 +1504,10 @@ pub fn eng_exec_job(eng: u64, job_bin: [u8], cancel_ptr: u64, progress_cb: u64, 
         let saved = eb_job_scope_begin(cancel_ptr, progress_cb, progress_ctx)
         let started = std.sys.Clock.now()
         ba_commands.handlers.session.work_started(mut eb.state)
+        let prev_job_id = eb.state.current_job_id.clone()
+        if parsed.job_id.len() > 0u64 {
+            eb.state.current_job_id = .Some(parsed.job_id.clone())
+        }
         let prev_ext = eb.state.extensions_project.clone()
         match parsed.ext {
             .Some(dir) => {
@@ -1534,6 +1538,7 @@ pub fn eng_exec_job(eng: u64, job_bin: [u8], cancel_ptr: u64, progress_cb: u64, 
             }
         }
         eb.state.extensions_project = prev_ext
+        eb.state.current_job_id = prev_job_id
         ba_commands.handlers.session.work_finished(mut eb.state)
         let elapsed_ms = (std.sys.Clock.now() - started).to_f64() / 1000000.0f64
         let cancelled = eb_host_cancelled()

@@ -74,7 +74,7 @@ pub fn swm_bool_str(b: bool) -> str {
 }
 
 pub fn swm_resolve_program(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let has_parent = path_parent(raw) is .Some(_)
+    let has_parent = match path_parent(raw) { .Some(p) => !p.is_empty(), .None => false }
     let multi = std.text.contains(raw, "/") || std.text.contains(raw, "\\") || has_parent
     if multi {
         let resolved = try {

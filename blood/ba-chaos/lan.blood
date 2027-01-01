@@ -185,7 +185,7 @@ pub fn resolve_local_daemon(ba_bin: str) -> str needs { std.sys.Env, std.sys.Fs 
     let sibling = if std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
     let raw = std.text.trim(ba_bin)
     let located: Option<str> = .None
-    let has_parent = path_parent(raw) is .Some(_)
+    let has_parent = match path_parent(raw) { .Some(p) => !p.is_empty(), .None => false }
     let multi = std.text.contains(raw, "/") || std.text.contains(raw, "\\") || has_parent
     if multi {
         located = .Some(raw.clone())

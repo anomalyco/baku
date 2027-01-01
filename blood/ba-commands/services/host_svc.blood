@@ -969,6 +969,7 @@ pub service PluginSvc default PluginSvc.Ref {
     fn supports_dlopen() -> bool;
     fn direct_abi_tag() -> str;
     fn exec_plugin(mut e: ba_commands.dom.NativeEngine, req: ba_commands.svc.types.PluginExecReq) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError>;
+    fn prepare_render_frames(mut e: ba_commands.dom.NativeEngine, frames: [u32], materialize_frame: Option<u32>, allow_solve: bool) -> Result<bool, ba_protocol.CommandError>;
 }
 
 pub layer PluginSvc.Ref: PluginSvc {
@@ -983,6 +984,9 @@ pub layer PluginSvc.Ref: PluginSvc {
         let msg = "native plugin loader is unavailable for extension ${req.ext_id} op ${req.op} (scene ${scene_name})"
         let hint = "Provide a PluginSvc layer backed by a native cdylib loader; direct Blood plugins run through the Blood runtime, not this host service."
         .Err(ba_commands.jv.err_state_hint(msg, hint))
+    }
+    fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
+        .Ok(false)
     }
 }
 

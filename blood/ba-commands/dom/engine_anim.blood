@@ -4878,7 +4878,7 @@ priv fn da_subsurf_limit(g: MeshGeometry, crease_map: std.BTreeMap<u64, f32>) ->
     out
 }
 
-priv fn da_subsurf_geom(g: MeshGeometry, levels: u32, simple: bool, crease_vals: Vec<f32>, use_limit: bool) -> MeshGeometry {
+pub fn da_subsurf_geom(g: MeshGeometry, levels: u32, simple: bool, crease_vals: Vec<f32>, use_limit: bool) -> MeshGeometry {
     let levels_u: u64 = levels.to_u64()
     if levels_u == 0u64 {
         return g.clone()

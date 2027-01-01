@@ -419,25 +419,28 @@ priv fn drt_expect_value(vals: ba_anim.action.Values, path: str, index: i32, exp
 
 priv fn drt_locate_blend() -> str needs { std.sys.Fs, std.sys.Env } {
     let flavor = std.path.host_flavor()
-    let one = std.path.join_in(flavor, "crates", "ba-anim")
+    let one = std.path.join_in(flavor, "tear", "blackbox")
     let two = std.path.join_in(flavor, one, "tests")
-    let direct = std.path.join_in(flavor, two, "driver_parity.blend")
+    let three = std.path.join_in(flavor, two, "fixtures")
+    let direct = std.path.join_in(flavor, three, "driver_parity.blend")
     if std.sys.Fs.exists(direct) ?? false {
         return direct
     }
-    let up1 = std.path.join_in(flavor, "../..", "crates")
-    let up2 = std.path.join_in(flavor, up1, "ba-anim")
+    let up1 = std.path.join_in(flavor, "../..", "tear")
+    let up2 = std.path.join_in(flavor, up1, "blackbox")
     let up3 = std.path.join_in(flavor, up2, "tests")
-    let relative = std.path.join_in(flavor, up3, "driver_parity.blend")
+    let up4 = std.path.join_in(flavor, up3, "fixtures")
+    let relative = std.path.join_in(flavor, up4, "driver_parity.blend")
     if std.sys.Fs.exists(relative) ?? false {
         return relative
     }
     let root = std.os.env("BAKU_REPO_ROOT") ?? ""
     if root.len() > 0u64 {
-        let env1 = std.path.join_in(flavor, root, "crates")
-        let env2 = std.path.join_in(flavor, env1, "ba-anim")
+        let env1 = std.path.join_in(flavor, root, "tear")
+        let env2 = std.path.join_in(flavor, env1, "blackbox")
         let env3 = std.path.join_in(flavor, env2, "tests")
-        let from_env = std.path.join_in(flavor, env3, "driver_parity.blend")
+        let env4 = std.path.join_in(flavor, env3, "fixtures")
+        let from_env = std.path.join_in(flavor, env4, "driver_parity.blend")
         if std.sys.Fs.exists(from_env) ?? false {
             return from_env
         }

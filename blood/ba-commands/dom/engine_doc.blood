@@ -2451,7 +2451,11 @@ pub fn NativeEngine.checkpoint(e: NativeEngine) -> Checkpoint {
         animated_writes: e.pending_animated_writes.clone(),
         gpu_stacks: e.gpu_stacks.clone(),
         warnings: e.warnings_list.clone(),
-        backend_ckpt_id: e.backend_handle
+        backend_ckpt_id: e.backend_handle,
+        eval_dirty: e.eval_dirty,
+        cached_snap: e.cached_snap.clone(),
+        cached_save_rev: e.cached_save_rev,
+        cached_save_bytes: e.cached_save_bytes.clone(),
     }
 }
 
@@ -2466,10 +2470,10 @@ pub fn NativeEngine.restore(mut e: NativeEngine, cp: Checkpoint) -> Result<(), S
     e.gpu_stacks = cp.gpu_stacks.clone()
     e.warnings_list = cp.warnings.clone()
     e.backend_handle = cp.backend_ckpt_id
-    e.eval_dirty = false
-    e.cached_snap = .None
-    e.cached_save_rev = 0u64
-    e.cached_save_bytes = Vec.new<u8>()
+    e.eval_dirty = cp.eval_dirty
+    e.cached_snap = cp.cached_snap.clone()
+    e.cached_save_rev = cp.cached_save_rev
+    e.cached_save_bytes = cp.cached_save_bytes.clone()
     .Ok(())
 }
 

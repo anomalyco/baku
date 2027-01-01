@@ -2405,6 +2405,10 @@ pub struct Checkpoint {
     pub gpu_stacks: std.BTreeMap<str, GpuStackSpec>
     pub warnings: Vec<str>
     pub backend_ckpt_id: u64
+    pub eval_dirty: bool
+    pub cached_snap: Option<Snapshot>
+    pub cached_save_rev: u64
+    pub cached_save_bytes: Vec<u8>
 }
 
 pub fn Checkpoint.empty() -> Checkpoint {
@@ -2418,7 +2422,11 @@ pub fn Checkpoint.empty() -> Checkpoint {
         animated_writes: Vec.new<std.json.Value>(),
         gpu_stacks: std.BTreeMap.new<str, GpuStackSpec>(),
         warnings: Vec.new<str>(),
-        backend_ckpt_id: 0u64
+        backend_ckpt_id: 0u64,
+        eval_dirty: false,
+        cached_snap: .None,
+        cached_save_rev: 0u64,
+        cached_save_bytes: Vec.new<u8>(),
     }
 }
 

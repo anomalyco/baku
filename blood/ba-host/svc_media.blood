@@ -224,6 +224,31 @@ priv fn sm_exr_single_encode(img: ba_commands.codec.img.RgbaF32, half: bool, zip
     }
 }
 
+priv fn sm_exr_beauty_encode(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
+    if img.width == 0u32 || img.height == 0u32 {
+        return .Err("EXR dimensions must be non-zero")
+    }
+    let pixels = img.width.to_u64() * img.height.to_u64()
+    if img.data.len() != pixels * 4u64 {
+        return .Err("RGBA f32 buffer does not match its dimensions")
+    }
+    let rgba = Vec.with_capacity<[f32; 4]>(pixels)
+    let i = 0u64
+    while i < pixels {
+        let b = i * 4u64
+        rgba.push([img.data[b], img.data[b + 1u64], img.data[b + 2u64], img.data[b + 3u64]])
+        i += 1u64
+    }
+    let depth: ba_imaging.exr_io.ExrDepth = if half { .Half } else { .Float }
+    let codec: ba_imaging.exr_io.ExrCodec = if zip { .Zip } else { .None }
+    let window = ba_imaging.exr_io.ExrWindow.full(img.width, img.height)
+    let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.exr_io.encode_exr_beauty(rgba.view_of(), depth, codec, window)
+    match r {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(e.message),
+    }
+}
+
 priv fn sm_exr_multilayer_encode(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str> {
     if exr.width == 0u32 || exr.height == 0u32 {
         return .Err("EXR dimensions must be non-zero")
@@ -1349,6 +1374,10 @@ pub layer ImagingSvcLive: ba_commands.svc.media.ImagingSvc needs { std.sys.Fs } 
 
     fn encode_exr(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
         sm_exr_single_encode(img, half, zip)
+    }
+
+    fn encode_exr_beauty(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
+        sm_exr_beauty_encode(img, half, zip)
     }
 
     fn encode_exr_multilayer(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str> {

@@ -2019,7 +2019,7 @@ test "hair init mv jit hair info and particle strands determinism" {
     assert std.f32.abs(intercept[4u64] - 1.0f32) < 1e-5f32
 
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read("crates/ba-core/tests/fixtures/particles/hair_kink_modes.blend")?
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/hair_kink_modes.blend")?
         let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
         let view = BlendOwned.as_view(owned)
         let objects = Blend.objects(view)
@@ -2188,7 +2188,7 @@ test "grease pencil frame lookup holds and end frames" {
 
 test "grease pencil fixture strokes fills layers and materials" {
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read("crates/ba-core/tests/fixtures/grease_pencil/gp_strokes_fills.blend")?
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/gp_strokes_fills.blend")?
         let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
         let blend = BlendOwned.as_view(owned)
         let objects = Blend.objects(blend)
@@ -2268,7 +2268,7 @@ test "grease pencil fixtures parse layers animated frames and 3d order" {
             "gp_modifiers.blend",
         ]
         for ni in 0u64..6u64 {
-            let path = "crates/ba-core/tests/fixtures/grease_pencil/${names[ni]}"
+            let path = "blood/ba-blend/testdata/${names[ni]}"
             let raw = std.sys.Fs.read(path)?
             let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
             let blend = BlendOwned.as_view(owned)
@@ -2305,7 +2305,7 @@ test "grease pencil fixtures parse layers animated frames and 3d order" {
 
 test "grease pencil core modifiers parse from fixtures" {
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read("crates/ba-core/tests/fixtures/grease_pencil/gp_modifiers.blend")?
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/gp_modifiers.blend")?
         let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
         let blend = BlendOwned.as_view(owned)
         let objects = Blend.objects(blend)
@@ -2333,7 +2333,7 @@ test "grease pencil core modifiers parse from fixtures" {
                 assert seen.insert(tag)
             }
         }
-        let raw_noise = std.sys.Fs.read("crates/ba-core/tests/fixtures/grease_pencil/gp_noise.blend")?
+        let raw_noise = std.sys.Fs.read("blood/ba-blend/testdata/gp_noise.blend")?
         let .Ok(owned_noise) = BlendOwned.parse(raw_noise.view_of()) else { assert false; return }
         let blend_noise = BlendOwned.as_view(owned_noise)
         let objects_noise = Blend.objects(blend_noise)

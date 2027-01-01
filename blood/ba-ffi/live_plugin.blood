@@ -500,6 +500,7 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
     std.sys.Fs,
     std.sys.Env,
     ba_core.CoreOs,
+    ba_ext.ExtOs,
     graphics.gpu.Gpu,
 } {
     fn supports_dlopen() -> bool {
@@ -513,5 +514,13 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
         req: ba_commands.svc.types.PluginExecReq,
     ) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
         lp_exec_plugin(mut e, req)
+    }
+    fn prepare_render_frames(
+        mut _e: ba_commands.dom.NativeEngine,
+        _frames: [u32],
+        _materialize_frame: Option<u32>,
+        _allow_solve: bool,
+    ) -> Result<bool, ba_protocol.CommandError> {
+        .Ok(false)
     }
 }

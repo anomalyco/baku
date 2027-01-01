@@ -2403,8 +2403,8 @@ test "tbl material table is relocated but opaque bytes are not" {
 
 test "tbl follows a linked mesh into a sibling library" {
     provide { std.sys.Host } {
-        let track_bytes = std.sys.Fs.read("crates/ba-core/tests/fixtures/eval/track4.blend")?
-        let nested_bytes = std.sys.Fs.read("crates/ba-core/tests/fixtures/eval/eval.blend")?
+        let track_bytes = std.sys.Fs.read("blood/ba-blend/testdata/track4.blend")?
+        let nested_bytes = std.sys.Fs.read("blood/ba-blend/testdata/eval.blend")?
         let track_owned = BlendOwned.parse(track_bytes.view_of())?
         let track = BlendOwned.as_view(track_owned)
         let track_obs = track.ids("OB")

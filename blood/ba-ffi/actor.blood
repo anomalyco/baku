@@ -1312,7 +1312,7 @@ priv fn act_unbind_inner(mut st: SceneState, entity: str, keep_parts: u32) fails
     st.edited = true
 }
 
-priv fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBackend, FfiOs } fails { FfiError } {
+pub fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBackend, FfiOs } fails { FfiError } {
     let indices = Vec.new<u64>()
     match entity {
         .Some(name) => {

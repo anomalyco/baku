@@ -76,6 +76,9 @@ pub layer MockPluginOk: ba_commands.svc.host.PluginSvc {
         plugin_effect(mut e, "FromPlugin")
         .Ok(ba_commands.svc.types.PluginExecResp { ok: true, payload: Vec.new<u8>(), state_bytes: .None, warnings: Vec.new<str>() })
     }
+    fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
+        .Ok(false)
+    }
 }
 
 pub layer MockPluginFail: ba_commands.svc.host.PluginSvc {
@@ -84,6 +87,9 @@ pub layer MockPluginFail: ba_commands.svc.host.PluginSvc {
     fn exec_plugin(mut e: ba_commands.dom.NativeEngine, _req: ba_commands.svc.types.PluginExecReq) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
         plugin_effect(mut e, "Leaked")
         .Err(ba_commands.jv.err_internal("mock plugin failure"))
+    }
+    fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
+        .Ok(false)
     }
 }
 
