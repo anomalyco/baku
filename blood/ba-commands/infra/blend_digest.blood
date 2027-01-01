@@ -888,20 +888,40 @@ priv fn text_field(d: Sdna, si: u64, member: str) -> bool {
     text_field_name(st, field)
 }
 
-priv fn collect_members(d: Sdna, si: u64, base: u64, mut layout: Layout, depth: u32) {
+priv fn collect_dynamic_arrays(d: Sdna, si: u64, base: u64, mut layout: Layout) {
     let st: str = sdna_struct_name(d, si)
-    if st == "bNodeTreeInterfacePanel" {
-        let a = sdna_member1(d, st, "items_array")
-        let c = sdna_member1(d, st, "items_num")
-        if a is .Some(av) && c is .Some(cv) {
-            if av.1 == 8u64 && cv.1 == 4u64 {
-                layout.interface_items.push((base + av.0, base + cv.0))
+    let st_data = d.structs[si]
+    let ptr_off: u64 = 0u64
+    for m in st_data.members {
+        let t: u64 = m.0
+        let name: str = m.1
+        let size: u64 = sdna_member_size(d, t, name)
+        if name.len() > 2u64 && name.byte(0u64) == '*' && name.byte(1u64) == '*' && size == 8u64 {
+            let fname: str = name[2u64..name.len()].clone()
+            let c1: str = "${fname}_num"
+            let mut_c: Option<(u64, u64)> = sdna_member1(d, st, c1)
+            if mut_c is .None && fname.len() > 6u64 && std.text.ends_with(fname.clone(), "_array") {
+                let stem: str = fname[0u64..fname.len() - 6u64].clone()
+                let c2: str = "${stem}_num"
+                mut_c = sdna_member1(d, st, c2)
+            }
+            match mut_c {
+                .Some(cv) => if cv.1 == 4u64 {
+                    layout.interface_items.push((base + ptr_off, base + cv.0))
+                },
+                .None => {}
             }
         }
+        ptr_off = std.u64.saturating_add(ptr_off, size)
     }
+}
+
+priv fn collect_members(d: Sdna, si: u64, base: u64, mut layout: Layout, depth: u32) {
     if si >= d.structs.len() {
         return
     }
+    let st: str = sdna_struct_name(d, si)
+    collect_dynamic_arrays(d, si, base, mut layout)
     let st_data = d.structs[si]
     let off: u64 = 0u64
     for m in st_data.members {
