@@ -4759,7 +4759,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
                 fail home_ferr(.Cancelled, "home is stopping")
             }
             home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
-            home_seed_push(h, conn, stream, mut ww, peer)?
+            started_rx = home_seed_push_sync(h, conn, stream, mut ww, peer, started_rx)?
             let now = home_now_ms()
             if home_conn_closed(conn) {
                 fail home_ferr(.Closed, "worker connection closed before start")
