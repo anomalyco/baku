@@ -4393,7 +4393,8 @@ priv fn lc_modifier_from_dom(md: ba_commands.dom.ModifierData) -> ModifierEntry 
         let rl = lc_dom_prop_i64(props.clone(), "render_levels", count.to_i64())
         if rl >= 0i64 { mut_render_count = rl.to_u32() } else { mut_render_count = 0u32 }
     }
-    let target_name = if !md.vertex_group.is_empty() {
+    // An armature modifier's vertex group only masks its influence.
+    let target_name = if !md.vertex_group.is_empty() && kind != BA_MOD_ARMATURE {
         md.vertex_group.clone()
     } else {
         match md.object {

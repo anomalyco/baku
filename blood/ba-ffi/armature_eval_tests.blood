@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT
+// Evaluated mesh reads apply armature modifiers.
+namespace ba_ffi
+
+priv fn aet_near(a: [f32; 3], b: [f32; 3]) -> bool {
+    std.f32.abs(a[0u64] - b[0u64]) < 1e-4f32
+        && std.f32.abs(a[1u64] - b[1u64]) < 1e-4f32
+        && std.f32.abs(a[2u64] - b[2u64]) < 1e-4f32
+}
+
+priv fn aet_drop_scene(h: u64) needs { FfiOs } {
+    match (try table_remove<SceneState>(SLOT_SCENES, h)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn aet_flag_mesh(id: u32) -> MeshData {
+    let m = MeshData.new(id, "Flag")
+    m.positions.push([0.0f32, 0.0f32, 0.0f32])
+    m.positions.push([0.0f32, 1.0f32, 0.0f32])
+    m.positions.push([0.0f32, 2.0f32, 0.0f32])
+    m.positions.push([1.0f32, 0.0f32, 0.0f32])
+    m.indices = [0u32, 3u32, 1u32, 3u32, 2u32, 1u32].to_vec()
+    m.users = 1u32
+    m
+}
+
+priv fn aet_modifier(target: u32, flags: u32) -> BaModifierSpec {
+    BaModifierSpec {
+        kind: BA_MOD_ARMATURE,
+        param0: 0.0f32,
+        param1: 0.0f32,
+        param2: 0.0f32,
+        param3: 0.0f32,
+        count: 1u32,
+        flags: flags,
+        target_id: target,
+        text: 0u64,
+    }
+}
+
+/// A flag on a two-bone rig along +Y. Returns (mesh object, rig object).
+priv fn aet_rigged_flag(mut st: SceneState, flags: u32) -> (u32, u32) fails { FfiError } {
+    let mesh_id = st.alloc_id()?
+    let obj = st.alloc_obj_id()?
+    st.meshes.push(aet_flag_mesh(mesh_id))
+    st.objects.push(SceneObject.new(obj, "Flag", BA_OBJ_MESH, .Some(mesh_id)))
+    let rig = st.alloc_obj_id()?
+    st.objects.push(SceneObject.new(rig, "Rig", BA_OBJ_EMPTY, .None))
+    let bones = Vec.new<armature_bone_spec>()
+    bones.push(armature_bone_spec { name: "Pole", parent: -1i32, head: [0.0f32, 0.0f32, 0.0f32], tail: [0.0f32, 1.0f32, 0.0f32], roll: 0.0f32 })
+    bones.push(armature_bone_spec { name: "Tip", parent: 0i32, head: [0.0f32, 1.0f32, 0.0f32], tail: [0.0f32, 2.0f32, 0.0f32], roll: 0.0f32 })
+    armature_put_inner(mut st, rig, bones.view_of())?
+    objects_set_vertex_group_inner(mut st, obj, "Pole", [1.0f32, 0.5f32, 0.0f32, 0.0f32].to_vec(), 4u64)?
+    objects_set_vertex_group_inner(mut st, obj, "Tip", [0.0f32, 0.5f32, 1.0f32, 0.0f32].to_vec(), 4u64)?
+    objects_set_vertex_group_inner(mut st, obj, "Hem", [0.0f32, 0.0f32, 0.0f32, 1.0f32].to_vec(), 4u64)?
+    model_scene_mesh_add_modifier(mut st, obj, "Armature", aet_modifier(rig, flags), "")?
+    (obj, rig)
+}
+
+/// Quarter turn about +Z.
+priv fn aet_quarter() -> [f32; 4] {
+    [0.0f32, 0.0f32, 0.70710677f32, 0.70710677f32]
+}
+
+priv fn aet_read(h: u64, obj: u32, evaluated: u32) -> Vec<[f32; 3]> needs { std.Unsafe, FfiOs, CoreBackend } fails { FfiError } {
+    let info = FfiOs.alloc(120u64)
+    defer FfiOs.free(info)
+    let pos = FfiOs.alloc(48u64)
+    defer FfiOs.free(pos)
+    write_BaMeshInfo(info, BaMeshInfo {
+        struct_size: 120u32,
+        reserved: 0u32,
+        points: 4u64,
+        corners: 6u64,
+        faces: 2u64,
+        triangles: 2u64,
+        sharp_edges: 0u64,
+        uvs: 0u64,
+        matrix_world: [0.0f32; 16],
+    })?
+    impl_ba_mesh_read(h, obj, evaluated, info, pos, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+    let out = Vec.new<[f32; 3]>()
+    for i in 0u64..4u64 {
+        let at = pos + i * 12u64
+        out.push([raw_read_f32(at), raw_read_f32(at + 4u64), raw_read_f32(at + 8u64)])
+    }
+    out
+}
+
+test "evaluated mesh read applies the armature pose at the current frame" {
+    provide { std.Unsafe, FfiOs, CoreBackend.Standalone } {
+        let st = SceneState.new(.EngineOwned)
+        let (obj, rig) = aet_rigged_flag(mut st, 0u32)?
+        armature_set_bone_pose_inner(mut st, rig, "Tip", 1u32, [0.0f32, 0.0f32, 0.0f32, 1.0f32], .None)?
+        armature_set_bone_pose_inner(mut st, rig, "Tip", 10u32, aet_quarter(), .None)?
+        let h = scene_insert(move st, SCENE_TAG_ENGINE_OWNED)?
+        defer aet_drop_scene(h)
+
+        impl_ba_scene_frame(h, 1u32)?
+        let rest = aet_read(h, obj, 1u32)?
+        assert aet_near(rest[2u64], [0.0f32, 2.0f32, 0.0f32])
+
+        impl_ba_scene_frame(h, 10u32)?
+        let posed = aet_read(h, obj, 1u32)?
+        assert aet_near(posed[0u64], [0.0f32, 0.0f32, 0.0f32])
+        assert aet_near(posed[1u64], [0.0f32, 1.0f32, 0.0f32])
+        assert aet_near(posed[2u64], [-1.0f32, 1.0f32, 0.0f32])
+        // A group that names no bone leaves its vertices alone.
+        assert aet_near(posed[3u64], [1.0f32, 0.0f32, 0.0f32])
+
+        let stored = aet_read(h, obj, 0u32)?
+        assert aet_near(stored[2u64], [0.0f32, 2.0f32, 0.0f32])
+
+        let counts = FfiOs.alloc(24u64)
+        defer FfiOs.free(counts)
+        impl_ba_object_poly_count(h, obj, counts, counts + 8u64, counts + 16u64)?
+        assert raw_read_u64(counts) == 4u64
+    }
+}
+
+test "evaluated armature mesh blends weights in armature space" {
+    let st = SceneState.new(.EngineOwned)
+    let (obj, rig) = aet_rigged_flag(mut st, 0u32)?
+    armature_set_bone_pose_inner(mut st, rig, "Tip", 1u32, [0.0f32, 0.0f32, 0.0f32, 1.0f32], .Some([2.0f32, 0.0f32, 0.0f32]))?
+    let blended = standalone_eval_mesh(st, obj)?
+    assert aet_near(blended.positions[1u64], [1.0f32, 1.0f32, 0.0f32])
+    assert aet_near(blended.positions[2u64], [2.0f32, 2.0f32, 0.0f32])
+
+    // The rig is scaled twice and the mesh is turned a quarter: +X in rig
+    // space is -Y in mesh space, twice as long.
+    let .Some(oi) = st.find_object_idx(obj) else { assert false; return }
+    let .Some(ri) = st.find_object_idx(rig) else { assert false; return }
+    st.objects[ri].transform.scale = [2.0f32, 2.0f32, 2.0f32]
+    st.objects[oi].transform.rotation = [0.0f32, 0.0f32, 1.5707964f32]
+    let moved = standalone_eval_mesh(st, obj)?
+    assert aet_near(moved.positions[2u64], [0.0f32, -2.0f32, 0.0f32])
+}
+
+test "evaluated armature mesh honors preserve volume and non-deforming bones" {
+    let st = SceneState.new(.EngineOwned)
+    let (obj, rig) = aet_rigged_flag(mut st, 4u32)?
+    objects_set_vertex_group_inner(mut st, obj, "Pole", [1.0f32, 0.5f32, 0.5f32, 0.0f32].to_vec(), 4u64)?
+    objects_set_vertex_group_inner(mut st, obj, "Tip", [0.0f32, 0.5f32, 0.5f32, 0.0f32].to_vec(), 4u64)?
+    armature_set_bone_pose_inner(mut st, rig, "Tip", 1u32, aet_quarter(), .None)?
+    let round = standalone_eval_mesh(st, obj)?
+    assert aet_near(round.positions[2u64], [-0.70710677f32, 1.70710677f32, 0.0f32])
+
+    st.armatures[0u64].bones[1u64].flags = 0u32
+    let rigid = standalone_eval_mesh(st, obj)?
+    assert aet_near(rigid.positions[2u64], [0.0f32, 2.0f32, 0.0f32])
+}
+
+test "evaluated armature mesh without a rig is unchanged" {
+    let st = SceneState.new(.EngineOwned)
+    let (obj, _rig) = aet_rigged_flag(mut st, 0u32)?
+    let .Some(oi) = st.find_object_idx(obj) else { assert false; return }
+    st.objects[oi].modifiers.clear()
+    model_scene_mesh_add_modifier(mut st, obj, "Armature", aet_modifier(BA_INVALID_ID, 0u32), "")?
+    let out = standalone_eval_mesh(st, obj)?
+    assert aet_near(out.positions[2u64], [0.0f32, 2.0f32, 0.0f32])
+}
+
+test "evaluated armature mesh follows imported rigs" {
+    provide { std.sys.SystemEnv } {
+        let st = SceneState.new(.EngineOwned)
+        let mesh = aet_flag_mesh(0u32)
+        let weights = Vec.new<(u32, f32)>()
+        weights.push((2u32, 1.0f32))
+        mesh.vertex_groups.push(VertexGroup { name: "Tip", weights: weights })
+        let meshes = Vec.new<MeshData>()
+        meshes.push(move mesh)
+        let joints = Vec.new<HostJoint>()
+        joints.push(HostJoint { name: "Tip", parent: -1i32, matrix: Mat4.identity().m })
+        let imp = HostImport { name: "Flag", meshes: meshes, materials: Vec.new<MaterialData>(), joints: joints, rig_name: "Rig" }
+        let _ = asset_install_import(mut st, move imp, "flag.glb", 0u32, true)?
+        let obj = st.objects[0u64].id
+        let rig = st.objects[1u64].id
+        armature_set_bone_pose_inner(mut st, rig, "Tip", 1u32, aet_quarter(), .None)?
+        let out = standalone_eval_mesh(st, obj)?
+        assert aet_near(out.positions[2u64], [-2.0f32, 0.0f32, 0.0f32])
+
+        // The renderer reads the same deform flag from the document.
+        let eng = match cmd_engine_from_scene(st) {
+            .Ok(e) => e,
+            .Err(msg) => fail err_engine(msg),
+        }
+        assert eng.doc.armatures[0u64].bones[0u64].use_deform
+        let back = scene_from_cmd_engine(eng)
+        let .Some(oi) = back.find_object_by_name("Flag") else { assert false; return }
+        let again = standalone_eval_mesh(back, back.objects[oi].id)?
+        assert aet_near(again.positions[2u64], [-2.0f32, 0.0f32, 0.0f32])
+    }
+}
