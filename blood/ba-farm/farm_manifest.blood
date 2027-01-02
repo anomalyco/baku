@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Sealed scene ingest, BASIM001 sim trailer parsing, BSG1 frames and linked staging.
+@derive(Copy) pub struct ManSimFluidSample { pub number: u32, pub data: Option<(u64, u64)>, pub scalars: Option<(u64, u64)> }
+pub struct ManSimFluidTrack { pub name: str, pub layer: u8, pub index: Option<(u64, u64)>, pub frames: Vec<(i32, ManSimFluidSample)> }
+@derive(Copy) pub struct ManSimSnowChunk { pub hash: [u8; 32], pub span: (u64, u64) }
+pub struct ManSimSnowSample { pub number: u32, pub data: Option<(u64, u64)>, pub chunk_refs: Vec<u32> }
+pub struct ManSimSnowTrack {
+    pub index: u32, pub target_object: str, pub fps: f32, pub show_powder_mesh: bool, pub mist_density: f32, pub mist_cell: f32,
+    pub snow_material: str, pub flake_material: str, pub powder_material: str, pub frames: Vec<(i32, ManSimSnowSample)>,
+}
+@derive(Copy) pub struct ManSimLiquid01Sample { pub number: u32, pub data: Option<(u64, u64)> }
+pub struct ManSimLiquid01Track {
+    pub index: u32, pub fps: f32, pub body_material: str, pub spray_material: str, pub pool_material: str,
+    pub frames: Vec<(i32, ManSimLiquid01Sample)>,
+}
+pub struct ManSimActorTrack { pub entity: str, pub frames: Vec<(i32, Option<(u64, u64)>)> }
+pub struct ManSimIndex {
+    pub blend: u64, pub fluid_tracks: Vec<ManSimFluidTrack>, pub snow_chunks: Vec<ManSimSnowChunk>,
+    pub snow_tracks: Vec<ManSimSnowTrack>, pub liquid01_tracks: Vec<ManSimLiquid01Track>, pub actor_tracks: Vec<ManSimActorTrack>,
+}
+priv const mf_SIM_MAGIC: [u8; 8] = b"BASIM001"
+priv const mf_LINKED_MAGIC: [u8; 8] = b"BALINK01"
+priv const mf_BSG_FRAME_MAGIC: [u8; 4] = b"BSGF"
+priv const mf_BSG_DESC_MAGIC: [u8; 4] = b"BSG1"
+priv const mf_BSG_SCHEMA: [u8; 32] = [
+    0x6eu8, 0x98u8, 0x87u8, 0xd3u8, 0xe7u8, 0xbfu8, 0x01u8, 0x51u8, 0x49u8, 0x40u8, 0xc5u8, 0x5du8, 0x1eu8, 0xd7u8, 0xb7u8, 0x53u8,
+    0xf9u8, 0xbbu8, 0x57u8, 0x12u8, 0xc0u8, 0xaeu8, 0x7du8, 0x9bu8, 0x94u8, 0xb9u8, 0xd3u8, 0x81u8, 0x0fu8, 0x93u8, 0x14u8, 0x1du8,
+]
+priv const mf_BSG_RAW_STRIDES: [u32; 10] = [1u32, 2u32, 4u32, 4u32, 4u32, 8u32, 12u32, 16u32, 12u32, 48u32]
+priv const mf_COPY_CHUNK: u64 = 65536u64
+priv fn mf_err(kind: FarmErrKind, msg: str) -> FarmError { farm_err_at(kind, msg, "scene bundle", "re-export or repair the scene bundle") }
+priv fn mf_corrupt(msg: str) -> FarmError { mf_err(.Corrupt, msg) }
+priv fn mf_io_err(what: str, e: std.sys.IoError) -> FarmError {
+    farm_err_at(.Io, "${what}: ${e.kind.message()} (${e.path})", "scene bundle", "check path permissions and free space")
+}
+priv fn mf_cas_err(e: CasError) -> FarmError {
+    match e {
+        .InvalidConfig => mf_err(.Invalid, "invalid CAS configuration"), .NotFound => mf_err(.NotFound, "CAS object not found"),
+        .Denied => mf_err(.Auth, "CAS access denied"), .BadManifest => mf_err(.Corrupt, "invalid CAS manifest"),
+        .BadBundle => mf_err(.Corrupt, "invalid scene bundle range"), .Overflow => mf_err(.Invalid, "CAS size overflow"),
+        .SymlinkRoot => mf_err(.Invalid, "CAS root is not a real directory"),
+        .Io { kind, path } => farm_err_at(.Io, "CAS I/O failed: ${kind.message()} (${path})", "CAS ingest", "check path permissions and free space"),
+        .DiskFull { need, used, pinned_bytes } => farm_err_at(.DiskFull, "CAS disk full need=${need} used=${used} pinned=${pinned_bytes}", "CAS ingest", "free space or unpin"),
+        .Corrupt { digest } => mf_err(.Corrupt, "CAS object ${std.enc.hex_32(digest)} failed verification"),
+    }
+}
+priv fn mf_count(mut c: BinCur, min_elem: u64, label: str) -> Result<u64, str> {
+    let n = c.u32_le()?.to_u64()
+    if min_elem > 0u64 && n > c.remaining() / min_elem { return .Err("truncated BASIM001 ${label} table") }
+    .Ok(n)
+}
+priv fn mf_span(mut c: BinCur, label: str) -> Result<(u64, u64), str> {
+    let s = c.u64_le()?; let e = c.u64_le()?
+    if s >= e { return .Err("BASIM001 ${label} is empty or inverted") }
+    .Ok((s, e))
+}
+priv fn mf_opt_span(mut c: BinCur, label: str) -> Result<Option<(u64, u64)>, str> {
+    let tag = c.u8()?
+    if tag == 0u8 { return .Ok(.None) }; if tag == 1u8 { return .Ok(.Some(mf_span(mut c, label)?)) }
+    .Err("invalid BASIM001 optional span tag ${tag}")
+}
+priv fn mf_arr32(mut c: BinCur) -> Result<[u8; 32], str> {
+    let b = c.take(32u64)?; let out: [u8; 32] = [0u8; 32]; for i in 0u64..32u64 { out[i] = b[i] }; .Ok(out)
+}
+priv fn mf_take32(bytes: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]; for i in 0u64..32u64 { out[i] = bytes[at + i] }; out
+}
+priv fn mf_hash_le(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32u64 { if a[i] < b[i] { return true }; if a[i] > b[i] { return false } }; true
+}
+priv fn mf_sim_empty(s: ManSimIndex) -> bool {
+    s.fluid_tracks.len() == 0u64 && s.snow_tracks.len() == 0u64 && s.liquid01_tracks.len() == 0u64 && s.actor_tracks.len() == 0u64
+}
+priv fn mf_sim_decode(bytes: [u8]) -> Result<ManSimIndex, str> {
+    let c = BinCur.new(bytes)
+    let version = c.u32_le()?
+    if version != 1u32 && version != 2u32 { return .Err("unsupported BASIM001 version ${version}") }
+    let blend = c.u64_le()?
+    let fluid_count = mf_count(mut c, 10u64, "fluid track")?
+    let fluid_tracks = Vec.with_capacity<ManSimFluidTrack>(fluid_count)
+    for _ in 0u64..fluid_count {
+        let name = c.lp_str()?; let layer = c.u8()?
+        if layer > 5u8 { return .Err("unknown BASIM001 fluid layer tag ${layer}") }
+        let index = mf_opt_span(mut c, "fluid index")?
+        let frame_count = mf_count(mut c, 10u64, "fluid frame")?
+        let frames = Vec.with_capacity<(i32, ManSimFluidSample)>(frame_count)
+        let prev: i32 = 0i32; let have = false
+        for _ in 0u64..frame_count {
+            let frame = c.i32_le()?; if have && prev >= frame { return .Err("BASIM001 fluid frames not strictly ascending") }; prev = frame; have = true
+            let number = c.u32_le()?; let data = mf_opt_span(mut c, "fluid data")?; let scalars = mf_opt_span(mut c, "fluid scalars")?
+            frames.push((frame, ManSimFluidSample { number, data, scalars }))
+        }
+        fluid_tracks.push(ManSimFluidTrack { name, layer, index, frames })
+    }
+    let chunk_count = mf_count(mut c, 48u64, "snow chunk")?
+    let snow_chunks = Vec.with_capacity<ManSimSnowChunk>(chunk_count)
+    let prev_hash: [u8; 32] = [0u8; 32]; let have_hash = false
+    for _ in 0u64..chunk_count {
+        let hash = mf_arr32(mut c)?
+        if have_hash && mf_hash_le(hash, prev_hash) { return .Err("BASIM001 snow chunks not strictly sorted by hash") }
+        prev_hash = hash; have_hash = true; let span = mf_span(mut c, "snow chunk")?
+        snow_chunks.push(ManSimSnowChunk { hash, span })
+    }
+    let snow_count = mf_count(mut c, 40u64, "snow track")?
+    let snow_tracks = Vec.with_capacity<ManSimSnowTrack>(snow_count)
+    for _ in 0u64..snow_count {
+        let index = c.u32_le()?; let target_object = c.lp_str()?; let fps = c.f32_le()?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 { return .Err("invalid BASIM001 snow fps") }
+        let flags = c.u32_le()?
+        if (flags & 4294967294u32) != 0u32 { return .Err("unknown BASIM001 snow flags ${flags}") }
+        let mist_density = c.f32_le()?; let mist_cell = c.f32_le()?
+        if !std.f32.is_finite(mist_density) || mist_density < 0.0f32 || !std.f32.is_finite(mist_cell) || mist_cell < 0.0f32 {
+            return .Err("invalid BASIM001 snow mist parameters")
+        }
+        let snow_material = c.lp_str()?; let flake_material = c.lp_str()?; let powder_material = c.lp_str()?
+        let frame_count = mf_count(mut c, 13u64, "snow frame")?
+        let frames = Vec.with_capacity<(i32, ManSimSnowSample)>(frame_count)
+        let prev: i32 = 0i32; let have = false
+        for _ in 0u64..frame_count {
+            let frame = c.i32_le()?; if have && prev >= frame { return .Err("BASIM001 snow frames not strictly ascending") }; prev = frame; have = true
+            let number = c.u32_le()?; let data = mf_opt_span(mut c, "snow data")?
+            let ref_count = mf_count(mut c, 4u64, "snow chunk ref")?
+            let chunk_refs = Vec.with_capacity<u32>(ref_count); let prev_ref: u32 = 0u32; let have_ref = false
+            for _ in 0u64..ref_count {
+                let idx = c.u32_le()?
+                if have_ref && prev_ref >= idx { return .Err("BASIM001 snow chunk refs not strictly sorted") }
+                if idx.to_u64() >= snow_chunks.len() { return .Err("BASIM001 snow chunk ref ${idx} out of bounds") }
+                prev_ref = idx; have_ref = true; chunk_refs.push(idx)
+            }
+            frames.push((frame, ManSimSnowSample { number, data, chunk_refs }))
+        }
+        snow_tracks.push(ManSimSnowTrack {
+            index, target_object, fps, show_powder_mesh: (flags & 1u32) != 0u32, mist_density, mist_cell,
+            snow_material, flake_material, powder_material, frames,
+        })
+    }
+    let liq_count = mf_count(mut c, 24u64, "liquid01 track")?
+    let liquid01_tracks = Vec.with_capacity<ManSimLiquid01Track>(liq_count)
+    for _ in 0u64..liq_count {
+        let index = c.u32_le()?; let fps = c.f32_le()?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 { return .Err("invalid BASIM001 liquid01 fps") }
+        let body_material = c.lp_str()?; let spray_material = c.lp_str()?; let pool_material = c.lp_str()?
+        let frame_count = mf_count(mut c, 9u64, "liquid01 frame")?
+        let frames = Vec.with_capacity<(i32, ManSimLiquid01Sample)>(frame_count)
+        let prev: i32 = 0i32; let have = false
+        for _ in 0u64..frame_count {
+            let frame = c.i32_le()?; if have && prev >= frame { return .Err("BASIM001 liquid01 frames not strictly ascending") }; prev = frame; have = true
+            let number = c.u32_le()?; let data = mf_opt_span(mut c, "liquid01 data")?
+            frames.push((frame, ManSimLiquid01Sample { number, data }))
+        }
+        liquid01_tracks.push(ManSimLiquid01Track { index, fps, body_material, spray_material, pool_material, frames })
+    }
+    let actor_tracks = if version == 2u32 {
+        let actor_count = mf_count(mut c, 8u64, "actor track")?
+        let tracks = Vec.with_capacity<ManSimActorTrack>(actor_count)
+        for _ in 0u64..actor_count {
+            let entity = c.lp_str()?
+            let frame_count = mf_count(mut c, 5u64, "actor frame")?
+            let frames = Vec.with_capacity<(i32, Option<(u64, u64)>)>(frame_count)
+            let prev: i32 = 0i32; let have = false
+            for _ in 0u64..frame_count {
+                let frame = c.i32_le()?; if have && prev >= frame { return .Err("BASIM001 actor frames not strictly ascending") }; prev = frame; have = true
+                frames.push((frame, mf_opt_span(mut c, "actor span")?))
+            }
+            tracks.push(ManSimActorTrack { entity, frames })
+        }
+        tracks
+    } else { Vec.new<ManSimActorTrack>() }
+    c.finish()?
+    .Ok(ManSimIndex { blend, fluid_tracks, snow_chunks, snow_tracks, liquid01_tracks, actor_tracks })
+}
+priv fn mf_span_add(span: (u64, u64), blend: u64, payload_end: u64, mut spans: Vec<(u64, u64)>) -> Result<(), str> {
+    if !(span.0 >= blend && span.0 < span.1 && span.1 <= payload_end) { return .Err("invalid BASIM001 extent") }
+    for i in 0u64..spans.len() {
+        if spans[i].0 == span.0 { if spans[i].1 != span.1 { return .Err("aliased BASIM001 extent") }; return .Ok(()) }
+    }
+    spans.push(span); .Ok(())
+}
+priv fn mf_spans_collect(sim: ManSimIndex, payload_end: u64) -> Result<Vec<(u64, u64)>, str> {
+    let blend = sim.blend; let spans = Vec.new<(u64, u64)>()
+    for track in sim.fluid_tracks {
+        if track.index is .Some(sp) { mf_span_add(sp, blend, payload_end, mut spans)? }
+        for f in track.frames {
+            if f.1.data is .Some(sp) { mf_span_add(sp, blend, payload_end, mut spans)? }
+            if f.1.scalars is .Some(sp) { mf_span_add(sp, blend, payload_end, mut spans)? }
+        }
+    }
+    for chunk in sim.snow_chunks { mf_span_add(chunk.span, blend, payload_end, mut spans)? }
+    for track in sim.snow_tracks { for f in track.frames { if f.1.data is .Some(sp) { mf_span_add(sp, blend, payload_end, mut spans)? } } }
+    for track in sim.liquid01_tracks { for f in track.frames { if f.1.data is .Some(sp) { mf_span_add(sp, blend, payload_end, mut spans)? } } }
+    for track in sim.actor_tracks { for f in track.frames { if f.1 is .Some(sp) { mf_span_add(sp, blend, payload_end, mut spans)? } } }
+    let i = 1u64
+    while i < spans.len() {
+        let x = spans[i]; let j = i
+        while j > 0u64 && spans[j - 1u64].0 > x.0 { spans[j] = spans[j - 1u64]; j = j - 1u64 }
+        spans[j] = x; i = i + 1u64
+    }
+    let next = blend
+    for i in 0u64..spans.len() { if spans[i].0 != next { return .Err("overlap or gap in BASIM001 extents") }; next = spans[i].1 }
+    if next != payload_end { return .Err("unindexed BASIM001 payload") }
+    .Ok(spans)
+}
+pub fn man_sim_parse_file_footer(fd: std.os.Fd, file_size: u64) -> Result<Option<(ManSimIndex, u64)>, FarmError> needs { std.sys.Fs } {
+    if file_size < 8u64 { return .Ok(.None) }
+    let magic = lk_read_exact_at(fd, file_size - 8u64, 8u64)?
+    if !std.bytes.eq(magic.view_of(), mf_SIM_MAGIC[0u64..8u64]) { return .Ok(.None) }
+    if file_size < 12u64 { return .Err(mf_corrupt("short BASIM001 footer")) }
+    let end = file_size - 12u64; let lenb = lk_read_exact_at(fd, end, 4u64)?
+    let index_len = std.bytes.load_u32_le(lenb.view_of(), 0u64).to_u64()
+    if index_len > end { return .Err(mf_corrupt("invalid BASIM001 index length")) }
+    let payload_end = end - index_len; let index_bytes = lk_read_exact_at(fd, payload_end, index_len)?
+    let sim = match mf_sim_decode(index_bytes.view_of()) { .Ok(v) => v, .Err(msg) => return .Err(mf_corrupt(msg)) }
+    if sim.blend > payload_end || mf_sim_empty(sim) { return .Err(mf_corrupt("invalid BASIM001 blend prefix")) }
+    match mf_spans_collect(sim, payload_end) { .Ok(_) => {}, .Err(msg) => return .Err(mf_corrupt(msg)) }
+    .Ok(.Some((sim, payload_end)))
+}
+@derive(Copy) priv struct mf_BsgEntry { priv hash: [u8; 32], priv kind: u16, priv format: u16, priv stride: u32, priv count: u64, priv byte_len: u64 }
+priv fn mf_bsg_slab_hash(e: mf_BsgEntry, bytes: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSG1/slab")); h.update(mf_BSG_SCHEMA)
+    let pr = std.bytes.Bytes.with_capacity(32u64)
+    pr.push_u16_le(e.kind); pr.push_u16_le(e.format); pr.push_u32_le(e.stride); pr.push_u64_le(e.count); pr.push_u64_le(e.byte_len); pr.push_u64_le(bytes.len())
+    h.update(pr.view_of()); h.update(bytes); h.finish()
+}
+priv fn mf_bsg_check_entry(e: mf_BsgEntry) -> Result<(), str> {
+    let format: u16 = 0u16; let stride: u32 = 0u32
+    if e.kind == 2u16 { format = 1u16; stride = 48u32 }
+    else if e.kind == 5u16 { format = 1u16; stride = 80u32 }
+    else if e.kind == 13u16 {
+        if e.format == 0u16 || e.format > 10u16 { return .Err("invalid BSG1 raw format ${e.format}") }
+        format = e.format; stride = mf_BSG_RAW_STRIDES[(e.format.to_u64() - 1u64)]
+    } else if e.kind >= 1u16 && e.kind <= 17u16 { format = 1u16; stride = 1u32 }
+    else { return .Err("unknown BSG1 slab kind ${e.kind}") }
+    if e.format != format || e.stride != stride { return .Err("BSG1 slab format/stride mismatch for kind ${e.kind}") }
+    if hash32_is_zero(Hash32 { raw: e.hash }) { return .Err("null BSG1 slab hash") }
+    if e.stride == 0u32 || e.count > std.u64.MAX / e.stride.to_u64() { return .Err("BSG1 slab byte length overflow") }
+    if e.count * e.stride.to_u64() != e.byte_len { return .Err("BSG1 slab count/stride disagrees with byte length") }
+    .Ok(())
+}
+priv fn mf_bsg_parse_descriptor(descriptor: [u8]) -> Result<Vec<mf_BsgEntry>, str> {
+    if descriptor.len() < 128u64 { return .Err("BSG1 descriptor is shorter than its header") }
+    if !std.bytes.eq(descriptor[0u64..4u64], mf_BSG_DESC_MAGIC[0u64..4u64]) { return .Err("bad BSG1 descriptor magic") }
+    if std.bytes.load_u16_le(descriptor, 4u64) != 1u16 || std.bytes.load_u16_le(descriptor, 6u64) != 0u16 { return .Err("unsupported BSG1 descriptor version or flags") }
+    if std.bytes.load_u64_le(descriptor, 8u64) != 0u64 { return .Err("BSG1 descriptor requires unsupported capabilities") }
+    let count = std.bytes.load_u32_le(descriptor, 24u64).to_u64()
+    if count == 0u64 { return .Err("BSG1 descriptor slab count 0 out of range") }
+    if std.bytes.load_u32_le(descriptor, 28u64) != 64u32 { return .Err("BSG1 descriptor entry stride mismatch") }
+    if count > (std.u64.MAX / 64u64) - 128u64 { return .Err("BSG1 descriptor length overflow") }
+    let expected_len = 128u64 + count * 64u64
+    if descriptor.len() != expected_len { return .Err("BSG1 descriptor length does not match slab count") }
+    if !std.bytes.eq(descriptor[64u64..96u64], mf_BSG_SCHEMA[0u64..32u64]) { return .Err("BSG1 schema mismatch") }
+    let th = std.hash.Blake3.new(); th.update(std.bytes.of_str("BSG1/table")); th.update(descriptor[0u64..96u64]); th.update(descriptor[128u64..descriptor.len()])
+    let table_hash = th.finish()
+    for i in 0u64..32u64 { if descriptor[96u64 + i] != table_hash[i] { return .Err("BSG1 descriptor table digest mismatch") } }
+    let entries = Vec.with_capacity<mf_BsgEntry>(count); let prev: [u8; 32] = [0u8; 32]; let have = false; let total = 0u64
+    for idx in 0u64..count {
+        let base = 128u64 + idx * 64u64
+        let e = mf_BsgEntry {
+            hash: mf_take32(descriptor, base), kind: std.bytes.load_u16_le(descriptor, base + 32u64),
+            format: std.bytes.load_u16_le(descriptor, base + 34u64), stride: std.bytes.load_u32_le(descriptor, base + 36u64),
+            count: std.bytes.load_u64_le(descriptor, base + 40u64), byte_len: std.bytes.load_u64_le(descriptor, base + 48u64),
+        }
+        if have && hash32_cmp(Hash32 { raw: e.hash }, Hash32 { raw: prev }) <= 0i32 { return .Err("BSG1 slab order/reserved bits invalid") }
+        if std.bytes.load_u64_le(descriptor, base + 56u64) != 0u64 { return .Err("BSG1 slab order/reserved bits invalid") }
+        mf_bsg_check_entry(e)?
+        if total > std.u64.MAX - e.byte_len { return .Err("BSG1 descriptor slab length overflow") }
+        total = total + e.byte_len; prev = e.hash; have = true; entries.push(e)
+    }
+    .Ok(entries)
+}
+priv fn mf_bsg_check_arena(arena: [u8], entries: Vec<mf_BsgEntry>) -> Result<(), str> {
+    let offset = 0u64
+    for i in 0u64..entries.len() {
+        let e = entries[i]; let len = e.byte_len
+        if len > arena.len() || offset > arena.len() - len { return .Err("BSG1 arena is truncated at slab ${i}") }
+        let end = offset + len
+        if !ct_eq_32(mf_bsg_slab_hash(e, arena[offset..end]), e.hash) { return .Err("BSG1 slab ${i} digest mismatch") }
+        let padding = if len == 0u64 { 64u64 } else { (64u64 - len % 64u64) % 64u64 }
+        if end > std.u64.MAX - padding { return .Err("BSG1 arena padding overflow") }
+        let padded_end = end + padding; let allocation_end = 0u64
+        if i + 1u64 < entries.len() {
+            if padded_end > arena.len() { return .Err("BSG1 arena is truncated in padding after slab ${i}") }
+            for pi in end..padded_end { if arena[pi] != 0u8 { return .Err("BSG1 arena has nonzero padding after slab ${i}") } }
+            allocation_end = padded_end
+        } else if end == arena.len() { allocation_end = end }
+        else {
+            if padded_end != arena.len() { return .Err("BSG1 arena final allocation has wrong padding length") }
+            for pi in end..padded_end { if arena[pi] != 0u8 { return .Err("BSG1 arena has nonzero final padding") } }
+            allocation_end = padded_end
+        }
+        offset = allocation_end
+    }
+    if offset != arena.len() { return .Err("BSG1 arena length mismatch") }
+    .Ok(())
+}
+priv fn mf_bsg_parse(bytes: [u8]) -> Result<(), str> {
+    if bytes.len() < 24u64 { return .Err("BSG1 frame is shorter than its header") }
+    if !std.bytes.eq(bytes[0u64..4u64], mf_BSG_FRAME_MAGIC[0u64..4u64]) { return .Err("bad BSG1 frame magic") }
+    if std.bytes.load_u16_le(bytes, 4u64) != 1u16 { return .Err("unsupported BSG1 frame version") }
+    if std.bytes.load_u16_le(bytes, 6u64) != 0u16 { return .Err("unsupported BSG1 frame flags") }
+    let descriptor_len = std.bytes.load_u64_le(bytes, 8u64); let arena_len = std.bytes.load_u64_le(bytes, 16u64)
+    if descriptor_len > std.u64.MAX - 24u64 { return .Err("BSG1 frame descriptor offset overflow") }
+    let prefix_len = 24u64 + descriptor_len
+    if arena_len > std.u64.MAX - prefix_len { return .Err("BSG1 frame length overflow") }
+    if prefix_len + arena_len != bytes.len() { return .Err("BSG1 frame length disagrees with its header") }
+    let entries = mf_bsg_parse_descriptor(bytes[24u64..prefix_len])?
+    mf_bsg_check_arena(bytes[prefix_len..bytes.len()], entries)
+}
+pub fn man_bsg_validate(bytes: [u8]) -> () fails { FarmError } {
+    match mf_bsg_parse(bytes) { .Ok(_) => (), .Err(msg) => fail mf_corrupt(msg) }
+}
+pub fn man_bsg_pack(descriptor: [u8], arena: [u8]) -> Vec<u8> fails { FarmError } {
+    if descriptor.len() > std.u64.MAX - 24u64 { fail mf_err(.Invalid, "BSG1 frame size overflow") }
+    let prefix_len = 24u64 + descriptor.len()
+    if arena.len() > std.u64.MAX - prefix_len { fail mf_err(.Invalid, "BSG1 frame size overflow") }
+    let entries = match mf_bsg_parse_descriptor(descriptor) { .Ok(v) => v, .Err(msg) => fail mf_corrupt(msg) }
+    match mf_bsg_check_arena(arena, entries) { .Ok(_) => (), .Err(msg) => fail mf_corrupt(msg) }
+    let out = std.bytes.Bytes.with_capacity(prefix_len + arena.len())
+    out.push_bytes(mf_BSG_FRAME_MAGIC); out.push_u16_le(1u16); out.push_u16_le(0u16)
+    out.push_u64_le(descriptor.len()); out.push_u64_le(arena.len()); out.push_bytes(descriptor); out.push_bytes(arena)
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn mf_ends_magic(fd: std.os.Fd, file_size: u64, magic: [u8; 8]) -> Result<bool, FarmError> needs { std.sys.Fs } {
+    if file_size < 8u64 { return .Ok(false) }
+    let tail = lk_read_exact_at(fd, file_size - 8u64, 8u64)?
+    .Ok(std.bytes.eq(tail.view_of(), magic[0u64..8u64]))
+}
+priv fn mf_push_range(mut ranges: Vec<(u64, u64)>, s: u64, e: u64) { if e > s { ranges.push((s, e)) } }
+priv fn mf_push_linked_file_ranges(mut ranges: Vec<(u64, u64)>, idx: LinkedIndex) {
+    let cur = idx.scene_len
+    for e in idx.files {
+        let n = cur + e.len; mf_push_range(mut ranges, cur, n); cur = n
+    }
+}
+priv fn mf_push_linked_ranges(mut ranges: Vec<(u64, u64)>, idx: LinkedIndex) {
+    mf_push_range(mut ranges, 0u64, idx.scene_len); mf_push_linked_file_ranges(mut ranges, idx)
+}
+pub fn man_ingest_scene_file(mut cas: CasStore, path: str, pin_owner: Option<str>) -> Result<IngestReport, FarmError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow) catch { e => return .Err(mf_io_err("open scene file", e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(mf_io_err("inspect scene file", e)) }
+    if st.kind != std.sys.FileKind.File { return .Err(mf_err(.Invalid, "scene path is not a regular file: ${path}")) }
+    let size = st.len
+    if mf_ends_magic(fd, size, mf_SIM_MAGIC)? {
+        let pair = match man_sim_parse_file_footer(fd, size)? {
+            .Some(v) => v, .None => return .Err(mf_corrupt("BASIM001 magic but no index footer")),
+        }
+        let sim = pair.0; let payload_end = pair.1; let blend = sim.blend; let ranges = Vec.new<(u64, u64)>()
+        match linked_parse_file_footer(fd, blend)? {
+            .Some((idx, linked_end)) => { mf_push_linked_ranges(mut ranges, idx); mf_push_range(mut ranges, linked_end, blend) },
+            .None => { mf_push_range(mut ranges, 0u64, blend) },
+        }
+        let spans = match mf_spans_collect(sim, payload_end) { .Ok(v) => v, .Err(msg) => return .Err(mf_corrupt(msg)) }
+        for sp in spans { mf_push_range(mut ranges, sp.0, sp.1) }
+        mf_push_range(mut ranges, payload_end, size)
+        let report = match cas.ingest_ranges(path, CAS_FORMAT_BASIM001, ranges.view_of(), pin_owner) {
+            .Ok(r) => r, .Err(e) => return .Err(mf_cas_err(e)),
+        }
+        return .Ok(report)
+    }
+    if mf_ends_magic(fd, size, mf_LINKED_MAGIC)? {
+        let pair = match linked_parse_file_footer(fd, size)? {
+            .Some(v) => v, .None => return .Err(mf_corrupt("BALINK01 magic but no index footer")),
+        }
+        let idx = pair.0; let linked_end = pair.1; let ranges = Vec.new<(u64, u64)>()
+        match man_sim_parse_file_footer(fd, idx.scene_len)? {
+            .Some((sim, payload_end)) => {
+                mf_push_range(mut ranges, 0u64, sim.blend)
+                let spans = match mf_spans_collect(sim, payload_end) { .Ok(v) => v, .Err(msg) => return .Err(mf_corrupt(msg)) }
+                for sp in spans { mf_push_range(mut ranges, sp.0, sp.1) }
+                mf_push_range(mut ranges, payload_end, idx.scene_len)
+            },
+            .None => { mf_push_range(mut ranges, 0u64, idx.scene_len) },
+        }
+        mf_push_linked_file_ranges(mut ranges, idx); mf_push_range(mut ranges, linked_end, size)
+        let report = match cas.ingest_ranges(path, CAS_FORMAT_BALINK01, ranges.view_of(), pin_owner) {
+            .Ok(r) => r, .Err(e) => return .Err(mf_cas_err(e)),
+        }
+        return .Ok(report)
+    }
+    match cas.ingest_file(path, pin_owner) { .Ok(r) => .Ok(r), .Err(e) => .Err(mf_cas_err(e)) }
+}
+priv fn mf_within(root: str, path: str) -> bool {
+    if path.len() < root.len() || !std.text.starts_with(path, root) { return false }
+    if path.len() == root.len() { return true }
+    let b = path.byte(root.len()); b == 47u8 || b == 92u8
+}
+priv fn mf_ensure_parents(canon_root: str, name: str) -> Result<str, FarmError> needs { std.sys.Fs } {
+    let parts = std.text.split(name, "/"); let last = parts.len() - 1u64; let cur = canon_root.clone()
+    for i in 0u64..last {
+        let next = farm_path_join(cur.clone(), parts[i])
+        let lr: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(next.clone())
+        match lr {
+            .Ok(stt) => {
+                if stt.kind is .Symlink { return .Err(mf_err(.Invalid, "linked path contains a symlink: ${name}")) }
+                if !(stt.kind is .Dir) { return .Err(mf_err(.Invalid, "linked path component is not a directory: ${name}")) }
+            },
+            .Err(e) => {
+                if e.kind is .NotFound { std.sys.Fs.make_dir_all(next.clone()) catch { e2 => return .Err(mf_io_err("create linked asset directory", e2)) } }
+                else { return .Err(mf_io_err("inspect linked asset directory", e)) }
+            },
+        }
+        cur = next
+    }
+    let canon = std.sys.Fs.resolve(cur.clone()) catch { e => return .Err(mf_io_err("resolve linked asset directory", e)) }
+    if !mf_within(canon_root, canon) { return .Err(mf_err(.Invalid, "linked path escapes destination: ${name}")) }
+    .Ok(farm_path_join(cur, parts[last]))
+}
+priv fn mf_stream_entry(fd: std.os.Fd, off: u64, len: u64, target: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let lr: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target.clone())
+    match lr {
+        .Ok(stt) => {
+            if stt.kind is .Symlink || stt.kind is .Dir { return .Err(mf_err(.Invalid, "linked target is a symlink or directory: ${target}")) }
+            std.sys.Fs.remove(target.clone()) catch { e => return .Err(mf_io_err("clear existing linked file", e)) }
+        },
+        .Err(e) => { if !(e.kind is .NotFound) { return .Err(mf_io_err("inspect linked target", e)) } },
+    }
+    let out_fd = std.sys.Fs.open(target.clone(), .CreateNew) catch { e => return .Err(mf_io_err("create linked asset file", e)) }
+    let buf = std.bytes.Bytes.with_capacity(mf_COPY_CHUNK); let done = 0u64
+    while done < len {
+        let want = if len - done < mf_COPY_CHUNK { len - done } else { mf_COPY_CHUNK }
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, off + done, want, mut buf) catch { e => {
+            std.sys.Fs.close_quiet(move out_fd); lk_rm_quiet(target.clone()); return .Err(mf_io_err("read linked asset", e))
+        } }
+        if n == 0u64 || n > want {
+            std.sys.Fs.close_quiet(move out_fd); lk_rm_quiet(target.clone()); return .Err(mf_corrupt("linked asset payload is truncated"))
+        }
+        std.sys.Fs.write_all(out_fd, buf.view_of()) catch { e => {
+            std.sys.Fs.close_quiet(move out_fd); lk_rm_quiet(target.clone()); return .Err(mf_io_err("write linked asset", e))
+        } }
+        done = done + n
+    }
+    std.sys.Fs.close(move out_fd) catch { e => { lk_rm_quiet(target.clone()); return .Err(mf_io_err("close linked asset", e)) } }
+    .Ok(())
+}
+priv fn mf_unpack_linked(fd: std.os.Fd, idx: LinkedIndex, dest_dir: str) -> Result<str, FarmError> needs { std.sys.Fs } {
+    let dst_lr: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dest_dir.clone())
+    match dst_lr {
+        .Ok(s0) => { if s0.kind is .Symlink || !(s0.kind is .Dir) { return .Err(mf_err(.Invalid, "linked destination is a symlink or not a directory")) } },
+        .Err(e) => { if !(e.kind is .NotFound) { return .Err(mf_io_err("inspect linked destination", e)) } },
+    }
+    std.sys.Fs.make_dir_all(dest_dir.clone()) catch { e => return .Err(mf_io_err("create linked destination", e)) }
+    let root = std.sys.Fs.resolve(dest_dir.clone()) catch { e => return .Err(mf_io_err("resolve linked destination", e)) }
+    let scene_target = mf_ensure_parents(root.clone(), idx.scene)?
+    mf_stream_entry(fd, 0u64, idx.scene_len, scene_target.clone())?
+    let cur = idx.scene_len
+    for e in idx.files { let target = mf_ensure_parents(root.clone(), e.name)?; mf_stream_entry(fd, cur, e.len, target)?; cur = cur + e.len }
+    .Ok(scene_target)
+}
+pub fn man_unpack_linked_from_file(scene_path: str, dest_dir: str) -> Result<str, FarmError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(scene_path.clone(), .ReadNonBlockNoFollow) catch { e => return .Err(mf_io_err("open scene file", e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(mf_io_err("inspect scene file", e)) }
+    if st.kind != std.sys.FileKind.File { return .Err(mf_err(.Invalid, "scene path is not a regular file: ${scene_path}")) }
+    let size = st.len
+    if mf_ends_magic(fd, size, mf_SIM_MAGIC)? {
+        let pair = match man_sim_parse_file_footer(fd, size)? {
+            .Some(v) => v, .None => return .Err(mf_corrupt("BASIM001 magic but no index footer")),
+        }
+        match linked_parse_file_footer(fd, pair.0.blend)? {
+            .Some((idx, _)) => return mf_unpack_linked(fd, idx, dest_dir), .None => {},
+        }
+        return .Ok(scene_path.clone())
+    }
+    if mf_ends_magic(fd, size, mf_LINKED_MAGIC)? {
+        match linked_parse_file_footer(fd, size)? {
+            .Some((idx, _)) => return mf_unpack_linked(fd, idx, dest_dir), .None => {},
+        }
+        return .Ok(scene_path.clone())
+    }
+    .Ok(scene_path.clone())
+}
+priv fn mf_sum_sim_spans(sim: ManSimIndex, payload_end: u64) -> u64 {
+    match mf_spans_collect(sim, payload_end) {
+        .Ok(spans) => { let tot = 0u64; for sp in spans { if sp.1 > sp.0 { tot = sat_add_u64(tot, sp.1 - sp.0) } }; tot },
+        .Err(_) => 0u64,
+    }
+}
+pub fn man_sim_sample_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return 0u64 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => return 0u64 }
+    if st.kind != std.sys.FileKind.File { return 0u64 }
+    let size = st.len
+    let is_sim = match mf_ends_magic(fd, size, mf_SIM_MAGIC) { .Ok(v) => v, .Err(_) => false }
+    if is_sim {
+        return match man_sim_parse_file_footer(fd, size) { .Ok(.Some((sim, pend))) => mf_sum_sim_spans(sim, pend), _ => 0u64 }
+    }
+    let is_lnk = match mf_ends_magic(fd, size, mf_LINKED_MAGIC) { .Ok(v) => v, .Err(_) => false }
+    if is_lnk {
+        if linked_parse_file_footer(fd, size) is .Ok(.Some((idx, _))) {
+            return match man_sim_parse_file_footer(fd, idx.scene_len) { .Ok(.Some((sim, pend))) => mf_sum_sim_spans(sim, pend), _ => 0u64 }
+        }
+    }
+    0u64
+}

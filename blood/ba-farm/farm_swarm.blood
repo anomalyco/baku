@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Concurrent, fail-closed P2P CAS transfer and seed serving for farm jobs.
+// Grants are Home-signed and strictly monotonic; revocations fail closed.
+// Streams slice frames to stay within flow-control windows and cancel promptly.
+pub struct SwarmAuthState {
+    priv home_id: [u8; 32], priv is_home: bool, priv active: Map<u64, sw_ActiveGrant>,
+    priv revoked_issued: Map<u64, u64>, priv revoked_peers: Vec<[u8; 32]>, }
+priv struct sw_ActiveGrant { priv body: SwarmGrantBody, priv raw: Vec<u8> }
+pub struct SwarmServerCfg { pub home_id: [u8; 32], pub is_home: bool, pub shared_cas_dir: Option<str> }
+pub struct SwarmFetchStats {
+    pub total_bytes: u64, pub cache_hit_bytes: u64, pub shared_hit_bytes: u64, pub peer_bytes: u64,
+    pub home_bytes: u64, pub p2p_succeeded: u64, pub p2p_fallbacks: u64, pub stage_ms: u64,
+    pub eviction_gen_start: u64, pub eviction_gen_end: u64, }
+pub struct SwarmFetchReq {
+    pub job_id: u64, pub manifest_digest: [u8; 32], pub home_id: [u8; 32], pub self_epoch: u64,
+    pub self_cluster: str, pub is_gateway: bool, pub is_remote_only: bool, pub pin_owner: str,
+    pub shared_cas_dir: Option<str>, pub peers: Vec<PeerRouteHint>, pub grant_bytes: Vec<u8>,
+    pub grant_issued: u64, pub peer_idle_ms: u64, pub manifest_len: u64 = 0u64, }
+priv struct sw_StreamArg {
+    priv net: NetHandle, priv sid: u64, priv peer: [u8; 32], priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
+    priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv is_home: bool, priv home_id: [u8; 32], }
+priv struct sw_ServerArg {
+    priv net: NetHandle, priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
+    priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv is_home: bool, priv home_id: [u8; 32], }
+priv enum sw_ChunkReply { Data(Vec<u8>), Missing, Denied }
+priv enum sw_PullOutcome { Done, Missing, Denied, Corrupt, Failed }
+priv fn sw_err(kind: FarmErrKind, msg: str) -> FarmError {
+    farm_err_at(kind, msg, "swarm transfer", "retry or inspect peer, grant and CAS state") }
+priv fn sw_cancelled() -> FarmError { sw_err(.Cancelled, "swarm transfer cancelled") }
+priv fn sw_cas_err(e: CasError) -> FarmError {
+    match e {
+        .InvalidConfig => sw_err(.Invalid, "invalid CAS configuration"), .NotFound => sw_err(.NotFound, "CAS object not found"),
+        .Denied => sw_err(.Auth, "CAS access denied"), .BadManifest => sw_err(.Corrupt, "invalid CAS manifest"),
+        .BadBundle => sw_err(.Corrupt, "invalid CAS bundle"), .Overflow => sw_err(.Invalid, "CAS size overflow"),
+        .SymlinkRoot => sw_err(.Invalid, "CAS root is not a real directory"),
+        .Io { kind, path } => farm_err_at(.Io, "CAS I/O failed: ${kind.message()} (${path})", "swarm CAS", "check permissions and free space"),
+        .DiskFull { need, used, pinned_bytes } => farm_err_at(.DiskFull, "CAS disk full need=${need} used=${used} pinned=${pinned_bytes}", "swarm CAS", "free space or unpin"),
+        .Corrupt { digest } => sw_err(.Corrupt, "CAS object ${std.enc.hex_32(digest)} failed verification"), } }
+priv fn sw_io_err(what: str, e: std.sys.IoError) -> FarmError {
+    farm_err_at(.Io, "${what}: ${e.kind.message()} (${e.path})", "swarm file push", "check path permissions and free space") }
+priv fn sw_flag_set(flag: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) }) }
+priv fn sw_now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000u64 }
+priv fn sw_sat_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+priv fn sw_deadline_ms(ms: u64) -> u64 needs { std.sys.Clock } { sw_sat_add(sw_now_ms(), ms) }
+priv fn sw_revoked(auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, job_id: u64, issued: u64) -> bool {
+    std.sync.Shared.with_mutex(auth, { st => st.is_job_revoked(job_id, issued) }) }
+priv fn sw_peers_has(list: Vec<[u8; 32]>, peer: [u8; 32]) -> bool {
+    for i in 0u64..list.len() { if ct_eq_32(list[i], peer) { return true } }; false }
+priv fn sw_digest_in(list: Vec<[u8; 32]>, d: [u8; 32]) -> bool {
+    for i in 0u64..list.len() { if ct_eq_32(list[i], d) { return true } }; false }
+priv fn sw_remove_digest(mut list: Vec<[u8; 32]>, d: [u8; 32]) -> bool {
+    let old = std.mem.replace<Vec<[u8; 32]>>(mut list, Vec.new<[u8; 32]>()); let found = false
+    for x in move old { if ct_eq_32(x, d) { found = true } else { list.push(x) } }; found }
+priv fn sw_manifest_has(m: CasManifest, digest: [u8; 32]) -> bool {
+    for i in 0u64..m.chunks.len() { if ct_eq_32(m.chunks[i].digest, digest) { return true } }; false }
+priv fn sw_chunk_len(m: CasManifest, digest: [u8; 32]) -> Option<u64> {
+    for i in 0u64..m.chunks.len() { if ct_eq_32(m.chunks[i].digest, digest) { return .Some(m.chunks[i].len) } }; .None }
+priv fn sw_roster_has(roster: Vec<SwarmRosterEntry>, peer: [u8; 32], epoch: u64) -> bool {
+    for i in 0u64..roster.len() { let e = roster[i]; if ct_eq_32(e.peer_id, peer) && e.epoch == epoch { return true } }; false }
+// ---------------- SwarmAuthState ----------------
+pub fn SwarmAuthState.new(home_id: [u8; 32], is_home: bool) -> SwarmAuthState {
+    SwarmAuthState { home_id: home_id, is_home: is_home, active: Map.new<u64, sw_ActiveGrant>(),
+        revoked_issued: Map.new<u64, u64>(), revoked_peers: Vec.new<[u8; 32]>() } }
+pub fn SwarmAuthState.apply_grant(mut st: SwarmAuthState, raw_grant: [u8]) -> Result<SwarmGrantBody, str> {
+    let body = match swarm_grant_verify(raw_grant, st.home_id) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    match std.Map.lookup(st.revoked_issued, body.job_id) {
+        .Some(rev) => if body.issued <= rev { return .Err("swarm grant issued ${body.issued} is not newer than revoked ${rev}") }, .None => () }
+    match std.Map.get_view(st.active, body.job_id) {
+        .Some(cur) => if body.issued < cur.body.issued {
+            return .Err("swarm grant issued ${body.issued} is older than active ${cur.body.issued}")
+        }, .None => () }
+    std.Map.insert(mut st.active, body.job_id, sw_ActiveGrant { body: body.clone(), raw: raw_grant.to_vec() }); .Ok(body) }
+pub fn SwarmAuthState.revoke_job(mut st: SwarmAuthState, job_id: u64, issued: u64) {
+    let prev = match std.Map.lookup(st.revoked_issued, job_id) { .Some(v) => v, .None => 0u64 }
+    std.Map.insert(mut st.revoked_issued, job_id, if issued > prev { issued } else { prev })
+    let ai: Option<u64> = match std.Map.get_view(st.active, job_id) { .Some(g) => Option.Some(g.body.issued), .None => Option.None }
+    match ai { .Some(v) => if v <= issued { let _ = std.Map.remove(mut st.active, job_id) }, .None => () } }
+pub fn SwarmAuthState.revoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) {
+    if !sw_peers_has(st.revoked_peers, peer) { st.revoked_peers.push(peer) }
+    std.Map.for_each_mut(mut st.active, { _j, mut g =>
+        let kept = Vec.new<SwarmRosterEntry>(); for e in g.body.roster { if !ct_eq_32(e.peer_id, peer) { kept.push(e.clone()) } }; g.body.roster = kept }) }
+pub fn SwarmAuthState.unrevoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) { st.revoked_peers.retain { p => !ct_eq_32(p, peer) } }
+pub fn SwarmAuthState.clear_active(mut st: SwarmAuthState) -> Vec<u64> { let ks = std.Map.keys(st.active); st.active = Map.new<u64, sw_ActiveGrant>(); ks }
+pub fn SwarmAuthState.reset_for_home_gen(mut st: SwarmAuthState) -> Vec<u64> { st.revoked_issued = Map.new<u64, u64>(); st.clear_active() }
+pub fn SwarmAuthState.home_id(st: SwarmAuthState) -> [u8; 32] { st.home_id }
+pub fn SwarmAuthState.has_seed_chunks(st: SwarmAuthState, job_id: u64) -> bool { match std.Map.get_view(st.active, job_id) { .Some(a) => a.body.seed_chunks.len() > 0u64, .None => false } }
+pub fn SwarmAuthState.allows_seed_chunk(st: SwarmAuthState, job_id: u64, d: [u8; 32]) -> bool { match std.Map.get_view(st.active, job_id) { .Some(a) => sw_digest_in(a.body.seed_chunks, d), .None => false } }
+pub fn SwarmAuthState.is_job_revoked(st: SwarmAuthState, job_id: u64, issued: u64) -> bool {
+    match std.Map.lookup(st.revoked_issued, job_id) { .Some(rev) => issued <= rev, .None => false } }
+pub fn SwarmAuthState.authorize_pull(st: SwarmAuthState, caller_peer: [u8; 32], job_id: u64,
+    caller_epoch: u64, submitted_token: [u8]) -> Option<[u8; 32]> {
+    if sw_peers_has(st.revoked_peers, caller_peer) { return .None }
+    let submitted = match swarm_grant_verify(submitted_token, st.home_id) { .Ok(g) => g, .Err(_) => return .None }
+    if submitted.job_id != job_id || st.is_job_revoked(job_id, submitted.issued) { return .None }
+    if !st.is_home && ct_eq_32(caller_peer, st.home_id) { return .Some(submitted.manifest) }
+    let active = match std.Map.get_view(st.active, job_id) { .Some(a) => a, .None => return .None }
+    if !ct_eq_32(active.body.manifest, submitted.manifest) { return .None }
+    if !sw_roster_has(submitted.roster, caller_peer, caller_epoch) { return .None }
+    if !sw_roster_has(active.body.roster, caller_peer, caller_epoch) { return .None }
+    .Some(active.body.manifest) }
+pub fn SwarmAuthState.inherit_revocations(mut dst: SwarmAuthState, src: SwarmAuthState) {
+    let jobs = std.Map.entries(src.revoked_issued)
+    for i in 0u64..jobs.len() {
+        let pair = jobs[i]; let cur = match std.Map.lookup(dst.revoked_issued, pair.0) { .Some(v) => v, .None => 0u64 }
+        if pair.1 > cur { std.Map.insert(mut dst.revoked_issued, pair.0, pair.1) } }
+    for i in 0u64..src.revoked_peers.len() {
+        let p = src.revoked_peers[i]; if !sw_peers_has(dst.revoked_peers, p) { dst.revoked_peers.push(p) } }
+    let keys = std.Map.keys(dst.active)
+    for i in 0u64..keys.len() {
+        let job = keys[i]
+        match std.Map.lookup(dst.revoked_issued, job) {
+            .Some(rev) => {
+                let ai: Option<u64> = match std.Map.get_view(dst.active, job) { .Some(g) => Option.Some(g.body.issued), .None => Option.None }
+                match ai { .Some(v) => if v <= rev { let _ = std.Map.remove(mut dst.active, job) }, .None => () }
+            }, .None => () } }
+    let rp = dst.revoked_peers.clone()
+    std.Map.for_each_mut(mut dst.active, { _j, mut g =>
+        let kept = Vec.new<SwarmRosterEntry>(); for e in g.body.roster { if !sw_peers_has(rp, e.peer_id) { kept.push(e.clone()) } }; g.body.roster = kept }) }
+pub fn SwarmAuthState.grant_bytes(st: SwarmAuthState, job_id: u64) -> Option<(u64, Vec<u8>)> {
+    match std.Map.get_view(st.active, job_id) { .Some(g) => .Some((g.body.issued, g.raw.clone())), .None => .None } }
+// ---------------- zstd chunk framing ----------------
+pub fn swarm_compress_chunk(raw: [u8]) -> (bool, Vec<u8>) {
+    if raw.len() < 256u64 { return (false, raw.to_vec()) }
+    let comp = std.compress.zstd.compress(raw)
+    if comp.len() < raw.len() { (true, comp) } else { (false, raw.to_vec()) } }
+pub fn swarm_decompress_chunk(data: [u8], compressed: bool, expected_raw_len: u64) -> Result<Vec<u8>, FarmError> {
+    if !compressed {
+        if data.len() != expected_raw_len { return .Err(sw_err(.Corrupt, "swarm raw chunk length mismatch")) }
+        return .Ok(data.to_vec()) }
+    let out = try { std.compress.zstd.decompress(data, expected_raw_len)? } catch { _ => return .Err(sw_err(.Corrupt, "invalid zstd swarm chunk payload")) }
+    if out.len() != expected_raw_len { return .Err(sw_err(.Corrupt, "zstd swarm chunk length mismatch")) }; .Ok(out) }
+// ---------------- stream frame I/O ----------------
+pub fn swarm_send_blob(net: NetHandle, sid: u64, kind: StreamKind, msg: BlobMsg, fin: bool,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), FarmError> needs { std.sys.Clock } {
+    let frame = match wire_encode_blob(kind, msg) { .Ok(v) => v, .Err(_) => return .Err(sw_err(.Protocol, "cannot encode swarm blob frame")) }
+    loop {
+        if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+        match net.stream_try_send(sid, frame.clone(), fin) {
+            .Ok(true) => return .Ok(()), .Ok(false) => { sleep_ms(1u64); continue },
+            .Err(_) => return .Err(sw_err(.Closed, "swarm stream send failed")), } } }
+pub fn swarm_recv_blob(net: NetHandle, sid: u64, mut rx_buf: std.bytes.Bytes,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, idle_ms: Option<u64>) -> Result<Option<BlobMsg>, FarmError> needs { std.sys.Clock } {
+    let idle_ns = match idle_ms { .Some(ms) => if ms > std.u64.MAX / 1000000u64 { std.u64.MAX } else { ms * 1000000u64 }, .None => 0u64 }
+    let has_idle = idle_ms is .Some(_); let deadline = if has_idle { sw_sat_add(std.sys.Clock.now(), idle_ns) } else { 0u64 }
+    loop {
+        if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+        if has_idle && std.sys.Clock.now() >= deadline {
+            net.stream_reset(sid); return .Err(sw_err(.Timeout, "swarm peer stopped sending data")) }
+        match wire_try_decode_frame(rx_buf.view_of()) {
+            .Ok(.Some(frame)) => {
+                let consumed = frame.consumed; let kind = frame.header.stream_kind
+                if kind != .BlobPull && kind != .BlobPush {
+                    net.stream_reset(sid); return .Err(sw_err(.Protocol, "swarm frame has wrong stream kind")) }
+                match wire_decode_blob(frame) {
+                    .Ok(msg) => { rx_buf.consume(consumed); return .Ok(.Some(msg)) },
+                    .Err(_) => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "invalid swarm blob frame")) }, } },
+            .Ok(.None) => (),
+            .Err(_) => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "invalid swarm frame header")) }, }
+        match net.stream_recv(sid, 100u64) {
+            .Data(bytes) => { rx_buf.push_bytes(bytes.view_of()); if has_idle { deadline = sw_sat_add(std.sys.Clock.now(), idle_ns) } },
+            .Eof => { if rx_buf.is_empty() { return .Ok(.None) }; return .Err(sw_err(.Corrupt, "truncated swarm frame at eof")) },
+            .Reset => { return .Err(sw_err(.Closed, "swarm stream reset")) }, .Timeout => (), } } }
+// ---------------- stream serving ----------------
+priv fn sw_cas_serve_manifest(c: CasStore, digest: [u8; 32]) -> Result<Vec<u8>, CasError> needs { std.sys.Fs } {
+    let bytes = match c.get_manifest_bytes(digest) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    match cas_decode_manifest(bytes.view_of()) {
+        .Ok(m) => if ct_eq_32(m.digest, digest) { .Ok(bytes) } else { .Err(CasError.Corrupt { digest: digest }) }, .Err(e) => .Err(e), } }
+priv fn sw_cas_serve_chunk(mut c: CasStore, use_allow: bool, peer: [u8; 32], digest: [u8; 32],
+    member: Option<[u8; 32]>) -> Result<Vec<u8>, CasError> needs { std.sys.Fs } {
+    if member is .Some(md) {
+        let mm = match c.get_manifest(md) { .Ok(m) => m, .Err(e) => return .Err(e) }
+        if !sw_manifest_has(mm, digest) { return .Err(CasError.Denied) } }
+    let buf = std.bytes.Bytes.new()
+    let res = if use_allow { c.read_chunk_authorized(peer, digest, mut buf) } else { c.read_chunk_into(digest, mut buf) }
+    match res { .Ok(_) => .Ok(std.bytes.Bytes.into_vec(move buf)), .Err(e) => .Err(e) } }
+priv fn sw_cas_have_bits(c: CasStore, manifest: [u8; 32]) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs } {
+    let m = match c.get_manifest(manifest) { .Ok(v) => v, .Err(_) => return .None }
+    let n = m.chunks.len(); let bits = Vec.filled<u8>((n + 7u64) / 8u64, 0u8)
+    for i in 0u64..n {
+        if c.has_chunk(m.chunks[i].digest) { let b = i / 8u64; bits[b] = bits[b] | (1u8 << (i % 8u64).to_u8()) } }
+    .Some((n, bits)) }
+priv fn sw_reauthorize(auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, peer: [u8; 32],
+    authed: bool, job_id: u64, epoch: u64, token: Vec<u8>) -> Option<[u8; 32]> {
+    if !authed { return .None }
+    std.sync.Shared.with_mutex(auth, { st => st.authorize_pull(peer, job_id, epoch, token.view_of()) }) }
+pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>, is_home: bool, home_id: [u8; 32]) needs { std.sys.Fs, std.sys.Clock } {
+    let home_peer = ct_eq_32(peer, home_id); let need_auth = !is_home && !home_peer; let use_allow = is_home && !home_peer
+    let first_done = false; let authed = false; let auth_job = 0u64; let auth_issued = 0u64; let auth_epoch = 0u64
+    let auth_token = Vec.new<u8>(); let rxbuf = std.bytes.Bytes.new(); let running = true
+    while running {
+        if sw_flag_set(stop) { net.stream_reset(sid); break }
+        let msg_opt = match swarm_recv_blob(net, sid, mut rxbuf, stop, .None) {
+            .Ok(v) => v, .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; break } }
+        let .Some(msg) = msg_opt else { break }
+        match msg {
+            BlobMsg.SwarmAuth { job_id, issued: _, epoch, token } => {
+                if first_done { net.stream_reset(sid); break }; first_done = true
+                if need_auth { match sw_auth_init_atomic(auth, peer, job_id, epoch, token.view_of()) {
+                    .Some(viss) => { authed = true; auth_job = job_id; auth_issued = viss; auth_epoch = epoch; auth_token = token.clone() },
+                    .None => { authed = false } } } },
+            BlobMsg.GetManifest { digest } => {
+                first_done = true
+                let allowed = if need_auth { sw_auth_chunk_atomic(auth, peer, authed, auth_job, auth_epoch, auth_token.view_of(), digest, false).0 }
+                    else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, digest) }) } else { true }
+                if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest }, false, stop); continue }
+                let bres = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_serve_manifest(c, digest) })
+                let bytes = match bres {
+                    .Ok(b) => b,
+                    .Err(e) => { let msg2 = match e { .Denied => BlobMsg.ChunkDenied { digest }, _ => BlobMsg.ChunkMissing { digest } }
+                        let _ = swarm_send_blob(net, sid, .BlobPull, msg2, false, stop); continue } }
+                let total = bytes.len(); let off = 0u64
+                loop {
+                    let end = if total - off > WIRE_DEFAULT_SLICE { off + WIRE_DEFAULT_SLICE } else { total }; let last = end >= total
+                    let data = if end > off { bytes[off..end].to_vec() } else { Vec.new<u8>() }
+                    let sm = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ManifestData { digest, total_len: total, offset: off, is_last: last, data }, false, stop)
+                    match sm { .Ok(_) => (), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; running = false; break } }
+                    if last { break }; off = end } },
+            BlobMsg.GetChunk { digest, offset, len } => {
+                let _ = offset; let _ = len; first_done = true; let member: Option<[u8; 32]> = .None; let allowed = true
+                if need_auth { let ar = sw_auth_chunk_atomic(auth, peer, authed, auth_job, auth_epoch, auth_token.view_of(), digest, true)
+                    allowed = ar.0; member = ar.1; if ar.0 { auth_issued = ar.2 } }
+                if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest }, false, stop); continue }
+                let rres = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_serve_chunk(mut c, use_allow, peer, digest, member) })
+                let raw = match rres {
+                    .Ok(v) => v,
+                    .Err(e) => { let msg2 = match e { .Denied => BlobMsg.ChunkDenied { digest }, _ => BlobMsg.ChunkMissing { digest } }
+                        let _ = swarm_send_blob(net, sid, .BlobPull, msg2, false, stop); continue } }
+                if need_auth && sw_revoked(auth, auth_job, auth_issued) { net.stream_reset(sid); break }
+                let raw_len = raw.len(); let (compressed, payload) = swarm_compress_chunk(raw.view_of())
+                let total = payload.len(); let off = 0u64
+                loop {
+                    if sw_flag_set(stop) { net.stream_reset(sid); running = false; break }
+                    if need_auth && sw_revoked(auth, auth_job, auth_issued) { net.stream_reset(sid); running = false; break }
+                    let end = if total - off > WIRE_DEFAULT_SLICE { off + WIRE_DEFAULT_SLICE } else { total }; let last = end >= total
+                    let data = if end > off { payload[off..end].to_vec() } else { Vec.new<u8>() }
+                    let sm = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkData { digest, offset: off, raw_len, compressed, is_last: last, data }, false, stop)
+                    match sm { .Ok(_) => (), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; running = false; break } }
+                    if last { break }; off = end } },
+            BlobMsg.HaveBits { manifest, chunk_count, bits } => {
+                let _ = chunk_count; let _ = bits; first_done = true
+                let allowed = if need_auth { sw_auth_chunk_atomic(auth, peer, authed, auth_job, auth_epoch, auth_token.view_of(), manifest, false).0 }
+                    else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, manifest) }) } else { true }
+                if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest: manifest }, false, stop); continue }
+                let hb = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_have_bits(c, manifest) })
+                match hb {
+                    .Some(pair) => { let cnt = pair.0; let bset = pair.1
+                        let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.HaveBits { manifest: manifest, chunk_count: cnt, bits: bset }, false, stop) },
+                    .None => { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkMissing { digest: manifest }, false, stop) } } },
+            _ => { net.stream_reset(sid); running = false }, } }
+    net.stream_close(sid) }
+priv fn sw_reap_threads(mut v: Vec<std.sys.Thread<()>>) -> u64 {
+    let old = std.mem.replace<Vec<std.sys.Thread<()>>>(mut v, Vec.new_linear<std.sys.Thread<()>>()); let n = 0u64
+    old.drain_with { move t =>
+        if std.sys.Thread.is_finished(t) { std.sys.Thread.join(move t); n = n + 1u64 } else { v.push_linear(move t) }
+    }; n }
+priv fn sw_release_handles(move net: NetHandle, move cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
+    move auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, move stop: std.sync.Shared<std.sync.Atomic<bool>>) {
+    NetHandle.close(move net); std.sync.Shared.release_mutex(move cas)
+    std.sync.Shared.release_mutex(move auth); std.sync.Shared.release_atomic(move stop) }
+priv fn sw_stream_entry(move a: sw_StreamArg) -> () needs { std.sys.Threads, std.sys.Clock, std.sys.Fs } {
+    let sw_StreamArg { net, sid, peer, cas, auth, stop, is_home, home_id } = move a
+    swarm_serve_pull_once(net, sid, peer, cas, auth, stop, is_home, home_id)
+    sw_release_handles(move net, move cas, move auth, move stop) }
+priv fn sw_server_entry(move a: sw_ServerArg) -> () needs { std.sys.Threads, std.sys.Clock, std.sys.Fs } {
+    let sw_ServerArg { net, cas, auth, stop, is_home, home_id } = move a
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    loop {
+        if sw_flag_set(stop) { break }; let _ = sw_reap_threads(mut threads)
+        match net.accept_stream(.BlobPull, 100u64) {
+            .Some(pair) => {
+                let sub = sw_StreamArg { net: NetHandle.share(net), sid: pair.0, peer: pair.1,
+                    cas: std.sync.Shared.share(cas), auth: std.sync.Shared.share(auth),
+                    stop: std.sync.Shared.share(stop), is_home: is_home, home_id: home_id }
+                match std.sys.Thread.spawn(move sub, std.sys.Thread.Options {}, { move b => sw_stream_entry(move b) }) {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e
+                        let sw_StreamArg { net: sn, sid: _, peer: _, cas: sc, auth: sa, stop: ss, is_home: _, home_id: _ } = move arg
+                        sw_release_handles(move sn, move sc, move sa, move ss) } }
+            }, .None => () } }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    sw_release_handles(move net, move cas, move auth, move stop) }
+pub fn swarm_spawn_pull_server(net: NetHandle, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>, is_home: bool, home_id: [u8; 32])
+    -> Result<std.sys.Thread<()>, FarmError> needs { std.sys.Threads, std.sys.Clock, std.sys.Fs } {
+    let arg = sw_ServerArg { net: NetHandle.share(net), cas: std.sync.Shared.share(cas), auth: std.sync.Shared.share(auth),
+        stop: std.sync.Shared.share(stop), is_home: is_home, home_id: home_id }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a => sw_server_entry(move a) }) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg: a, .. } = move e
+            let sw_ServerArg { net: sn, cas: sc, auth: sa, stop: ss, is_home: _, home_id: _ } = move a
+            sw_release_handles(move sn, move sc, move sa, move ss)
+            .Err(sw_err(.Unavailable, "failed to spawn swarm pull server")) } } }
+// ---------------- client pull and manifest fetch ----------------
+priv fn sw_progress_init(progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>, done: u64, total: u64) {
+    let _ = std.sync.Shared.with_mutex(progress, { mut p => p.phase = .Staging; p.bytes_done = done; p.bytes_total = total; true }) }
+priv fn sw_progress_add(progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>, add: u64, total: u64) {
+    let _ = std.sync.Shared.with_mutex(progress, { mut p => p.phase = .Staging; p.bytes_total = total; p.bytes_done = p.bytes_done + add; true }) }
+priv fn sw_order_peers(req: SwarmFetchReq, self_id: [u8; 32]) -> Vec<PeerRouteHint> {
+    let same = Vec.new<PeerRouteHint>(); let other = Vec.new<PeerRouteHint>()
+    for h in req.peers {
+        if ct_eq_32(h.peer_id, self_id) || ct_eq_32(h.peer_id, req.home_id) { continue }
+        if req.self_cluster.len() > 0u64 && h.cluster_id == req.self_cluster { same.push(h.clone()) } else { other.push(h.clone()) } }
+    let out = Vec.with_capacity<PeerRouteHint>(same.len() + other.len())
+    for x in move same { out.push(x) }; for x in move other { out.push(x) }; out }
+priv fn sw_hint_routes(peers: Vec<PeerRouteHint>, peer_id: [u8; 32]) -> Vec<Route> {
+    for h in peers { if ct_eq_32(h.peer_id, peer_id) { return h.routes.clone() } }; Vec.new<Route>() }
+priv fn sw_idle_opt(ms: u64) -> Option<u64> { if ms > 0u64 { .Some(ms) } else { .None } }
+priv fn sw_recv_chunk_reply(net: NetHandle, sid: u64, digest: [u8; 32], expected_len: u64,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, idle: Option<u64>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, check_rev: bool, req: SwarmFetchReq) -> Result<sw_ChunkReply, FarmError> needs { std.sys.Clock } {
+    let rxbuf = std.bytes.Bytes.new(); let acc = std.bytes.Bytes.new()
+    let raw_len = 0u64; let compressed = false; let have = false
+    loop {
+        let msg_opt = sw_recv_blob_checked(net, sid, mut rxbuf, cancel, idle, auth, check_rev, req.job_id, req.grant_issued, req.is_remote_only)?
+        let .Some(msg) = msg_opt else { return .Err(sw_err(.Closed, "swarm stream closed before chunk data")) }
+        match msg {
+            BlobMsg.ChunkData { digest: d, offset, raw_len: rl, compressed: comp, is_last, data } => {
+                if !ct_eq_32(d, digest) { return .Err(sw_err(.Protocol, "swarm chunk digest mismatch")) }
+                if rl != expected_len { return .Err(sw_err(.Corrupt, "swarm chunk declared length mismatch")) }
+                if !have { have = true; raw_len = rl; compressed = comp }
+                else if raw_len != rl || compressed != comp { return .Err(sw_err(.Protocol, "swarm chunk metadata changed mid-transfer")) }
+                if offset != acc.len() || data.len() > expected_len - acc.len() { return .Err(sw_err(.Protocol, "swarm chunk slice bounds mismatch")) }
+                if compressed && acc.len() + data.len() >= expected_len { return .Err(sw_err(.Protocol, "swarm compressed chunk exceeds raw length")) }
+                acc.push_bytes(data.view_of())
+                if is_last {
+                    let raw = swarm_decompress_chunk(acc.view_of(), compressed, raw_len)?
+                    if raw.len() != expected_len { return .Err(sw_err(.Corrupt, "swarm chunk length mismatch")) }
+                    return .Ok(sw_ChunkReply.Data(raw)) } },
+            BlobMsg.ChunkMissing { digest: d } => {
+                if ct_eq_32(d, digest) { return .Ok(.Missing) }; return .Err(sw_err(.Protocol, "swarm missing reply digest mismatch")) },
+            BlobMsg.ChunkDenied { digest: d } => {
+                if ct_eq_32(d, digest) { return .Ok(.Denied) }; return .Err(sw_err(.Protocol, "swarm denied reply digest mismatch")) },
+            _ => { return .Err(sw_err(.Protocol, "unexpected swarm chunk reply")) }, } } }
+priv fn sw_request_chunk(net: NetHandle, sid: u64, digest: [u8; 32], expected_len: u64,
+    req: SwarmFetchReq, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, check_rev: bool) -> Result<sw_ChunkReply, FarmError> needs { std.sys.Clock } {
+    let wait_ms = req.peer_idle_ms; let has_deadline = wait_ms > 0u64
+    let deadline = if has_deadline { sw_deadline_ms(wait_ms) } else { 0u64 }; let idle = sw_idle_opt(wait_ms)
+    let miss_rounds = 0u64
+    loop {
+        if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+        if check_rev && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); return .Err(if req.is_remote_only { sw_cancelled() } else { sw_err(.Closed, "swarm grant revoked") }) }
+        let gmsg = BlobMsg.GetChunk { digest: digest, offset: 0u64, len: expected_len }
+        match swarm_send_blob(net, sid, .BlobPull, gmsg, false, cancel) {
+            .Ok(_) => (), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, }
+        match sw_recv_chunk_reply(net, sid, digest, expected_len, cancel, idle, auth, check_rev, req) {
+            .Ok(.Data(raw)) => return .Ok(sw_ChunkReply.Data(raw)),
+            .Ok(.Missing) => {
+                if has_deadline && sw_now_ms() < deadline { sleep_ms(50u64); continue }
+                if !has_deadline && miss_rounds < 4u64 { miss_rounds = miss_rounds + 1u64; sleep_ms(50u64); continue }
+                net.stream_reset(sid); return .Ok(.Missing) },
+            .Ok(.Denied) => { net.stream_reset(sid); return .Ok(.Denied) },
+            .Err(e) => {
+                if e.kind != .Cancelled && (e.kind == .Corrupt || e.kind == .Protocol) { net.stream_reset(sid) }; return .Err(e) }, } } }
+priv fn sw_pull_chunks_from_source(net: NetHandle, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    peer_id: [u8; 32], routes: Vec<Route>, req: SwarmFetchReq, m: CasManifest,
+    mut remaining: Vec<[u8; 32]>, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, mut stats: SwarmFetchStats,
+    use_auth: bool, home_source: bool, count_fallback: bool)
+    -> Result<sw_PullOutcome, FarmError> needs { std.sys.Clock, std.sys.Fs } {
+    if remaining.len() == 0u64 { return .Ok(.Done) }
+    net.dial(EndpointAddr { id: Hash32 { raw: peer_id }, routes: routes.clone() })
+    let sid = net.open_stream(peer_id, .BlobPull)
+    if use_auth {
+        let amsg = BlobMsg.SwarmAuth { job_id: req.job_id, issued: req.grant_issued, epoch: req.self_epoch, token: req.grant_bytes.clone() }
+        match swarm_send_blob(net, sid, .BlobPull, amsg, false, cancel) {
+            .Ok(_) => (),
+            .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled { return .Err(e) }; return .Ok(.Failed) } } }
+    let seed_only = !home_source && use_auth && sw_req_seed_only(auth, req); let pending_list = remaining.clone()
+    for ti in 0u64..pending_list.len() {
+        let d = pending_list[ti]
+        if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+        if !home_source && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); if req.is_remote_only { return .Err(sw_cancelled()) }; return .Ok(.Failed) }
+        if seed_only && !sw_grant_allows_chunk(auth, req.job_id, d) { continue }
+        let has = std.sync.Shared.with_mutex(cas, { mut c => c.has_chunk(d) })
+        if has { let _ = sw_remove_digest(mut remaining, d); continue }
+        let expected_len = match sw_chunk_len(m, d) {
+            .Some(v) => v, .None => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "chunk missing from swarm manifest")) } }
+        let reply = match sw_request_chunk(net, sid, d, expected_len, req, cancel, auth, !home_source) {
+            .Ok(r) => r,
+            .Err(e) => {
+                if e.kind == .Cancelled { return .Err(e) }
+                if e.kind == .Corrupt || e.kind == .Protocol { return .Ok(.Corrupt) }; return .Ok(.Failed) } }
+        match reply {
+            .Data(raw) => {
+                let raw_len = raw.len(); let owner = req.pin_owner.clone()
+                let stored = std.sync.Shared.with_mutex(cas, { mut c => c.put_chunk_verified(d, raw.view_of(), Option.Some(owner.clone())) })
+                match stored {
+                    .Ok(_) => (),
+                    .Err(e) => { net.stream_reset(sid)
+                        match e { .Corrupt { digest: _ } => return .Ok(.Corrupt), other => return .Err(sw_cas_err(other)) } } }
+                if home_source { stats.home_bytes += raw_len; if count_fallback { stats.p2p_fallbacks += 1u64 } }
+                else { stats.peer_bytes += raw_len; stats.p2p_succeeded += 1u64 }
+                match req.shared_cas_dir { .Some(sd) => { let _ = shared_cas_put(sd, d, raw.view_of()) }, .None => () }
+                sw_progress_add(progress, raw_len, m.total_bytes); let _ = sw_remove_digest(mut remaining, d) },
+            .Missing => { net.stream_reset(sid); return .Ok(.Missing) }, .Denied => { net.stream_reset(sid); return .Ok(.Denied) }, } }
+    net.stream_close(sid); .Ok(.Done) }
+priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route>, req: SwarmFetchReq,
+    use_auth: bool, max_bytes: Option<u64>, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) -> Result<Option<Vec<u8>>, FarmError> needs { std.sys.Clock } {
+    net.dial(EndpointAddr { id: Hash32 { raw: peer_id }, routes: routes.clone() })
+    let sid = net.open_stream(peer_id, .BlobPull)
+    if use_auth {
+        let amsg = BlobMsg.SwarmAuth { job_id: req.job_id, issued: req.grant_issued, epoch: req.self_epoch, token: req.grant_bytes.clone() }
+        match swarm_send_blob(net, sid, .BlobPull, amsg, false, cancel) {
+            .Ok(_) => (),
+            .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled { return .Err(e) }; return .Ok(.None) } } }
+    let is_home_src = !use_auth && ct_eq_32(peer_id, req.home_id); let gmsg = BlobMsg.GetManifest { digest: req.manifest_digest }
+    match swarm_send_blob(net, sid, .BlobPull, gmsg, false, cancel) {
+        .Ok(_) => (),
+        .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled || (is_home_src && (e.kind == .Closed || e.kind == .Timeout)) { return .Err(e) }; return .Ok(.None) } }
+    let rxbuf = std.bytes.Bytes.new(); let acc = std.bytes.Bytes.new()
+    let total_len = 0u64; let have_total = false; let hdr_ok = false; let idle = sw_idle_opt(req.peer_idle_ms)
+    loop {
+        if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+        if use_auth && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); if req.is_remote_only { return .Err(sw_cancelled()) }; return .Ok(.None) }
+        let msg_opt = match sw_recv_blob_checked(net, sid, mut rxbuf, cancel, idle, auth, use_auth, req.job_id, req.grant_issued, req.is_remote_only) {
+            .Ok(v) => v, .Err(e) => { if e.kind == .Cancelled || (is_home_src && (e.kind == .Closed || e.kind == .Timeout)) { return .Err(e) }; if e.kind == .Corrupt || e.kind == .Protocol { net.stream_reset(sid) }; return .Ok(.None) } }
+        let .Some(msg) = msg_opt else { if is_home_src { return .Err(sw_err(.Closed, "home manifest stream closed")) }; return .Ok(.None) }
+        match msg {
+            BlobMsg.ManifestData { digest, total_len: tl, offset, is_last, data } => {
+                if !ct_eq_32(digest, req.manifest_digest) { net.stream_reset(sid); return .Ok(.None) }
+                if !have_total {
+                    let over = match max_bytes { .Some(mb) => tl > mb, .None => false }
+                    let len_bad = req.manifest_len < 64u64 || tl != req.manifest_len
+                    if tl < 64u64 || (tl - 64u64) % 40u64 != 0u64 || over || len_bad { net.stream_reset(sid); return .Ok(.None) }
+                    have_total = true; total_len = tl
+                } else if total_len != tl { net.stream_reset(sid); return .Ok(.None) }
+                if offset != acc.len() || data.len() > total_len - acc.len() { net.stream_reset(sid); return .Ok(.None) }
+                acc.push_bytes(data.view_of())
+                if !hdr_ok && acc.len() >= 32u64 {
+                    let hv = acc.view_of(); let tb = std.bytes.load_u64_le(hv, 16u64); let cc = std.bytes.load_u64_le(hv, 24u64)
+                    let min_ok = cc == 0u64 || (tb > 0u64 && cc <= tb)
+                    if std.bytes.load_u64_le(hv, 0u64) != 0x32303030464d4b42u64 || std.bytes.load_u32_le(hv, 8u64) != 2u32
+                        || !min_ok || cc > (std.u64.MAX - 64u64) / 40u64 || cc * 40u64 + 64u64 != total_len { net.stream_reset(sid); return .Ok(.None) }
+                    hdr_ok = true }
+                if is_last {
+                    if acc.len() != total_len { net.stream_reset(sid); return .Ok(.None) }
+                    let valid = match cas_decode_manifest(acc.view_of()) { .Ok(md) => ct_eq_32(md.digest, req.manifest_digest), .Err(_) => false }
+                    if !valid { net.stream_reset(sid); return .Ok(.None) }
+                    let bytes = std.bytes.Bytes.into_vec(move acc); net.stream_close(sid); return .Ok(.Some(bytes)) } },
+            _ => { net.stream_reset(sid); return .Ok(.None) }, } } }
+priv fn sw_fetch_manifest_remote(net: NetHandle, req: SwarmFetchReq, max_bytes: Option<u64>,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) -> Result<Vec<u8>, FarmError> needs { std.sys.Clock } {
+    let self_id = net.peer_id(); let ordered = sw_order_peers(req, self_id)
+    if (!req.is_gateway && !sw_req_seed_only(auth, req)) || req.is_remote_only {
+        for i in 0u64..ordered.len() {
+            if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
+            if sw_revoked(auth, req.job_id, req.grant_issued) { if req.is_remote_only { return .Err(sw_cancelled()) }; break }
+            let h = ordered[i]
+            let use_auth = !ct_eq_32(h.peer_id, req.home_id) && !ct_eq_32(self_id, req.home_id) && req.grant_bytes.len() > 0u64
+            match sw_try_get_manifest(net, h.peer_id, h.routes.clone(), req, use_auth, max_bytes, cancel, auth)? {
+                .Some(b) => return .Ok(b), .None => () } } }
+    if !req.is_remote_only {
+        if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
+        let routes = sw_hint_routes(req.peers, req.home_id); let hreq = req.clone(); hreq.peer_idle_ms = 0u64
+        match sw_try_get_manifest(net, req.home_id, routes, hreq, false, max_bytes, cancel, auth)? {
+            .Some(b) => return .Ok(b), .None => () } }
+    .Err(sw_err(.NotFound, "swarm manifest unavailable from peers or home")) }
+priv fn sw_cas_eviction_gen(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>) -> u64 {
+    std.sync.Shared.with_mutex(cas, { c => c.stats().eviction_gen }) }
+priv fn sw_unpin_owner(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, owner: str) {
+    let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner(owner.clone()) }) }
+priv fn sw_fetch_core(net: NetHandle, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, req: SwarmFetchReq,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>)
+    -> Result<(CasManifest, SwarmFetchStats), FarmError> needs { std.sys.Fs, std.sys.Clock } {
+    if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
+    if req.is_remote_only && sw_revoked(auth, req.job_id, req.grant_issued) { return .Err(sw_cancelled()) }
+    let local = std.sync.Shared.with_mutex(cas, { mut c => c.get_manifest(req.manifest_digest) })
+    let m = match local {
+        .Ok(v) => v,
+        .Err(_) => {
+            let mb = std.sync.Shared.with_mutex(cas, { c => c.max_bytes() })
+            let bytes = sw_fetch_manifest_remote(net, req, mb, cancel, auth)?
+            let put = std.sync.Shared.with_mutex(cas, { mut c => c.put_manifest_bytes(bytes.view_of()) })
+            match put {
+                .Ok(v) => if ct_eq_32(v.digest, req.manifest_digest) { v } else { return .Err(sw_err(.Corrupt, "swarm manifest digest mismatch")) },
+                .Err(e) => return .Err(sw_cas_err(e)), } } }
+    let max_cs = std.sync.Shared.with_mutex(cas, { c => c.chunk_size() })
+    for i in 0u64..m.chunks.len() { if m.chunks[i].len == 0u64 || m.chunks[i].len > max_cs { return .Err(sw_err(.Corrupt, "swarm manifest chunk size invalid")) } }
+    let stats = SwarmFetchStats { total_bytes: m.total_bytes, cache_hit_bytes: 0u64, shared_hit_bytes: 0u64,
+        peer_bytes: 0u64, home_bytes: 0u64, p2p_succeeded: 0u64, p2p_fallbacks: 0u64, stage_ms: 0u64,
+        eviction_gen_start: 0u64, eviction_gen_end: 0u64 }
+    let missing = std.sync.Shared.with_mutex(cas, { mut c => c.missing_chunks(m) })
+    let seen = Set.new<str>(); let present_bytes = 0u64; let owner = req.pin_owner.clone()
+    for i in 0u64..m.chunks.len() {
+        let ch = m.chunks[i]; let hx = std.enc.hex_32(ch.digest)
+        if seen.insert(hx) {
+            if !sw_digest_in(missing, ch.digest) {
+                let _ = std.sync.Shared.with_mutex(cas, { mut c => c.pin_chunk(ch.digest, owner.clone()) })
+                stats.cache_hit_bytes += ch.len; present_bytes += ch.len } } }
+    sw_progress_init(progress, present_bytes, m.total_bytes)
+    let remaining = Vec.new<[u8; 32]>()
+    match req.shared_cas_dir {
+        .Some(sd) => {
+            for i in 0u64..missing.len() {
+                let d = missing[i]
+                if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
+                if sw_revoked(auth, req.job_id, req.grant_issued) { if req.is_remote_only { return .Err(sw_cancelled()) }; remaining.push(d); continue }
+                let buf = std.bytes.Bytes.new()
+                if shared_cas_try_get(sd, d, mut buf) {
+                    let raw = std.bytes.Bytes.into_vec(move buf)
+                    let stored = std.sync.Shared.with_mutex(cas, { mut c => c.put_chunk_verified(d, raw.view_of(), Option.Some(owner.clone())) })
+                    match stored {
+                        .Ok(_) => { stats.shared_hit_bytes += raw.len(); stats.cache_hit_bytes += raw.len(); sw_progress_add(progress, raw.len(), m.total_bytes) },
+                        .Err(_) => { remaining.push(d) } }
+                } else { remaining.push(d) } } },
+        .None => { for i in 0u64..missing.len() { remaining.push(missing[i]) } } }
+    let self_id = net.peer_id(); let ordered = sw_order_peers(req, self_id)
+    let had_peer_hints = ordered.len() > 0u64; let try_peers = (!req.is_gateway || req.is_remote_only) && had_peer_hints
+    if try_peers && remaining.len() > 0u64 {
+        let quarantined = Vec.new<[u8; 32]>()
+        for hi in 0u64..ordered.len() {
+            if remaining.len() == 0u64 { break }
+            let h = ordered[hi]
+            if sw_peers_has(quarantined, h.peer_id) { continue }
+            if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
+            if sw_revoked(auth, req.job_id, req.grant_issued) { if req.is_remote_only { return .Err(sw_cancelled()) }; break }
+            let use_auth = !ct_eq_32(h.peer_id, req.home_id) && !ct_eq_32(self_id, req.home_id) && req.grant_bytes.len() > 0u64
+            let outcome = sw_pull_chunks_from_source(net, cas, h.peer_id, h.routes.clone(), req, m,
+                mut remaining, cancel, progress, auth, mut stats, use_auth, false, false)?
+            match outcome { .Corrupt => { quarantined.push(h.peer_id) }, _ => () } } }
+    if remaining.len() > 0u64 {
+        if req.is_remote_only { return .Err(sw_err(.NotFound, "swarm chunks unavailable from peers")) }
+        if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
+        let home_routes = sw_hint_routes(req.peers, req.home_id); let count_fb = !req.is_gateway && had_peer_hints; let hreq = req.clone(); hreq.peer_idle_ms = 0u64
+        let outcome = sw_pull_chunks_from_source(net, cas, req.home_id, home_routes, hreq, m,
+            mut remaining, cancel, progress, auth, mut stats, false, true, count_fb)?
+        match outcome {
+            .Done => (), .Corrupt => { return .Err(sw_err(.Corrupt, "home returned a corrupt swarm chunk")) },
+            .Denied => { return .Err(sw_err(.Auth, "home denied swarm chunk access")) },
+            .Missing => { return .Err(sw_err(.NotFound, "home is missing a swarm chunk")) },
+            .Failed => { return .Err(sw_err(.Closed, "home swarm transfer failed")) }, } }
+    if remaining.len() > 0u64 { return .Err(sw_err(.NotFound, "swarm chunks missing after transfer")) }
+    .Ok((m, stats)) }
+pub fn swarm_fetch_manifest(net: NetHandle, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, req: SwarmFetchReq,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>)
+    -> Result<(CasManifest, SwarmFetchStats), FarmError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now(); let ev_start = sw_cas_eviction_gen(cas)
+    let res = sw_fetch_core(net, cas, auth, req, cancel, progress)
+    match res {
+        .Ok(pair) => {
+            let (m, stats) = pair
+            let pin_res = std.sync.Shared.with_mutex(cas, { mut c => c.pin_manifest(req.manifest_digest, req.pin_owner.clone()) })
+            match pin_res {
+                .Ok(_) => {
+                    let end_ns = std.sys.Clock.now()
+                    stats.stage_ms = if end_ns > start_ns { (end_ns - start_ns) / 1000000u64 } else { 0u64 }
+                    stats.eviction_gen_start = ev_start; stats.eviction_gen_end = sw_cas_eviction_gen(cas)
+                    .Ok((m, stats)) },
+                .Err(e) => { sw_unpin_owner(cas, req.pin_owner.clone()); .Err(sw_cas_err(e)) } } },
+        .Err(e) => { sw_unpin_owner(cas, req.pin_owner.clone()); .Err(e) } } }
+// ---------------- BlobPush upload ----------------
+priv fn sw_send_put_ack(net: NetHandle, sid: u64, digest: [u8; 32], ok: bool,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), FarmError> needs { std.sys.Clock } {
+    swarm_send_blob(net, sid, .BlobPush, BlobMsg.PutAck { digest: digest, ok: ok }, false, cancel) }
+priv fn sw_push_payload(net: NetHandle, sid: u64, digest: [u8; 32], raw_len: u64, compressed: bool,
+    payload: Vec<u8>, cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), FarmError> needs { std.sys.Clock } {
+    let total = payload.len()
+    if total == 0u64 {
+        let msg = BlobMsg.PutChunk { digest: digest, offset: 0u64, raw_len: raw_len, compressed: compressed, is_last: true, data: Vec.new<u8>() }
+        match swarm_send_blob(net, sid, .BlobPush, msg, false, cancel) {
+            .Ok(_) => return .Ok(()), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, } }
+    let off = 0u64
+    while off < total {
+        let rem = total - off; let n = if rem < WIRE_DEFAULT_SLICE { rem } else { WIRE_DEFAULT_SLICE }
+        let last = off + n >= total; let data = payload[off..off + n].to_vec()
+        let msg = BlobMsg.PutChunk { digest: digest, offset: off, raw_len: raw_len, compressed: compressed, is_last: last, data: data }
+        match swarm_send_blob(net, sid, .BlobPush, msg, false, cancel) {
+            .Ok(_) => (), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, }
+        off = off + n
+    }; .Ok(()) }
+priv fn sw_push_wait_ack(net: NetHandle, sid: u64, digest: [u8; 32],
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), FarmError> needs { std.sys.Clock } {
+    let rxbuf = std.bytes.Bytes.new()
+    loop {
+        match swarm_recv_blob(net, sid, mut rxbuf, cancel, .None) {
+            .Ok(.Some(msg)) => match msg {
+                BlobMsg.PutAck { digest: ad, ok } => {
+                    if ct_eq_32(ad, digest) && ok { net.stream_close(sid); return .Ok(()) }
+                    net.stream_reset(sid); return .Err(sw_err(.Protocol, "swarm push was rejected")) },
+                _ => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "unexpected reply to swarm push")) }, },
+            .Ok(.None) => { net.stream_close(sid); return .Err(sw_err(.Closed, "swarm push closed before ack")) },
+            .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, } } }
+pub fn swarm_push_bytes(net: NetHandle, peer: [u8; 32], data: [u8],
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<[u8; 32], FarmError> needs { std.sys.Clock } {
+    let digest = std.hash.blake3(data); let raw_len = data.len()
+    let (compressed, payload) = swarm_compress_chunk(data)
+    let sid = net.open_stream(peer, .BlobPush)
+    sw_push_payload(net, sid, digest, raw_len, compressed, payload, cancel)?
+    sw_push_wait_ack(net, sid, digest, cancel)?; .Ok(digest) }
+priv fn sw_read_exact_at(fd: std.os.Fd, at: u64, len: u64) -> Result<Vec<u8>, FarmError> needs { std.sys.Fs } {
+    if at > std.u64.MAX - len { return .Err(sw_err(.Invalid, "upload read offset overflow")) }
+    let buf = std.bytes.Bytes.with_capacity(len); let got = 0u64
+    while got < len {
+        let want = len - got
+        let n = std.sys.Fs.read_at(fd, at + got, want, mut buf) catch { e => return .Err(sw_io_err("read upload file", e)) }
+        if n == 0u64 || n > want { return .Err(sw_err(.Io, "upload file read is truncated")) }; got = got + n
+    }; .Ok(std.bytes.Bytes.into_vec(move buf)) }
+pub fn swarm_push_file(net: NetHandle, peer: [u8; 32], path: str,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<([u8; 32], u64), FarmError> needs { std.sys.Fs, std.sys.Clock } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => return .Err(sw_io_err("open upload file", e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(sw_io_err("stat upload file", e)) }
+    if st.kind != std.sys.FileKind.File { return .Err(sw_err(.Invalid, "upload path is not a regular file")) }
+    let total = st.len; let hasher = std.hash.Blake3.new(); let hoff = 0u64
+    while hoff < total {
+        let rem = total - hoff; let want = if rem < CAS_DEFAULT_CHUNK_SIZE { rem } else { CAS_DEFAULT_CHUNK_SIZE }
+        let chunk = sw_read_exact_at(fd, hoff, want)?; hasher.update(chunk.view_of()); hoff = hoff + want }
+    let digest = std.hash.Blake3.finish(hasher); let sid = net.open_stream(peer, .BlobPush)
+    if total == 0u64 {
+        let emsg = BlobMsg.PutChunk { digest: digest, offset: 0u64, raw_len: 0u64, compressed: false, is_last: true, data: Vec.new<u8>() }
+        match swarm_send_blob(net, sid, .BlobPush, emsg, false, cancel) {
+            .Ok(_) => (), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, } }
+    let off = 0u64
+    while off < total {
+        if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+        let rem = total - off; let want = if rem < CAS_DEFAULT_CHUNK_SIZE { rem } else { CAS_DEFAULT_CHUNK_SIZE }
+        let chunk = match sw_read_exact_at(fd, off, want) { .Ok(v) => v, .Err(e) => { net.stream_reset(sid); return .Err(e) } }
+        let clen = chunk.len(); let inner = 0u64
+        while inner < clen {
+            if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+            let srem = clen - inner; let sn = if srem < WIRE_DEFAULT_SLICE { srem } else { WIRE_DEFAULT_SLICE }
+            let g_off = off + inner; let last = g_off + sn >= total; let data = chunk[inner..inner + sn].to_vec()
+            let pmsg = BlobMsg.PutChunk { digest: digest, offset: g_off, raw_len: total, compressed: false, is_last: last, data: data }
+            match swarm_send_blob(net, sid, .BlobPush, pmsg, false, cancel) {
+                .Ok(_) => (), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, }
+            inner = inner + sn }
+        off = off + want }
+    sw_push_wait_ack(net, sid, digest, cancel)?; .Ok((digest, total)) }
+pub fn swarm_recv_push_once(net: NetHandle, sid: u64, peer: [u8; 32],
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, pin_owner: str,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<([u8; 32], u64), FarmError> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = peer; let rxbuf = std.bytes.Bytes.new(); let acc = std.bytes.Bytes.new()
+    let have = false; let digest: [u8; 32] = [0u8; 32]; let raw_len = 0u64; let compressed = false
+    loop {
+        let msg_opt = match swarm_recv_blob(net, sid, mut rxbuf, stop, .None) {
+            .Ok(v) => v, .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, }
+        let .Some(msg) = msg_opt else { return .Err(sw_err(.Closed, "swarm push stream ended before PutChunk")) }
+        match msg {
+            BlobMsg.PutChunk { digest: d, offset, raw_len: rl, compressed: comp, is_last, data } => {
+                if !have {
+                    let over_budget = std.sync.Shared.with_mutex(cas, { c => match c.max_bytes() { .Some(mb) => rl > mb, .None => false } })
+                    if over_budget { let _ = sw_send_put_ack(net, sid, d, false, stop); net.stream_reset(sid); return .Err(sw_err(.Invalid, "swarm upload exceeds CAS budget")) }
+                    have = true; digest = d; raw_len = rl; compressed = comp }
+                else if !ct_eq_32(digest, d) || raw_len != rl || compressed != comp {
+                    let _ = sw_send_put_ack(net, sid, digest, false, stop); net.stream_reset(sid)
+                    return .Err(sw_err(.Protocol, "swarm PutChunk metadata changed mid-upload")) }
+                if offset != acc.len() || data.len() > raw_len - acc.len() || (compressed && acc.len() + data.len() >= raw_len) {
+                    let _ = sw_send_put_ack(net, sid, digest, false, stop); net.stream_reset(sid)
+                    return .Err(sw_err(.Protocol, "swarm PutChunk bounds mismatch")) }
+                acc.push_bytes(data.view_of()); if is_last { break } },
+            _ => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "unexpected swarm upload message")) }, } }
+    if !have { return .Err(sw_err(.Closed, "swarm upload carried no chunks")) }
+    let raw = match swarm_decompress_chunk(acc.view_of(), compressed, raw_len) {
+        .Ok(v) => v, .Err(e) => { let _ = sw_send_put_ack(net, sid, digest, false, stop); return .Err(e) }, }
+    let owner = pin_owner.clone()
+    let stored = std.sync.Shared.with_mutex(cas, { mut c => c.put_chunk_verified(digest, raw.view_of(), Option.Some(owner.clone())) })
+    match stored {
+        .Ok(_) => { sw_send_put_ack(net, sid, digest, true, stop)?; net.stream_close(sid); .Ok((digest, raw_len)) },
+        .Err(e) => { let _ = sw_send_put_ack(net, sid, digest, false, stop); .Err(sw_cas_err(e)) }, } }

@@ -1005,6 +1005,8 @@ impl AppTest for CloudPool {
                 if !(1..=2).contains(&count) {
                     return Err(ff(prop, "tiny budget count out of range"));
                 }
+                let count = u32::try_from(count).map_err(|_| ff(prop, "count"))?;
+                let new_pods = count.saturating_sub(ctx.state.pods);
                 let count_s = count.to_string();
                 let out = app
                     .sb
@@ -1025,17 +1027,31 @@ impl AppTest for CloudPool {
                         "0.01",
                     ])
                     .map_err(|e| ff(prop, format!("{e:#}")))?;
-                out.expect_err(prop)?;
-                let envelope = out.err_json().map_err(|e| ff(prop, e.to_string()))?;
-                if envelope["ok"] != false
-                    || envelope["error"]["code"] != "VALIDATION_ERROR"
-                {
-                    return Err(Failure::assert(
-                        prop,
-                        format!("expected budget rejection: {envelope}"),
-                    ));
+                if new_pods == 0 {
+                    // --max-usd only tightens the new reservation (docs/cloud-farm.md);
+                    // reusing already-warm pods adds zero reservation and creates zero pods.
+                    out.expect_ok(prop)?;
+                    let value = out.json().map_err(|e| ff(prop, e.to_string()))?;
+                    if value["created"].as_u64() != Some(0) {
+                        return Err(Failure::mismatch(prop, 0, &value["created"]));
+                    }
+                    if value["reused"].as_u64() != Some(u64::from(count)) {
+                        return Err(Failure::mismatch(prop, count, &value["reused"]));
+                    }
+                    Ok(value)
+                } else {
+                    out.expect_err(prop)?;
+                    let envelope = out.err_json().map_err(|e| ff(prop, e.to_string()))?;
+                    if envelope["ok"] != false
+                        || envelope["error"]["code"] != "VALIDATION_ERROR"
+                    {
+                        return Err(Failure::assert(
+                            prop,
+                            format!("expected budget rejection: {envelope}"),
+                        ));
+                    }
+                    Ok(envelope)
                 }
-                Ok(envelope)
             }
             PoolAction::Down => {
                 let out = app

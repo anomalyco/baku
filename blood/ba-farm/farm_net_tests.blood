@@ -1,0 +1,2224 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// L4 live loopback FarmNet + swarm + invite/trust/policy/manifest/journal/wire/
+// ledger/ext/broker/status real-behavior tests. All helpers carry the nt_ prefix.
+
+priv fn nt_seed(byte: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = byte }
+    out
+}
+
+priv fn nt_id16(byte: u8) -> Id16 {
+    let raw: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { raw[i] = byte }
+    Id16 { raw: raw }
+}
+
+priv fn nt_hash32(raw: [u8; 32]) -> Hash32 { Hash32 { raw: raw } }
+
+priv fn nt_flip_last_char(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return s.clone() }
+    let last = s.byte(n - 1u64)
+    let nl: u8 = if last == 'a' { 'b' } else { 'a' }
+    if nl == 'a' {
+        let head = s[0u64..n - 1u64].clone()
+        return "${head}a"
+    }
+    let head = s[0u64..n - 1u64].clone()
+    "${head}b"
+}
+
+priv fn nt_upper_hex_at(s: str, at: u64) -> str {
+    let b = s.byte(at)
+    let pos = if b >= 'a' && b <= 'f' { (b - 'a').to_u64() } else { 99u64 }
+    let up = if pos < 6u64 { let h = "ABCDEF"; h[pos..pos + 1u64].clone() } else { s[at..at + 1u64].clone() }
+    let head = s[0u64..at].clone()
+    let tail = s[at + 1u64..s.len()].clone()
+    "${head}${up}${tail}"
+}
+
+priv fn nt_loopback_addr(id: Hash32, port: u16) -> EndpointAddr {
+    let routes = Vec.new<Route>()
+    routes.push(.Ipv4 { octets: [127u8, 0u8, 0u8, 1u8], port: port })
+    EndpointAddr { id: id, routes: routes }
+}
+
+priv fn nt_write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?;
+}
+
+priv fn nt_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?;
+}
+
+test "invite_lan_and_cloud_roundtrip_and_security" {
+    provide { std.sys.Host } {
+        let now = 1000u64
+        let home_seed_raw = nt_seed(7u8)
+        let home_pub_raw = ed25519_pubkey(home_seed_raw)
+        let home_seed = nt_hash32(home_seed_raw)
+        let home_pub = nt_hash32(home_pub_raw)
+        let worker_raw = nt_seed(9u8)
+        let worker = nt_hash32(worker_raw)
+        let worker2 = nt_hash32(nt_seed(10u8))
+        let id = nt_id16(3u8)
+        let token = nt_hash32(nt_seed(4u8))
+        let addr = nt_loopback_addr(home_pub.clone(), 4000u16)
+        let exp = now + 200u64
+
+        let lan = invite_encode_lan(home_seed.clone(), worker.clone(), id, token.clone(), exp, addr.clone())?
+        assert std.text.starts_with(lan.clone(), INVITE_KIND)
+        assert invite_ticket_prefix(lan.clone())
+        let t = invite_decode_lan(lan.clone())?
+        assert t.v == 1u8
+        assert t.worker.raw == worker_raw
+        assert t.id.raw == id.raw
+        assert t.token.raw == token.raw
+        assert t.expires_at == exp
+        assert t.home.id.raw == home_pub_raw
+        assert invite_verify_lan(t.clone(), worker.clone(), now)
+        assert !invite_verify_lan(t.clone(), worker2.clone(), now)
+        assert !invite_verify_lan(t.clone(), worker.clone(), exp)
+        assert invite_verify_lan(t.clone(), worker.clone(), exp - 1u64)
+
+        // Tampered ticket text must not decode/verify.
+        let tampered_lan = nt_flip_last_char(lan.clone())
+        let tamper_bad = try { let _ = invite_decode_lan(tampered_lan)?; false } catch { _ => true }
+        assert tamper_bad
+
+        // Wrong signature must not decode.
+        let bad_sig: [u8; 64] = t.signature.raw
+        bad_sig[0] = bad_sig[0] ^ 1u8
+        let bad_t = InviteTicket { v: t.v, home: t.home.clone(), worker: t.worker, id: t.id, token: t.token,
+            expires_at: t.expires_at, signature: Sig64 { raw: bad_sig } }
+        let bad_sig_text = invite_ticket_encode(bad_t)
+        let bad_sig_rejected = try { let _ = invite_decode_lan(bad_sig_text)?; false } catch { _ => true }
+        assert bad_sig_rejected
+
+        // Uppercase prefix rejected for LAN and cloud tickets.
+        let lan_tail = lan[7u64..lan.len()].clone()
+        let upper_lan_text = "BAKUWRK${lan_tail}"
+        let upper_lan_bad = try { let _ = invite_decode_lan(upper_lan_text)?; false } catch { _ => true }
+        assert upper_lan_bad
+
+        // Expired or wrong-home issuance rejected.
+        let expired_bad = try { let _ = invite_encode_lan(home_seed.clone(), worker.clone(), id, token.clone(), 0u64, addr.clone())?; false } catch { _ => true }
+        assert expired_bad
+        let wrong_addr = nt_loopback_addr(worker.clone(), 4001u16)
+        let wrong_home = try { let _ = invite_encode_lan(home_seed.clone(), worker.clone(), id, token.clone(), exp, wrong_addr)?; false } catch { _ => true }
+        assert wrong_home
+
+        // LAN parse / worker binding.
+        let p_lan = invite_parse(lan.clone())?
+        assert p_lan.msg_tag == INVITE_MSG_TAG_PAIR
+        assert !p_lan.ephemeral
+        assert p_lan.invite_id.raw == id.raw
+        assert p_lan.token.raw == token.raw
+        assert p_lan.worker.raw == worker_raw
+        assert p_lan.addr.id.raw == home_pub_raw
+        let p_lan_ok = invite_parse_for_worker(lan.clone(), worker.clone())?
+        assert p_lan_ok.worker.raw == worker_raw
+        let wrong_worker_parse = try { let _ = invite_parse_for_worker(lan.clone(), worker2.clone())?; false } catch { _ => true }
+        assert wrong_worker_parse
+
+        // Cloud ticket roundtrip and digest/scope helpers.
+        let scope = invite_cloud_scope(home_pub.clone(), "document-a", "worker-a")
+        let scope_same = invite_cloud_scope(home_pub.clone(), "document-a", "worker-a")
+        let scope_diff_doc = invite_cloud_scope(home_pub.clone(), "document-b", "worker-a")
+        let scope_diff_name = invite_cloud_scope(home_pub.clone(), "document-a", "worker-b")
+        assert scope.raw == scope_same.raw
+        assert scope.raw != scope_diff_doc.raw
+        assert scope.raw != scope_diff_name.raw
+        let digest = invite_cloud_digest(id, token.clone())
+        let digest_same = invite_cloud_digest(id, token.clone())
+        assert digest.raw == digest_same.raw
+        let tdigest = invite_token_digest(id, token.clone())
+        assert tdigest.raw != digest.raw
+
+        let issued = now
+        let redeem_by = now + 200u64
+        let expires = now + 600u64
+        let cloud = invite_encode_cloud(home_seed.clone(), id, token.clone(), scope.clone(), issued, redeem_by, expires, addr.clone())?
+        assert std.text.starts_with(cloud.clone(), INVITE_CLOUD_PREFIX)
+        assert invite_ticket_prefix(cloud.clone())
+        let c = invite_decode_cloud(cloud.clone())?
+        assert c.version == 1u8
+        assert c.id.raw == id.raw
+        assert c.nonce.raw == token.raw
+        assert c.scope.raw == scope.raw
+        assert c.issued == issued && c.redeem_by == redeem_by && c.expires == expires
+        assert c.home.id.raw == home_pub_raw
+        assert invite_verify_cloud(cloud.clone(), now, true)
+        assert !invite_verify_cloud(cloud.clone(), issued - 1u64, true)
+        assert !invite_verify_cloud(cloud.clone(), redeem_by, true)
+        assert !invite_verify_cloud(cloud.clone(), expires + 10u64, true)
+
+        // Uppercase lower-hex body rejected.
+        let up_idx: i64 = -1i64
+        for i in 5..cloud.len() {
+            let b = cloud.byte(i)
+            if b >= 'a' && b <= 'f' { up_idx = i.to_i64(); break }
+        }
+        assert up_idx >= 0i64
+        let upper_cloud = nt_upper_hex_at(cloud.clone(), up_idx.to_u64())
+        let upper_cloud_bad = try { let _ = invite_decode_cloud(upper_cloud)?; false } catch { _ => true }
+        assert upper_cloud_bad
+
+        // Tampered cloud signature rejected.
+        let tampered_cloud = nt_flip_last_char(cloud.clone())
+        let ct_bad = try { let _ = invite_decode_cloud(tampered_cloud)?; false } catch { _ => true }
+        assert ct_bad
+
+        // bkt2_ prefix rejected.
+        let bkt2 = "bkt2_${cloud[5u64..cloud.len()]}"
+        assert !invite_ticket_prefix(bkt2.clone())
+        let bkt2_bad = try { let _ = invite_decode_cloud(bkt2)?; false } catch { _ => true }
+        assert bkt2_bad
+
+        // Loopback-only (LAN) route cloud ticket is rejected unless loopback allowed.
+        let loop_cloud = invite_encode_cloud(home_seed.clone(), id, token.clone(), scope.clone(), issued, redeem_by, expires, addr.clone())?
+        assert invite_verify_cloud(loop_cloud.clone(), now, true)
+        assert !invite_verify_cloud(loop_cloud.clone(), now, false)
+        let loop_routes_rejected = try { invite_cloud_check_routes(addr.routes.clone(), false)?; false } catch { _ => true }
+        assert loop_routes_rejected
+        let cloud_check_ok = try { invite_cloud_check_routes(addr.routes.clone(), true)?; true } catch { _ => false }
+        assert cloud_check_ok
+
+        // Cloud parse is ephemeral and ignores worker binding.
+        let p_cloud = invite_parse(cloud.clone())?
+        assert p_cloud.ephemeral
+        assert p_cloud.msg_tag == INVITE_MSG_TAG_PAIR
+        assert p_cloud.invite_id.raw == id.raw
+        assert p_cloud.token.raw == token.raw
+        let p_cloud_any = invite_parse_for_worker(cloud.clone(), worker2.clone())?
+        assert p_cloud_any.ephemeral
+    }
+}
+
+priv fn nt_policy_default() -> FarmPolicy { FarmPolicy.default() }
+
+test "policy_and_trust_lifecycle" {
+    provide { std.sys.Host, FarmOs } {
+        // Strict policy parsing and cache budget > old 2048 cap.
+        let ok_policy = policy_parse(std.bytes.of_str("{\"loopback\":true,\"cache_budget_gb\":4096}").view_of())?
+        assert ok_policy.loopback
+        match ok_policy.cache_budget_gb {
+            .Some(v) => assert v == 4096u64,
+            .None => assert false,
+        }
+        let over_cap_policy = policy_parse(std.bytes.of_str("{\"cache_budget_gb\":4096}").view_of())?
+        match over_cap_policy.cache_budget_gb {
+            .Some(v) => assert v == 4096u64,
+            .None => assert false,
+        }
+        let zero_budget_bad = try { let _ = policy_parse(std.bytes.of_str("{\"cache_budget_gb\":0}").view_of())?; false } catch { _ => true }
+        assert zero_budget_bad
+        let unknown_key_bad = try { let _ = policy_parse(std.bytes.of_str("{\"loopback\":true,\"surprise\":1}").view_of())?; false } catch { _ => true }
+        assert unknown_key_bad
+        let bad_json = try { let _ = policy_parse(std.bytes.of_str("{not-json").view_of())?; false } catch { _ => true }
+        assert bad_json
+        let loopback_relay_bad = try {
+            let _ = policy_parse(std.bytes.of_str("{\"loopback\":true,\"relay\":true}").view_of())?; false
+        } catch { _ => true }
+        assert loopback_relay_bad
+        let loopback_mdns_bad = try {
+            let _ = policy_parse(std.bytes.of_str("{\"loopback\":true,\"mdns\":true}").view_of())?; false
+        } catch { _ => true }
+        assert loopback_mdns_bad
+        let relay_only_bad = try {
+            let _ = policy_parse(std.bytes.of_str("{\"relay\":false,\"relay_only\":true}").view_of())?; false
+        } catch { _ => true }
+        assert relay_only_bad
+        let p_val = nt_policy_default()
+        p_val.cache_budget_gb = .Some(0u64)
+        let val_zero_bad = try { policy_validate(p_val)?; false } catch { _ => true }
+        assert val_zero_bad
+        let p_ok_val = nt_policy_default()
+        p_ok_val.cache_budget_gb = .Some(4096u64)
+        policy_validate(p_ok_val)?
+
+        let td = std.r#test.TempDir.with_prefix("nt-trust-")?
+        let base_td = td.path().clone()
+        defer std.test.TempDir.close_quiet(move td)
+        let base = farm_path_join(base_td.clone(), "home")
+        let cfg_dir = farm_path_join(base_td.clone(), "config")
+        std.sys.Fs.make_dir_all(cfg_dir.clone())?
+        let policy_file = farm_path_join(cfg_dir.clone(), "farm-policy.json")
+        nt_write_text(policy_file.clone(), "{\"loopback\":true,\"cache_budget_gb\":4096}")?
+        let loaded_policy = policy_load_file(policy_file.clone())?
+        assert loaded_policy.loopback
+        let default_policy = policy_load(farm_path_join(base_td.clone(), "missing-config"))?
+        assert !default_policy.loopback
+
+        // Trust identity key is 86 bytes and missing key with workers.json fails closed.
+        let t = trust_open(base.clone(), .Home)?
+        let tdir = trust_role_dir(base.clone(), .Home)?
+        let key_path = farm_path_join(tdir.clone(), TR_KEY_FILE)
+        let keyb = std.sys.Fs.read(key_path.clone())?
+        assert keyb.len() == 86u64
+        assert std.bytes.eq(keyb.view_of()[0u64..22u64], TR_KEY_MAGIC[0u64..22u64])
+        let seed_home = trust_seed(t.clone())
+        let id_home = trust_id(t.clone())
+        assert id_home.raw == ed25519_pubkey(seed_home.raw)
+        assert !trust_has_any_active_peer_or_grant(t.clone())
+        trust_close(t)
+
+        let base_missing = farm_path_join(base_td.clone(), "missing-key")
+        let tm = trust_open(base_missing.clone(), .Home)?
+        trust_close(tm)
+        std.sys.Fs.remove(farm_path_join(base_missing.clone(), TR_KEY_FILE))?
+        let missing_key_fail = try { let _ = trust_open(base_missing.clone(), .Home)?; false } catch { _ => true }
+        assert missing_key_fail
+        assert std.sys.Fs.exists(farm_path_join(base_missing.clone(), TR_STATE_FILE))?
+
+        // Persisted invites are dropped on open.
+        let ti = trust_open(base.clone(), .Home)?
+        let worker_a = nt_hash32(nt_seed(11u8))
+        let grant_a = nt_id16(5u8)
+        let token_a = nt_hash32(nt_seed(12u8))
+        let inv_a = nt_id16(6u8)
+        trust_add_invite(mut ti, inv_a, worker_a.clone(), grant_a, token_a.clone(), 0u64)?
+        assert trust_has_any_active_peer_or_grant(ti.clone())
+        assert trust_inspect_invite(ti.clone(), inv_a) == "pending"
+        trust_close(ti)
+        let ti2 = trust_open(base.clone(), .Home)?
+        assert !trust_has_any_active_peer_or_grant(ti2.clone())
+        assert trust_inspect_invite(ti2.clone(), inv_a) == "gone"
+
+        // Single-use LAN invite: misbound worker or wrong token does not consume it.
+        let inv_b = nt_id16(7u8)
+        let worker_b = nt_hash32(nt_seed(13u8))
+        let grant_b = nt_id16(8u8)
+        let token_b = nt_hash32(nt_seed(14u8))
+        trust_add_invite(mut ti2, inv_b, worker_b.clone(), grant_b, token_b.clone(), 0u64)?
+        assert trust_inspect_invite(ti2.clone(), inv_b) == "pending"
+        let misbound = try { trust_redeem_invite(mut ti2, worker_a.clone(), inv_b, token_b.clone())?; false } catch { _ => true }
+        assert misbound
+        assert trust_inspect_invite(ti2.clone(), inv_b) == "pending"
+        let wrong_token = try { trust_redeem_invite(mut ti2, worker_b.clone(), inv_b, nt_hash32(nt_seed(99u8)))?; false } catch { _ => true }
+        assert wrong_token
+        assert trust_inspect_invite(ti2.clone(), inv_b) == "pending"
+        trust_redeem_invite(mut ti2, worker_b.clone(), inv_b, token_b.clone())?
+        assert trust_has_grant(ti2.clone(), worker_b.clone(), grant_b)
+        assert trust_inspect_invite(ti2.clone(), inv_b) == "idle"
+        let peers_now = trust_peers(ti2.clone())
+        assert peers_now.len() == 1u64
+        assert peers_now[0u64].raw == worker_b.raw
+        let peer_grants = trust_peer_grants(ti2.clone(), worker_b.clone())
+        assert peer_grants.len() == 1u64
+        assert peer_grants[0u64].raw == grant_b.raw
+        let reuse = try { trust_redeem_invite(mut ti2, worker_b.clone(), inv_b, token_b.clone())?; false } catch { _ => true }
+        assert reuse
+
+        // Revoke 32-hex invite id vs 64-hex peer tombstone.
+        let inv_c = nt_id16(15u8)
+        let worker_c = nt_hash32(nt_seed(16u8))
+        let token_c = nt_hash32(nt_seed(17u8))
+        trust_add_invite(mut ti2, inv_c, worker_c.clone(), nt_id16(18u8), token_c.clone(), 0u64)?
+        assert trust_inspect_invite(ti2.clone(), inv_c) == "pending"
+        trust_revoke(mut ti2, hex_16(inv_c.raw))?
+        assert trust_inspect_invite(ti2.clone(), inv_c) == "gone"
+        let revoke_unknown_invite = try { trust_revoke(mut ti2, hex_16(inv_c.raw))?; false } catch { _ => true }
+        assert revoke_unknown_invite
+        assert trust_has_grant(ti2.clone(), worker_b.clone(), grant_b)
+        trust_revoke(mut ti2, hex_32(worker_b.raw))?
+        assert !trust_has_grant(ti2.clone(), worker_b.clone(), grant_b)
+        assert trust_peers(ti2.clone()).len() == 0u64
+        let revoke_bad_len = try { trust_revoke(mut ti2, "abcd".clone())?; false } catch { _ => true }
+        assert revoke_bad_len
+        trust_close(ti2)
+        let ti3 = trust_open(base.clone(), .Home)?
+        assert !trust_has_grant(ti3.clone(), worker_b.clone(), grant_b)
+        assert trust_peers(ti3.clone()).len() == 0u64
+        trust_close(ti3)
+
+        // TrustNames grant derivation and session hosting.
+        let base_names = farm_path_join(base_td.clone(), "named")
+        let state_dir = farm_path_join(base_td.clone(), "state")
+        let runtime_dir = farm_path_join(base_td.clone(), "runtime")
+        let config_dir = farm_path_join(base_td.clone(), "config")
+        let config_file = farm_path_join(config_dir.clone(), "config.json")
+        let names = trust_names_open(state_dir.clone(), runtime_dir.clone(), config_dir.clone(), config_file.clone())
+        let scope_n = trust_names_scope(names.clone())
+        assert !hash32_is_zero(scope_n)
+        let expected_ndir = farm_path_join(state_dir.clone(), "names-${hex_encode(scope_n.raw)}")
+        assert trust_names_dir(names.clone()) == expected_ndir
+        let g1 = trust_names_grant_id(scope_n.clone(), nt_id16(21u8), "sess-a")
+        let g2 = trust_names_grant_id(scope_n.clone(), nt_id16(21u8), "sess-b")
+        let g3 = trust_names_grant_id(scope_n.clone(), nt_id16(22u8), "sess-a")
+        assert g1.raw != g2.raw
+        assert g1.raw != g3.raw
+        assert g1.raw == trust_names_grant_id(scope_n.clone(), nt_id16(21u8), "sess-a").raw
+
+        let opened = trust_open(base_names.clone(), .Home)?
+        let o2 = opened.clone()
+        let tn = trust_with_names(mut o2, names.clone())?
+        let addr_home = nt_loopback_addr(trust_id(tn.clone()), 4100u16)
+        let worker_n = nt_hash32(nt_seed(23u8))
+        let host_opt = trust_host_session(mut tn, worker_n.clone(), "sess-a", addr_home.clone(), 0u64)?
+        let .Some(issued_n) = host_opt else { assert false; return }
+        assert issued_n.worker.raw == worker_n.raw
+        match trust_names_lookup(names.clone(), "sess-a")? {
+            .Some(v) => assert v.raw == issued_n.grant.raw,
+            .None => assert false,
+        }
+        trust_redeem_invite(mut tn, worker_n.clone(), issued_n.id, issued_n.token)?
+        assert trust_has_grant(tn.clone(), worker_n.clone(), issued_n.grant)
+        trust_close(tn)
+    }
+}
+
+priv fn nt_basim_bytes(blend: [u8]) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.u32_le(1u32)
+    w.u64_le(blend.len())
+    w.u32_le(1u32)
+    w.lp_str("fluid")
+    w.u8(1u8)
+    w.u8(0u8)
+    w.u32_le(1u32)
+    w.i32_le(0i32)
+    w.u32_le(1u32)
+    w.u8(0u8)
+    w.u8(0u8)
+    w.u32_le(0u32)
+    w.u32_le(0u32)
+    w.u32_le(0u32)
+    let idx = w.finish()
+    let out = std.bytes.Bytes.with_capacity(blend.len() + idx.len() + 12u64)
+    out.push_bytes(blend)
+    out.push_bytes(idx.view_of())
+    out.push_u32_le(idx.len().to_u32())
+    out.push_bytes(b"BASIM001")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn nt_balink_bytes(scene: [u8], file_name: str, file_data: [u8]) -> Vec<u8> {
+    let json = "{\"scene\":\"scene.blend\",\"scene_len\":${scene.len()},\"files\":[[\"${file_name}\",${file_data.len()}]]}"
+    let jb = std.bytes.of_str(json)
+    let out = std.bytes.Bytes.with_capacity(scene.len() + file_data.len() + jb.len() + 12u64)
+    out.push_bytes(scene)
+    out.push_bytes(file_data)
+    out.push_bytes(jb.view_of())
+    out.push_u32_le(jb.len().to_u32())
+    out.push_bytes(b"BALINK01")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "manifest_composed_balink_basim_and_shared_cas" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("nt-man-")?
+        let base = td.path().clone()
+        defer std.test.TempDir.close_quiet(move td)
+        let cas = CasStore.open(farm_path_join(base.clone(), "cas"), CasConfig { chunk_size: 64u64, max_bytes: .None })?
+
+        let scene8 = std.bytes.of_str("SCENE123")
+        let data4 = std.bytes.of_str("DATA")
+        let inner_balink = nt_balink_bytes(scene8.view_of(), "a.bin", data4.view_of())
+        let basim_wrap = nt_basim_bytes(inner_balink.view_of())
+        let p1 = farm_path_join(base.clone(), "basim-around-balink.scene")
+        nt_write_file(p1.clone(), basim_wrap.view_of())?
+        let r1 = man_ingest_scene_file(mut cas, p1.clone(), .None)?
+        assert r1.format_kind == CAS_FORMAT_BASIM001
+        assert r1.total_bytes == basim_wrap.len()
+        let o1 = farm_path_join(base.clone(), "out1.scene")
+        assert cas.materialize_manifest(r1.manifest_digest, o1.clone())? == basim_wrap.len()
+        let h1_file = std.sys.Fs.read(p1)?
+        let h1_out = std.sys.Fs.read(o1)?
+        assert h1_file.len() == h1_out.len()
+        for i in 0..h1_file.len() { assert h1_file[i] == h1_out[i] }
+
+        let blend16 = std.bytes.of_str("BLEND-0123456789")
+        let basim_inner = nt_basim_bytes(blend16.view_of())
+        let balink_wrap = nt_balink_bytes(basim_inner.view_of(), "b.bin", data4.view_of())
+        let p2 = farm_path_join(base.clone(), "balink-around-basim.scene")
+        nt_write_file(p2.clone(), balink_wrap.view_of())?
+        let r2 = man_ingest_scene_file(mut cas, p2.clone(), .None)?
+        assert r2.format_kind == CAS_FORMAT_BALINK01
+        assert r2.total_bytes == balink_wrap.len()
+        let o2 = farm_path_join(base.clone(), "out2.scene")
+        assert cas.materialize_manifest(r2.manifest_digest, o2.clone())? == balink_wrap.len()
+        let h2_file = std.sys.Fs.read(p2)?
+        let h2_out = std.sys.Fs.read(o2)?
+        assert h2_file.len() == h2_out.len()
+        for i in 0..h2_file.len() { assert h2_file[i] == h2_out[i] }
+
+        // shared_cas_put / try_get and symlink-root rejection.
+        let shared_root = farm_path_join(base.clone(), "shared")
+        std.sys.Fs.create_dir_mode(shared_root.clone(), 0o700u32)?
+        let validated = shared_cas_validate_root(shared_root.clone())?
+        assert validated.len() > 0u64
+        let sdata = std.bytes.of_str("shared-cache-chunk-data")
+        let sdig = std.hash.blake3(sdata.view_of())
+        shared_cas_put(shared_root.clone(), sdig, sdata.view_of())?
+        let sout = std.bytes.Bytes.new()
+        assert shared_cas_try_get(shared_root.clone(), sdig, mut sout)
+        assert sout.len() == sdata.len()
+        for i in 0..sout.len() { assert sout.byte(i) == sdata.view_of()[i] }
+        let shex = std.enc.hex_32(sdig)
+        let sdir = farm_path_join(shared_root.clone(), shex[0u64..2u64].clone())
+        let spath = farm_path_join(sdir.clone(), "${shex}.chunk")
+        assert std.sys.Fs.exists(spath.clone())?
+
+        let wrongBig = std.hash.blake3(std.bytes.of_str("other").view_of())
+        match shared_cas_put(shared_root.clone(), wrongBig, sdata.view_of()) {
+            .Err(e) => assert e.kind == .Corrupt,
+            .Ok(_) => assert false,
+        }
+        nt_write_text(spath.clone(), "corrupt")?
+        let sout2 = std.bytes.Bytes.new()
+        assert !shared_cas_try_get(shared_root.clone(), sdig, mut sout2)
+
+        let real_dir = farm_path_join(base.clone(), "shared-real")
+        let link_dir = farm_path_join(base.clone(), "shared-link")
+        std.sys.Fs.create_dir_mode(real_dir.clone(), 0o700u32)?
+        std.sys.Fs.symlink(real_dir.clone(), link_dir.clone())?
+        match shared_cas_validate_root(link_dir.clone()) {
+            .Err(e) => assert e.kind == .Invalid,
+            .Ok(_) => assert false,
+        }
+        let open_dir = farm_path_join(base.clone(), "shared-open")
+        std.sys.Fs.create_dir_mode(open_dir.clone(), 0o755u32)?
+        match shared_cas_validate_root(open_dir.clone()) {
+            .Err(e) => assert e.kind == .Invalid,
+            .Ok(_) => assert false,
+        }
+
+        // cas_resolve_budget accepts 4096 GiB and rejects 0 / 1.5 / abc.
+        let b4096 = cas_resolve_budget(shared_root.clone(), .Some(4096u64), .None)?
+        assert b4096 == 4096u64 * 1073741824u64
+        let bzero = try { let _ = cas_resolve_budget(shared_root.clone(), .Some(0u64), .None)?; false } catch { _ => true }
+        assert bzero
+        let benv0 = try { let _ = cas_resolve_budget(shared_root.clone(), .None, .Some("0".clone()))?; false } catch { _ => true }
+        assert benv0
+        let benv15 = try { let _ = cas_resolve_budget(shared_root.clone(), .None, .Some("1.5".clone()))?; false } catch { _ => true }
+        assert benv15
+        let benvabc = try { let _ = cas_resolve_budget(shared_root.clone(), .None, .Some("abc".clone()))?; false } catch { _ => true }
+        assert benvabc
+        let benv2 = cas_resolve_budget(shared_root.clone(), .Some(4096u64), .Some("2".clone()))?
+        assert benv2 == 2u64 * 1073741824u64
+    }
+}
+
+priv fn nt_frame_data(i: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(i)
+    b.push_u64_le(i * 7u64 + 3u64)
+    b.push_u64_le(0xCAFEu64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "journal_and_outbox_durable_no_64_cap" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("nt-journal-")?
+        let base = td.path().clone()
+        defer std.test.TempDir.close_quiet(move td)
+        let root = farm_path_join(base.clone(), "runs")
+        let header = JournalHeader { run_id: nt_id16(1u8), generation: nt_id16(2u8), manifest: nt_seed(3u8), recipe_hash: nt_seed(4u8) }
+        let j = RunJournal.open_or_create(root.clone(), header.clone())?
+        let blob0 = std.bytes.of_str("frame-payload-0")
+        let sha0 = j.prepare_blob(blob0.view_of())?
+        assert sha0 == sha256_bytes(blob0.view_of())
+        let peer = nt_seed(5u8)
+        let c0 = JournalCommit { peer: peer, epoch: 7u64, lease_token: 9u64, ordinal: 0u32, frame: 0i32, sha256: sha0, len: blob0.len(), format: "png".clone() }
+        j.append_commit(c0.clone())?
+        let blob1 = std.bytes.of_str("frame-payload-1")
+        let sha1 = j.prepare_blob(blob1.view_of())?
+        let c1 = JournalCommit { peer: peer, epoch: 7u64, lease_token: 10u64, ordinal: 1u32, frame: 1i32, sha256: sha1, len: blob1.len(), format: "png".clone() }
+        j.append_commit(c1)?
+        let dup = try { j.append_commit(c0.clone())?; false } catch { _ => true }
+        assert dup
+        let rep0 = j.replay()?
+        match rep0.0 {
+            .Some(h) => { assert h.run_id.raw == header.run_id.raw; assert h.manifest == header.manifest },
+            .None => assert false,
+        }
+        assert rep0.1.len() == 2u64
+        assert rep0.1[0u64].ordinal == 0u32
+        assert rep0.1[0u64].sha256 == sha0
+        assert rep0.1[1u64].ordinal == 1u32
+        assert rep0.1[1u64].frame == 1i32
+        let rb = j.read_blob(sha0)?
+        assert std.bytes.eq(rb.view_of(), blob0.view_of())
+
+        // Torn journal tail is truncated and prior commits survive.
+        let log_before = std.sys.Fs.read(j.log_path.clone())?
+        let good_len = log_before.len()
+        let ext = std.bytes.Bytes.with_capacity(good_len + 10u64)
+        ext.push_bytes(log_before.view_of())
+        for _ in 0..10u64 { ext.push_byte(0xAAu8) }
+        std.sys.Fs.write(j.log_path.clone(), std.bytes.Bytes.into_vec(move ext))?
+        let rep1 = j.replay()?
+        match rep1.0 { .Some(_) => { }, .None => assert false }
+        assert rep1.1.len() == 2u64
+        let log_after = std.sys.Fs.read(j.log_path.clone())?
+        assert log_after.len() == good_len
+        let c2 = JournalCommit { peer: peer, epoch: 7u64, lease_token: 11u64, ordinal: 2u32, frame: 2i32, sha256: sha1, len: blob1.len(), format: "png".clone() }
+        j.append_commit(c2)?
+        let rep2 = j.replay()?
+        assert rep2.1.len() == 3u64
+
+        // Outbox with 80 queued frames (> old 64 cap) reopens with all 80 intact.
+        let ob_dir = farm_path_join(base.clone(), "outbox")
+        let o = Outbox.open(ob_dir.clone())?
+        for i in 0..80u64 {
+            let data = nt_frame_data(i)
+            let entry = OutboxEntry { job_id: 7u64, task_id: 100u64 + i, lease_token: 200u64 + i, run_id: nt_id16(9u8),
+                ordinal: i.to_u32(), frame: i.to_i32(), sha256: [0u8; 32], len: 0u64, meta_bytes: 0u64, created_ms: 0u64 }
+            let norm = o.push(entry, data.view_of())?
+            assert norm.len == data.len()
+            assert norm.sha256 == sha256_bytes(data.view_of())
+        }
+        assert o.count() == 80u64
+        let o2 = Outbox.open(ob_dir.clone())?
+        assert o2.count() == 80u64
+        let items = o2.list()
+        assert items.len() == 80u64
+        let seen = Set.new<u64>()
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            assert it.job_id == 7u64
+            assert seen.insert(it.task_id)
+            let idx = it.task_id - 100u64
+            let expect = nt_frame_data(idx)
+            assert it.sha256 == sha256_bytes(expect.view_of())
+            assert it.len == expect.len()
+            let dp = o2.data_path(it.clone())
+            let got = std.sys.Fs.read(dp)?
+            assert std.bytes.eq(got.view_of(), expect.view_of())
+        }
+        assert seen.len() == 80u64
+    }
+}
+
+priv fn nt_empty_ext() -> ExtSpec { ExtSpec.empty() }
+priv fn nt_frames2() -> Vec<i32> { let f = Vec.new<i32>(); f.push(0i32); f.push(1i32); f }
+
+priv fn nt_routes1() -> Vec<Route> {
+    let rr = Vec.new<Route>()
+    rr.push(.Ipv4 { octets: [10u8, 0u8, 0u8, 1u8], port: 5000u16 })
+    rr
+}
+
+priv fn nt_roster_full() -> Vec<SwarmRosterEntry> {
+    let r = Vec.new<SwarmRosterEntry>()
+    r.push(SwarmRosterEntry { peer_id: nt_seed(52u8), epoch: 5u64, cluster_id: "C1".clone(), routes: nt_routes1() })
+    r.push(SwarmRosterEntry { peer_id: nt_seed(53u8), epoch: 7u64, cluster_id: "C2".clone(), routes: Vec.new<Route>() })
+    r
+}
+
+priv fn nt_roster_p2only() -> Vec<SwarmRosterEntry> {
+    let r = Vec.new<SwarmRosterEntry>()
+    r.push(SwarmRosterEntry { peer_id: nt_seed(53u8), epoch: 9u64, cluster_id: "C2".clone(), routes: Vec.new<Route>() })
+    r
+}
+
+priv fn nt_roster_v2() -> Vec<SwarmRosterEntry> {
+    let r = Vec.new<SwarmRosterEntry>()
+    r.push(SwarmRosterEntry { peer_id: nt_seed(52u8), epoch: 5u64, cluster_id: "C1".clone(), routes: nt_routes1() })
+    r.push(SwarmRosterEntry { peer_id: nt_seed(53u8), epoch: 9u64, cluster_id: "C2".clone(), routes: Vec.new<Route>() })
+    r
+}
+
+test "wire_compat_and_swarm_grant_roundtrip" {
+    let recipe = Recipe { product: .Sequence, device: .Optix, width: 640u32, height: 480u32, percentage: 50u32, samples: 8u32 }
+    let unit = Unit { ordinal: 0u32, frame: 3i32, recipe_index: 0u32 }
+    let seeder = Hash32 { raw: nt_seed(30u8) }
+    let r_inputs = Vec.new<str>()
+    r_inputs.push("a.png".clone())
+    let r_args = Vec.new<(str, str)>()
+    r_args.push(("k".clone(), "v".clone()))
+    let rspec = RemoteRunSpec { session_id: "sess-1".clone(), keep_session: true, reset: false, entry_mode: .Code,
+        entry: "main.blood".clone(), rel_cwd: "src".clone(), inputs: r_inputs, args: r_args, denoise: true, include_qa: true,
+        bake_actors: true, frames: nt_frames2(), width: .Some(640u32), height: .Some(480u32), samples: .Some(8u32),
+        file_format: .Some("png".clone()), film_transparent: .Some(false), engine: .Some("cycles".clone()),
+        preferred_seeder: .Some(seeder.clone()), require_preferred_seeder: true, provider: "runpod".clone(),
+        preset: "rtx4090".clone(), volume_id: "".clone(), extensions: nt_empty_ext() }
+    let rs_bytes = wire_remote_spec_encode(rspec.clone())?
+    let rs2 = wire_remote_spec_decode(rs_bytes.view_of())?
+    assert rs2.session_id == "sess-1"
+    assert rs2.keep_session && !rs2.reset
+    assert rs2.entry_mode == .Code
+    assert rs2.entry == "main.blood"
+    assert rs2.rel_cwd == "src"
+    assert rs2.inputs.len() == 1u64 && rs2.inputs[0u64] == "a.png"
+    assert rs2.args.len() == 1u64 && rs2.args[0u64].0 == "k" && rs2.args[0u64].1 == "v"
+    assert rs2.frames.len() == 2u64 && rs2.frames[1u64] == 1i32
+    match rs2.width { .Some(w) => assert w == 640u32, .None => assert false }
+    match rs2.samples { .Some(s) => assert s == 8u32, .None => assert false }
+    match rs2.file_format { .Some(f) => assert f == "png", .None => assert false }
+    match rs2.film_transparent { .Some(v) => assert !v, .None => assert false }
+    match rs2.engine { .Some(e) => assert e == "cycles", .None => assert false }
+    match rs2.preferred_seeder { .Some(h) => assert h.raw == seeder.raw, .None => assert false }
+    assert rs2.require_preferred_seeder
+    assert rs2.provider == "runpod" && rs2.preset == "rtx4090"
+    let rs_bad = std.bytes.Bytes.new()
+    rs_bad.push_bytes(rs_bytes.view_of())
+    rs_bad.set(0u64, 9u8)
+    let rs_bad_vec = std.bytes.Bytes.into_vec(move rs_bad)
+    let rs_tamper_bad = try { let _ = wire_remote_spec_decode(rs_bad_vec.view_of())?; false } catch { _ => true }
+    assert rs_tamper_bad
+
+    // RemoteScenePin roundtrip with sim slices.
+    let packed = Vec.new<i32>()
+    packed.push(0i32)
+    packed.push(1i32)
+    let warnings = Vec.new<str>()
+    warnings.push("warn-a".clone())
+    let meta = RemoteSceneMeta { width: 640u32, height: 480u32, percentage: 100u32, samples: 16u32, device: .Cuda,
+        frame_start: 0i32, frame_end: 1i32, fps: 24.0f32, engine: "cycles".clone(), file_format: "png".clone(),
+        color_mode: "rgba".clone(), color_depth: "8".clone(), film_transparent: false, packed_frames: packed,
+        has_sim_bundle: true, sim_bytes: 100u64, blend_bytes: 200u64, raw_scene_len: 300u64,
+        raw_scene_sha256: nt_hash32(nt_seed(31u8)), has_ext_envelope: false,
+        required_extensions: Vec.new<ExtRequirement>(), warnings: warnings }
+    let desc = std.bytes.Bytes.new()
+    desc.push_byte(1u8)
+    desc.push_byte(2u8)
+    desc.push_byte(3u8)
+    let desc_vec = std.bytes.Bytes.into_vec(move desc)
+    let base_desc = std.bytes.Bytes.new()
+    base_desc.push_byte(4u8)
+    let base_desc_vec = std.bytes.Bytes.into_vec(move base_desc)
+    let fdesc = std.bytes.Bytes.new()
+    fdesc.push_byte(5u8)
+    let fdesc_vec = std.bytes.Bytes.into_vec(move fdesc)
+    let fsl = Vec.new<RemoteFrameSlice>()
+    fsl.push(RemoteFrameSlice { frame: 0i32, manifest_descriptor: fdesc_vec, manifest_sha256: nt_hash32(nt_seed(34u8)),
+        logical_bytes: 100u64, sample_bytes: 50u64 })
+    let slices = RemoteSimSlices { base_manifest_descriptor: base_desc_vec, base_manifest_sha256: nt_hash32(nt_seed(35u8)),
+        base_logical_bytes: 500u64, frames: fsl }
+    let pin = RemoteScenePin { manifest_descriptor: desc_vec, manifest_sha256: nt_hash32(nt_seed(32u8)),
+        logical_bytes: 4096u64, seeder_id: nt_hash32(nt_seed(33u8)), shared_volume: true, volume_id: "vol-1".clone(),
+        provider: "runpod".clone(), preset: "rtx4090".clone(), meta: meta, input_bytes_uploaded: 100u64,
+        input_cache_hit_bytes: 200u64, cas_new_bytes: 300u64, cas_reused_bytes: 400u64, sim_slices: .Some(slices) }
+    let pin_bytes = wire_remote_scene_pin_encode(pin.clone())?
+    let pin2 = wire_remote_scene_pin_decode(pin_bytes.view_of())?
+    assert pin2.manifest_descriptor.len() == 3u64 && pin2.manifest_descriptor[2u64] == 3u8
+    assert pin2.manifest_sha256.raw == nt_seed(32u8)
+    assert pin2.logical_bytes == 4096u64
+    assert pin2.seeder_id.raw == nt_seed(33u8)
+    assert pin2.shared_volume
+    assert pin2.volume_id == "vol-1"
+    assert pin2.meta.width == 640u32 && pin2.meta.height == 480u32
+    assert pin2.meta.device == .Cuda
+    assert pin2.meta.raw_scene_len == 300u64
+    assert pin2.meta.raw_scene_sha256.raw == nt_seed(31u8)
+    assert pin2.meta.warnings.len() == 1u64 && pin2.meta.warnings[0u64] == "warn-a"
+    match pin2.sim_slices {
+        .Some(s) => {
+            assert s.frames.len() == 1u64
+            assert s.frames[0u64].frame == 0i32
+            assert s.frames[0u64].sample_bytes == 50u64
+            assert s.base_logical_bytes == 500u64
+        },
+        .None => assert false,
+    }
+    let pin_bad = std.bytes.Bytes.new()
+    pin_bad.push_bytes(pin_bytes.view_of())
+    pin_bad.set(0u64, 0u8)
+    let pin_bad_vec = std.bytes.Bytes.into_vec(move pin_bad)
+    let pin_tamper_bad = try { let _ = wire_remote_scene_pin_decode(pin_bad_vec.view_of())?; false } catch { _ => true }
+    assert pin_tamper_bad
+
+    // RemoteRunResult roundtrip.
+    let okres = RemoteRunResult.Ok { ok: RemoteRunOk { pin: pin.clone(), stdout: "hello".clone(),
+        artifact_hash: "deadbeef".clone(), cache_hit: true, compile_ms: 11u64, exec_ms: 22u64, pack_ms: 33u64,
+        qa_summary: "qa-ok".clone() } }
+    let ok_bytes = wire_remote_run_result_encode(okres)?
+    let ok2 = wire_remote_run_result_decode(ok_bytes.view_of())?
+    match ok2 {
+        .Ok { ok: v } => {
+            assert v.stdout == "hello"
+            assert v.artifact_hash == "deadbeef"
+            assert v.cache_hit
+            assert v.compile_ms == 11u64 && v.exec_ms == 22u64 && v.pack_ms == 33u64
+            assert v.qa_summary == "qa-ok"
+            assert v.pin.meta.width == 640u32
+        },
+        .Err { .. } => assert false,
+    }
+    let erres = RemoteRunResult.Err { err: RemoteRunErr { error_code: "E1".clone(), message: "bad".clone(),
+        hint: "fix".clone(), stdout: "out".clone() } }
+    let er_bytes = wire_remote_run_result_encode(erres)?
+    let er2 = wire_remote_run_result_decode(er_bytes.view_of())?
+    match er2 {
+        .Err { err: e } => {
+            assert e.error_code == "E1" && e.message == "bad" && e.hint == "fix" && e.stdout == "out"
+        },
+        .Ok { .. } => assert false,
+    }
+    let rr_bad = std.bytes.Bytes.new()
+    rr_bad.push_bytes(ok_bytes.view_of())
+    rr_bad.set(0u64, 0u8)
+    let rr_bad_vec = std.bytes.Bytes.into_vec(move rr_bad)
+    let rr_tamper_bad = try { let _ = wire_remote_run_result_decode(rr_bad_vec.view_of())?; false } catch { _ => true }
+    assert rr_tamper_bad
+
+    // RunSpec roundtrip.
+    let hspec = RunSpec { worker: .Some("worker-a".clone()), calibration: .Strict, session: "sess-1".clone(),
+        job: .Some("job-1".clone()), recipe: recipe, frames: nt_frames2(), chunk_size: 32u32, extensions: nt_empty_ext() }
+    let hsb = cb_encode_run_spec(hspec)
+    let hs2 = cb_decode_run_spec(hsb.view_of())?
+    match hs2.worker { .Some(w) => assert w == "worker-a", .None => assert false }
+    assert hs2.calibration == .Strict
+    assert hs2.session == "sess-1"
+    match hs2.job { .Some(j) => assert j == "job-1", .None => assert false }
+    assert hs2.recipe.width == 640u32 && hs2.recipe.device == .Optix
+    assert hs2.frames.len() == 2u64 && hs2.frames[0u64] == 0i32
+    assert hs2.chunk_size == 32u32
+    let hs_bad = std.bytes.Bytes.new()
+    hs_bad.push_bytes(hsb.view_of())
+    hs_bad.set(0u64, 2u8)
+    let hs_bad_vec = std.bytes.Bytes.into_vec(move hs_bad)
+    let hs_tamper_bad = try { let _ = cb_decode_run_spec(hs_bad_vec.view_of())?; false } catch { _ => true }
+    assert hs_tamper_bad
+
+    // HelloMeta roundtrip.
+    let hdevs = Vec.new<Device>()
+    hdevs.push(.Cpu)
+    hdevs.push(.Cuda)
+    let hroutes = nt_routes1()
+    let inst = Vec.new<InstalledExt>()
+    inst.push(InstalledExt { id: "baku.ext".clone(), version: "1.0.0".clone(), blake3: nt_hash32(nt_seed(36u8)) })
+    let ext_caps = ExtCaps { target: "linux-x86_64".clone(), has_blood: true, installed: inst }
+    let bsg1_p = Bsg1Profile { bsg1_schema_hash: nt_hash32(nt_seed(37u8)), cycles_worker_version: 4u32,
+        ocio_hash: nt_hash32(nt_seed(38u8)), gpu: "sm_90".clone() }
+    let hm = HelloMeta { version: "2".clone(), role_cloud: false, ephemeral: false, invite_id: nt_id16(40u8),
+        devices: hdevs, bsg1: bsg1_p, routes: hroutes, hostname: "host-1".clone(), cache_used: 100u64,
+        cache_budget: 200u64, ext_caps: ext_caps, max_scene_bytes: .Some(999u64), read_only: false,
+        peer_name: "worker-1".clone() }
+    let hmb = hello_meta_encode(hm)
+    let hm2 = match hello_meta_decode(hmb.view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert hm2.version == "2"
+    assert hm2.devices.len() == 2u64 && hm2.devices[1u64] == .Cuda
+    assert hm2.bsg1.cycles_worker_version == 4u32
+    assert hm2.routes.len() == 1u64
+    assert hm2.cache_used == 100u64 && hm2.cache_budget == 200u64
+    assert hm2.ext_caps.has_blood && hm2.ext_caps.installed.len() == 1u64
+    assert hm2.ext_caps.installed[0u64].id == "baku.ext"
+    match hm2.max_scene_bytes { .Some(m) => assert m == 999u64, .None => assert false }
+    assert !hm2.read_only
+    assert hm2.peer_name == "worker-1"
+    assert hm2.invite_id.raw == nt_id16(40u8).raw
+
+    // TaskPayload roundtrip.
+    let hints = Vec.new<PeerRouteHint>()
+    hints.push(PeerRouteHint { peer_id: nt_seed(41u8), epoch: 3u64, cluster_id: "C1".clone(), routes: nt_routes1() })
+    let sgb = std.bytes.Bytes.new()
+    sgb.push_byte(9u8)
+    sgb.push_byte(8u8)
+    sgb.push_byte(7u8)
+    let sgb_vec = std.bytes.Bytes.into_vec(move sgb)
+    let exb = std.bytes.Bytes.new()
+    exb.push_byte(6u8)
+    exb.push_byte(5u8)
+    let exb_vec = std.bytes.Bytes.into_vec(move exb)
+    let tp = TaskPayload { run_id: nt_id16(42u8), session_id: "sess-2".clone(), ordinal: 1u32, recipe: recipe, unit: unit,
+        ext_spec: nt_empty_ext(), remote_spec: .Some(rspec), manifest_digest: nt_seed(43u8), scene_bytes: 12345u64,
+        is_remote_only: true, is_gateway: false, file_format: "blend".clone(), peer_routes: hints,
+        swarm_grant: sgb_vec, extra: exb_vec }
+    let tpb = task_payload_encode(tp)
+    let tp2 = match task_payload_decode(tpb.view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert tp2.run_id.raw == nt_id16(42u8).raw
+    assert tp2.session_id == "sess-2"
+    assert tp2.ordinal == 1u32
+    assert tp2.recipe.width == 640u32
+    assert tp2.unit.frame == 3i32
+    match tp2.remote_spec { .Some(rs) => assert rs.provider == "runpod" && rs.frames.len() == 2u64, .None => assert false }
+    assert tp2.manifest_digest == nt_seed(43u8)
+    assert tp2.scene_bytes == 12345u64
+    assert tp2.is_remote_only && !tp2.is_gateway
+    assert tp2.file_format == "blend"
+    assert tp2.peer_routes.len() == 1u64 && tp2.peer_routes[0u64].peer_id == nt_seed(41u8)
+    assert tp2.swarm_grant.len() == 3u64 && tp2.swarm_grant[0u64] == 9u8
+    assert tp2.extra.len() == 2u64 && tp2.extra[1u64] == 5u8
+
+    // CompleteMeta roundtrip.
+    let warns2 = Vec.new<str>()
+    warns2.push("w1".clone())
+    warns2.push("w2".clone())
+    let rres = std.bytes.Bytes.new()
+    rres.push_byte(1u8)
+    rres.push_byte(2u8)
+    let rres_vec = std.bytes.Bytes.into_vec(move rres)
+    let cm = CompleteMeta { sha256: nt_seed(44u8), output_len: 555u64, render_ms: 10u64, stage_ms: 20u64,
+        home_bytes: 30u64, peer_bytes: 40u64, cache_hit_bytes: 50u64, p2p_succeeded: 1u64, p2p_fallbacks: 2u64,
+        device_used: .Optix, width: 64u32, height: 32u32, format: "exr".clone(), warnings: warns2,
+        remote_result: rres_vec, out_manifest: .Some(nt_seed(45u8)), out_scene_bytes: 999u64 }
+    let cmb = complete_meta_encode(cm)
+    let cm2 = match complete_meta_decode(cmb.view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert cm2.sha256 == nt_seed(44u8)
+    assert cm2.output_len == 555u64 && cm2.render_ms == 10u64 && cm2.stage_ms == 20u64
+    assert cm2.home_bytes == 30u64 && cm2.peer_bytes == 40u64 && cm2.cache_hit_bytes == 50u64
+    assert cm2.p2p_succeeded == 1u64 && cm2.p2p_fallbacks == 2u64
+    assert cm2.device_used == .Optix
+    assert cm2.width == 64u32 && cm2.height == 32u32
+    assert cm2.format == "exr"
+    assert cm2.warnings.len() == 2u64 && cm2.warnings[0u64] == "w1"
+    assert cm2.remote_result.len() == 2u64 && cm2.remote_result[1u64] == 2u8
+    match cm2.out_manifest { .Some(m) => assert m == nt_seed(45u8), .None => assert false }
+    assert cm2.out_scene_bytes == 999u64
+
+    // Swarm grant sign/verify and SwarmAuthState monotonic dual-roster checks.
+    let home_seed = nt_seed(50u8)
+    let home_id = ed25519_pubkey(home_seed)
+    let manifest = nt_seed(51u8)
+    let g1 = swarm_grant_sign(home_seed, home_id, 42u64, 1u64, manifest, nt_roster_full())
+    let v1 = match swarm_grant_verify(g1.view_of(), home_id) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert v1.home_id == home_id
+    assert v1.job_id == 42u64 && v1.issued == 1u64
+    assert v1.manifest == manifest
+    assert v1.roster.len() == 2u64
+    assert v1.roster[0u64].peer_id == nt_seed(52u8) && v1.roster[0u64].epoch == 5u64
+    assert v1.roster[0u64].routes.len() == 1u64
+    let g1_bad = std.bytes.Bytes.new()
+    g1_bad.push_bytes(g1.view_of())
+    let last_i = g1.len() - 1u64
+    let old_last = g1_bad.byte(last_i)
+    g1_bad.set(last_i, old_last ^ 1u8)
+    let g1_bad_vec = std.bytes.Bytes.into_vec(move g1_bad)
+    let g_tamper_bad = match swarm_grant_verify(g1_bad_vec.view_of(), home_id) { .Err(_) => true, .Ok(_) => false }
+    assert g_tamper_bad
+    let wrong_home = ed25519_pubkey(nt_seed(54u8))
+    let g_home_bad = match swarm_grant_verify(g1.view_of(), wrong_home) { .Err(_) => true, .Ok(_) => false }
+    assert g_home_bad
+
+    let auth = SwarmAuthState.new(home_id, true)
+    let ab1 = auth.apply_grant(g1.view_of())
+    match ab1 { .Ok(b) => assert b.job_id == 42u64 && b.issued == 1u64, .Err(_) => assert false }
+    let g_old = swarm_grant_sign(home_seed, home_id, 42u64, 0u64, manifest, nt_roster_full())
+    let old_rejected = match auth.apply_grant(g_old.view_of()) { .Err(_) => true, .Ok(_) => false }
+    assert old_rejected
+    let g2 = swarm_grant_sign(home_seed, home_id, 42u64, 2u64, manifest, nt_roster_v2())
+    match auth.apply_grant(g2.view_of()) { .Ok(b) => assert b.issued == 2u64, .Err(_) => assert false }
+    match auth.grant_bytes(42u64) {
+        .Some(pair) => { assert pair.0 == 2u64; assert pair.1.len() == g2.len() },
+        .None => assert false,
+    }
+    let p1 = nt_seed(52u8)
+    let p2 = nt_seed(53u8)
+    let p3 = nt_seed(59u8)
+    match auth.authorize_pull(p1, 42u64, 5u64, g2.view_of()) { .Some(m) => assert m == manifest, .None => assert false }
+    match auth.authorize_pull(p1, 42u64, 6u64, g2.view_of()) { .Some(_) => assert false, .None => { } }
+    match auth.authorize_pull(p3, 42u64, 5u64, g2.view_of()) { .Some(_) => assert false, .None => { } }
+    // Active roster lacking p1 rejects even though submitted roster has p1.
+    let g3 = swarm_grant_sign(home_seed, home_id, 42u64, 3u64, manifest, nt_roster_p2only())
+    match auth.apply_grant(g3.view_of()) { .Ok(b) => assert b.issued == 3u64, .Err(_) => assert false }
+    match auth.authorize_pull(p1, 42u64, 5u64, g2.view_of()) { .Some(_) => assert false, .None => { } }
+    match auth.authorize_pull(p2, 42u64, 9u64, g3.view_of()) { .Some(m) => assert m == manifest, .None => assert false }
+    // Job revocation monotonic floor and peer revocation.
+    auth.revoke_job(42u64, 3u64)
+    assert auth.is_job_revoked(42u64, 3u64)
+    assert auth.is_job_revoked(42u64, 2u64)
+    assert !auth.is_job_revoked(42u64, 4u64)
+    let revoked_reapply = match auth.apply_grant(g3.view_of()) { .Err(_) => true, .Ok(_) => false }
+    assert revoked_reapply
+    let g4 = swarm_grant_sign(home_seed, home_id, 42u64, 4u64, manifest, nt_roster_v2())
+    match auth.apply_grant(g4.view_of()) { .Ok(b) => assert b.issued == 4u64, .Err(_) => assert false }
+    match auth.authorize_pull(p1, 42u64, 5u64, g4.view_of()) { .Some(m) => assert m == manifest, .None => assert false }
+    auth.revoke_peer(p1)
+    match auth.authorize_pull(p1, 42u64, 5u64, g4.view_of()) { .Some(_) => assert false, .None => { } }
+    match auth.authorize_pull(p2, 42u64, 9u64, g4.view_of()) { .Some(m) => assert m == manifest, .None => assert false }
+    match auth.grant_bytes(42u64) { .Some(pair) => assert pair.0 == 4u64, .None => assert false }
+}
+
+priv fn nt_write_private_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .Truncate, 0o600u32)?
+    std.sys.Fs.write_all(fd, data) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    std.sys.Fs.close(move fd) catch { e => fail e }
+}
+
+priv fn nt_ledger_pod(idx: u64, provider_id: str, floor: u64) -> PodRecord {
+    let hx = std.text.fmt_hex_u64(idx + 1u64, 16u64)
+    let tag = "ba-${provider_id}-${hx}"
+    let ib = std.bytes.Bytes.new()
+    ib.push_u64_le(idx + 1000u64)
+    let inv_dig = std.hash.blake3(ib.view_of())
+    let invite = std.enc.hex_str(inv_dig[0u64..16u64])
+    let pod_id = "pod-${idx}"
+    PodRecord { tag: tag, idempotency_key: "".clone(), provider_pod_id: pod_id, preset: "rtx4090".clone(),
+        session: "sess1".clone(), invite: invite, keep_warm_s: 1u64, observed_live: false, state: .Booting,
+        ceiling_rate_micro: 1_200_000u64, actual_rate_micro: .None, reserved_micro: floor, started_at_ms: 0u64,
+        last_busy_ms: 0u64, next_retry_ms: 0u64, retry_count: 0u64, create_inflight: false, terminate_inflight: false,
+        ambiguous_create: false, recovered_orphan: false, peer_id: .None, busy: false, drain_sent: false, revoke_sent: false }
+}
+
+priv fn nt_cloud_cfg(pid: str) -> CloudConfig {
+    let ps = Vec.new<CloudPreset>()
+    ps.push(CloudPreset { name: "rtx4090".clone(), ceiling_rate_micro: 1_200_000u64, vram_gb: 24u64 })
+    CloudConfig { provider_id: pid.clone(), presets: ps, max_instances: .Some(8u64), max_usd_per_hour_micro: .Some(10_000_000u64),
+        max_total_usd_micro: .Some(100_000_000u64), funding_cap_micro: .None, idle_shutdown_ms: 60_000u64,
+        keep_warm_ms: 60_000u64, max_lifetime_ms: 0u64, drain_lead_ms: 0u64, default_horizon_s: 3600u64,
+        backoff_base_ms: 1000u64, backoff_max_ms: 60_000u64, staged_first_pod: false }
+}
+
+test "cloud_ledger_v1_and_anchor_roundtrip" {
+    provide { std.sys.Host, FarmOs } {
+        let names = Vec.new<str>()
+        names.push("runpod".clone())
+        names.push("shadeform".clone())
+        names.push("huggingface".clone())
+        let key_names = Vec.new<str>()
+        key_names.push("BAKU_RUNPOD_API_KEY".clone())
+        key_names.push("BAKU_SHADEFORM_API_KEY".clone())
+        key_names.push("BAKU_HUGGINGFACE_API_KEY".clone())
+        for i in 0..names.len() {
+            let cfg = provider_builtin_config(names[i].clone())?
+            assert cfg.name == names[i]
+            assert cfg.presets.len() >= 3u64
+            cfg.api_key_env = key_names[i].clone()
+            cfg.image = "ghcr.io/anomalyco/ba-worker:latest".clone()
+            if names[i] == "huggingface" { cfg.r#namespace = "team".clone() }
+            provider_validate(cfg)?
+        }
+        let cfg_big = provider_builtin_config("runpod".clone())?
+        cfg_big.api_key_env = "BAKU_RUNPOD_API_KEY".clone()
+        cfg_big.image = "ghcr.io/anomalyco/ba-worker:latest".clone()
+        cfg_big.limits.max_instances = 100u64
+        provider_validate(cfg_big)?
+        let td = std.r#test.TempDir.with_prefix("nt-ledger-")?
+        let base = td.path().clone()
+        defer std.test.TempDir.close_quiet(move td)
+        let state_dir = farm_path_join(base.clone(), "state")
+        let key = ledger_key_for(state_dir.clone())
+        let pid = ledger_provider_id_for("lab".clone())
+        let cc = nt_cloud_cfg(pid.clone())
+        let st = CloudState.new(move cc, 1u64)?
+        let a0 = st.reconcile(1u64, .Active, 0u64)
+        let tag0 = ""
+        for i in 0..a0.len() {
+            match a0[i] { .Provision { tag, .. } => { tag0 = tag.clone() }, _ => { } }
+        }
+        assert tag0.len() > 0u64
+        let _ = st.on_provision_result(tag0.clone(), .Created { provider_pod_id: "pod-0".clone(), actual_rate_micro: .Some(1_200_000u64) }, 0u64)
+        let sig0 = Vec.new<WorkerSignal>()
+        sig0.push(WorkerSignal { tag: tag0.clone(), peer_id: nt_seed(90u8), busy: false, alive: true })
+        st.on_worker_signals(sig0, 0u64)
+        let _ = st.reconcile(0u64, .Down, 60_000u64)
+        let _ = st.on_terminate_result(tag0.clone(), .ConfirmedGone, 60_000u64)
+        let a1 = st.reconcile(1u64, .Active, 60_001u64)
+        let tag1 = ""
+        for i in 0..a1.len() {
+            match a1[i] { .Provision { tag, .. } => { tag1 = tag.clone() }, _ => { } }
+        }
+        assert tag1.len() > 0u64
+        let inv_str = hex_16(nt_id16(91u8).raw)
+        st.set_pod_meta(tag1.clone(), "sess1".clone(), inv_str.clone(), 10u64)
+        let sum_before = st.summary()
+        assert sum_before.spent_ceiling_micro == 60_000u64
+        assert sum_before.live_pods == 1u64
+        assert sum_before.pending_pods == 1u64
+        let saved_st = st.clone()
+        ledger_save(state_dir.clone(), "lab".clone(), st, key, 100u64)?
+        let loaded = ledger_load(state_dir.clone(), "lab".clone(), provider_builtin_config("runpod".clone())?, key)?
+        let sum_loaded = loaded.summary()
+        assert sum_loaded.spent_ceiling_micro == 60_000u64
+        assert sum_loaded.live_pods == 1u64
+        assert sum_loaded.pending_pods == 1u64
+        assert sum_loaded.reserved_micro == sum_before.reserved_micro
+        let pods_l = loaded.pods()
+        assert pods_l.len() == 1u64
+        assert pods_l[0u64].tag == tag1
+        assert pods_l[0u64].preset == "rtx4090"
+        assert pods_l[0u64].session == "sess1"
+        assert pods_l[0u64].invite == inv_str
+
+        // Read-only summary does not create files on a fresh state directory.
+        let fresh_dir = farm_path_join(base.clone(), "fresh-state")
+        let key_fresh = ledger_key_for(fresh_dir.clone())
+        let fresh_sum = ledger_load_summary_readonly(fresh_dir.clone(), "lab".clone(), key_fresh)?
+        assert fresh_sum is .None
+        assert !std.sys.Fs.exists(fresh_dir.clone())?
+
+        let sopt = ledger_load_summary_readonly(state_dir.clone(), "lab".clone(), key)?
+        match sopt {
+            .Some(s) => {
+                assert s.spent_ceiling_micro == 60_000u64
+                assert s.live_pods == 1u64
+                assert s.pending_pods == 1u64
+            },
+            .None => assert false,
+        }
+        let cloud_dir = farm_path_join(farm_path_join(state_dir.clone(), "farm".clone()), "cloud".clone())
+        let ledger_path = farm_path_join(cloud_dir.clone(), "ledger-lab.bin".clone())
+        assert std.sys.Fs.exists(ledger_path.clone())?
+
+        // Tampered ledger is rejected as corrupt; restoring it loads again.
+        let orig = std.sys.Fs.read(ledger_path.clone())?
+        let badb = std.bytes.Bytes.with_capacity(orig.len())
+        badb.push_bytes(orig.view_of())
+        let li = orig.len() - 1u64
+        let ob = badb.byte(li)
+        badb.set(li, ob ^ 1u8)
+        std.sys.Fs.write(ledger_path.clone(), std.bytes.Bytes.into_vec(move badb))?
+        match ledger_load(state_dir.clone(), "lab".clone(), provider_builtin_config("runpod".clone())?, key) {
+            .Err(e) => assert e.kind == .Corrupt,
+            .Ok(_) => assert false,
+        }
+        std.sys.Fs.write(ledger_path.clone(), orig)?
+        let loaded_again = ledger_load(state_dir.clone(), "lab".clone(), provider_builtin_config("runpod".clone())?, key)?
+        assert loaded_again.summary().spent_ceiling_micro == 60_000u64
+
+        // Deleted ledger with surviving anchor is rejected.
+        std.sys.Fs.remove(ledger_path.clone())?
+        match ledger_load(state_dir.clone(), "lab".clone(), provider_builtin_config("runpod".clone())?, key) {
+            .Err(e) => assert e.kind == .Invalid,
+            .Ok(_) => assert false,
+        }
+        match ledger_load_summary_readonly(state_dir.clone(), "lab".clone(), key) {
+            .Err(e) => assert e.kind == .Invalid,
+            .Ok(_) => assert false,
+        }
+        ledger_save(state_dir.clone(), "lab".clone(), saved_st, key, 101u64)?
+
+        // Large ledger > 1 MiB (no 1 MiB cap) roundtrips through save/load.
+        let dir_big = farm_path_join(base.clone(), "big-state")
+        let key_big = ledger_key_for(dir_big.clone())
+        let pid_big = ledger_provider_id_for("big".clone())
+        let floor = match cloud_charge_for_seconds(1_200_000u64, 1u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; 0u64 },
+        }
+        let pods_big = Vec.with_capacity<PodRecord>(4200u64)
+        for i in 0..4200u64 { pods_big.push(nt_ledger_pod(i, pid_big.clone(), floor)) }
+        let ps_big = Vec.new<CloudPreset>()
+        ps_big.push(CloudPreset { name: "rtx4090".clone(), ceiling_rate_micro: 1_200_000u64, vram_gb: 24u64 })
+        let cc_big = CloudConfig { provider_id: pid_big.clone(), presets: ps_big,
+            max_instances: .None, max_usd_per_hour_micro: .Some(10_000_000u64), max_total_usd_micro: .Some(100_000_000u64),
+            funding_cap_micro: .None, idle_shutdown_ms: 60_000u64, keep_warm_ms: 60_000u64, max_lifetime_ms: 0u64,
+            drain_lead_ms: 0u64, default_horizon_s: 3600u64, backoff_base_ms: 1000u64, backoff_max_ms: 60_000u64,
+            staged_first_pod: false }
+        let st_big = CloudState.from_parts(move cc_big, 5_000_000u64, 5_000_000u64, 4000u64, pods_big, 1u64)?
+        ledger_save(dir_big.clone(), "big".clone(), st_big, key_big, 100u64)?
+        let big_path = farm_path_join(farm_path_join(farm_path_join(dir_big.clone(), "farm".clone()), "cloud".clone()), "ledger-big.bin".clone())
+        let big_stat = std.sys.Fs.stat(big_path.clone())?
+        assert big_stat.len > 1_048_576u64
+        let big_loaded = ledger_load(dir_big.clone(), "big".clone(), provider_builtin_config("runpod".clone())?, key_big)?
+        assert big_loaded.pods().len() == 4200u64
+        assert big_loaded.summary().live_pods == 4200u64
+        assert big_loaded.summary().spent_ceiling_micro == 5_000_000u64
+
+        // Crafted ledger row with expires_at is validated and loaded.
+        let dir_exp = farm_path_join(base.clone(), "exp-state")
+        let key_exp = ledger_key_for(dir_exp.clone())
+        let pid_exp = ledger_provider_id_for("exp".clone())
+        let exp_reserved = match cloud_charge_for_seconds(1_200_000u64, 3600u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; 0u64 },
+        }
+        let inv_exp = hex_16(nt_id16(92u8).raw)
+        let tag_exp = "ba-${pid_exp}-0000000000000001"
+        let j1 = "{\"provider_id\":\"${pid_exp}\",\"spent_micro\":0,\"instances\":[{\"tag\":\"${tag_exp}\","
+        let j2 = "\"invite\":\"${inv_exp}\",\"id\":\"exp-pod\",\"observed_live\":true,\"recovered\":false,\"preset\":\"rtx4090\","
+        let j3 = "\"session\":\"sess1\",\"rate_micro\":1200000,\"started_at\":0,\"last_active\":0,\"keep_warm_s\":1,\"keep_warm_until\":1,"
+        let j4 = "\"expires_at\":3600,\"retiring\":false,\"reserved_micro\":${exp_reserved}}],\"updated_at\":100}"
+        let json = "${j1}${j2}${j3}${j4}"
+        let exp_payload = std.bytes.of_str(json)
+        let mac_in = std.bytes.Bytes.new()
+        mac_in.push_str("exp".clone())
+        mac_in.push_byte(0u8)
+        mac_in.push_bytes(exp_payload.view_of())
+        let mac = std.hash.blake3_derive_key("Baku cloud farm ledger v1", mac_in.view_of())
+        let fdata = std.bytes.Bytes.new()
+        fdata.push_bytes(exp_payload.view_of())
+        fdata.push_bytes(mac)
+        let farm_dir = farm_path_join(dir_exp.clone(), "farm".clone())
+        std.sys.Fs.make_dir_all(farm_dir.clone())?
+        let cloud_exp = farm_path_join(farm_dir.clone(), "cloud".clone())
+        std.sys.Fs.create_dir_mode(cloud_exp.clone(), 0o700u32)?
+        let exp_path = farm_path_join(cloud_exp.clone(), "ledger-exp.bin".clone())
+        nt_write_private_file(exp_path.clone(), fdata.view_of())?
+        let exp_loaded = ledger_load(dir_exp.clone(), "exp".clone(), provider_builtin_config("runpod".clone())?, key_exp)?
+        assert exp_loaded.pods().len() == 1u64
+        assert exp_loaded.summary().live_pods == 1u64
+        assert exp_loaded.summary().spent_ceiling_micro == 0u64
+        assert exp_loaded.summary().hourly_ceiling_micro == 1_200_000u64
+        assert exp_loaded.pods()[0u64].tag == tag_exp
+
+        // expires_at row with mismatched reservation is rejected.
+        let bad_reserved = exp_reserved - 1u64
+        let b1 = "{\"provider_id\":\"${pid_exp}\",\"spent_micro\":0,\"instances\":[{\"tag\":\"${tag_exp}\","
+        let b2 = "\"invite\":\"${inv_exp}\",\"id\":\"exp-pod\",\"observed_live\":true,\"recovered\":false,\"preset\":\"rtx4090\","
+        let b3 = "\"session\":\"sess1\",\"rate_micro\":1200000,\"started_at\":0,\"last_active\":0,\"keep_warm_s\":1,\"keep_warm_until\":1,"
+        let b4 = "\"expires_at\":3600,\"retiring\":false,\"reserved_micro\":${bad_reserved}}],\"updated_at\":100}"
+        let json_bad = "${b1}${b2}${b3}${b4}"
+        let bad_payload = std.bytes.of_str(json_bad)
+        let mac_in2 = std.bytes.Bytes.new()
+        mac_in2.push_str("exp".clone())
+        mac_in2.push_byte(0u8)
+        mac_in2.push_bytes(bad_payload.view_of())
+        let mac2 = std.hash.blake3_derive_key("Baku cloud farm ledger v1", mac_in2.view_of())
+        let fdata2 = std.bytes.Bytes.new()
+        fdata2.push_bytes(bad_payload.view_of())
+        fdata2.push_bytes(mac2)
+        nt_write_private_file(exp_path.clone(), fdata2.view_of())?
+        match ledger_load(dir_exp.clone(), "exp".clone(), provider_builtin_config("runpod".clone())?, key_exp) {
+            .Err(e) => assert e.kind == .Corrupt,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "ext_baextb01_and_url_integrity" {
+    provide { std.sys.Host, FarmOs, ba_ext.ExtOs } {
+        let h1 = nt_hex_64_str()
+        let url_plain = "https://example.invalid/ext.tar.gz".clone()
+        let (u0, i0) = ext_parse_url_integrity(url_plain.clone())?
+        assert u0 == url_plain
+        assert i0.blake3 is .None && i0.sha256 is .None
+        let (u1, i1) = ext_parse_url_integrity("https://example.invalid/ext.tar.gz#blake3=${h1}")?
+        assert u1 == url_plain
+        let b3_expect = match hex_decode_32(h1.clone()) { .Ok(v) => v, .Err(_) => { assert false; [0u8; 32] } }
+        match i1.blake3 { .Some(b) => assert b == b3_expect, .None => assert false }
+        assert i1.sha256 is .None
+        let h2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let (u2, i2) = ext_parse_url_integrity("https://example.invalid/ext.tar.gz#sha256=${h2}")?
+        assert u2 == url_plain
+        let sha_expect = match hex_decode_32(h2.clone()) { .Ok(v) => v, .Err(_) => { assert false; [0u8; 32] } }
+        match i2.sha256 { .Some(s) => assert s == sha_expect, .None => assert false }
+        assert i2.blake3 is .None
+        let (u3, i3) = ext_parse_url_integrity("https://example.invalid/ext.tar.gz#blake3=${h1}&sha256=${h2}")?
+        assert u3 == url_plain
+        assert i3.blake3 is .Some(_) && i3.sha256 is .Some(_)
+        let bad_len = try { let _ = ext_parse_url_integrity("https://example.invalid/ext.tar.gz#blake3=abc")?; false } catch { _ => true }
+        assert bad_len
+        let missing_val = try { let _ = ext_parse_url_integrity("https://example.invalid/ext.tar.gz#blake3")?; false } catch { _ => true }
+        assert missing_val
+        let dup = try { let _ = ext_parse_url_integrity("https://example.invalid/ext.tar.gz#blake3=${h1}&blake3=${h1}")?; false } catch { _ => true }
+        assert dup
+
+        let td = std.r#test.TempDir.with_prefix("nt-ext-")?
+        let base = td.path().clone()
+        defer std.test.TempDir.close_quiet(move td)
+        let src_dir = farm_path_join(base.clone(), "ext-src")
+        let src_sub = farm_path_join(src_dir.clone(), "src".clone())
+        let src_blood = farm_path_join(src_dir.clone(), "blood".clone())
+        let src_assets = farm_path_join(src_dir.clone(), "assets".clone())
+        std.sys.Fs.make_dir_all(src_sub.clone())?
+        std.sys.Fs.make_dir_all(src_blood.clone())?
+        std.sys.Fs.make_dir_all(src_assets.clone())?
+        let toml_text = "[extension]\nid = \"baku.ntdemo\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"demo\"\nentry = \"src/demo.blood\"\n"
+        nt_write_text(farm_path_join(src_dir.clone(), "extension.toml".clone()), toml_text)?
+        nt_write_text(farm_path_join(src_sub.clone(), "demo.blood".clone()), "namespace demo\n")?
+        nt_write_text(farm_path_join(src_blood.clone(), "package.blood".clone()), "Package {\n    name: \"demo_pkg\"\n}\n")?
+        nt_write_text(farm_path_join(src_assets.clone(), "notes.txt".clone()), "extension assets\n")?
+        let out_path = farm_path_join(base.clone(), "demo.baextb01")
+        let pack_res = ext_pack_baextb01(src_dir.clone(), out_path.clone())?
+        let digest = pack_res.0
+        let packed_len = pack_res.1
+        let archive_bytes = std.sys.Fs.read(out_path.clone())?
+        assert archive_bytes.len() == packed_len
+        assert std.hash.blake3(archive_bytes.view_of()) == digest
+        assert std.bytes.eq(archive_bytes.view_of()[0u64..8u64], b"BAEXTB01")
+        let verify_digest = ext_verify_dir_digest(src_dir.clone())?
+        assert verify_digest == digest
+        let dest_dir = farm_path_join(base.clone(), "unpacked")
+        ext_unpack_baextb01(out_path.clone(), dest_dir.clone())?
+        let got_toml = std.sys.Fs.read(farm_path_join(dest_dir.clone(), "extension.toml".clone()))?
+        assert std.bytes.eq(got_toml.view_of(), std.bytes.of_str(toml_text).view_of())
+        let got_entry = std.sys.Fs.read(farm_path_join(farm_path_join(dest_dir.clone(), "src".clone()), "demo.blood".clone()))?
+        assert std.bytes.eq(got_entry.view_of(), std.bytes.of_str("namespace demo\n").view_of())
+        let got_notes = std.sys.Fs.read(farm_path_join(farm_path_join(dest_dir.clone(), "assets".clone()), "notes.txt".clone()))?
+        assert std.bytes.eq(got_notes.view_of(), std.bytes.of_str("extension assets\n").view_of())
+
+        // Symlink escape in extension root rejected.
+        let outside_manifest = farm_path_join(base.clone(), "outside.toml")
+        nt_write_text(outside_manifest.clone(), toml_text)?
+        let bad_src = farm_path_join(base.clone(), "ext-symlink")
+        std.sys.Fs.make_dir_all(bad_src.clone())?
+        std.sys.Fs.symlink(outside_manifest.clone(), farm_path_join(bad_src.clone(), "extension.toml".clone()))?
+        let bad_pack = try { let _ = ext_pack_baextb01(bad_src.clone(), farm_path_join(base.clone(), "bad.baextb01"))?; false } catch { _ => true }
+        assert bad_pack
+
+        // .. path traversal in BAEXTB01 rejected.
+        let w = BinWriter.new()
+        w.raw(b"BAEXTB01")
+        w.u32_le(1u32)
+        w.u8(2u8)
+        w.lp_str("baku.evil".clone())
+        w.lp_str("1.0.0".clone())
+        w.lp_str("source".clone())
+        w.u32_le(1u32)
+        w.lp_str("../escape.txt".clone())
+        w.u32_le(0o600u32)
+        w.u64_le(4u64)
+        w.raw(std.bytes.of_str("evil").view_of())
+        let evil_bytes = w.finish()
+        let evil_path = farm_path_join(base.clone(), "evil.baextb01")
+        nt_write_file(evil_path.clone(), evil_bytes.view_of())?
+        let evil_dest = farm_path_join(base.clone(), "evil-out")
+        let traversal_bad = try { let _ = ext_unpack_baextb01(evil_path.clone(), evil_dest.clone())?; false } catch { _ => true }
+        assert traversal_bad
+        assert !std.sys.Fs.exists(farm_path_join(base.clone(), "escape.txt".clone()))?
+    }
+}
+
+priv fn nt_hex_64_str() -> str {
+    let s = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    s.clone()
+}
+
+priv fn nt_policy_loopback() -> FarmPolicy {
+    let p = FarmPolicy.default()
+    p.loopback = true
+    p
+}
+
+priv fn nt_net_cfg(seed: [u8; 32]) -> NetConfig {
+    NetConfig { seed: seed, bind_port: 0u16, policy: nt_policy_loopback(), accept_inbound: true,
+        allowed_peers: Vec.new<[u8; 32]>(), allow_unknown_inbound: true }
+}
+
+priv fn nt_wait_peer_connected_event(net: NetHandle, peer: [u8; 32], timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
+    loop {
+        let ev = net.recv_control(100u64)
+        match ev {
+            .Some(.PeerConnected { peer: ep, conn_gen: _ }) => { if ct_eq_32(ep, peer) { return true } },
+            .Some(_) => { },
+            .None => { if std.sys.Clock.now() >= deadline { return false } },
+        }
+    }
+}
+
+priv fn nt_wait_connected(net: NetHandle, peer: [u8; 32], timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
+    loop {
+        if net.is_connected(peer) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        sleep_ms(10u64)
+    }
+}
+
+priv fn nt_wait_disconnected(net: NetHandle, peer: [u8; 32], timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
+    loop {
+        if !net.is_connected(peer) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        sleep_ms(10u64)
+    }
+}
+
+priv fn nt_wait_control_msg(net: NetHandle, peer: [u8; 32], timeout_ms: u64) -> Option<ControlMsg> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
+    loop {
+        let ev = net.recv_control(100u64)
+        match ev {
+            .Some(.ControlFrame { peer: fp, conn_gen: _, frame }) => {
+                if ct_eq_32(fp, peer) {
+                    match wire_decode_control(frame) {
+                        .Ok(m) => return .Some(m),
+                        .Err(_) => return .None,
+                    }
+                }
+            },
+            .Some(_) => { },
+            .None => { if std.sys.Clock.now() >= deadline { return .None } },
+        }
+    }
+}
+
+priv fn nt_make_file_bytes(size: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(size)
+    let blk = std.bytes.Bytes.with_capacity(65536u64)
+    blk.resize(65536u64, 0u8)
+    let idx = 0u64
+    while out.len() < size {
+        blk.put_u64_le(0u64, seed * 1_000_000u64 + idx)
+        let rem = size - out.len()
+        if rem < 65536u64 { out.push_bytes(blk.view_of()[0u64..rem]) } else { out.push_bytes(blk.view_of()) }
+        idx = idx + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct nt_PushOut { digest: [u8; 32], len: u64, ok: bool, done: bool }
+
+priv struct nt_PushArg {
+    net: NetHandle, cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Shared<std.sync.Mutex<nt_PushOut>>,
+}
+
+priv fn nt_push_entry(move a: nt_PushArg) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let nt_PushArg { net, cas, stop, out } = move a
+    let pair = net.accept_stream(.BlobPush, 10000u64)
+    match pair {
+        .Some(p) => {
+            let sid = p.0
+            let peer = p.1
+            let res = swarm_recv_push_once(net, sid, peer, cas, "nt-push-owner".clone(), stop)
+            match res {
+                .Ok(pr) => {
+                    let _ = std.sync.Shared.with_mutex(out, { mut o => o.ok = true; o.digest = pr.0; o.len = pr.1; o.done = true; true })
+                },
+                .Err(_) => { let _ = std.sync.Shared.with_mutex(out, { mut o => o.ok = false; o.done = true; true }) },
+            }
+        },
+        .None => { let _ = std.sync.Shared.with_mutex(out, { mut o => o.ok = false; o.done = true; true }) },
+    }
+    NetHandle.close(move net)
+    std.sync.Shared.release_mutex(move cas)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move out)
+}
+
+priv fn nt_start_net(seed: [u8; 32]) -> FarmNet
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.os.Libc, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys }
+    fails { FarmError } {
+    try { (FarmNet.start(nt_net_cfg(seed))?)? } catch { e => fail e }
+}
+
+priv fn nt_stop_and_join(stop: view std.sync.Shared<std.sync.Atomic<bool>>, move t: std.sys.Thread<()>) needs { std.sys.Threads } {
+    std.sync.Shared.with(stop, { a => std.sync.Atomic.store(a, true, std.sync.Ordering.Release) })
+    let _ = std.sys.Thread.join(move t)
+}
+
+priv fn nt_spawn_push(move arg: nt_PushArg) -> Result<std.sys.Thread<()>, FarmError> needs { std.sys.Threads, std.sys.Fs, std.sys.Clock } {
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("nt-push-recv".clone()) }, { move b => nt_push_entry(move b) }) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: b, .. } = move e
+            let nt_PushArg { net: pn, cas: pc, stop: ps, out: po } = move b
+            NetHandle.close(move pn)
+            std.sync.Shared.release_mutex(move pc)
+            std.sync.Shared.release_atomic(move ps)
+            std.sync.Shared.release_mutex(move po)
+            .Err(farm_err(.Unavailable, "push receiver spawn failed"))
+        },
+    }
+}
+
+test "net_loopback_control_and_swarm_p2p" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, tls.Unaudited } {
+        let td = std.r#test.TempDir.with_prefix("nt-net-")?
+        let base = td.path().clone()
+        defer std.test.TempDir.close_quiet(move td)
+        let seedA = nt_seed(31u8)
+        let seedB = nt_seed(32u8)
+        let netA = nt_start_net(seedA)?
+        defer FarmNet.stop(move netA)
+        let netB = nt_start_net(seedB)?
+        defer FarmNet.stop(move netB)
+        let hA = FarmNet.handle(netA)
+        defer NetHandle.close(move hA)
+        let hB = FarmNet.handle(netB)
+        defer NetHandle.close(move hB)
+        let idA = hA.peer_id()
+        let idB = hB.peer_id()
+        assert idA == ed25519_pubkey(seedA)
+        assert idB == ed25519_pubkey(seedB)
+        let addrA = FarmNet.local_addr(netA)
+        let addrB = FarmNet.local_addr(netB)
+        assert addrA.routes.len() >= 1u64
+        assert addrB.routes.len() >= 1u64
+        match addrA.routes[0u64] {
+            .Ipv4 { octets, port } => { assert octets[0u64] == 127u8; assert port != 0u16 },
+            _ => assert false,
+        }
+        hA.dial(addrB.clone())
+        assert nt_wait_connected(hA, idB, 5000u64)
+        assert nt_wait_connected(hB, idA, 5000u64)
+        assert nt_wait_peer_connected_event(hA, idB, 5000u64)
+        assert nt_wait_peer_connected_event(hB, idA, 5000u64)
+        assert hA.conn_info(idB) is .Some(_)
+        assert hB.conn_info(idA) is .Some(_)
+        assert wire_encode_stream_open(.Control) == 1u8
+
+        // Control Ping/Pong on stream 0x01.
+        assert hA.send_control(idB, wire_encode_control(ControlMsg.Ping { nonce: 4242u64 }))
+        let mb_opt = nt_wait_control_msg(hB, idA, 5000u64)
+        match mb_opt {
+            .Some(mb) => { match mb { .Ping { nonce } => assert nonce == 4242u64, _ => assert false } },
+            .None => { assert false },
+        }
+        assert hB.send_control(idA, wire_encode_control(ControlMsg.Pong { nonce: 4242u64 }))
+        let ma_opt = nt_wait_control_msg(hA, idB, 5000u64)
+        match ma_opt {
+            .Some(ma) => { match ma { .Pong { nonce } => assert nonce == 4242u64, _ => assert false } },
+            .None => { assert false },
+        }
+
+        // BlobPull: B serves a real 2 MiB file via swarm_fetch_manifest.
+        let cfg_cas = CasConfig { chunk_size: CAS_DEFAULT_CHUNK_SIZE, max_bytes: .None }
+        let casB = CasStore.open(farm_path_join(base.clone(), "casB"), cfg_cas)?
+        let casA = CasStore.open(farm_path_join(base.clone(), "casA"), cfg_cas)?
+        let file_bytes = nt_make_file_bytes(2_097_152u64, 77u64)
+        let src_path = farm_path_join(base.clone(), "scene2m.bin")
+        nt_write_file(src_path.clone(), file_bytes.view_of())?
+        let src_hash = std.hash.blake3(file_bytes.view_of())
+        let rep = casB.ingest_file(src_path.clone(), .None)?
+        let manifest = rep.manifest_digest
+        assert rep.total_bytes == 2_097_152u64
+        let allowed = casB.allow_manifest(idA, manifest)?
+        assert allowed >= 1u64
+        let cas_b_sh = std.sync.Shared.new_mutex(casB)
+        defer std.sync.Shared.release_mutex(move cas_b_sh)
+        let auth_b_sh = std.sync.Shared.new_mutex(SwarmAuthState.new(idB, true))
+        defer std.sync.Shared.release_mutex(move auth_b_sh)
+        let stop_b_sh = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_b_sh)
+        let srv_handle = NetHandle.share(hB)
+        let pull_res = swarm_spawn_pull_server(srv_handle, cas_b_sh, auth_b_sh, stop_b_sh, true, idB)
+        NetHandle.close(move srv_handle)
+        let pull_thread = pull_res?
+        defer nt_stop_and_join(stop_b_sh, move pull_thread)
+        let cas_a_sh = std.sync.Shared.new_mutex(casA)
+        defer std.sync.Shared.release_mutex(move cas_a_sh)
+        let auth_a_sh = std.sync.Shared.new_mutex(SwarmAuthState.new(idB, false))
+        defer std.sync.Shared.release_mutex(move auth_a_sh)
+        let cancel_a_sh = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_a_sh)
+        let progress_sh = std.sync.Shared.new_mutex(TaskProgress { phase: .Staging, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 0u64 })
+        defer std.sync.Shared.release_mutex(move progress_sh)
+        let peers = Vec.new<PeerRouteHint>()
+        peers.push(PeerRouteHint { peer_id: idB, epoch: 1u64, cluster_id: "".clone(), routes: addrB.routes.clone() })
+        let req = SwarmFetchReq { job_id: 5u64, manifest_digest: manifest, home_id: idB, self_epoch: 1u64,
+            self_cluster: "".clone(), is_gateway: false, is_remote_only: false, pin_owner: "job-5".clone(),
+            shared_cas_dir: .None, peers: peers, grant_bytes: Vec.new<u8>(), grant_issued: 0u64, peer_idle_ms: 5000u64,
+            manifest_len: std.sync.Shared.with_mutex(cas_b_sh, { c => match c.get_manifest_bytes(manifest) { .Ok(b) => b.len(), .Err(_) => 0u64 } }) }
+        let fetch_res = swarm_fetch_manifest(hA, cas_a_sh, auth_a_sh, req, cancel_a_sh, progress_sh)?
+        let m_got = fetch_res.0
+        let stats = fetch_res.1
+        assert m_got.digest == manifest
+        assert m_got.total_bytes == 2_097_152u64
+        assert stats.total_bytes == 2_097_152u64
+        assert stats.home_bytes == 2_097_152u64
+        assert stats.peer_bytes == 0u64
+        let done_bytes = std.sync.Shared.with_mutex(progress_sh, { p => p.bytes_done })
+        assert done_bytes == 2_097_152u64
+        let out_path = farm_path_join(base.clone(), "fetched2m.bin")
+        let mat = std.sync.Shared.with_mutex(cas_a_sh, { mut c => c.materialize_manifest(manifest, out_path.clone()) })
+        match mat { .Ok(n) => assert n == 2_097_152u64, .Err(_) => assert false }
+        let got_bytes = std.sys.Fs.read(out_path)?
+        assert got_bytes.len() == 2_097_152u64
+        assert std.hash.blake3(got_bytes.view_of()) == src_hash
+
+        // BlobPush: swarm_push_bytes + swarm_recv_push_once.
+        let cas_recv = CasStore.open(farm_path_join(base.clone(), "casRecv"), cfg_cas)?
+        let cas_recv_sh = std.sync.Shared.new_mutex(cas_recv)
+        defer std.sync.Shared.release_mutex(move cas_recv_sh)
+        let stop_recv_sh = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_recv_sh)
+        let out_sh = std.sync.Shared.new_mutex(nt_PushOut { digest: [0u8; 32], len: 0u64, ok: false, done: false })
+        defer std.sync.Shared.release_mutex(move out_sh)
+        let parg = nt_PushArg { net: NetHandle.share(hB), cas: std.sync.Shared.share(cas_recv_sh),
+            stop: std.sync.Shared.share(stop_recv_sh), out: std.sync.Shared.share(out_sh) }
+        let recv_thread = nt_spawn_push(move parg)?
+        defer nt_stop_and_join(stop_recv_sh, move recv_thread)
+        let push_data = nt_make_file_bytes(1_048_576u64, 88u64)
+        let push_cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move push_cancel)
+        let push_res = swarm_push_bytes(hA, idB, push_data.view_of(), push_cancel)?
+        assert push_res == std.hash.blake3(push_data.view_of())
+        let push_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let out_done = false
+        while !out_done && std.sys.Clock.now() < push_deadline {
+            let out_done = std.sync.Shared.with_mutex(out_sh, { o => o.done })
+            if out_done { break }
+            sleep_ms(10u64)
+        }
+        let out_done_final = std.sync.Shared.with_mutex(out_sh, { o => o.done })
+        assert out_done_final
+        let out_ok = std.sync.Shared.with_mutex(out_sh, { o => o.ok })
+        let out_dig = std.sync.Shared.with_mutex(out_sh, { o => o.digest })
+        let out_len = std.sync.Shared.with_mutex(out_sh, { o => o.len })
+        assert out_ok
+        assert out_dig == push_res
+        assert out_len == push_data.len()
+        let has_chunk = std.sync.Shared.with_mutex(cas_recv_sh, { c => c.has_chunk(push_res) })
+        assert has_chunk
+        let chunk_buf = std.bytes.Bytes.new()
+        let rn = std.sync.Shared.with_mutex(cas_recv_sh, { mut c => c.read_chunk_into(push_res, mut chunk_buf) })
+        match rn { .Ok(n) => assert n == push_data.len(), .Err(_) => assert false }
+        assert std.hash.blake3(chunk_buf.view_of()) == push_res
+
+        // revoke_peer disconnects and blocks reconnection.
+        hB.revoke_peer(idA)
+        assert nt_wait_disconnected(hB, idA, 5000u64)
+        assert nt_wait_disconnected(hA, idB, 5000u64)
+        assert !hB.send_control(idA, wire_encode_control(ControlMsg.Ping { nonce: 1u64 }))
+        hA.dial(addrB.clone())
+        sleep_ms(200u64)
+        assert !hA.is_connected(idB)
+        assert !hB.is_connected(idA)
+    }
+}
+
+test "net_loopback_peer_restart_and_glare" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, tls.Unaudited } {
+        let seedA = nt_seed(41u8)
+        let seedB = nt_seed(42u8)
+        let netA = nt_start_net(seedA)?
+        defer FarmNet.stop(move netA)
+        let hA = FarmNet.handle(netA)
+        defer NetHandle.close(move hA)
+        let netB = nt_start_net(seedB)?
+        let hB = FarmNet.handle(netB)
+        let idA = hA.peer_id()
+        let idB = hB.peer_id()
+        let addrB1 = FarmNet.local_addr(netB)
+        hA.dial(addrB1.clone())
+        assert nt_wait_connected(hA, idB, 5000u64)
+        assert nt_wait_connected(hB, idA, 5000u64)
+
+        NetHandle.close(move hB)
+        FarmNet.stop(move netB)
+        assert nt_wait_disconnected(hA, idB, 5000u64)
+
+        // Restart B with the same identity seed and reconnect.
+        let netB2 = nt_start_net(seedB)?
+        defer FarmNet.stop(move netB2)
+        let hB2 = FarmNet.handle(netB2)
+        defer NetHandle.close(move hB2)
+        assert hB2.peer_id() == idB
+        let addrB2 = FarmNet.local_addr(netB2)
+        hA.dial(addrB2)
+        assert nt_wait_connected(hA, idB, 5000u64)
+        assert nt_wait_connected(hB2, idA, 5000u64)
+        assert hA.send_control(idB, wire_encode_control(ControlMsg.Ping { nonce: 7001u64 }))
+        let m1 = nt_wait_control_msg(hB2, idA, 5000u64)
+        match m1 {
+            .Some(mm1) => { match mm1 { .Ping { nonce } => assert nonce == 7001u64, _ => assert false } },
+            .None => { assert false },
+        }
+        assert hB2.send_control(idA, wire_encode_control(ControlMsg.Pong { nonce: 7001u64 }))
+        let m2 = nt_wait_control_msg(hA, idB, 5000u64)
+        match m2 {
+            .Some(mm2) => { match mm2 { .Pong { nonce } => assert nonce == 7001u64, _ => assert false } },
+            .None => { assert false },
+        }
+
+        // Simultaneous dial glare converges to one live connection per side.
+        let seedC = nt_seed(51u8)
+        let seedD = nt_seed(52u8)
+        let netC = nt_start_net(seedC)?
+        defer FarmNet.stop(move netC)
+        let netD = nt_start_net(seedD)?
+        defer FarmNet.stop(move netD)
+        let hC = FarmNet.handle(netC)
+        defer NetHandle.close(move hC)
+        let hD = FarmNet.handle(netD)
+        defer NetHandle.close(move hD)
+        let idC = hC.peer_id()
+        let idD = hD.peer_id()
+        let addrC = FarmNet.local_addr(netC)
+        let addrD = FarmNet.local_addr(netD)
+        hC.dial(addrD)
+        hD.dial(addrC)
+        assert nt_wait_connected(hC, idD, 5000u64)
+        assert nt_wait_connected(hD, idC, 5000u64)
+        sleep_ms(200u64)
+        assert hC.is_connected(idD)
+        assert hD.is_connected(idC)
+        let ciC = hC.all_conn_info()
+        let ciD = hD.all_conn_info()
+        assert ciC.len() == 1u64
+        assert ciD.len() == 1u64
+        assert ciC[0u64].0 == idD
+        assert ciD[0u64].0 == idC
+        assert hC.send_control(idD, wire_encode_control(ControlMsg.Ping { nonce: 8002u64 }))
+        let dm = nt_wait_control_msg(hD, idC, 5000u64)
+        match dm {
+            .Some(mm3) => { match mm3 { .Ping { nonce } => assert nonce == 8002u64, _ => assert false } },
+            .None => { assert false },
+        }
+    }
+}
+
+priv fn nt_complete_meta(sha: [u8; 32], out: Option<[u8; 32]>, out_bytes: u64, remote_result: Vec<u8>) -> CompleteMeta {
+    CompleteMeta { sha256: sha, output_len: 100u64, render_ms: 5u64, stage_ms: 2u64, home_bytes: 0u64,
+        peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64, p2p_fallbacks: 0u64,
+        device_used: .Cuda, width: 64u32, height: 64u32, format: "blend".clone(), warnings: Vec.new<str>(),
+        remote_result: remote_result.clone(), out_manifest: out, out_scene_bytes: out_bytes }
+}
+
+priv fn nt_run_spec(device: Device, session: str, job: str) -> RunSpec {
+    let frames = Vec.new<i32>()
+    frames.push(0i32)
+    let recipe = Recipe { product: .Sequence, device: device, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
+    RunSpec { worker: .None, calibration: .Default, session: session.clone(), job: .Some(job.clone()), recipe: recipe,
+        frames: frames, chunk_size: 16u32, extensions: ExtSpec.empty() }
+}
+
+priv fn nt_remote_spec(session: str) -> RemoteRunSpec {
+    let inputs = Vec.new<str>()
+    let args = Vec.new<(str, str)>()
+    let frames = Vec.new<i32>()
+    frames.push(0i32)
+    RemoteRunSpec { session_id: session.clone(), keep_session: false, reset: false, entry_mode: .Path,
+        entry: "main.blood".clone(), rel_cwd: "".clone(), inputs: inputs, args: args, denoise: false,
+        include_qa: true, bake_actors: true, frames: frames, width: .None, height: .None, samples: .None,
+        file_format: .None, film_transparent: .None, engine: .None, preferred_seeder: .None,
+        require_preferred_seeder: false, provider: "runpod".clone(), preset: "rtx4090".clone(),
+        volume_id: "".clone(), extensions: ExtSpec.empty() }
+}
+
+test "broker_and_status_projection" {
+    provide { std.sys.Host } {
+        let home_id = nt_seed(61u8)
+        let home_seed = nt_seed(62u8)
+        let paths = FarmPaths.new("/nonexistent/l4b/rt".clone(), "/nonexistent/l4b/st".clone(), "/nonexistent/l4b/cfg".clone())
+        let policy = FarmPolicy.default()
+        let bsg1 = Bsg1Profile { bsg1_schema_hash: Hash32 { raw: [0u8; 32] }, cycles_worker_version: 1u32,
+            ocio_hash: Hash32 { raw: [0u8; 32] }, gpu: "CPU".clone() }
+        let st = BrokerState.new(home_id, home_seed, 1u64, policy, paths, bsg1, Vec.new<Device>(), "CPU".clone(), 100_000u64)
+
+        // Unified Bake for remote run and cloud invite inspection == busy during Bake.
+        let peer_seed = nt_seed(63u8)
+        let peer_id = ed25519_pubkey(peer_seed)
+        let invite_id = nt_id16(64u8)
+        let scope = nt_hash32(nt_seed(65u8))
+        let tdig = nt_hash32(nt_seed(66u8))
+        assert broker_add_cloud_invite(mut st, "sess-1".clone(), invite_id, scope, tdig, 100u64, 200u64, 300u64)
+        let bp = BrokerPeer.new(peer_id, 1u64, 150_000u64)
+        bp.role_cloud = true
+        bp.cluster_id = "C1".clone()
+        bp.gpu_arch = "sm_90".clone()
+        bp.os_abi = "linux".clone()
+        let bdevs = Vec.new<Device>()
+        bdevs.push(.Cuda)
+        bp.devices = bdevs
+        assert broker_peer_register(mut st, bp, 150_000u64)
+        assert broker_bind_cloud_invite(mut st, invite_id, peer_id, 150u64)
+        assert broker_inspect_invite(st.clone(), invite_id, 150u64, 150_000u64) == "idle"
+
+        let permit_id = nt_id16(68u8)
+        let pinv = Vec.new<Id16>()
+        pinv.push(invite_id)
+        assert broker_issue_permit(mut st, permit_id, "sess-1".clone(), pinv, 0u64, true)
+        let spec_bake = nt_run_spec(.Cuda, "sess-1".clone(), "bake-job".clone())
+        let rres = broker_start_remote_run(mut st, nt_id16(70u8), spec_bake, nt_remote_spec("sess-1".clone()),
+            nt_seed(71u8), 4096u64, "blend".clone(), Vec.new<[u8; 32]>(), false, .Some(permit_id),
+            .Some(hex_32(peer_id)), false, 150_000u64)
+        let job_bake = match rres { .Ok(p) => { assert p.1 == peer_id; p.0 }, .Err(_) => { assert false; 0u64 } }
+        assert job_bake > 0u64
+        let claim_b = broker_claim_for_peer(mut st, peer_id, 150_001u64)
+        let bake_tid: u64 = 0u64
+        let bake_tok: u64 = 0u64
+        match claim_b.0 {
+            .Assigned { job_id: _, task_id, kind, lease_token, attempt: _, inputs: _, peer_hints: _, is_hedge } => {
+                assert !is_hedge
+                assert kind == .Bake
+                bake_tid = task_id
+                bake_tok = lease_token
+            },
+            _ => assert false,
+        }
+        match claim_b.1 { .Some(p) => assert p.unit.ordinal == 0u32, .None => assert false }
+        assert broker_inspect_invite(st.clone(), invite_id, 150u64, 150_001u64) == "busy"
+        let outs_b = Vec.new<BlobRef>()
+        outs_b.push(BlobRef { digest: nt_seed(72u8), size: 100u64 })
+        let rrb = std.bytes.of_str("result-bytes")
+        let meta_b = nt_complete_meta(nt_seed(73u8), .Some(nt_seed(74u8)), 128u64, std.bytes.of_str("result-bytes"))
+        let comp_b = broker_complete_task(mut st, peer_id, bake_tid, bake_tok, outs_b, meta_b, 150_002u64)
+        assert comp_b.0 == .Accepted
+        let saw_job_done = false
+        for i in 0..comp_b.1.len() { if comp_b.1[i] is .JobDone { saw_job_done = true } }
+        assert saw_job_done
+        assert broker_inspect_invite(st.clone(), invite_id, 150u64, 150_003u64) == "idle"
+        assert st.runs[0u64].stage == "complete"
+        match broker_find_pinned_scene(st.clone(), nt_seed(74u8)) {
+            .Some(pair) => { assert pair.0 == peer_id; assert pair.1 == 128u64 },
+            .None => assert false,
+        }
+        let ev0 = broker_pop_run_event(mut st, nt_id16(70u8))
+        match ev0 {
+            .Some(.RemoteDone { result: _, out_manifest, out_scene_bytes, seeder }) => {
+                match out_manifest { .Some(m) => assert m == nt_seed(74u8), .None => assert false }
+                assert out_scene_bytes == 128u64
+                assert seeder == peer_id
+            },
+            _ => assert false,
+        }
+        let _ = rrb
+
+        // RenderFrame run on home.
+        let spec_render = nt_run_spec(.Cpu, "sess-2".clone(), "render-job".clone())
+        let rres2 = broker_start_render(mut st, nt_id16(75u8), spec_render, nt_seed(76u8), 2048u64,
+            "png".clone(), Vec.new<u8>(), Vec.new<[u8; 32]>(), false, false, .None, false, .None, 150_010u64)
+        let job_render = match rres2 { .Ok(j) => j, .Err(_) => { assert false; 0u64 } }
+        assert job_render > 0u64
+        let claim_h = broker_claim_for_home(mut st, nt_id16(75u8), 150_011u64)
+        let rend_tid: u64 = 0u64
+        let rend_tok: u64 = 0u64
+        match claim_h.0 {
+            .Assigned { job_id: _, task_id, kind, lease_token, attempt: _, inputs: _, peer_hints: _, is_hedge } => {
+                assert !is_hedge
+                match kind { .RenderFrame { frame } => assert frame == 0i32, _ => assert false }
+                rend_tid = task_id
+                rend_tok = lease_token
+            },
+            _ => assert false,
+        }
+        let outs_r = Vec.new<BlobRef>()
+        outs_r.push(BlobRef { digest: nt_seed(77u8), size: 50u64 })
+        let meta_r = nt_complete_meta(nt_seed(78u8), .None, 0u64, Vec.new<u8>())
+        let comp_r = broker_complete_task(mut st, home_id, rend_tid, rend_tok, outs_r, meta_r, 150_012u64)
+        assert comp_r.0 == .Accepted
+        assert st.runs[1u64].stage == "publishing"
+        let ev1 = broker_pop_run_event(mut st, nt_id16(75u8))
+        match ev1 {
+            .Some(.FrameReady { ordinal, frame, sha256, len, format, peer }) => {
+                assert ordinal == 0u32
+                assert frame == 0i32
+                assert sha256 == nt_seed(78u8)
+                assert len == 100u64
+                assert format == "blend"
+                assert peer == home_id
+            },
+            _ => assert false,
+        }
+        assert broker_mark_published(mut st, nt_id16(75u8), 0u32)
+        assert st.runs[1u64].stage == "complete"
+
+        // Status projection contains 24 p06 keys, nested relay_limits and no secret keys.
+        let ci = ConnInfo.empty()
+        ci.path = .Relay
+        ci.rtt_ms = 5u64
+        ci.rtt_us = 5000u64
+        ci.path_detail = "relay".clone()
+        ci.srflx = "127.0.0.1:4000".clone()
+        ci.ice_gen = 2u64
+        ci.relay_limits = .Some(RelayLimits { max_relay_data_bytes: 1000u64, max_tx_buf_bytes: 2000u64,
+            rate_per_sec: 300u64, rate_burst: 400u64 })
+        assert broker_peer_set_conn_info(mut st, peer_id, ci)
+        let json = status_encode_home(st.clone(), 1234u32, 1_700_000_000_000u64, 150_100u64)
+        let keys = Vec.new<str>()
+        keys.push("path".clone())
+        keys.push("rtt_ms".clone())
+        keys.push("rtt_us".clone())
+        keys.push("path_detail".clone())
+        keys.push("srflx".clone())
+        keys.push("ice_gen".clone())
+        keys.push("ice_restarts".clone())
+        keys.push("direct_upgrades".clone())
+        keys.push("relay_failovers".clone())
+        keys.push("bytes_tx_direct".clone())
+        keys.push("bytes_tx_relay".clone())
+        keys.push("bytes_rx_direct".clone())
+        keys.push("bytes_rx_relay".clone())
+        keys.push("relay_limits".clone())
+        keys.push("relay_paused".clone())
+        keys.push("relay_bp_pauses".clone())
+        keys.push("relay_bp_resumes".clone())
+        keys.push("relay_bp_drops".clone())
+        keys.push("relay_cwnd_bytes".clone())
+        keys.push("relay_max_cwnd_bytes".clone())
+        keys.push("relay_rate_limited".clone())
+        keys.push("relay_fast_rtx".clone())
+        keys.push("dup_frames_dropped".clone())
+        keys.push("tx_full_count".clone())
+        assert keys.len() == 24u64
+        for i in 0..keys.len() {
+            let pat = "\"${keys[i]}\":"
+            assert std.text.contains(json.clone(), pat)
+        }
+        assert std.text.contains(json.clone(), "\"relay_limits\":{\"max_relay_data_bytes\":1000,\"max_tx_buf_bytes\":2000,\"rate_per_sec\":300,\"rate_burst\":400}".clone())
+        assert std.text.contains(json.clone(), "\"path\":\"relay\"".clone())
+        let secrets = Vec.new<str>()
+        secrets.push("key".clone())
+        secrets.push("secret".clone())
+        secrets.push("token".clone())
+        secrets.push("ticket".clone())
+        secrets.push("socket".clone())
+        secrets.push("private".clone())
+        for i in 0..secrets.len() {
+            let bad = "\"${secrets[i]}\":"
+            assert !std.text.contains(json.clone(), bad)
+        }
+    }
+}
+
+test "daemon_argv_single_binary" {
+    provide { std.sys.Host } {
+        let args = Vec.new<str>()
+        args.push("--farm-home".clone())
+        let argv = farm_daemon_argv_for("/nonexistent/dir/ba".clone(), args)
+        assert argv.len() == 4u64
+        assert argv[0u64] == "/nonexistent/dir/ba"
+        assert argv[1u64] == "daemon"
+        assert argv[2u64] == "serve"
+        assert argv[3u64] == "--farm-home"
+        let da1 = "__da"
+        let da2 = "emon"
+        let legacy_marker = "${da1}${da2}"
+        for i in 0..argv.len() { assert !std.text.contains(argv[i].clone(), legacy_marker.clone()) }
+
+        let td = std.r#test.TempDir.with_prefix("nt-argv-")?
+        let base = td.path().clone()
+        defer std.test.TempDir.close_quiet(move td)
+        let args2 = Vec.new<str>()
+        args2.push("--farm-worker".clone())
+        args2.push("--ephemeral".clone())
+        let fake_ba = farm_path_join(base.clone(), "ba".clone())
+        let argv2 = farm_daemon_argv_for(fake_ba.clone(), args2)
+        assert argv2.len() == 5u64
+        assert argv2[0u64] == fake_ba
+        assert argv2[1u64] == "daemon"
+        assert argv2[2u64] == "serve"
+        assert argv2[3u64] == "--farm-worker"
+        assert argv2[4u64] == "--ephemeral"
+        for i in 0..argv2.len() { assert !std.text.contains(argv2[i].clone(), legacy_marker.clone()) }
+    }
+}
+
+test "net_loopback_control_large_frame_segmented" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, tls.Unaudited } {
+        let seedA = nt_seed(51u8)
+        let seedB = nt_seed(52u8)
+        let netA = nt_start_net(seedA)?
+        defer FarmNet.stop(move netA)
+        let netB = nt_start_net(seedB)?
+        defer FarmNet.stop(move netB)
+        let hA = FarmNet.handle(netA)
+        defer NetHandle.close(move hA)
+        let hB = FarmNet.handle(netB)
+        defer NetHandle.close(move hB)
+        let idA = hA.peer_id()
+        let idB = hB.peer_id()
+        let addrB = FarmNet.local_addr(netB)
+        hA.dial(addrB.clone())
+        assert nt_wait_connected(hA, idB, 5000u64)
+        assert nt_wait_connected(hB, idA, 5000u64)
+        assert nt_wait_peer_connected_event(hA, idB, 5000u64)
+        assert nt_wait_peer_connected_event(hB, idA, 5000u64)
+        let digests = Vec.new<[u8; 32]>()
+        let i: u64 = 0u64
+        while i < 4096u64 {
+            let d: [u8; 32] = [0u8; 32]
+            d[0] = i.to_u8()
+            d[1] = (i >> 8u64).to_u8()
+            d[2] = 0xA5u8
+            d[3] = 0x5Au8
+            digests.push(d)
+            i += 1u64
+        }
+        let frame = wire_encode_control(ControlMsg.CacheReport { eviction_gen: 7u64, used_bytes: 123u64, budget_bytes: 456u64, digests: digests })
+        assert frame.len() > 131072u64
+        assert frame.len() > p2p_endpoint.ME_MAX_FRAME_BYTES * 2u64
+        assert hA.send_control(idB, frame)
+        let mb_opt = nt_wait_control_msg(hB, idA, 10000u64)
+        match mb_opt {
+            .Some(mb) => { match mb {
+                .CacheReport { eviction_gen, used_bytes, budget_bytes, digests: got } => {
+                    assert eviction_gen == 7u64
+                    assert used_bytes == 123u64
+                    assert budget_bytes == 456u64
+                    assert got.len() == 4096u64
+                    let j: u64 = 0u64
+                    while j < 4096u64 {
+                        let e = got[j]
+                        assert e[0] == j.to_u8()
+                        assert e[1] == (j >> 8u64).to_u8()
+                        assert e[2] == 0xA5u8
+                        assert e[3] == 0x5Au8
+                        let k: u64 = 4u64
+                        while k < 32u64 { assert e[k] == 0u8; k += 1u64 }
+                        j += 1u64
+                    }
+                },
+                _ => assert false,
+            } },
+            .None => { assert false },
+        }
+    }
+}
+
+test "ack_run_rpc_cancel_grant_and_permit_guards" {
+    provide { std.sys.Host } {
+        // 1. Outbox.remove_by_ack_run rejects mismatched run_id and home_gen with reused (task_id, lease_token).
+        let td = std.r#test.TempDir.with_prefix("nt-d6-ob-")?
+        let dir = farm_path_join(td.path().clone(), "outbox")
+        defer std.test.TempDir.close_quiet(move td)
+        let ob = Outbox.open(dir.clone())?
+        let r_old = nt_id16(11u8); let r_new = nt_id16(12u8)
+        let data = [1u8, 2u8, 3u8, 4u8]
+        let ent = OutboxEntry { job_id: 1u64, task_id: 1u64, lease_token: 1u64, run_id: r_new,
+            ordinal: 0u32, frame: 1i32, sha256: sha256_bytes(data), len: 4u64, meta_bytes: 0u64, created_ms: 1u64 }
+        let cm = CompleteMeta { sha256: sha256_bytes(data), output_len: 4u64, render_ms: 1u64, stage_ms: 1u64,
+            home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64, p2p_fallbacks: 0u64,
+            device_used: .Cpu, width: 1u32, height: 1u32, format: "png".clone(), warnings: Vec.new<str>(),
+            remote_result: Vec.new<u8>(), out_manifest: .None, out_scene_bytes: 0u64, run_id: r_new, home_gen: 2u64 }
+        let cm_raw = complete_meta_encode(cm)
+        assert Outbox.push_with_meta(mut ob, ent, data, cm_raw.view_of()) is .Ok(_)
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_old, 1u64) { .Ok(n) => n == 0u64, .Err(_) => false }
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_new, 1u64) { .Ok(n) => n == 0u64, .Err(_) => false }
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_old, 2u64) { .Ok(n) => n == 0u64, .Err(_) => false }
+        assert ob.count() == 1u64
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_new, 2u64) { .Ok(n) => n == 1u64, .Err(_) => false }
+        assert ob.count() == 0u64
+
+        // 2. WorkerCloudRpc.cancel prevents orphaned replies from late complete() and fail_one().
+        let rpc = WorkerCloudRpc.new()
+        let id1 = rpc.submit(1u8, [9u8])
+        let id2 = rpc.submit(1u8, [8u8])
+        let taken = rpc.take_pending()
+        assert taken.len() == 2u64
+        rpc.cancel(id1)
+        rpc.cancel(id2)
+        rpc.complete(id1, [42u8])
+        rpc.fail_one(id2, "disconnected")
+        assert rpc.poll_reply(id1) is .None
+        assert rpc.poll_reply(id2) is .None
+        let id3 = rpc.submit(1u8, [7u8])
+        rpc.cancel(id3)
+        assert rpc.take_pending().len() == 0u64
+
+        // 3. broker_ordered_routes excludes unauthorized peer_hints; seed-only grant zeroes manifest;
+        //    terminal stages refuse grant build; broker_issue_permit_live rejects offline/gone invites;
+        //    remote_run heartbeat stage maps to worker state and clears on disconnect.
+        let home_seed = nt_seed(81u8); let home_id = ed25519_pubkey(home_seed)
+        let paths = FarmPaths.new("/nonexistent/d6/rt".clone(), "/nonexistent/d6/st".clone(), "/nonexistent/d6/cfg".clone())
+        let bsg1 = Bsg1Profile { bsg1_schema_hash: Hash32 { raw: [0u8; 32] }, cycles_worker_version: 1u32,
+            ocio_hash: Hash32 { raw: [0u8; 32] }, gpu: "CPU".clone() }
+        let st = BrokerState.new(home_id, home_seed, 1u64, FarmPolicy.default(), paths, bsg1, Vec.new<Device>(), "CPU".clone(), 100_000u64)
+        let p_tgt = ed25519_pubkey(nt_seed(82u8)); let p_seed = ed25519_pubkey(nt_seed(83u8)); let p_evil = ed25519_pubkey(nt_seed(84u8))
+        for pid in [p_tgt, p_seed, p_evil] {
+            let bp = BrokerPeer.new(pid, 1u64, 150_000u64)
+            bp.role_cloud = true; bp.cluster_id = "C1".clone(); bp.devices.push(.Cpu)
+            assert broker_peer_register(mut st, bp, 150_000u64)
+        }
+        let inv = nt_id16(85u8)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv, nt_hash32(nt_seed(86u8)), nt_hash32(nt_seed(87u8)), 100u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv, p_tgt, 150u64)
+        let pinv = Vec.new<Id16>(); pinv.push(inv)
+        let perm = nt_id16(88u8)
+        assert broker_issue_permit_live(mut st, perm, "s1".clone(), pinv.clone(), 0u64, true, 150u64, 150_000u64)
+        let real_man = nt_seed(89u8); let shared_chunk = nt_seed(90u8)
+        let rres = broker_start_remote_run(mut st, nt_id16(91u8), nt_run_spec(.Cpu, "s1".clone(), "rr".clone()),
+            nt_remote_spec("s1".clone()), real_man, 4096u64, "png".clone(), Vec.new<[u8; 32]>(), true, .Some(perm),
+            .Some(hex_32(p_tgt)), false, 150_000u64)
+        let jid = match rres { .Ok(t) => t.0, .Err(_) => { assert false; 0u64 } }
+        let .Some(ri) = bk_run_by_job(st, jid) else { assert false; return }
+        st.runs[ri].swarm_producer = .Some(p_seed)
+        st.runs[ri].seed_chunks.push(shared_chunk)
+        let hints = Vec.new<[u8; 32]>(); hints.push(p_evil); hints.push(p_seed)
+        let rts = broker_ordered_routes(st, st.runs[ri].clone(), hints.clone())
+        for rh in rts.view_of() { assert !ct_eq_32(rh.peer_id, p_evil) }
+        let fh = broker_filter_peer_hints(hints, rts.view_of())
+        assert fh.len() == 1u64 && ct_eq_32(fh[0], p_seed)
+        let .Some(gr) = broker_build_grant_for_run(mut st, jid) else { assert false; return }
+        assert ct_eq_32(gr.1, ZERO_HASH32.raw)
+        let .Ok(gb) = swarm_grant_verify(gr.2.view_of(), home_id) else { assert false; return }
+        assert ct_eq_32(gb.manifest, ZERO_HASH32.raw) && gb.seed_chunks.len() == 1u64
+        let (co, _pl) = broker_claim_for_peer(mut st, p_tgt, 150_010u64)
+        let (tid, ltok) = match co { .Assigned { task_id, lease_token, .. } => (task_id, lease_token), _ => { assert false; (0u64, 0u64) } }
+        let (hbo, chg) = broker_heartbeat_with_stage(mut st, p_tgt, tid, ltok,
+            TaskProgress { phase: .Executing, bytes_done: 0u64, bytes_total: 0u64, units_done: 3u64, units_total: 0u64 }, 150_020u64)
+        assert hbo == .Ok && chg
+        let .Some(tpi) = bk_peer_index(st, p_tgt) else { assert false; return }
+        assert broker_peer_state(st.peers[tpi].clone(), st.sched.inspect_worker(p_tgt), 150_020u64) == "executing"
+        for sg in ["publishing", "complete", "failed", "cancelled"] {
+            st.runs[ri].stage = sg.clone()
+            assert broker_build_grant_for_run(mut st, jid) is .None
+        }
+        assert broker_peer_disconnect(mut st, p_tgt, 160_000u64)
+        let _ = broker_tick(mut st, 250_000u64, 250u64)
+        assert broker_inspect_invite(st.clone(), inv, 250u64, 250_000u64) == "gone"
+        assert !broker_issue_permit_live(mut st, nt_id16(92u8), "s1".clone(), pinv.clone(), 0u64, true, 250u64, 250_000u64)
+        assert !broker_issue_permit(mut st, nt_id16(93u8), "s1".clone(), pinv, 0u64, true)
+
+        // 4. Draining invite alongside a valid idle invite is dropped (not poisoning the permit);
+        //    cross-session invite is still rejected; idle draining invite inspects as "gone".
+        assert broker_peer_rx_touch(mut st, p_seed, 251_000u64)
+        assert broker_peer_rx_touch(mut st, p_evil, 251_000u64)
+        let inv_d = nt_id16(94u8); let inv_ok = nt_id16(95u8); let inv_other = nt_id16(96u8)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv_d, nt_hash32(nt_seed(94u8)), nt_hash32(nt_seed(95u8)), 250u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv_d, p_seed, 250u64)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv_ok, nt_hash32(nt_seed(96u8)), nt_hash32(nt_seed(97u8)), 251u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv_ok, p_evil, 251u64)
+        assert broker_add_cloud_invite(mut st, "s2".clone(), inv_other, nt_hash32(nt_seed(98u8)), nt_hash32(nt_seed(99u8)), 251u64, 500u64, 500u64)
+        let .Some(dgi) = bka_find_grant(st, inv_d) else { assert false; return }
+        st.grants[dgi].draining = true
+        assert broker_inspect_invite(st.clone(), inv_d, 251u64, 251_000u64) == "gone"
+        let mix = Vec.new<Id16>(); mix.push(inv_d); mix.push(inv_ok)
+        let pmix = nt_id16(97u8)
+        assert broker_issue_permit_live(mut st, pmix, "s1".clone(), mix, 0u64, true, 251u64, 251_000u64)
+        assert st.last_unix_s == 251u64
+        let .Some(vp) = broker_validate_permit(st.clone(), "s1".clone(), pmix, 251u64) else { assert false; return }
+        assert vp.invite_ids.len() == 1u64 && id16_eq(vp.invite_ids[0], inv_ok)
+        let bad_mix = Vec.new<Id16>(); bad_mix.push(inv_ok); bad_mix.push(inv_other)
+        assert !broker_issue_permit_live(mut st, nt_id16(98u8), "s1".clone(), bad_mix, 0u64, true, 251u64, 251_000u64)
+        // 5. fail_inflight also drains pending requests so callers never hang across disconnect.
+        let id4 = rpc.submit(1u8, [6u8])
+        rpc.fail_inflight("disconnected from Home")
+        assert rpc.poll_reply(id4) is .Some(_)
+        assert rpc.take_pending().len() == 0u64
+        // 6. Disconnected yielded worker with 0 leases inspects as "reconnecting" (not "busy")
+        //    and does not poison a mixed permit; broker_expire_cloud_grants returns bound peers of revoked grants.
+        let p_yld = ed25519_pubkey(nt_seed(101u8))
+        let bpy = BrokerPeer.new(p_yld, 1u64, 251_000u64)
+        bpy.role_cloud = true; bpy.cluster_id = "C1".clone(); bpy.devices.push(.Cpu)
+        assert broker_peer_register(mut st, bpy, 251_000u64)
+        let inv_y = nt_id16(101u8)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv_y, nt_hash32(nt_seed(102u8)), nt_hash32(nt_seed(103u8)), 251u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv_y, p_yld, 251u64)
+        assert broker_peer_set_status(mut st, p_yld, true, 0u64, "running".clone(), Vec.new<Route>())
+        assert broker_peer_disconnect(mut st, p_yld, 251_100u64)
+        assert broker_inspect_invite(st.clone(), inv_y, 251u64, 251_200u64) == "reconnecting"
+        let ymix = Vec.new<Id16>(); ymix.push(inv_y); ymix.push(inv_ok)
+        let pymix = nt_id16(102u8)
+        assert broker_issue_permit_live(mut st, pymix, "s1".clone(), ymix, 0u64, true, 251u64, 251_200u64)
+        let .Some(vpy) = broker_validate_permit(st.clone(), "s1".clone(), pymix, 251u64) else { assert false; return }
+        assert vpy.invite_ids.len() == 1u64 && id16_eq(vpy.invite_ids[0], inv_ok)
+        assert broker_set_invite_health(mut st, inv_ok, "terminated".clone())
+        let exp_rev = broker_expire_cloud_grants(mut st, 252u64)
+        assert exp_rev.contains(p_evil)
+        // 7. cf_attach_eta_warning appends to existing warnings array and creates one when absent.
+        let w1 = cf_attach_eta_warning("{\"ok\":true,\"warnings\":[\"a\"]}".clone(), "eta".clone())
+        let w1v = cfr_parse_json_val(w1)
+        assert match w1v.get_view("warnings") { .Some(a) => (a.at_view(1u64) is .Some(x) && (x.as_str() ?? "") == "eta"), .None => false }
+        let w2 = cf_attach_eta_warning("{\"ok\":true}".clone(), "eta".clone())
+        let w2v = cfr_parse_json_val(w2)
+        assert match w2v.get_view("warnings") { .Some(a) => (a.at_view(0u64) is .Some(x) && (x.as_str() ?? "") == "eta"), .None => false }
+        // 8. Lease-bound O(1) duplicate upload refcount, cancel prune, completion pin transfer, and reconnect isolation.
+        let cas_dir = farm_path_join(td.path().clone(), "cas-up")
+        let cas0 = match CasStore.open(cas_dir, CasConfig { chunk_size: CAS_DEFAULT_CHUNK_SIZE, max_bytes: .None }) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let cas_sh = std.sync.Shared.new_mutex(cas0)
+        let st_sh = std.sync.Shared.new_mutex(st.clone())
+        let up_peer = p_seed; let up_own = hm_upload_owner(up_peer)
+        let up_bytes = [5u8, 6u8, 7u8, 8u8]; let up_dig = std.hash.blake3(up_bytes)
+        let up_rid = nt_id16(109u8)
+        let (up_tid, up_lt, up_bgen) = std.sync.Shared.with_mutex(st_sh, { mut s =>
+            if bk_peer_index(s, up_peer) is .Some(pi) {
+                s.peers[pi].conn_gen = 1u64; s.peers[pi].connected = true; s.peers[pi].hello_ok = true; s.peers[pi].role_cloud = false
+            }
+            let auth_p = Vec.new<[u8; 32]>(); auth_p.push(up_peer)
+            let rsp = nt_run_spec(.Cpu, "s1".clone(), "up-job".clone())
+            let _ = broker_start_render(mut s, up_rid, rsp, nt_seed(110u8), 1024u64, "png".clone(), Vec.new<u8>(),
+                auth_p, true, false, .None, false, .None, 252_000u64)
+            let (uco, _upl) = broker_claim_for_peer(mut s, up_peer, 252_010u64)
+            match uco { .Assigned { task_id, lease_token, .. } => (task_id, lease_token, s.boot_gen), _ => (0u64, 0u64, s.boot_gen) }
+        })
+        assert up_tid > 0u64 && up_lt > 0u64
+        // Duplicate upload: failed ack on one keeps the other pinned.
+        assert match hm_upload_commit(st_sh, cas_sh, up_peer, 1u64, up_dig, up_bytes, up_own.clone()) { .Ok(v) => v == up_lt, .Err(_) => false }
+        assert match hm_upload_commit(st_sh, cas_sh, up_peer, 1u64, up_dig, up_bytes, up_own.clone()) { .Ok(v) => v == up_lt, .Err(_) => false }
+        assert !hm_upload_ack_keep(st_sh, cas_sh, up_peer, 1u64, up_lt, up_dig, up_own.clone(), false)
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 1u64
+        assert hm_upload_ack_keep(st_sh, cas_sh, up_peer, 1u64, up_lt, up_dig, up_own.clone(), true)
+        // Transfer to comp:1 survives reconnect clearing upload:<peer>.
+        hm_upload_pin_transfer_one(st_sh, cas_sh, up_peer, 1u64, up_tid, up_lt, up_rid, up_bgen, up_dig, "comp:1".clone())
+        let _ = std.sync.Shared.with_mutex(st_sh, { mut s => { hm_upload_pin_clear(mut s, cas_sh, up_peer); true } })
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 1u64
+        let _ = std.sync.Shared.with_mutex(cas_sh, { mut c => c.unpin_owner("comp:1".clone()) })
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 0u64
+        // Cancel after PutAck prunes the acknowledged upload pin while peer stays connected;
+        // subsequent leaseless upload returns Ok(0) without pinning CAS.
+        assert match hm_upload_commit(st_sh, cas_sh, up_peer, 1u64, up_dig, up_bytes, up_own.clone()) { .Ok(v) => v == up_lt, .Err(_) => false }
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 1u64
+        let _ = std.sync.Shared.with_mutex(st_sh, { mut s =>
+            let _ = broker_cancel_run(mut s, up_rid, 252_020u64)
+            hm_upload_pin_prune_peer(mut s, cas_sh, up_peer); true })
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 0u64
+        assert match hm_upload_commit(st_sh, cas_sh, up_peer, 1u64, up_dig, up_bytes, up_own.clone()) { .Ok(v) => v == 0u64, .Err(_) => false }
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 0u64
+        std.sync.Shared.release_mutex(move st_sh); std.sync.Shared.release_mutex(move cas_sh)
+        // 9. nd_answered_stale only expires answered, unconnected initiator dials after 5s.
+        let dp = nd_peer_new(); dp.state = 2u8; dp.is_initiator = true; dp.answered = true; dp.answered_at_ns = 1_000u64
+        assert !nd_answered_stale(dp, 4_999_999_999u64)
+        assert nd_answered_stale(dp, 5_000_001_000u64)
+        dp.answered = false; assert !nd_answered_stale(dp, 9_000_000_000u64)
+        dp.answered = true; dp.state = 3u8; assert !nd_answered_stale(dp, 9_000_000_000u64)
+        // 10. hm_cloud_peer_expired blocks expired/draining cloud peers immediately (before the 200ms tick).
+        assert !hm_cloud_peer_expired(st, p_yld, 499u64)
+        assert hm_cloud_peer_expired(st, p_yld, 500u64)
+        assert hm_cloud_peer_expired(st, p_seed, 252u64)
+        // 11. HelloAckMeta preserves cas_max_bytes (.Some and .None).
+        let ham1 = HelloAckMeta { routes: Vec.new<Route>(), bsg1: bsg1.clone(), lease_window_ms: 15000u64, heartbeat_ms: 3000u64, expires_at_s: 0u64, grant_ids: Vec.new<Id16>(), home_gen: 7u64, cas_max_bytes: .Some(1073741824u64) }
+        let .Ok(ham1d) = hello_ack_meta_decode(hello_ack_meta_encode(ham1).view_of()) else { assert false; return }
+        assert ham1d.cas_max_bytes == .Some(1073741824u64)
+        let ham2 = HelloAckMeta { routes: Vec.new<Route>(), bsg1: bsg1, lease_window_ms: 15000u64, heartbeat_ms: 3000u64, expires_at_s: 0u64, grant_ids: Vec.new<Id16>(), home_gen: 7u64, cas_max_bytes: .None }
+        let .Ok(ham2d) = hello_ack_meta_decode(hello_ack_meta_encode(ham2).view_of()) else { assert false; return }
+        assert ham2d.cas_max_bytes is .None
+    }
+}
+priv struct nt_LedgerArg {
+    state_dir: str,
+    key: [u8; 32],
+    pid: str,
+    done: std.sync.Shared<std.sync.Atomic<bool>>,
+    failed: std.sync.Shared<std.sync.Atomic<bool>>,
+    iters: u64,
+}
+priv fn nt_ledger_writer(move a: nt_LedgerArg) needs { FarmOs, std.sys.Fs } {
+    let nt_LedgerArg { state_dir, key, pid, done, failed, iters } = move a
+    for i in 1u64..iters + 1u64 {
+        let spent = i * 1000u64
+        let cc = nt_cloud_cfg(pid.clone())
+        match CloudState.from_parts(move cc, spent, spent, i, Vec.new<PodRecord>(), 1u64) {
+            .Ok(st) => match ledger_save(state_dir.clone(), "lab".clone(), st, key, 100u64 + i) {
+                .Ok(_) => (),
+                .Err(_) => { std.sync.Shared.with(failed, { f => std.sync.Atomic.store(f, true, std.sync.Ordering.Release) }); break },
+            },
+            .Err(_) => { std.sync.Shared.with(failed, { f => std.sync.Atomic.store(f, true, std.sync.Ordering.Release) }); break },
+        }
+    }
+    std.sync.Shared.with(done, { d => std.sync.Atomic.store(d, true, std.sync.Ordering.Release) })
+    std.sync.Shared.release_atomic(move done)
+    std.sync.Shared.release_atomic(move failed)
+}
+
+test "cloud_ledger_concurrent_save_and_load" {
+    provide { std.sys.Host, std.sys.Threads.Live, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("nt-ledger-race-")?
+        let state_dir = farm_path_join(td.path().clone(), "state")
+        defer std.test.TempDir.close_quiet(move td)
+        let key = ledger_key_for(state_dir.clone())
+        let pid = ledger_provider_id_for("lab".clone())
+        let cfg = provider_builtin_config("runpod".clone())?
+        let done = std.sync.Shared.new_atomic<bool>(false)
+        let failed = std.sync.Shared.new_atomic<bool>(false)
+        let iters = 150u64
+        let arg = nt_LedgerArg {
+            state_dir: state_dir.clone(), key, pid,
+            done: std.sync.Shared.share(done), failed: std.sync.Shared.share(failed), iters,
+        }
+        let th_res = std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("nt-ledger-wr".clone()) },
+            { move b => nt_ledger_writer(move b) })
+        let max_seen = 0u64; let reads = 0u64; let read_err = false
+        match move th_res {
+            .Ok(th) => {
+                while !std.sync.Shared.with(done, { d => std.sync.Atomic.load(d, std.sync.Ordering.Acquire) }) {
+                    match ledger_load(state_dir.clone(), "lab".clone(), cfg.clone(), key) {
+                        .Ok(st) => {
+                            let s = st.summary().spent_ceiling_micro
+                            if s < max_seen { read_err = true; break }
+                            max_seen = s; reads = reads + 1u64
+                        },
+                        .Err(_) => { read_err = true; break },
+                    }
+                    match ledger_load_summary_readonly(state_dir.clone(), "lab".clone(), key) {
+                        .Ok(.Some(sm)) => {
+                            if sm.spent_ceiling_micro < max_seen { read_err = true; break }
+                            max_seen = sm.spent_ceiling_micro
+                        },
+                        .Ok(.None) => if max_seen > 0u64 { read_err = true; break },
+                        .Err(_) => { read_err = true; break },
+                    }
+                }
+                let _ = std.sys.Thread.join(move th)
+            },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: b, .. } = move e
+                let nt_LedgerArg { state_dir: _, key: _, pid: _, done: d2, failed: f2, iters: _ } = move b
+                std.sync.Shared.release_atomic(move d2)
+                std.sync.Shared.release_atomic(move f2)
+                read_err = true
+            },
+        }
+        let wr_failed = std.sync.Shared.with(failed, { f => std.sync.Atomic.load(f, std.sync.Ordering.Acquire) })
+        std.sync.Shared.release_atomic(move done)
+        std.sync.Shared.release_atomic(move failed)
+        assert !wr_failed
+        assert !read_err
+        assert reads > 0u64
+        let fin = ledger_load(state_dir, "lab".clone(), cfg, key)?
+        assert fin.summary().spent_ceiling_micro == iters * 1000u64
+    }
+}

@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Content-addressed chunk store for the farm runtime. Layout under the store root
+// matches the shared-cache contract: <root>/<2hex>/<64hex>.chunk, manifests at
+// <root>/manifests/<64hex>.bkmf, spool at <root>/spool/scene-<pid>-<nonce><suffix>.
+// Streaming uses O(chunk) RAM with no per-chunk fsync; manifests commit atomically.
+pub const CAS_DEFAULT_CHUNK_SIZE: u64 = 4194304u64
+pub const CAS_FORMAT_RAW: u32 = 0u32
+pub const CAS_FORMAT_BRRB0001: u32 = 1u32
+pub const CAS_FORMAT_BALINK01: u32 = 2u32
+pub const CAS_FORMAT_BASIM001: u32 = 3u32
+@derive(Copy, std.Eq)
+pub struct CasConfig { pub chunk_size: u64, pub max_bytes: Option<u64> }
+@derive(std.Eq)
+pub enum CasError {
+    InvalidConfig, NotFound, Denied, BadManifest, BadBundle, Overflow, SymlinkRoot,
+    Io { kind: std.sys.IoKind, path: str }, DiskFull { need: u64, used: u64, pinned_bytes: u64 }, Corrupt { digest: [u8; 32] },
+}
+@derive(Copy, std.Eq)
+pub struct ChunkRef { pub digest: [u8; 32], pub len: u64 }
+pub struct CasManifest { pub digest: [u8; 32], pub format_kind: u32, pub total_bytes: u64, pub chunks: Vec<ChunkRef> }
+@derive(std.Eq)
+pub struct IngestReport {
+    pub manifest_digest: [u8; 32], pub format_kind: u32, pub total_bytes: u64, pub chunk_count: u64, pub hit_chunks: u64,
+    pub hit_bytes: u64, pub new_chunks: u64, pub new_bytes: u64, pub evicted_chunks: u64, pub peak_buf_bytes: u64,
+}
+@derive(std.Eq)
+pub struct CasStats {
+    pub used_bytes: u64, pub pinned_bytes: u64, pub chunk_count: u64, pub pinned_chunks: u64, pub eviction_gen: u64,
+    pub evicted_chunks: u64, pub evicted_bytes: u64, pub chunk_fsyncs: u64, pub manifest_fsyncs: u64,
+    pub quarantined: u64, pub allowlist_denials: u64,
+}
+pub linear struct SpoolFile { priv path: str }
+pub fn SpoolFile.path(s: SpoolFile) -> str { s.path.clone() }
+pub fn SpoolFile.close(move s: SpoolFile) needs { std.sys.Fs } { cs_remove_quiet(match s { SpoolFile { path } => path }) }
+@derive(Copy, std.Eq)
+priv struct cs_ChunkMeta { priv size: u64, priv pin_count: u64, priv lru_seq: u64 }
+priv struct cs_Accum {
+    priv chunks: Vec<ChunkRef>, priv total_bytes: u64, priv hit_chunks: u64, priv hit_bytes: u64,
+    priv new_chunks: u64, priv new_bytes: u64, priv peak_buf_bytes: u64,
+}
+pub struct CasStore {
+    priv root: str, priv chunk_size: u64, priv max_bytes: Option<u64>, priv entries: Map<str, cs_ChunkMeta>,
+    priv lru: std.VecDeque<(u64, str)>, priv next_lru: u64, priv owners: Map<str, Set<str>>,
+    priv allowed: Map<str, Set<str>>, priv manifest_chunks: Map<str, Set<str>>, priv buckets: Set<str>,
+    priv nonce: u64, priv pid: i32, priv stats: CasStats,
+}
+priv fn cs_checked_add(a: u64, b: u64) -> Result<u64, CasError> { if a > std.u64.MAX - b { .Err(.Overflow) } else { .Ok(a + b) } }
+priv fn cs_add_opt(a: u64, b: u64) -> Option<u64> { if a > std.u64.MAX - b { .None } else { .Some(a + b) } }
+priv fn cs_sub_sat(a: u64, b: u64) -> u64 { if b > a { 0u64 } else { a - b } }
+priv fn cs_io_err(move e: std.sys.IoError) -> CasError { .Io { kind: e.kind, path: e.path } }
+priv fn cs_remove_quiet(path: str) needs { std.sys.Fs } { let _ignored: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path) }
+priv fn cs_remove_tree_quiet(path: str) needs { std.sys.Fs } { let _ignored: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path) }
+priv fn cs_list_dir(path: str) -> Result<Vec<std.sys.DirEntry>, CasError> needs { std.sys.Fs } {
+    .Ok(std.sys.Fs.list(path) catch { e => return .Err(cs_io_err(move e)) })
+}
+priv fn cs_cleanup_err(move fd: std.os.Fd, tmp: str, move e: std.sys.IoError) -> CasError needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd); cs_remove_quiet(tmp); cs_io_err(move e)
+}
+priv fn cs_remove_err(tmp: str, move e: std.sys.IoError) -> CasError needs { std.sys.Fs } { cs_remove_quiet(tmp); cs_io_err(move e) }
+priv fn cs_trim_root(root_raw: str) -> str {
+    let s = root_raw.clone()
+    while s.len() > 1u64 && (std.text.ends_with(s, "/") || std.text.ends_with(s, "\\")) { s = s[0u64..s.len() - 1u64].clone() }
+    s
+}
+priv fn cs_chunk_path_hex(cas: CasStore, hex: str) -> str { let b = hex[0u64..2u64]; "${cas.root}/${b}/${hex}.chunk" }
+priv fn cs_manifest_path_hex(cas: CasStore, hex: str) -> str { "${cas.root}/manifests/${hex}.bkmf" }
+pub fn CasStore.chunk_path(cas: CasStore, digest: [u8; 32]) -> str { cs_chunk_path_hex(cas, std.enc.hex_32(digest)) }
+pub fn CasStore.has_chunk(cas: CasStore, digest: [u8; 32]) -> bool { std.Map.contains_str(cas.entries, std.enc.hex_32(digest)) }
+pub fn CasStore.max_bytes(cas: CasStore) -> Option<u64> { cas.max_bytes }
+pub fn CasStore.chunk_size(cas: CasStore) -> u64 { cas.chunk_size }
+priv fn cs_group_has(m: Map<str, Set<str>>, group: str, item: str) -> bool { match std.Map.get_view_str(m, group) { .Some(s) => s.contains_str(item), .None => false } }
+priv fn cs_group_add(mut m: Map<str, Set<str>>, group: str, item: str) {
+    if std.Map.index_of_str_opt(m, group) is .Some(idx) {
+        std.Map.with_value_mut(mut m, idx, { mut s => let _ = s.insert(item.clone()) })
+    } else {
+        let s = Set.new<str>(); let _ = s.insert(item.clone()); std.Map.insert(mut m, group.clone(), s)
+    }
+}
+priv fn cs_group_remove(mut m: Map<str, Set<str>>, group: str, item: str) -> bool {
+    if !cs_group_has(m, group, item) { return false }
+    let .Some(idx) = std.Map.index_of_str_opt(m, group) else { return false }
+    std.Map.with_value_mut(mut m, idx, { mut s => let _ = s.remove(item) })
+    let empty = match std.Map.get_view_str(m, group) { .Some(s) => s.is_empty(), .None => true }
+    if empty { let _ = std.Map.remove(mut m, group) }
+    true
+}
+priv fn cs_next_lru_seq(mut cas: CasStore) -> u64 { cas.next_lru = cas.next_lru + 1u64; cas.next_lru }
+priv fn cs_maybe_compact_lru(mut cas: CasStore) {
+    if cas.lru.len() <= cas.entries.len() * 4u64 + 1024u64 { return }
+    let fresh = std.VecDeque.new<(u64, str)>()
+    let n = cas.lru.len()
+    for _ in 0u64..n {
+        let .Some(item) = cas.lru.pop_front() else { continue }
+        let (seq, hex) = item
+        let keep = match std.Map.lookup_str(cas.entries, hex) { .Some(meta) => meta.pin_count == 0u64 && meta.lru_seq == seq, .None => false }
+        if keep { fresh.push_back((seq, hex)) }
+    }
+    cas.lru = fresh
+}
+priv fn cs_touch_existing(mut cas: CasStore, hex: str, idx: u64) {
+    let seq = cs_next_lru_seq(mut cas)
+    std.Map.with_value_mut(mut cas.entries, idx, { mut m => m.lru_seq = seq })
+    cas.lru.push_back((seq, hex.clone())); cs_maybe_compact_lru(mut cas)
+}
+priv fn cs_touch_if_unpinned(mut cas: CasStore, hex: str, meta: cs_ChunkMeta) {
+    if meta.pin_count == 0u64 {
+        if std.Map.index_of_str_opt(cas.entries, hex) is .Some(idx) { cs_touch_existing(mut cas, hex, idx) }
+    }
+}
+priv fn cs_purge_entry(mut cas: CasStore, hex: str, meta: cs_ChunkMeta) {
+    let _ = std.Map.remove(mut cas.entries, hex)
+    cas.stats.used_bytes = cs_sub_sat(cas.stats.used_bytes, meta.size)
+    cas.stats.chunk_count = cs_sub_sat(cas.stats.chunk_count, 1u64)
+    if meta.pin_count > 0u64 {
+        cas.stats.pinned_chunks = cs_sub_sat(cas.stats.pinned_chunks, 1u64)
+        cas.stats.pinned_bytes = cs_sub_sat(cas.stats.pinned_bytes, meta.size)
+        std.Map.for_each_mut(mut cas.owners, { _o, mut s => let _ = s.remove(hex) })
+    }
+}
+priv fn cs_evict_one(mut cas: CasStore) -> Result<bool, CasError> needs { std.sys.Fs } {
+    while true {
+        let item_opt = cas.lru.pop_front()
+        let .Some(item) = item_opt else { return .Ok(false) }
+        let (seq, hex) = item
+        let meta_opt = std.Map.lookup_str(cas.entries, hex)
+        let .Some(meta) = meta_opt else { continue }
+        if meta.pin_count != 0u64 || meta.lru_seq != seq { continue }
+        let path = cs_chunk_path_hex(cas, hex)
+        std.sys.Fs.remove(path) catch { e => {
+            if e.kind != .NotFound { cas.lru.push_front((seq, hex.clone())); return .Err(cs_io_err(move e)) }
+        } }
+        let _ = std.Map.remove(mut cas.entries, hex)
+        cas.stats.used_bytes = cs_sub_sat(cas.stats.used_bytes, meta.size)
+        cas.stats.chunk_count = cs_sub_sat(cas.stats.chunk_count, 1u64)
+        cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64
+        cas.stats.evicted_chunks = cas.stats.evicted_chunks + 1u64
+        cas.stats.evicted_bytes = cas.stats.evicted_bytes + meta.size
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+priv fn cs_pin_hex(mut cas: CasStore, hex: str, owner: str) -> bool {
+    let meta_opt = std.Map.lookup_str(cas.entries, hex)
+    let .Some(meta) = meta_opt else { return false }
+    if cs_group_has(cas.owners, owner, hex) { return true }
+    cs_group_add(mut cas.owners, owner, hex)
+    let .Some(idx) = std.Map.index_of_str_opt(cas.entries, hex) else { return false }
+    std.Map.with_value_mut(mut cas.entries, idx, { mut m => m.pin_count = meta.pin_count + 1u64 })
+    if meta.pin_count == 0u64 {
+        cas.stats.pinned_chunks = cas.stats.pinned_chunks + 1u64
+        cas.stats.pinned_bytes = cas.stats.pinned_bytes + meta.size
+    }
+    true
+}
+pub fn CasStore.pin_chunk(mut cas: CasStore, digest: [u8; 32], owner: str) -> bool { cs_pin_hex(mut cas, std.enc.hex_32(digest), owner) }
+priv fn cs_unpin_meta_only(mut cas: CasStore, hex: str) -> bool {
+    let .Some(meta) = std.Map.lookup_str(cas.entries, hex) else { return false }
+    if meta.pin_count == 0u64 { return false }
+    let .Some(idx) = std.Map.index_of_str_opt(cas.entries, hex) else { return false }
+    let new_pc = meta.pin_count - 1u64
+    let seq = if new_pc == 0u64 { cas.next_lru + 1u64 } else { meta.lru_seq }
+    std.Map.with_value_mut(mut cas.entries, idx, { mut m => m.pin_count = new_pc; if new_pc == 0u64 { m.lru_seq = seq } })
+    if new_pc == 0u64 {
+        cas.next_lru = seq
+        cas.stats.pinned_chunks = cs_sub_sat(cas.stats.pinned_chunks, 1u64)
+        cas.stats.pinned_bytes = cs_sub_sat(cas.stats.pinned_bytes, meta.size)
+        cas.lru.push_back((seq, hex.clone())); cs_maybe_compact_lru(mut cas)
+    }
+    true
+}
+pub fn CasStore.unpin_chunk(mut cas: CasStore, digest: [u8; 32], owner: str) -> bool {
+    let hex = std.enc.hex_32(digest)
+    if !cs_group_remove(mut cas.owners, owner, hex) { return false }
+    cs_unpin_meta_only(mut cas, hex)
+}
+pub fn CasStore.unpin_owner(mut cas: CasStore, owner: str) -> u64 {
+    let taken = std.Map.remove(mut cas.owners, owner)
+    let .Some(set) = taken else { return 0u64 }
+    let keys = std.Set.items_view(set)
+    let released: u64 = 0u64
+    for i in 0u64..keys.len() { if cs_unpin_meta_only(mut cas, keys[i]) { released = released + 1u64 } }
+    released
+}
+priv fn cs_write_chunk_temp(tmp: str, target: str, data: [u8]) -> Result<(), CasError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { e => return .Err(cs_io_err(move e)) }
+    std.sys.Fs.write_all(fd, data) catch { e => return .Err(cs_cleanup_err(move fd, tmp, move e)) }
+    std.sys.Fs.close(move fd) catch { e => return .Err(cs_remove_err(tmp, move e)) }
+    std.sys.Fs.rename(tmp, target) catch { e => return .Err(cs_remove_err(tmp, move e)) }
+    .Ok(())
+}
+priv fn cs_commit_manifest_file(tmp: str, target: str, bytes: [u8], dir: str) -> Result<(), CasError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { e => return .Err(cs_io_err(move e)) }
+    std.sys.Fs.write_all(fd, bytes) catch { e => return .Err(cs_cleanup_err(move fd, tmp, move e)) }
+    std.sys.Fs.sync(fd, .Stable) catch { e => return .Err(cs_cleanup_err(move fd, tmp, move e)) }
+    std.sys.Fs.close(move fd) catch { e => return .Err(cs_remove_err(tmp, move e)) }
+    std.sys.Fs.rename(tmp, target) catch { e => return .Err(cs_remove_err(tmp, move e)) }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => return .Err(cs_io_err(move e)) }
+    .Ok(())
+}
+priv fn cs_disk_chunk_ok(cas: CasStore, digest: [u8; 32], want_len: u64) -> bool needs { std.sys.Fs } {
+    let hex = std.enc.hex_32(digest); if !std.Map.contains_str(cas.entries, hex.clone()) { return false }
+    let fd = std.sys.Fs.open(cs_chunk_path_hex(cas, hex), .ReadNonBlockNoFollow) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd); let st = std.sys.Fs.stat_fd(fd) catch { _ => return false }
+    if st.kind != std.sys.FileKind.File || st.len != want_len { return false }
+    let out = std.bytes.Bytes.with_capacity(want_len)
+    match cs_read_exact_into(fd, 0u64, want_len, mut out) { .Ok(_) => {}, .Err(_) => return false }
+    std.hash.blake3(out.view_of()) == digest }
+priv fn cs_put_chunk_inner(mut cas: CasStore, digest: [u8; 32], data: [u8], pin_owner: Option<str>) -> Result<bool, CasError> needs { std.sys.Fs } {
+    let hex = std.enc.hex_32(digest)
+    let existing = std.Map.lookup_str(cas.entries, hex)
+    if existing is .Some(meta) {
+        if cs_disk_chunk_ok(cas, digest, meta.size) {
+            cs_touch_if_unpinned(mut cas, hex, meta)
+            if pin_owner is .Some(owner) { let _ = cs_pin_hex(mut cas, hex, owner) }
+            return .Ok(false)
+        }
+        cs_remove_quiet(cs_chunk_path_hex(cas, hex))
+        cs_purge_entry(mut cas, hex, meta)
+        cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64
+    }
+    let need = data.len()
+    if cas.max_bytes is .Some(cap) {
+        if need > cap { return .Err(.DiskFull { need: need, used: cas.stats.used_bytes, pinned_bytes: cas.stats.pinned_bytes }) }
+        let threshold = cap - need
+        while cas.stats.used_bytes > threshold {
+            let evicted = cs_evict_one(mut cas)?
+            if !evicted { return .Err(.DiskFull { need: need, used: cas.stats.used_bytes, pinned_bytes: cas.stats.pinned_bytes }) }
+        }
+    }
+    let bucket = hex[0u64..2u64]
+    if !cas.buckets.contains_str(bucket) {
+        cs_ensure_dir_0700("${cas.root}/${bucket}")?
+        let _ = cas.buckets.insert(bucket.clone())
+    }
+    let written: bool = false
+    let target = cs_chunk_path_hex(cas, hex)
+    while !written {
+        cas.nonce = cas.nonce + 1u64
+        let tmp = "${cas.root}/${bucket}/.tmp.${cas.pid}.${cas.nonce}"
+        match cs_write_chunk_temp(tmp, target, data) {
+            .Ok(_) => { written = true }
+            .Err(.Io { kind: .Other { code }, .. }) if code == std.os.ENOSPC => {
+                let evicted = cs_evict_one(mut cas)?
+                if !evicted { return .Err(.DiskFull { need: need, used: cas.stats.used_bytes, pinned_bytes: cas.stats.pinned_bytes }) }
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let seq = cs_next_lru_seq(mut cas)
+    std.Map.insert(mut cas.entries, hex.clone(), cs_ChunkMeta { size: need, pin_count: 0u64, lru_seq: seq })
+    cas.stats.used_bytes = cas.stats.used_bytes + need
+    cas.stats.chunk_count = cas.stats.chunk_count + 1u64
+    cas.lru.push_back((seq, hex.clone())); cs_maybe_compact_lru(mut cas)
+    if pin_owner is .Some(owner) { let _ = cs_pin_hex(mut cas, hex, owner) }
+    .Ok(true)
+}
+pub fn CasStore.put_chunk_verified(mut cas: CasStore, expected: [u8; 32], data: [u8], pin_owner: Option<str>) -> Result<bool, CasError> needs { std.sys.Fs } {
+    if std.hash.blake3(data) != expected { return .Err(.Corrupt { digest: expected }) }
+    cs_put_chunk_inner(mut cas, expected, data, pin_owner)
+}
+pub fn CasStore.put_chunk(mut cas: CasStore, data: [u8], pin_owner: Option<str>) -> Result<([u8; 32], bool), CasError> needs { std.sys.Fs } {
+    let digest = std.hash.blake3(data)
+    let is_new = cs_put_chunk_inner(mut cas, digest, data, pin_owner)?
+    .Ok((digest, is_new))
+}
+pub fn CasStore.set_max_bytes(mut cas: CasStore, max_bytes: Option<u64>) { cas.max_bytes = max_bytes }
+pub fn CasStore.root(cas: CasStore) -> str { cas.root.clone() }
+pub fn CasStore.all_digests(cas: CasStore) -> Vec<[u8; 32]> {
+    let out = Vec.with_capacity<[u8; 32]>(std.Map.len(cas.entries))
+    let keys = std.Map.keys(cas.entries)
+    for i in 0u64..keys.len() {
+        let d: [u8; 32] = [0u8; 32]
+        let _decoded = std.enc.hex_decode(keys[i], mut d) catch { std.Malformed { .. } => { continue } }
+        out.push(d)
+    }
+    out
+}
+priv fn cs_read_exact_into(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) -> Result<(), CasError> needs { std.sys.Fs } {
+    buf.clear()
+    let got: u64 = 0u64
+    while got < len {
+        let .Some(pos) = cs_add_opt(at, got) else { return .Err(.Overflow) }
+        let want = len - got
+        let n = std.sys.Fs.read_at(fd, pos, want, mut buf) catch { e => return .Err(cs_io_err(move e)) }
+        if n == 0u64 { return .Err(.BadBundle) }
+        if n > want { return .Err(.Overflow) }
+        got = got + n
+    }
+    .Ok(())
+}
+priv fn cs_stream_range(mut cas: CasStore, fd: std.os.Fd, start: u64, end: u64, chunk_size: u64,
+    mut buf: std.bytes.Bytes, temp_owner: str, mut acc: cs_Accum) -> Result<(), CasError> needs { std.sys.Fs } {
+    if end < start { return .Err(.BadBundle) }
+    let cursor: u64 = start
+    while cursor < end {
+        let remaining = end - cursor
+        let want = if remaining < chunk_size { remaining } else { chunk_size }
+        cs_read_exact_into(fd, cursor, want, mut buf)?
+        if buf.cap() > acc.peak_buf_bytes { acc.peak_buf_bytes = buf.cap() }
+        let digest = std.hash.blake3(buf.view_of())
+        acc.chunks.push(ChunkRef { digest: digest, len: want })
+        acc.total_bytes = cs_checked_add(acc.total_bytes, want)?
+        let is_new = cs_put_chunk_inner(mut cas, digest, buf.view_of(), .Some(temp_owner.clone()))?
+        if is_new { acc.new_chunks = acc.new_chunks + 1u64; acc.new_bytes = acc.new_bytes + want }
+        else { acc.hit_chunks = acc.hit_chunks + 1u64; acc.hit_bytes = acc.hit_bytes + want }
+        cursor = cursor + want
+    }
+    .Ok(())
+}
+priv fn cs_next_temp_owner(mut cas: CasStore, pin_owner: Option<str>) -> str {
+    cas.nonce = cas.nonce + 1u64
+    let temp_owner = "__ingest_${cas.pid}_${cas.nonce}"
+    while std.Map.contains_str(cas.owners, temp_owner) || (pin_owner is .Some(o) && o == temp_owner) {
+        cas.nonce = cas.nonce + 1u64
+        temp_owner = "__ingest_${cas.pid}_${cas.nonce}"
+    }
+    temp_owner
+}
+priv fn cs_ingest_stream(mut cas: CasStore, fd: std.os.Fd, file_size: u64, format_kind: u32,
+    ranges: [(u64, u64)], temp_owner: str, pin_owner: Option<str>) -> Result<IngestReport, CasError> needs { std.sys.Fs } {
+    let evicted_before = cas.stats.evicted_chunks
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(cas.chunk_size, file_size))
+    let acc = cs_Accum { chunks: Vec.new<ChunkRef>(), total_bytes: 0u64, hit_chunks: 0u64, hit_bytes: 0u64, new_chunks: 0u64, new_bytes: 0u64, peak_buf_bytes: buf.cap() }
+    let exp: u64 = 0u64
+    for i in 0u64..ranges.len() {
+        let (s, e) = ranges[i]
+        if s != exp || e < s || e > file_size { return .Err(.BadBundle) }
+        exp = e
+    }
+    if exp != file_size { return .Err(.BadBundle) }
+    for i in 0u64..ranges.len() {
+        let (s, e) = ranges[i]
+        cs_stream_range(mut cas, fd, s, e, cas.chunk_size, mut buf, temp_owner, mut acc)?
+    }
+    let (m_digest, m_bytes) = cas_encode_manifest(format_kind, acc.total_bytes, acc.chunks.view_of())
+    let _manifest = cas.put_manifest_bytes(m_bytes)?
+    if pin_owner is .Some(owner) {
+        for i in 0u64..acc.chunks.len() { let c = acc.chunks[i]; let _ = cas.pin_chunk(c.digest, owner) }
+    }
+    let evicted_delta = cs_sub_sat(cas.stats.evicted_chunks, evicted_before)
+    .Ok(IngestReport {
+        manifest_digest: m_digest, format_kind: format_kind, total_bytes: acc.total_bytes, chunk_count: acc.chunks.len(),
+        hit_chunks: acc.hit_chunks, hit_bytes: acc.hit_bytes, new_chunks: acc.new_chunks, new_bytes: acc.new_bytes,
+        evicted_chunks: evicted_delta, peak_buf_bytes: acc.peak_buf_bytes,
+    })
+}
+priv fn cs_ingest_file_core(mut cas: CasStore, path: str, pin_owner: Option<str>, temp_owner: str) -> Result<IngestReport, CasError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => return .Err(cs_io_err(move e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(cs_io_err(move e)) }
+    if st.kind != std.sys.FileKind.File { return .Err(.BadBundle) }
+    let probe = std.bytes.Bytes.new()
+    let (format_kind, ranges) = csf_detect_format(fd, st.len, mut probe)?
+    cs_ingest_stream(mut cas, fd, st.len, format_kind, ranges.view_of(), temp_owner, pin_owner)
+}
+priv fn cs_ingest_ranges_core(mut cas: CasStore, path: str, format_kind: u32, ranges: [(u64, u64)],
+    pin_owner: Option<str>, temp_owner: str) -> Result<IngestReport, CasError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => return .Err(cs_io_err(move e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(cs_io_err(move e)) }
+    if st.kind != std.sys.FileKind.File { return .Err(.BadBundle) }
+    cs_ingest_stream(mut cas, fd, st.len, format_kind, ranges, temp_owner, pin_owner)
+}
+pub fn CasStore.ingest_file(mut cas: CasStore, path: str, pin_owner: Option<str>) -> Result<IngestReport, CasError> needs { std.sys.Fs } {
+    let temp_owner = cs_next_temp_owner(mut cas, pin_owner)
+    let res = cs_ingest_file_core(mut cas, path, pin_owner, temp_owner)
+    let _ = cas.unpin_owner(temp_owner)
+    res
+}
+pub fn CasStore.ingest_ranges(mut cas: CasStore, path: str, format_kind: u32, ranges: [(u64, u64)],
+    pin_owner: Option<str>) -> Result<IngestReport, CasError> needs { std.sys.Fs } {
+    let temp_owner = cs_next_temp_owner(mut cas, pin_owner)
+    let res = cs_ingest_ranges_core(mut cas, path, format_kind, ranges, pin_owner, temp_owner)
+    let _ = cas.unpin_owner(temp_owner)
+    res
+}
+pub fn CasStore.get_manifest_bytes(cas: CasStore, digest: [u8; 32]) -> Result<Vec<u8>, CasError> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(cs_manifest_path_hex(cas, std.enc.hex_32(digest))) catch { e => return .Err(if e.kind == .NotFound { .NotFound } else { cs_io_err(move e) }) }
+    .Ok(bytes)
+}
+pub fn CasStore.get_manifest(cas: CasStore, digest: [u8; 32]) -> Result<CasManifest, CasError> needs { std.sys.Fs } {
+    let m = cas_decode_manifest(cas.get_manifest_bytes(digest)?)?
+    if m.digest != digest { return .Err(.Corrupt { digest: digest }) }
+    .Ok(m)
+}
+pub fn CasStore.put_manifest_bytes(mut cas: CasStore, bytes: [u8]) -> Result<CasManifest, CasError> needs { std.sys.Fs } {
+    let m = cas_decode_manifest(bytes)?; for i in 0u64..m.chunks.len() { if m.chunks[i].len == 0u64 || m.chunks[i].len > cas.chunk_size { return .Err(.BadManifest) } }
+    let path = cs_manifest_path_hex(cas, std.enc.hex_32(m.digest))
+    let exists = std.sys.Fs.exists(path) catch { e => return .Err(cs_io_err(move e)) }
+    if exists {
+        let ok = false
+        let existing_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+        if existing_res is .Ok(existing) {
+            match cas_decode_manifest(existing.view_of()) {
+                .Ok(em) => { ok = em.digest == m.digest }
+                .Err(_) => { }
+            }
+        }
+        if ok { return .Ok(m) }
+    }
+    let dir = "${cas.root}/manifests"
+    cas.nonce = cas.nonce + 1u64
+    let tmp = "${dir}/.tmp.${cas.pid}.${cas.nonce}"
+    cs_commit_manifest_file(tmp, path, bytes, dir)?
+    cas.stats.manifest_fsyncs = cas.stats.manifest_fsyncs + 1u64
+    .Ok(m)
+}
+pub fn CasStore.missing_chunks(mut cas: CasStore, m: CasManifest) -> Vec<[u8; 32]> needs { std.sys.Fs } {
+    let out = Vec.new<[u8; 32]>()
+    let seen = Set.new<str>()
+    for i in 0u64..m.chunks.len() {
+        let c = m.chunks[i]; let hex = std.enc.hex_32(c.digest)
+        if seen.insert(hex.clone()) && !cs_disk_chunk_ok(cas, c.digest, c.len) {
+            out.push(c.digest)
+            match std.Map.lookup_str(cas.entries, hex.clone()) {
+                .Some(meta) => if !cs_disk_chunk_ok(cas, c.digest, meta.size) { cs_remove_quiet(cs_chunk_path_hex(cas, hex.clone())); cs_purge_entry(mut cas, hex, meta); cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64 },
+                .None => {}, } } }
+    out
+}
+pub fn CasStore.pin_manifest(mut cas: CasStore, manifest_digest: [u8; 32], owner: str) -> Result<(), CasError> needs { std.sys.Fs } {
+    let m = cas.get_manifest(manifest_digest)?
+    let missing = cas.missing_chunks(m)
+    if missing.len() > 0u64 { return .Err(.NotFound) }
+    for i in 0u64..m.chunks.len() { let c = m.chunks[i]; let _ = cas.pin_chunk(c.digest, owner) }
+    .Ok(())
+}
+priv fn cs_quarantine_chunk(mut cas: CasStore, hex: str, meta: cs_ChunkMeta, path: str, digest: [u8; 32]) -> CasError needs { std.sys.Fs } {
+    cs_remove_quiet(path)
+    cs_purge_entry(mut cas, hex, meta)
+    cas.stats.quarantined = cas.stats.quarantined + 1u64
+    cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64
+    .Corrupt { digest: digest }
+}
+pub fn CasStore.read_chunk_into(mut cas: CasStore, digest: [u8; 32], mut out: std.bytes.Bytes) -> Result<u64, CasError> needs { std.sys.Fs } {
+    let hex = std.enc.hex_32(digest)
+    let meta_opt = std.Map.lookup_str(cas.entries, hex)
+    let .Some(meta) = meta_opt else { return .Err(.NotFound) }
+    let path = cs_chunk_path_hex(cas, hex)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { kind, path } => {
+        if kind == .NotFound {
+            cs_purge_entry(mut cas, hex, meta)
+            cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64
+            return .Err(.NotFound)
+        }
+        return .Err(.Io { kind: kind, path: path })
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(cs_io_err(move e)) }
+    if st.kind != std.sys.FileKind.File || st.len != meta.size { return .Err(cs_quarantine_chunk(mut cas, hex, meta, path, digest)) }
+    match cs_read_exact_into(fd, 0u64, meta.size, mut out) {
+        .Ok(_) => { }
+        .Err(.BadBundle) => { return .Err(cs_quarantine_chunk(mut cas, hex, meta, path, digest)) }
+        .Err(.Io { kind: .UnexpectedEof, .. }) => { return .Err(cs_quarantine_chunk(mut cas, hex, meta, path, digest)) }
+        .Err(e) => { return .Err(e) }
+    }
+    if std.hash.blake3(out.view_of()) != digest { return .Err(cs_quarantine_chunk(mut cas, hex, meta, path, digest)) }
+    cs_touch_if_unpinned(mut cas, hex, meta)
+    .Ok(meta.size)
+}
+pub fn CasStore.allow_chunk(mut cas: CasStore, peer: [u8; 32], digest: [u8; 32]) { cs_group_add(mut cas.allowed, std.enc.hex_32(peer), std.enc.hex_32(digest)) }
+pub fn CasStore.allow_manifest(mut cas: CasStore, peer: [u8; 32], manifest_digest: [u8; 32]) -> Result<u64, CasError> needs { std.sys.Fs } {
+    let m = cas.get_manifest(manifest_digest)?
+    let peer_hex = std.enc.hex_32(peer)
+    let m_hex = std.enc.hex_32(manifest_digest)
+    cs_group_add(mut cas.allowed, peer_hex, "m:${m_hex}")
+    for i in 0u64..m.chunks.len() {
+        let c = m.chunks[i]
+        let ch_hex = std.enc.hex_32(c.digest)
+        cs_group_add(mut cas.allowed, peer_hex, ch_hex.clone())
+        cs_group_add(mut cas.manifest_chunks, m_hex, ch_hex)
+    }
+    .Ok(m.chunks.len())
+}
+pub fn CasStore.revoke_peer(mut cas: CasStore, peer: [u8; 32]) { let _ = std.Map.remove(mut cas.allowed, std.enc.hex_32(peer)) }
+pub fn CasStore.is_manifest_allowed(cas: CasStore, peer: [u8; 32], manifest_digest: [u8; 32]) -> bool {
+    cs_group_has(cas.allowed, std.enc.hex_32(peer), "m:${std.enc.hex_32(manifest_digest)}")
+}
+pub fn CasStore.revoke_manifest_for_peer(mut cas: CasStore, peer: [u8; 32], manifest_digest: [u8; 32]) {
+    let m_hex = std.enc.hex_32(manifest_digest)
+    let peer_hex = std.enc.hex_32(peer)
+    let _ = cs_group_remove(mut cas.allowed, peer_hex, "m:${m_hex}")
+    let keys = Vec.new<str>()
+    if std.Map.get_view_str(cas.manifest_chunks, m_hex) is .Some(s) {
+        let items = s.items_view()
+        for i in 0u64..items.len() { keys.push(items[i].clone()) }
+    }
+    let other_ms = Vec.new<str>()
+    if std.Map.get_view_str(cas.allowed, peer_hex) is .Some(ps) {
+        for it in ps.items_view() { if it.len() == 66u64 && std.text.starts_with(it, "m:") { other_ms.push(it[2u64..66u64].clone()) } } }
+    for i in 0u64..keys.len() {
+        let keep = false; for j in 0u64..other_ms.len() { if cs_group_has(cas.manifest_chunks, other_ms[j], keys[i]) { keep = true; break } }
+        if !keep { let _ = cs_group_remove(mut cas.allowed, peer_hex, keys[i]) } }
+}
+pub fn CasStore.read_chunk_authorized(mut cas: CasStore, peer: [u8; 32], digest: [u8; 32], mut out: std.bytes.Bytes) -> Result<u64, CasError> needs { std.sys.Fs } {
+    if !cs_group_has(cas.allowed, std.enc.hex_32(peer), std.enc.hex_32(digest)) {
+        cas.stats.allowlist_denials = cas.stats.allowlist_denials + 1u64
+        return .Err(.Denied)
+    }
+    cas.read_chunk_into(digest, mut out)
+}
+priv fn cs_materialize_fd(mut cas: CasStore, m: CasManifest, move fd: std.os.Fd) -> Result<u64, CasError> needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(cas.chunk_size, m.total_bytes))
+    let off: u64 = 0u64
+    for i in 0u64..m.chunks.len() {
+        let c = m.chunks[i]
+        let n = cas.read_chunk_into(c.digest, mut buf)?
+        if n != c.len { return .Err(.Corrupt { digest: c.digest }) }
+        let data = buf.view_of()
+        let written: u64 = 0u64
+        while written < data.len() {
+            let at = cs_checked_add(off, written)?
+            let w = std.sys.Fs.write_at(fd, at, data[written..data.len()]) catch { e => return .Err(cs_io_err(move e)) }
+            if w == 0u64 { return .Err(.Overflow) }
+            written = written + w
+        }
+        off = cs_checked_add(off, n)?
+    }
+    if off != m.total_bytes { return .Err(.Corrupt { digest: m.digest }) }
+    .Ok(off)
+}
+pub fn CasStore.materialize_manifest(mut cas: CasStore, manifest_digest: [u8; 32], out_path: str) -> Result<u64, CasError> needs { std.sys.Fs } {
+    let m = cas.get_manifest(manifest_digest)?
+    cas.nonce = cas.nonce + 1u64
+    let tmp = "${out_path}.tmp.${cas.pid}.${cas.nonce}"
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { e => return .Err(cs_io_err(move e)) }
+    let res = cs_materialize_fd(mut cas, m, move fd)
+    if res is .Err(_) { cs_remove_quiet(tmp); return res }
+    std.sys.Fs.rename(tmp, out_path) catch { e => return .Err(cs_remove_err(tmp, move e)) }
+    res
+}
+pub fn CasStore.spool_materialize(mut cas: CasStore, manifest_digest: [u8; 32], suffix: str) -> Result<SpoolFile, CasError> needs { std.sys.Fs } {
+    let nul = std.text.find_byte_in(suffix, 0u64, suffix.len(), 0u8) < suffix.len()
+    if std.text.contains(suffix, "/") || std.text.contains(suffix, "\\") || std.text.contains(suffix, "..") || nul { return .Err(.InvalidConfig) }
+    cas.nonce = cas.nonce + 1u64
+    let path = "${cas.root}/spool/scene-${cas.pid}-${cas.nonce}${suffix}"
+    let _ = cas.materialize_manifest(manifest_digest, path)?
+    .Ok(SpoolFile { path: path })
+}
+priv fn cs_sweep_spool_entries(mut cas: CasStore) -> Result<u64, CasError> needs { std.sys.Fs } {
+    let dir = "${cas.root}/spool"
+    let entries = cs_list_dir(dir)?
+    for i in 0u64..entries.len() {
+        let p = "${dir}/${entries[i].name}"
+        if entries[i].kind == std.sys.FileKind.Dir { cs_remove_tree_quiet(p) } else { cs_remove_quiet(p) }
+    }
+    .Ok(entries.len())
+}
+priv fn cs_try_lock(root: str) -> Result<Option<std.sys.Fs.Lock>, CasError> needs { std.sys.Fs } {
+    let opt = std.sys.Fs.try_lock_path("${root}/.cas.lock", .Exclusive) catch { e => return .Err(cs_io_err(move e)) }
+    .Ok(opt)
+}
+pub fn CasStore.sweep_spool(mut cas: CasStore) -> Result<u64, CasError> needs { std.sys.Fs } {
+    let lock_opt = cs_try_lock(cas.root)?
+    match lock_opt {
+        .Some(lock) => {
+            let res = cs_sweep_spool_entries(mut cas)
+            std.sys.Fs.Lock.release(move lock)
+            res
+        },
+        .None => .Ok(0u64),
+    }
+}
+pub fn CasStore.spool_count(cas: CasStore) -> Result<u64, CasError> needs { std.sys.Fs } { .Ok(cs_list_dir("${cas.root}/spool")?.len()) }
+priv fn cs_count_tmp_in(dir: str) -> Result<u64, CasError> needs { std.sys.Fs } {
+    let entries = cs_list_dir(dir)?
+    let count: u64 = 0u64
+    for i in 0u64..entries.len() { if std.text.starts_with(entries[i].name, ".tmp.") { count = count + 1u64 } }
+    .Ok(count)
+}
+pub fn CasStore.tmp_count(cas: CasStore) -> Result<u64, CasError> needs { std.sys.Fs } {
+    let count = cs_count_tmp_in("${cas.root}/manifests")?
+    let root_entries = cs_list_dir(cas.root)?
+    for i in 0u64..root_entries.len() {
+        let name = root_entries[i].name
+        if root_entries[i].kind == std.sys.FileKind.Dir && name.len() == 2u64 && std.enc.is_lower_hex(name) {
+            count = count + cs_count_tmp_in("${cas.root}/${name}")?
+        }
+    }
+    .Ok(count)
+}
+pub fn CasStore.stats(cas: CasStore) -> CasStats { cas.stats }
+priv fn cs_lstat_or_none(path: str) -> Result<Option<std.sys.Stat>, CasError> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { e => {
+        if e.kind == .NotFound { return .Ok(.None) }
+        return .Err(cs_io_err(move e))
+    } }
+    .Ok(.Some(st))
+}
+priv fn cs_ensure_dir_0700(path: str) -> Result<(), CasError> needs { std.sys.Fs } {
+    if cs_lstat_or_none(path)? is .Some(st) {
+        if st.kind != std.sys.FileKind.Dir { return .Err(.SymlinkRoot) }
+        return .Ok(())
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700u32) catch { e => {
+        if e.kind != .Exists { return .Err(cs_io_err(move e)) }
+    } }
+    let st = std.sys.Fs.lstat(path) catch { e => return .Err(cs_io_err(move e)) }
+    if st.kind != std.sys.FileKind.Dir { return .Err(.SymlinkRoot) }
+    .Ok(())
+}
+priv fn cs_scan_store(mut cas: CasStore, can_sweep: bool) -> Result<(), CasError> needs { std.sys.Fs } {
+    let man_dir = "${cas.root}/manifests"
+    let man_entries = cs_list_dir(man_dir)?
+    for mi in 0u64..man_entries.len() {
+        if can_sweep && std.text.starts_with(man_entries[mi].name, ".tmp.") { cs_remove_quiet("${man_dir}/${man_entries[mi].name}") }
+    }
+    let root_entries = cs_list_dir(cas.root)?
+    for ri in 0u64..root_entries.len() {
+        let bucket = root_entries[ri].name
+        if bucket.len() != 2u64 || !std.enc.is_lower_hex(bucket) { continue }
+        let bdir = "${cas.root}/${bucket}"
+        let bst = std.sys.Fs.lstat(bdir) catch { e => return .Err(cs_io_err(move e)) }
+        if bst.kind == std.sys.FileKind.Symlink { return .Err(.SymlinkRoot) }
+        if bst.kind != std.sys.FileKind.Dir { continue }
+        let _ = cas.buckets.insert(bucket.clone())
+        let files = cs_list_dir(bdir)?
+        for fi in 0u64..files.len() {
+            let fname = files[fi].name
+            if std.text.starts_with(fname, ".tmp.") {
+                if can_sweep { cs_remove_quiet("${bdir}/${fname}") }
+            } else if fname.len() == 70u64 && std.text.ends_with(fname, ".chunk") {
+                let hex = fname[0u64..64u64]
+                if std.enc.is_lower_hex(hex) && hex[0u64..2u64] == bucket {
+                    let path = "${bdir}/${fname}"
+                    let st = std.sys.Fs.lstat(path) catch { e => return .Err(cs_io_err(move e)) }
+                    if st.kind == std.sys.FileKind.File {
+                        let seq = cs_next_lru_seq(mut cas)
+                        std.Map.insert(mut cas.entries, hex.clone(), cs_ChunkMeta { size: st.len, pin_count: 0u64, lru_seq: seq })
+                        cas.lru.push_back((seq, hex.clone()))
+                        cas.stats.used_bytes = cas.stats.used_bytes + st.len
+                        cas.stats.chunk_count = cas.stats.chunk_count + 1u64
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+pub fn CasStore.open(root: str, cfg: CasConfig) -> Result<CasStore, CasError> needs { std.sys.Fs } {
+    CasStore.open_with_sweep(root, cfg, true)
+}
+pub fn CasStore.open_with_sweep(root: str, cfg: CasConfig, sweep: bool) -> Result<CasStore, CasError> needs { std.sys.Fs } {
+    if cfg.chunk_size == 0u64 { return .Err(.InvalidConfig) }
+    let root_dir = cs_trim_root(root)
+    if root_dir.len() == 0u64 { return .Err(.InvalidConfig) }
+    cs_ensure_dir_0700(root_dir)?
+    let zero = CasStats {
+        used_bytes: 0u64, pinned_bytes: 0u64, chunk_count: 0u64, pinned_chunks: 0u64, eviction_gen: 0u64,
+        evicted_chunks: 0u64, evicted_bytes: 0u64, chunk_fsyncs: 0u64, manifest_fsyncs: 0u64,
+        quarantined: 0u64, allowlist_denials: 0u64,
+    }
+    let (pid, seq) = std.sys.Fs.temp_seed("cas")
+    let cas = CasStore {
+        root: root_dir, chunk_size: cfg.chunk_size, max_bytes: cfg.max_bytes, entries: Map.new<str, cs_ChunkMeta>(),
+        lru: std.VecDeque.new<(u64, str)>(), next_lru: 0u64, owners: Map.new<str, Set<str>>(),
+        allowed: Map.new<str, Set<str>>(), manifest_chunks: Map.new<str, Set<str>>(), buckets: Set.new<str>(),
+        nonce: seq, pid: pid, stats: zero,
+    }
+    cs_ensure_dir_0700("${cas.root}/manifests")?
+    cs_ensure_dir_0700("${cas.root}/spool")?
+    let lock_opt: Option<std.sys.Fs.Lock> = if sweep { cs_try_lock(cas.root)? } else { .None }
+    let scan_res: Result<(), CasError> = .Ok(())
+    let spool_res: Result<u64, CasError> = .Ok(0u64)
+    match lock_opt {
+        .Some(lock) => {
+            scan_res = cs_scan_store(mut cas, true)
+            spool_res = cs_sweep_spool_entries(mut cas)
+            std.sys.Fs.Lock.release(move lock)
+        },
+        .None => { scan_res = cs_scan_store(mut cas, false) },
+    }
+    scan_res?
+    let _swept = spool_res?
+    .Ok(cas)
+}

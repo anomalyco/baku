@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// `ba worker ...` CLI frontend: joins/invites/host/unhost/revoke and disposable workers.
+
+priv const cw_MAX_TICKET_BYTES: u64 = 8192u64
+
+priv fn cw_usage() -> str {
+    let s = ""
+    s.push("Usage:\n")
+    s.push("  ba worker join                     print this worker's public id, then read one ticket (hidden tty)\n")
+    s.push("  ba worker join -                   the same, reading one bounded ticket line from stdin\n")
+    s.push("  ba worker join --token --ephemeral\n")
+    s.push("                                     run a disposable foreground worker until disconnected;\n")
+    s.push("                                     read BAKU_JOIN_TOKEN or one bounded line from a private pipe\n")
+    s.push("  ba [--session NAME] worker invite [--lifetime SECONDS]\n")
+    s.push("                                     write one single-use cloud ticket to a private stdout pipe;\n")
+    s.push("                                     lifetime seconds (0 = unbounded, default 0), redeem within 5 min;\n")
+    s.push("                                     stderr shows the public id for render.sequence --invite or revoke\n")
+    s.push("  ba [--session NAME] worker host <worker-id>\n")
+    s.push("                                     authorize NAME (default: the selected session) on a worker;\n")
+    s.push("                                     print its ticket, or nothing when the worker is already trusted\n")
+    s.push("  ba [--session NAME] worker unhost <worker-id>\n")
+    s.push("                                     remove the named render grant, which survives session shutdown\n")
+    s.push("  ba worker revoke <id>              revoke an invite or remove every grant to that worker\n\n")
+    s.push("A worker or home id is 64 hex characters; an invite id is 32. Never put a ticket in argv or logs.\n")
+    s.push("Cloud invites require relay enabled in farm-policy.json (or loopback in an isolated test).\n")
+    s.push("This ba executable runs the daemon (ba daemon serve) for the operation, in this runtime folder\n")
+    s.push("(--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).\n")
+    s }
+
+priv enum cw_Verb { Join, JoinStdin, JoinEphemeral, Invite(u64), Host(str, str), Unhost(str, str), Revoke(str) }
+
+priv fn cw_parse_err(message: str, hint: str) -> FarmError { farm_err_at(.Protocol, message, "ba worker arguments", hint) }
+priv fn cw_valid_err(message: str, hint: str) -> FarmError { farm_err_at(.Invalid, message, "", hint) }
+priv fn cw_daemon_err(message: str, hint: str) -> FarmError { farm_err_at(.Other, message, "", hint) }
+priv fn cw_conn_err(message: str, hint: str) -> FarmError { farm_err_at(.Unavailable, message, "", hint) }
+priv fn cw_internal_err(message: str) -> FarmError { farm_err_at(.Permanent, message, "", "") }
+
+priv fn cw_print_err(e: FarmError, pretty: bool) -> i32 needs { std.sys.Stdio } {
+    let code = farm_err_code(e.kind); let text = ba_protocol.format_cli_error_json(code, e.message.clone(), e.fix.clone(), .None, pretty)
+    cf_write_err("${text}\n"); let rc = ba_protocol.exit_code_for_str(code); if rc != 0i32 { rc } else { 1i32 } }
+priv fn cw_has_env(env: FarmEnv, key: str) -> bool { FarmEnv.get(env, key).is_some() }
+priv fn cw_validate_session(session: str) -> Result<(), FarmError> {
+    if session.len() == 0u64 || session.len() > 64u64 {
+        return .Err(cw_valid_err("invalid session id", "A session id is 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit."))
+    }; let b0 = session.byte(0u64); if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9')) {
+        return .Err(cw_valid_err("invalid session id", "A session id is 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit."))
+    }; for i in 1..session.len() {
+        let b = session.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
+            return .Err(cw_valid_err("invalid session id", "A session id is 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit.")) } }
+    .Ok(()) }
+priv fn cw_is_hex_any(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false } }
+    true }
+priv fn cw_full_id(raw: str, what: str, want64: bool, want32: bool) -> Result<str, FarmError> {
+    let id = std.text.trim(raw.clone()); let wanted = if want64 && want32 { "64 or 32" } else if want64 { "64" } else { "32" }
+    let len_ok = (want64 && id.len() == 64u64) || (want32 && id.len() == 32u64); if len_ok && cw_is_hex_any(id.clone()) { return .Ok(std.text.ascii_lower_str(id)) }
+    .Err(cw_valid_err("${what} must be ${wanted} hex characters", cw_usage())) }
+priv fn cw_validate_worker_id(s: str) -> Result<Hash32, FarmError> {
+    let id = cw_full_id(s, "worker id", true, false)?
+    let raw = match hex_decode_32(id) { .Ok(v) => v, .Err(_) => return .Err(cw_valid_err("worker id must be 64 hex characters", cw_usage())) }
+    .Ok(Hash32 { raw: raw }) }
+priv fn cw_validate_invite_id(s: str) -> Result<Id16, FarmError> {
+    let id = cw_full_id(s, "id", false, true)?
+    let raw = match hex_decode_16(id) { .Ok(v) => v, .Err(_) => return .Err(cw_valid_err("id must be 64 or 32 hex characters", cw_usage())) }
+    .Ok(Id16 { raw: raw }) }
+priv fn cw_valid_cloud_ticket(s: str) -> bool { cf_validate_cloud_ticket(s) }
+priv fn cw_ticket_too_long() -> FarmError {
+    cw_valid_err("the ticket is longer than 8192 bytes", "Copy only the one line 'ba worker host' printed; a ticket is smaller than 8 KiB.") }
+priv fn cw_ticket_text(raw: str) -> Result<str, FarmError> {
+    let ticket = str_strip_bom_crlf(raw); if ticket.len() > cw_MAX_TICKET_BYTES { return .Err(cw_ticket_too_long()) }
+    if ticket.len() == 0u64 {
+        return .Err(cw_valid_err("no ticket was given",
+            "Copy the ticket that 'ba worker host' printed, or write one line to a private pipe for 'ba worker join -'."))
+    }
+    for i in 0..ticket.len() {
+        let b = ticket.byte(i); if b < 33u8 || b > 126u8 {
+            return .Err(cw_valid_err("the ticket has characters a ticket never contains (it is one line of printable ASCII)",
+                "Copy the ticket exactly; a newline, space or non-ASCII character means the input is not a ticket."))
+        } }
+    .Ok(ticket) }
+priv fn cw_read_piped_ticket() -> Result<str, FarmError> needs { FarmOs } {
+    let line = Vec.new<u8>(); let done = false; while !done {
+        let buf = Vec.filled(1u64, 0u8); let n: u64 = 0u64; let rc = FarmOs.fd_read(0i32, mut buf, -1i32, mut n); if rc == -2i32 { continue }
+        if rc != 0i32 || n == 0u64 { done = true; continue }
+        let b = buf[0u64]; if b == 10u8 { done = true; continue }; if line.len() >= cw_MAX_TICKET_BYTES { return .Err(cw_ticket_too_long()) }
+        line.push(b)
+    }; let start: u64 = 0u64; if line.len() >= 3u64 && line[0u64] == 239u8 && line[1u64] == 187u8 && line[2u64] == 191u8 { start = 3u64 }
+    let end = line.len(); if end > start && line[end - 1u64] == 13u8 { end = end - 1u64 }
+    let cleaned = Vec.new<u8>(); let ci: u64 = start; while ci < end { cleaned.push(line[ci]); ci = ci + 1u64 }
+    let text = try { std.text.from_utf8_slice(cleaned.view_of())? } catch {
+        std.Malformed { .. } => return .Err(cw_valid_err("the ticket on stdin is not text", "Write the ticket as one line of printable ASCII."))
+    }; cw_ticket_text(text) }
+priv fn cw_single_arg(a: str) -> Vec<str> { let v = Vec.with_capacity<str>(1u64); v.push(a.clone()); v }
+priv fn cw_two_args(a: str, b: str) -> Vec<str> { let v = Vec.with_capacity<str>(2u64); v.push(a.clone()); v.push(b.clone()); v }
+priv fn cw_three_args(a: str, b: str, c: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(3u64); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v }
+
+priv fn cw_parse(args: Vec<str>, g: cf_Globals) -> Result<cw_Verb, FarmError> {
+    if g.has_token { return .Err(cw_parse_err("worker never takes a token value in argv", cw_usage())) }
+    if args.len() == 0u64 { return .Err(cw_parse_err("ba worker needs join, invite, host, unhost or revoke", cw_usage())) }
+    let verb = args[0u64]; let rest_len = args.len() - 1u64; if verb == "join" {
+        if rest_len == 0u64 { return .Ok(.Join) }
+        if rest_len == 1u64 && args[1u64] == "-" { return .Ok(.JoinStdin) }
+        if rest_len == 2u64 && args[1u64] == "--token" && args[2u64] == "--ephemeral" { return .Ok(.JoinEphemeral) }
+        if rest_len == 1u64 { return .Err(cw_parse_err("worker join accepts '-' or '--token --ephemeral'", cw_usage())) }
+        return .Err(cw_parse_err("too many arguments for worker join", cw_usage()))
+    }; if verb == "invite" {
+        let lifetime: u64 = if rest_len == 0u64 { 0u64 } else if rest_len == 2u64 && args[1u64] == "--lifetime" {
+            match parse_u64_strict(args[2u64].clone()) { .Some(v) => v, .None => return .Err(cw_valid_err(
+                "invite lifetime must be 0 (unbounded) or a positive integer in seconds", "")) }
+        } else { return .Err(cw_parse_err("worker invite accepts only --lifetime SECONDS", cw_usage())) }; cw_validate_session(g.session.clone())?
+        return .Ok(.Invite(lifetime))
+    }; if verb == "host" || verb == "unhost" {
+        let pos = Vec.new<str>(); let i: u64 = 1u64; while i < args.len() {
+            let token = args[i]; if token.starts_with("-") { return .Err(cw_parse_err("worker host takes a session name and a worker id, not flags", cw_usage())) }
+            pos.push(token.clone()); i = i + 1u64
+        }; let session = ""; let worker_raw = ""; if pos.len() == 1u64 { session = g.session.clone(); worker_raw = pos[0u64].clone() }
+        else if pos.len() == 2u64 {
+            if g.has_session {
+                return .Err(cw_parse_err("the session is named twice: --session and the first argument",
+                    "Name it once: ba --session NAME worker host <worker-id>."))
+            }
+            session = pos[0u64].clone(); worker_raw = pos[1u64].clone()
+        } else if pos.len() == 0u64 { return .Err(cw_parse_err("ba worker host needs a worker id", cw_usage())) }
+        else { return .Err(cw_parse_err("worker host takes at most a session name and a worker id", cw_usage())) }; cw_validate_session(session.clone())?
+        let worker = cw_full_id(worker_raw, "worker id", true, false)?
+        if verb == "unhost" { return .Ok(.Unhost(session, worker)) }
+        return .Ok(.Host(session, worker))
+    }; if verb == "revoke" {
+        if rest_len == 1u64 && !args[1u64].starts_with("-") {
+            let id = cw_full_id(args[1u64].clone(), "id", true, true)?
+            return .Ok(.Revoke(id))
+        }; if rest_len == 0u64 { return .Err(cw_parse_err("ba worker revoke needs an id", cw_usage())) }
+        return .Err(cw_parse_err("worker revoke takes exactly one id (a worker or an invite id)", cw_usage())) }
+    .Err(cw_parse_err("unknown worker verb; expected join, invite, host, unhost or revoke", cw_usage())) }
+
+priv fn cw_runtime_override(env: FarmEnv, g: cf_Globals) -> str needs { std.sys.Env, std.sys.Fs } {
+    if g.runtime_root.len() == 0u64 { return "" }
+    cf_paths_for_runtime(env, g.runtime_root.clone()).runtime_root }
+priv fn cw_capture(env: FarmEnv, g: cf_Globals, args: Vec<str>, stdin_data: Option<str>, is_host: bool) -> Result<cf_Capture, FarmError> needs { FarmOs, std.sys.Env, std.sys.Fs } {
+    let host_mode = is_host || (args.len() > 0u64 && args[0u64] == "host")
+    cf_spawn_capture(env.clone(), args, stdin_data, cw_runtime_override(env, g), host_mode) }
+priv fn cw_capture_ok(env: FarmEnv, g: cf_Globals, args: Vec<str>, what: str) -> Result<cf_Capture, FarmError> needs { FarmOs, std.sys.Env, std.sys.Fs } {
+    let out = cw_capture(env, g, args, .None, false)?
+    if out.code == 0i32 && out.sig == 0i32 { return .Ok(out) }
+    let raw_detail = std.text.trim(std.text.from_utf8_lossy(out.err.view_of())).clone()
+    let status = if out.sig == 0i32 { "ba daemon exit ${out.code}" } else { "ba daemon was terminated" }
+    let message = if raw_detail.len() == 0u64 { "${what} failed (${status})" } else { "${what} failed (${status}): ${raw_detail}" }
+    .Err(cw_daemon_err(message, "Check the daemon log; ba worker runs ba daemon serve from this ba executable, in this runtime folder.")) }
+priv fn cw_daemon_raw_argv(env: FarmEnv, args: Vec<str>) -> Result<Vec<str>, FarmError> needs { FarmOs, std.sys.Fs } {
+    let full = Vec.with_capacity<str>(args.len()); for a in args { full.push(a.clone()) }
+    if env.self_exe.len() > 0u64 { return .Ok(farm_daemon_argv_for(env.self_exe.clone(), full)) }
+    let av = try { farm_daemon_argv(full)? } catch { FosError { msg, .. } => return .Err(farm_err(.Io, msg)) }
+    .Ok(av) }
+priv fn cw_handoff(env: FarmEnv, g: cf_Globals, args: Vec<str>, ticket: Option<str>) -> Result<i32, FarmError> needs { FarmOs, std.sys.Env, std.sys.Fs } {
+    let full = Vec.with_capacity<str>(args.len() + 1u64); full.push("--farm-admin".clone()); for a in args { full.push(a.clone()) }
+    let argv = cw_daemon_raw_argv(env.clone(), full)?
+    let child_env = cf_admin_env(env.clone(), cw_runtime_override(env.clone(), g.clone()), false); let has_ticket = ticket.is_some()
+    let opts = FosSpawnOpts { exact_env: true, pipe_stdin: has_ticket, null_stdin: !has_ticket, close_extra_fds: true }
+    let child = try { fos_spawn(argv, child_env, "", opts)? } catch {
+        FosError { msg, .. } => return .Err(cw_conn_err("cannot run ba daemon serve: ${msg}",
+            "Use a complete ba executable: ba worker runs ba daemon serve from itself and never searches PATH or the working directory."))
+    }
+    if ticket is .Some(t) { let bytes = std.bytes.of_str("${t}\n"); let _ = try { let _ = fos_write_all(child.in_fd, bytes, -1i32)?; true } catch { _ => false }
+        let _ = FarmOs.fd_close(child.in_fd)
+    }; let exit_v = try { fos_wait_pid(child.pid, -1i32)? } catch { FosError { msg, .. } => return .Err(cw_conn_err("cannot wait for ba daemon: ${msg}", "")) }
+    if exit_v is .Some(ex) { if ex.sig != 0i32 { return .Ok(1i32) }; return .Ok(ex.code) }
+    .Ok(1i32) }
+priv fn cw_worker_id(env: FarmEnv, g: cf_Globals) -> Result<(str, bool), FarmError> needs { FarmOs, std.sys.Env, std.sys.Fs } {
+    let cap = cw_capture_ok(env, g, cw_single_arg("id"), "ba daemon serve --farm-admin id")?
+    let text = try { std.text.from_utf8_slice(cap.out.view_of())? } catch {
+        std.Malformed { .. } => return .Err(cw_daemon_err("ba daemon did not report a worker id",
+            "Run a matching ba executable: ba daemon serve must support '--farm-admin id'."))
+    }
+    let words = std.text.split_whitespace(text.clone()); let hex = if words.len() > 0u64 { words[0u64].clone() } else { "" }; let paired = false
+    if words.len() > 1u64 {
+        if words[1u64] == "paired" { paired = true } else {
+            return .Err(cw_daemon_err("ba daemon did not report a worker id",
+                "Run a matching ba executable: ba daemon serve must support '--farm-admin id'."))
+        }
+    }
+    if words.len() > 2u64 || hex.len() != 64u64 || !cw_is_hex_any(hex.clone()) {
+        return .Err(cw_daemon_err("ba daemon did not report a worker id", "Run a matching ba executable: ba daemon serve must support '--farm-admin id'.")) }
+    .Ok((std.text.ascii_lower_str(hex), paired)) }
+
+priv fn cw_disposable_allowed(name: str) -> bool {
+    name == "BAKU_RUNTIME_DIR" || name == "BAKU_STATE_DIR" || name == "BAKU_CONFIG" || name == "BAKU_GPU"
+        || name == "BAKU_GPU_SLOT_PREFIX" || name == "BAKU_CYCLES_DEVICE" || name == "BAKU_FARM_CACHE_GB"
+        || name == "BAKU_SHARED_CACHE_DIR" || name == "BAKU_CACHE_DIR" || name == "BA_CACHE_DIR"
+        || name == "BA_CYCLES_WORKER" || name == "BLOOD" || name == "BLOOD_CACHE_DIR" || name == "LIBRARY_PATH"
+        || name == "PATH" || name == "XDG_CONFIG_HOME" || name == "XDG_STATE_HOME" || name == "XDG_CACHE_HOME"
+        || name == "HOME" || name == "TMPDIR" || name == "USERPROFILE" || name == "LOCALAPPDATA" || name == "APPDATA"
+        || name == "SystemRoot" || name == "WINDIR" || name == "TEMP" || name == "TMP"
+}
+priv fn cw_disposable_env(env: FarmEnv, rt: str) -> Vec<str> {
+    let out = Vec.new<str>(); for kv in env.vars.clone() {
+        if cw_disposable_allowed(kv.key.clone()) { if rt.len() > 0u64 && kv.key == "BAKU_RUNTIME_DIR" { continue }
+            out.push("${kv.key}=${kv.value}") }
+    }; let bt = FarmEnv.get(env.clone(), "RUST_BACKTRACE") ?? "1"
+    out.push("RUST_BACKTRACE=${bt}"); if rt.len() > 0u64 { out.push("BAKU_RUNTIME_DIR=${rt}") }
+    out }
+priv fn cw_trim_diagnostic(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes); let start: u64 = 0u64; while start < text.len() && text.byte(start) == 10u8 { start = start + 1u64 }
+    let end: u64 = text.len(); let going = true; while going && end > start {
+        let b = text.byte(end - 1u64); if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 { end = end - 1u64 } else { going = false } }
+    text[start..end].clone() }
+priv fn cw_sig_number(sig: std.sys.Signal) -> i32 {
+    match sig { .Int => 2i32, .Term => 15i32, .Hup => 1i32, .Quit => 3i32, .Usr1 => 10i32, .Usr2 => 12i32 } }
+priv fn cw_read_nonblock(fd: i32, mut out: Vec<u8>) -> u64 needs { FarmOs } {
+    let got: u64 = 0u64; let running = true; while running {
+        let polled = FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32); if polled <= 0i32 { running = false; continue }
+        let buf = Vec.filled(4096u64, 0u8); let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut buf, 0i32, mut n)
+        if rc != 0i32 || n == 0u64 { running = false } else { out.push_bytes(buf.view_of()[0u64..n]); got = got + n } }
+    got }
+priv fn cw_ephemeral(env: FarmEnv, g: cf_Globals) -> Result<i32, FarmError>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Poll, FarmOs, FarmHost, ba_supervisor.SupOs } {
+    let ticket = ""; let have_ticket = false
+    match FarmEnv.get(env.clone(), "BAKU_JOIN_TOKEN") {
+        .Some(v) => { let _ = FarmOs.unsetenv(std.bytes.of_str("BAKU_JOIN_TOKEN")); ticket = str_strip_bom_crlf(v); have_ticket = true },
+        .None => {},
+    }; if !have_ticket {
+        if FarmOs.is_tty_fd(0i32) != 0i32 { return .Err(cw_valid_err("provide BAKU_JOIN_TOKEN or a private stdin pipe for the cloud ticket", "")) }
+        ticket = cw_read_piped_ticket()?
+    }; if !cw_valid_cloud_ticket(ticket.clone()) { return .Err(cw_valid_err("invalid cloud ticket", "")) }
+    let argv = cw_daemon_raw_argv(env.clone(), cw_two_args("--farm-worker".clone(), "--ephemeral".clone()))?
+    let child_env = cw_disposable_env(env.clone(), cw_runtime_override(env.clone(), g.clone()))
+    let opts = FosSpawnOpts { exact_env: true, pipe_stdin: true, null_stdout: true, pipe_stderr: true, close_extra_fds: true }
+    let child = try { fos_spawn(argv, child_env, "", opts)? } catch {
+        FosError { msg, .. } => return .Err(cw_conn_err("cannot run ba daemon serve: ${msg}",
+            "Use a complete ba executable: ba worker runs ba daemon serve from itself and never searches PATH or the working directory."))
+    }
+    let sent = try { let _ = fos_write_all(child.in_fd, std.bytes.of_str("${ticket}\n"), -1i32)?; true } catch { _ => false }
+    if !sent { let _ = try { let _ = fos_kill_pg(child.pid, 9i32)?; true } catch { _ => false } }
+    let sigs = Vec.with_capacity<std.sys.Signal>(2u64); sigs.push(.Int); sigs.push(.Term)
+    let watcher = try { std.sys.Signals.open(sigs)? } catch { std.sys.IoError { .. } => return .Err(cw_internal_err("cannot watch termination signals for the cloud worker")) }
+    let detail_bytes = Vec.new<u8>(); let done = false; let exit_v: Option<FosExit> = .None; while !done {
+        let sig_opt: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+        if sig_opt is .Some(sig) { let _ = try { let _ = fos_kill_pg(child.pid, cw_sig_number(sig))?; true } catch { _ => false } }
+        let _ = cw_read_nonblock(child.err_fd, mut detail_bytes)
+        let waited: Option<FosExit> = try { fos_wait_pid(child.pid, 0i32)? } catch { FosError { .. } => .None }
+        if waited is .Some(ex) { exit_v = .Some(ex); done = true } else { sleep_ms(25u64) }
+    }; let tail = cf_read_fd_all(child.err_fd); detail_bytes.push_bytes(tail.view_of()); let _ = FarmOs.fd_close(child.err_fd); let _ = FarmOs.fd_close(child.in_fd)
+    let _ = try { std.sys.Signals.close(move watcher)?; true } catch { std.sys.IoError { .. } => false }
+    let status = if exit_v is .Some(ex) { if ex.sig != 0i32 { "signal: ${ex.sig}" } else { "exit status: ${ex.code}" } } else { "exit status: 1" }
+    let ok_exit = if exit_v is .Some(ex) { ex.sig == 0i32 && ex.code == 0i32 } else { false }; let detail = cw_trim_diagnostic(detail_bytes.view_of())
+    if !sent || !ok_exit { if detail.len() == 0u64 { return .Err(cw_conn_err("cloud worker failed (${status})", "")) }
+        return .Err(cw_conn_err("cloud worker failed (${status}): ${detail}", "")) }
+    .Ok(0i32) }
+priv fn cw_join(env: FarmEnv, g: cf_Globals, ephemeral: bool, stdin_ticket: bool) -> Result<i32, FarmError>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Poll, FarmOs, FarmHost, ba_supervisor.SupOs } {
+    if ephemeral { return cw_ephemeral(env, g) }
+    let pair = cw_worker_id(env.clone(), g.clone())?
+    let wid_hex = pair.0; let paired = pair.1; std.sys.Stdio.eprintln(wid_hex.clone()); if stdin_ticket {
+        if FarmOs.is_tty_fd(0i32) != 0i32 {
+            return .Err(cw_valid_err("'join -' reads its ticket from stdin, and stdin is this terminal",
+                "Run 'ba worker join' for a hidden terminal prompt, or pipe one ticket line into 'ba worker join -'."))
+        }; let ticket = cw_read_piped_ticket()?
+        return cw_handoff(env, g, cw_single_arg("join".clone()), .Some(ticket))
+    }; if paired {
+        std.sys.Stdio.eprintln("[ba] this worker is already paired; resuming the pinned home.".clone())
+        return cw_handoff(env, g, cw_single_arg("resume".clone()), .None)
+    }; if FarmOs.is_tty_fd(0i32) == 0i32 {
+        return .Err(cw_valid_err("'ba worker join' prompts on the terminal, but stdin is not one",
+            "Use 'ba worker join -' and write one ticket line to its stdin from a private pipe."))
+    }; let typed = try { fos_read_password("Ticket from home (input hidden): ".clone())? } catch { FosError { msg, .. } =>
+        return .Err(cw_valid_err("cannot read the ticket from the terminal: ${msg}", "Use 'ba worker join -' and write one ticket line to its stdin from a private pipe.")) }
+    let ticket = cw_ticket_text(typed)?
+    cw_handoff(env, g, cw_single_arg("join".clone()), .Some(ticket)) }
+priv fn cw_invite(env: FarmEnv, g: cf_Globals, lifetime_s: u64) -> Result<i32, FarmError>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, FarmOs, FarmHost, ba_supervisor.SupOs } {
+    if g.socket.len() > 0u64 || cw_has_env(env.clone(), "BAKU_SOCKET") {
+        return .Err(cw_valid_err("cloud invitations require a named local session", ""))
+    }; let is_fifo = try { let st = fos_fstat(1i32)?; st.kind == FOS_KIND_FIFO } catch { FosError { .. } => false }
+    if !(FarmOs.is_pipe_fd(1i32) != 0i32 || is_fifo) { return .Err(cw_valid_err("worker invite requires a private stdout pipe", "")) }
+    let cap = cw_capture(env.clone(), g.clone(), cw_three_args("invite".clone(), g.session.clone(), "${lifetime_s}".clone()), .None, false)?
+    if !(cap.code == 0i32 && cap.sig == 0i32) {
+        return .Err(cw_daemon_err("cannot issue cloud invitation", "Check the broker and enable relay in farm-policy.json (loopback for isolated tests).")) }
+    let v = try { std.json.decode_value_bytes(cap.out.view_of(), 64u64)? } catch { std.json.Bad { .. } => return .Err(cw_daemon_err("invalid cloud invitation reply", "")) }
+    if !std.json.Value.is_object(v.clone()) { return .Err(cw_daemon_err("invalid cloud invitation reply", "")) }
+    let id = cf_val_str(v.clone(), "id") ?? ""; let token = cf_val_str(v.clone(), "token") ?? ""
+    if !is_lower_hex_exact(id.clone(), 32u64) || !cw_valid_cloud_ticket(token.clone()) {
+        return .Err(cw_daemon_err("invalid cloud invitation reply", ""))
+    }; std.sys.Stdio.eprintln("invite ${id} (public render selector)")
+    let wrote = try { std.sys.Stdio.write_out(std.bytes.of_str("${token}\n"))?; true } catch { std.sys.IoError { .. } => false }; if !wrote {
+        match cw_capture(env.clone(), g, cw_two_args("revoke".clone(), id.clone()), .None, false) { .Ok(_) => {}, .Err(_) => {} }
+        return .Err(cw_conn_err("cannot deliver cloud ticket", "")) }
+    .Ok(0i32) }
+priv fn cw_host(env: FarmEnv, g: cf_Globals, session: str, worker: Hash32) -> Result<i32, FarmError>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, FarmOs, FarmHost, ba_supervisor.SupOs } {
+    let worker_hex = hex_32(worker.raw)
+    let msg = "[ba] granting '${session}' render access to worker ${worker_hex} shares that session's whole exact copy with that "
+    msg.push("machine, including linked libraries and assets under BAKU_FARM_ASSET_ROOT or the detected shot project, packed media, ")
+    msg.push("embedded texts, unused datablocks and source-path strings. This named render grant survives session shutdown until ")
+    msg.push("unhost or revoke. Grant only machines you control, and keep separate sessions for separate trust groups.")
+    std.sys.Stdio.eprintln(msg)
+    let cap = cw_capture_ok(env, g, cw_three_args("host".clone(), session.clone(), worker_hex.clone()), "ba daemon serve --farm-admin host")?
+    cf_write_out(std.text.from_utf8_lossy(cap.out.view_of())); cf_write_err(std.text.from_utf8_lossy(cap.err.view_of())); if cap.out.len() == 0u64 {
+        std.sys.Stdio.eprintln("[ba] ${worker_hex} was already trusted for session '${session}': no ticket to hand over.") }
+    .Ok(0i32) }
+priv fn cw_unhost(env: FarmEnv, g: cf_Globals, session: str, worker: Hash32) -> Result<i32, FarmError>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, FarmOs, FarmHost, ba_supervisor.SupOs } {
+    let worker_hex = hex_32(worker.raw)
+    let _ = cw_capture_ok(env, g, cw_three_args("unhost".clone(), session.clone(), worker_hex.clone()), "ba daemon serve --farm-admin unhost")?
+    cf_write_out("unhosted ${worker_hex} from ${session}\n".clone())
+    .Ok(0i32) }
+priv fn cw_revoke_with(env: FarmEnv, g: cf_Globals, id: str) -> Result<i32, FarmError>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, FarmOs, FarmHost, ba_supervisor.SupOs } {
+    let _ = cw_capture_ok(env, g, cw_two_args("revoke".clone(), id.clone()), "ba daemon serve --farm-admin revoke")?
+    cf_write_out("revoked ${id}\n".clone())
+    .Ok(0i32) }
+pub fn cworker_run(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Poll, FarmOs, FarmHost, ba_supervisor.SupOs } {
+    let g = cf_globals_from_bsl(globals_bsl, env.clone()); let pretty = g.pretty; let hi: u64 = 0u64; while hi < args.len() {
+        let a = args[hi]; if a == "--" { break }; if a == "-h" || a == "--help" { cf_print_text(cw_usage()); return 0 }; hi = hi + 1u64
+    }; let verb = match cw_parse(args, g.clone()) { .Ok(v) => v, .Err(e) => return cw_print_err(e, pretty) }; let res: Result<i32, FarmError> = match verb {
+        .Join => cw_join(env, g, false, false),
+        .JoinStdin => cw_join(env, g, false, true),
+        .JoinEphemeral => cw_join(env, g, true, false),
+        .Invite(lifetime) => cw_invite(env, g, lifetime),
+        .Host(session, worker) => { match cw_validate_worker_id(worker) { .Ok(h) => cw_host(env, g, session, h), .Err(e) => Result.Err(e) } },
+        .Unhost(session, worker) => { match cw_validate_worker_id(worker) { .Ok(h) => cw_unhost(env, g, session, h), .Err(e) => Result.Err(e) } },
+        .Revoke(id) => cw_revoke_with(env, g, id), }
+    match res { .Ok(rc) => rc, .Err(e) => cw_print_err(e, pretty) } }

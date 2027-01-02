@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Single-source-of-truth Home broker coordinator wrapping Scheduler.
+pub struct BrokerRefusal {
+    pub reason: str, pub detail: str, pub hint: str, pub worker: str, pub error_code: str,
+    pub has_capacity: bool, pub required_bytes: u64, pub available_bytes: u64, pub matches: Vec<str>,
+}
+pub struct BrokerPeer {
+    pub id: [u8; 32], pub epoch: u64, pub role_cloud: bool, pub ephemeral: bool, pub name: str, pub hostname: str,
+    pub bsg1: Bsg1Profile, pub devices: Vec<Device>, pub gpu_arch: str, pub os_abi: str, pub cluster_id: str,
+    pub routes: Vec<Route>, pub conn_info: ConnInfo, pub cache_used: u64, pub cache_budget: u64, pub outbox_frames: u64,
+    pub health_status: str, pub ineligibility: Option<str>, pub reason: Option<str>, pub disconnected_at_ms: Option<u64>,
+    pub grace_ms: u64, pub invite_id: Option<Id16>, pub expires_at_s: u64, pub ext_caps: ExtCaps,
+    pub max_scene_bytes: Option<u64>, pub read_only: bool, pub connected: bool, pub last_rx_ms: u64, pub conn_gen: u64,
+    pub cached_digests_count: u64, pub bytes_uploaded: u64, pub hb_staging: bool, pub hb_remote_stage: u8 = 0u8, pub hello_ok: bool = true, pub cached_digests: Vec<[u8; 32]> = Vec.new<[u8; 32]>(), pub granted_digests: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
+}
+pub struct BrokerLane {
+    pub peer_id: [u8; 32], pub verified: u64, pub retries: u64, pub stale: u64, pub home_bytes: u64, pub peer_bytes: u64,
+    pub cache_hit_bytes: u64, pub p2p_succeeded: u64, pub p2p_fallbacks: u64, pub render_ms: u64, pub stage_ms: u64,
+    pub frames: Vec<i32>,
+}
+pub struct BrokerFrameEvent {
+    pub ordinal: u32, pub frame: i32, pub sha256: [u8; 32], pub len: u64, pub format: str, pub peer: [u8; 32],
+    pub is_home: bool, pub blob_digest: [u8; 32], pub bytes: Vec<u8>,
+}
+pub struct BrokerProvenanceRow { pub frame: i32, pub cycles: Device, pub sha256: [u8; 32], pub elapsed_ms: u64, pub received_ms: u64 }
+pub enum BrokerRunEvent {
+    FrameReady { ordinal: u32, frame: i32, sha256: [u8; 32], len: u64, format: str, peer: [u8; 32] },
+    HomeRender { task_id: u64, lease_token: u64, ordinal: u32, unit: Unit },
+    RemoteDone { result: Vec<u8>, out_manifest: Option<[u8; 32]>, out_scene_bytes: u64, seeder: [u8; 32] },
+    Complete, Failed { code: str, message: str }, Cancelled, Progress { done: u64, total: u64, stage: str },
+}
+pub struct BrokerRun {
+    pub run_id: Id16, pub job_id: u64, pub session_id: str, pub job_name: Option<str>, pub is_remote_run: bool,
+    pub is_remote_only: bool, pub skip_home: bool, pub cloud_only: bool, pub foreground: bool, pub spec: RunSpec,
+    pub remote_spec: Option<RemoteRunSpec>, pub manifest_digest: [u8; 32], pub scene_bytes: u64, pub file_format: str,
+    pub ext_extra: Vec<u8>, pub task_ids: Vec<u64>, pub task_to_ordinal: std.Map<u64, u32>, pub swarm_last_issued: u64,
+    pub swarm_producer: Option<[u8; 32]>, pub gateway_by_cluster: std.Map<str, [u8; 32]>, pub lanes: Vec<BrokerLane>,
+    pub published: Set<u32>, pub pending_events: std.VecDeque<BrokerRunEvent>, pub remote_result: Option<Vec<u8>>,
+    pub out_manifest: Option<[u8; 32]>, pub out_scene_bytes: u64, pub seeder: Option<[u8; 32]>, pub created_ms: u64,
+    pub started_ms: Option<u64>, pub finished_ms: Option<u64>, pub error_code: str, pub error_msg: str, pub stage: str,
+    pub cancelled_predispatch: bool, pub home_bytes_total: u64, pub peer_bytes_total: u64, pub cache_hit_bytes_total: u64,
+    pub p2p_succeeded_total: u64, pub p2p_fallbacks_total: u64, pub allowed_peers: Vec<[u8; 32]>,
+    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64, pub final_inspect: Option<JobInspect> = .None, pub final_winners: Vec<Option<[u8; 32]>> = Vec.new<Option<[u8; 32]>>(), pub manifest_len: u64 = 0u64, pub seed_chunks: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
+}
+pub struct BrokerState {
+    pub home_id: [u8; 32], pub seed: [u8; 32], pub epoch: u64, pub policy: FarmPolicy, pub paths: FarmPaths,
+    pub bsg1: Bsg1Profile, pub home_devices: Vec<Device>, pub home_gpu_arch: str, pub created_ms: u64,
+    pub sched: Scheduler, pub peers: Vec<BrokerPeer>, pub grants: Vec<CloudGrant>, pub permits: Vec<CloudPermit>,
+    pub waiters: Vec<BrokerWaiter>, pub runs: Vec<BrokerRun>, pub cloud_summary: CloudStatusSummary, pub reason: Option<str>,
+    pub stale_rejections: u64, pub cache_used_bytes: u64, pub cache_budget_bytes: u64, pub cache_chunks: u64,
+    pub cache_evictions: u64, pub revoked_peers: Vec<[u8; 32]>, pub changed_seq: u64, pub last_unix_s: u64 = 0u64, pub boot_gen: u64 = 0u64, pub home_persisting: Vec<(u64, u64)> = Vec.new<(u64, u64)>(), pub upload_pins: std.Map<str, BrokerUploadSet> = std.Map.new<str, BrokerUploadSet>(),
+}
+pub struct BrokerTickOut {
+    pub events: Vec<SchedEvent>, pub revoked_peers: Vec<[u8; 32]>, pub offline_peers: Vec<[u8; 32]>,
+    pub swarm_revoke: Vec<u64>, pub jobs_done: Vec<u64>, pub jobs_failed: Vec<(u64, u64)>,
+}
+pub fn BrokerPeer.new(id: [u8; 32], epoch: u64, now_ms: u64) -> BrokerPeer {
+    BrokerPeer { id, epoch, role_cloud: false, ephemeral: false, name: "".clone(), hostname: "".clone(),
+        bsg1: Bsg1Profile { bsg1_schema_hash: Hash32 { raw: [0u8; 32] }, cycles_worker_version: 1u32, ocio_hash: Hash32 { raw: [0u8; 32] }, gpu: "CPU".clone() },
+        devices: Vec.new<Device>(), gpu_arch: "".clone(), os_abi: "".clone(), cluster_id: "".clone(), routes: Vec.new<Route>(),
+        conn_info: ConnInfo.empty(), cache_used: 0u64, cache_budget: 0u64, outbox_frames: 0u64, health_status: "unknown".clone(),
+        ineligibility: .None, reason: .None, disconnected_at_ms: .None, grace_ms: DEFAULT_GRACE_MS, invite_id: .None,
+        expires_at_s: 0u64, ext_caps: ExtCaps { target: "".clone(), has_blood: false, installed: Vec.new<InstalledExt>() },
+        max_scene_bytes: .None, read_only: false, connected: true, last_rx_ms: now_ms, conn_gen: 0u64, cached_digests_count: 0u64, bytes_uploaded: 0u64, hb_staging: false }
+}
+pub fn broker_lane_new(peer_id: [u8; 32]) -> BrokerLane {
+    BrokerLane { peer_id, verified: 0u64, retries: 0u64, stale: 0u64, home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64,
+        p2p_succeeded: 0u64, p2p_fallbacks: 0u64, render_ms: 0u64, stage_ms: 0u64, frames: Vec.new<i32>() } }
+pub fn broker_refusal(reason: str, detail: str, hint: str) -> BrokerRefusal {
+    BrokerRefusal { reason: reason.clone(), detail: detail.clone(), hint: hint.clone(), worker: "".clone(), error_code: "".clone(),
+        has_capacity: false, required_bytes: 0u64, available_bytes: 0u64, matches: Vec.new<str>() } }
+priv fn bk_quota_refusal(worker: str, required: u64, available: u64) -> BrokerRefusal {
+    let r = broker_refusal("worker_quota", "scene exceeds worker scene quota", "Use a worker with a larger max_scene_bytes quota or a smaller scene.")
+    r.worker = worker.clone(); r.has_capacity = true; r.required_bytes = required; r.available_bytes = available; r
+}
+priv fn bk_invalid_permit() -> BrokerRefusal {
+    broker_refusal("invalid_permit", "cloud-only render refused: cloud permit is missing, expired, or already consumed", "Retry the cloud render to obtain a fresh permit.")
+}
+priv fn bk_refuse_worker(reason: str, detail: str, hint: str, wid: [u8; 32]) -> BrokerRefusal {
+    let r = broker_refusal(reason, detail, hint); r.worker = hex_32(wid); r
+}
+pub fn broker_primary_device(devs: Vec<Device>) -> Device { if devs.len() > 0u64 { devs[0u64] } else { .Cpu } }
+priv fn bk_worker_caps(p: BrokerPeer) -> WorkerCaps {
+    let kinds = Vec.new<DeviceKind>(); for i in 0..p.devices.len() { kinds.push(broker_device_kind(p.devices[i])) }
+    WorkerCaps { os_abi: p.os_abi.clone(), gpu_arch: p.gpu_arch.clone(), devices: kinds, is_cloud: p.role_cloud,
+        is_home: false, cluster_id: p.cluster_id.clone(), slots: 1u64 }
+}
+priv fn bk_peer_index(st: BrokerState, id: [u8; 32]) -> Option<u64> {
+    for i in 0..st.peers.len() { if st.peers[i].id == id { return .Some(i) } }; .None }
+priv fn bk_run_index(st: BrokerState, run_id: Id16) -> Option<u64> {
+    for i in 0..st.runs.len() { if id16_eq(st.runs[i].run_id, run_id) { return .Some(i) } }; .None }
+priv fn bk_run_by_job(st: BrokerState, job_id: u64) -> Option<u64> {
+    for i in 0..st.runs.len() { if st.runs[i].job_id == job_id { return .Some(i) } }; .None }
+priv fn bk_run_by_task(st: BrokerState, task_id: u64) -> Option<u64> {
+    for i in 0..st.runs.len() { if std.Map.contains(st.runs[i].task_to_ordinal, task_id) { return .Some(i) } }; .None }
+priv fn bk_cluster_key(c: str) -> str { if c.len() > 0u64 { c.clone() } else { "lan".clone() } }
+priv fn bk_peer_lt(a: [u8; 32], b: [u8; 32]) -> bool { for i in 0..32u64 { if a[i] != b[i] { return a[i] < b[i] } }; false }
+priv fn bk_clear_producer(mut st: BrokerState, peer: [u8; 32]) -> Vec<u64> {
+    let jobs = Vec.new<u64>()
+    for i in 0..st.runs.len() {
+        if st.runs[i].swarm_producer is .Some(prod) && prod == peer {
+            st.runs[i].swarm_producer = .None; let jid = st.runs[i].job_id
+            if jid != 0u64 && !jobs.contains(jid) { jobs.push(jid) }
+        }
+    }; jobs }
+pub fn BrokerState.new(home_id: [u8; 32], seed: [u8; 32], epoch: u64, policy: FarmPolicy, paths: FarmPaths,
+  bsg1: Bsg1Profile, home_devices: Vec<Device>, home_gpu_arch: str, now_ms: u64) -> BrokerState {
+    let cache_budget = match policy.cache_budget_gb { .Some(gb) => if gb > std.u64.MAX / 1073741824u64 { std.u64.MAX } else { gb * 1073741824u64 }, .None => 0u64 }
+    let cluster = match policy.cluster_id { .Some(c) => c.clone(), .None => "".clone() }
+    let devs = Vec.new<Device>()
+    if home_devices.len() == 0u64 { devs.push(.Cpu) } else { for i in 0..home_devices.len() { devs.push(home_devices[i]) } }
+    let kinds = Vec.new<DeviceKind>(); for i in 0..devs.len() { kinds.push(broker_device_kind(devs[i])) }
+    let sched = Scheduler.new(SchedConfig { lease_window_ms: .Some(DEFAULT_LEASE_MS), max_hedges_per_task: .None,
+        hedge_min_age_ms: 5000u64, hedge_require_warm_or_staging: true })
+    let _ = sched.register_worker(home_id, WorkerCaps { os_abi: "".clone(), gpu_arch: home_gpu_arch.clone(), devices: kinds,
+        is_cloud: false, is_home: true, cluster_id: cluster.clone(), slots: 1u64 }, now_ms)
+    BrokerState { home_id, seed, epoch, policy: policy.clone(), paths: paths.clone(), bsg1: bsg1.clone(), home_devices: devs, home_gpu_arch: home_gpu_arch.clone(),
+        created_ms: now_ms, sched, peers: Vec.new<BrokerPeer>(), grants: Vec.new<CloudGrant>(), permits: Vec.new<CloudPermit>(),
+        waiters: Vec.new<BrokerWaiter>(), runs: Vec.new<BrokerRun>(), cloud_summary: CloudStatusSummary.empty(), reason: .None,
+        stale_rejections: 0u64, cache_used_bytes: 0u64, cache_budget_bytes: cache_budget, cache_chunks: 0u64,
+        cache_evictions: 0u64, revoked_peers: Vec.new<[u8; 32]>(), changed_seq: 1u64, boot_gen: if now_ms == 0u64 { 1u64 } else { now_ms } }
+}
+pub fn broker_peer_reconnecting(p: BrokerPeer, now_ms: u64) -> bool {
+    if p.connected { return false }; match p.disconnected_at_ms { .Some(t) => p.grace_ms > 0u64 && now_ms >= t && now_ms - t < p.grace_ms, .None => false } }
+pub fn broker_peer_grace_remaining_s(p: BrokerPeer, now_ms: u64) -> u64 {
+    if p.connected { return 0u64 }
+    match p.disconnected_at_ms {
+        .Some(t) => { if !(p.grace_ms > 0u64) || now_ms < t || now_ms - t >= p.grace_ms { return 0u64 }
+            let s = (p.grace_ms - (now_ms - t)) / 1000u64; if s == 0u64 { 1u64 } else { s } }, .None => 0u64 }
+}
+pub fn broker_peer_state(p: BrokerPeer, ins: WorkerInspect, now_ms: u64) -> str {
+    if !p.connected { if broker_peer_reconnecting(p, now_ms) { return "reconnecting".clone() }; return "offline".clone() }
+    if p.ineligibility is .Some(_) { return "offline".clone() }
+    if ins.state == .Busy || ins.active_leases > 0u64 { if p.hb_remote_stage > 0u8 { if broker_remote_stage_state(p.hb_remote_stage) is .Some(rs) { return rs } }; if ins.active_phase is .Some(.Staging) && p.hb_staging { return "staging".clone() }; return "rendering".clone() }
+    if ins.yielded || ins.state == .Yielded { return "yielded".clone() }
+    if ins.state == .Reconnecting { return "reconnecting".clone() }
+    if ins.state == .Offline || ins.state == .Revoked { return "offline".clone() }
+    "idle".clone() }
+pub fn broker_peer_reason(p: BrokerPeer, ins: WorkerInspect, now_ms: u64) -> Option<str> {
+    if !p.connected { if broker_peer_reconnecting(p, now_ms) { return .Some("reconnecting".clone()) }; return .Some("worker_offline".clone()) }
+    if p.ineligibility is .Some(_) { return .Some("worker_offline".clone()) }
+    if ins.state == .Busy || ins.active_leases > 0u64 { return .Some("worker_busy".clone()) }
+    if ins.yielded || ins.state == .Yielded { return .Some("local_priority".clone()) }
+    p.reason.clone() }
+pub fn broker_peer_register(mut st: BrokerState, peer: BrokerPeer, now_ms: u64) -> bool {
+    if st.revoked_peers.contains(peer.id) { return false }
+    let caps = bk_worker_caps(peer)
+    match bk_peer_index(st, peer.id) {
+        .Some(pi) => {
+            if st.peers[pi].epoch != peer.epoch { let _ = st.sched.worker_crashed(peer.id, now_ms) }
+            let old_gen = st.peers[pi].conn_gen; let old_name = st.peers[pi].name.clone(); let old_host = st.peers[pi].hostname.clone()
+            let old_health = st.peers[pi].health_status.clone(); st.peers[pi] = peer.clone(); st.peers[pi].connected = true
+            st.peers[pi].disconnected_at_ms = .None; st.peers[pi].grace_ms = DEFAULT_GRACE_MS; st.peers[pi].last_rx_ms = now_ms
+            st.peers[pi].conn_gen = old_gen + 1u64
+            if st.peers[pi].name.len() == 0u64 { st.peers[pi].name = old_name }
+            if st.peers[pi].hostname.len() == 0u64 { st.peers[pi].hostname = old_host }
+            if st.peers[pi].health_status.len() == 0u64 { st.peers[pi].health_status = old_health }
+        },
+        .None => { let p = peer.clone(); p.connected = true; p.last_rx_ms = now_ms; p.grace_ms = DEFAULT_GRACE_MS
+            p.disconnected_at_ms = .None; p.conn_gen = p.conn_gen + 1u64; st.peers.push(p) },
+    }
+    let ok = st.sched.register_worker(peer.id, caps, now_ms)
+    if ok { st.changed_seq = st.changed_seq + 1u64 }
+    ok
+}
+pub fn broker_peer_rx_touch(mut st: BrokerState, peer_id: [u8; 32], now_ms: u64) -> bool {
+    let .Some(pi) = bk_peer_index(st, peer_id) else { return false }
+    st.peers[pi].last_rx_ms = now_ms
+    if !st.peers[pi].connected { st.peers[pi].connected = true; st.peers[pi].disconnected_at_ms = .None; st.peers[pi].conn_gen = st.peers[pi].conn_gen + 1u64 }
+    st.sched.touch_worker(peer_id, now_ms); st.changed_seq = st.changed_seq + 1u64; true
+}
+pub fn broker_peer_disconnect(mut st: BrokerState, peer_id: [u8; 32], now_ms: u64) -> bool {
+    let .Some(pi) = bk_peer_index(st, peer_id) else { return false }
+    st.peers[pi].connected = false; st.peers[pi].hb_remote_stage = 0u8; st.peers[pi].disconnected_at_ms = .Some(now_ms); st.peers[pi].grace_ms = DEFAULT_GRACE_MS
+    st.sched.disconnect_worker(peer_id, now_ms); let _ = bk_clear_producer(mut st, peer_id)
+    st.changed_seq = st.changed_seq + 1u64; true
+}
+priv fn bk_peer_dead(st: BrokerState, pid: [u8; 32], now_ms: u64) -> bool {
+  if st.revoked_peers.contains(pid) { return true }
+  match bk_peer_index(st, pid) { .None => true, .Some(pi) => { let p = st.peers[pi].clone(); !p.connected && !broker_peer_reconnecting(p, now_ms) } } }
+priv fn bk_fail_run(mut st: BrokerState, ri: u64, c: str, m: str, now_ms: u64) -> () {
+  let r = st.runs[ri].clone(); if r.job_id == 0u64 || r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { return }
+  let _ = st.sched.cancel_job(r.job_id, now_ms); st.runs[ri].stage = "failed".clone(); st.runs[ri].error_code = c.clone()
+  st.runs[ri].error_msg = m.clone(); st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].pending_events.push_back(BrokerRunEvent.Failed { code: c.clone(), message: m.clone() }) }
+priv fn bk_fail_lost_runs(mut st: BrokerState, now_ms: u64) -> Vec<u64> {
+  let failed = Vec.new<u64>()
+  for i in 0..st.runs.len() { let r = st.runs[i].clone()
+    if r.job_id == 0u64 || r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" || !r.skip_home { continue }
+    let all_dead = true
+    for k in 0..r.allowed_peers.len() { if !bk_peer_dead(st, r.allowed_peers[k], now_ms) { all_dead = false } }
+    match r.pinned_peer {
+      .Some(pp) => if bk_peer_dead(st, pp, now_ms) || !r.allowed_peers.contains(pp) { bk_fail_run(mut st, i, "worker_unavailable".clone(), "requested worker is offline or revoked".clone(), now_ms); failed.push(r.job_id) },
+      .None => if all_dead { let code = if r.cloud_only { "worker_unavailable".clone() } else { "worker_offline".clone() }
+        bk_fail_run(mut st, i, code, "all eligible workers are unavailable (offline or revoked)".clone(), now_ms); failed.push(r.job_id) }, } }; failed }
+pub fn broker_peer_revoke(mut st: BrokerState, peer_id: [u8; 32], now_ms: u64) -> (Vec<SchedEvent>, Vec<u64>) {
+    let events = st.sched.revoke_worker(peer_id, now_ms)
+    let jobs = Vec.new<u64>()
+    for i in 0..st.runs.len() {
+        let rid = st.runs[i].job_id
+        let prod_hit = match st.runs[i].swarm_producer { .Some(p) => p == peer_id, .None => false }
+        let seed_hit = match st.runs[i].seeder { .Some(p) => p == peer_id, .None => false }
+        let pin_hit = match st.runs[i].pinned_peer { .Some(p) => p == peer_id, .None => false }
+        let lane_hit = st.runs[i].lanes.find_index { l => l.peer_id == peer_id } is .Some(_); let allow_hit = st.runs[i].allowed_peers.contains(peer_id)
+        if allow_hit { st.runs[i].allowed_peers.retain { p => p != peer_id }; if rid != 0u64 { st.sched.deny_peer_on_job(rid, peer_id) } }
+        if prod_hit { st.runs[i].swarm_producer = .None }
+        if (prod_hit || seed_hit || pin_hit || lane_hit || allow_hit) && rid != 0u64 && !jobs.contains(rid) { jobs.push(rid) }
+    }
+    let kept_peers = Vec.new<BrokerPeer>(); for i in 0..st.peers.len() { if st.peers[i].id != peer_id { kept_peers.push(st.peers[i].clone()) } }
+    st.peers = kept_peers; if !st.revoked_peers.contains(peer_id) { st.revoked_peers.push(peer_id) };
+    let kept_grants = Vec.new<CloudGrant>()
+    for i in 0..st.grants.len() { let g = st.grants[i].clone(); let drop_it = match g.bound_peer { .Some(p) => p == peer_id, .None => false }
+        if !drop_it { kept_grants.push(g) } }
+    st.grants = kept_grants; let kept_permits = Vec.new<CloudPermit>()
+    for i in 0..st.permits.len() { let p = st.permits[i].clone(); let ok = p.invite_ids.len() > 0u64
+        for k in 0..p.invite_ids.len() { let iid = p.invite_ids[k]; let found = false
+            for g in 0..st.grants.len() { if id16_eq(st.grants[g].invite_id, iid) { found = true; break } }
+            if !found { ok = false; break } }; if ok { kept_permits.push(p) } }
+    st.permits = kept_permits; let kept_waiters = Vec.new<BrokerWaiter>()
+    for i in 0..st.waiters.len() { if st.waiters[i].target_peer != peer_id { kept_waiters.push(st.waiters[i].clone()) } }
+    st.waiters = kept_waiters; for fj in bk_fail_lost_runs(mut st, now_ms) { if !jobs.contains(fj) { jobs.push(fj) } }; st.changed_seq = st.changed_seq + 1u64; (events, jobs)
+}
+pub fn broker_peer_set_conn_info(mut st: BrokerState, peer_id: [u8; 32], ci: ConnInfo) -> bool {
+    let .Some(pi) = bk_peer_index(st, peer_id) else { return false }; st.peers[pi].conn_info = ci.clone(); true }
+pub fn broker_peer_set_status(mut st: BrokerState, peer_id: [u8; 32], yielded: bool, outbox_frames: u64, health_status: str, routes: Vec<Route>) -> bool {
+    let .Some(pi) = bk_peer_index(st, peer_id) else { return false }; st.peers[pi].outbox_frames = outbox_frames
+    if health_status == "healthy" || health_status == "unhealthy" || health_status == "terminated" || health_status == "unknown" {
+        st.peers[pi].health_status = health_status.clone() }
+    st.peers[pi].routes = routes.clone(); st.sched.set_worker_yield(peer_id, yielded); true
+}
+pub fn broker_peer_set_cache(mut st: BrokerState, peer_id: [u8; 32], eviction_gen: u64, warm_blobs: Vec<[u8; 32]>) -> bool {
+    let .Some(pi) = bk_peer_index(st, peer_id) else { return false }
+    st.peers[pi].cached_digests_count = warm_blobs.len(); let ok = st.sched.report_cache(peer_id, eviction_gen, warm_blobs.clone()); if ok { st.peers[pi].cached_digests = warm_blobs.clone() }; ok
+}
+pub fn broker_set_reason(mut st: BrokerState, reason: Option<str>) -> () { st.reason = reason.clone() }
+pub fn broker_set_local_cache(mut st: BrokerState, used_bytes: u64, budget_bytes: u64, chunks: u64, evictions: u64, stale_rejections: u64) -> () {
+    st.cache_used_bytes = used_bytes; st.cache_budget_bytes = budget_bytes; st.cache_chunks = chunks
+    st.cache_evictions = evictions; st.stale_rejections = stale_rejections
+}
+priv fn bk_resolve_permit(st: BrokerState, session_id: str, cloud_only_in: bool, permit_id: Option<Id16>,
+  authorized_peers: Vec<[u8; 32]>, now_ms: u64) -> Result<(bool, Vec<[u8; 32]>, Option<Id16>), BrokerRefusal> {
+    match permit_id {
+        .Some(pid) => {
+            let chk_s = if st.last_unix_s > 0u64 { st.last_unix_s } else { now_ms / 1000u64 }
+            let .Some(perm) = broker_validate_permit(st, session_id, pid, chk_s) else { return .Err(bk_invalid_permit()) }
+            let peers = broker_permit_peers(st, perm.clone())
+            .Ok((cloud_only_in || perm.cloud_only, if peers.len() > 0u64 { peers } else { authorized_peers }, .Some(pid)))
+        },
+        .None => { if cloud_only_in { return .Err(bk_invalid_permit()) }; .Ok((false, authorized_peers.clone(), .None)) },
+    }
+}
+priv fn bk_select_gateways(st: BrokerState, eligible: Vec<[u8; 32]>) -> (std.Map<str, [u8; 32]>, Option<[u8; 32]>) {
+    let map = std.Map.new<str, [u8; 32]>(); let producer: Option<[u8; 32]> = .None; let prod_key = "".clone()
+    for i in 0..eligible.len() {
+        let id = eligible[i]; if id == st.home_id { continue }
+        let .Some(pi) = bk_peer_index(st, id) else { continue }; let p = st.peers[pi].clone()
+        let ins = st.sched.inspect_worker(p.id); if ins.yielded || ins.draining { continue }
+        let key = bk_cluster_key(p.cluster_id.clone()); let warm = ins.warm_blob_count
+        let replace = match std.Map.lookup_str(map, key.clone()) {
+            .Some(old) => { let ow = st.sched.inspect_worker(old).warm_blob_count; warm > ow || (warm == ow && bk_peer_lt(p.id, old)) },
+            .None => true }
+        if replace {
+            std.Map.insert(mut map, key.clone(), p.id)
+            match producer { .None => { producer = .Some(p.id); prod_key = key }, .Some(cur) => {
+                let cw = st.sched.inspect_worker(cur).warm_blob_count
+                if warm > cw || (warm == cw && (key < prod_key || (key == prod_key && bk_peer_lt(p.id, cur)))) { producer = .Some(p.id); prod_key = key } } }
+        }
+    }
+    (map, producer)
+}
+priv fn bk_new_run(run_id: Id16, job_id: u64, session_id: str, job_name: Option<str>, is_remote_run: bool,
+  is_remote_only: bool, skip_home: bool, cloud_only: bool, foreground: bool, spec: RunSpec, remote_spec: Option<RemoteRunSpec>,
+  manifest_digest: [u8; 32], scene_bytes: u64, file_format: str, ext_extra: Vec<u8>, task_ids: Vec<u64>,
+  task_to_ordinal: std.Map<u64, u32>, gateway: std.Map<str, [u8; 32]>, producer: Option<[u8; 32]>,
+  allowed_peers: Vec<[u8; 32]>, pinned_peer: Option<[u8; 32]>, seeder: Option<[u8; 32]>, stage: str, now_ms: u64) -> BrokerRun {
+    BrokerRun { run_id, job_id, session_id: session_id.clone(), job_name: job_name.clone(), is_remote_run, is_remote_only, skip_home, cloud_only,
+        foreground, spec: spec.clone(), remote_spec: remote_spec.clone(), manifest_digest, scene_bytes, file_format: file_format.clone(),
+        ext_extra: ext_extra.clone(), task_ids: task_ids.clone(), task_to_ordinal: task_to_ordinal.clone(),
+        swarm_last_issued: 0u64, swarm_producer: producer, gateway_by_cluster: gateway.clone(), lanes: Vec.new<BrokerLane>(),
+        published: Set.new<u32>(), pending_events: std.VecDeque.new<BrokerRunEvent>(), remote_result: .None, out_manifest: .None,
+        out_scene_bytes: 0u64, seeder, created_ms: now_ms, started_ms: .None, finished_ms: .None, error_code: "".clone(),
+        error_msg: "".clone(), stage: stage.clone(), cancelled_predispatch: false, home_bytes_total: 0u64, peer_bytes_total: 0u64,
+        cache_hit_bytes_total: 0u64, p2p_succeeded_total: 0u64, p2p_fallbacks_total: 0u64, allowed_peers: allowed_peers.clone(),
+        pinned_peer, provenance: Vec.new<BrokerProvenanceRow>(), output_bytes: 0u64 }
+}
+priv fn bk_task_map(task_ids: Vec<u64>) -> std.Map<u64, u32> {
+    let m = std.Map.new<u64, u32>(); for i in 0..task_ids.len() { std.Map.insert(mut m, task_ids[i], i.to_u32()) }; m
+}
+pub fn broker_start_render(mut st: BrokerState, run_id: Id16, spec: RunSpec, manifest_digest: [u8; 32], scene_bytes: u64,
+  file_format: str, ext_extra: Vec<u8>, authorized_peers: Vec<[u8; 32]>, skip_home_in: bool, cloud_only_in: bool,
+  permit_id: Option<Id16>, foreground: bool, waiter_id: Option<str>, now_ms: u64) -> Result<u64, BrokerRefusal> {
+    if bk_run_index(st, run_id) is .Some(_) { return .Err(broker_refusal("farm_saturated", "duplicate run id", "Retry the render.")) }
+    if spec.frames.len() == 0u64 { return .Err(broker_refusal("invalid_run", "run has no frames", "Provide at least one frame.")) }
+    if st.policy.max_scene_bytes is .Some(maxb) && scene_bytes > maxb { return .Err(bk_quota_refusal("home".clone(), scene_bytes, maxb)) }
+    let pr = match bk_resolve_permit(st, spec.session.clone(), cloud_only_in, permit_id, authorized_peers, now_ms) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let cloud_only_eff = pr.0; let pool = pr.1; let consume_id = pr.2; let skip_home = skip_home_in || cloud_only_eff
+    let pinned: Option<[u8; 32]> = .None
+    if spec.worker is .Some(sel) {
+        if cloud_only_eff { return .Err(broker_refusal("invalid_operation", "cloud renders cannot be pinned to a single --worker", "Omit --worker for cloud renders.")) }
+        match broker_resolve_pinned(st, sel.clone(), pool.clone()) {
+            .Ok(wid) => {
+                let .Some(pi) = bk_peer_index(st, wid) else { return .Err(bk_refuse_worker("worker_offline", "pinned worker is offline", "Start or resume the worker.", wid)) }
+                let p = st.peers[pi].clone()
+                if !p.devices.contains(spec.recipe.device) {
+                    return .Err(bk_refuse_worker("no_compatible_worker", "pinned worker lacks requested device", "Choose a compatible worker or pass --device CPU.", wid)) }
+                if p.max_scene_bytes is .Some(mx) && scene_bytes > mx { return .Err(bk_quota_refusal(hex_32(wid), scene_bytes, mx)) }
+                if !broker_waiter_ready(st, wid, spec.session.clone(), waiter_id.clone()) {
+                    return .Err(bk_refuse_worker("worker_busy", "pinned worker is reserved for an earlier queued caller", "Wait for the earlier queued render and retry.", wid)) }
+                let ins = st.sched.inspect_worker(wid)
+                if broker_peer_has_active_pinned(st, wid) || ins.state == .Busy || ins.active_leases > 0u64 || ins.state == .Draining || ins.state == .Yielded || ins.yielded {
+                    let reason = if ins.state == .Yielded || ins.yielded { "local_priority".clone() } else { "worker_busy".clone() }
+                    return .Err(bk_refuse_worker(reason, "pinned worker is busy or yielded", "Wait for the worker to become idle and retry.", wid)) }
+                pinned = .Some(wid) },
+            .Err(r) => return .Err(r), }
+    }
+    if pinned is .Some(_) { skip_home = true }
+    let mixed = match st.policy.mixed { .Some(v) => v, .None => false }; let allow_cloud = cloud_only_eff || consume_id is .Some(_)
+    let eligible = broker_allowed_peers(st, pool, allow_cloud, skip_home, spec.recipe.device, scene_bytes, pinned)
+    let non_home = 0u64; for i in 0..eligible.len() { if eligible[i] != st.home_id { non_home = non_home + 1u64 } }
+    if pinned is .None && (skip_home || cloud_only_eff) && non_home == 0u64 {
+        return .Err(broker_refusal("no_compatible_worker", "no compatible worker is available", "Start a compatible worker or render locally."))
+    }
+    let gp = bk_select_gateways(st, eligible.clone()); let gateway = gp.0; let producer = gp.1
+    match pinned { .Some(wid) => producer = .Some(wid), .None => {} }
+    let specs = Vec.new<TaskSpec>()
+    for i in 0..spec.frames.len() {
+        specs.push(broker_task_spec(spec.clone(), spec.frames[i], manifest_digest, scene_bytes, pinned, cloud_only_eff, eligible.clone(), st.home_gpu_arch.clone(), mixed))
+    }
+    let job_pair = match st.sched.submit_job(spec.session.clone(), 0u64, specs, now_ms) { .Ok(v) => v, .Err(e) => return .Err(broker_submit_err(e)) }
+    let job_id = job_pair.0; let task_ids = job_pair.1
+    let run = bk_new_run(run_id, job_id, spec.session.clone(), spec.job.clone(), false, false, skip_home, cloud_only_eff, foreground,
+        spec.clone(), .None, manifest_digest, scene_bytes, file_format, ext_extra, task_ids.clone(), bk_task_map(task_ids),
+        gateway, producer, eligible, pinned, .None, "render", now_ms)
+    st.runs.push(run); match consume_id { .Some(pid) => { let _ = broker_consume_permit(mut st, pid) }, .None => {} }
+    st.reason = .None; st.changed_seq = st.changed_seq + 1u64; .Ok(job_id)
+}
+priv fn bk_remote_peer_ok(st: BrokerState, p: BrokerPeer, pool: Vec<[u8; 32]>, cloud_only: bool, scene_bytes: u64, require_idle: bool) -> bool {
+    if !pool.contains(p.id) || !p.connected || p.ineligibility is .Some(_) || st.revoked_peers.contains(p.id) { return false }
+    if p.role_cloud && !cloud_only { return false }
+    match p.max_scene_bytes { .Some(mx) => if scene_bytes > mx { return false }, .None => {} }
+    if require_idle { let ins = st.sched.inspect_worker(p.id); if ins.state != .Idle || ins.active_leases > 0u64 || ins.yielded || ins.draining { return false } }
+    true
+}
+pub fn broker_start_remote_run(mut st: BrokerState, run_id: Id16, spec: RunSpec, remote_spec: RemoteRunSpec,
+  manifest_digest: [u8; 32], scene_bytes: u64, file_format: str, authorized_peers: Vec<[u8; 32]>, cloud_only_in: bool,
+  permit_id: Option<Id16>, worker_selector: Option<str>, foreground: bool, now_ms: u64) -> Result<(u64, [u8; 32]), BrokerRefusal> {
+    if bk_run_index(st, run_id) is .Some(_) { return .Err(broker_refusal("farm_saturated", "duplicate run id", "Retry the remote run.")) }
+    if st.policy.max_scene_bytes is .Some(maxb) && scene_bytes > maxb { return .Err(bk_quota_refusal("home".clone(), scene_bytes, maxb)) }
+    let pr = match bk_resolve_permit(st, spec.session.clone(), cloud_only_in, permit_id, authorized_peers, now_ms) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let cloud_only_eff = pr.0; let pool = pr.1; let consume_id = pr.2; let allow_cloud = cloud_only_eff || consume_id is .Some(_); let chosen_opt: Option<[u8; 32]> = .None
+    match worker_selector {
+        .Some(sel) => match broker_resolve_pinned(st, sel.clone(), pool.clone()) {
+            .Ok(wid) => {
+                let .Some(pi) = bk_peer_index(st, wid) else {
+                    return .Err(broker_refusal("worker_offline", "pinned worker is offline or disconnected", "Start or resume the worker and retry."))
+                }
+                let p = st.peers[pi].clone()
+                if p.max_scene_bytes is .Some(mx) && scene_bytes > mx { return .Err(bk_quota_refusal(hex_32(wid), scene_bytes, mx)) }
+                if !bk_remote_peer_ok(st, p, pool.clone(), allow_cloud, scene_bytes, true) {
+                    return .Err(bk_refuse_worker("worker_unavailable", "pinned worker is not idle or not authorized in the active pool", "Choose another idle worker.", wid))
+                }
+                chosen_opt = .Some(wid)
+            },
+            .Err(r) => return .Err(r),
+        },
+        .None => {
+            match remote_spec.preferred_seeder {
+                .Some(pref_h) => {
+                    let pref = pref_h.raw
+                    match bk_peer_index(st, pref) {
+                        .Some(pi) => { let p = st.peers[pi].clone(); if bk_remote_peer_ok(st, p, pool.clone(), allow_cloud, scene_bytes, true) { chosen_opt = .Some(pref) } },
+                        .None => {},
+                    }
+                    if chosen_opt is .None && remote_spec.require_preferred_seeder {
+                        return .Err(broker_refusal("remote_seeder_unavailable", "preferred seeder is not idle or authorized", "Wait for the seeder and retry."))
+                    }
+                },
+                .None => {},
+            }
+            if chosen_opt is .None {
+                for i in 0..st.peers.len() {
+                    let p = st.peers[i].clone()
+                    if bk_remote_peer_ok(st, p, pool.clone(), allow_cloud, scene_bytes, true) {
+                        match chosen_opt { .None => chosen_opt = .Some(p.id), .Some(cur) => if bk_peer_lt(p.id, cur) { chosen_opt = .Some(p.id) } }
+                    }
+                }
+            }
+            if chosen_opt is .None {
+                return .Err(broker_refusal("worker_unavailable", "no eligible idle remote worker in active pool", "Pair an idle worker with Blood installed and retry."))
+            }
+        },
+    }
+    let .Some(chosen) = chosen_opt else { return .Err(broker_refusal("worker_unavailable", "no eligible idle remote worker in active pool", "Pair an idle worker and retry.")) }
+    let specs = Vec.new<TaskSpec>(); specs.push(broker_bake_spec(manifest_digest, scene_bytes, chosen, cloud_only_eff))
+    let job_pair = match st.sched.submit_job(spec.session.clone(), 0u64, specs, now_ms) { .Ok(v) => v, .Err(e) => return .Err(broker_submit_err(e)) }
+    let job_id = job_pair.0; let task_ids = job_pair.1; let gateway = std.Map.new<str, [u8; 32]>()
+    match bk_peer_index(st, chosen) { .Some(pi) => std.Map.insert(mut gateway, bk_cluster_key(st.peers[pi].cluster_id.clone()), chosen), .None => {} }
+    let allow = Vec.new<[u8; 32]>(); allow.push(chosen)
+    let run = bk_new_run(run_id, job_id, spec.session.clone(), spec.job.clone(), true, false, true, cloud_only_eff, foreground,
+        spec.clone(), .Some(remote_spec.clone()), manifest_digest, scene_bytes, file_format, Vec.new<u8>(), task_ids.clone(),
+        bk_task_map(task_ids), gateway, .None, allow, .Some(chosen), .None, "remote", now_ms)
+    st.runs.push(run); match consume_id { .Some(pid) => { let _ = broker_consume_permit(mut st, pid) }, .None => {} }
+    st.reason = .None; st.changed_seq = st.changed_seq + 1u64; .Ok((job_id, chosen))
+}
+pub fn broker_start_pinned_remote(mut st: BrokerState, run_id: Id16, spec: RunSpec, remote_spec: RemoteRunSpec,
+  out_manifest: [u8; 32], out_scene_bytes: u64, file_format: str, pinned_peer: [u8; 32], authorized_peers: Vec<[u8; 32]>,
+  cloud_only: bool, foreground: bool, now_ms: u64) -> Result<u64, BrokerRefusal> {
+    if bk_run_index(st, run_id) is .Some(_) { return .Err(broker_refusal("farm_saturated", "duplicate run id", "Retry the remote run.")) }
+    let .Some(pi) = bk_peer_index(st, pinned_peer) else {
+        return .Err(broker_refusal("worker_offline", "pinned seeder is offline", "Re-run cloud bake or use a shared scratch volume.")) }
+    let p = st.peers[pi].clone()
+    if !p.connected || p.ineligibility is .Some(_) || st.revoked_peers.contains(pinned_peer) {
+        return .Err(broker_refusal("worker_offline", "pinned seeder is offline or ineligible", "Re-run the cloud bake or use a shared scratch volume.")) }
+    if p.max_scene_bytes is .Some(mx) && out_scene_bytes > mx { return .Err(bk_quota_refusal(hex_32(pinned_peer), out_scene_bytes, mx)) }
+    if !authorized_peers.contains(pinned_peer) { return .Err(broker_refusal("worker_unavailable", "pinned seeder is not authorized for this session", "Host the seeder for this session or re-run the bake.")) }
+    let pool = authorized_peers.clone()
+    if spec.frames.len() > 0u64 {
+        let mixed = match st.policy.mixed { .Some(v) => v, .None => false }; let allow_cloud = cloud_only || p.role_cloud
+        let eligible = broker_allowed_peers(st, pool, allow_cloud, true, spec.recipe.device, out_scene_bytes, .None)
+        if eligible.len() == 0u64 { return .Err(broker_refusal("no_compatible_worker", "no compatible worker is available", "Start a compatible worker or retry.")) }
+        let gateway = bk_select_gateways(st, eligible.clone()).0; std.Map.insert(mut gateway, bk_cluster_key(p.cluster_id.clone()), pinned_peer)
+        let specs = Vec.new<TaskSpec>(); for i in 0..spec.frames.len() {
+            specs.push(broker_task_spec(spec.clone(), spec.frames[i], out_manifest, out_scene_bytes, .None, cloud_only, eligible.clone(), st.home_gpu_arch.clone(), mixed)) }
+        let job_pair = match st.sched.submit_job(spec.session.clone(), 0u64, specs, now_ms) { .Ok(v) => v, .Err(e) => return .Err(broker_submit_err(e)) }
+        let job_id = job_pair.0; let task_ids = job_pair.1
+        let run = bk_new_run(run_id, job_id, spec.session.clone(), spec.job.clone(), false, true, true, cloud_only, foreground, spec.clone(),
+            .Some(remote_spec.clone()), out_manifest, out_scene_bytes, file_format, Vec.new<u8>(), task_ids.clone(), bk_task_map(task_ids),
+            gateway, .Some(pinned_peer), eligible, .None, .Some(pinned_peer), "render", now_ms)
+        st.runs.push(run); st.reason = .None; st.changed_seq = st.changed_seq + 1u64; return .Ok(job_id)
+    }
+    let ins = st.sched.inspect_worker(pinned_peer)
+    if ins.state != .Idle || ins.active_leases > 0u64 || ins.yielded || ins.draining {
+        let r = broker_refusal("worker_busy", "pinned seeder is busy", "Wait for the seeder to become idle and retry."); r.worker = hex_32(pinned_peer); return .Err(r)
+    }
+    let specs = Vec.new<TaskSpec>(); specs.push(broker_bake_spec(out_manifest, out_scene_bytes, pinned_peer, cloud_only))
+    let job_pair = match st.sched.submit_job(spec.session.clone(), 0u64, specs, now_ms) { .Ok(v) => v, .Err(e) => return .Err(broker_submit_err(e)) }
+    let job_id = job_pair.0; let task_ids = job_pair.1; let gateway = std.Map.new<str, [u8; 32]>()
+    std.Map.insert(mut gateway, bk_cluster_key(p.cluster_id.clone()), pinned_peer)
+    let allow = Vec.new<[u8; 32]>(); allow.push(pinned_peer)
+    let run = bk_new_run(run_id, job_id, spec.session.clone(), spec.job.clone(), true, true, true, cloud_only, foreground, spec.clone(),
+        .Some(remote_spec.clone()), out_manifest, out_scene_bytes, file_format, Vec.new<u8>(), task_ids.clone(), bk_task_map(task_ids),
+        gateway, .Some(pinned_peer), allow, .Some(pinned_peer), .Some(pinned_peer), "remote", now_ms)
+    st.runs.push(run); st.reason = .None; st.changed_seq = st.changed_seq + 1u64; .Ok(job_id)
+}
+pub fn broker_record_cancelled(mut st: BrokerState, session_id: str, job_name: str, total: u32, device: Device,
+  skip_home: bool, now_ms: u64) -> () {
+    if session_id.len() == 0u64 || job_name.len() == 0u64 { return }
+    for i in 0..st.runs.len() { if st.runs[i].session_id == session_id {
+        match st.runs[i].job_name { .Some(j) => if j == job_name { return }, .None => {} } } }
+    let key = "cancelled:${session_id.len()}:${session_id}:${job_name}"
+    let digest = sha256_bytes(std.bytes.of_str(key).view_of()); let raw: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { raw[i] = digest[i] }
+    let frames = Vec.new<i32>(); for _ in 0..total.to_u64() { frames.push(0i32) }
+    let recipe = Recipe { product: .Sequence, device, width: 0u32, height: 0u32, percentage: 0u32, samples: 0u32 }
+    let spec = RunSpec { worker: .None, calibration: .Off, session: session_id.clone(), job: .Some(job_name.clone()), recipe, frames,
+        chunk_size: 0u32, extensions: ExtSpec.empty() }
+    let run = bk_new_run(Id16 { raw }, 0u64, session_id.clone(), .Some(job_name.clone()), false, false, skip_home, false, false, spec, .None,
+        [0u8; 32], 0u64, "".clone(), Vec.new<u8>(), Vec.new<u64>(), std.Map.new<u64, u32>(), std.Map.new<str, [u8; 32]>(),
+        .None, Vec.new<[u8; 32]>(), .None, .None, "cancelled", now_ms)
+    let ri = st.runs.len(); st.runs.push(run)
+    st.runs[ri].started_ms = .Some(now_ms); st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].error_code = "cancelled".clone(); st.changed_seq = st.changed_seq + 1u64
+}
+pub fn broker_cancel_run(mut st: BrokerState, run_id: Id16, now_ms: u64) -> (CancelOutcome, Vec<SchedEvent>) {
+    let events = Vec.new<SchedEvent>(); let .Some(ri) = bk_run_index(st, run_id) else { return (.NotFound, events) }
+    if st.runs[ri].job_id == 0u64 { return (.AlreadyTerminal, events) }
+    if st.runs[ri].stage == "complete" || st.runs[ri].stage == "failed" || st.runs[ri].stage == "cancelled" { return (.AlreadyTerminal, events) }
+    let (outcome, evs) = st.sched.cancel_job(st.runs[ri].job_id, now_ms)
+    match outcome {
+        .CancelledPreDispatch => { st.runs[ri].cancelled_predispatch = true; st.runs[ri].stage = "cancelled".clone()
+            st.runs[ri].error_code = "cancelled".clone(); st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].pending_events.push_back(BrokerRunEvent.Cancelled) },
+        .CancelledActive => { st.runs[ri].stage = "cancelled".clone(); st.runs[ri].error_code = "cancelled".clone()
+            st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].pending_events.push_back(BrokerRunEvent.Cancelled) },
+        .AlreadyTerminal => if st.runs[ri].stage == "publishing" { st.runs[ri].stage = "failed".clone(); st.runs[ri].error_code = "publication_failed".clone(); st.runs[ri].finished_ms = .Some(now_ms); broker_prune_finished_run(mut st, ri) }, .NotFound => {},
+    }
+    st.changed_seq = st.changed_seq + 1u64; (outcome, evs)
+}
+priv fn bk_build_grant(mut st: BrokerState, job_id: u64) -> Option<(u64, [u8; 32], Vec<u8>, Vec<[u8; 32]>)> { broker_build_grant_for_run(mut st, job_id) }
+pub fn broker_build_swarm_grant(mut st: BrokerState, job_id: u64) -> Option<(u64, [u8; 32], Vec<u8>, Vec<[u8; 32]>)> { bk_build_grant(mut st, job_id) }
+priv fn bk_payload_for_task(mut st: BrokerState, job_id: u64, task_id: u64, peer: [u8; 32], peer_hints: Vec<[u8; 32]>, now_ms: u64) -> Option<TaskPayload> {
+    let .Some(ri) = bk_run_by_job(st, job_id) else { return .None }
+    if st.runs[ri].started_ms is .None { st.runs[ri].started_ms = .Some(now_ms) }
+    if bk_peer_index(st, peer) is .Some(pi) { st.peers[pi].hb_remote_stage = 0u8; st.peers[pi].hb_staging = false }
+    if st.runs[ri].swarm_producer is .None && peer != st.home_id && !st.runs[ri].is_remote_run { st.runs[ri].swarm_producer = .Some(peer) }
+    let grant_bytes = match bk_build_grant(mut st, job_id) { .Some(g) => g.2, .None => Vec.new<u8>() }
+    let .Some(ri2) = bk_run_by_job(st, job_id) else { return .None }
+    let run = st.runs[ri2].clone(); let ordinal = match std.Map.get_cloned(run.task_to_ordinal, task_id) { .Some(v) => v, .None => 0u32 }
+    let frame = if ordinal.to_u64() < run.spec.frames.len() { run.spec.frames[ordinal.to_u64()] } else { 0i32 }
+    let is_gateway = match run.swarm_producer { .Some(pr) => pr == peer, .None => true }
+    let _ = run.gateway_by_cluster.len()
+    let routes = broker_ordered_routes(st, run.clone(), peer_hints)
+    let unit = Unit { ordinal, frame, recipe_index: 0u32 }
+    .Some(TaskPayload { run_id: run.run_id, session_id: run.session_id.clone(), ordinal, recipe: run.spec.recipe, unit,
+        ext_spec: run.spec.extensions.clone(), remote_spec: run.remote_spec.clone(), manifest_digest: run.manifest_digest,
+        scene_bytes: run.scene_bytes, is_remote_only: run.is_remote_only, is_gateway, file_format: run.file_format.clone(),
+        peer_routes: routes, swarm_grant: grant_bytes, extra: run.ext_extra.clone(), home_gen: st.boot_gen, manifest_len: run.manifest_len })
+}
+pub fn broker_claim_for_peer(mut st: BrokerState, peer: [u8; 32], now_ms: u64) -> (ClaimOutcome, Option<TaskPayload>) {
+    let outcome = st.sched.claim_task(peer, now_ms); let snap = outcome.clone()
+    let payload = match snap {
+        .Assigned { job_id, task_id, kind, lease_token, attempt, inputs, peer_hints, is_hedge } => {
+            let _ = (kind, lease_token, attempt, inputs, is_hedge); bk_payload_for_task(mut st, job_id, task_id, peer, peer_hints, now_ms) },
+        .Wait { .. } => Option<TaskPayload>.None, .Drain => Option<TaskPayload>.None, .Revoked => Option<TaskPayload>.None,
+    }
+    (outcome, payload)
+}
+pub fn broker_claim_for_home(mut st: BrokerState, run_id: Id16, now_ms: u64) -> (ClaimOutcome, Option<TaskPayload>) {
+    let peer = st.home_id; let outcome = st.sched.claim_task(peer, now_ms); let snap = outcome.clone()
+    match snap {
+        .Assigned { job_id, task_id, kind, lease_token, attempt, inputs, peer_hints, is_hedge } => {
+            let _ = (kind, attempt, inputs, is_hedge)
+            match bk_run_by_task(st, task_id) {
+                .Some(ri) => if id16_eq(st.runs[ri].run_id, run_id) {
+                    (outcome, bk_payload_for_task(mut st, job_id, task_id, peer, peer_hints, now_ms))
+                } else {
+                    let ordinal = match std.Map.get_cloned(st.runs[ri].task_to_ordinal, task_id) { .Some(v) => v, .None => 0u32 }
+                    let frame = if ordinal.to_u64() < st.runs[ri].spec.frames.len() { st.runs[ri].spec.frames[ordinal.to_u64()] } else { 0i32 }
+                    let unit = Unit { ordinal, frame, recipe_index: 0u32 }
+                    st.runs[ri].pending_events.push_back(BrokerRunEvent.HomeRender { task_id, lease_token, ordinal, unit })
+                    st.changed_seq = st.changed_seq + 1u64
+                    (ClaimOutcome.Wait { reason: WaitReason.NoWork }, Option<TaskPayload>.None)
+                },
+                .None => (outcome, Option<TaskPayload>.None),
+            }
+        },
+        .Wait { .. } => (outcome, Option<TaskPayload>.None), .Drain => (outcome, Option<TaskPayload>.None), .Revoked => (outcome, Option<TaskPayload>.None),
+    }
+}
+pub fn broker_heartbeat(mut st: BrokerState, peer: [u8; 32], task_id: u64, lease_token: u64, progress: TaskProgress, now_ms: u64) -> HeartbeatOutcome {
+    let outcome = st.sched.heartbeat(peer, task_id, lease_token, progress, now_ms); if outcome == .Ok { let _ = broker_peer_rx_touch(mut st, peer, now_ms)
+        let is_rr = match bk_run_by_task(st, task_id) { .Some(ri) => st.runs[ri].is_remote_run, .None => false }
+        match bk_peer_index(st, peer) { .Some(pi) => { st.peers[pi].hb_staging = progress.phase is .Staging; st.peers[pi].hb_remote_stage = if is_rr && progress.units_done <= 6u64 { progress.units_done.to_u8() } else { 0u8 } }, .None => {} } }; outcome }
+priv fn bk_terminal_done(mut st: BrokerState, ri: u64, now_ms: u64) -> () {
+    if st.runs[ri].is_remote_run { st.runs[ri].stage = "complete".clone(); st.runs[ri].finished_ms = .Some(now_ms) } else { st.runs[ri].stage = "publishing".clone() }
+    st.runs[ri].pending_events.push_back(BrokerRunEvent.Complete)
+}
+pub fn broker_complete_task(mut st: BrokerState, peer: [u8; 32], task_id: u64, lease_token: u64, outputs: Vec<BlobRef>,
+  meta: CompleteMeta, now_ms: u64) -> (CompleteOutcome, Vec<SchedEvent>) {
+    match bk_run_by_task(st, task_id) { .Some(ri) => {
+        let bad = (!id16_is_zero(meta.run_id) && !id16_eq(meta.run_id, st.runs[ri].run_id)) || (meta.home_gen != 0u64 && meta.home_gen != st.boot_gen)
+        if bad || st.runs[ri].final_inspect is .Some(_) { st.stale_rejections = st.stale_rejections + 1u64; st.changed_seq = st.changed_seq + 1u64; return (.Stale, Vec.new()) }
+    }, .None => {} }
+    let (outcome, events) = st.sched.complete_task(peer, task_id, lease_token, outputs.clone(), now_ms)
+    if outcome != .Accepted {
+        if outcome == .Stale { st.stale_rejections = st.stale_rejections + 1u64
+            match bk_run_by_task(st, task_id) { .Some(ri) => {
+                let li_opt = st.runs[ri].lanes.find_index { l => l.peer_id == peer }
+                let li = match li_opt { .Some(idx) => idx, .None => { st.runs[ri].lanes.push(broker_lane_new(peer)); st.runs[ri].lanes.len() - 1u64 } }
+                st.runs[ri].lanes[li].stale = st.runs[ri].lanes[li].stale + 1u64 }, .None => {} }
+            st.changed_seq = st.changed_seq + 1u64 }
+        return (outcome, events) }
+    if bk_peer_index(st, peer) is .Some(pi) { st.peers[pi].hb_remote_stage = 0u8; st.peers[pi].hb_staging = false }
+    let .Some(ri) = bk_run_by_task(st, task_id) else { return (outcome, events) }
+    if st.runs[ri].started_ms is .None { st.runs[ri].started_ms = .Some(now_ms) }
+    let ordinal = match std.Map.get_cloned(st.runs[ri].task_to_ordinal, task_id) { .Some(v) => v, .None => 0u32 }
+    let frame = if ordinal.to_u64() < st.runs[ri].spec.frames.len() { st.runs[ri].spec.frames[ordinal.to_u64()] } else { 0i32 }
+    st.runs[ri].home_bytes_total = sat_add_u64(st.runs[ri].home_bytes_total, meta.home_bytes)
+    st.runs[ri].peer_bytes_total = sat_add_u64(st.runs[ri].peer_bytes_total, meta.peer_bytes)
+    st.runs[ri].cache_hit_bytes_total = sat_add_u64(st.runs[ri].cache_hit_bytes_total, meta.cache_hit_bytes)
+    st.runs[ri].p2p_succeeded_total = sat_add_u64(st.runs[ri].p2p_succeeded_total, meta.p2p_succeeded)
+    st.runs[ri].p2p_fallbacks_total = sat_add_u64(st.runs[ri].p2p_fallbacks_total, meta.p2p_fallbacks)
+    st.runs[ri].output_bytes = sat_add_u64(st.runs[ri].output_bytes, meta.output_len)
+    if peer != st.home_id {
+        let li_opt = st.runs[ri].lanes.find_index { l => l.peer_id == peer }
+        let li = match li_opt { .Some(idx) => idx, .None => { st.runs[ri].lanes.push(broker_lane_new(peer)); st.runs[ri].lanes.len() - 1u64 } }
+        st.runs[ri].lanes[li].verified = st.runs[ri].lanes[li].verified + 1u64
+        st.runs[ri].lanes[li].home_bytes = sat_add_u64(st.runs[ri].lanes[li].home_bytes, meta.home_bytes)
+        st.runs[ri].lanes[li].peer_bytes = sat_add_u64(st.runs[ri].lanes[li].peer_bytes, meta.peer_bytes)
+        st.runs[ri].lanes[li].cache_hit_bytes = sat_add_u64(st.runs[ri].lanes[li].cache_hit_bytes, meta.cache_hit_bytes)
+        st.runs[ri].lanes[li].p2p_succeeded = sat_add_u64(st.runs[ri].lanes[li].p2p_succeeded, meta.p2p_succeeded)
+        st.runs[ri].lanes[li].p2p_fallbacks = sat_add_u64(st.runs[ri].lanes[li].p2p_fallbacks, meta.p2p_fallbacks)
+        st.runs[ri].lanes[li].render_ms = sat_add_u64(st.runs[ri].lanes[li].render_ms, meta.render_ms)
+        st.runs[ri].lanes[li].stage_ms = sat_add_u64(st.runs[ri].lanes[li].stage_ms, meta.stage_ms)
+        if !st.runs[ri].is_remote_run { st.runs[ri].lanes[li].frames.push(frame) }
+        if st.runs[ri].swarm_producer is .None { st.runs[ri].swarm_producer = .Some(peer) }
+    }
+    if !st.runs[ri].is_remote_run {
+        st.runs[ri].provenance.push(BrokerProvenanceRow { frame, cycles: meta.device_used, sha256: meta.sha256, elapsed_ms: meta.render_ms, received_ms: now_ms })
+    }
+    if st.runs[ri].is_remote_run {
+        st.runs[ri].remote_result = .Some(meta.remote_result.clone()); st.runs[ri].out_manifest = meta.out_manifest
+        st.runs[ri].out_scene_bytes = meta.out_scene_bytes; st.runs[ri].seeder = .Some(peer)
+        st.runs[ri].pending_events.push_back(BrokerRunEvent.RemoteDone { result: meta.remote_result.clone(),
+            out_manifest: meta.out_manifest, out_scene_bytes: meta.out_scene_bytes, seeder: peer })
+    } else {
+        st.runs[ri].pending_events.push_back(BrokerRunEvent.FrameReady { ordinal, frame, sha256: meta.sha256, len: meta.output_len, format: meta.format.clone(), peer })
+    }
+    let done = false
+    for i in 0..events.len() { match events[i] { .JobDone { job_id } => if job_id == st.runs[ri].job_id { done = true }, _ => {} } }
+    if done { bk_terminal_done(mut st, ri, now_ms) }
+    st.changed_seq = st.changed_seq + 1u64; (outcome, events)
+}
+pub fn broker_fail_task(mut st: BrokerState, peer: [u8; 32], task_id: u64, lease_token: u64, kind: FailureKind,
+  code: str, detail: str, now_ms: u64) -> (FailOutcome, Vec<SchedEvent>) {
+    let ek = broker_fail_eff_kind(mut st, peer, task_id, lease_token, kind, code.clone()); let (outcome, events) = st.sched.fail_task(peer, task_id, lease_token, ek, now_ms)
+    if outcome == .Requeued || outcome == .StillRunningHedge || outcome == .TaskFailed { if bk_peer_index(st, peer) is .Some(pi) { st.peers[pi].hb_remote_stage = 0u8; st.peers[pi].hb_staging = false } }
+    let .Some(ri) = bk_run_by_task(st, task_id) else { return (outcome, events) }
+    if outcome == .Requeued {
+        let li_opt = st.runs[ri].lanes.find_index { l => l.peer_id == peer }
+        match li_opt { .Some(li) => st.runs[ri].lanes[li].retries = st.runs[ri].lanes[li].retries + 1u64, .None => {} }
+    }
+    let failed = outcome == .TaskFailed
+    for i in 0..events.len() { match events[i] { .JobFailed { job_id, .. } => if job_id == st.runs[ri].job_id { failed = true }, _ => {} } }
+    if failed {
+        let ec = if code.len() > 0u64 { code.clone() } else { "render_failed".clone() }
+        st.runs[ri].error_code = ec.clone(); st.runs[ri].error_msg = detail.clone(); st.runs[ri].failed_worker = hex_32(peer); st.runs[ri].stage = "failed".clone()
+        st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].pending_events.push_back(BrokerRunEvent.Failed { code: ec, message: detail.clone() })
+    }
+    st.changed_seq = st.changed_seq + 1u64; (outcome, events)
+}
+pub fn broker_mark_published(mut st: BrokerState, run_id: Id16, ordinal: u32) -> bool {
+    let .Some(ri) = bk_run_index(st, run_id) else { return false }
+    let inserted = st.runs[ri].published.insert(ordinal)
+    if inserted && !st.runs[ri].is_remote_run && st.runs[ri].stage == "publishing" && st.runs[ri].published.len() >= st.runs[ri].task_ids.len() {
+        st.runs[ri].stage = "complete".clone(); if st.runs[ri].finished_ms is .None { st.runs[ri].finished_ms = .Some(st.runs[ri].created_ms) }; broker_prune_finished_run(mut st, ri)
+    }
+    inserted
+}
+pub fn broker_pop_run_event(mut st: BrokerState, run_id: Id16) -> Option<BrokerRunEvent> {
+    let .Some(ri) = bk_run_index(st, run_id) else { return .None }; match st.runs[ri].pending_events.pop_front() { .Some(ev) => .Some(ev), .None => .None } }
+pub fn broker_tick(mut st: BrokerState, now_ms: u64, now_s: u64) -> BrokerTickOut { if now_s > st.last_unix_s { st.last_unix_s = now_s }
+    let out = BrokerTickOut { events: Vec.new<SchedEvent>(), revoked_peers: Vec.new<[u8; 32]>(), offline_peers: Vec.new<[u8; 32]>(),
+        swarm_revoke: Vec.new<u64>(), jobs_done: Vec.new<u64>(), jobs_failed: Vec.new<(u64, u64)>() }
+    for i in 0..st.peers.len() {
+        let p = st.peers[i].clone()
+        if !p.connected && broker_peer_reconnecting(p.clone(), now_ms) {
+            let ls = st.sched.worker_active_leases(p.id)
+            for k in 0..ls.len() { let _ = st.sched.heartbeat(p.id, ls[k].1, ls[k].2, ls[k].4, now_ms) }
+            st.sched.disconnect_worker(p.id, now_ms)
+        }
+    }
+    for hp in st.home_persisting.clone() { let _ = st.sched.heartbeat(st.home_id, hp.0, hp.1, TaskProgress { phase: .Uploading, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 1u64 }, now_ms) }
+    let tevs = st.sched.tick(now_ms); for i in 0..tevs.len() { out.events.push(tevs[i]) }
+    for i in 0..st.peers.len() {
+        let p = st.peers[i].clone()
+        let expired = match p.disconnected_at_ms { .Some(t) => !p.connected && p.grace_ms > 0u64 && now_ms >= t && now_ms - t >= p.grace_ms, .None => false }
+        if expired {
+            st.peers[i].disconnected_at_ms = .None; let cevs = st.sched.worker_crashed(p.id, now_ms)
+            for k in 0..cevs.len() { out.events.push(cevs[k]) }
+            out.offline_peers.push(p.id); let sr = bk_clear_producer(mut st, p.id); for k in 0..sr.len() { out.swarm_revoke.push(sr[k]) }
+        }
+    }
+    let revoked = broker_expire_cloud_grants(mut st, now_s); for i in 0..revoked.len() { out.revoked_peers.push(revoked[i]) }
+    for fj in bk_fail_lost_runs(mut st, now_ms) { out.jobs_failed.push((fj, 0u64)) }
+    for i in 0..st.runs.len() {
+        let r = st.runs[i].clone()
+        if r.job_id == 0u64 { continue }; if r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { broker_prune_finished_run(mut st, i); continue }
+        let .Some(ji) = st.sched.inspect_job(r.job_id) else { continue }; if !ji.ever_dispatched { continue }
+        if ji.state == .Done && r.stage != "publishing" {
+            if r.is_remote_run { st.runs[i].stage = "complete".clone(); st.runs[i].finished_ms = .Some(now_ms); out.jobs_done.push(r.job_id) }
+            else { st.runs[i].stage = "publishing".clone(); out.jobs_done.push(r.job_id) }
+            st.runs[i].pending_events.push_back(BrokerRunEvent.Complete)
+        } else if ji.state == .Failed {
+            if st.runs[i].error_code.len() == 0u64 { st.runs[i].error_code = "render_failed".clone() }
+            let code = st.runs[i].error_code.clone(); let msg = st.runs[i].error_msg.clone()
+            st.runs[i].stage = "failed".clone(); st.runs[i].finished_ms = .Some(now_ms)
+            st.runs[i].pending_events.push_back(BrokerRunEvent.Failed { code, message: msg }); out.jobs_failed.push((r.job_id, 0u64))
+        } else if ji.state == .Cancelled {
+            st.runs[i].stage = "cancelled".clone(); st.runs[i].error_code = "cancelled".clone(); st.runs[i].finished_ms = .Some(now_ms)
+            st.runs[i].pending_events.push_back(BrokerRunEvent.Cancelled); out.swarm_revoke.push(r.job_id)
+        }
+    }
+    st.changed_seq = st.changed_seq + 1u64; out
+}
+pub fn broker_find_pinned_scene(st: BrokerState, manifest: [u8; 32]) -> Option<([u8; 32], u64)> {
+    for i in 0..st.runs.len() {
+        let r = st.runs[i].clone()
+        if r.out_manifest is .Some(m) && m == manifest { match r.seeder { .Some(s) => return .Some((s, r.out_scene_bytes)), .None => {} } }
+        if r.manifest_digest == manifest { match r.seeder { .Some(s) => return .Some((s, r.scene_bytes)), .None => {} } }
+    }; .None }

@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Child-side servers for --render-child, --remote-run-child and --farm-verify,
+// plus the BCTK/BCDN render-child frame codecs shared with the parent.
+priv const ecc_BCTK_MAGIC: [u8; 4] = [66u8, 67u8, 84u8, 75u8]
+priv const ecc_BCDN_MAGIC: [u8; 4] = [66u8, 67u8, 68u8, 78u8]
+priv const ecc_BRRC_MAGIC: [u8; 8] = b"BRRC0001"
+priv const ecc_RC_INIT: u8 = 1u8; priv const ecc_RC_OPEN_PROBE: u8 = 2u8; priv const ecc_RC_OPEN_SCENE: u8 = 3u8
+priv const ecc_RC_RENDER_UNIT: u8 = 4u8; priv const ecc_RC_FREE: u8 = 5u8
+priv const ecc_RR_INIT: u8 = 1u8; priv const ecc_RR_EXEC: u8 = 2u8; priv const ecc_RR_FREE: u8 = 3u8
+priv struct ecc_Task { recipe: Recipe, unit: Unit, probe: bool, reload: bool, slice_gen: u64, retain: bool, has_tile_cap: bool, tile_cap: i32 }
+priv fn ecc_task_encode(t: ecc_Task) -> Vec<u8> {
+    let w = BinWriter.with_capacity(64u64)
+    w.raw(ecc_BCTK_MAGIC); w.u8(1u8); w.u8(Product.to_u8(t.recipe.product)); w.u8(Device.to_u8(t.recipe.device))
+    w.u32_le(t.recipe.width); w.u32_le(t.recipe.height); w.u32_le(t.recipe.percentage); w.u32_le(t.recipe.samples)
+    w.u32_le(t.unit.ordinal); w.i32_le(t.unit.frame); w.u32_le(t.unit.recipe_index)
+    w.bool(t.probe); w.bool(t.reload); w.u64_le(t.slice_gen); w.bool(t.retain); w.bool(t.has_tile_cap)
+    if t.has_tile_cap { w.i32_le(t.tile_cap) }
+    w.finish() }
+priv fn ecc_task_render_frame(recipe: Recipe, unit: Unit, retain: bool) -> Vec<u8> {
+    ecc_task_encode(ecc_Task { recipe: recipe, unit: unit, probe: false, reload: false, slice_gen: 0u64, retain: retain, has_tile_cap: false, tile_cap: 0i32 }) }
+priv fn ecc_task_decode(bytes: [u8]) -> Result<ecc_Task, str> {
+    if bytes.len() < 5u64 { return .Err("invalid BCTK task frame: truncated header".clone()) }
+    if !std.bytes.eq(bytes[0u64..4u64], ecc_BCTK_MAGIC[0u64..4u64]) { return .Err("invalid BCTK task frame: magic mismatch".clone()) }
+    if bytes[4u64] != 1u8 { return .Err("invalid BCTK task frame: unsupported version ${bytes[4u64]}".clone()) }
+    let c = BinCur.new(bytes[5u64..bytes.len()])
+    let product = match Product.from_u8(c.u8()?) { .Some(v) => v, .None => return .Err("invalid BCTK task frame: unknown product code".clone()) }
+    let device = match Device.from_u8(c.u8()?) { .Some(v) => v, .None => return .Err("invalid BCTK task frame: unknown device code".clone()) }
+    let recipe = Recipe { product: product, device: device, width: c.u32_le()?, height: c.u32_le()?, percentage: c.u32_le()?, samples: c.u32_le()? }
+    let ordinal = c.u32_le()?; let frame = c.i32_le()?; let recipe_index = c.u32_le()?
+    let probe = c.bool()?; let reload = c.bool()?; let slice_gen = c.u64_le()?; let retain = c.bool()?
+    let has_tile_cap = c.bool()?; let tile_cap = if has_tile_cap { c.i32_le()? } else { 0i32 }
+    c.finish()?
+    .Ok(ecc_Task { recipe: recipe, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: recipe_index }, probe: probe,
+        reload: reload, slice_gen: slice_gen, retain: retain, has_tile_cap: has_tile_cap, tile_cap: tile_cap }) }
+priv fn ecc_done_body(unit: Unit, started_us: u64, ended_us: u64) -> Vec<u8> {
+    let w = BinWriter.with_capacity(40u64)
+    w.raw(ecc_BCDN_MAGIC); w.u8(1u8); w.u32_le(unit.ordinal); w.i32_le(unit.frame); w.u32_le(unit.recipe_index); w.u64_le(started_us); w.u64_le(ended_us)
+    w.finish() }
+priv fn ecc_done_decode(bytes: [u8]) -> Result<(Unit, u64, u64), str> {
+    if bytes.len() < 5u64 { return .Err("invalid BCDN reply frame: truncated header".clone()) }
+    if !std.bytes.eq(bytes[0u64..4u64], ecc_BCDN_MAGIC[0u64..4u64]) { return .Err("invalid BCDN reply frame: magic mismatch".clone()) }
+    if bytes[4u64] != 1u8 { return .Err("invalid BCDN reply frame: unsupported version ${bytes[4u64]}".clone()) }
+    let c = BinCur.new(bytes[5u64..bytes.len()])
+    let unit = Unit { ordinal: c.u32_le()?, frame: c.i32_le()?, recipe_index: c.u32_le()? }
+    let started = c.u64_le()?; let ended = c.u64_le()?; c.finish()?
+    .Ok((unit, started, ended)) }
+priv fn ecc_read_u32be_frame() -> Option<Vec<u8>> needs { FarmOs } fails { FarmError } {
+    let one = Vec.filled(1u64, 0u8)
+    try { let _ = fos_read_exact_fd(0i32, mut one, -1i32)? } catch {
+        FosError { code, .. } => { if code == FOS_EOF { return .None }; fail farm_err(.Io, "render child could not read its frame header: ${fos_reason(code)}") } }
+    let hdr = Vec.filled(4u64, 0u8); hdr[0u64] = one[0u64]
+    try { let _ = fos_read_exact_fd(0i32, mut hdr[1u64..4u64], -1i32)? } catch { FosError { code, .. } => fail farm_err(.Io, "frame header ended early: ${fos_reason(code)}") }
+    let len = std.bytes.load_u32_be(hdr.view_of(), 0u64).to_u64()
+    if len == 0u64 { fail farm_err(.Protocol, "render child received an empty frame") }
+    let body = Vec.filled(len, 0u8)
+    try { let _ = fos_read_exact_fd(0i32, mut body, -1i32)? } catch { FosError { code, .. } => fail farm_err(.Io, "render child frame body ended early: ${fos_reason(code)}") }
+    .Some(body) }
+priv fn ecc_validate_task(t: ecc_Task) -> () fails { FarmError } {
+    let macos = std.os.target() is .MacOs
+    if t.reload && !(macos && t.recipe.device == .Metal && !t.probe) { fail farm_err(.Invalid, "scene reload is only supported for retained Metal children") }
+    if t.recipe.dimensions() is .None { fail farm_err(.Invalid, "recipe out of budget: ${t.recipe.width}x${t.recipe.height} ${t.recipe.percentage}% ${t.recipe.samples}s") } }
+priv fn ecc_env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) { .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None }, .None => .None } }
+priv fn ecc_slice_path(input: str) -> str {
+    match farm_path_parent(input.clone()) {
+        .Some(dir) => if dir.len() > 0u64 { farm_path_join(dir, "sim_slice.basim") } else { "sim_slice.basim".clone() },
+        .None => "sim_slice.basim".clone(), } }
+priv fn ecc_prepare_outputs(input: str, output: str, scratch: Option<str>) -> str needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if !std.path.is_abs_in(std.path.host_flavor(), input) { fail farm_err(.Invalid, "render input must be absolute: ${input}") }
+    if !std.path.is_abs_in(std.path.host_flavor(), output) { fail farm_err(.Invalid, "render output must be absolute: ${output}") }
+    let st = std.sys.Fs.stat(input.clone()) catch { e => fail farm_err(.Io, "inspect render input ${input}: ${e.kind.message()}") }
+    if !(st.kind is .File) || st.len == 0u64 { fail farm_err(.Invalid, "render input is missing or empty: ${input}") }
+    match sandbox_prepare_dir(output.clone()) { .Ok(_) => {}, .Err(e) => fail e }
+    let fallback = farm_path_join(output.clone(), "render")
+    let scratch_path = match scratch { .Some(s) => if s.len() > 0u64 { s.clone() } else { fallback.clone() }, .None => fallback }
+    std.sys.Fs.remove_tree(scratch_path.clone()) catch { _ => {} }; std.sys.Fs.remove(scratch_path.clone()) catch { _ => {} }
+    match sandbox_prepare_dir(scratch_path.clone()) { .Ok(_) => {}, .Err(e) => fail e }
+    scratch_path }
+priv fn ecc_child_fail_exit(rc: i32, msg: str) -> i32 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ba: ${msg}"); if rc > 0i32 { rc } else { 1i32 } }
+priv fn ecc_bridge_msg(err: str, fallback: str) -> str { if err.len() > 0u64 { err.clone() } else { fallback.clone() } }
+priv fn ecc_rc_call(sub: u8, handle: u64, reload: bool, input: str, scratch: str, slice_path: str, slice_gen: u64) -> (i32, str) needs { FarmHost } {
+    let w = BinWriter.with_capacity(64u64 + input.len() + scratch.len() + slice_path.len())
+    if sub == ecc_RC_OPEN_SCENE { w.u8(sub); w.u64_le(handle); w.bool(reload); w.lp_str(input); w.lp_str(scratch); w.lp_str(slice_path); w.u64_le(slice_gen) }
+    else { w.u8(sub); w.u64_le(handle) }
+    let payload = w.finish(); let (rc, _out, err) = FarmHost.render_child_op(payload.view_of()); (rc, err) }
+priv fn ecc_rc_free(handle: u64) needs { FarmHost } {
+    let w = BinWriter.with_capacity(9u64); w.u8(ecc_RC_FREE); w.u64_le(handle)
+    let payload = w.finish(); let _ = FarmHost.render_child_op(payload.view_of()) }
+priv fn ecc_rc_render(handle: u64, t: ecc_Task) -> (i32, Vec<u8>, str) needs { FarmHost } {
+    let w = BinWriter.with_capacity(64u64)
+    w.u8(ecc_RC_RENDER_UNIT); w.u64_le(handle); w.u64_le(t.slice_gen); w.bool(t.has_tile_cap); if t.has_tile_cap { w.i32_le(t.tile_cap) }
+    w.u8(Product.to_u8(t.recipe.product)); w.u8(Device.to_u8(t.recipe.device))
+    w.u32_le(t.recipe.width); w.u32_le(t.recipe.height); w.u32_le(t.recipe.percentage); w.u32_le(t.recipe.samples)
+    w.u32_le(t.unit.ordinal); w.i32_le(t.unit.frame); w.u32_le(t.unit.recipe_index)
+    let payload = w.finish(); let (rc, out, err) = FarmHost.render_child_op(payload.view_of()); (rc, out, err) }
+priv fn ecc_render_times(out: [u8]) -> Result<(u64, u64), str> {
+    if out.len() != 33u64 { return .Err("render child unit operation returned ${out.len()} bytes, expected 33".clone()) }
+    let started = std.bytes.load_u64_le(out, 0u64); let ended = std.bytes.load_u64_le(out, 8u64)
+    if ended < started { return .Err("render child unit timestamps are out of order".clone()) }
+    .Ok((started, ended)) }
+priv fn ecc_reset_scratch(scratch: str) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    std.sys.Fs.remove_tree(scratch.clone()) catch { _ => {} }
+    match sandbox_prepare_dir(scratch.clone()) { .Ok(_) => {}, .Err(e) => fail e } }
+priv fn ecc_reply_done(reply_fd: i32, unit: Unit, started_us: u64, ended_us: u64) -> () needs { FarmOs } fails { FarmError } {
+    let body = ecc_done_body(unit, started_us, ended_us)
+    try { let _ = fos_write_frame_u32be(reply_fd, body, -1i32)? } catch { FosError { .. } => fail farm_err(.Io, "render child cannot write its BCDN reply frame") } }
+priv fn ecc_task_ok(body: Vec<u8>) -> ecc_Task fails { FarmError } {
+    let t = match ecc_task_decode(body.clone()) { .Ok(v) => v, .Err(msg) => fail farm_err(.Protocol, msg) }; ecc_validate_task(t)?; t }
+priv fn ecc_open_scene(handle: u64, reload: bool, input: str, scratch: str, slice_gen: u64, fail_msg: str) -> i32 needs { FarmHost, std.sys.Stdio } {
+    let slice_path = if slice_gen != 0u64 { ecc_slice_path(input.clone()) } else { "".clone() }
+    let r = ecc_rc_call(ecc_RC_OPEN_SCENE, handle, reload, input, scratch, slice_path, slice_gen)
+    if r.0 != 0i32 { return ecc_child_fail_exit(r.0, ecc_bridge_msg(r.1, fail_msg)) }; 0i32 }
+priv fn ecc_do_render(handle: u64, task: ecc_Task, reply_fd: i32) -> i32 needs { FarmHost, FarmOs, std.sys.Stdio } fails { FarmError } {
+    let rr = ecc_rc_render(handle, task)
+    if rr.0 != 0i32 { return ecc_child_fail_exit(rr.0, ecc_bridge_msg(rr.2, "render child unit render failed")) }
+    let times = match ecc_render_times(rr.1.view_of()) { .Ok(v) => v, .Err(msg) => fail farm_err(.Protocol, msg) }
+    ecc_reply_done(reply_fd, task.unit, times.0, times.1)?; 0i32 }
+priv fn ecc_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost, std.sys.Env } fails { FarmError } {
+    let reply_fd = FarmOs.detach_stdout()
+    if reply_fd < 0i32 { fail farm_err(.Io, "render child could not detach stdout for binary replies: ${fos_reason(reply_fd)}") }
+    let first_body = match ecc_read_u32be_frame()? { .Some(b) => b, .None => return 0i32 }
+    let first = ecc_task_ok(first_body)?
+    if first.probe {
+        let reference = Recipe { product: .Sequence, device: first.recipe.device, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
+        if first.recipe != reference || first.unit.ordinal != 0u32 || first.unit.frame != 1i32 || first.unit.recipe_index != 0u32 { fail farm_err(.Invalid, "invalid probe") } }
+    let input = match ecc_env_nonempty("BA_RENDER_INPUT") { .Some(v) => v, .None => fail farm_err(.Invalid, "missing BA_RENDER_INPUT for render child") }
+    let output = match ecc_env_nonempty("BA_RENDER_OUTPUT") { .Some(v) => v, .None => fail farm_err(.Invalid, "missing BA_RENDER_OUTPUT for render child") }
+    let scratch = ecc_prepare_outputs(input.clone(), output.clone(), ecc_env_nonempty("BA_RENDER_SCRATCH"))?
+    let macos = std.os.target() is .MacOs; let device = first.recipe.device
+    let flags = (if first.probe { 1u8 } else { 0u8 }) | (if first.retain { 2u8 } else { 0u8 }) | (if macos && device == .Metal { 4u8 } else { 0u8 })
+    let init_w = BinWriter.with_capacity(32u64 + output.len())
+    init_w.u8(ecc_RC_INIT); init_w.u8(Device.to_u8(device)); init_w.u8(flags); init_w.lp_str(output)
+    let init_payload = init_w.finish(); let (init_rc, init_out, init_err) = FarmHost.render_child_op(init_payload.view_of())
+    if init_rc != 0i32 { return ecc_child_fail_exit(init_rc, ecc_bridge_msg(init_err, "render child engine initialization failed")) }
+    if init_out.len() < 8u64 { return ecc_child_fail_exit(1i32, "render child engine initialization returned no handle".clone()) }
+    let handle = std.bytes.load_u64_le(init_out.view_of(), 0u64)
+    if handle == 0u64 { return ecc_child_fail_exit(1i32, "render child engine initialization returned an invalid handle".clone()) }
+    defer ecc_rc_free(handle)
+    if first.probe {
+        let r = ecc_rc_call(ecc_RC_OPEN_PROBE, handle, false, "", "", "", 0u64)
+        if r.0 != 0i32 { return ecc_child_fail_exit(r.0, ecc_bridge_msg(r.1, "render child probe scene activation failed")) }
+    } else {
+        let rc = ecc_open_scene(handle, first.reload, input.clone(), scratch.clone(), first.slice_gen, "render child scene open failed")
+        if rc != 0i32 { return rc } }
+    let rrc = ecc_do_render(handle, first, reply_fd)?; if rrc != 0i32 { return rrc }
+    if !first.retain { return 0i32 }
+    if macos {
+        if device != .Metal { fail farm_err(.Invalid, "retained render children on macOS require the Metal device") }
+        if !first.probe { fail farm_err(.Invalid, "expected trusted warmup for a retained Metal render child") }
+        let active_slice_gen = 0u64; let have_scene = false
+        loop {
+            let body = match ecc_read_u32be_frame()? { .Some(b) => b, .None => return 0i32 }
+            let task = ecc_task_ok(body)?
+            if task.probe || !task.retain || task.recipe.device != .Metal { fail farm_err(.Invalid, "invalid retained task") }
+            if task.reload || !have_scene {
+                let rc = ecc_open_scene(handle, task.reload, input.clone(), scratch.clone(), task.slice_gen, "render child scene reopen failed"); if rc != 0i32 { return rc }
+                active_slice_gen = task.slice_gen; have_scene = true }
+            if task.slice_gen != active_slice_gen {
+                let rc = ecc_open_scene(handle, false, input.clone(), scratch.clone(), task.slice_gen, "render child simulation slice reload failed"); if rc != 0i32 { return rc }
+                active_slice_gen = task.slice_gen }
+            ecc_reset_scratch(scratch.clone())?
+            let rc = ecc_do_render(handle, task, reply_fd)?; if rc != 0i32 { return rc } } }
+    if !macos && !(std.os.target() is .Windows) {
+        if first.probe { fail farm_err(.Invalid, "probes cannot be retained on linux") }
+        let active_slice_gen = first.slice_gen
+        loop {
+            let body = match ecc_read_u32be_frame()? { .Some(b) => b, .None => return 0i32 }
+            let task = ecc_task_ok(body)?
+            if task.probe || !task.retain || task.reload || task.recipe != first.recipe { fail farm_err(.Invalid, "invalid retained task") }
+            if task.slice_gen != active_slice_gen {
+                let rc = ecc_open_scene(handle, false, input.clone(), scratch.clone(), task.slice_gen, "render child simulation slice reload failed"); if rc != 0i32 { return rc }
+                active_slice_gen = task.slice_gen }
+            ecc_reset_scratch(scratch.clone())?
+            let rc = ecc_do_render(handle, task, reply_fd)?; if rc != 0i32 { return rc } } }
+    fail farm_err(.Invalid, "retained render children are not supported on this platform") }
+priv fn ecc_report(kind: FarmErrKind, message: str, where_at: str, fix: str) -> i32 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ba: ${FarmError.format(FarmError { kind: kind, message: message.clone(), where_at: where_at.clone(), fix: fix.clone() })}"); 1i32 }
+pub fn exec_run_render_child() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost, std.sys.Env } {
+    try { ecc_render_child_serve()? } catch { FarmError { kind, message, where_at, fix } => ecc_report(kind, message, where_at, fix) } }
+priv fn ecc_read_brrc_frame() -> Option<Vec<u8>> needs { FarmOs } fails { FarmError } {
+    let hdr = Vec.filled(16u64, 0u8); let one = Vec.filled(1u64, 0u8)
+    try { let _ = fos_read_exact_fd(0i32, mut one, -1i32)? } catch {
+        FosError { code, .. } => { if code == FOS_EOF { return .None }; fail farm_err(.Io, "remote-run child could not read its request header: ${fos_reason(code)}") } }
+    hdr[0u64] = one[0u64]
+    try { let _ = fos_read_exact_fd(0i32, mut hdr[1u64..16u64], -1i32)? } catch { FosError { code, .. } => fail farm_err(.Io, "remote header ended early: ${fos_reason(code)}") }
+    if !std.bytes.eq(hdr[0u64..8u64], ecc_BRRC_MAGIC[0u64..8u64]) { fail farm_err(.Protocol, "invalid BRRC0001 request frame: magic mismatch") }
+    if std.bytes.load_u32_le(hdr.view_of(), 8u64) != 1u32 { fail farm_err(.Protocol, "invalid BRRC0001 request frame: unsupported version") }
+    let len = std.bytes.load_u32_le(hdr.view_of(), 12u64).to_u64()
+    if len == 0u64 { fail farm_err(.Protocol, "BRRC0001 request frame has an empty body") }
+    let body = Vec.filled(len, 0u8)
+    try { let _ = fos_read_exact_fd(0i32, mut body, -1i32)? } catch { FosError { code, .. } => fail farm_err(.Io, "remote body ended early: ${fos_reason(code)}") }
+    .Some(body) }
+priv fn ecc_rr_init(session: str, workspace: str, device: Device, runtime_root: str) -> u64 needs { FarmHost } fails { FarmError } {
+    let w = BinWriter.with_capacity(64u64 + session.len() + workspace.len() + runtime_root.len())
+    w.u8(ecc_RR_INIT); w.u8(Device.to_u8(device)); w.lp_str(session); w.lp_str(workspace); w.lp_str(runtime_root)
+    let payload = w.finish(); let (rc, out, err) = FarmHost.remote_run_op(payload.view_of())
+    if rc != 0i32 { fail farm_err(.Unavailable, ecc_bridge_msg(err, "remote-run engine initialization failed")) }
+    if out.len() < 8u64 { fail farm_err(.Protocol, "remote-run engine initialization returned no handle") }
+    let handle = std.bytes.load_u64_le(out.view_of(), 0u64)
+    if handle == 0u64 { fail farm_err(.Protocol, "remote-run engine initialization returned an invalid handle") }; handle }
+priv fn ecc_rr_exec(handle: u64, bundle_path: str, out_scene_path: str) -> (i32, Vec<u8>, str) needs { FarmHost } {
+    let w = BinWriter.with_capacity(32u64 + bundle_path.len() + out_scene_path.len())
+    w.u8(ecc_RR_EXEC); w.u64_le(handle); w.lp_str(bundle_path); w.lp_str(out_scene_path); w.u64_le(0u64); w.u64_le(0u64)
+    let payload = w.finish(); FarmHost.remote_run_op(payload.view_of()) }
+priv fn ecc_rr_free(handle: u64) needs { FarmHost } {
+    let w = BinWriter.with_capacity(9u64); w.u8(ecc_RR_FREE); w.u64_le(handle)
+    let payload = w.finish(); let _ = FarmHost.remote_run_op(payload.view_of()) }
+priv fn ecc_remote_send_wire(reply_fd: i32, resp: WireChildResp) -> () needs { FarmOs } fails { FarmError } {
+    let frame_res: Result<Vec<u8>, FarmError> = try wire_child_resp_encode(resp)
+    let frame = match frame_res { .Ok(v) => v, .Err(e) => fail e }
+    try { let _ = fos_write_all_fd(reply_fd, frame.view_of(), -1i32)? } catch { FosError { .. } => fail farm_err(.Io, "cannot write BRRC0001 response frame") } }
+priv fn ecc_remote_send_body(reply_fd: i32, body: Vec<u8>) -> () needs { FarmOs } fails { FarmError } {
+    let hdr = wire_child_header_encode(body.len().to_u32())
+    try { let _ = fos_write_all_fd(reply_fd, hdr.view_of(), -1i32)? } catch { FosError { .. } => fail farm_err(.Io, "cannot write BRRC0001 response header") }
+    try { let _ = fos_write_all_fd(reply_fd, body.view_of(), -1i32)? } catch { FosError { .. } => fail farm_err(.Io, "cannot write BRRC0001 response body") } }
+priv fn ecc_remote_progress(reply_fd: i32, stage: u8, elapsed_ms: u64) -> () needs { FarmOs } fails { FarmError } {
+    ecc_remote_send_wire(reply_fd, WireChildResp.Progress { stage: stage, elapsed_ms: elapsed_ms })? }
+priv fn ecc_decode_run_req(body: [u8]) -> Result<Option<(str, str)>, str> {
+    let c = BinCur.new(body); let tag = c.u8()?
+    if tag == 2u8 { if !c.is_empty() { return .Err("BRRC0001 shutdown request has trailing bytes".clone()) }; return .Ok(.None) }
+    if tag != 1u8 { return .Err("unknown BRRC0001 request tag ${tag}".clone()) }
+    let bundle = c.lp_str()?; let out_scene = c.lp_str()?; c.finish()?
+    .Ok(.Some((bundle, out_scene))) }
+priv fn ecc_remote_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost, std.sys.Env } fails { FarmError } {
+    let reply_fd = FarmOs.detach_stdout()
+    if reply_fd < 0i32 { fail farm_err(.Io, "remote-run child could not detach stdout for binary replies: ${fos_reason(reply_fd)}") }
+    let session = match ecc_env_nonempty("BA_REMOTE_RUN_SESSION") { .Some(v) => v, .None => fail farm_err(.Invalid, "missing BA_REMOTE_RUN_SESSION") }
+    let workspace = match ecc_env_nonempty("BA_REMOTE_RUN_WORKSPACE") { .Some(v) => v, .None => fail farm_err(.Invalid, "missing BA_REMOTE_RUN_WORKSPACE") }
+    let device = match std.sys.Env.var("BA_REMOTE_RUN_DEVICE") {
+        .Some(v) => match Device.from_str(std.text.ascii_upper_str(std.text.trim(v))) { .Some(d) => d, .None => Device.Cpu },
+        .None => Device.Cpu, }
+    let runtime_root = match std.sys.Env.var("BA_REMOTE_RUN_RUNTIME") { .Some(v) => v, .None => "".clone() }
+    std.sys.Fs.make_dir_all(farm_path_join(workspace.clone(), "project")) catch { e => fail farm_err(.Io, "create remote-run project directory: ${e.kind.message()}") }
+    std.sys.Fs.make_dir_all(farm_path_join(workspace.clone(), "scratch")) catch { e => fail farm_err(.Io, "create remote-run scratch directory: ${e.kind.message()}") }
+    let handle = ecc_rr_init(session, workspace, device, runtime_root)?
+    defer ecc_rr_free(handle)
+    loop {
+        let body_opt = ecc_read_brrc_frame()?
+        let .Some(body) = body_opt else { return 0i32 }
+        if body.len() < 1u64 { fail farm_err(.Protocol, "BRRC0001 request frame has an empty body") }
+        let decoded = match ecc_decode_run_req(body) { .Ok(v) => v, .Err(msg) => fail farm_err(.Protocol, msg) }
+        let .Some(pair) = decoded else { return 0i32 }
+        let start_ns = std.sys.Clock.now()
+        ecc_remote_progress(reply_fd, 1u8, 0u64)?
+        ecc_remote_progress(reply_fd, 2u8, (std.sys.Clock.now() - start_ns) / 1000000u64)?
+        ecc_remote_progress(reply_fd, 3u8, (std.sys.Clock.now() - start_ns) / 1000000u64)?
+        let exec_reply = ecc_rr_exec(handle, pair.0.clone(), pair.1.clone())
+        if exec_reply.0 != 0i32 { return ecc_child_fail_exit(exec_reply.0, ecc_bridge_msg(exec_reply.2, "remote-run child execution failed")) }
+        let out = exec_reply.1
+        if out.len() < 1u64 { fail farm_err(.Protocol, "remote-run child execution returned an empty response") }
+        if out[0u64] != 2u8 && out[0u64] != 3u8 { fail farm_err(.Protocol, "remote-run child execution returned unknown response tag ${out[0u64]}") }
+        ecc_remote_progress(reply_fd, 4u8, (std.sys.Clock.now() - start_ns) / 1000000u64)?
+        ecc_remote_send_body(reply_fd, out)? } }
+pub fn exec_run_remote_run_child() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost, std.sys.Env } {
+    try { ecc_remote_child_serve()? } catch { FarmError { kind, message, where_at, fix } => ecc_report(kind, message, where_at, fix) } }
+pub fn exec_run_farm_verify(args: Vec<str>) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Stdio } {
+    let _ = args
+    let head = Vec.filled(8u64, 0u8)
+    let got = try { let _ = fos_read_exact_fd(0i32, mut head, -1i32)?; true } catch { FosError { .. } => false }
+    if !got { return 1i32 }
+    let w = std.bytes.load_u32_be(head.view_of(), 0u64); let h = std.bytes.load_u32_be(head.view_of(), 4u64)
+    if w == 0u32 || h == 0u32 { return 1i32 }
+    let payload = Vec.new<u8>()
+    loop {
+        let chunk = Vec.filled(65536u64, 0u8); let n: u64 = 0u64
+        let rc = FarmOs.fd_read(0i32, mut chunk, -1i32, mut n)
+        if rc != 0i32 { return 1i32 }; if n == 0u64 { break }
+        payload.push_bytes(chunk.view_of()[0u64..n]) }
+    if payload.len() == 0u64 { return 1i32 }
+    let canonical = match img_canonical(payload.view_of(), w, h) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln("ba: ${e.message}"); return 1i32 }, }
+    std.sys.Stdio.write_out(canonical.view_of()) catch { _ => return 1i32 }
+    0i32 }

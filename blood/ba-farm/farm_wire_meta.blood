@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Packed little-endian BFW2 control sub-payload codecs (no JSON): hello, task, completion metadata, routes, grants.
+pub struct HelloMeta {
+    pub version: str, pub role_cloud: bool, pub ephemeral: bool, pub invite_id: Id16, pub devices: Vec<Device>,
+    pub bsg1: Bsg1Profile, pub routes: Vec<Route>, pub hostname: str, pub cache_used: u64, pub cache_budget: u64,
+    pub ext_caps: ExtCaps, pub max_scene_bytes: Option<u64>, pub read_only: bool, pub peer_name: str,
+}
+pub struct HelloAckMeta {
+    pub routes: Vec<Route>, pub bsg1: Bsg1Profile, pub lease_window_ms: u64, pub heartbeat_ms: u64,
+    pub expires_at_s: u64, pub grant_ids: Vec<Id16>, pub home_gen: u64 = 0u64, pub cas_max_bytes: Option<u64> = .None,
+}
+pub struct PeerRouteHint { pub peer_id: [u8; 32], pub epoch: u64, pub cluster_id: str, pub routes: Vec<Route> }
+pub struct TaskPayload {
+    pub run_id: Id16, pub session_id: str, pub ordinal: u32, pub recipe: Recipe, pub unit: Unit,
+    pub ext_spec: ExtSpec, pub remote_spec: Option<RemoteRunSpec>, pub manifest_digest: [u8; 32],
+    pub scene_bytes: u64, pub is_remote_only: bool, pub is_gateway: bool, pub file_format: str,
+    pub peer_routes: Vec<PeerRouteHint>, pub swarm_grant: Vec<u8>, pub extra: Vec<u8>, pub home_gen: u64 = 0u64, pub manifest_len: u64 = 0u64,
+}
+pub struct CompleteMeta {
+    pub sha256: [u8; 32], pub output_len: u64, pub render_ms: u64, pub stage_ms: u64, pub home_bytes: u64,
+    pub peer_bytes: u64, pub cache_hit_bytes: u64, pub p2p_succeeded: u64, pub p2p_fallbacks: u64,
+    pub device_used: Device, pub width: u32, pub height: u32, pub format: str, pub warnings: Vec<str>,
+    pub remote_result: Vec<u8>, pub out_manifest: Option<[u8; 32]>, pub out_scene_bytes: u64,
+    pub run_id: Id16 = Id16 { raw: [0u8; 16] }, pub home_gen: u64 = 0u64,
+}
+pub struct SwarmRosterEntry { pub peer_id: [u8; 32], pub epoch: u64, pub cluster_id: str, pub routes: Vec<Route> }
+pub struct SwarmGrantBody {
+    pub home_id: [u8; 32], pub job_id: u64, pub issued: u64, pub manifest: [u8; 32],
+    pub roster: Vec<SwarmRosterEntry>, pub sig: [u8; 64], pub seed_chunks: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
+}
+
+priv fn wm_opt_u64_put(mut w: BinWriter, v: Option<u64>) { match v { .Some(x) => { w.u8(1u8); w.u64_le(x) }, .None => w.u8(0u8) } }
+priv fn wm_opt_u64_get(mut c: BinCur) -> Result<Option<u64>, str> { match c.u8()? { 0u8 => .Ok(.None), 1u8 => .Ok(.Some(c.u64_le()?)), t => .Err("bad opt tag ${t}") } }
+priv fn wm_opt_b32_put(mut w: BinWriter, v: Option<[u8; 32]>) { match v { .Some(x) => { w.u8(1u8); w.bytes32(x) }, .None => w.u8(0u8) } }
+priv fn wm_opt_b32_get(mut c: BinCur) -> Result<Option<[u8; 32]>, str> { match c.u8()? { 0u8 => .Ok(.None), 1u8 => .Ok(.Some(c.bytes32()?)), t => .Err("bad opt tag ${t}") } }
+priv fn wm_b4(mut c: BinCur) -> Result<[u8; 4], str> {
+    let b = c.take(4u64)?; let out: [u8; 4] = [0u8; 4]; for i in 0..4u64 { out[i] = b[i] }; .Ok(out)
+}
+
+pub fn routes_encode(mut w: BinWriter, routes: [Route]) {
+    w.var_u64(routes.len())
+    for i in 0..routes.len() {
+        match routes[i] {
+            .Relay { url } => { w.u8(1u8); w.var_str(url) },
+            .Ipv4 { octets, port } => { w.u8(2u8); w.raw(octets); w.u16_le(port) }, .Ipv6 { octets, port } => { w.u8(3u8); w.raw(octets); w.u16_le(port) },
+        }
+    }
+}
+pub fn routes_decode(mut c: BinCur) -> Result<Vec<Route>, str> {
+    let n = c.var_u64()?
+    if n > c.remaining() { return .Err("truncated route list") }
+    let out = Vec.with_capacity<Route>(n)
+    for _ in 0..n {
+        let tag = c.u8()?
+        if tag == 1u8 { out.push(.Relay { url: c.var_str()? }) }
+        else if tag == 2u8 { let o = wm_b4(mut c)?; out.push(.Ipv4 { octets: o, port: c.u16_le()? }) }
+        else if tag == 3u8 { let o = c.bytes16()?; out.push(.Ipv6 { octets: o, port: c.u16_le()? }) }
+        else { return .Err("unknown route tag ${tag}") }
+    }
+    .Ok(out)
+}
+pub fn routes_to_bytes(routes: [Route]) -> Vec<u8> {
+    let w = BinWriter.with_capacity(16u64 + routes.len() * 8u64); routes_encode(mut w, routes); w.finish()
+}
+pub fn routes_from_bytes(bytes: [u8]) -> Result<Vec<Route>, str> {
+    let c = BinCur.new(bytes); let r = routes_decode(mut c)?; c.finish()?; .Ok(r)
+}
+
+priv fn wm_bsg1_put(mut w: BinWriter, b: Bsg1Profile) { w.bytes32(b.bsg1_schema_hash.raw); w.u32_le(b.cycles_worker_version); w.bytes32(b.ocio_hash.raw); w.var_str(b.gpu) }
+priv fn wm_bsg1_get(mut c: BinCur) -> Result<Bsg1Profile, str> {
+    let s = c.bytes32()?; let v = c.u32_le()?; let o = c.bytes32()?; let g = c.var_str()?
+    .Ok(Bsg1Profile { bsg1_schema_hash: Hash32 { raw: s }, cycles_worker_version: v, ocio_hash: Hash32 { raw: o }, gpu: g })
+}
+priv fn wm_extcaps_put(mut w: BinWriter, e: ExtCaps) {
+    w.var_str(e.target); w.bool(e.has_blood); w.var_u64(e.installed.len())
+    for i in 0..e.installed.len() { let x = e.installed[i]; w.var_str(x.id); w.var_str(x.version); w.bytes32(x.blake3.raw) }
+}
+priv fn wm_extcaps_get(mut c: BinCur) -> Result<ExtCaps, str> {
+    let target = c.var_str()?; let has_blood = c.bool()?; let n = c.var_u64()?
+    if n > c.remaining() / 34u64 { return .Err("truncated ExtCaps installed list") }
+    let installed = Vec.with_capacity<InstalledExt>(n)
+    for _ in 0..n { let id = c.var_str()?; let version = c.var_str()?; let b3 = c.bytes32()?; installed.push(InstalledExt { id, version, blake3: Hash32 { raw: b3 } }) }
+    .Ok(ExtCaps { target, has_blood, installed })
+}
+
+pub fn hello_meta_encode(m: HelloMeta) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64)
+    w.var_str(m.version); w.bool(m.role_cloud); w.bool(m.ephemeral); w.bytes16(m.invite_id.raw); w.var_u64(m.devices.len())
+    for i in 0..m.devices.len() { w.u8(m.devices[i].to_u8()) }
+    wm_bsg1_put(mut w, m.bsg1); routes_encode(mut w, m.routes.view_of())
+    w.var_str(m.hostname); w.u64_le(m.cache_used); w.u64_le(m.cache_budget); wm_extcaps_put(mut w, m.ext_caps)
+    wm_opt_u64_put(mut w, m.max_scene_bytes); w.bool(m.read_only); w.var_str(m.peer_name); w.finish()
+}
+pub fn hello_meta_decode(bytes: [u8]) -> Result<HelloMeta, str> {
+    let c = BinCur.new(bytes)
+    let version = c.var_str()?; let role_cloud = c.bool()?; let ephemeral = c.bool()?; let invite_id = Id16 { raw: c.bytes16()? }
+    let dn = c.var_u64()?
+    if dn > c.remaining() { return .Err("truncated device list") }
+    let devices = Vec.with_capacity<Device>(dn)
+    for _ in 0..dn { let dc = c.u8()?; let d = match Device.from_u8(dc) { .Some(v) => v, .None => return .Err("unknown device code ${dc}") }; devices.push(d) }
+    let bsg1 = wm_bsg1_get(mut c)?; let routes = routes_decode(mut c)?
+    let hostname = c.var_str()?; let cache_used = c.u64_le()?; let cache_budget = c.u64_le()?
+    let ext_caps = wm_extcaps_get(mut c)?; let max_scene_bytes = wm_opt_u64_get(mut c)?
+    let read_only = c.bool()?; let peer_name = c.var_str()?
+    c.finish()?
+    .Ok(HelloMeta { version, role_cloud, ephemeral, invite_id, devices, bsg1, routes, hostname,
+        cache_used, cache_budget, ext_caps, max_scene_bytes, read_only, peer_name })
+}
+
+pub fn hello_ack_meta_encode(m: HelloAckMeta) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64)
+    routes_encode(mut w, m.routes.view_of()); wm_bsg1_put(mut w, m.bsg1)
+    w.u64_le(m.lease_window_ms); w.u64_le(m.heartbeat_ms); w.u64_le(m.expires_at_s); w.var_u64(m.grant_ids.len())
+    for i in 0..m.grant_ids.len() { w.bytes16(m.grant_ids[i].raw) }
+    w.u64_le(m.home_gen); match m.cas_max_bytes { .Some(mb) => { w.bool(true); w.u64_le(mb) }, .None => w.bool(false) }; w.finish()
+}
+pub fn hello_ack_meta_decode(bytes: [u8]) -> Result<HelloAckMeta, str> {
+    let c = BinCur.new(bytes)
+    let routes = routes_decode(mut c)?; let bsg1 = wm_bsg1_get(mut c)?
+    let lease_window_ms = c.u64_le()?; let heartbeat_ms = c.u64_le()?; let expires_at_s = c.u64_le()?; let gn = c.var_u64()?
+    if gn > c.remaining() / 16u64 { return .Err("truncated grant_ids") }
+    let grant_ids = Vec.with_capacity<Id16>(gn)
+    for _ in 0..gn { grant_ids.push(Id16 { raw: c.bytes16()? }) }
+    let home_gen = c.u64_le()?
+    let cas_max_bytes: Option<u64> = if c.bool()? { .Some(c.u64_le()?) } else { .None }
+    c.finish()?
+    .Ok(HelloAckMeta { routes, bsg1, lease_window_ms, heartbeat_ms, expires_at_s, grant_ids, home_gen, cas_max_bytes })
+}
+
+priv fn wm_hint_put(mut w: BinWriter, h: PeerRouteHint) { w.bytes32(h.peer_id); w.u64_le(h.epoch); w.var_str(h.cluster_id); routes_encode(mut w, h.routes.view_of()) }
+priv fn wm_hint_get(mut c: BinCur) -> Result<PeerRouteHint, str> {
+    let peer_id = c.bytes32()?; let epoch = c.u64_le()?; let cluster_id = c.var_str()?; let routes = routes_decode(mut c)?
+    .Ok(PeerRouteHint { peer_id, epoch, cluster_id, routes })
+}
+
+pub fn task_payload_encode(p: TaskPayload) -> Vec<u8> {
+    let w = BinWriter.with_capacity(512u64)
+    w.bytes16(p.run_id.raw); w.var_str(p.session_id); w.u32_le(p.ordinal); w.u8(p.recipe.product.to_u8()); w.u8(p.recipe.device.to_u8())
+    w.u32_le(p.recipe.width); w.u32_le(p.recipe.height); w.u32_le(p.recipe.percentage); w.u32_le(p.recipe.samples)
+    w.u32_le(p.unit.ordinal); w.i32_le(p.unit.frame); w.u32_le(p.unit.recipe_index); wire_ext_spec_encode(mut w, p.ext_spec)
+    match p.remote_spec { .Some(rs) => { w.u8(1u8); let rb = wc_rspec_enc(rs); w.var_bytes(rb) }, .None => w.u8(0u8) }
+    w.bytes32(p.manifest_digest); w.u64_le(p.scene_bytes); w.bool(p.is_remote_only); w.bool(p.is_gateway); w.var_str(p.file_format)
+    w.var_u64(p.peer_routes.len())
+    for i in 0..p.peer_routes.len() { wm_hint_put(mut w, p.peer_routes[i]) }
+    w.var_bytes(p.swarm_grant); w.var_bytes(p.extra); w.u64_le(p.home_gen); w.u64_le(p.manifest_len); w.finish()
+}
+pub fn task_payload_decode(bytes: [u8]) -> Result<TaskPayload, str> {
+    let c = BinCur.new(bytes)
+    let run_id = Id16 { raw: c.bytes16()? }; let session_id = c.var_str()?; let ordinal = c.u32_le()?; let pcode = c.u8()?
+    let product = match Product.from_u8(pcode) { .Some(v) => v, .None => return .Err("unknown recipe product code ${pcode}") }
+    let dcode = c.u8()?
+    let device = match Device.from_u8(dcode) { .Some(v) => v, .None => return .Err("unknown recipe device code ${dcode}") }
+    let rw = c.u32_le()?; let rh = c.u32_le()?; let pct = c.u32_le()?; let smp = c.u32_le()?
+    let recipe = Recipe { product, device, width: rw, height: rh, percentage: pct, samples: smp }
+    let unit = Unit { ordinal: c.u32_le()?, frame: c.i32_le()?, recipe_index: c.u32_le()? }
+    let ext_spec = wire_ext_spec_decode(mut c)?; let has_remote = c.bool()?
+    let remote_spec: Option<RemoteRunSpec> = if has_remote { let rb = c.var_bytes()?; .Some(wc_rspec_dec(rb.view_of())?) } else { .None }
+    let manifest_digest = c.bytes32()?; let scene_bytes = c.u64_le()?; let is_remote_only = c.bool()?; let is_gateway = c.bool()?
+    let file_format = c.var_str()?; let pn = c.var_u64()?
+    if pn > c.remaining() / 42u64 { return .Err("truncated peer route hints") }
+    let peer_routes = Vec.with_capacity<PeerRouteHint>(pn)
+    for _ in 0..pn { peer_routes.push(wm_hint_get(mut c)?) }
+    let swarm_grant = c.var_bytes()?; let extra = c.var_bytes()?; let home_gen = c.u64_le()?; let manifest_len = c.u64_le()?
+    c.finish()?
+    .Ok(TaskPayload { run_id, session_id, ordinal, recipe, unit, ext_spec, remote_spec, manifest_digest,
+        scene_bytes, is_remote_only, is_gateway, file_format, peer_routes, swarm_grant, extra, home_gen, manifest_len })
+}
+
+pub fn complete_meta_encode(m: CompleteMeta) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64)
+    w.bytes32(m.sha256); w.u64_le(m.output_len); w.u64_le(m.render_ms); w.u64_le(m.stage_ms); w.u64_le(m.home_bytes)
+    w.u64_le(m.peer_bytes); w.u64_le(m.cache_hit_bytes); w.u64_le(m.p2p_succeeded); w.u64_le(m.p2p_fallbacks); w.u8(m.device_used.to_u8())
+    w.u32_le(m.width); w.u32_le(m.height); w.var_str(m.format); w.var_u64(m.warnings.len())
+    for i in 0..m.warnings.len() { w.var_str(m.warnings[i]) }
+    w.var_bytes(m.remote_result); wm_opt_b32_put(mut w, m.out_manifest); w.u64_le(m.out_scene_bytes)
+    w.bytes16(m.run_id.raw); w.u64_le(m.home_gen); w.finish()
+}
+pub fn complete_meta_decode(bytes: [u8]) -> Result<CompleteMeta, str> {
+    let c = BinCur.new(bytes)
+    let sha256 = c.bytes32()?; let output_len = c.u64_le()?; let render_ms = c.u64_le()?; let stage_ms = c.u64_le()?
+    let home_bytes = c.u64_le()?; let peer_bytes = c.u64_le()?; let cache_hit_bytes = c.u64_le()?
+    let p2p_succeeded = c.u64_le()?; let p2p_fallbacks = c.u64_le()?; let dcode = c.u8()?
+    let device_used = match Device.from_u8(dcode) { .Some(v) => v, .None => return .Err("unknown device code ${dcode}") }
+    let width = c.u32_le()?; let height = c.u32_le()?; let format = c.var_str()?; let wn = c.var_u64()?
+    if wn > c.remaining() { return .Err("truncated warnings") }
+    let warnings = Vec.with_capacity<str>(wn)
+    for _ in 0..wn { warnings.push(c.var_str()?) }
+    let remote_result = c.var_bytes()?; let out_manifest = wm_opt_b32_get(mut c)?; let out_scene_bytes = c.u64_le()?
+    let run_id = Id16 { raw: c.bytes16()? }; let home_gen = c.u64_le()?
+    c.finish()?
+    .Ok(CompleteMeta { sha256, output_len, render_ms, stage_ms, home_bytes, peer_bytes, cache_hit_bytes,
+        p2p_succeeded, p2p_fallbacks, device_used, width, height, format, warnings, remote_result,
+        out_manifest, out_scene_bytes, run_id, home_gen })
+}
+
+priv fn wm_roster_put(mut w: BinWriter, r: SwarmRosterEntry) { w.bytes32(r.peer_id); w.u64_le(r.epoch); w.var_str(r.cluster_id); routes_encode(mut w, r.routes.view_of()) }
+priv fn wm_roster_get(mut c: BinCur) -> Result<SwarmRosterEntry, str> {
+    let peer_id = c.bytes32()?; let epoch = c.u64_le()?; let cluster_id = c.var_str()?; let routes = routes_decode(mut c)?
+    .Ok(SwarmRosterEntry { peer_id, epoch, cluster_id, routes })
+}
+priv fn wm_grant_msg(body: [u8]) -> Vec<u8> {
+    let m = Vec.with_capacity<u8>(24u64 + body.len()); m.push_bytes(b"baku/farm/swarm-grant/2"); m.push_bytes(body); m
+}
+pub fn swarm_grant_sign(seed: [u8; 32], home_id: [u8; 32], job_id: u64, issued: u64,
+    manifest: [u8; 32], roster: Vec<SwarmRosterEntry>) -> Vec<u8> {
+    swarm_grant_sign_chunks(seed, home_id, job_id, issued, manifest, roster, Vec.new<[u8; 32]>())
+}
+pub fn swarm_grant_sign_chunks(seed: [u8; 32], home_id: [u8; 32], job_id: u64, issued: u64,
+    manifest: [u8; 32], roster: Vec<SwarmRosterEntry>, seed_chunks: Vec<[u8; 32]>) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64 + seed_chunks.len() * 32u64)
+    w.bytes32(home_id); w.u64_le(job_id); w.u64_le(issued); w.bytes32(manifest); w.var_u64(roster.len())
+    for i in 0..roster.len() { wm_roster_put(mut w, roster[i]) }
+    w.var_u64(seed_chunks.len()); for i in 0..seed_chunks.len() { w.bytes32(seed_chunks[i]) }
+    let body = w.finish(); let msg = wm_grant_msg(body.view_of()); let sig = ed25519_sign(seed, msg.view_of())
+    let out = BinWriter.with_capacity(body.len() + 64u64); out.raw(body.view_of()); out.bytes64(sig); out.finish()
+}
+pub fn swarm_grant_verify(bytes: [u8], expected_home: [u8; 32]) -> Result<SwarmGrantBody, str> {
+    let c = BinCur.new(bytes)
+    let home_id = c.bytes32()?; let job_id = c.u64_le()?; let issued = c.u64_le()?; let manifest = c.bytes32()?; let n = c.var_u64()?
+    if n > c.remaining() / 42u64 { return .Err("truncated swarm grant roster") }
+    let roster = Vec.with_capacity<SwarmRosterEntry>(n)
+    for _ in 0..n { roster.push(wm_roster_get(mut c)?) }
+    let cn = c.var_u64()?; if cn > c.remaining() / 32u64 { return .Err("truncated swarm grant seed chunks") }
+    let seed_chunks = Vec.with_capacity<[u8; 32]>(cn)
+    for _ in 0..cn { seed_chunks.push(c.bytes32()?) }
+    let sig = c.bytes64()?
+    c.finish()?
+    if !ct_eq_32(home_id, expected_home) { return .Err("swarm grant home mismatch") }
+    if bytes.len() < 64u64 { return .Err("truncated swarm grant signature") }
+    let body_len = bytes.len() - 64u64; let msg = wm_grant_msg(bytes[0u64..body_len])
+    if !ed25519_verify(expected_home, msg.view_of(), sig) { return .Err("invalid swarm grant signature") }
+    .Ok(SwarmGrantBody { home_id, job_id, issued, manifest, roster, sig, seed_chunks })
+}

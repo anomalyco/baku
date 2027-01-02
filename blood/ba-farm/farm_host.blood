@@ -1,10 +1,12 @@
+// SPDX-License-Identifier: MIT
 namespace ba_farm
 
-// Pure-Blood host seam for the farm runtime.
+// Pure-Blood host seams for the farm runtime.
 //
-// Operations that need the engine / host process live behind FarmHost; the
-// cloud-mock environment hook lives behind its own tiny CloudMock seam so a
-// mock build can override it without supplying the rest of the host layer.
+// Engine/host operations live behind FarmHost; the cloud-mock environment hook
+// lives behind CloudMock so stock binaries never carry the mock env var name;
+// CLI parameter coercion and session RPC live behind FarmCli so ba_farm reuses
+// blood/ba's canonical parsers without duplicating them.
 
 pub shareable service FarmHost default FarmHost.Off {
     fn render_child_op(payload: [u8]) -> (i32, Vec<u8>, str);
@@ -20,27 +22,22 @@ pub layer FarmHost.Off: FarmHost {
         let _ = payload
         (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
     }
-
     fn remote_run_op(payload: [u8]) -> (i32, Vec<u8>, str) {
         let _ = payload
         (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
     }
-
     fn gpu_probe(payload: [u8]) -> (i32, Vec<u8>, str) {
         let _ = payload
         (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
     }
-
     fn remote_bundle_op(payload: [u8]) -> (i32, Vec<u8>, str) {
         let _ = payload
         (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
     }
-
     fn perf_ring_config(root: str, session: str) -> () {
         let _ = root
         let _ = session
     }
-
     fn perf_ring_flush(trigger: u32) -> Result<str, str> {
         let _ = trigger
         .Ok("".clone())
@@ -57,7 +54,38 @@ pub layer CloudMock.Off: CloudMock {
     }
 }
 
-// Packed little-endian BSL1 string-list helpers (length-prefixed u32 LE).
+/// Callback seam supplied by `blood/ba` so farm CLI commands reuse `ba_cli`'s
+/// canonical schema coercion and session attach/RPC paths.
+/// `start_mode`: 0 = existing-only (no start), 1 = default (may start/recover),
+/// 2 = create-if-missing for command.
+pub shareable service FarmCli default FarmCli.Off {
+    fn coerce_params(cmd: str, tokens: Vec<str>, allow_stdin: bool) -> Result<str, (i32, str)>;
+    fn session_call(globals_bsl: [u8], cmd: str, params_json: str, start_mode: u8) -> Result<str, (i32, str)>;
+    fn resolve_session(globals_bsl: [u8], start_mode: u8) -> Result<(str, str), (i32, str)>;
+}
+
+pub layer FarmCli.Off: FarmCli {
+    fn coerce_params(cmd: str, tokens: Vec<str>, allow_stdin: bool) -> Result<str, (i32, str)> {
+        let _ = cmd
+        let _ = tokens
+        let _ = allow_stdin
+        .Err((1i32, "FarmCli is not installed".clone()))
+    }
+    fn session_call(globals_bsl: [u8], cmd: str, params_json: str, start_mode: u8) -> Result<str, (i32, str)> {
+        let _ = globals_bsl
+        let _ = cmd
+        let _ = params_json
+        let _ = start_mode
+        .Err((1i32, "FarmCli is not installed".clone()))
+    }
+    fn resolve_session(globals_bsl: [u8], start_mode: u8) -> Result<(str, str), (i32, str)> {
+        let _ = globals_bsl
+        let _ = start_mode
+        .Err((1i32, "FarmCli is not installed".clone()))
+    }
+}
+
+/// Packed little-endian BSL1 string-list encoder (u32 count + u32 len-prefixed strings).
 pub fn encode_bsl(items: Vec<str>) -> Vec<u8> {
     let b = Vec.new<u8>()
     b.push_u32_le(items.len().to_u32())
@@ -68,6 +96,7 @@ pub fn encode_bsl(items: Vec<str>) -> Vec<u8> {
     b
 }
 
+/// Packed little-endian BSL1 string-list decoder.
 pub fn decode_bsl(data: [u8]) -> Vec<str> {
     let out = Vec.new<str>()
     if data.len() < 4u64 {
@@ -77,18 +106,17 @@ pub fn decode_bsl(data: [u8]) -> Vec<str> {
     let pos: u64 = 4u64
     let i: u64 = 0u64
     while i < count {
-        if pos + 4u64 > data.len() {
+        if data.len() - pos < 4u64 {
             break
         }
         let n = std.bytes.load_u32_le(data, pos).to_u64()
-        pos = pos + 4u64
-        if pos + n > data.len() {
+        pos += 4u64
+        if data.len() - pos < n {
             break
         }
-        let s = std.text.from_utf8_lossy(data[pos..pos + n])
-        out.push(move s)
-        pos = pos + n
-        i = i + 1u64
+        out.push(std.text.from_utf8_lossy(data[pos..pos + n]))
+        pos += n
+        i += 1u64
     }
     out
 }

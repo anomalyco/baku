@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+priv fn cp_pad_u64(v: u64, width: u64) -> str {
+    let digits = "${v}"
+    if digits.len() >= width { return digits }
+    let out = ""
+    let i = 0u64
+    while digits.len() + i < width { out.push_byte(48u8); i = i + 1u64 }
+    out.push(digits.clone())
+    out
+}
+pub fn cp_format_rfc3339(unix: u64) -> Result<str, FarmError> {
+    if unix > 253402300799u64 { return .Err(farm_err(.Invalid, "invalid provider lease")) }
+    let days = unix / 86400u64
+    let rem = unix % 86400u64
+    let d = std.time.civil_from_days(days.to_i64())
+    let hh = rem / 3600u64
+    let mm = (rem % 3600u64) / 60u64
+    let ss = rem % 60u64
+    let year = d.year.to_u64()
+    let mon = d.month.to_u64()
+    let day = d.day.to_u64()
+    let y = cp_pad_u64(year, 4u64)
+    let mo = cp_pad_u64(mon, 2u64)
+    let da = cp_pad_u64(day, 2u64)
+    let h = cp_pad_u64(hh, 2u64)
+    let mi = cp_pad_u64(mm, 2u64)
+    let s = cp_pad_u64(ss, 2u64)
+    .Ok("${y}-${mo}-${da}T${h}:${mi}:${s}Z")
+}
+priv fn cdv_redact(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone(); for s in secrets { if s.len() > 0u64 && out.contains(s.clone()) { out = out.replace(s.clone(), "[redacted]") } }; out
+}
+priv fn cdv_redact_err(e: FarmError, secrets: Vec<str>) -> FarmError {
+    farm_err_at(e.kind, cdv_redact(e.message, secrets.clone()), e.where_at, cdv_redact(e.fix, secrets))
+}
+priv fn cdv_secrets1(k: str) -> Vec<str> { let v = Vec.new<str>(); v.push(k.clone()); v }
+priv fn cdv_trim_b(bytes: [u8]) -> str { std.text.trim(std.text.from_utf8_lossy(bytes)).clone() }
+priv fn cdv_env_val(env: FarmEnv, key: str) -> Option<str> {
+    let v = env.get(key) ?? return .None; let t = std.text.trim(v).clone(); if t.len() == 0u64 { return .None }; .Some(t)
+}
+priv fn cdv_valid_id(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 64u64 { return false }; let f = s.byte(0u64); if !((f >= 'a' && f <= 'z') || (f >= 'A' && f <= 'Z') || (f >= '0' && f <= '9')) { return false }
+    for i in 1..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') { return false } }
+    true
+}
+priv fn cdv_has_secret(text: str, secrets: [str]) -> bool {
+    for s in secrets { if s.len() > 0u64 && text.contains(s.clone()) { return true } }
+    false
+}
+priv fn cdv_check_obs_one(o: ObservedPod, secrets: [str]) -> Result<ObservedPod, FarmError> {
+    if cdv_has_secret(o.provider_pod_id.clone(), secrets) || cdv_has_secret(o.tag.clone(), secrets) {
+        return .Err(farm_err(.Protocol, "invalid provider id"))
+    }
+    .Ok(o.clone())
+}
+priv fn cdv_check_obs(obs: Vec<ObservedPod>, secrets: [str]) -> Result<Vec<ObservedPod>, FarmError> {
+    for i in 0..obs.len() { let _ = cdv_check_obs_one(obs[i].clone(), secrets)? }
+    .Ok(obs.clone())
+}
+priv fn cf_estimate_or_forward(env: FarmEnv, g: cf_Globals, opts: PoolUpOpts) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let has_local = match reg_load(env.clone(), opts.provider.clone()) { .Ok(.Some(_)) => true, _ => false }
+    if has_local || !cf_is_worker_role(env.clone()) { return pool_estimate(env, opts) }
+    let paths = cf_paths_for_runtime(env.clone(), g.runtime_root.clone())
+    let args = Vec.with_capacity<str>(12u64)
+    args.push(opts.provider.clone()); args.push(opts.preset.clone()); args.push("${opts.count}")
+    args.push(opts.image.clone()); args.push("${opts.keep_warm_s}")
+    args.push(match opts.max_usd_micro { .Some(c) => "${c}", .None => "-".clone() })
+    args.push(opts.session_id.clone()); args.push(opts.cloud_region.clone())
+    args.push(opts.volume_id.clone()); args.push(opts.volume_mount.clone())
+    args.push(if opts.staged { "1".clone() } else { "0".clone() })
+    args.push(if opts.force_cloud { "1".clone() } else { "0".clone() })
+    let body = encode_bsl(args)
+    let resp = admin_call(paths.cloud_forward_path(), 2u8, body.view_of(), -1i32)?
+    let parts = decode_bsl(resp.view_of())
+    if parts.len() >= 2u64 && parts[0u64] == "ok" { return .Ok(parts[1u64].clone()) }
+    if parts.len() >= 2u64 && parts[0u64] == "error" { return .Err(farm_err(.Invalid, parts[1u64].clone())) }
+    .Err(farm_err(.Protocol, "invalid forwarded cloud estimate reply"))
+}
+
+priv fn cf_estimate_uplink_bps(env: FarmEnv, g: cf_Globals) -> f64 needs { std.sys.Env, std.sys.Fs } {
+    if FarmEnv.get(env.clone(), "BAKU_CLOUD_UPLINK_MBPS") is .Some(raw) {
+        let t = std.text.trim(raw)
+        let parsed = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => -1.0f64 }
+        if std.f64.is_finite(parsed) && parsed >= 0.1f64 {
+            let bps = parsed * 125000.0f64
+            if !std.f64.is_finite(bps) { return 4194304.0f64 }
+            return if bps < 50000.0f64 { 50000.0f64 } else { bps }
+        }
+    }
+    let paths = cf_paths_for_runtime(env, g.runtime_root.clone())
+    let raw_b = try { std.sys.Fs.read(paths.status_path())? } catch { _ => Vec.new<u8>() }
+    if raw_b.len() > 0u64 {
+        let doc = cfr_parse_json_val(std.text.from_utf8_lossy(raw_b.view_of()))
+        let snap = match doc.get_view("snapshot") { .Some(s) => s.to_owned(), .None => doc }
+        if snap.get_view("workers") is .Some(wn) {
+            let max_tx = 0u64; let k = 0u64
+            while wn.at_view(k) is .Some(it) {
+                let is_home = match it.get_view("id") { .Some(idv) => (idv.as_str() ?? "") == "home", .None => false }
+                if !is_home {
+                    if it.get_view("tx_bps") is .Some(tv) {
+                        let tx = tv.as_u64() ?? 0u64
+                        if tx > max_tx { max_tx = tx }
+                    }
+                }
+                k = k + 1u64
+            }
+            if max_tx >= 131072u64 { return max_tx.to_f64() }
+        }
+    }
+    4194304.0f64
+}
+
+priv fn cf_round3(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 { return 0.0f64 }
+    if v >= 1.0e12f64 { return v }
+    std.f64.floor(v * 1000.0f64 + 0.5f64) / 1000.0f64
+}
+
+priv fn cf_fmt_dec1(v: f64) -> str {
+    let s = ""; std.text.push_f64(mut s, v, 1u8); s
+}
+
+priv struct cf_EtaGuard { pub warn: str, pub err_json: str, pub guard: bool, pub warned: bool }
+priv fn cf_eta_none() -> cf_EtaGuard { cf_EtaGuard { warn: "".clone(), err_json: "".clone(), guard: false, warned: false } }
+priv fn cf_eta_exit_code() -> i32 {
+    let rc = ba_protocol.exit_code_for_str("INVALID_STATE")
+    if rc != 0i32 { rc } else { 1i32 }
+}
+
+priv fn cdv_eta_select_presets(presets: [ProviderPreset], first_idx: u64,
+    guard: bool, has_opt_vol: bool) -> (Vec<ProviderPreset>, bool, bool) {
+    let sp = Vec.new<ProviderPreset>()
+    if !guard || has_opt_vol {
+        for i in first_idx..presets.len() { sp.push(presets[i].clone()) }
+        return (sp, false, false)
+    }
+    if first_idx >= presets.len() || presets[first_idx].volume_id.len() == 0u64 {
+        for i in first_idx..presets.len() { sp.push(presets[i].clone()) }
+        return (sp, true, true)
+    }
+    let dropped = false
+    for i in first_idx..presets.len() {
+        if presets[i].volume_id.len() > 0u64 { sp.push(presets[i].clone()) }
+        else { dropped = true }
+    }
+    (sp, false, dropped)
+}
+
+priv fn cdv_leases_shared_vol(cfg: ProviderConfig, st: CloudState, tags: [str], opt_vol: str) -> bool {
+    if opt_vol.len() > 0u64 { return true }
+    if tags.len() == 0u64 { return false }
+    let pods = st.pods()
+    for tag in tags {
+        let pname = "".clone()
+        for p in pods.view_of() { if p.tag == tag { pname = p.preset.clone(); break } }
+        if pname.len() == 0u64 { return false }
+        let has_vol = false
+        for pr in cfg.presets.view_of() { if pr.name == pname && pr.volume_id.len() > 0u64 { has_vol = true; break } }
+        if !has_vol { return false }
+    }
+    true
+}
+
+priv fn cf_eta_err_json(msg: str, scene_bytes: u64, upload_s: f64, local_s: f64,
+    frame_count: u64, local_dev: str, pretty: bool) -> str {
+    let w = JsonWriter.new()
+    w.begin_obj(); w.field_bool("ok", false); w.key("error"); w.begin_obj()
+    w.field_str("code", "INVALID_STATE"); w.field_str("message", msg)
+    w.field_str("fix_hint", "Omit --provider to render locally, pass --cloud-only to render 100% on cloud GPUs, or pass --force-cloud to provision cloud GPUs anyway.")
+    w.key("details"); w.begin_obj()
+    w.field_str("reason", "upload_slower_than_local")
+    w.field_u64("estimated_scene_bytes", scene_bytes)
+    w.key("estimated_upload_s"); w.f64(cf_round3(upload_s))
+    w.key("estimated_local_render_s"); w.f64(cf_round3(local_s))
+    w.field_u64("frames", frame_count); w.field_str("local_device", local_dev)
+    w.end_obj(); w.field_bool("retryable", false); w.end_obj(); w.end_obj()
+    if pretty { JsonWriter.finish_pretty(move w) } else { JsonWriter.finish(move w) }
+}
+
+priv fn cf_check_upload_eta(env: FarmEnv, g: cf_Globals, sel: cf_Selection,
+    pf_text: str, pretty: bool) -> Result<cf_EtaGuard, i32>
+    needs { FarmOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if sel.volume_id is .Some(vid) && vid.len() > 0u64 { return .Ok(cf_eta_none()) }
+    let pv = cfr_parse_json_val(pf_text)
+    let rv = match pv.get_view("result") { .Some(r) => r.to_owned(), .None => pv }
+    let scene_bytes = match rv.get_view("estimated_scene_bytes") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let local_s = match rv.get_view("estimated_local_render_s") { .Some(n) => n.as_f64() ?? 0.0f64, .None => 0.0f64 }
+    let frame_count = match rv.get_view("frame_count") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let local_dev = match rv.get_view("local_device") { .Some(n) => n.as_str() ?? "".clone(), .None => "".clone() }
+    if !std.f64.is_finite(local_s) || local_s <= 0.0f64 || scene_bytes == 0u64 { return .Ok(cf_eta_none()) }
+    let uplink = cf_estimate_uplink_bps(env.clone(), g.clone())
+    let upload_s = scene_bytes.to_f64() / uplink
+    if !std.f64.is_finite(upload_s) || upload_s <= local_s { return .Ok(cf_eta_none()) }
+    let msg = "Cloud preflight guard (upload_slower_than_local): estimated scene upload (~${cf_fmt_dec1(upload_s)}s for ${cf_fmt_dec1(scene_bytes.to_f64() / 1000000.0f64)} MB) exceeds estimated local render (~${cf_fmt_dec1(local_s)}s for ${frame_count} frame(s) on ${local_dev}); paid cloud GPUs would likely render 0 frames."
+    let err_json = cf_eta_err_json(msg.clone(), scene_bytes, upload_s, local_s, frame_count, local_dev, pretty)
+    let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
+    let est_s = match pool_estimate(env, opts) {
+        .Ok(s) => s,
+        .Err(_) => return .Ok(cf_EtaGuard { warn: msg, err_json, guard: !sel.force_cloud, warned: false }),
+    }
+    let ev = cfr_parse_json_val(est_s)
+    let has_vol = ev.get_view("volume_id") is .Some(vn) && (vn.as_str() ?? "").len() > 0u64
+    let new_pods = match ev.get_view("new") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    if !has_vol && new_pods > 0u64 && !sel.force_cloud {
+        cf_write_err("${err_json}\n")
+        return .Err(cf_eta_exit_code())
+    }
+    if !has_vol && sel.force_cloud {
+        cf_write_err("warning: ${msg}\n")
+        return .Ok(cf_EtaGuard { warn: msg, err_json: "".clone(), guard: false, warned: true })
+    }
+    .Ok(cf_EtaGuard { warn: msg, err_json, guard: !sel.force_cloud, warned: false })
+}
+
+priv fn cf_attach_eta_warning(text: str, eta_warning: str) -> str {
+    if eta_warning.len() == 0u64 { return text.clone() }
+    let value = cfr_parse_json_val(text.clone())
+    if !value.is_object() { return text.clone() }
+    let warn = std.json.Value.Str { value: eta_warning.clone() }
+    match ba_protocol.json_obj_get(value.clone(), "warnings") {
+        .Some(w) => {
+            let arr = w.clone()
+            if arr.is_array() {
+                ba_protocol.json_arr_push(mut arr, warn)
+                ba_protocol.json_obj_set(mut value, "warnings", arr)
+            }
+        },
+        .None => {
+            let a = ba_protocol.json_empty_arr()
+            ba_protocol.json_arr_push(mut a, warn)
+            ba_protocol.json_obj_set(mut value, "warnings", a)
+        },
+    }
+    ba_protocol.json_encode_sorted(value)
+}

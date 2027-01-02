@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// L4b farm daemon admin request handling and worker runtime controller.
+
+priv const dm_TAG_WHO: u8 = 1u8
+priv const dm_TAG_TICKET: u8 = 2u8
+priv const dm_TAG_INVITATION: u8 = 3u8
+priv const dm_TAG_STATE: u8 = 4u8
+priv const dm_TAG_PERMIT: u8 = 5u8
+priv const dm_TAG_CLOUD_PROVIDERS: u8 = 6u8
+priv const dm_TAG_OK: u8 = 7u8
+priv const dm_TAG_REJECTED: u8 = 8u8
+
+priv struct dm_Reply { priv tag: u8, priv body: Vec<u8>, priv stop_after: bool }
+priv struct dm_HomeSrv {
+    priv env: FarmEnv, priv paths: FarmPaths, priv policy: FarmPolicy, priv home_id: [u8; 32], priv seed: [u8; 32],
+    priv epoch: u64, priv pid: u32, priv admin_path: str, priv admin_cap: [u8; 32], priv listen_fd: i32,
+    priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, priv trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
+    priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>, priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    priv net: NetHandle, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+priv struct dm_WorkerSrv {
+    priv env: FarmEnv, priv paths: FarmPaths, priv admin_path: str, priv admin_cap: [u8; 32], priv listen_fd: i32,
+    priv trust: std.sync.Shared<std.sync.Mutex<TrustStore>>, priv snap: std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>,
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>, priv cloud_rpc: std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>,
+    priv ctl: std.sync.Shared<std.sync.Mutex<dm_WCtl>>,
+}
+priv struct dm_WCtl {
+    priv gen: u64, priv picked: u64, priv home_addr: EndpointAddr, priv token: Vec<u8>, priv invite_id: Id16,
+    priv ephemeral: bool, priv is_cloud: bool, priv expires: u64, priv join_attempt: bool,
+    priv exit_gen: u64, priv exit_kind: u8, priv exit_msg: str,
+}
+priv struct dm_WReq {
+    priv gen: u64, priv home_addr: EndpointAddr, priv token: Vec<u8>, priv invite_id: Id16,
+    priv ephemeral: bool, priv is_cloud: bool, priv expires: u64, priv join_attempt: bool,
+}
+priv struct dm_WRunnerArg {
+    priv env: FarmEnv, priv paths: FarmPaths, priv policy: FarmPolicy, priv self_id: [u8; 32], priv seed: [u8; 32],
+    priv epoch: u64, priv devices: Vec<Device>, priv gpu_arch: str, priv bsg1: Bsg1Profile, priv shared_cas_dir: Option<str>,
+    priv cache_budget_bytes: u64, priv pid: u32, priv env_base: Vec<str>, priv hostname: str, priv env_map: std.sys.EnvMap,
+    priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>, priv net: NetHandle,
+    priv snap: std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv cloud_rpc: std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>, priv trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
+    priv ctl: std.sync.Shared<std.sync.Mutex<dm_WCtl>>,
+}
+priv fn dma_release_wrun_arg(move a: dm_WRunnerArg) {
+    let dm_WRunnerArg { env: _, paths: _, policy: _, self_id: _, seed: _, epoch: _, devices: _, gpu_arch: _, bsg1: _,
+        shared_cas_dir: _, cache_budget_bytes: _, pid: _, env_base: _, hostname: _, env_map: _,
+        cas, net, snap, stop, cloud_rpc, trust, ctl } = move a
+    NetHandle.close(move net)
+    std.sync.Shared.release_mutex(move cas)
+    std.sync.Shared.release_mutex(move snap)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move cloud_rpc)
+    std.sync.Shared.release_mutex(move trust)
+    std.sync.Shared.release_mutex(move ctl)
+}
+priv fn ctl_gen_set(mut c: dm_WCtl, gen: u64, home_addr: EndpointAddr, expires: u64, join_attempt: bool) -> () {
+    c.gen = gen; c.home_addr = home_addr.clone(); c.token = Vec.new<u8>(); c.invite_id = ZERO_ID16
+    c.ephemeral = false; c.is_cloud = false; c.expires = expires; c.join_attempt = join_attempt
+}
+
+priv fn dm_reject(msg: str) -> FarmError { farm_err(.Invalid, msg) }
+priv fn dm_session_ok(session: str) -> bool {
+    if session.len() == 0u64 || session.len() > 64u64 { return false }
+    let first = session.byte(0u64)
+    let first_ok = (first >= 48u8 && first <= 57u8) || (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !first_ok { return false }
+    let i: u64 = 0u64
+    while i < session.len() {
+        let b = session.byte(i)
+        let alpha = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !alpha && !(b == 46u8 || b == 95u8 || b == 45u8) { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn dma_lp(text: str) -> Vec<u8> { let w = BinWriter.new(); w.lp_str(text); w.finish() }
+priv fn dma_ok() -> dm_Reply { dm_Reply { tag: dm_TAG_OK, body: Vec.new<u8>(), stop_after: false } }
+priv fn dma_ok_stop(stop_after: bool) -> dm_Reply { dm_Reply { tag: dm_TAG_OK, body: Vec.new<u8>(), stop_after: stop_after } }
+priv fn dma_tag(tag: u8, body: Vec<u8>) -> dm_Reply { dm_Reply { tag: tag, body: body.clone(), stop_after: false } }
+priv fn dma_reject_reply(msg: str, stop_after: bool) -> dm_Reply { dm_Reply { tag: dm_TAG_REJECTED, body: dma_lp(msg), stop_after: stop_after } }
+priv fn dma_str(body: [u8]) -> Result<str,FarmError> {
+    let c = BinCur.new(body)
+    let s = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(farm_err(.Protocol, "invalid request payload")) }
+    match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(farm_err(.Protocol, "invalid request payload")) }
+    .Ok(s)
+}
+priv fn dma_write_all(fd: i32, data: [u8], timeout_ms: i32) -> Result<(),FarmError> needs { FarmOs } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, data[off..data.len()], timeout_ms, mut n)
+        if rc != 0i32 { return .Err(farm_err(.Io, "write farm admin frame failed")) }
+        if n == 0u64 { return .Err(farm_err(.Closed, "farm admin peer closed")) }
+        off = off + n
+    }
+    .Ok(())
+}
+priv fn dma_reply_fd(fd: i32, reply: dm_Reply, req_id: u32) needs { FarmOs } {
+    let _ = admin_server_write_reply(fd, reply.tag, req_id, reply.body.view_of(), -1i32)
+}
+
+// ---------------- shared admin helpers ----------------
+priv fn dma_trust_revoke(t: view std.sync.Shared<std.sync.Mutex<TrustStore>>, text: str) -> Result<bool,FarmError> needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let r: Result<bool,FarmError> = std.sync.Shared.with_mutex(t, { mut st =>
+        try { let _ = trust_revoke(mut st, text.clone())?; .Ok(true) } catch { e => if e.kind is .NotFound { .Ok(false) } else { .Err(e) } }
+    })
+    match r { .Ok(v) => .Ok(v), .Err(e) => .Err(e) }
+}
+priv fn dma_trust_save_restore(t: view std.sync.Shared<std.sync.Mutex<TrustStore>>, bytes: Vec<u8>) needs { FarmOs, std.sys.Clock } {
+    let _ = std.sync.Shared.with_mutex(t, { mut st =>
+        st.state_bytes = bytes.clone()
+        let _ = try { trust_save(st.clone())?; true } catch { _ => false }
+        true
+    })
+}
+priv fn dma_broker_find_grant(st: BrokerState, id: Id16) -> bool {
+    for g in st.grants { if id16_eq(g.invite_id, id) { return true } }
+    false
+}
+priv fn dma_broker_find_peer_grant(st: BrokerState, peer: [u8; 32]) -> bool {
+    for g in st.grants { match g.bound_peer { .Some(p) => if ct_eq_32(p, peer) { return true }, .None => {} } }
+    false
+}
+priv fn dma_drop_grant(mut st: BrokerState, id: Id16) {
+    let kept = Vec.new<CloudGrant>()
+    for g in st.grants { if !id16_eq(g.invite_id, id) { kept.push(g.clone()) } }
+    st.grants = kept
+}
+priv fn dma_home_active(s: view dm_HomeSrv) -> bool {
+    let tactive = std.sync.Shared.with_mutex(s.trust, { t => trust_has_any_active_peer_or_grant(t.clone()) })
+    if tactive { return true }
+    std.sync.Shared.with_mutex(s.broker, { st => {
+        for g in st.grants { if !g.revoked { return true } }
+        false } })
+}
+priv fn dma_wait_relay(s: view dm_HomeSrv, fd: i32) -> Result<EndpointAddr,FarmError> needs { std.sys.Clock, std.sys.Poll, FarmOs } {
+    if s.policy.loopback {
+        let a = s.net.local_addr()
+        if !dm_has_cloud_route(a.clone(), true) { return .Err(farm_err(.Unavailable, "no cloud route available")) }
+        return .Ok(a)
+    }
+    if !s.policy.relay { return .Err(farm_err(.Unavailable, "no cloud route available")) }
+    let ready = false
+    while !ready {
+        let a = s.net.local_addr()
+        if s.net.relay_authed() && dm_has_cloud_route(a, false) { ready = true; break }
+        match s.net.relay_fatal_err() {
+            .Some(err) => return .Err(farm_err(.Invalid, "invalid route policy: relay failed: ${err}")),
+            .None => {},
+        }
+        if dm_stop_get(s.stop) { break }
+        if fd >= 0i32 && FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) > 0i32 { return .Err(farm_err(.Cancelled, "client disconnected while waiting for relay")) }
+        let _ = s.net.wait_relay_ready(s.stop, .Some(100u64))
+    }
+    match s.net.relay_fatal_err() {
+        .Some(err) => return .Err(farm_err(.Invalid, "invalid route policy: relay failed: ${err}")),
+        .None => {},
+    }
+    let a = s.net.local_addr()
+    if !dm_has_cloud_route(a.clone(), s.policy.loopback) { return .Err(farm_err(.Unavailable, "no cloud route available")) }
+    .Ok(a)
+}
+priv fn dm_home_broker_live(paths: FarmPaths) -> bool needs { FarmOs } {
+    let base = paths.trust_dir.clone()
+    let home_sub = farm_path_join(base.clone(), "home")
+    let r1 = try { trust_peek_role(home_sub.clone())? } catch { _ => .None }
+    let home_secondary = match r1 { .Some(.Home) => true, _ => false }
+    let r2 = try { trust_peek_role(base.clone())? } catch { _ => .None }
+    let home_primary = match r2 { .Some(.Home) => true, _ => false }
+    if !home_secondary && !home_primary { return false }
+    let lock_path = if home_secondary { farm_path_join(paths.farm_runtime.clone(), "home-broker.lock") } else { farm_path_join(paths.farm_runtime.clone(), "broker.lock") }
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(lock_path), FOS_OPEN_RDWR, 0u32)
+    if fd < 0i32 { return false }
+    let rc = FarmOs.flock(fd, FOS_FLOCK_EXCL_NB)
+    if rc == 0i32 { let _ = FarmOs.flock(fd, FOS_FLOCK_UNLOCK) }
+    let _ = FarmOs.fd_close(fd)
+    rc != 0i32
+}
+priv fn dma_disconnect_quiet(s: view dm_HomeSrv, peer: [u8; 32], now_ms: u64) {
+    let _ = std.sync.Shared.with_mutex(s.broker, { mut st => {
+        let hit = broker_peer_disconnect(mut st, peer, now_ms)
+        if hit { true } else { false } } })
+    s.net.disconnect_peer(peer)
+}
+priv fn dma_cloud_catalog(env: FarmEnv, home_id: [u8; 32]) -> Result<Vec<u8>,FarmError> needs { FarmOs, std.sys.Fs } {
+    let records = match reg_list(env.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let out = Vec.with_capacity<str>(records.len() + 1u64)
+    out.push("ok".clone())
+    let home = hex_32(home_id)
+    for rec in records {
+        let cfg = rec.config.clone()
+        let ready = reg_resolve_api_key(env.clone(), cfg.clone()) is .Ok(_)
+        out.push(provider_catalog_json(cfg.name.clone(), cfg, rec.project.clone(), home.clone(), ready))
+    }
+    .Ok(encode_bsl(out))
+}
+
+// ---------------- home admin operations ----------------
+priv fn dma_gen_scope(raw: Vec<u8>) -> Result<Hash32,FarmError> {
+    if raw.len() < 16u64 { return .Err(farm_err(.Protocol, "session generation has ${raw.len()} bytes, expected 16")) }
+    let out: [u8; 32] = [0u8; 32]; for i in 0..16u64 { out[i] = raw[i] }
+    .Ok(Hash32 { raw: out })
+}
+priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv, fd: i32) -> Result<dm_Reply,FarmError> needs {
+    FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.TlsRoots, tls.Tls, FarmHost, ba_supervisor.SupOs
+} {
+    if op == ADMIN_OP_INVITE {
+        let c = BinCur.new(payload)
+        let session = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid invitation request")) }
+        let lifetime = match c.u64_le() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid invitation request")) }
+        let loopback = match c.bool() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid invitation request")) }
+        match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid invitation request")) }
+        if !dm_session_ok(session.clone()) { return .Err(dm_reject("invalid session ID")) }
+        if loopback != s.policy.loopback { return .Err(dm_reject("home broker loopback policy mismatch (broker loopback=${s.policy.loopback}, requested=${loopback})")) }
+        let addr = dma_wait_relay(s, fd)?; let now = now_unix_s()
+        let redeem_by = if lifetime == 0u64 || lifetime >= 300u64 { now + 300u64 } else { now + lifetime }
+        let expires = if lifetime == 0u64 { 0u64 } else { now + lifetime }
+        let id = Id16 { raw: rand_bytes_16() }; let nonce = Hash32 { raw: rand_bytes_32() }
+        let scope_res: Result<Hash32,FarmError> = std.sync.Shared.with_mutex(s.trust, { t =>
+            match t.names { .Some(n) => .Ok(trust_names_scope(n)), .None => .Err(dm_reject("missing name store")) } })
+        let scope = match scope_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let gen_raw = match ba_supervisor.farm_generation_grant(s.paths.runtime_root.clone(), session.clone()) {
+            .Ok(v) => v, .Err(_) => return .Err(farm_err(.Unavailable, "cannot grant session generation")) }
+        let gen_scope = dma_gen_scope(gen_raw)?
+        let ticket = try { invite_encode_cloud(Hash32 { raw: s.seed }, id, nonce, scope, now, redeem_by, expires, addr)? } catch { e => return .Err(e) }
+        let tr_add: Result<(),FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
+            try { let _ = trust_add_cloud_invite(mut t, session.clone(), id, nonce, redeem_by)?; .Ok(()) } catch { e => .Err(e) } })
+        match tr_add { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let digest = invite_cloud_digest(id, nonce)
+        let added = std.sync.Shared.with_mutex(s.broker, { mut st => { if now > st.last_unix_s { st.last_unix_s = now }; broker_add_cloud_invite(mut st, session.clone(), id, gen_scope, digest, now, redeem_by, expires) } })
+        if !added { let _ = dma_trust_revoke(s.trust, hex_16(id.raw)); return .Err(dm_reject("no cloud route available")) }
+        let _ = try { config_set_farm_flag(s.paths.config_dir.clone(), true)?; true } catch { _ => false }
+        home_publish_status_now(s.broker, s.paths.clone(), s.pid)
+        let w = BinWriter.new(); w.lp_str(hex_16(id.raw)); w.lp_str(ticket)
+        return .Ok(dma_tag(dm_TAG_INVITATION, w.finish()))
+    }
+    if op == ADMIN_OP_INSPECT {
+        let id_hex = dma_str(payload)?
+        if !is_lower_hex_exact(id_hex.clone(), 32u64) { return .Err(dm_reject("invalid invitation ID")) }
+        let id = match ad_parse_id16(id_hex) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let st_s = std.sync.Shared.with_mutex(s.broker, { st => broker_inspect_invite(st.clone(), id, now_unix_s(), now_mono_ms()) })
+        if st_s == "idle" { broker_refresh_cloud_summary(s.broker, s.env.clone()); home_publish_status_now(s.broker, s.paths.clone(), s.pid) }
+        return .Ok(dma_tag(dm_TAG_STATE, dma_lp(st_s)))
+    }
+    if op == ADMIN_OP_HEALTH {
+        let c = BinCur.new(payload); let id_hex = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid health request")) }
+        let status = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid health request")) }
+        match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid health request")) }
+        if !is_lower_hex_exact(id_hex.clone(), 32u64) { return .Err(dm_reject("invalid invitation ID")) }
+        if !ad_health_ok(status.clone()) { return .Err(dm_reject("invalid health status '${status}'")) }
+        let hid = match hex_decode_16(id_hex) { .Ok(b) => Id16 { raw: b }, .Err(_) => return .Err(dm_reject("invalid invitation ID")) }
+        if status == "terminated" {
+            let rr = broker_revoke_invite_atomic(s.net, s.broker, s.trust, s.cas, s.auth, hid, .None, false, true)
+            if rr.2 is .Some(p) { broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, p, "cloud_health_terminated".clone(), rr.3.view_of(), 20u64, s.stop) }
+        } else { let _ = std.sync.Shared.with_mutex(s.broker, { mut st => broker_set_invite_health(mut st, hid, status.clone()) }) }
+        return .Ok(dma_ok())
+    }
+    if op == ADMIN_OP_PERMIT {
+        let c = BinCur.new(payload)
+        let session = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid permit request")) }
+        let count = match c.u32_le() { .Ok(v) => v.to_u64(), .Err(_) => return .Err(dm_reject("invalid permit request")) }
+        if count > (c.remaining() / 16u64) { return .Err(dm_reject("invalid permit request")) }
+        let ids = Vec.with_capacity<Id16>(count); let i: u64 = 0u64
+        while i < count {
+            let rb = match c.bytes16() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid permit request")) }
+            ids.push(Id16 { raw: rb }); i = i + 1u64
+        }
+        let skip_home = match c.bool() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid permit request")) }
+        match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid permit request")) }
+        let permit_id = Id16 { raw: rand_bytes_16() }
+        let ok = std.sync.Shared.with_mutex(s.broker, { mut st => broker_issue_permit_live(mut st, permit_id, session.clone(), ids.clone(), 0u64, skip_home, now_unix_s(), now_mono_ms()) })
+        if ok { return .Ok(dma_tag(dm_TAG_PERMIT, dma_lp(hex_16(permit_id.raw)))) }
+        let dead = ""
+        let di: u64 = 0u64
+        while di < ids.len() {
+            if di > 0u64 { dead.push(", ") }
+            let stt = std.sync.Shared.with_mutex(s.broker, { st => broker_inspect_invite(st.clone(), ids[di], now_unix_s(), now_mono_ms()) })
+            dead.push("${hex_16(ids[di].raw)} (state=${stt})"); di = di + 1u64
+        }
+        return .Err(dm_reject("all cloud workers disappeared or became unavailable: ${dead}"))
+    }
+    if op == ADMIN_OP_HOST {
+        let c = BinCur.new(payload)
+        let session = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid host request")) }
+        let worker_hex = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid host request")) }
+        match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid host request")) }
+        if !dm_session_ok(session.clone()) { return .Err(dm_reject("invalid session ID")) }
+        if !is_lower_hex_exact(worker_hex.clone(), 64u64) { return .Err(dm_reject("invalid worker ID")) }
+        let worker_raw = match hex_decode_32(worker_hex.clone()) { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid worker ID")) }
+        let worker = Hash32 { raw: worker_raw }
+        let mut_addr = s.net.local_addr()
+        let mut_addr = if dm_has_ip_route(mut_addr.clone()) || dm_has_cloud_route(mut_addr.clone(), s.policy.loopback) { mut_addr } else { mut_addr }
+        let addr = mut_addr
+        let host_res: Result<Option<TrustIssuedInvite>,FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
+            try { let v = trust_host_session(mut t, worker, session.clone(), addr.clone(), 0u64)?; .Ok(v) } catch { e => .Err(e) } })
+        let hosted = match host_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ba_supervisor.farm_generation_grant(s.paths.runtime_root.clone(), session.clone()) is .Err(_) { return .Err(farm_err(.Unavailable, "cannot grant session generation")) }
+        // Keep broker/sched/swarm revocation active until the worker redeems its fresh LAN invite in Hello.
+        s.net.unrevoke_peer(worker_raw)
+        let _ = try { config_set_farm_flag(s.paths.config_dir.clone(), true)?; true } catch { _ => false }
+        home_publish_status_now(s.broker, s.paths.clone(), s.pid)
+        match hosted {
+            .Some(t) => {
+                let text = try { invite_encode_lan(Hash32 { raw: s.seed }, worker, t.id, t.token, t.expires_at, addr)? } catch { e => return .Err(e) }
+                let w = BinWriter.new(); w.lp_str(hex_32(addr.id.raw)); w.lp_str(hex_16(t.id.raw)); w.u64_le(t.expires_at); w.lp_str(text)
+                return .Ok(dma_tag(dm_TAG_TICKET, w.finish()))
+            },
+            .None => return .Ok(dma_ok()),
+        }
+    }
+    if op == ADMIN_OP_UNHOST {
+        let c = BinCur.new(payload)
+        let session = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid unhost request")) }
+        let worker_hex = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid unhost request")) }
+        match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid unhost request")) }
+        if !dm_session_ok(session.clone()) { return .Err(dm_reject("invalid session ID")) }
+        if !is_lower_hex_exact(worker_hex.clone(), 64u64) { return .Err(dm_reject("invalid worker ID")) }
+        let worker_raw = match hex_decode_32(worker_hex.clone()) { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid worker ID")) }
+        let worker = Hash32 { raw: worker_raw }
+        let (uns, uh_jobs) = std.sync.Shared.with_mutex(s.broker, { mut st =>
+            let ur: Result<bool,FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
+                try { let v = trust_unhost_session(mut t, worker, session.clone())?; .Ok(v) } catch { e => .Err(e) } })
+            if !(ur is .Ok(true)) { return (ur, Vec.new<u64>()) }
+            let res = broker_unhost_session_peer(mut st, session.clone(), worker_raw, now_mono_ms()); hm_upload_pin_prune_peer(mut st, s.cas, worker_raw)
+            if res.1.len() > 0u64 { let _ = std.sync.Shared.with_mutex(s.cas, { mut c => { for m in res.1 { c.revoke_manifest_for_peer(worker_raw, m) }; true } }) }
+            home_dispatch_sched_events(s.net, res.2.view_of())
+            for jid in res.0.view_of() { let _ = broker_revoke_swarm_in_lock(st, s.net, s.auth, jid) }
+            (ur, res.0) })
+        let removed = match uns { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !removed { return .Err(dm_reject("worker ${worker_hex} is not hosted for session '${session}'")) }
+        if uh_jobs.len() > 0u64 { broker_reissue_swarm_grants(s.net, s.broker, s.auth, uh_jobs.view_of()) }
+        let still = std.sync.Shared.with_mutex(s.trust, { t => trust_peer_grants(t.clone(), worker).len() > 0u64 })
+        if !still { dma_disconnect_quiet(s, worker_raw, now_mono_ms()) } else {
+            let _ = std.sync.Shared.with_mutex(s.broker, { mut st => { st.changed_seq = st.changed_seq + 1u64; true } })
+        }
+        home_publish_status_now(s.broker, s.paths.clone(), s.pid)
+        if !dma_home_active(s) {
+            dm_maybe_disable_farm(s.paths.clone(), .Home)
+            return .Ok(dma_ok_stop(true))
+        }
+        return .Ok(dma_ok())
+    }
+    if op == ADMIN_OP_REVOKE {
+        let id_text = dma_str(payload)?
+        let trimmed = std.text.trim(id_text.clone())
+        if trimmed.len() == 0u64 { return .Err(dm_reject("unknown worker or invitation '${id_text}'")) }
+        let removed_trust = false; let removed_cloud = false
+        if trimmed.len() == 32u64 && is_lower_hex_exact(trimmed.clone(), 32u64) {
+            let id = match ad_parse_id16(trimmed.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let rr = broker_revoke_invite_atomic(s.net, s.broker, s.trust, s.cas, s.auth, id, .None, true, false)
+            if rr.2 is .Some(p) { broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, p, "revoked".clone(), rr.3.view_of(), 150u64, s.stop) }
+            let tr = rr.1?; if rr.0 { removed_cloud = true }; if tr { removed_trust = true }
+        } else if trimmed.len() == 64u64 && is_lower_hex_exact(trimmed.clone(), 64u64) {
+            let rawp = match hex_decode_32(trimmed.clone()) { .Ok(v) => v, .Err(_) => return .Err(dm_reject("unknown worker or invitation '${id_text}'")) }
+            let rr = broker_revoke_peer_atomic(s.net, s.broker, s.trust, s.cas, s.auth, rawp)
+            if rr.0 || rr.1 is .Ok(true) { broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, rawp, "revoked".clone(), rr.2.view_of(), 150u64, s.stop) }
+            let tr = rr.1?; if rr.0 { removed_cloud = true }; if tr { removed_trust = true }
+        } else {
+            return .Err(dm_reject("unknown worker or invitation '${id_text}'"))
+        }
+        if !removed_trust && !removed_cloud { return .Err(dm_reject("unknown worker or invitation '${id_text}'")) }
+        home_publish_status_now(s.broker, s.paths.clone(), s.pid)
+        if !dma_home_active(s) {
+            dm_maybe_disable_farm(s.paths.clone(), .Home)
+            return .Ok(dma_ok_stop(true))
+        }
+        return .Ok(dma_ok())
+    }
+    if op == ADMIN_OP_CLOUD_PROVIDERS {
+        let cat = dma_cloud_catalog(s.env.clone(), s.home_id)?
+        return .Ok(dma_tag(dm_TAG_CLOUD_PROVIDERS, cat))
+    }
+    if op == ADMIN_OP_RESUME { return .Ok(dma_ok()) }
+    if op == ADMIN_OP_WHO { return .Err(dm_reject("request requires a farm worker broker, not a home broker")) }
+    .Err(dm_reject("request requires a farm worker broker, not a home broker"))
+}
+priv fn dma_home_maint(s: view dm_HomeSrv) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let _ = std.sync.Shared.with_mutex(s.broker, { mut st => {
+        let changed = false
+        let i: u64 = 0u64
+        while i < st.peers.len() {
+            let p = st.peers[i].clone()
+            if !p.connected && p.grace_ms > 0u64 {
+                let ins = st.sched.inspect_worker(p.id)
+                if ins.state != .Busy && ins.active_leases == 0u64 && !broker_peer_has_active_pinned(st, p.id) {
+                    st.peers[i].grace_ms = 0u64; changed = true
+                    hm_upload_pin_clear(mut st, s.cas, p.id) }
+            }
+            i = i + 1u64
+        }
+        if changed { st.changed_seq = st.changed_seq + 1u64 }
+        true } })
+    let rows = std.sync.Shared.with_mutex(s.broker, { st => {
+        let out = Vec.new<(Id16, str, Hash32, Option<[u8; 32]>)>()
+        for g in st.grants { if !g.revoked && g.session_id.len() > 0u64 { out.push((g.invite_id, g.session_id.clone(), g.scope, g.bound_peer)) } }
+        out } })
+    for row in rows {
+        let same = match ba_supervisor.farm_generation_get(s.paths.runtime_root.clone(), row.1.clone()) {
+            .Ok(.Some(bytes)) => if bytes.len() >= 16u64 { let eq = true; for i in 0..16u64 { if bytes[i] != row.2.raw[i] { eq = false } }; eq } else { false },
+            _ => false,
+        }
+        if !same {
+            let rr = broker_revoke_invite_atomic(s.net, s.broker, s.trust, s.cas, s.auth, row.0, row.3, true, false)
+            if rr.2 is .Some(p) { broker_finish_peer_revoke_stop(s.net, s.broker, s.auth, p, "revoked".clone(), rr.3.view_of(), 150u64, s.stop) }
+            home_publish_status_now(s.broker, s.paths.clone(), s.pid)
+        }
+    }
+}
+priv fn dma_home_serve(move s: dm_HomeSrv) needs {
+    FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.TlsRoots, tls.Tls, FarmHost, ba_supervisor.SupOs
+} {
+    let stop_after = false
+    let last_maint = 0u64
+    while !stop_after && !dm_stop_get(s.stop) {
+        let now = now_mono_ms()
+        if now >= last_maint + 200u64 { last_maint = now; dma_home_maint(s) }
+        let fd = FarmOs.unix_accept(s.listen_fd, 100i32)
+        if fd < 0i32 { continue }
+        if !uds_check_peer_same_user(fd) { let _ = FarmOs.fd_close(fd); continue }
+        let req = match admin_server_read_req(fd, s.admin_cap, 10000i32) { .Ok(v) => v, .Err(_) => { let _ = FarmOs.fd_close(fd); continue } }
+        let res = dma_home_op(req.0, req.2.view_of(), s, fd)
+        match res {
+            .Ok(reply) => { dma_reply_fd(fd, reply, req.1); let _ = FarmOs.fd_close(fd); if reply.stop_after { stop_after = true } },
+            .Err(e) => { let _ = admin_server_write_err(fd, req.1, e); let _ = FarmOs.fd_close(fd) },
+        }
+    }
+    uds_unlink_quiet(s.admin_path.clone(), cap_path_for(s.admin_path.clone()))
+    loop {
+        let qfd = FarmOs.unix_accept(s.listen_fd, 0i32)
+        if qfd < 0i32 { break }
+        if uds_check_peer_same_user(qfd) {
+            match admin_server_read_req(qfd, s.admin_cap, 10000i32) {
+                .Ok(req) => {
+                    let res = dma_home_op(req.0, req.2.view_of(), s, qfd)
+                    match res { .Ok(reply) => dma_reply_fd(qfd, reply, req.1), .Err(e) => { let _ = admin_server_write_err(qfd, req.1, e) } }
+                }, .Err(_) => {},
+            }
+        }
+        let _ = FarmOs.fd_close(qfd)
+    }
+    let _ = FarmOs.fd_close(s.listen_fd)
+    dm_stop_set(s.stop)
+    let dm_HomeSrv { env: _, paths: _, policy: _, home_id: _, seed: _, epoch: _, pid: _, admin_path: _, admin_cap: _, listen_fd: _,
+        broker, trust, cas, auth, net, stop } = move s
+    NetHandle.close(move net)
+    std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.release_mutex(move trust)
+    std.sync.Shared.release_mutex(move cas)
+    std.sync.Shared.release_mutex(move auth)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+// ---------------- worker admin operations ----------------
+priv fn dma_join_reply(s: view dm_WorkerSrv, msg: str, stop_after: bool) -> dm_Reply {
+    return dma_reject_reply(msg, stop_after)
+}
+priv fn dma_worker_op(op: u8, payload: [u8], fd: i32, s: view dm_WorkerSrv) -> Result<dm_Reply,FarmError> needs {
+    FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    if op == ADMIN_OP_WHO {
+        let (id_hex, paired) = std.sync.Shared.with_mutex(s.trust, { t => (hex_32(trust_id(t.clone()).raw), trust_peers(t.clone()).len() > 0u64) })
+        let w = BinWriter.new(); w.lp_str(id_hex); w.bool(paired)
+        return .Ok(dma_tag(dm_TAG_WHO, w.finish()))
+    }
+    if op == ADMIN_OP_RESUME {
+        let paired = std.sync.Shared.with_mutex(s.trust, { t => trust_peers(t.clone()).len() > 0u64 })
+        if !paired { return .Err(dm_reject("worker is not paired with a home; run 'ba worker join' with an invitation ticket")) }
+        return .Ok(dma_ok())
+    }
+    if op == ADMIN_OP_JOIN {
+        let paired_before = std.sync.Shared.with_mutex(s.trust, { t => trust_peers(t.clone()).len() > 0u64 })
+        let ticket = match dma_str(payload) { .Ok(v) => v, .Err(_) => return .Ok(dma_join_reply(s, "invalid invitation ticket", !paired_before)) }
+        if ticket.len() == 0u64 || ticket.len() > INVITE_MAX_TICKET_BYTES { return .Ok(dma_join_reply(s, "invalid invitation ticket", !paired_before)) }
+        if !std.text.starts_with(ticket, INVITE_KIND) { return .Ok(dma_join_reply(s, "invalid invitation ticket: expected a '${INVITE_KIND}' ticket", !paired_before)) }
+        let self_id = std.sync.Shared.with_mutex(s.trust, { t => trust_id(t.clone()) })
+        let parsed = try { invite_parse_for_worker(ticket.clone(), self_id)? } catch { e => return .Ok(dma_join_reply(s, e.message.clone(), !paired_before)) }
+        if paired_before { return .Ok(dma_join_reply(s, "worker is already paired with a home; revoke it before joining another", false)) }
+        let before_bytes = std.sync.Shared.with_mutex(s.trust, { t => t.state_bytes.clone() })
+        let pend: Result<(),FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
+            try { let _ = trust_set_pending_home(mut t, parsed.addr.clone())?; .Ok(()) } catch { e => .Err(e) } })
+        match pend { .Ok(_) => {}, .Err(e) => return .Ok(dma_join_reply(s, e.message.clone(), !paired_before)) }
+        let _ = std.sync.Shared.with_mutex(s.snap, { mut sn => { sn.state = "warming".clone(); sn.reason = .None; true } })
+        let gen = std.sync.Shared.with_mutex(s.ctl, { mut c => {
+            c.gen = c.gen + 1u64
+            c.home_addr = parsed.addr.clone(); c.token = parsed.token.raw.to_vec(); c.invite_id = parsed.invite_id
+            c.ephemeral = false; c.is_cloud = false; c.expires = parsed.expires_at; c.join_attempt = true
+            c.gen } })
+        let accepted = false; let failed = false; let fail_msg = "".clone()
+        while !accepted && !failed {
+            let stt = std.sync.Shared.with_mutex(s.snap, { sn => sn.state.clone() })
+            if stt == "idle" || stt == "busy" || stt == "yielded" { accepted = true; break }
+            let ex: Option<str> = std.sync.Shared.with_mutex(s.ctl, { c => if c.exit_gen == gen { Option.Some(c.exit_msg.clone()) } else { Option.None } })
+            match ex { .Some(m) => { failed = true; fail_msg = m }, .None => {
+                let rx: Option<str> = std.sync.Shared.with_mutex(s.snap, { sn => sn.reason.clone() })
+                match rx { .Some(m) => if m.len() > 0u64 { failed = true; fail_msg = m } else { sleep_ms(20u64) }, .None => sleep_ms(20u64) }
+            } }
+        }
+        if accepted {
+            let pres: Result<(),FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
+                try { let _ = trust_set_paired_home(mut t, parsed.addr.id)?; .Ok(()) } catch { e => .Err(e) } })
+            match pres {
+                .Ok(_) => {
+                    let _ = try { config_set_farm_flag(s.paths.config_dir.clone(), true)?; true } catch { _ => false }
+                    return .Ok(dma_ok())
+                },
+                .Err(e) => {
+                    dma_trust_save_restore(s.trust, before_bytes.clone())
+                    return .Ok(dma_join_reply(s, e.message.clone(), true))
+                },
+            }
+        }
+        dma_trust_save_restore(s.trust, before_bytes.clone())
+        let msg = if fail_msg.len() > 0u64 { fail_msg } else { "pairing failed".clone() }
+        return .Ok(dma_join_reply(s, msg, !paired_before))
+    }
+    if op == ADMIN_OP_CLOUD_PROVIDERS {
+        let paired = std.sync.Shared.with_mutex(s.trust, { t => trust_peers(t.clone()).len() > 0u64 })
+        if !paired { return .Err(dm_reject("this machine is not paired with a Home broker; run 'ba worker join' first")) }
+        let b = wk_admin_cloud_providers(fd, s.cloud_rpc, s.snap, s.stop)?
+        return .Ok(dma_tag(dm_TAG_CLOUD_PROVIDERS, b))
+    }
+    if op == ADMIN_OP_CLOUD_FORWARD_PREPARE {
+        let paired = std.sync.Shared.with_mutex(s.trust, { t => trust_peers(t.clone()).len() > 0u64 })
+        if !paired { return .Err(dm_reject("this machine is not paired with a Home broker; run 'ba worker join' first")) }
+        ad_sel_check(payload)?
+        let id = Id16 { raw: rand_bytes_16() }
+        return .Ok(dma_tag(dm_TAG_PERMIT, dma_lp(hex_16(id.raw))))
+    }
+    if op == ADMIN_OP_REVOKE {
+        let id_text = dma_str(payload)?
+        if !is_lower_hex_exact(id_text.clone(), 64u64) { return .Err(dm_reject("unknown home '${id_text}'")) }
+        let raw = match hex_decode_32(id_text.clone()) { .Ok(v) => v, .Err(_) => return .Err(dm_reject("unknown home '${id_text}'")) }
+        let target = Hash32 { raw: raw }
+        let rr: Result<bool,FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
+            try { let v = trust_revoke_home(mut t, target)?; .Ok(v) } catch { e => .Err(e) } })
+        let removed = match rr { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !removed { return .Err(dm_reject("unknown home '${id_text}'")) }
+        dm_maybe_disable_farm(s.paths.clone(), .Worker)
+        return .Ok(dma_ok_stop(true))
+    }
+    .Err(dm_reject("request requires a farm home broker, not a worker broker"))
+}
+priv fn dma_worker_serve(move s: dm_WorkerSrv) needs {
+    FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let stop_after = false
+    while !stop_after && !dm_stop_get(s.stop) {
+        let fd = FarmOs.unix_accept(s.listen_fd, 100i32)
+        if fd < 0i32 { continue }
+        if !uds_check_peer_same_user(fd) { let _ = FarmOs.fd_close(fd); continue }
+        let req = match admin_server_read_req(fd, s.admin_cap, 10000i32) { .Ok(v) => v, .Err(_) => { let _ = FarmOs.fd_close(fd); continue } }
+        let res = dma_worker_op(req.0, req.2.view_of(), fd, s)
+        match res {
+            .Ok(reply) => { dma_reply_fd(fd, reply, req.1); let _ = FarmOs.fd_close(fd); if reply.stop_after { stop_after = true } },
+            .Err(e) => { let _ = admin_server_write_err(fd, req.1, e); let _ = FarmOs.fd_close(fd) },
+        }
+    }
+    uds_unlink_quiet(s.admin_path.clone(), cap_path_for(s.admin_path.clone()))
+    loop {
+        let qfd = FarmOs.unix_accept(s.listen_fd, 0i32)
+        if qfd < 0i32 { break }
+        if uds_check_peer_same_user(qfd) {
+            match admin_server_read_req(qfd, s.admin_cap, 10000i32) {
+                .Ok(req) => {
+                    let res = dma_worker_op(req.0, req.2.view_of(), qfd, s)
+                    match res { .Ok(reply) => dma_reply_fd(qfd, reply, req.1), .Err(e) => { let _ = admin_server_write_err(qfd, req.1, e) } }
+                }, .Err(_) => {},
+            }
+        }
+        let _ = FarmOs.fd_close(qfd)
+    }
+    let _ = FarmOs.fd_close(s.listen_fd)
+    dm_stop_set(s.stop)
+    let dm_WorkerSrv { env: _, paths: _, admin_path: _, admin_cap: _, listen_fd: _, trust, snap, stop, cloud_rpc, ctl } = move s
+    std.sync.Shared.release_mutex(move trust)
+    std.sync.Shared.release_mutex(move snap)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move cloud_rpc)
+    std.sync.Shared.release_mutex(move ctl)
+}
+
+// ---------------- worker runtime controller ----------------
+priv fn dma_worker_runner(move a: dm_WRunnerArg) needs {
+    FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Random, std.sys.Net,
+    std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, ba_ext.ExtOs, ba_supervisor.SupOs
+} {
+    let req_opt: Option<dm_WReq> = .None
+    while !dm_stop_get(a.stop) {
+        let took: Option<dm_WReq> = std.sync.Shared.with_mutex(a.ctl, { mut c =>
+            if c.gen > c.picked {
+                c.picked = c.gen
+                Option.Some(dm_WReq { gen: c.gen, home_addr: c.home_addr.clone(), token: c.token.clone(), invite_id: c.invite_id,
+                    ephemeral: c.ephemeral, is_cloud: c.is_cloud, expires: c.expires, join_attempt: c.join_attempt })
+            } else { Option.None } })
+        match took { .Some(r) => { req_opt = .Some(r); break }, .None => sleep_ms(20u64) }
+    }
+    match req_opt {
+        .Some(req) => {
+            let _ = std.sync.Shared.with_mutex(a.snap, { mut sn => { sn.state = "warming".clone(); sn.reason = .None; true } })
+            let cfg = WorkerCfg { env: a.env.clone(), paths: a.paths.clone(), policy: a.policy.clone(), self_id: a.self_id,
+                seed: a.seed, epoch: a.epoch, home_addr: req.home_addr.clone(), invite_token: req.token.clone(),
+                invite_id: req.invite_id, ephemeral: req.ephemeral, is_cloud: req.is_cloud, expires_at_s: req.expires,
+                devices: a.devices.clone(), gpu_arch: a.gpu_arch.clone(), bsg1: a.bsg1.clone(),
+                shared_cas_dir: a.shared_cas_dir.clone(), cache_budget_bytes: a.cache_budget_bytes, pid: a.pid,
+                env_base: a.env_base.clone(), hostname: a.hostname.clone() }
+            let env_map = a.env_map.clone()
+            let ex = provide { std.sys.Env.Fixed(env_map), tls.Unaudited } {
+                worker_run(cfg, a.cas, a.net, a.snap, a.stop, a.cloud_rpc)
+            }
+            let ekind: u8 = 5u8; let emsg = "".clone()
+            match ex {
+                .Stopped => ekind = 5u8,
+                .Revoked { reason } => { ekind = 1u8; emsg = reason },
+                .Expired => { ekind = 2u8; emsg = "cloud invitation expired".clone() },
+                .AuthRejected { code, reason } => { ekind = 3u8
+                    emsg = if code.len() > 0u64 && reason.len() > 0u64 { "${code}: ${reason}" } else if code.len() > 0u64 { code } else { reason } },
+                .Error { msg } => { ekind = 4u8; emsg = msg },
+            }
+            let _ = std.sync.Shared.with_mutex(a.ctl, { mut c => { c.exit_gen = req.gen; c.exit_kind = ekind; c.exit_msg = emsg.clone(); true } })
+            if ekind == 1u8 {
+                let home_hash = Hash32 { raw: req.home_addr.id.raw }
+                let _ = std.sync.Shared.with_mutex(a.trust, { mut t =>
+                    try { let _ = trust_revoke_home(mut t, home_hash)?; true } catch { _ => false } })
+                dm_maybe_disable_farm(a.paths.clone(), .Worker); dm_stop_set(a.stop)
+            }
+        },
+        .None => {},
+    }
+    dma_release_wrun_arg(move a)
+}

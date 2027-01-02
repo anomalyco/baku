@@ -928,6 +928,34 @@ priv fn include_existing_dir(
     .Ok(added)
 }
 
+priv fn rb_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn rb_is_ident_cont(b: u8) -> bool {
+    rb_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn rb_has_bare_dollar_placeholder(literal: str) -> bool {
+    let n = literal.len()
+    let i = 0u64
+    while i < n {
+        let b = literal.byte(i)
+        if b == 36u8 && i + 1u64 < n {
+            let next = literal.byte(i + 1u64)
+            if next == 36u8 {
+                i = i + 2u64
+                continue
+            }
+            if rb_is_ident_start(next) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 priv fn extract_interpolated_dir_candidates(literal: str) -> Vec<str> {
     let raw = if literal.len() >= 2u64 && literal.byte(0u64) == 47u8 && literal.byte(1u64) == 47u8 {
         literal[2u64..].clone()
@@ -941,15 +969,27 @@ priv fn extract_interpolated_dir_candidates(literal: str) -> Vec<str> {
     let had_placeholder = false
     while i < n {
         let b = raw.byte(i)
+        if b == 36u8 && i + 1u64 < n && raw.byte(i + 1u64) == 36u8 {
+            cur.push("$")
+            i = i + 2u64
+            continue
+        }
         let is_dollar_brace = b == 36u8 && i + 1u64 < n && raw.byte(i + 1u64) == 123u8
+        let is_bare_dollar = b == 36u8 && i + 1u64 < n && rb_is_ident_start(raw.byte(i + 1u64))
         let is_brace = b == 123u8
-        if is_dollar_brace || is_brace {
+        if is_dollar_brace || is_bare_dollar || is_brace {
             let piece = cur.clone()
             parts.push(move piece)
             cur = ""
             had_placeholder = true
             if is_dollar_brace {
                 i = i + 2u64
+            } else if is_bare_dollar {
+                i = i + 1u64
+                while i < n && rb_is_ident_cont(raw.byte(i)) {
+                    i = i + 1u64
+                }
+                continue
             } else {
                 i = i + 1u64
             }
@@ -1047,7 +1087,7 @@ priv fn scan_literal(
         return .Ok(())
     }
     let bases = ba_commands.remote_bundle.scan_bases(work_cwd, entry_dir, root)
-    if ba_commands.remote_bundle.contains_byte(literal, 123u8) {
+    if ba_commands.remote_bundle.contains_byte(literal, 123u8) || ba_commands.remote_bundle.rb_has_bare_dollar_placeholder(literal) {
         let cands = ba_commands.remote_bundle.extract_interpolated_dir_candidates(literal)
         let ci = 0u64
         while ci < cands.len() {

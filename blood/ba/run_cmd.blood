@@ -1801,7 +1801,11 @@ priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<st
 
 
 pub fn exec_run(g: Globals, farm_env: ba_farm.FarmEnv, args: Vec<str>) -> i32
-    needs { ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Host, std.sys.Threads, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls, ba_farm.FarmHost, std.sys.FsSys, ba_core.CoreOs }
+    needs {
+        ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+        std.os.Libc, std.sys.Host, std.sys.Threads, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls,
+        ba_farm.FarmHost, ba_farm.FarmCli, crypto.Crypto, std.sys.FsSys, ba_core.CoreOs,
+    }
 {
     // Help is handled first, before cloud routing or option parsing.
     let help = false

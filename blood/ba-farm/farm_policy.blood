@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+priv const fp_MAX_POLICY_BYTES: u64 = 8192u64
+priv const fp_LOCK_FILE: str = "lock"
+priv fn fp_is_sep(b: u8) -> bool { b == '/' || (farm_is_windows() && b == '\\') }
+priv fn fp_root_len(p: str) -> u64 {
+    if farm_is_windows() {
+        if p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '/' || p.byte(2u64) == '\\') {
+            let c = p.byte(0u64); if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { return 3u64 }
+        }
+        return 0u64
+    }
+    if p.len() > 0u64 && p.byte(0u64) == '/' { 1u64 } else { 0u64 }
+}
+priv fn fp_io_err(what: str, rc: i32) -> FarmError needs { FarmOs } {
+    let fe = FosError.from_rc(what, rc); farm_err_at(.Io, fe.msg, "farm trust store", "check that the trust directory is local, writable and has free space")
+}
+priv fn fp_stat_fd(fd: i32, what: str) -> FosStat needs { FarmOs } fails { FarmError } {
+    let raw = Vec.filled(48u64, 0u8); let rc = FarmOs.fstat(fd, mut raw)
+    if rc != 0i32 { fail fp_io_err(what, rc) }
+    FosStat.from_bytes(raw)
+}
+priv fn fp_octal4(v: u32) -> str {
+    let d = "01234567"; let out = ""
+    out = "${out}${d[((v >> 9u32) & 7u32).to_u64()..((v >> 9u32) & 7u32).to_u64() + 1u64]}"
+    out = "${out}${d[((v >> 6u32) & 7u32).to_u64()..((v >> 6u32) & 7u32).to_u64() + 1u64]}"
+    out = "${out}${d[((v >> 3u32) & 7u32).to_u64()..((v >> 3u32) & 7u32).to_u64() + 1u64]}"
+    "${out}${d[(v & 7u32).to_u64()..(v & 7u32).to_u64() + 1u64]}"
+}
+priv fn fp_dir_fail(dir: str, rc: i32) -> FarmError needs { FarmOs } {
+    if rc == -6i32 || (rc == -1i32 && FarmOs.last_errno() == 20i32) { return farm_err(.Invalid, "${dir} is not a directory; farm trust needs a private folder") }
+    fp_io_err("create the farm trust directory ${dir}", rc)
+}
+pub fn trust_open_private_dir(dir: str, create: bool) -> i32 needs { FarmOs } fails { FarmError } {
+    let rlen = fp_root_len(dir)
+    if rlen == 0u64 { fail farm_err_at(.Invalid, "create the farm trust directory ${dir}: path must be absolute", "farm trust store", "use an absolute local directory") }
+    if create { let i = rlen; while i < dir.len() { if fp_is_sep(dir.byte(i)) && i > rlen {
+        let pfd = FarmOs.open_dir_anchored(std.bytes.of_str(dir[0u64..i]), 1i32, FOS_MODE_PRIVATE_DIR)
+        if pfd < 0i32 { fail fp_dir_fail(dir, pfd) }; let _ = FarmOs.fd_close(pfd) }; i = i + 1u64 } }
+    let fd = FarmOs.open_dir_anchored(std.bytes.of_str(dir), if create { 1i32 } else { 0i32 }, FOS_MODE_PRIVATE_DIR)
+    if fd < 0i32 { fail fp_dir_fail(dir, fd) }
+    let keep = false; defer { if !keep { let _ = FarmOs.fd_close(fd) } }
+    let st = fp_stat_fd(fd, "stat farm trust directory ${dir}")?
+    if st.kind != 2u32 { fail farm_err(.Invalid, "${dir} is not a directory; farm trust needs a private folder") }
+    if st.uid != FarmOs.geteuid() { fail farm_err(.Invalid, "${dir} belongs to another user; farm trust needs a folder owned by this user") }
+    if fos_is_local_fs(dir) == 0i32 { fail farm_err(.Invalid, "${dir} is on a network filesystem; farm trust needs private local storage") }
+    if st.mode != FOS_MODE_PRIVATE_DIR {
+        let rc = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR)
+        if rc != 0i32 && rc != -7i32 { fail farm_err_at(.Io, "restrict ${dir} to its owner", "farm trust store", "set the trust directory mode to 0700") }
+    }
+    keep = true; fd
+}
+pub fn trust_check_private_fd(fd: i32, path: str) -> () needs { FarmOs } fails { FarmError } {
+    let st = fp_stat_fd(fd, "stat private trust file ${path}")?
+    if st.kind != 1u32 { fail farm_err(.Invalid, "${path} is not a regular file") }
+    if st.uid != FarmOs.geteuid() { fail farm_err(.Invalid, "${path} belongs to another user; farm trust needs files owned by this user") }
+    if st.nlink != 1u32 { fail farm_err(.Invalid, "${path} has ${st.nlink} hard links; farm trust needs a private regular file") }
+    let mode = st.mode & 511u32
+    if (mode & 63u32) != 0u32 { fail farm_err(.Invalid, "${path} has mode ${fp_octal4(mode)}; farm trust needs owner-only access") }
+}
+pub fn trust_read_private_anchored(dir: str, name: str, max_bytes: u64) -> Option<Vec<u8>> needs { FarmOs } fails { FarmError } {
+    let d = FarmOs.open_dir_anchored(std.bytes.of_str(dir), 0i32, 0u32)
+    if d < 0i32 {
+        if d == -1i32 && FarmOs.last_errno() == 2i32 { return .None }
+        if d == -6i32 { fail farm_err(.Invalid, "${dir} is not a directory; farm trust needs a private folder") }
+        fail fp_io_err("open ${dir}", d)
+    }
+    defer { let _ = FarmOs.fd_close(d) }
+    let path = farm_path_join(dir, name)
+    let fd = FarmOs.openat_nofollow(d, std.bytes.of_str(name), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 {
+        if fd == -1i32 && FarmOs.last_errno() == 2i32 { return .None }
+        if fd == -6i32 { fail farm_err(.Invalid, "${path} is a symlink; farm trust needs a private regular file") }
+        fail fp_io_err("open ${path}", fd)
+    }
+    defer { let _ = FarmOs.fd_close(fd) }
+    trust_check_private_fd(fd, path)?
+    let fst = fp_stat_fd(fd, "stat ${path}")?
+    if fst.size > max_bytes { fail farm_err(.Invalid, "${path} is larger than ${max_bytes} bytes") }
+    let out = Vec.with_capacity<u8>(if fst.size < 1048576u64 { fst.size } else { 4096u64 })
+    let chunk = Vec.filled(65536u64, 0u8)
+    while true {
+        let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut chunk, -1i32, mut n)
+        if rc != 0i32 { fail fp_io_err("read ${path}", rc) }
+        if n == 0u64 { break }
+        if n > max_bytes || out.len() > max_bytes - n { fail farm_err(.Invalid, "${path} grew while it was read") }
+        out.push_bytes(chunk[0u64..n])
+    }
+    .Some(out)
+}
+priv fn fp_write_all(fd: i32, path: str, data: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let n: u64 = 0u64; let rc = FarmOs.fd_write(fd, data[off..], -1i32, mut n)
+        if rc != 0i32 { fail fp_io_err("write ${path}", rc) }
+        if n == 0u64 { fail farm_err_at(.Io, "write ${path}: short write", "farm trust store", "check free space") }
+        off = off + n
+    }
+}
+pub fn trust_create_private_anchored(dir: str, name: str, bytes: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    let path = farm_path_join(dir, name); let d = FarmOs.open_dir_anchored(std.bytes.of_str(dir), 0i32, 0u32)
+    if d < 0i32 { fail fp_io_err("create ${path}", d) }
+    defer { let _ = FarmOs.fd_close(d) }
+    let nb = std.bytes.of_str(name); let fd = FarmOs.openat_nofollow(d, nb, 13u32, FOS_MODE_PRIVATE_FILE)
+    if fd < 0i32 { fail fp_io_err("create ${path}", fd) }
+    let closed = false; defer { if !closed { let _ = FarmOs.fd_close(fd) } }
+    let _ = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_FILE)
+    try { fp_write_all(fd, path, bytes)? } catch { e => { let _ = FarmOs.unlinkat(d, nb, 0i32); fail e } }
+    let src = FarmOs.fsync(fd, 0i32)
+    if src != 0i32 { let _ = FarmOs.unlinkat(d, nb, 0i32); fail fp_io_err("flush ${path}", src) }
+    let crc = FarmOs.fd_close(fd); closed = true
+    if crc != 0i32 { let _ = FarmOs.unlinkat(d, nb, 0i32); fail fp_io_err("close ${path}", crc) }
+    let drc = FarmOs.fsync(d, 1i32)
+    if drc != 0i32 { fail fp_io_err("sync ${dir}", drc) }
+}
+pub fn trust_write_atomic_anchored(dir: str, name: str, bytes: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    let path = farm_path_join(dir, name); let d = FarmOs.open_dir_anchored(std.bytes.of_str(dir), 0i32, 0u32)
+    if d < 0i32 { fail fp_io_err("write ${path}", d) }
+    defer { let _ = FarmOs.fd_close(d) }
+    let nb = std.bytes.of_str(name); let tmp = ""; let fd: i32 = -1i32; let attempt: u64 = 0u64
+    while true {
+        let pid = FarmOs.getpid().to_u64(); let mix = std.perf.now_ns() ^ (pid << 32u64) ^ attempt
+        let tname = ".${name}.${std.text.fmt_hex_u64(mix, 16u64)}.tmp"
+        let r = FarmOs.openat_nofollow(d, std.bytes.of_str(tname), 13u32, FOS_MODE_PRIVATE_FILE)
+        if r >= 0i32 { fd = r; tmp = tname; break }
+        let e = FarmOs.last_errno(); if e == 17i32 || e == 183i32 { attempt = attempt + 1u64; continue }
+        fail fp_io_err("create atomic temporary file", r)
+    }
+    let closed = false; defer { if !closed { let _ = FarmOs.fd_close(fd) } }
+    let _ = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_FILE); let tb2 = std.bytes.of_str(tmp)
+    try { fp_write_all(fd, path, bytes)? } catch { e => { let _ = FarmOs.unlinkat(d, tb2, 0i32); fail e } }
+    let src = FarmOs.fsync(fd, 0i32)
+    if src != 0i32 { let _ = FarmOs.unlinkat(d, tb2, 0i32); fail fp_io_err("flush atomic temporary file", src) }
+    let crc = FarmOs.fd_close(fd); closed = true
+    if crc != 0i32 { let _ = FarmOs.unlinkat(d, tb2, 0i32); fail fp_io_err("close atomic temporary file", crc) }
+    let rrc = FarmOs.renameat(d, tb2, nb)
+    if rrc != 0i32 { let _ = FarmOs.unlinkat(d, tb2, 0i32); fail fp_io_err("rename atomic file into place", rrc) }
+    let drc = FarmOs.fsync(d, 1i32)
+    if drc != 0i32 { fail fp_io_err("sync directory after rename", drc) }
+}
+pub fn trust_lock_dir(dir: str) -> i32 needs { FarmOs } fails { FarmError } {
+    let path = farm_path_join(dir, fp_LOCK_FILE); let d = FarmOs.open_dir_anchored(std.bytes.of_str(dir), 0i32, 0u32)
+    if d < 0i32 { fail fp_io_err("open the farm trust lock ${path}", d) }
+    defer { let _ = FarmOs.fd_close(d) }
+    let fd = FarmOs.openat_nofollow(d, std.bytes.of_str(fp_LOCK_FILE), 6u32, FOS_MODE_PRIVATE_FILE)
+    if fd < 0i32 { fail fp_io_err("open the farm trust lock ${path}", fd) }
+    let locked = false; defer { if !locked { let _ = FarmOs.fd_close(fd) } }
+    let verified = true; try { trust_check_private_fd(fd, path)? } catch { _ => { verified = false } }
+    if !verified { fail farm_err(.Invalid, "${path} is not a private owner-only trust lock file; remove conflicting group/world permissions or use a fresh directory") }
+    let rc = FarmOs.flock(fd, FOS_FLOCK_EXCL_NB)
+    if rc == -2i32 {
+        fail farm_err_at(.Conflict, "broker already running: another broker uses ${dir}; one identity has exactly one writer", "farm trust lock", "stop the other broker")
+    }
+    if rc != 0i32 { fail fp_io_err("lock ${path}", rc) }
+    locked = true; fd
+}
+priv fn fp_policy_fail(path: str, reason: str) -> FarmError { farm_err(.Invalid, "invalid farm policy ${path}: invalid farm-policy.json: ${reason}") }
+priv fn fp_get(c: std.json.Cursor, key: str, path: str) -> Option<std.json.Cursor> fails { FarmError } {
+    let r = try { c.get_field(key)? } catch { e => fail fp_policy_fail(path, "invalid JSON: ${e}") }; r
+}
+priv fn fp_array_of(c: std.json.Cursor, key: str, path: str, what: str) -> Vec<str> fails { FarmError } {
+    let out = Vec.new<str>(); let opt = fp_get(c, key, path)?; let .Some(n) = opt else { return out }
+    let k = try { n.kind()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "invalid JSON") }
+    if !(k is .Array) { fail fp_policy_fail(path, "${what} must be an array of strings") }
+    let cur = n
+    while true {
+        let eo = try { cur.next_elem()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "invalid JSON") }
+        let .Some(ec) = eo else { break }
+        let s = try { ec.as_str()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "${what} must be an array of strings") }
+        out.push(s.clone())
+    }
+    out
+}
+priv fn fp_map_of(c: std.json.Cursor, key: str, path: str, what: str, roles: bool) -> Vec<(str, str)> fails { FarmError } {
+    let out = Vec.new<(str, str)>(); let opt = fp_get(c, key, path)?; let .Some(n) = opt else { return out }
+    let k = try { n.kind()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "invalid JSON") }
+    let shape = if roles { "roles" } else { "strings" }
+    if !(k is .Object) { fail fp_policy_fail(path, "${what} must be an object of ${shape}") }
+    let cur = n
+    while true {
+        let fo = try { cur.next_field()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "invalid JSON") }
+        let .Some(f) = fo else { break }
+        let fk = try { f.key_str()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "invalid JSON") }
+        let vs = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "${what} must be an object of ${shape}") }
+        if roles && !(vs == "watch" || vs == "farm-admin") { fail fp_policy_fail(path, "farm_peers role must be watch or farm-admin") }
+        out.push((fk.clone(), vs.clone()))
+    }
+    out
+}
+priv fn fp_edit_ok(root: str) -> bool {
+    let rlen = fp_root_len(root); if rlen == 0u64 { return false }
+    let n = root.len(); let start = rlen; let i = rlen; let has = false
+    while i <= n {
+        if i == n || fp_is_sep(root.byte(i)) {
+            if i > start { if root[start..i] == ".." { return false }; has = true }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    has
+}
+priv fn fp_port_ok(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 5u64 { return false }
+    let v: u64 = 0u64
+    for i in 0..s.len() { let b = s.byte(i); if b < '0' || b > '9' { return false }; v = v * 10u64 + (b - '0').to_u64() }
+    v >= 1u64 && v <= 65535u64
+}
+priv fn fp_relay_url_ok(raw: str) -> bool {
+    let n = raw.len(); if n == 0u64 || n > 2048u64 { return false }
+    for i in 0..n { let b = raw.byte(i); if b <= 0x20u8 || b >= 0x7fu8 || b == '@' || b == '?' || b == '#' { return false } }
+    let l = std.text.ascii_lower_str(raw)
+    let se: u64 = if std.text.starts_with(l, "https://") { 8u64 } else if std.text.starts_with(l, "http://") { 7u64 }
+        else if std.text.starts_with(l, "wss://") { 6u64 } else if std.text.starts_with(l, "ws://") { 5u64 } else { return false }
+    if n <= se { return false }
+    let ae = n; let j = se
+    while j < n { if raw.byte(j) == '/' { ae = j; break }; j = j + 1u64 }
+    if ae <= se { return false }
+    let auth = raw[se..ae].clone()
+    if auth.byte(0u64) == '[' {
+        let rb: i64 = -1i64
+        for k in 1..auth.len() { if auth.byte(k) == ']' { rb = k.to_i64(); break } }
+        if rb <= 1i64 { return false }
+        let close = rb.to_u64()
+        if close + 1u64 < auth.len() { if auth.byte(close + 1u64) != ':' { return false }; return fp_port_ok(auth[close + 2u64..auth.len()].clone()) }
+        return true
+    }
+    let colon: i64 = -1i64
+    for k in 0..auth.len() { if auth.byte(k) == ':' { colon = k.to_i64(); break } }
+    let hlen = if colon >= 0i64 { colon.to_u64() } else { auth.len() }
+    if hlen == 0u64 { return false }
+    if colon >= 0i64 { return fp_port_ok(auth[colon.to_u64() + 1u64..auth.len()].clone()) }
+    true
+}
+priv fn fp_stun_ok(raw: str) -> bool {
+    let n = raw.len(); if n == 0u64 { return false }
+    for i in 0..n { let b = raw.byte(i); if b <= 0x20u8 || b >= 0x7fu8 { return false } }
+    let s = if n >= 5u64 && (std.text.eq_ignore_ascii_case(raw[0..5], "stun:") || std.text.eq_ignore_ascii_case(raw[0..5], "turn:")) { raw[5..n] } else { raw }
+    if s.len() == 0u64 { return false }
+    let colon: i64 = -1i64
+    for k in 0..s.len() { if s.byte(k) == ':' { colon = k.to_i64() } }
+    if colon <= 0i64 { return false }
+    let c = colon.to_u64()
+    if s.byte(0u64) == '[' { if s.byte(c - 1u64) != ']' { return false } }
+    fp_port_ok(s[c + 1u64..s.len()].clone())
+}
+priv fn fp_validate_at(p: FarmPolicy, path: str) -> () fails { FarmError } {
+    if p.relay_url.len() > 0u64 && !fp_relay_url_ok(p.relay_url) { fail fp_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL") }
+    if p.stun_addr.len() > 0u64 && !fp_stun_ok(p.stun_addr) { fail fp_policy_fail(path, "invalid route policy: stun_addr must be a valid host:port") }
+    for i in 0..p.edit_projects.len() { if !fp_edit_ok(p.edit_projects[i]) { fail fp_policy_fail(path, "edit project must be an absolute project directory without '..'") } }
+    for i in 0..p.farm_peers.len() { let r = p.farm_peers[i].1; if r != "watch" && r != "farm-admin" { fail fp_policy_fail(path, "farm_peers role must be watch or farm-admin") } }
+    if p.cache_budget_gb is .Some(0u64) { fail fp_policy_fail(path, "farm cache budget must be at least 1 GiB") }
+    if p.loopback && (p.relay || p.mdns || p.relay_only) { fail fp_policy_fail(path, "invalid route policy: loopback cannot be combined with relay, mdns, or relay_only") }
+    if p.relay_only && !p.relay { fail fp_policy_fail(path, "invalid route policy: relay_only requires relay") }
+}
+pub fn policy_validate(p: FarmPolicy) -> () fails { FarmError } { fp_validate_at(p, "farm-policy.json")? }
+priv fn fp_parse_at(bytes: [u8], path: str) -> FarmPolicy fails { FarmError } {
+    let root = match json_parse_strict_doc(bytes) { .Ok(r) => r, .Err(e) => fail fp_policy_fail(path, "invalid JSON: ${e}") }
+    let k = try { root.kind()? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "invalid JSON") }
+    if !(k is .Object) { fail fp_policy_fail(path, "top-level value must be an object") }
+    let keys = ["control_peers", "farm_peers", "edit_projects", "read_only", "peer_names", "relay", "mdns",
+        "relay_url", "relay_only", "stun_addr", "mixed", "loopback", "device", "max_scene_bytes", "cache_budget_gb", "cluster_id"]
+    let ck = json_obj_check_keys(root, keys); match ck { .Ok(_) => {}, .Err(e) => { fail fp_policy_fail(path, e) } }
+    let p = FarmPolicy.default()
+    p.relay = try { root.bool_or("relay", false)? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "relay must be a boolean") }
+    p.mdns = try { root.bool_or("mdns", false)? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "mdns must be a boolean") }
+    p.relay_only = try { root.bool_or("relay_only", false)? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "relay_only must be a boolean") }
+    p.loopback = try { root.bool_or("loopback", false)? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "loopback must be a boolean") }
+    p.read_only = try { root.bool_or("read_only", false)? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "read_only must be a boolean") }
+    let ru = try { root.opt_str("relay_url")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "relay_url must be a string or null") }
+    if ru is .Some(u) {
+        let t = std.text.trim(u)
+        if t.len() > 0u64 { if !fp_relay_url_ok(t) { fail fp_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL") };
+            match relay_url_canonical(t) { .Ok(c) => { p.relay_url = c }, .Err(_) => { fail fp_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL") } } }
+    }
+    let su = try { root.opt_str("stun_addr")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "stun_addr must be a string or null") }
+    if su is .Some(u) {
+        let t = std.text.trim(u)
+        if t.len() > 0u64 { if !fp_stun_ok(t) { fail fp_policy_fail(path, "invalid route policy: stun_addr must be a valid host:port") }; p.stun_addr = t.clone() }
+    }
+    p.mixed = try { root.opt_bool("mixed")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "mixed must be a boolean or null") }
+    p.device = try { root.opt_str("device")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "device must be a string or null") }
+    p.cluster_id = try { root.opt_str("cluster_id")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "cluster_id must be a string or null") }
+    p.max_scene_bytes = try { root.opt_u64("max_scene_bytes")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "max_scene_bytes must be an unsigned integer or null") }
+    p.cache_budget_gb = try { root.opt_u64("cache_budget_gb")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "cache_budget_gb must be an unsigned integer or null") }
+    p.edit_projects = fp_array_of(root, "edit_projects", path, "edit_projects")?
+    p.control_peers = fp_array_of(root, "control_peers", path, "control_peers")?
+    p.peer_names = fp_map_of(root, "peer_names", path, "peer_names", false)?
+    p.farm_peers = fp_map_of(root, "farm_peers", path, "farm_peers", true)?
+    fp_validate_at(p, path)?; p
+}
+pub fn policy_parse(bytes: [u8]) -> FarmPolicy fails { FarmError } { fp_parse_at(bytes, "farm-policy.json")? }
+priv fn fp_read_policy_fd(fd: i32, path: str) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let fst = try { fos_fstat(fd)? } catch { _ => fail fp_policy_fail(path, "cannot inspect the file") }
+    if fst.kind != 1u32 { fail fp_policy_fail(path, "not a regular file") }
+    if fst.size > fp_MAX_POLICY_BYTES { fail fp_policy_fail(path, "larger than 8192 bytes") }
+    let out = Vec.new<u8>(); let chunk = Vec.filled(8192u64, 0u8)
+    while true {
+        let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut chunk, -1i32, mut n)
+        if rc != 0i32 { fail fp_policy_fail(path, "read failed") }
+        if n == 0u64 { break }
+        if n > fp_MAX_POLICY_BYTES || out.len() > fp_MAX_POLICY_BYTES - n { fail fp_policy_fail(path, "larger than 8192 bytes") }
+        out.push_bytes(chunk[0u64..n])
+    }
+    out
+}
+priv fn fp_load_path(path: str, missing_ok: bool) -> FarmPolicy needs { FarmOs } fails { FarmError } {
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(path), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 {
+        if fd == -1i32 && FarmOs.last_errno() == 2i32 { if missing_ok { return FarmPolicy.default() }; fail fp_policy_fail(path, "cannot open the file") }
+        if fd == -6i32 { fail fp_policy_fail(path, "symlink is not allowed") }
+        fail fp_policy_fail(path, "cannot open the file")
+    }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let bytes = fp_read_policy_fd(fd, path)?; fp_parse_at(bytes.view_of(), path)?
+}
+pub fn policy_load(config_dir: str) -> FarmPolicy needs { std.sys.Fs, FarmOs } fails { FarmError } { fp_load_path(farm_path_join(config_dir, "farm-policy.json"), true)? }
+pub fn policy_load_file(path: str) -> FarmPolicy needs { std.sys.Fs, FarmOs } fails { FarmError } { fp_load_path(path, false)? }
+priv fn fp_cfg_err(path: str, msg: str) -> FarmError { farm_err_at(.Permanent, "invalid Baku configuration: ${msg} ${path}", path, "repair config.json") }
+pub fn config_get_farm_flag(config_dir: str) -> bool needs { std.sys.Fs } fails { FarmError } {
+    let path = farm_path_join(config_dir, "config.json"); let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return false }
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail fp_cfg_err(path, "cannot read") }
+    let root = match json_parse_strict_doc(raw.view_of()) { .Ok(r) => r, .Err(e) => fail fp_cfg_err(path, "${e}") }
+    let k = try { root.kind()? } catch { _ => return false }
+    if !(k is .Object) { return false }
+    let b = try { root.opt_bool("farm")? } catch { _ => return false }
+    b ?? false
+}
+pub fn config_set_farm_flag(config_dir: str, enabled: bool) -> () needs { std.sys.Fs } fails { FarmError } {
+    let path = farm_path_join(config_dir, "config.json"); let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    let w = JsonWriter.new(); w.begin_obj()
+    if exists {
+        let raw = try { std.sys.Fs.read(path)? } catch { _ => fail fp_cfg_err(path, "cannot read") }
+        let root = match json_parse_strict_doc(raw.view_of()) { .Ok(r) => r, .Err(e) => fail fp_cfg_err(path, "${e}") }
+        let k = try { root.kind()? } catch { _ => fail fp_cfg_err(path, "invalid JSON") }
+        if !(k is .Object) { fail fp_cfg_err(path, "config root must be an object") }
+        let cur = root
+        while true {
+            let fo = try { cur.next_field()? } catch { e => fail fp_cfg_err(path, "${e}") }
+            let .Some(f) = fo else { break }
+            let fk = try { f.key_str()? } catch { e => fail fp_cfg_err(path, "${e}") }
+            if fk != "farm" { let rv = try { f.value.raw()? } catch { e => fail fp_cfg_err(path, "${e}") }; w.key(fk); w.raw(std.text.from_utf8_lossy(rv)) }
+        }
+    }
+    w.field_bool("farm", enabled); w.end_obj()
+    let bytes = std.bytes.of_str(JsonWriter.finish(move w))
+    try { std.sys.Fs.make_dir_all(config_dir)? } catch { _ => fail fp_cfg_err(path, "cannot write") }
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { _ => fail fp_cfg_err(path, "cannot write") }
+}

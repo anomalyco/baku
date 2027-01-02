@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Linked asset bundle (BALINK01) footer, portable paths and shared cache helpers.
+pub struct LinkedEntry { pub name: str, pub len: u64 }
+pub struct LinkedIndex { pub scene: str, pub scene_len: u64, pub files: Vec<LinkedEntry> }
+priv const lk_MAGIC: [u8; 8] = b"BALINK01"
+priv const lk_GIB: u64 = 1073741824u64
+priv const lk_MAX_PART: u64 = 255u64
+priv const lk_HEADROOM: u64 = 4294967296u64
+priv fn lk_err(kind: FarmErrKind, msg: str) -> FarmError { farm_err_at(kind, msg, "linked bundle", "re-export the scene with a valid BALINK01 index and asset tree") }
+priv fn lk_corrupt(msg: str) -> FarmError { lk_err(.Corrupt, msg) }
+priv fn lk_io_err(what: str, e: std.sys.IoError) -> FarmError { farm_err_at(.Io, "${what}: ${e.kind.message()} (${e.path})", "linked bundle", "check permissions and space") }
+priv fn lk_rm_quiet(path: str) needs { std.sys.Fs } { let _r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path) }
+priv fn lk_has_ctrl(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+        if b == 0xc2u8 && i + 1u64 < s.len() { let n = s.byte(i + 1u64); if n >= 0x80u8 && n <= 0x9fu8 { return true } }
+        i = i + 1u64
+    }
+    false
+}
+priv fn lk_has_forbidden(s: str) -> bool {
+    let bad = "\\:<>\"|?*"
+    let i = 0u64
+    while i < s.len() { if std.text.find_byte_in(bad, 0u64, bad.len(), s.byte(i)) < bad.len() { return true }; i = i + 1u64 }
+    false
+}
+priv fn lk_is_device_stem(part: str) -> bool {
+    let dot = std.text.find_byte_in(part, 0u64, part.len(), 46u8)
+    let raw = if dot < part.len() { let v: view str = part[0u64..dot]; v.to_owned() } else { part.clone() }
+    let stem = std.text.ascii_upper_str(std.text.trim_end(raw))
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" { return true }
+    if !std.text.starts_with(stem, "COM") && !std.text.starts_with(stem, "LPT") { return false }
+    let rest: view str = stem[3u64..stem.len()]
+    if rest == "0" || rest == "1" || rest == "2" || rest == "3" || rest == "4" || rest == "5" || rest == "6" || rest == "7" || rest == "8" || rest == "9" { return true }
+    rest == "¹" || rest == "²" || rest == "³"
+}
+priv fn lk_part_portable(part: str) -> bool {
+    if part.len() == 0u64 || part.len() > lk_MAX_PART { return false }
+    let last = part.byte(part.len() - 1u64)
+    if last == 46u8 || last == 32u8 || part == "." || part == ".." || lk_has_forbidden(part) || lk_has_ctrl(part) { return false }
+    !lk_is_device_stem(part)
+}
+pub fn linked_name_portable(name: str) -> bool needs {} {
+    if name.len() == 0u64 || name.byte(0u64) == 47u8 || name.byte(name.len() - 1u64) == 47u8 { return false }
+    for part in std.text.split(name, "/") { if !lk_part_portable(part) { return false } }
+    true
+}
+pub fn linked_index_encode(idx: LinkedIndex, magic: bool) -> Vec<u8> needs {} {
+    let w = JsonWriter.new()
+    w.begin_obj(); w.field_str("scene", idx.scene); w.field_u64("scene_len", idx.scene_len)
+    w.key("files"); w.begin_arr()
+    for e in idx.files { w.begin_arr(); w.str(e.name); w.u64(e.len); w.end_arr() }
+    w.end_arr(); w.end_obj()
+    let out = std.bytes.Bytes.with_capacity(idx.scene.len() + 64u64)
+    out.push_str(JsonWriter.finish(move w))
+    if magic { let n = out.len().to_u32(); out.push_u32_le(n); out.push_bytes(lk_MAGIC) }
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn lk_jbad(e: std.json.Bad) -> str { "invalid linked index JSON: ${e}" }
+priv fn lk_jfield(c: std.json.Cursor, key: str) -> Result<std.json.Cursor, str> {
+    try { .Ok(c.field(key)?) } catch { e => .Err(lk_jbad(e)) }
+}
+priv fn lk_jstr(c: std.json.Cursor) -> Result<str, str> { try { .Ok(c.as_str()?) } catch { e => .Err(lk_jbad(e)) } }
+priv fn lk_ju64(c: std.json.Cursor) -> Result<u64, str> { try { .Ok(c.as_u64()?) } catch { e => .Err(lk_jbad(e)) } }
+priv fn lk_next_elem(mut c: std.json.Cursor) -> Result<Option<std.json.Cursor>, str> {
+    try { .Ok(c.next_elem()?) } catch { e => .Err(lk_jbad(e)) }
+}
+priv fn lk_parse_files(c: std.json.Cursor) -> Result<Vec<LinkedEntry>, str> {
+    let it = c
+    let files = Vec.new<LinkedEntry>()
+    while true {
+        let .Some(elem) = lk_next_elem(mut it)? else { break }
+        let eit = elem
+        let .Some(nc) = lk_next_elem(mut eit)? else { return .Err("linked file entry is not a 2-element tuple") }
+        let name = lk_jstr(nc)?
+        let .Some(lc) = lk_next_elem(mut eit)? else { return .Err("linked file entry is not a 2-element tuple") }
+        let len = lk_ju64(lc)?
+        if lk_next_elem(mut eit)? is .Some(_) { return .Err("linked file entry is not a 2-element tuple") }
+        files.push(LinkedEntry { name, len })
+    }
+    .Ok(files)
+}
+priv fn lk_validate(idx: LinkedIndex, payload: u64) -> Result<(), str> {
+    if idx.files.len() == 0u64 { return .Err("linked scene index has no external files") }
+    let names = Set.new<str>()
+    let entries = Vec.with_capacity<LinkedEntry>(idx.files.len() + 1u64)
+    entries.push(LinkedEntry { name: idx.scene.clone(), len: idx.scene_len })
+    for e in idx.files { entries.push(LinkedEntry { name: e.name.clone(), len: e.len }) }
+    let remaining = payload
+    for e in entries {
+        if e.len == 0u64 { return .Err("linked asset '${e.name}' has zero length") }
+        if !linked_name_portable(e.name) { return .Err("linked asset name '${e.name}' is not portable") }
+        if !names.insert(std.text.lower(e.name)) { return .Err("linked asset name '${e.name}' collides when case is ignored") }
+        if remaining < e.len { return .Err("linked asset lengths exceed the ${payload} byte payload") }
+        remaining = remaining - e.len
+    }
+    if remaining != 0u64 { return .Err("linked scene has ${remaining} unindexed payload bytes") }
+    .Ok(())
+}
+priv fn lk_parse_json(json: [u8], payload: u64) -> Result<LinkedIndex, str> {
+    let doc = json_parse_strict_doc(json)?
+    json_obj_check_keys(doc, ["scene", "scene_len", "files"])?
+    let scene = lk_jstr(lk_jfield(doc, "scene")?)?
+    let scene_len = lk_ju64(lk_jfield(doc, "scene_len")?)?
+    let files = lk_parse_files(lk_jfield(doc, "files")?)?
+    let idx = LinkedIndex { scene, scene_len, files }
+    lk_validate(idx, payload)?
+    .Ok(idx)
+}
+priv fn lk_read_exact_at(fd: std.os.Fd, at: u64, len: u64) -> Result<Vec<u8>, FarmError> needs { std.sys.Fs } {
+    if at > std.u64.MAX - len { return .Err(farm_err_at(.Invalid, "footer offset overflow", "binary footer", "repair the scene file")) }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let got = 0u64
+    while got < len {
+        let want = len - got
+        let n = std.sys.Fs.read_at(fd, at + got, want, mut buf) catch { e => return .Err(lk_io_err("read footer", e)) }
+        if n == 0u64 || n > want { return .Err(farm_err_at(.Corrupt, "footer read is truncated", "binary footer", "repair or re-export the scene file")) }
+        got = got + n
+    }
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+pub fn linked_index_parse(bytes: [u8]) -> Option<LinkedIndex> fails { FarmError } {
+    if bytes.len() < 8u64 { return .None }
+    if !std.bytes.eq(bytes[bytes.len() - 8u64..bytes.len()], lk_MAGIC[0u64..8u64]) { return .None }
+    if bytes.len() < 12u64 { fail lk_corrupt("linked scene footer is truncated before its index length") }
+    let end = bytes.len() - 12u64
+    let json_len = std.bytes.load_u32_le(bytes, end).to_u64()
+    if json_len > end { fail lk_corrupt("linked scene index length ${json_len} exceeds the ${end} bytes before it") }
+    let payload = end - json_len
+    match lk_parse_json(bytes[payload..end], payload) {
+        .Ok(idx) => .Some(idx),
+        .Err(msg) => fail lk_corrupt(msg),
+    }
+}
+pub fn linked_parse_file_footer(fd: std.os.Fd, end_offset: u64) -> Result<Option<(LinkedIndex, u64)>, FarmError> needs { std.sys.Fs } {
+    if end_offset < 8u64 { return .Ok(.None) }
+    let magic = lk_read_exact_at(fd, end_offset - 8u64, 8u64)?
+    if !std.bytes.eq(magic.view_of(), lk_MAGIC[0u64..8u64]) { return .Ok(.None) }
+    if end_offset < 12u64 { return .Err(lk_corrupt("linked scene footer is truncated before its index length")) }
+    let end = end_offset - 12u64
+    let lenb = lk_read_exact_at(fd, end, 4u64)?
+    let json_len = std.bytes.load_u32_le(lenb.view_of(), 0u64).to_u64()
+    if json_len > end { return .Err(lk_corrupt("linked scene index length ${json_len} exceeds the ${end} bytes before it")) }
+    let payload = end - json_len
+    let json = lk_read_exact_at(fd, payload, json_len)?
+    match lk_parse_json(json.view_of(), payload) {
+        .Ok(idx) => .Ok(.Some((idx, payload))),
+        .Err(msg) => .Err(lk_corrupt(msg)),
+    }
+}
+priv fn lk_root_path(dir: str) -> Result<str, FarmError> {
+    let s = dir.clone()
+    while s.len() > 1u64 && (std.text.ends_with(s, "/") || std.text.ends_with(s, "\\")) { s = s[0u64..s.len() - 1u64].clone() }
+    if s.len() == 0u64 || s == "/" || (s.len() == 2u64 && s.byte(1u64) == 58u8) {
+        return .Err(lk_err(.Invalid, "shared cache root is not a valid absolute directory: ${dir}"))
+    }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0u8 { return .Err(lk_err(.Invalid, "shared cache root contains NUL")) }
+        if b == 47u8 || b == 92u8 {
+            if i + 1u64 < s.len() && s.byte(i + 1u64) == 46u8 {
+                let n2 = if i + 2u64 < s.len() { s.byte(i + 2u64) } else { 0u8 }
+                if n2 == 0u8 || n2 == 47u8 || n2 == 92u8 { return .Err(lk_err(.Invalid, "shared cache root contains a '.' segment")) }
+                if n2 == 46u8 {
+                    let n3 = if i + 3u64 < s.len() { s.byte(i + 3u64) } else { 0u8 }
+                    if n3 == 0u8 || n3 == 47u8 || n3 == 92u8 { return .Err(lk_err(.Invalid, "shared cache root contains a '..' segment")) }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(s)
+}
+pub fn shared_cas_validate_root(dir: str) -> Result<str, FarmError> needs { std.sys.Fs, FarmOs } {
+    let s = lk_root_path(dir)?
+    let fd = FarmOs.open_dir_anchored(std.bytes.of_str(s), 0i32, 0u32)
+    if fd < 0i32 { return .Err(lk_err(.Invalid, "shared cache root is not a real directory (symlink or bad path): ${dir}")) }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let raw = Vec.filled(48u64, 0u8)
+    let rc = FarmOs.fstat(fd, mut raw)
+    if rc != 0i32 { return .Err(lk_err(.Invalid, "shared cache root cannot be inspected: ${dir}")) }
+    let st = FosStat.from_bytes(raw)
+    if !st.is_dir() { return .Err(lk_err(.Invalid, "shared cache root is not a directory: ${dir}")) }
+    if !farm_is_windows() {
+        if !fos_is_unix_owner(st) { return .Err(lk_err(.Invalid, "shared cache root is not owned by the current user: ${dir}")) }
+        if (st.mode & 0o777u32) != 0o700u32 { return .Err(lk_err(.Invalid, "shared cache root must have mode 0700: ${dir}")) }
+    }
+    .Ok(s)
+}
+pub fn shared_cas_try_get(shared_root: str, digest: [u8; 32], mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    out.clear()
+    let hex = std.enc.hex_32(digest)
+    let bdir = farm_path_join(shared_root, hex[0u64..2u64].clone())
+    let bst = std.sys.Fs.lstat(bdir.clone()) catch { _ => { return false } }
+    if bst.kind != std.sys.FileKind.Dir { return false }
+    let fd = std.sys.Fs.open(farm_path_join(bdir, "${hex}.chunk"), .ReadNonBlockNoFollow) catch { _ => { return false } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => { return false } }
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 { return false }
+    let got = 0u64
+    let ok = true
+    while got < st.len {
+        let want = st.len - got
+        let n = std.sys.Fs.read_at(fd, got, want, mut out) catch { _ => { ok = false; break } }
+        if n == 0u64 || n > want { ok = false; break }
+        got = got + n
+    }
+    if !ok || out.len() != st.len { out.clear(); return false }
+    if std.hash.blake3(out.view_of()) != digest { out.clear(); return false }
+    true
+}
+pub fn shared_cas_put(shared_root: str, digest: [u8; 32], data: [u8]) -> Result<(), FarmError> needs { std.sys.Fs } {
+    if std.hash.blake3(data) != digest { return .Err(lk_err(.Corrupt, "shared cache chunk digest mismatch")) }
+    let scratch = std.bytes.Bytes.new()
+    if shared_cas_try_get(shared_root, digest, mut scratch) { return .Ok(()) }
+    let hex = std.enc.hex_32(digest)
+    let bdir = farm_path_join(shared_root, hex[0u64..2u64].clone())
+    std.sys.Fs.create_dir_mode(bdir.clone(), 0o700u32) catch { e => {
+        if e.kind != .Exists { return .Err(lk_io_err("create shared cache bucket", e)) }
+    } }
+    let bst = std.sys.Fs.lstat(bdir.clone()) catch { e => return .Err(lk_io_err("inspect shared cache bucket", e)) }
+    if bst.kind != std.sys.FileKind.Dir { return .Err(lk_err(.Invalid, "shared cache bucket is not a directory")) }
+    let target = farm_path_join(bdir.clone(), "${hex}.chunk")
+    let seed = std.sys.Fs.temp_seed("scas")
+    let pid = seed.0
+    let nonce = seed.1
+    while true {
+        let tmp = farm_path_join(bdir.clone(), ".tmp.${pid.to_u64()}.${nonce}")
+        let op = std.sys.Fs.open(tmp.clone(), .CreateNew) catch { e => {
+            if e.kind is .Exists { nonce = nonce + 1u64; continue }
+            return .Err(lk_io_err("create shared cache temp", e))
+        } }
+        std.sys.Fs.write_all(op, data) catch { e => {
+            std.sys.Fs.close_quiet(move op); lk_rm_quiet(tmp.clone())
+            return .Err(lk_io_err("write shared cache temp", e))
+        } }
+        std.sys.Fs.close(move op) catch { e => { lk_rm_quiet(tmp.clone()); return .Err(lk_io_err("close shared cache temp", e)) } }
+        let existing: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target.clone())
+        if existing is .Ok(_) { lk_rm_quiet(target.clone()) }
+        std.sys.Fs.rename(tmp.clone(), target) catch { e => { lk_rm_quiet(tmp.clone()); return .Err(lk_io_err("publish shared cache chunk", e)) } }
+        return .Ok(())
+    }
+    .Ok(())
+}
+pub fn cas_resolve_budget(cache_dir: str, policy_gb: Option<u64>, env_gb: Option<str>) -> Result<u64, FarmError> needs { FarmOs } {
+    match env_gb {
+        .Some(raw) => {
+            if raw.len() > 0u64 {
+                let v = match parse_u64_strict(raw) {
+                    .Some(x) => x,
+                    .None => return .Err(lk_err(.Invalid, "invalid BAKU_FARM_CACHE_GB: '${raw}' is not a positive whole number of GiB")),
+                }
+                if v < 1u64 { return .Err(lk_err(.Invalid, "farm cache budget must be >= 1 GiB")) }
+                if v > std.u64.MAX / lk_GIB { return .Err(lk_err(.Invalid, "invalid BAKU_FARM_CACHE_GB: cache budget overflows 64 bits")) }
+                return .Ok(v * lk_GIB)
+            }
+        },
+        .None => {},
+    }
+    match policy_gb {
+        .Some(g) => {
+            if g < 1u64 { return .Err(lk_err(.Invalid, "farm cache budget must be >= 1 GiB")) }
+            if g > std.u64.MAX / lk_GIB { return .Err(lk_err(.Invalid, "farm cache budget overflows 64 bits")) }
+            return .Ok(g * lk_GIB)
+        },
+        .None => {},
+    }
+    let ft = try { fos_disk_free(cache_dir)? } catch { e =>
+        return .Err(farm_err_at(.Io, "read free disk space for cache: ${e.msg}", "cache budget", "check the cache directory and permissions"))
+    }
+    let free = ft.0
+    let pct = (free / 10u64) * 7u64
+    let head = if free > lk_HEADROOM { free - lk_HEADROOM } else { 0u64 }
+    let budget = if pct < head { pct } else { head }
+    if budget > 0u64 { return .Ok(budget) }
+    let fb = free / 2u64
+    if fb > 0u64 { .Ok(fb) } else { .Ok(1u64) }
+}

@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+priv const cl_LEDGER_CTX: str = "Baku cloud farm ledger v1"; priv const cl_ANCHOR_CTX: str = "Baku cloud farm ledger anchor v1"
+priv const cl_CORRUPT_MSG: str = "invalid cloud farm ledger"
+pub fn ledger_key_for(state_dir: str) -> [u8; 32] {
+    let _ = state_dir; std.hash.blake3_derive_key(cl_LEDGER_CTX, b"")
+}
+pub fn ledger_provider_id_for(name: str) -> str {
+    let d = std.hash.blake3_derive_key("Baku cloud farm provider id v1", std.bytes.of_str(name).view_of()); std.enc.hex_str(d[0u64..6u64])
+}
+priv fn cl_corrupt() -> FarmError {
+    let fix = "Restore the last intact ledger file or stop the provider's instances; the ledger will not be silently reset."
+    farm_err_at(.Corrupt, cl_CORRUPT_MSG, "cloud ledger integrity check", fix)
+}
+priv fn cl_overflow() -> FarmError { farm_err(.Invalid, "cloud reservation arithmetic overflow") }
+priv fn cl_valid_provider_name(name: str) -> bool {
+    if name.len() < 1u64 || name.len() > 64u64 { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    true
+}
+priv fn cl_valid_id(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 64u64 { return false }
+    let f = s.byte(0u64); if !((f >= 'a' && f <= 'z') || (f >= 'A' && f <= 'Z') || (f >= '0' && f <= '9')) { return false }
+    for i in 1..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') { return false } }
+    true
+}
+priv fn cl_has_ctrl(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i);
+    if b < 0x20u8 || b == 0x7fu8 { return true };
+    if b == 0xc2u8 && i + 1u64 < s.len() { let b2 = s.byte(i + 1u64);
+    if b2 >= 0x80u8 && b2 <= 0x9fu8 { return true } } }
+    false
+}
+priv fn cl_push_str_bytes(mut v: Vec<u8>, s: str) {
+    for i in 0..s.len() { v.push_byte(s.byte(i)) }
+}
+priv fn cl_ledger_mac(provider: str, payload: [u8]) -> [u8; 32] {
+    let m = Vec.with_capacity<u8>(provider.len() + 1u64 + payload.len()); cl_push_str_bytes(mut m, provider); m.push_byte(0u8); m.push_bytes(payload)
+    std.hash.blake3_derive_key(cl_LEDGER_CTX, m.view_of())
+}
+priv fn cl_anchor_mac(provider: str, body: [u8]) -> [u8; 32] {
+    let m = Vec.with_capacity<u8>(provider.len() + 1u64 + body.len()); cl_push_str_bytes(mut m, provider); m.push_byte(0u8); m.push_bytes(body)
+    std.hash.blake3_derive_key(cl_ANCHOR_CTX, m.view_of())
+}
+priv fn cl_cloud_dir(state_dir: str) -> str { farm_path_join(farm_path_join(state_dir.clone(), "farm"), "cloud") }
+priv fn cl_open_dir_ro(cloud_dir: str) -> Result<Option<i32>, FarmError> needs { FarmOs } {
+    let fd = FarmOs.open_dir_anchored(std.bytes.of_str(cloud_dir.clone()), 0i32, 0u32)
+    if fd >= 0i32 {
+        let raw = Vec.filled(48u64, 0u8); let rc = FarmOs.fstat(fd, mut raw)
+        if rc != 0i32 { let _ = FarmOs.fd_close(fd); return .Err(farm_err(.Io, "cannot inspect cloud ledger directory")) }
+        let st = FosStat.from_bytes(raw)
+        if !st.is_dir() { let _ = FarmOs.fd_close(fd); return .Err(farm_err(.Invalid, "expected a private cloud directory")) }
+        return .Ok(.Some(fd))
+    }
+    if fd == -6i32 { return .Err(farm_err(.Invalid, "refusing a symlinked cloud directory")) }
+    let e = FarmOs.last_errno()
+    if e == 2i32 || e == 20i32 { return .Ok(.None) }
+    .Err(farm_err(.Io, "cannot open cloud directory"))
+}
+priv fn cl_ensure_dir(state_dir: str) -> Result<(i32, str), FarmError> needs { FarmOs, std.sys.Fs } {
+    let cloud = cl_cloud_dir(state_dir); let fd = FarmOs.open_dir_anchored(std.bytes.of_str(cloud.clone()), 0i32, 0u32)
+    if fd >= 0i32 { let _ = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR); let _ = FarmOs.fd_close(fd) }
+    else {
+        if fd == -6i32 { return .Err(farm_err(.Invalid, "refusing a symlinked cloud directory")) }
+        let e = FarmOs.last_errno()
+        if e != 2i32 && e != 20i32 { return .Err(farm_err(.Io, "cannot open cloud directory")) }
+        let made = try { std.sys.Fs.make_dir_all(cloud.clone())?; true } catch { _ => false }
+        if !made { return .Err(farm_err(.Io, "cannot create private cloud directory")) }
+    }
+    let dfd = FarmOs.open_dir_anchored(std.bytes.of_str(cloud.clone()), 0i32, FOS_MODE_PRIVATE_DIR)
+    if dfd < 0i32 { return .Err(farm_err(.Io, "cannot open cloud directory")) }
+    let raw = Vec.filled(48u64, 0u8)
+    if FarmOs.fstat(dfd, mut raw) != 0i32 { let _ = FarmOs.fd_close(dfd); return .Err(farm_err(.Io, "cannot inspect cloud directory")) }
+    if !FosStat.from_bytes(raw).is_dir() { let _ = FarmOs.fd_close(dfd); return .Err(farm_err(.Invalid, "expected a private cloud directory")) }
+    let _ = FarmOs.fchmod(dfd, FOS_MODE_PRIVATE_DIR); .Ok((dfd, cloud))
+}
+priv fn cl_read_at_impl(dirfd: i32, name: str, strict_mode: bool) -> Result<Option<Vec<u8>>, FarmError> needs { FarmOs } {
+    let fd: i32 = -1i32; let size_hint = 0u64
+    loop {
+        let cur = FarmOs.openat_nofollow(dirfd, std.bytes.of_str(name.clone()), 0u32, 0u32)
+        if cur < 0i32 {
+            if cur == -6i32 { return .Err(cl_corrupt()) }
+            let e = FarmOs.last_errno()
+            if e == 2i32 { return .Ok(.None) }
+            return .Err(cl_corrupt())
+        }
+        let raw = Vec.filled(48u64, 0u8)
+        if FarmOs.fstat(cur, mut raw) != 0i32 { let _ = FarmOs.fd_close(cur); return .Err(cl_corrupt()) }
+        let st = FosStat.from_bytes(raw)
+        let priv_ok = st.kind == 1u32 && st.uid == FarmOs.geteuid() && (!strict_mode || (st.mode & 63u32) == 0u32)
+        // A concurrent atomic renameat/unlinkat between openat and fstat drops the old inode's
+        // nlink to 0; reopen so we observe the replacement (or ENOENT if deleted).
+        if priv_ok && st.nlink == 0u32 { let _ = FarmOs.fd_close(cur); continue }
+        if !priv_ok || st.nlink != 1u32 { let _ = FarmOs.fd_close(cur); return .Err(cl_corrupt()) }
+        fd = cur; size_hint = st.size; break
+    }
+    let out = Vec.with_capacity<u8>(if size_hint > 0u64 && size_hint < 1048576u64 { size_hint } else { 4096u64 })
+    let buf = Vec.filled(65536u64, 0u8)
+    while true {
+        let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut buf, -1i32, mut n)
+        if rc != 0i32 { let _ = FarmOs.fd_close(fd); return .Err(cl_corrupt()) }
+        if n == 0u64 { break }
+        if out.len() > std.u64.MAX - n { let _ = FarmOs.fd_close(fd); return .Err(cl_corrupt()) }
+        out.push_bytes(buf[0u64..n])
+    }
+    let _ = FarmOs.fd_close(fd); .Ok(.Some(out))
+}
+priv fn cl_read_at(dirfd: i32, name: str) -> Result<Option<Vec<u8>>, FarmError> needs { FarmOs } { cl_read_at_impl(dirfd, name, true) }
+priv fn cl_read_reg_at(dirfd: i32, name: str) -> Result<Option<Vec<u8>>, FarmError> needs { FarmOs } { cl_read_at_impl(dirfd, name, false) }
+priv fn cl_write_atomic(dirfd: i32, name: str, data: [u8]) -> Result<(), FarmError> needs { FarmOs } {
+    let pid = FarmOs.getpid().to_u64(); let seq = 0u64; let opened = false; let tfd: i32 = -1i32; let tname = ""
+    while true {
+        let t = ".ba-write-${pid}-${seq}"
+        let tb = std.bytes.of_str(t.clone()); let r = FarmOs.openat_nofollow(dirfd, tb, 13u32, 384u32)
+        if r >= 0i32 { tfd = r; tname = t.clone(); opened = true; break }
+        let e = FarmOs.last_errno()
+        if e == 17i32 || e == 183i32 { seq = seq + 1u64; continue }
+        break
+    }
+    if !opened { return .Err(farm_err(.Io, "cannot create atomic temporary file")) }
+    let off = 0u64
+    while off < data.len() {
+        let n: u64 = 0u64; let wrc = FarmOs.fd_write(tfd, data[off..data.len()], -1i32, mut n)
+        if wrc != 0i32 || n == 0u64 {
+            let _ = FarmOs.fd_close(tfd); let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str(tname.clone()), 0i32)
+            return .Err(farm_err(.Io, "cannot write atomic cloud ledger file"))
+        }
+        off = off + n
+    }
+    let fsr = FarmOs.fsync(tfd, 0i32); let crc = FarmOs.fd_close(tfd)
+    if fsr != 0i32 || crc != 0i32 {
+        let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str(tname.clone()), 0i32); return .Err(farm_err(.Io, "cannot flush atomic cloud ledger file"))
+    }
+    let rrc = FarmOs.renameat(dirfd, std.bytes.of_str(tname.clone()), std.bytes.of_str(name.clone()))
+    if rrc != 0i32 {
+        let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str(tname.clone()), 0i32); return .Err(farm_err(.Io, "cannot rename atomic cloud ledger file into place"))
+    }
+    let drc = FarmOs.fsync(dirfd, 1i32)
+    if drc != 0i32 { return .Err(farm_err(.Io, "cannot sync cloud ledger directory after rename")) }
+    .Ok(())
+}
+priv fn cl_anchor_read(dirfd: i32, provider: str) -> Result<Option<(str, u64)>, FarmError> needs { FarmOs } {
+    let opt = cl_read_at(dirfd, ".anchor-${provider}.bin")?
+    let .Some(data) = opt else { return .Ok(.None) }
+    if data.len() != 57u64 { return .Err(cl_corrupt2()) }
+    let body = data[0u64..25u64].to_vec(); let stored = data[25u64..57u64].to_vec(); let digest = cl_anchor_mac(provider.clone(), body.view_of())
+    if !ct_eq_bytes(digest, stored) { return .Err(cl_corrupt()) }
+    if body[0u64] != 66u8 || body[1u64] != 76u8 || body[2u64] != 68u8 || body[3u64] != 65u8 || body[4u64] != 1u8 { return .Err(cl_corrupt()) }
+    let pid = std.text.from_utf8_lossy(body.view_of()[5u64..17u64])
+    if !is_lower_hex_exact(pid.clone(), 12u64) { return .Err(cl_corrupt()) }
+    let min_spent = std.bytes.load_u64_le(body.view_of(), 17u64); .Ok(.Some((pid, min_spent)))
+}
+priv fn cl_corrupt2() -> FarmError { cl_corrupt() }
+priv fn cl_anchor_write(dirfd: i32, provider: str, provider_id: str, min_spent: u64) -> Result<(), FarmError> needs { FarmOs } {
+    if !is_lower_hex_exact(provider_id.clone(), 12u64) { return .Err(cl_corrupt()) }
+    let body = Vec.with_capacity<u8>(25u64); cl_push_str_bytes(mut body, "BLDA"); body.push_byte(1u8); cl_push_str_bytes(mut body, provider_id); body.push_u64_le(min_spent)
+    let digest = cl_anchor_mac(provider.clone(), body.view_of()); body.push_bytes(digest)
+    cl_write_atomic(dirfd, ".anchor-${provider}.bin", body.view_of())
+}
+priv struct cl_Row {
+    tag: str, invite: str, id: Option<str>, observed_live: bool, recovered: bool, preset: str, session: str,
+    image: str, rate_micro: u64, actual_rate_micro: Option<u64>, started_at: u64, last_active: u64,
+    keep_warm_s: u64, keep_warm_until: u64, expires_at: u64, retiring: bool, reserved_micro: u64,
+}
+priv fn cl_field(v: std.json.Value, key: str) -> Option<std.json.Value> { match v.get_view(key) { .Some(z) => .Some(z.to_owned()), .None => .None } }
+priv fn cl_keys_ok(v: std.json.Value, allowed: str) -> bool {
+    match v {
+        .Object { keys, .. } => { for i in 0..std.buf.len(keys) { let k = std.buf.get(keys, i); if !std.text.contains(allowed.clone(), "|${k}|") { return false } }; true },
+        _ => false,
+    }
+}
+priv fn cl_str_req(v: std.json.Value, key: str) -> Result<str, FarmError> {
+    let n = cl_field(v, key) ?? return .Err(cl_corrupt()); if !std.json.Value.is_str(n) { return .Err(cl_corrupt()) }; .Ok(n.as_str() ?? "")
+}
+priv fn cl_u64_req(v: std.json.Value, key: str) -> Result<u64, FarmError> {
+    let n = cl_field(v, key) ?? return .Err(cl_corrupt()); if !std.json.Value.is_number(n) { return .Err(cl_corrupt()) }; .Ok(n.as_u64() ?? return .Err(cl_corrupt()))
+}
+priv fn cl_bool_req(v: std.json.Value, key: str) -> Result<bool, FarmError> {
+    let n = cl_field(v, key) ?? return .Err(cl_corrupt()); if !std.json.Value.is_bool(n) { return .Err(cl_corrupt()) }; .Ok(n.as_bool() ?? false)
+}
+priv fn cl_parse_ledger(payload: [u8], provider: str) -> Result<(str, u64, u64, u64, Vec<cl_Row>), FarmError> {
+    let chk: Option<std.json.Cursor> = match json_parse_strict_doc(payload) { .Ok(c) => .Some(c), .Err(_) => .None }
+    if chk is .None { return .Err(cl_corrupt()) }
+    let root = std.json.decode_value_bytes(payload, 64u64) catch { std.json.Bad { .. } => return .Err(cl_corrupt()) }
+    let allowed = "|provider_id|spent_micro|spent_actual_micro|instances|updated_at|"
+    if !cl_keys_ok(root.clone(), allowed) || (root.len() != 4u64 && root.len() != 5u64) { return .Err(cl_corrupt()) }
+    let pid = cl_str_req(root.clone(), "provider_id")?; let spent = cl_u64_req(root.clone(), "spent_micro")?; let upd = cl_u64_req(root.clone(), "updated_at")?
+    let actual = match cl_field(root.clone(), "spent_actual_micro") {
+        .Some(n) => if std.json.Value.is_number(n) { n.as_u64() ?? return .Err(cl_corrupt()) } else { return .Err(cl_corrupt()) },
+        .None => spent,
+    }
+    let inst = cl_field(root, "instances") ?? return .Err(cl_corrupt())
+    if !std.json.Value.is_array(inst) { return .Err(cl_corrupt()) }
+    let rows = Vec.new<cl_Row>()
+    for i in 0..inst.len() {
+        let .Some(rv) = inst.at_view(i) else { return .Err(cl_corrupt()) }; let row = rv.to_owned()
+        let ak1 = "|tag|invite|id|observed_live|recovered|preset|session|image|rate_micro|actual_rate_micro|"
+        let ak2 = "started_at|last_active|keep_warm_s|keep_warm_until|expires_at|retiring|reserved_micro|"
+        if !cl_keys_ok(row.clone(), "${ak1}${ak2}") { return .Err(cl_corrupt()) }
+        let id_v: Option<str> = .None
+        if cl_field(row.clone(), "id") is .Some(idn) { if !std.json.Value.is_null(idn) { if !std.json.Value.is_str(idn) { return .Err(cl_corrupt()) };
+        id_v = .Some(idn.as_str() ?? "") } }
+        let observed = match cl_field(row.clone(), "observed_live") { .Some(b) => b.as_bool() ?? return .Err(cl_corrupt()), .None => false }
+        let recovered = match cl_field(row.clone(), "recovered") { .Some(b) => b.as_bool() ?? return .Err(cl_corrupt()), .None => false }
+        let actual: Option<u64> = .None
+        if cl_field(row.clone(), "actual_rate_micro") is .Some(a) { if !std.json.Value.is_null(a) { if !std.json.Value.is_number(a) { return .Err(cl_corrupt()) };
+        actual = .Some(a.as_u64() ?? return .Err(cl_corrupt())) } }
+        let image = ""; if cl_field(row.clone(), "image") is .Some(im) { if !std.json.Value.is_str(im) { return .Err(cl_corrupt()) }; image = im.as_str() ?? "" }
+        rows.push(cl_Row {
+            tag: cl_str_req(row.clone(), "tag")?, invite: cl_str_req(row.clone(), "invite")?, id: id_v,
+            observed_live: observed, recovered: recovered, preset: cl_str_req(row.clone(), "preset")?,
+            session: cl_str_req(row.clone(), "session")?, image: image, rate_micro: cl_u64_req(row.clone(), "rate_micro")?,
+            actual_rate_micro: actual, started_at: cl_u64_req(row.clone(), "started_at")?, last_active: cl_u64_req(row.clone(), "last_active")?,
+            keep_warm_s: cl_u64_req(row.clone(), "keep_warm_s")?, keep_warm_until: cl_u64_req(row.clone(), "keep_warm_until")?,
+            expires_at: cl_u64_req(row.clone(), "expires_at")?, retiring: cl_bool_req(row.clone(), "retiring")?, reserved_micro: cl_u64_req(row.clone(), "reserved_micro")?,
+        })
+    }
+    .Ok((pid, spent, actual, upd, rows))
+}
+priv fn cl_validate(pid: str, spent: u64, upd: u64, rows: Vec<cl_Row>) -> Result<(), FarmError> {
+    if !is_lower_hex_exact(pid.clone(), 12u64) { return .Err(cl_corrupt()) }
+    let prefix = "ba-${pid}-"; let tags = Vec.new<str>(); let invites = Vec.new<str>(); let ids = Vec.new<str>()
+    for r in rows {
+        if r.expires_at == 0u64 {
+            let secs = if r.keep_warm_s > 1u64 { r.keep_warm_s } else { 1u64 }
+            let min_res = match cloud_charge_for_seconds(r.rate_micro, secs) { .Ok(v) => v, .Err(_) => return .Err(cl_corrupt()) }
+            if r.rate_micro == 0u64 || r.reserved_micro < min_res { return .Err(cl_corrupt()) }
+        } else {
+            if r.expires_at < r.started_at || r.rate_micro == 0u64 { return .Err(cl_corrupt()) }
+            let life = r.expires_at - r.started_at; if life == 0u64 { return .Err(cl_corrupt()) }
+            let charged = match cloud_charge_for_seconds(r.rate_micro, life) { .Ok(v) => v, .Err(_) => return .Err(cl_corrupt()) }
+            if charged != r.reserved_micro || r.keep_warm_s > life { return .Err(cl_corrupt()) }
+        }
+        let bad_time = r.started_at > upd || r.last_active < r.started_at || r.keep_warm_until < r.started_at
+        if bad_time || !cl_valid_id(r.session.clone()) || !cl_valid_id(r.preset.clone()) || r.image.len() > 512u64 || cl_has_ctrl(r.image.clone()) { return .Err(cl_corrupt()) }
+        if !r.tag.starts_with(prefix.clone()) || !is_lower_hex_exact(r.tag[prefix.len()..r.tag.len()].clone(), 16u64) { return .Err(cl_corrupt()) }
+        if tags.contains(r.tag.clone()) { return .Err(cl_corrupt()) }; tags.push(r.tag.clone())
+        if !is_lower_hex_exact(r.invite.clone(), 32u64) || invites.contains(r.invite.clone()) { return .Err(cl_corrupt()) }; invites.push(r.invite.clone())
+        if r.id is .Some(id) { if id.len() == 0u64 || id.len() > 256u64 || cl_has_ctrl(id.clone()) || ids.contains(id.clone()) { return .Err(cl_corrupt()) }; ids.push(id.clone()) }
+    }
+    .Ok(())
+}
+priv fn cl_load_checked(dirfd: i32, provider: str) -> Result<Option<(str, u64, u64, u64, Vec<cl_Row>)>, FarmError> needs { FarmOs } {
+    // Read anchor before ledger (reverse of ledger_save's ledger-then-anchor rename order)
+    // so unlocked readers never pair a newer anchor with an older or not-yet-created ledger.
+    let anchor = cl_anchor_read(dirfd, provider.clone())?
+    let opt = cl_read_at(dirfd, "ledger-${provider}.bin")?
+    let .Some(data) = opt else {
+        if anchor is .Some(_) { return .Err(cl_deleted_err(provider)) }
+        return .Ok(.None)
+    }
+    if data.len() < 32u64 { return .Err(cl_corrupt()) }
+    let plen = data.len() - 32u64; let payload = data[0u64..plen].to_vec(); let stored = data[plen..data.len()].to_vec()
+    let digest = cl_ledger_mac(provider.clone(), payload.view_of())
+    if !ct_eq_bytes(digest, stored) { return .Err(cl_corrupt()) }
+    let parsed = cl_parse_ledger(payload.view_of(), provider.clone())?; let (pid, spent, actual, upd, rows) = parsed; cl_validate(pid.clone(), spent, upd, rows.clone())?
+    if anchor is .Some(av) {
+        if av.0 != pid && (av.1 > 0u64 || spent > 0u64) { return .Err(cl_corrupt()) }
+        if spent < av.1 { return .Err(cl_corrupt()) }
+    }
+    .Ok(.Some((pid, spent, actual, upd, rows)))
+}
+priv fn cl_ms(secs: u64) -> u64 { if secs > std.u64.MAX / 1000u64 { std.u64.MAX } else { secs * 1000u64 } }
+priv fn cl_cloud_config(cfg: ProviderConfig, pid: str) -> Result<CloudConfig, FarmError> {
+    let presets = Vec.new<CloudPreset>()
+    for p in cfg.presets.clone() { presets.push(CloudPreset { name: p.name.clone(), ceiling_rate_micro: p.ceiling_rate_micro, vram_gb: p.vram_gb.to_u64() }) }
+    let idle = std.u64.checked_mul(cfg.limits.idle_shutdown_s, 1000u64) catch { std.Overflow { .. } => return .Err(cl_overflow()) }
+    let life = std.u64.checked_mul(cfg.limits.max_lifetime_s, 1000u64) catch { std.Overflow { .. } => return .Err(cl_overflow()) }
+    let funding: Option<u64> = if cfg.limits.funding_cap_usd_micro > 0u64 { .Some(cfg.limits.funding_cap_usd_micro) } else { .None }
+    .Ok(CloudConfig { provider_id: pid.clone(), presets: presets, max_instances: .Some(cfg.limits.max_instances),
+        max_usd_per_hour_micro: .Some(cfg.limits.max_usd_per_hour_micro), max_total_usd_micro: .Some(cfg.limits.max_total_usd_micro),
+        funding_cap_micro: funding, idle_shutdown_ms: idle, keep_warm_ms: idle, max_lifetime_ms: life, drain_lead_ms: 0u64,
+        default_horizon_s: 3600u64, backoff_base_ms: 250u64, backoff_max_ms: 30000u64, staged_first_pod: false })
+}
+priv fn cl_parse_hex16(s: str) -> u64 {
+    let v = 0u64
+    for i in 0..16u64 {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10u64 } else { return 0u64 }
+        v = (v << 4u64) | d
+    }
+    v
+}
+priv fn cl_next_seq(rows: Vec<cl_Row>) -> u64 {
+    let next = 0u64; for r in rows { if r.tag.len() >= 16u64 { let v = cl_parse_hex16(r.tag[r.tag.len() - 16u64..r.tag.len()].clone()); if v >= next { next = v + 1u64 } } }
+    next
+}
+priv fn cl_row_to_pod(r: cl_Row) -> PodRecord {
+    let has_id = r.id is .Some(_)
+    let state = if r.retiring { if has_id { PodState.Terminating } else { PodState.PendingCreate } } else { if has_id { PodState.Booting } else { PodState.PendingCreate } }
+    let pid = match r.id { .Some(s) => s.clone(), .None => "" }
+    PodRecord {
+        tag: r.tag.clone(), idempotency_key: "", provider_pod_id: pid, preset: r.preset.clone(), session: r.session.clone(), invite: r.invite.clone(),
+        keep_warm_s: r.keep_warm_s, observed_live: r.observed_live, state: state, ceiling_rate_micro: r.rate_micro,
+        actual_rate_micro: r.actual_rate_micro, reserved_micro: r.reserved_micro, started_at_ms: cl_ms(r.started_at),
+        last_busy_ms: cl_ms(r.last_active), next_retry_ms: 0u64, retry_count: 0u64, create_inflight: false,
+        terminate_inflight: false, ambiguous_create: !has_id, recovered_orphan: r.recovered, peer_id: .None, busy: false, drain_sent: false, revoke_sent: false,
+        image: r.image.clone(), keep_warm_until_s: r.keep_warm_until,
+    }
+}
+priv fn cl_pod_to_row(p: PodRecord) -> Result<cl_Row, FarmError> {
+    let rate = p.ceiling_rate_micro; if rate == 0u64 { return .Err(cl_corrupt()) }
+    let started = p.started_at_ms / 1000u64; let last = p.last_busy_ms / 1000u64
+    let ka = if last < started { started } else { last }
+    let until = sat_add_u64(ka, p.keep_warm_s)
+    let secs = if p.keep_warm_s > 1u64 { p.keep_warm_s } else { 1u64 }
+    let floor = match cloud_charge_for_seconds(rate, secs) { .Ok(v) => v, .Err(_) => return .Err(cl_corrupt()) }
+    let reserved = if p.reserved_micro > floor { p.reserved_micro } else { floor }
+    let id: Option<str> = if p.provider_pod_id.len() > 0u64 { .Some(p.provider_pod_id.clone()) } else { .None }
+    let retiring = p.state == .Terminating || p.state == .Draining || (p.state == .PendingCreate && p.ambiguous_create)
+    .Ok(cl_Row { tag: p.tag.clone(), invite: p.invite.clone(), id: id, observed_live: p.observed_live, recovered: p.recovered_orphan,
+        preset: p.preset.clone(), session: p.session.clone(), image: p.image.clone(), rate_micro: rate, actual_rate_micro: p.actual_rate_micro,
+        started_at: started, last_active: ka, keep_warm_s: p.keep_warm_s, keep_warm_until: until, expires_at: 0u64,
+        retiring: retiring, reserved_micro: reserved })
+}
+priv fn cl_render_row(mut w: JsonWriter, r: cl_Row) {
+    w.begin_obj(); w.field_str("tag", r.tag); w.field_str("invite", r.invite)
+    if r.id is .Some(id) { w.field_str("id", id) } else { w.field_null("id") }
+    w.field_bool("observed_live", r.observed_live); w.field_bool("recovered", r.recovered); w.field_str("preset", r.preset); w.field_str("session", r.session)
+    if r.image.len() > 0u64 { w.field_str("image", r.image) }; w.field_u64("rate_micro", r.rate_micro)
+    if r.actual_rate_micro is .Some(v) { w.field_u64("actual_rate_micro", v) }
+    w.field_u64("started_at", r.started_at); w.field_u64("last_active", r.last_active); w.field_u64("keep_warm_s", r.keep_warm_s)
+    w.field_u64("keep_warm_until", r.keep_warm_until); w.field_u64("expires_at", r.expires_at); w.field_bool("retiring", r.retiring)
+    w.field_u64("reserved_micro", r.reserved_micro); w.end_obj()
+}
+priv fn cl_render_ledger(pid: str, spent: u64, actual: u64, upd: u64, rows: Vec<cl_Row>) -> str {
+    let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider_id", pid); w.field_u64("spent_micro", spent)
+    w.field_u64("spent_actual_micro", actual); w.key("instances"); w.begin_arr()
+    for r in rows { cl_render_row(mut w, r) }; w.end_arr(); w.field_u64("updated_at", upd); w.end_obj(); JsonWriter.finish(move w)
+}
+priv fn cl_deleted_err(provider: str) -> FarmError {
+    let msg = "cloud ledger for provider '${provider}' was deleted; refusing to reset accumulated spend"
+    let fix = "Restore ledger-${provider}.bin from backup before running cloud farm commands."
+    farm_err_at(.Invalid, msg, "cloud ledger open", fix)
+}
+pub fn ledger_load(state_dir: str, provider_name: str, cfg: ProviderConfig, key: [u8; 32]) -> Result<CloudState, FarmError> needs { FarmOs } {
+    if !cl_valid_provider_name(provider_name.clone()) { return .Err(farm_err(.Invalid, "invalid cloud provider name")) }
+    if !ct_eq_32(key, ledger_key_for(state_dir.clone())) { return .Err(farm_err(.Auth, "invalid cloud farm ledger key")) }
+    let cloud = cl_cloud_dir(state_dir.clone()); let dir_opt = cl_open_dir_ro(cloud)?
+    if dir_opt is .None {
+        let pid = ledger_provider_id_for(provider_name.clone()); let cc = cl_cloud_config(cfg, pid)?
+        return match CloudState.new(cc, 0u64) { .Ok(st) => .Ok(st), .Err(_) => .Err(cl_corrupt()) }
+    }
+    let dfd = dir_opt ?? return .Err(cl_corrupt())
+    defer { let _ = FarmOs.fd_close(dfd) }
+    let loaded = cl_load_checked(dfd, provider_name.clone())?
+    if loaded is .None {
+        let pid = ledger_provider_id_for(provider_name.clone()); let cc = cl_cloud_config(cfg, pid)?
+        return match CloudState.new(cc, 0u64) { .Ok(st) => .Ok(st), .Err(_) => .Err(cl_corrupt()) }
+    }
+    let (pid, spent, actual, upd, rows) = loaded ?? return .Err(cl_corrupt()); let cc = cl_cloud_config(cfg, pid)?
+    let pods = Vec.new<PodRecord>(); for r in rows.clone() { pods.push(cl_row_to_pod(r)) }
+    match CloudState.from_parts(cc, spent, actual, cl_next_seq(rows), pods, 0u64) {
+        .Ok(st) => .Ok(st), .Err(_) => .Err(cl_corrupt()),
+    }
+}
+pub fn ledger_save(state_dir: str, provider_name: str, st: CloudState, key: [u8; 32], now_s: u64) -> Result<(), FarmError> needs { FarmOs, std.sys.Fs } {
+    if !cl_valid_provider_name(provider_name.clone()) { return .Err(farm_err(.Invalid, "invalid cloud provider name")) }
+    if !ct_eq_32(key, ledger_key_for(state_dir.clone())) { return .Err(farm_err(.Auth, "invalid cloud farm ledger key")) }
+    let prefix = st.tag_prefix()
+    if prefix.len() < 5u64 || !prefix.starts_with("ba-") || !prefix.ends_with("-") { return .Err(cl_corrupt()) }
+    let pid = prefix[3u64..prefix.len() - 1u64].clone()
+    if !is_lower_hex_exact(pid.clone(), 12u64) { return .Err(cl_corrupt()) }
+    let (dfd, _cloud) = cl_ensure_dir(state_dir)?
+    defer { let _ = FarmOs.fd_close(dfd) }
+    let prev = cl_anchor_read(dfd, provider_name.clone())?; let sum = st.summary(); let spent = sum.spent_ceiling_micro
+    if prev is .Some(pv) { if pv.0 != pid && pv.1 > 0u64 { return .Err(cl_corrupt()) }; if pv.1 > spent { return .Err(cl_corrupt()) } }
+    let rows = Vec.new<cl_Row>(); let max_life_s = st.max_lifetime_ms() / 1000u64
+    for p in st.pods() {
+        if p.state == .Terminated { continue }
+        let row = cl_pod_to_row(p)?
+        row.expires_at = if max_life_s > 0u64 { sat_add_u64(row.started_at, max_life_s) } else { 0u64 }
+        if max_life_s > 0u64 && p.recovered_orphan {
+            row.reserved_micro = match cloud_charge_for_seconds(row.rate_micro, max_life_s) { .Ok(v) => v, .Err(_) => return .Err(cl_corrupt()) }
+            if row.keep_warm_s > max_life_s { row.keep_warm_s = max_life_s }
+        }
+        rows.push(row)
+    }
+    let actual = sum.spent_actual_micro
+    cl_validate(pid.clone(), spent, now_s, rows.clone())?; let payload = cl_render_ledger(pid.clone(), spent, actual, now_s, rows); let pb = std.bytes.of_str(payload.clone())
+    let digest = cl_ledger_mac(provider_name.clone(), pb.view_of()); let data = Vec.with_capacity<u8>(pb.len() + 32u64); data.push_bytes(pb.view_of()); data.push_bytes(digest)
+    cl_write_atomic(dfd, "ledger-${provider_name}.bin", data.view_of())?
+    cl_anchor_write(dfd, provider_name.clone(), pid, spent)
+}
+pub fn ledger_load_summary_readonly(state_dir: str, provider_name: str, key: [u8; 32]) -> Result<Option<CloudSummary>, FarmError> needs { FarmOs } {
+    if !cl_valid_provider_name(provider_name.clone()) { return .Err(farm_err(.Invalid, "invalid cloud provider name")) }
+    if !ct_eq_32(key, ledger_key_for(state_dir.clone())) { return .Err(farm_err(.Auth, "invalid cloud farm ledger key")) }
+    let dir_opt = cl_open_dir_ro(cl_cloud_dir(state_dir))?; if dir_opt is .None { return .Ok(.None) }
+    let dfd = dir_opt ?? return .Err(cl_corrupt()); defer { let _ = FarmOs.fd_close(dfd) }
+    let loaded = cl_load_checked(dfd, provider_name.clone())?
+    if loaded is .None { return .Ok(.None) }
+    let (pid, spent, actual, _upd, rows) = loaded ?? return .Err(cl_corrupt()); let _ = pid
+    let live = rows.len(); let term = 0u64; let pend = 0u64; let reserved = 0u64; let hc = 0u64; let ha = 0u64
+    for r in rows {
+        if r.retiring { term = term + 1u64 }; if r.id is .None { pend = pend + 1u64 }
+        reserved = sat_add_u64(reserved, r.reserved_micro); let act = r.actual_rate_micro ?? r.rate_micro; ha = sat_add_u64(ha, act)
+        hc = sat_add_u64(hc, if act > r.rate_micro { act } else { r.rate_micro })
+    }
+    .Ok(.Some(CloudSummary { live_pods: live, ready_pods: 0u64, draining_pods: 0u64, terminating_pods: term, pending_pods: pend,
+        spent_ceiling_micro: spent, spent_actual_micro: actual, reserved_micro: reserved, hourly_ceiling_micro: hc, hourly_actual_micro: ha,
+        ledger_seq: 0u64, halted: false, presets_exhausted: false }))
+}
+pub fn ledger_file_read(dir: str, name: str) -> Result<Option<Vec<u8>>, FarmError> needs { FarmOs } {
+    let dfd = FarmOs.open_dir_anchored(std.bytes.of_str(dir.clone()), 0i32, 0u32)
+    if dfd < 0i32 {
+        if dfd == -6i32 { return .Err(farm_err(.Invalid, "refusing a symlinked provider directory")) }
+        let e = FarmOs.last_errno()
+        if e == 2i32 || e == 20i32 { return .Ok(.None) }
+        return .Err(farm_err(.Io, "cannot open provider directory"))
+    }
+    defer { let _ = FarmOs.fd_close(dfd) }
+    cl_read_reg_at(dfd, name)
+}
+pub fn ledger_file_write_atomic(dir: str, name: str, data: [u8]) -> Result<(), FarmError> needs { FarmOs } {
+    let dfd = FarmOs.open_dir_anchored(std.bytes.of_str(dir.clone()), 0i32, 0u32)
+    if dfd < 0i32 { return .Err(farm_err(.Io, "cannot open provider directory")) }
+    defer { let _ = FarmOs.fd_close(dfd) }
+    cl_write_atomic(dfd, name, data)
+}

@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+priv fn cdo_render_rows(mut w: JsonWriter, st: CloudState) {
+    let life_s = st.max_lifetime_ms() / 1000u64
+    for p in st.pods() {
+        if p.state == .Terminated { continue }; let started = p.started_at_ms / 1000u64; let last = p.last_busy_ms / 1000u64
+        let ka = if last < started { started } else { last }; let retiring = p.state == .Terminating || (p.state == .PendingCreate && p.ambiguous_create)
+        let exp = if life_s > 0u64 { sat_add_u64(started, life_s) } else { 0u64 }
+        w.begin_obj(); w.field_str("tag", p.tag.clone()); w.field_str("invite", p.invite.clone())
+        if p.provider_pod_id.len() > 0u64 { w.field_str("id", p.provider_pod_id.clone()) } else { w.field_null("id") }
+        w.field_bool("observed_live", p.observed_live); w.field_bool("recovered", p.recovered_orphan)
+        w.field_str("preset", p.preset.clone()); w.field_str("session", p.session.clone())
+        if p.image.len() > 0u64 { w.field_str("image", p.image.clone()) }; w.field_u64("rate_micro", p.ceiling_rate_micro)
+        if p.actual_rate_micro is .Some(ar) { w.field_u64("actual_rate_micro", ar) }
+        w.field_u64("started_at", started); w.field_u64("last_active", ka); w.field_u64("keep_warm_s", p.keep_warm_s)
+        w.field_u64("keep_warm_until", sat_add_u64(ka, p.keep_warm_s)); w.field_u64("expires_at", exp)
+        w.field_bool("retiring", retiring); w.field_u64("reserved_micro", p.reserved_micro); w.end_obj()
+    }
+}
+priv fn cdo_control_json(r: cdv_Run, st: CloudState) -> str {
+    let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider", r.name.clone()); w.field_null("cloud_summary")
+    w.key("instances"); w.begin_arr(); cdo_render_rows(mut w, st.clone()); w.end_arr(); let sum = st.summary()
+    w.field_u64("spent_micro", sum.spent_ceiling_micro); w.field_u64("spent_actual_micro", sum.spent_actual_micro)
+    w.field_u64("hourly_actual_micro", sum.hourly_actual_micro)
+    w.key("limits"); w.begin_obj(); w.field_u64("max_instances", r.cfg.limits.max_instances)
+    w.field_str("max_usd_per_hour", provider_format_usd(r.cfg.limits.max_usd_per_hour_micro)); w.field_str("max_total_usd", provider_format_usd(r.cfg.limits.max_total_usd_micro))
+    w.field_u64("idle_shutdown_s", r.cfg.limits.idle_shutdown_s); w.field_u64("max_lifetime_s", r.cfg.limits.max_lifetime_s); w.end_obj(); w.end_obj(); JsonWriter.finish(move w)
+}
+priv fn cdo_retire_tag(mut r: cdv_Run, mut st: CloudState, tag: str) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let .Some(pod) = cdv_find_pod(st.clone(), tag.clone()) else { cdv_use_remove(r.cloud_dir.clone(), tag); return .Ok(()) }
+    if pod.provider_pod_id.len() == 0u64 { cdv_use_remove(r.cloud_dir.clone(), tag); return .Ok(()) }
+    let q = Vec.new<CloudAction>(); cdv_do_terminate(mut r, mut st, tag.clone(), pod.provider_pod_id.clone(), mut q); cdv_pump(mut r, mut st, mut q)?; .Ok(())
+}
+priv fn cdo_provider_json(env: FarmEnv, nm: str, kind: u8, provider: Option<str>, mut multi: JsonWriter, mut first: str) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let rec = cdv_require_provider(env.clone(), nm.clone())?
+    let api_key = if kind == 4u8 { "".clone() } else { match reg_resolve_api_key(env.clone(), rec.config.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) } }
+    let sd = cdv_state_dir(env.clone())?; let cdir = cdv_cloud_dir(sd.clone()); let key = ledger_key_for(sd.clone())
+    let r = cdv_make_run(env.clone(), rec.clone(), api_key.clone(), sd.clone(), cdir.clone(), key, now_unix_ms()); let one: Result<str, FarmError> = if kind == 4u8 {
+        let st = ledger_load(sd, nm.clone(), rec.config.clone(), key)?; .Ok(cdo_control_json(r, st))
+    } else if kind == 5u8 { cdo_down_one(env.clone(), rec.clone(), api_key.clone(), nm.clone()) } else { cdo_reconcile_one(env.clone(), rec.clone(), api_key.clone(), nm.clone()) }
+    let js = match one { .Ok(v) => v, .Err(e) => return .Err(cdv_redact_err(e, cdv_secrets1(api_key))) }
+    if provider is .Some(_) { first = js } else { multi.raw(js) }; .Ok(())
+}
+priv fn cdo_run_multi(kind: u8, env: FarmEnv, provider: Option<str>) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let names = match provider.clone() { .Some(p) => { let v = Vec.new<str>(); v.push(p); v }, .None => cdv_provider_names(env.clone())? }
+    if names.len() == 0u64 { return .Err(farm_err(.NotFound, "provider not installed or invalid; see ba farm provider list")) }
+    let first = ""; let multi = JsonWriter.new(); multi.begin_obj(); multi.key("providers"); multi.begin_arr()
+    for nm in names { cdo_provider_json(env.clone(), nm, kind, provider.clone(), mut multi, mut first)? }; multi.end_arr(); multi.end_obj()
+    if provider is .Some(_) { return .Ok(first) }; .Ok(JsonWriter.finish(move multi))
+}
+pub fn pool_status(env: FarmEnv, provider: Option<str>) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    cdo_run_multi(4u8, env, provider)
+}
+pub fn pool_reconcile(env: FarmEnv, provider: Option<str>) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    cdo_run_multi(6u8, env, provider)
+}
+pub fn pool_down(env: FarmEnv, provider: Option<str>) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    cdo_run_multi(5u8, env, provider)
+}
+priv fn cdo_open_locked(env: FarmEnv, rec: ProviderRecord, api_key: str) -> Result<(cdv_Run, CloudState, i32), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let sd = cdv_state_dir(env.clone())?; let cdir = cdv_cloud_dir(sd.clone()); let key = ledger_key_for(sd.clone())
+    let r = cdv_make_run(env.clone(), rec.clone(), api_key, sd.clone(), cdir.clone(), key, now_unix_ms()); cdv_ensure_cloud_dir(cdir.clone())?
+    let lock_opt = cdv_lock_open(cdir.clone(), "${r.name}.lock", true, false)?; let .Some(lock_fd) = lock_opt else { return .Err(farm_err(.Conflict, "cloud provider busy")) }
+    let now_ms = now_unix_ms(); r.now_ms = now_ms; r.now_s = now_ms / 1000u64; let st = ledger_load(sd, r.name.clone(), r.cfg.clone(), key)?; .Ok((r, st, lock_fd))
+}
+priv fn cdo_reconcile_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provider: str) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
+    let now_ms = r.now_ms; st.on_crash_recovery(now_ms)
+    if st.is_zero_pods() { cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", Vec.new<str>()); return .Ok(cdo_control_json(r, st)) }
+    let gone = Vec.new<str>(); let expired = Vec.new<str>(); let blocked = Vec.new<str>(); let live_probe = Vec.new<(str, str, Option<u64>)>()
+    for p in st.pods() {
+        if p.state == .Terminated { continue }
+        if p.provider_pod_id.len() > 0u64 && p.invite.len() == 32u64 {
+            match cdv_admin_inspect(r.clone(), p.invite.clone()) { .Ok(sv) => { if sv == "gone" { gone.push(p.tag.clone()) } }, .Err(_) => {} }
+        }
+        if p.provider_pod_id.len() > 0u64 {
+            match cdv_probe(r.clone(), p.provider_pod_id.clone()) {
+                .Ok(pb) => {
+                    if pb.gone || pb.dead { gone.push(p.tag.clone()) }
+                    else if pb.alive { live_probe.push((p.provider_pod_id.clone(), p.tag.clone(), p.actual_rate_micro)) }
+                },
+                .Err(e) => { let msg = cdv_redact(e.message, r.secrets.clone())
+                    r.terminate_failures.push("cloud termination still pending for ${p.tag}: provider status failed: ${msg}; run ba farm reconcile"); blocked.push(p.tag.clone()) },
+            }
+        }
+        if p.provider_pod_id.len() > 0u64 && p.keep_warm_s > 0u64 {
+            let last_s = p.last_busy_ms / 1000u64
+            let base_s = if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }
+        let until = if p.keep_warm_until_s > 0u64 { p.keep_warm_until_s } else { sat_add_u64(base_s, p.keep_warm_s) }
+            if r.now_s >= until && cdv_use_free(cdir.clone(), p.tag.clone()) { expired.push(p.tag.clone()) }
+        }
+    }; let obs_res = cdv_fetch_list(r.clone(), st.clone());
+    if obs_res is .Err {
+        let e = match obs_res { .Ok(_) => farm_err(.Io, "provider list failed"), .Err(e2) => e2 }; let msg = cdv_redact(e.message, r.secrets.clone())
+        let fails = Vec.new<str>(); for p in st.pods() { if p.state != .Terminated {
+            fails.push("cloud termination still pending for ${p.tag}: provider list failed: ${msg}; run ba farm reconcile") } }
+        let _ = cdv_save(r.clone(), st.clone()); return .Err(farm_err(.Conflict, cdv_redact(std.text.join(fails, "; "), r.secrets.clone())))
+    }
+    let obs = match obs_res { .Ok(v) => v, .Err(_) => Vec.new<ObservedPod>() }
+    for lp in live_probe.clone() {
+        let present = false; for o in obs.view_of() { if o.provider_pod_id == lp.0 { present = true } }
+        if !present { obs.push(ObservedPod { provider_pod_id: lp.0.clone(), tag: lp.1.clone(), alive: true, actual_rate_micro: lp.2 }) }
+    }
+    for p in st.pods() {
+        if p.state == .Terminated || p.provider_pod_id.len() == 0u64 || !blocked.contains(p.tag.clone()) { continue }
+        let present = false; for o in obs.view_of() { if o.provider_pod_id == p.provider_pod_id { present = true } }
+        if !present { obs.push(ObservedPod { provider_pod_id: p.provider_pod_id.clone(), tag: p.tag.clone(), alive: true, actual_rate_micro: p.actual_rate_micro }) }
+    }
+    let acts = st.on_list_observed(obs, now_ms)
+    let q = Vec.new<CloudAction>(); cdv_append(mut q, acts); cdv_pump(mut r, mut st, mut q)?; let rs = Vec.new<str>(); for p in st.pods() {
+        if p.state == .Terminated { continue }; let t = p.tag.clone(); let term = p.state == .Terminating || p.recovered_orphan || (p.state == .PendingCreate && p.ambiguous_create)
+        if (term || gone.contains(t.clone()) || expired.contains(t.clone())) && !rs.contains(t.clone()) { rs.push(t) }
+    }; for tag in rs { if !blocked.contains(tag.clone()) { if cdv_find_pod(st.clone(), tag.clone()) is .Some(pod) {
+        if pod.state != .Terminated { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } } } }
+    let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active); let _ = cdv_save(r.clone(), st.clone())
+    if r.terminate_failures.len() > 0u64 { return .Err(farm_err(.Conflict, cdv_redact(std.text.join(r.terminate_failures.clone(), "; "), r.secrets.clone()))) }
+    .Ok(cdo_control_json(r, st))
+}
+priv fn cdo_down_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provider: str) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
+    let now_ms = r.now_ms; st.on_crash_recovery(now_ms)
+    if st.is_zero_pods() { cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", Vec.new<str>()); return .Ok(cdo_control_json(r, st)) }
+    let pump_err = ""
+    let a1 = st.reconcile(0u64, .Down, now_ms)
+    match cdv_pump(mut r, mut st, mut a1) { .Ok(_) => {}, .Err(e) => pump_err = cdv_redact(e.message, r.secrets.clone()) }
+    if pump_err.len() == 0u64 {
+        let a2 = st.reconcile(0u64, .Down, now_ms)
+        if a2.len() > 0u64 { match cdv_pump(mut r, mut st, mut a2) { .Ok(_) => {}, .Err(e) => pump_err = cdv_redact(e.message, r.secrets.clone()) } }
+    }
+    let live = cdv_active_tags(st.clone())
+    if pump_err.len() == 0u64 && live.len() > 0u64 && r.terminate_failures.len() == 0u64 {
+        let a3 = st.reconcile(0u64, .Down, now_ms)
+        if a3.len() > 0u64 { match cdv_pump(mut r, mut st, mut a3) { .Ok(_) => {}, .Err(e) => pump_err = cdv_redact(e.message, r.secrets.clone()) } }
+    }
+    cdv_release_use_fds(mut r); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
+    let _ = cdv_save(r.clone(), st.clone()); let remaining = cdv_active_tags(st.clone()); if remaining.len() > 0u64 {
+        let msgs = Vec.new<str>(); for m in r.terminate_failures.clone() { msgs.push(m.clone()) }
+        let why = if pump_err.len() > 0u64 { pump_err.clone() } else { "provider did not confirm termination".clone() }
+        if msgs.len() == 0u64 { for tag in remaining { msgs.push("cloud termination still pending for ${tag}: ${why}; run ba farm reconcile") } }
+        return .Err(farm_err(.Conflict, cdv_redact(std.text.join(msgs, "; "), r.secrets.clone())))
+    }
+    if pump_err.len() > 0u64 { return .Err(farm_err(.Conflict, "cloud termination still pending: ${pump_err}; run ba farm reconcile")) }
+    .Ok(cdo_control_json(r, st))
+}
+pub fn pool_summary_readonly(env: FarmEnv) -> PoolAggSummary needs { FarmOs, std.sys.Fs } {
+    let a = 0u64; let h = 0u64; let s = 0u64; let sa = 0u64; let rs = 0u64; let hd = 0u64; let hc = false
+    let names = match cdv_provider_names(env.clone()) { .Ok(v) => v, .Err(_) => Vec.new<str>() }
+    let sd = match cdv_state_dir(env.clone()) {
+        .Ok(v) => v, .Err(_) => return PoolAggSummary { active_pods: 0, hourly_micro: 0, spent_micro: 0,
+            spent_actual_micro: 0, reserved_micro: 0, headroom_micro: .None } }; let key = ledger_key_for(sd.clone()); for nm in names {
+        let rec_opt: Option<ProviderRecord> = match cdv_load_provider(env.clone(), nm.clone()) { .Ok(v) => v, .Err(_) => Option.None }; let .Some(rec) = rec_opt else { continue }
+        let sm_opt: Option<CloudSummary> = match ledger_load_summary_readonly(sd.clone(), nm.clone(), key) { .Ok(v) => v, .Err(_) => Option.None }
+        let .Some(sm) = sm_opt else { continue }; a = sat_add_u64(a, sm.live_pods); h = sat_add_u64(h, sm.hourly_ceiling_micro)
+        s = sat_add_u64(s, sm.spent_ceiling_micro); sa = sat_add_u64(sa, sm.spent_actual_micro); rs = sat_add_u64(rs, sm.reserved_micro)
+        if rec.config.limits.max_usd_per_hour_micro > 0u64 { hc = true; hd = sat_add_u64(hd, sat_sub_u64(rec.config.limits.max_usd_per_hour_micro, sm.hourly_ceiling_micro)) }
+    }; PoolAggSummary { active_pods: a, hourly_micro: h, spent_micro: s, spent_actual_micro: sa, reserved_micro: rs, headroom_micro: if hc { .Some(hd) } else { .None } }
+}
+pub fn pool_hold_tags(env: FarmEnv, tags: Vec<str>) -> Vec<i32> needs { FarmOs, std.sys.Fs } {
+    let out = Vec.new<i32>()
+    let sd = match cdv_state_dir(env) { .Ok(v) => v, .Err(_) => return out }
+    let cdir = cdv_cloud_dir(sd)
+    for tag in tags {
+        let opt: Option<i32> = match cdv_use_claim(cdir.clone(), tag.clone()) { .Ok(v) => v, .Err(_) => Option.None }
+        if opt is .Some(fd) { out.push(fd) }
+    }
+    out
+}
+pub fn pool_unhold_tags(fds: Vec<i32>) needs { FarmOs } { for fd in fds { cdv_lock_release(fd) } }
+pub fn pool_release_tags(env: FarmEnv, provider: str, session_id: str, tags: Vec<str>, keep_warm_s: u64, hold_fds: Vec<i32>) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let released = false; defer { if !released { pool_unhold_tags(hold_fds.clone()) } }
+    let rec = cdv_require_provider(env.clone(), provider.clone())?
+    let api_key = match reg_resolve_api_key(env.clone(), rec.config.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
+    pool_unhold_tags(hold_fds.clone()); released = true
+    r.session = session_id.clone(); r.keep_warm_s = keep_warm_s; r.now_ms = now_unix_ms(); r.now_s = r.now_ms / 1000u64
+    for tag in tags.clone() {
+        if keep_warm_s == 0u64 { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } else {
+            if cdv_find_pod(st.clone(), tag.clone()) is .Some(pod) {
+                if pod.state != .Terminated { st.set_pod_meta(tag.clone(), session_id.clone(), pod.invite.clone(), keep_warm_s) }
+            }
+            cdv_use_remove(cdir.clone(), tag.clone())
+        }
+    }; let _ = cdv_save(r.clone(), st.clone()); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
+    if r.terminate_failures.len() > 0u64 { return .Err(farm_err(.Conflict, cdv_redact(std.text.join(r.terminate_failures.clone(), "; "), r.secrets.clone()))) }
+    .Ok(())
+}
+pub fn pool_release_use(env: FarmEnv, provider: str, session_id: str, keep_warm_s: u64) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let rec = cdv_require_provider(env.clone(), provider.clone())?
+    let api_key = match reg_resolve_api_key(env.clone(), rec.config.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
+    r.session = session_id.clone(); r.keep_warm_s = keep_warm_s; r.now_ms = now_unix_ms(); r.now_s = r.now_ms / 1000u64
+    let tags = Vec.new<str>(); for p in st.pods() { if p.state != .Terminated && p.session == session_id { tags.push(p.tag.clone()) } }; for tag in tags {
+        if keep_warm_s == 0u64 { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } else {
+            if cdv_find_pod(st.clone(), tag.clone()) is .Some(pod) { st.set_pod_meta(tag.clone(), session_id.clone(), pod.invite.clone(), keep_warm_s) }
+            cdv_use_remove(cdir.clone(), tag.clone())
+        }
+    }; let _ = cdv_save(r.clone(), st.clone()); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
+    if r.terminate_failures.len() > 0u64 { return .Err(farm_err(.Conflict, cdv_redact(std.text.join(r.terminate_failures.clone(), "; "), r.secrets.clone()))) }
+    .Ok(())
+}
+pub fn pool_reap(env: FarmEnv, provider: str) -> i32
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let rec = match cdv_require_provider(env.clone(), provider.clone()) { .Ok(v) => v, .Err(_) => return 0i32 }
+    let api_key = match reg_resolve_api_key(env.clone(), rec.config.clone()) { .Ok(v) => v, .Err(e) => { std.sys.Stdio.eprintln(e.message); return 1i32 } }
+    let sd = match cdv_state_dir(env.clone()) { .Ok(v) => v, .Err(_) => return 0i32 }
+    let cdir = cdv_cloud_dir(sd.clone()); let key = ledger_key_for(sd.clone()); let _ = cdv_ensure_cloud_dir(cdir.clone())
+    let rlock_opt = match cdv_lock_open(cdir.clone(), "${provider}.reaper", true, true) { .Ok(v) => v, .Err(_) => return 0i32 }
+    let .Some(rlock) = rlock_opt else { return 0i32 }; defer { cdv_lock_release(rlock) }
+    let r = cdv_make_run(env.clone(), rec.clone(), api_key, sd.clone(), cdir.clone(), key, now_unix_ms()); while true {
+        let lock_opt = match cdv_lock_open(cdir.clone(), "${provider}.lock", true, false) { .Ok(v) => v, .Err(_) => return 0i32 }
+        let .Some(lfd) = lock_opt else { sleep_ms(100u64); continue }; let now_ms = now_unix_ms(); r.now_ms = now_ms; r.now_s = now_ms / 1000u64
+        let st = match ledger_load(sd.clone(), provider.clone(), r.cfg.clone(), key) { .Ok(v) => v, .Err(_) => { cdv_lock_release(lfd); return 1i32 } }
+        if st.is_zero_pods() { cdv_lock_release(lfd); return 0i32 }; st.on_crash_recovery(now_ms); let sigs = Vec.new<WorkerSignal>(); let zp: [u8; 32] = [0u8; 32]
+        let kw_expired = Vec.new<str>()
+        for p in st.pods() {
+            if p.state == .Terminated { continue }
+            let stt = if p.invite.len() == 32u64 { match cdv_admin_inspect(r.clone(), p.invite.clone()) { .Ok(v) => v, .Err(_) => "reconnecting".clone() } } else { "gone".clone() }
+            let life_ms = st.max_lifetime_ms(); let expired_life = life_ms > 0u64 && now_ms >= p.started_at_ms && now_ms - p.started_at_ms >= life_ms
+            let use_free = cdv_use_free(cdir.clone(), p.tag.clone())
+            let alive = stt != "gone" && !expired_life; let busy = !expired_life && (stt == "busy" || (alive && !use_free))
+            if p.provider_pod_id.len() > 0u64 && p.keep_warm_s > 0u64 {
+                let last_s = p.last_busy_ms / 1000u64
+                let base_s = if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }
+                let until = if p.keep_warm_until_s > 0u64 { p.keep_warm_until_s } else { sat_add_u64(base_s, p.keep_warm_s) }
+                if r.now_s >= until && !busy && use_free { kw_expired.push(p.tag.clone()) }
+            }
+            sigs.push(WorkerSignal { tag: p.tag.clone(), peer_id: zp, busy: busy, alive: alive })
+        }; st.on_worker_signals(sigs, now_ms); let acts = st.reconcile(0u64, .Active, now_ms); let _ = cdv_pump(mut r, mut st, mut acts)
+        for tag in kw_expired.clone() {
+            if cdv_find_pod(st.clone(), tag.clone()) is .Some(p) { if p.state != .Terminated { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } }
+        }
+        let _ = cdv_save(r.clone(), st.clone()); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
+        let empty = st.is_zero_pods(); cdv_lock_release(lfd); if empty { return 0i32 }; sleep_ms(500u64)
+    }; 0i32
+}
+pub fn pool_lease(env: FarmEnv, opts: PoolUpOpts) -> i32
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let res = cdo_lease_dispatch(env, opts); match res { .Ok(_) => 0i32, .Err(e) => { std.sys.Stdio.eprintln(e.message); 1i32 } }
+}
+priv fn cdo_lease_dispatch(env: FarmEnv, opts: PoolUpOpts) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let rec = cdv_require_provider(env.clone(), opts.provider.clone())?
+    let api_key = match reg_resolve_api_key(env.clone(), rec.config.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let sd = cdv_state_dir(env.clone())?; let cdir = cdv_cloud_dir(sd.clone()); let key = ledger_key_for(sd.clone())
+    let r = cdv_make_run(env.clone(), rec.clone(), api_key.clone(), sd, cdir, key, now_unix_ms()); let res = cdo_lease_run(env.clone(), opts, rec, mut r)
+    match res { .Ok(_) => .Ok(()), .Err(e) => .Err(cdv_redact_err(e, cdv_secrets1(api_key))) }
+}
+priv fn cdo_lease_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv_Run) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let kw = opts.keep_warm_s; let cdir = r.cloud_dir.clone(); let _ = cdv_core(env.clone(), opts.clone(), rec, mut r, .Some(kw))?;
+    let img = if opts.image.len() > 0u64 { opts.image.clone() } else { r.cfg.image.clone() }
+    let ids = std.text.join(r.lease_invites.clone(), ","); let line = "READY ${img} ${r.reused} ${ids}\n"
+    let wrote = try { std.sys.Stdio.write_out(std.bytes.of_str(line))?; true } catch { _ => false }
+    if !wrote { cdv_release_use_fds(mut r); return .Err(farm_err(.Io, "cannot write cloud lease READY line")) }
+    let bytes = std.bytes.Bytes.new(); let first = 0u8; let got = false; while true {
+        let n: u64 = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => 0u64 }
+        if n == 0u64 { break }; if !got { let v = bytes.view_of(); if v.len() > 0u64 { first = v[0u64]; got = true; break } }
+    }; let committed = got && first == 49u8; let retire = Vec.new<str>(); if !committed { for t in r.created_tags.clone() { retire.push(t.clone()) } }
+    else if kw == 0u64 { for t in r.lease_tags.clone() { retire.push(t.clone()) } }
+    let lock_opt = match cdv_lock_open(cdir.clone(), "${r.name}.lock", true, false) { .Ok(v) => v, .Err(e) => { cdv_release_use_fds(mut r); return .Err(e) } }
+    let .Some(lfd) = lock_opt else { cdv_release_use_fds(mut r); return .Err(farm_err(.Conflict, "cloud provider busy")) }; defer { cdv_lock_release(lfd) }
+    cdv_release_use_fds(mut r)
+    let st_res = ledger_load(r.state_dir.clone(), r.name.clone(), r.cfg.clone(), r.key)
+    let st = match st_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if committed && kw > 0u64 {
+        for tag in r.lease_tags.clone() { if cdv_find_pod(st.clone(), tag.clone()) is .Some(pod) { st.set_pod_meta(tag.clone(), opts.session_id.clone(), pod.invite.clone(), kw) } }
+    }
+    for tag in retire { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) }
+    let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active); let _ = cdv_save(r.clone(), st.clone())
+    if committed && kw > 0u64 { cdv_spawn_reaper(r.clone()) }
+    if r.terminate_failures.len() > 0u64 { return .Err(farm_err(.Conflict, cdv_redact(std.text.join(r.terminate_failures.clone(), "; "), r.secrets.clone()))) }
+    .Ok(())
+}
+priv fn cdo_rpc_opts(args: Vec<str>, dry: bool) -> Result<PoolUpOpts, FarmError> {
+    if args.len() < 12u64 { return .Err(farm_err(.Invalid, "invalid cloud rpc selection")) }
+    let count = parse_u64_strict(args[2u64].clone()) ?? return .Err(farm_err(.Invalid, "invalid cloud rpc count"))
+    let keep = parse_u64_strict(args[4u64].clone()) ?? return .Err(farm_err(.Invalid, "invalid cloud rpc keep-warm"))
+    let cap: Option<u64> = if args[5u64] == "-" { .None } else { .Some(parse_u64_strict(args[5u64].clone()) ?? return .Err(farm_err(.Invalid, "invalid cloud rpc max-usd"))) }
+    .Ok(PoolUpOpts { provider: args[0u64].clone(), preset: args[1u64].clone(), count: count, image: args[3u64].clone(), keep_warm_s: keep,
+        max_usd_micro: cap, dry_run: dry, session_id: args[6u64].clone(), cloud_region: args[7u64].clone(),
+        volume_id: args[8u64].clone(), volume_mount: args[9u64].clone(), staged: args[10u64] == "1", force_cloud: args[11u64] == "1" })
+}
+priv fn cdo_rpc_err(env: FarmEnv, msg: str) -> Vec<u8> {
+    let secrets = Vec.new<str>(); if cdv_env_val(env.clone(), "HOME") is .Some(v) { secrets.push(v.clone()) }
+    if cdv_state_dir(env.clone()) is .Ok(v) { secrets.push(v.clone()) }; if cdv_config_base(env.clone()) is .Ok(v) { secrets.push(v.clone()) }
+    let out = Vec.new<str>(); out.push("error".clone()); out.push(cdv_redact(msg, secrets)); encode_bsl(out)
+}
+pub fn cloud_rpc_handle(env: FarmEnv, op: u8, body: [u8]) -> Vec<u8>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let args = decode_bsl(body); match cdo_rpc_dispatch(env.clone(), op, args) { .Ok(out) => encode_bsl(out), .Err(e) => cdo_rpc_err(env, e.message) }
+}
+priv fn cdo_rpc_dispatch(env: FarmEnv, op: u8, args: Vec<str>) -> Result<Vec<str>, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let out = Vec.new<str>(); out.push("ok".clone()); if op == 1u8 {
+        let names: Result<Vec<str>, FarmError> = if args.is_empty() || args[0u64].len() == 0u64 { cdv_provider_names(env.clone()) } else { .Ok(args.clone()) }
+        let ns = names?; let h = cdv_env_val(env.clone(), "BAKU_HOME_ID") ?? "".clone(); if h.len() == 0u64 { h = cdo_home_id(env.clone()) }
+        let home = h; for nm in ns {
+            let rec = cdv_require_provider(env.clone(), nm.clone())?; let ready = reg_resolve_api_key(env.clone(), rec.config.clone()) is .Ok(_)
+            out.push(provider_catalog_json(nm, rec.config.clone(), rec.project.clone(), home.clone(), ready))
+        }; return .Ok(out)
+    }; if op == 2u8 { let opts = cdo_rpc_opts(args, true)?; let rec = cdv_require_provider(env.clone(), opts.provider.clone())?; let js = pool_estimate(env.clone(), opts.clone())?
+        let img = if opts.image.len() > 0u64 { opts.image.clone() } else { rec.config.image.clone() }
+        let v = try { std.json.decode_value_bytes(std.bytes.of_str(js.clone()), 64u64)? } catch { std.json.Bad { .. } => return .Ok({ out.push(js); out }) }
+        ba_protocol.json_obj_set(mut v, "source", .Str { value: "home".clone() }); ba_protocol.json_obj_set(mut v, "image", .Str { value: img })
+        out.push(ba_protocol.json_encode_sorted(v)); return .Ok(out) }
+    if op == 3u8 { let opts = cdo_rpc_opts(args, false)?; let res = pool_up(env.clone(), opts)?; out.push(res.json.clone()); return .Ok(out) }; if op == 4u8 || op == 5u8 {
+        if args.len() < 1u64 { return .Err(farm_err(.Invalid, "invalid cloud rpc selection")) }
+        let js = if op == 4u8 { pool_status(env.clone(), .Some(args[0u64].clone()))? } else { pool_down(env.clone(), .Some(args[0u64].clone()))? }; out.push(js); return .Ok(out)
+    }
+    .Err(farm_err(.Invalid, "unknown cloud rpc operation"))
+}
+priv fn cdo_home_id(env: FarmEnv) -> str needs { FarmOs, std.sys.Fs } {
+    let base = match cdv_config_base(env) { .Ok(v) => v, .Err(_) => return "".clone() }
+    let opened: Result<TrustStore, FarmError> = try trust_open_readonly(base, .Home)
+    match opened {
+        .Ok(t) => { let id = hex_32(trust_id(t.clone()).raw); trust_close(t); id },
+        .Err(_) => "".clone(),
+    }
+}
+priv fn cdo_region_ident(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 128u64 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false } }
+    true
+}
+priv fn cdo_region_alias(u: str) -> bool {
+    let a = ["AUTO", "EU", "EUR", "EUROPE", "US", "NA", "NORTH_AMERICA", "NORTH-AMERICA", "CA", "CANADA", "AP", "APAC", "ASIA", "OC", "OCEANIA", "AU"]
+    for x in a { if u == x { return true } }; false
+}
+pub fn provider_valid_region_spec(spec: str) -> bool {
+    let trimmed = std.text.trim(spec.clone()); if trimmed.len() == 0u64 || trimmed.len() > 256u64 { return false }
+    if cdo_region_alias(std.text.ascii_upper_str(trimmed.clone())) { return true }
+    let ids = Vec.new<str>()
+    for part in std.text.split(trimmed, ",") {
+        if !cdo_region_ident(part.clone()) || ids.contains(part.clone()) { return false }; ids.push(part.clone())
+    }
+    ids.len() > 0u64
+}
+pub fn provider_expand_region(pref: str) -> Result<(Option<str>, Vec<str>), FarmError> {
+    let trimmed = std.text.trim(pref); if trimmed.len() == 0u64 || trimmed.len() > 256u64 { return .Err(farm_err(.Invalid, "invalid cloud region")) }
+    let eff = if std.text.eq_ignore_ascii_case(trimmed.clone(), "auto") { "EU".clone() } else { trimmed.clone() }
+    let upper = std.text.ascii_upper_str(eff); let ids = Vec.new<str>(); let none: Option<str> = .None
+    if upper == "EU" || upper == "EUR" || upper == "EUROPE" {
+        for s in ["EU-RO-1", "EU-NL-1", "EU-CZ-1", "EU-SE-1", "EU-FR-1", "EUR-IS-1", "EUR-IS-2"] { ids.push(s.clone()) }
+        return .Ok((.Some("EUROPE".clone()), ids))
+    }
+    if upper == "US" || upper == "NA" || upper == "NORTH_AMERICA" || upper == "NORTH-AMERICA" {
+        for s in ["US-TX-3", "US-TX-4", "US-KS-2", "US-GA-2", "US-IL-1", "US-CA-2", "US-DE-1", "US-NC-1", "US-WA-1"] { ids.push(s.clone()) }
+        return .Ok((.Some("NORTH_AMERICA".clone()), ids))
+    }
+    if upper == "CA" || upper == "CANADA" { for s in ["CA-MTL-1", "CA-MTL-2", "CA-MTL-3"] { ids.push(s.clone()) }; return .Ok((none, ids)) }
+    if upper == "AP" || upper == "APAC" || upper == "ASIA" { for s in ["AP-JP-1", "SEA-SG-1"] { ids.push(s.clone()) }; return .Ok((.Some("ASIA".clone()), ids)) }
+    if upper == "OC" || upper == "OCEANIA" || upper == "AU" { ids.push("OC-AU-1".clone()); return .Ok((.Some("OCEANIA".clone()), ids)) }
+    for part in std.text.split(trimmed, ",") {
+        if !cdo_region_ident(part.clone()) || ids.contains(part.clone()) { return .Err(farm_err(.Invalid, "invalid cloud region preference")) }
+        ids.push(part.clone())
+    }
+    if ids.len() == 0u64 { return .Err(farm_err(.Invalid, "invalid cloud region preference")) }
+    .Ok((none, ids))
+}
+pub fn provider_build_datacenters(cfg: ProviderConfig, region_enum: str, api_key: str) -> Result<ProviderHttpCall, FarmError> {
+    let p = "/v2/catalog/datacenters?regions=${region_enum}&include=GPU_AVAILABILITY"
+    let hs = Vec.new<(str, str)>(); hs.push(("accept".clone(), "application/json".clone()))
+    for h in provider_auth_headers(cfg.clone(), api_key.clone())? { hs.push(h.clone()) }
+    .Ok(ProviderHttpCall { method: "GET".clone(), url: "${cfg.adapter.origin}${p}", headers: hs, body: Vec.new<u8>() })
+}
+priv fn cdo_jstr(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(n) => if std.json.Value.is_str(n) { n.as_str() } else { .None }, .None => .None }
+}
+priv fn cdo_jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) { .Some(n) => .Some(n.to_owned()), .None => .None }
+}
+pub fn provider_parse_datacenters(gpu: str, body: [u8]) -> Vec<str> {
+    if json_parse_strict_doc(body) is .Err(_) { return Vec.new<str>() }
+    let doc = std.json.decode_value_bytes(body, 64u64) catch { std.json.Bad { .. } => return Vec.new<str>() }
+    let .Some(rows) = cdo_jget(doc, "dataCenters") else { return Vec.new<str>() }
+    if !std.json.Value.is_array(rows.clone()) { return Vec.new<str>() }
+    let ranks = Vec.new<u64>(); let ids = Vec.new<str>()
+    for i in 0..rows.len() {
+        let .Some(dc_v) = rows.at_view(i) else { continue }; let dc = dc_v.to_owned(); let .Some(idv) = cdo_jstr(dc.clone(), "id") else { continue }
+        if !cdo_region_ident(idv.clone()) || ids.contains(idv.clone()) { continue }
+        let .Some(gas) = cdo_jget(dc, "gpuAvailability") else { continue }
+        if !std.json.Value.is_array(gas.clone()) { continue }
+        let rank: Option<u64> = .None
+        for gi in 0..gas.len() {
+            let .Some(gv) = gas.at_view(gi) else { continue }; let g = gv.to_owned(); let .Some(gid) = cdo_jstr(g.clone(), "id") else { continue }
+            if gid != gpu { continue }; let .Some(av_s) = cdo_jstr(g, "availability") else { continue }
+            if av_s == "HIGH" { rank = .Some(0u64) } else if av_s == "MEDIUM" { rank = .Some(1u64) } else if av_s == "LOW" { rank = .Some(2u64) }
+            if rank is .Some(_) { break }
+        }
+        let .Some(rv) = rank else { continue }; ranks.push(rv); ids.push(idv.clone())
+    }
+    let a = 1u64; while a < ranks.len() {
+        let kr = ranks[a]; let kid = ids[a].clone(); let j = a
+        while j > 0u64 && ranks[j - 1u64] > kr { ranks[j] = ranks[j - 1u64]; ids[j] = ids[j - 1u64].clone(); j = j - 1u64 }
+        ranks[j] = kr; ids[j] = kid; a = a + 1u64
+    }
+    ids
+}
+priv fn cdv_resolve_dcs(r: cdv_Run, gpu: str, pref: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+    let ex = match provider_expand_region(pref) { .Ok(v) => v, .Err(_) => return Vec.new<str>() }
+    let cat = ex.0; let fb = ex.1; if cat is .None { return fb }
+    if r.cfg.adapter.origin == "https://api.runpod.io" {
+        let ce = match cat { .Some(v) => v, .None => "".clone() }; let cres = provider_build_datacenters(r.cfg.clone(), ce, r.api_key.clone())
+        if cres is .Ok(call) { if cdv_send(r.clone(), call) is .Ok(resp) {
+            if resp.status == 200u16 { let live = provider_parse_datacenters(gpu, resp.body.view_of()); if live.len() > 0u64 { return live } }
+        } }
+    }
+    fb
+}
+priv fn cdv_detail_val(v: std.json.Value) -> str {
+    if cdv_jstr(v.clone(), "detail") is .Some(s) { return s }; if cdv_jstr(v.clone(), "message") is .Some(s) { return s }; match v.get_view("error") {
+        .Some(n) => {
+            if std.json.Value.is_str(n) { return n.as_str() ?? "" }; let nv = n.to_owned()
+            if cdv_jstr(nv.clone(), "detail") is .Some(s) { return s }; if cdv_jstr(nv, "message") is .Some(s) { return s }; "".clone()
+        },
+        .None => "".clone(),
+    }
+}
+priv fn cdv_detail(body: [u8], secrets: Vec<str>) -> str {
+    let .Some(v) = cdv_json_parse(body) else { return "".clone() }; let raw = cdv_detail_val(v); let cleaned = ""
+    for c in std.text.chars(raw) { if c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32) { cleaned.push_byte(' ') } else { cleaned.push_char(c) } }
+    cdv_redact(std.text.join(std.text.split_whitespace(cleaned), " "), secrets)
+}
+priv fn cdv_resource_state(cfg: ProviderConfig, body: [u8]) -> Option<str> {
+    let .Some(v) = cdv_json_parse(body) else { return .None }; let .Some(n) = cdv_jptr(v, cfg.adapter.resource.state.clone()) else { return .None }
+    if std.json.Value.is_str(n) { return n.as_str() }; .None
+}
+priv fn cdv_use_free(cloud_dir: str, tag: str) -> bool needs { FarmOs } {
+    let dfd = FarmOs.open_dir_anchored(std.bytes.of_str(cloud_dir.clone()), 0i32, 0u32); if dfd < 0i32 { return false }
+    let fd = FarmOs.openat_nofollow(dfd, std.bytes.of_str("${tag}.use"), 0u32, 0u32); let e = FarmOs.last_errno(); let _ = FarmOs.fd_close(dfd)
+    if fd < 0i32 { return e == 2i32 }
+    let raw = Vec.filled(48u64, 0u8); if FarmOs.fstat(fd, mut raw) != 0i32 { let _ = FarmOs.fd_close(fd); return false }
+    let st = FosStat.from_bytes(raw)
+    if st.kind != 1u32 || st.nlink != 1u32 || st.uid != FarmOs.geteuid() || (st.mode & 63u32) != 0u32 { let _ = FarmOs.fd_close(fd); return false }
+    let rc = FarmOs.flock(fd, FOS_FLOCK_EXCL_NB); if rc == 0i32 { let _ = FarmOs.flock(fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(fd); return true }
+    let _ = FarmOs.fd_close(fd); false
+}

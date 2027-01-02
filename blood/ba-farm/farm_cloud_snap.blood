@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+const fcs_SNAPSHOT_MAGIC: [u8; 8] = b"BLDG0002"
+const fcs_SNAPSHOT_VERSION: u32 = 2u32
+const fcs_POD_RECORD_MIN_BYTES: u64 = 108u64
+priv fn fcs_state_to_u8(s: PodState) -> u8 {
+    match s {
+        .PendingCreate => 0u8, .Booting => 1u8, .Ready => 2u8,
+        .Draining => 3u8, .Terminating => 4u8, .Terminated => 5u8,
+    }
+}
+priv fn fcs_state_from_u8(v: u8) -> Result<PodState, CloudError> {
+    match v {
+        0u8 => .Ok(.PendingCreate), 1u8 => .Ok(.Booting), 2u8 => .Ok(.Ready),
+        3u8 => .Ok(.Draining), 4u8 => .Ok(.Terminating), 5u8 => .Ok(.Terminated),
+        _ => .Err(.BadState),
+    }
+}
+priv fn fcs_mode_to_u8(m: PoolMode) -> u8 {
+    match m { .Active => 0u8, .KeepWarm => 1u8, .Down => 2u8 }
+}
+priv fn fcs_mode_from_u8(v: u8) -> Result<PoolMode, CloudError> {
+    match v { 0u8 => .Ok(.Active), 1u8 => .Ok(.KeepWarm), 2u8 => .Ok(.Down), _ => .Err(.BadState) }
+}
+priv fn fcs_snapshot_mac(body: [u8], key: [u8; 32]) -> [u8; 32] {
+    let derived = std.hash.blake3_derive_key("Baku cloud farm ledger v2", key)
+    std.hash.blake3_keyed(derived, body)
+}
+priv fn fcs_snap_put_bool(mut w: std.bytes.Bytes, v: bool) { w.push_byte(if v { 1u8 } else { 0u8 }) }
+priv fn fcs_snap_put_str(mut w: std.bytes.Bytes, s: str) {
+    w.push_u64_le(s.len())
+    w.push_str(s)
+}
+priv fn fcs_pod_flags(p: PodRecord) -> u8 {
+    let f = 0u8
+    if p.create_inflight { f = f | 1u8 }
+    if p.terminate_inflight { f = f | 2u8 }
+    if p.ambiguous_create { f = f | 4u8 }
+    if p.recovered_orphan { f = f | 8u8 }
+    if p.busy { f = f | 16u8 }
+    if p.drain_sent { f = f | 32u8 }
+    if p.revoke_sent { f = f | 64u8 }
+    if p.observed_live { f = f | 128u8 }
+    f
+}
+pub fn CloudState.encode_snapshot(st: CloudState, key: [u8; 32]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(fcs_SNAPSHOT_MAGIC)
+    w.push_u32_le(fcs_SNAPSHOT_VERSION)
+    fcs_snap_put_str(mut w, st.cfg.provider_id)
+    w.push_u64_le(st.ledger_seq)
+    w.push_u64_le(st.next_pod_seq)
+    w.push_u64_le(st.preset_idx)
+    fcs_snap_put_bool(mut w, st.halted)
+    fcs_snap_put_bool(mut w, st.presets_exhausted)
+    fcs_snap_put_bool(mut w, st.down_listed)
+    w.push_byte(fcs_mode_to_u8(st.last_mode))
+    w.push_u64_le(st.max_seen_ms)
+    w.push_u64_le(st.spent_ceiling_micro)
+    w.push_u64_le(st.spent_actual_micro)
+    w.push_u64_le(st.pods.len())
+    for i in 0..st.pods.len() {
+        let p = st.pods[i].clone()
+        w.push_byte(fcs_pod_flags(p))
+        fcs_snap_put_str(mut w, p.tag)
+        fcs_snap_put_str(mut w, p.idempotency_key)
+        fcs_snap_put_str(mut w, p.provider_pod_id)
+        fcs_snap_put_str(mut w, p.preset)
+        fcs_snap_put_str(mut w, p.session)
+        fcs_snap_put_str(mut w, p.invite)
+        fcs_snap_put_str(mut w, p.image)
+        w.push_u64_le(p.keep_warm_s)
+        w.push_u64_le(p.keep_warm_until_s)
+        w.push_byte(fcs_state_to_u8(p.state))
+        w.push_u64_le(p.ceiling_rate_micro)
+        if p.actual_rate_micro is .Some(r) {
+            w.push_byte(1u8)
+            w.push_u64_le(r)
+        } else {
+            w.push_byte(0u8)
+        }
+        w.push_u64_le(p.reserved_micro)
+        w.push_u64_le(p.started_at_ms)
+        w.push_u64_le(p.last_busy_ms)
+        w.push_u64_le(p.next_retry_ms)
+        w.push_u64_le(p.retry_count)
+        if p.peer_id is .Some(peer) {
+            w.push_byte(1u8)
+            w.push_bytes(peer)
+        } else {
+            w.push_byte(0u8)
+        }
+    }
+    let mac = fcs_snapshot_mac(w.view_of(), key)
+    w.push_bytes(mac)
+    std.bytes.Bytes.into_vec(move w)
+}
+@derive(Copy)
+priv struct fcs_SnapReader { data: [u8], pos: u64, end: u64 }
+priv fn fcs_reader_new(data: [u8], end: u64) -> fcs_SnapReader {
+    fcs_SnapReader { data: data, pos: 0u64, end: end }
+}
+priv fn fcs_reader_take(mut r: fcs_SnapReader, n: u64) -> Result<u64, CloudError> {
+    if r.pos > r.end || n > r.end - r.pos { return .Err(.Truncated) }
+    let at = r.pos
+    r.pos += n
+    .Ok(at)
+}
+priv fn fcs_reader_u8(mut r: fcs_SnapReader) -> Result<u8, CloudError> {
+    let at = fcs_reader_take(mut r, 1u64)?
+    .Ok(r.data[at])
+}
+priv fn fcs_reader_u32(mut r: fcs_SnapReader) -> Result<u32, CloudError> {
+    let at = fcs_reader_take(mut r, 4u64)?
+    .Ok(std.bytes.load_u32_le(r.data, at))
+}
+priv fn fcs_reader_u64(mut r: fcs_SnapReader) -> Result<u64, CloudError> {
+    let at = fcs_reader_take(mut r, 8u64)?
+    .Ok(std.bytes.load_u64_le(r.data, at))
+}
+priv fn fcs_reader_boolean(mut r: fcs_SnapReader) -> Result<bool, CloudError> {
+    let b = fcs_reader_u8(mut r)?
+    if b == 0u8 { .Ok(false) } else if b == 1u8 { .Ok(true) } else { .Err(.BadState) }
+}
+priv fn fcs_reader_text(mut r: fcs_SnapReader) -> Result<str, CloudError> {
+    let n = fcs_reader_u64(mut r)?
+    let at = fcs_reader_take(mut r, n)?
+    if n == 0u64 { return .Ok("") }
+    .Ok(std.text.from_utf8_slice(r.data[at..at + n]) catch { _ => return .Err(.BadUtf8) })
+}
+priv fn fcs_reader_opt_u64(mut r: fcs_SnapReader) -> Result<Option<u64>, CloudError> {
+    if !fcs_reader_boolean(mut r)? { .Ok(.None) } else { .Ok(.Some(fcs_reader_u64(mut r)?)) }
+}
+priv fn fcs_reader_opt_peer(mut r: fcs_SnapReader) -> Result<Option<[u8; 32]>, CloudError> {
+    if !fcs_reader_boolean(mut r)? { return .Ok(.None) }
+    let at = fcs_reader_take(mut r, 32u64)?
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { arr[i] = r.data[at + i] }
+    .Ok(.Some(arr))
+}
+pub fn CloudState.decode_snapshot(bytes: [u8], key: [u8; 32], move cfg: CloudConfig, min_anchor_spent_micro: u64, jitter_seed: u64) -> Result<CloudState, CloudError> {
+    if bytes.len() < 44u64 { return .Err(.Truncated) }
+    let body_len = bytes.len() - 32u64
+    let body = bytes[0u64..body_len]
+    for i in 0..8u64 { if body[i] != fcs_SNAPSHOT_MAGIC[i] { return .Err(.BadMagic) } }
+    if std.bytes.load_u32_le(bytes, 8u64) != fcs_SNAPSHOT_VERSION { return .Err(.BadVersion) }
+    let expect = fcs_snapshot_mac(body, key)
+    let mac_acc: u8 = 0u8
+    for m in 0..32u64 { mac_acc = mac_acc ^ (expect[m] ^ bytes[body_len + m]) }
+    if mac_acc != 0u8 { return .Err(.BadMac) }
+    if cfg.provider_id.len() == 0u64 || cfg.provider_id.contains("-") { return .Err(.InvalidConfig) }
+    if cfg.presets.len() == 0u64 { return .Err(.NoPresets) }
+    let r = fcs_reader_new(body, body_len)
+    r.pos = 12u64
+    let r_mut = r
+    if fcs_reader_text(mut r_mut)? != cfg.provider_id { return .Err(.ProviderMismatch) }
+    let (ledger_seq, next_pod_seq, preset_idx) = (fcs_reader_u64(mut r_mut)?, fcs_reader_u64(mut r_mut)?, fcs_reader_u64(mut r_mut)?)
+    let halted = fcs_reader_boolean(mut r_mut)?
+    let presets_exhausted = fcs_reader_boolean(mut r_mut)?
+    let down_listed = fcs_reader_boolean(mut r_mut)?
+    let last_mode = fcs_mode_from_u8(fcs_reader_u8(mut r_mut)?)?
+    let max_seen_ms = fcs_reader_u64(mut r_mut)?
+    let (spent_ceiling_micro, spent_actual_micro, pod_count) = (fcs_reader_u64(mut r_mut)?, fcs_reader_u64(mut r_mut)?, fcs_reader_u64(mut r_mut)?)
+    if spent_ceiling_micro < min_anchor_spent_micro { return .Err(.AnchorRollback) }
+    if pod_count > (body_len - r_mut.pos) / fcs_POD_RECORD_MIN_BYTES { return .Err(.Truncated) }
+    let pods = Vec.new<PodRecord>()
+    for _ in 0..pod_count {
+        let flags = fcs_reader_u8(mut r_mut)?
+        let tag = fcs_reader_text(mut r_mut)?
+        let idempotency_key = fcs_reader_text(mut r_mut)?
+        let provider_pod_id = fcs_reader_text(mut r_mut)?
+        let preset = fcs_reader_text(mut r_mut)?
+        let session = fcs_reader_text(mut r_mut)?
+        let invite = fcs_reader_text(mut r_mut)?
+        let image = fcs_reader_text(mut r_mut)?
+        let keep_warm_s = fcs_reader_u64(mut r_mut)?
+        let keep_warm_until_s = fcs_reader_u64(mut r_mut)?
+        let state = fcs_state_from_u8(fcs_reader_u8(mut r_mut)?)?
+        let ceiling_rate_micro = fcs_reader_u64(mut r_mut)?
+        let actual_rate_micro = fcs_reader_opt_u64(mut r_mut)?
+        let reserved_micro = fcs_reader_u64(mut r_mut)?
+        let started_at_ms = fcs_reader_u64(mut r_mut)?
+        let last_busy_ms = fcs_reader_u64(mut r_mut)?
+        let next_retry_ms = fcs_reader_u64(mut r_mut)?
+        let retry_count = fcs_reader_u64(mut r_mut)?
+        let peer_id = fcs_reader_opt_peer(mut r_mut)?
+        pods.push(PodRecord {
+            tag: tag, idempotency_key: idempotency_key, provider_pod_id: provider_pod_id,
+            preset: preset, session: session, invite: invite, keep_warm_s: keep_warm_s,
+            observed_live: (flags & 128u8) != 0u8, state: state,
+            ceiling_rate_micro: ceiling_rate_micro, actual_rate_micro: actual_rate_micro,
+            reserved_micro: reserved_micro, started_at_ms: started_at_ms,
+            last_busy_ms: last_busy_ms, next_retry_ms: next_retry_ms, retry_count: retry_count,
+            create_inflight: (flags & 1u8) != 0u8, terminate_inflight: (flags & 2u8) != 0u8,
+            ambiguous_create: (flags & 4u8) != 0u8, recovered_orphan: (flags & 8u8) != 0u8,
+            peer_id: peer_id, busy: (flags & 16u8) != 0u8, drain_sent: (flags & 32u8) != 0u8,
+            revoke_sent: (flags & 64u8) != 0u8, image: image, keep_warm_until_s: keep_warm_until_s,
+        })
+    }
+    if r_mut.pos != body_len { return .Err(.TrailingBytes) }
+    .Ok(CloudState {
+        cfg: move cfg, rng: std.rand.seeded(jitter_seed), preset_idx: preset_idx,
+        next_pod_seq: next_pod_seq, ledger_seq: ledger_seq, halted: halted,
+        presets_exhausted: presets_exhausted, last_mode: last_mode, max_seen_ms: max_seen_ms,
+        spent_ceiling_micro: spent_ceiling_micro, spent_actual_micro: spent_actual_micro,
+        pods: pods, down_listed: down_listed,
+    })
+}

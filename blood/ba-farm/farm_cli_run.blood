@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Cloud render and remote `ba run` entrypoints built on FarmCli and FarmHost seams.
+
+priv struct cfr_RunOpts {
+    pub script: str, pub inputs: Vec<str>, pub root: Option<str>, pub script_args: Vec<(str, str)>,
+    pub render: Option<str>, pub at_frame: Option<i32>, pub frames: Option<u32>, pub frame_list: Vec<i32>,
+    pub frame_start: Option<i32>, pub frame_end: Option<i32>, pub out_dir: Option<str>,
+    pub width: Option<u32>, pub height: Option<u32>, pub samples: Option<u32>, pub file_format: Option<str>,
+    pub film_transparent: Option<bool>, pub preview: bool, pub denoise: bool, pub qa: bool,
+    pub bake_actors: bool, pub device: str, pub device_explicit: bool, pub ext_sources: Vec<str>,
+    pub reset: bool, pub remote_run: bool, pub worker: Option<str>, pub pull_scene: Option<str>,
+    pub code: Option<str>, pub keep_session: bool, pub require_extensions: bool, }
+priv struct cfr_Scan {
+    pub has_worker: bool, pub background: bool, pub cal: str, pub has_device: bool,
+    pub ext: Vec<ExtSource>, }
+priv fn cfr_help_run() -> str {
+    let s = "usage: ba run <script|dir|-> --provider NAME [--preset P1,P2,...] [--count N] --cloud-only [--session S] "
+    s.push("[--render FILE | --frames N --out_dir DIR] [--pull-scene FILE.blend] [--worker NAME|ID | --remote-run]\n")
+    s.push("Use ba describe run --full or ba guide run for the full option reference.\n")
+    s
+}
+priv fn cfr_opts_new() -> cfr_RunOpts {
+    cfr_RunOpts { script: "", inputs: Vec.new<str>(), root: .None, script_args: Vec.new<(str, str)>(), render: .None,
+        at_frame: .None, frames: .None, frame_list: Vec.new<i32>(), frame_start: .None, frame_end: .None,
+        out_dir: .None, width: .None, height: .None, samples: .None, file_format: .None, film_transparent: .None,
+        preview: false, denoise: true, qa: true, bake_actors: false, device: "", device_explicit: false,
+        ext_sources: Vec.new<str>(), reset: false, remote_run: false, worker: .None, pull_scene: .None,
+        code: .None, keep_session: false, require_extensions: false } }
+priv fn cfr_sel_new() -> cf_Selection {
+    cf_Selection { provider: "", preset: "", count: 0u64, image: .None, keep_warm_s: .None, max_usd_micro: .None,
+        dry_run: false, cloud_only: false, force_cloud: false, reg: .None, volume_id: .None, volume_mount: .None } }
+priv fn cfr_code_for_exit(ex: i32) -> str {
+    if ex == 2i32 { return "VALIDATION_ERROR".clone() }
+    if ex == 3i32 { return "NOT_FOUND".clone() }
+    if ex == 5i32 { return "INVALID_STATE".clone() }
+    if ex == 6i32 { return "CHECK_FAILED".clone() }
+    if ex == 1i32 { return "CONNECTION_ERROR".clone() }
+    "DAEMON_ERROR".clone() }
+priv fn cfr_err_tuple(t: (i32, str), pretty: bool) -> i32 needs { std.sys.Stdio } {
+    let ex = if t.0 > 0i32 { t.0 } else { 1i32 }; let raw = std.text.trim(t.1.clone())
+    if raw.len() > 0u64 && raw.byte(0u64) == 123u8 { cf_write_err("${raw}\n"); return ex }
+    cf_print_error(cfr_code_for_exit(ex), t.1.clone(), "", ex, pretty) }
+priv fn cfr_parse_u32_pos(raw: str, what: str) -> Result<u32, FarmError> {
+    let v = parse_u64_strict(raw) ?? return .Err(farm_err(.Invalid, "invalid ${what}"))
+    if v < 1u64 || v > 4294967295u64 { return .Err(farm_err(.Invalid, "invalid ${what}")) }
+    .Ok(v.to_u32()) }
+priv fn cfr_parse_frame_num(raw: str) -> Result<i32, FarmError> {
+    let t = std.text.trim(raw.clone()); let body = if t.len() > 1u64 && (t.byte(0u64) == 'f' || t.byte(0u64) == 'F') { t[1u64..t.len()].clone() } else { t.clone() }
+    match parse_i32_strict(body) { .Some(v) => .Ok(v), .None => .Err(farm_err(.Invalid, "invalid frame number '${raw}'")) } }
+priv fn cfr_parse_frames(raw: str, mut opts: cfr_RunOpts) -> Result<(), FarmError> {
+    let t = std.text.trim(raw.clone()); if t.len() == 0u64 { return .Err(farm_err(.Invalid, "--frames is empty | fix: pass a count such as 24 or a range such as 1..48")) }
+    if std.text.contains(t.clone(), "..") {
+        let parts = std.text.split(t.clone(), "..")
+        if parts.len() != 2u64 { return .Err(farm_err(.Invalid, "--frames is '${raw}' | fix: pass a count such as 24, a range such as 1..48, or a list such as 1,12,24")) }
+        let a = match parse_i32_strict(parts[0u64].clone()) { .Some(v) => v,
+            .None => return .Err(farm_err(.Invalid, "--frames has '${parts[0u64]}' where a frame number belongs | fix: write a range as 1..48")) }
+        let b = match parse_i32_strict(parts[1u64].clone()) { .Some(v) => v,
+            .None => return .Err(farm_err(.Invalid, "--frames has '${parts[1u64]}' where a frame number belongs | fix: write a range as 1..48")) }
+        if a > b { return .Err(farm_err(.Invalid, "--frames runs from ${a} back to ${b} | fix: write the first frame first, such as ${b}..${a}")) }
+        opts.frame_start = .Some(a); opts.frame_end = .Some(b); let f = a; while f <= b { opts.frame_list.push(f); f = f + 1i32 }; return .Ok(())
+    }; if std.text.contains(t.clone(), ",") {
+        for p in std.text.split(t.clone(), ",") {
+            let v = match parse_i32_strict(std.text.trim(p)) { .Some(v) => v,
+                .None => return .Err(farm_err(.Invalid, "--frames is '${raw}' | fix: pass a count such as 24, a range such as 1..48, or a list such as 1,12,24")) }
+            opts.frame_list.push(v)
+        }; return .Ok(()) }
+    let n = match parse_u64_strict(t.clone()) { .Some(v) => v,
+        .None => return .Err(farm_err(.Invalid, "--frames is '${raw}' | fix: pass a count such as 24, a range such as 1..48, or a list such as 1,12,24")) }
+    if n == 0u64 || n > 4294967295u64 { return .Err(farm_err(.Invalid, "--frames is '${raw}' | fix: pass a count above 0, such as 24")) }
+    opts.frames = .Some(n.to_u32()); .Ok(()) }
+priv fn cfr_parse_bool_text(s: str) -> Option<bool> {
+    let l = std.text.ascii_lower_str(s); if l == "true" || l == "1" || l == "yes" || l == "on" { return .Some(true) }
+    if l == "false" || l == "0" || l == "no" || l == "off" { return .Some(false) }
+    .None }
+priv fn cfr_parse_run(args: Vec<str>) -> Result<cfr_RunOpts, FarmError> {
+    let o = cfr_opts_new(); let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]; if arg == "--" {
+            let j: u64 = i + 1u64; while j < args.len() {
+                match cf_split_byte(args[j].clone(), 61u8) { .Some(kv) => {
+                    let k = std.text.trim(kv.0.clone()); let v = std.text.trim(kv.1.clone())
+                    if k.len() == 0u64 { return .Err(farm_err(.Invalid, "invalid script argument '${args[j]}'")) }
+                    o.script_args.push((k, v))
+                }, .None => {
+                    if j + 1u64 < args.len() { o.script_args.push((std.text.trim(args[j].clone()), std.text.trim(args[j + 1u64].clone()))); j = j + 1u64 }
+                    else { return .Err(farm_err(.Invalid, "invalid script argument '${args[j]}'")) }
+                } }; j = j + 1u64 }
+            break
+        }; if arg == "-" || !arg.starts_with("-") {
+            if o.script.len() > 0u64 { return .Err(farm_err(.Invalid, "'${arg}' is a second script; pass values after `--` or with --arg")) }
+            o.script = arg.clone(); i = i + 1u64; continue
+        }; if arg == "-c" || arg == "--code" || arg.starts_with("--code=") {
+            let spc = cf_split_byte(arg.clone(), 61u8); let cv = match spc { .Some(p) => p.1, .None => {
+                if i + 1u64 >= args.len() { return .Err(farm_err(.Invalid, "missing value for ${arg}")) }; i = i + 1u64; args[i].clone() } }
+            if o.code is .Some(_) { return .Err(farm_err(.Invalid, "duplicate --code")) }; o.code = .Some(cv.clone()); i = i + 1u64; continue
+        }; if !arg.starts_with("--") { return .Err(farm_err(.Invalid, "unexpected positional argument '${arg}' for remote ba run")) }
+        let sp = cf_split_byte(arg.clone(), 61u8); let name = match sp.clone() { .Some(p) => p.0, .None => arg.clone() }
+        let inline: Option<str> = match sp { .Some(p) => .Some(p.1), .None => .None }
+        let take_val = name != "--reset" && name != "--preview" && name != "--denoise" && name != "--no-denoise"
+            && name != "--no-qa" && name != "--bake-actors" && name != "--bake_actors" && name != "--remote-run"
+            && name != "--require-extensions" && name != "--require_extensions" && name != "--keep-session" && name != "--keep_session"
+            && name != "--film_transparent" && name != "--film-transparent"; let val = ""; if take_val {
+            if inline is .Some(iv) { val = iv.clone() } else { if i + 1u64 >= args.len() { return .Err(farm_err(.Invalid, "missing value for ${name}")) }
+                i = i + 1u64; val = args[i].clone() }
+        }; if name == "--arg" {
+            let kv = match cf_split_byte(val.clone(), 61u8) { .Some(p) => p, .None => return .Err(farm_err(.Invalid, "--arg expects KEY=VAL")) }
+            o.script_args.push((std.text.trim(kv.0.clone()), std.text.trim(kv.1.clone())))
+        } else if name == "--in" { o.inputs.push(val.clone()) }
+        else if name == "--root" { o.root = .Some(val.clone()) }
+        else if name == "--render" { o.render = .Some(val.clone()) }
+        else if name == "--at" || name == "--frame" { o.at_frame = .Some(cfr_parse_frame_num(val.clone())?) }
+        else if name == "--frames" { cfr_parse_frames(val.clone(), mut o)? }
+        else if name == "--frame_start" || name == "--frame-start" { o.frame_start = .Some(cfr_parse_frame_num(val.clone())?) }
+        else if name == "--frame_end" || name == "--frame-end" { o.frame_end = .Some(cfr_parse_frame_num(val.clone())?) }
+        else if name == "--out_dir" || name == "--out-dir" { o.out_dir = .Some(val.clone()) }
+        else if name == "--width" { o.width = .Some(cfr_parse_u32_pos(val.clone(), "--width")?) }
+        else if name == "--height" { o.height = .Some(cfr_parse_u32_pos(val.clone(), "--height")?) }
+        else if name == "--samples" || name == "--spp" { o.samples = .Some(cfr_parse_u32_pos(val.clone(), "--samples")?) }
+        else if name == "--size" {
+            let pair = cf_split_byte(std.text.ascii_lower_str(val.clone()), 'x')
+            let .Some(p) = pair else { return .Err(farm_err(.Invalid, "invalid --size '${val}'")) }; o.width = .Some(cfr_parse_u32_pos(p.0, "--size width")?)
+            o.height = .Some(cfr_parse_u32_pos(p.1, "--size height")?)
+        } else if name == "--file_format" || name == "--file-format" { o.file_format = .Some(val.clone()) }
+        else if name == "--film_transparent" || name == "--film-transparent" {
+            if inline is .Some(iv) { o.film_transparent = .Some(cfr_parse_bool_text(iv) ?? return .Err(farm_err(.Invalid, "invalid boolean for ${name}"))) }
+            else if i + 1u64 < args.len() && cfr_parse_bool_text(args[i + 1u64].clone()) is .Some(b) { i = i + 1u64; o.film_transparent = .Some(b) }
+            else { o.film_transparent = .Some(true) }
+        } else if name == "--preview" { o.preview = true }
+        else if name == "--denoise" { o.denoise = true }
+        else if name == "--no-denoise" { o.denoise = false }
+        else if name == "--no-qa" { o.qa = false }
+        else if name == "--bake-actors" || name == "--bake_actors" { o.bake_actors = true }
+        else if name == "--require-extensions" || name == "--require_extensions" { o.require_extensions = true }
+        else if name == "--keep-session" || name == "--keep_session" { o.keep_session = true }
+        else if name == "--device" { o.device = val.clone(); o.device_explicit = true }
+        else if name == "--ext-source" { o.ext_sources.push(val.clone()) }
+        else if name == "--reset" { o.reset = true }
+        else if name == "--remote-run" { o.remote_run = true }
+        else if name == "--worker" { o.worker = .Some(val.clone()) }
+        else if name == "--pull-scene" { o.pull_scene = .Some(val.clone()) }
+        else if name == "--views" {
+            return .Err(farm_err(.Invalid, "--views is not supported with remote/cloud-only `ba run`; use --render or --frames/--frame_start/--frame_end")) }
+        else if name == "--out" {
+            return .Err(farm_err(.Invalid, "--out (.glb) is not supported with remote/cloud-only `ba run`; pass --pull-scene <path> to download the baked .blend")) }
+        else if name == "--save" {
+            return .Err(farm_err(.Invalid, "use --pull-scene <path> instead of --save on remote/cloud-only `ba run` to explicitly download the baked .blend to Home")) }
+        else if name == "-h" || name == "--help" { o.remote_run = o.remote_run }
+        else { return .Err(farm_err(.Invalid, "unsupported flag '${name}' for remote ba run")) }; i = i + 1u64 }
+    if o.bake_actors && o.require_extensions { return .Err(farm_err(.Invalid, "--bake-actors cannot be combined with --require-extensions")) }
+    if o.code is .Some(_) {
+        if o.script.len() > 0u64 { return .Err(farm_err(.Invalid, "--code cannot be combined with a script path")) }
+        o.script = "-".clone()
+    }
+    .Ok(o) }
+priv fn cfr_pack_frames(opts: cfr_RunOpts) -> Result<Vec<i32>, FarmError> {
+    if !opts.frame_list.is_empty() { return .Ok(opts.frame_list.clone()) }
+    if opts.frame_start is .Some(_) || opts.frame_end is .Some(_) {
+        let a = match opts.frame_start { .Some(v) => v, .None => 1i32 }; let b = match opts.frame_end { .Some(v) => v, .None => a }
+        if a > b { return .Err(farm_err(.Invalid, "--frame_start is ${a} but --frame_end is ${b} | fix: pass an end at or after the start")) }
+        let out = Vec.new<i32>(); let f = a; while f <= b { out.push(f); f = f + 1i32 }; return .Ok(out)
+    }; if opts.frames is .Some(n) {
+        if n == 0u32 { return .Err(farm_err(.Invalid, "--frames is 0 | fix: pass a count above 0, such as 24")) }
+        let out = Vec.new<i32>(); let f = 1i32; let end = n.to_i32(); while f <= end { out.push(f); f = f + 1i32 }; return .Ok(out)
+    }; if opts.render is .Some(_) {
+        let out = Vec.new<i32>(); out.push(match opts.at_frame { .Some(v) => v, .None => 1i32 }); return .Ok(out) }
+    .Ok(Vec.new<i32>()) }
+priv fn cfr_req_ext(raw: Vec<str>) -> Result<Vec<ExtSource>, FarmError> {
+    let out = Vec.new<ExtSource>(); for s in raw { out.push(cf_ext_parse_source(s)?) }
+    .Ok(out) }
+priv fn cfr_json_opt_u64(v: Option<u64>) -> std.json.Value {
+    match v { .Some(x) => std.json.Value.from_u64(x), .None => std.json.Value.Null } }
+priv fn cfr_json_opt_str(v: Option<str>) -> std.json.Value {
+    match v { .Some(s) => std.json.Value.Str { value: s.clone() }, .None => std.json.Value.Null } }
+priv fn cfr_json_opt_bool(v: Option<bool>) -> std.json.Value {
+    match v { .Some(b) => std.json.Value.Bool { value: b }, .None => std.json.Value.Null } }
+priv fn cfr_build_spec(opts: cfr_RunOpts, session_id: str, keep_session: bool, provider: str, preset: str,
+    volume_id: str, frames: Vec<i32>, ext: Vec<ExtSource>) -> std.json.Value {
+    let s = ba_protocol.json_empty_obj(); ba_protocol.json_obj_set(mut s, "session_id", .Str { value: session_id.clone() })
+    ba_protocol.json_obj_set(mut s, "keep_session", .Bool { value: keep_session }); ba_protocol.json_obj_set(mut s, "reset", .Bool { value: opts.reset })
+    let aa = ba_protocol.json_empty_arr(); for kv in opts.script_args.clone() {
+        let pair = ba_protocol.json_empty_arr(); ba_protocol.json_arr_push(mut pair, std.json.Value.Str { value: kv.0.clone() })
+        ba_protocol.json_arr_push(mut pair, std.json.Value.Str { value: kv.1.clone() }); ba_protocol.json_arr_push(mut aa, pair)
+    }; ba_protocol.json_obj_set(mut s, "args", aa)
+    ba_protocol.json_obj_set(mut s, "denoise", .Bool { value: opts.denoise }); ba_protocol.json_obj_set(mut s, "include_qa", .Bool { value: opts.qa })
+    ba_protocol.json_obj_set(mut s, "bake_actors", .Bool { value: opts.bake_actors }); let fa = ba_protocol.json_empty_arr()
+    for f in frames { ba_protocol.json_arr_push(mut fa, std.json.Value.from_i64(f.to_i64())) }; ba_protocol.json_obj_set(mut s, "frames", fa)
+    ba_protocol.json_obj_set(mut s, "width", cfr_json_opt_u64(match opts.width { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    ba_protocol.json_obj_set(mut s, "height", cfr_json_opt_u64(match opts.height { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    ba_protocol.json_obj_set(mut s, "samples", cfr_json_opt_u64(match opts.samples { .Some(v) => .Some(v.to_u64()), .None => .None }))
+    ba_protocol.json_obj_set(mut s, "file_format", cfr_json_opt_str(opts.file_format.clone()))
+    ba_protocol.json_obj_set(mut s, "film_transparent", cfr_json_opt_bool(opts.film_transparent))
+    ba_protocol.json_obj_set(mut s, "engine", .Str { value: "CYCLES".clone() }); ba_protocol.json_obj_set(mut s, "preferred_seeder", .Null)
+    ba_protocol.json_obj_set(mut s, "require_preferred_seeder", .Bool { value: false }); ba_protocol.json_obj_set(mut s, "provider", .Str { value: provider.clone() })
+    ba_protocol.json_obj_set(mut s, "preset", .Str { value: preset.clone() }); ba_protocol.json_obj_set(mut s, "volume_id", .Str { value: volume_id.clone() })
+    let eo = ba_protocol.json_empty_obj(); let sa = ba_protocol.json_empty_arr(); for es in ext {
+        let so = ba_protocol.json_empty_obj(); ba_protocol.json_obj_set(mut so, "id", .Str { value: es.id.clone() })
+        ba_protocol.json_obj_set(mut so, "source", .Str { value: es.source.clone() })
+        match es.target { .Some(t) => ba_protocol.json_obj_set(mut so, "target", .Str { value: t.clone() }), .None => {} }; ba_protocol.json_arr_push(mut sa, so)
+    }; ba_protocol.json_obj_set(mut eo, "sources", sa); if opts.bake_actors { ba_protocol.json_obj_set(mut eo, "bake_actors", .Bool { value: true }) }
+    ba_protocol.json_obj_set(mut s, "extensions", eo)
+    s }
+priv fn cfr_pack_bundle(env: FarmEnv, opts: cfr_RunOpts, script: str, inline_code: Option<str>, work_cwd: str,
+    asset_root: Option<str>, out_path: str, spec: std.json.Value) -> Result<(u64, u64), FarmError> needs { FarmHost } {
+    let p = ba_protocol.json_empty_obj(); ba_protocol.json_obj_set(mut p, "script", .Str { value: script.clone() })
+    ba_protocol.json_obj_set(mut p, "inline_code", cfr_json_opt_str(inline_code)); ba_protocol.json_obj_set(mut p, "work_cwd", .Str { value: work_cwd.clone() })
+    ba_protocol.json_obj_set(mut p, "asset_root", cfr_json_opt_str(asset_root)); let ia = ba_protocol.json_empty_arr()
+    for raw in opts.inputs.clone() { ba_protocol.json_arr_push(mut ia, .Str { value: cf_abs(raw, work_cwd.clone()) }) }; ba_protocol.json_obj_set(mut p, "inputs", ia)
+    ba_protocol.json_obj_set(mut p, "out_path", .Str { value: out_path.clone() }); ba_protocol.json_obj_set(mut p, "spec", spec.clone())
+    let text = ba_protocol.json_encode_sorted(p); let payload = Vec.with_capacity<u8>(8u64 + text.len()); payload.push_byte(1u8)
+    payload.push_u32_le(text.len().to_u32()); payload.push_str(text); let rep = FarmHost.remote_bundle_op(payload.view_of()); if rep.0 != 0i32 {
+        if rep.0 < 0i32 { return .Err(farm_err(.Permanent, rep.2.clone())) }
+        return .Err(farm_err(.Invalid, rep.2.clone())) }
+    let v = try { std.json.decode_value_bytes(rep.1.view_of(), 64u64)? } catch { std.json.Bad { .. } => return .Err(farm_err(.Protocol, "decoding remote bundle reply")) }
+    let bytes = cf_val_u64(v.clone(), "bytes") ?? 0u64; let files = cf_val_u64(v, "files") ?? 0u64
+    .Ok((bytes, files)) }
+priv fn cfr_bku1_call(sock: str, token: Option<str>, call: ba_ui_rpc.Call, id: u32) -> Result<ba_ui_rpc.Response, str> needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let fd = match ba_supervisor.sos_unix_connect(sock.clone(), std.u64.MAX) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    defer { ba_supervisor.sos_close(fd) }
+    let frame = match ba_ui_rpc.Call.encode_request(call.clone(), id, token, .None) { .Ok(v) => v, .Err(e) => return .Err(e.message.clone()) }
+    match ba_supervisor.sos_sock_write_all(fd, frame.view_of(), std.u64.MAX) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    loop {
+        let hdr_opt = match ba_supervisor.sos_sock_read_exact(fd, 12u64, std.u64.MAX) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(hdr) = hdr_opt else { return .Err("reading BKU1 session reply: unexpected end of file".clone()) }
+        if hdr[2u64] != 0u8 || hdr[3u64] != 0u8 { return .Err("invalid baku.bin-rpc/1 frame".clone()) }
+        let len = std.bytes.load_u32_le(hdr.view_of(), 8u64).to_u64(); if len > ba_ui_rpc.MAX_FRAME { return .Err("invalid baku.bin-rpc/1 frame".clone()) }
+        let body_opt = match ba_supervisor.sos_sock_read_exact(fd, len, std.u64.MAX) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let .Some(body) = body_opt else { return .Err("reading BKU1 session reply: unexpected end of file".clone()) }
+        let combined = Vec.with_capacity<u8>(12u64 + len); combined.push_bytes(hdr.view_of()); combined.push_bytes(body.view_of())
+        let fr = match ba_ui_rpc.Frame.decode(combined.view_of(), id) { .Ok(f) => f, .Err(e) => return .Err(e.message.clone()) }
+        if fr.response is .Heartbeat { continue }
+        return .Ok(fr.response) }
+    .Err("reading BKU1 session reply: stream ended".clone()) }
+priv fn cfr_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false } }
+priv fn cfr_bsl_session(globals_bsl: [u8], name: str) -> Vec<u8> {
+    let items = decode_bsl(globals_bsl); let out = Vec.new<str>(); let found = false; let i: u64 = 0u64; while i + 1u64 < items.len() {
+        if items[i] == "session" { out.push("session".clone()); out.push(name.clone()); found = true; i = i + 2u64; continue }
+        out.push(items[i].clone()); out.push(items[i + 1u64].clone()); i = i + 2u64
+    }; if !found { out.push("session".clone()); out.push(name.clone()) }; let b = Vec.with_capacity<u8>(8u64 + out.len() * 16u64)
+    b.push_u32_le(out.len().to_u32()); for s in out { b.push_u32_le(s.len().to_u32()); b.push_str(s.clone()) }
+    b }
+priv fn cfr_scan_tokens(tokens: Vec<str>, cloud_only: bool, has_manual: bool, manual_count: u64, worker_count: u64) -> Result<cfr_Scan, FarmError> {
+    let sc = cfr_Scan { has_worker: false, background: false, cal: "", has_device: false, ext: Vec.new<ExtSource>() }; let i: u64 = 0u64
+    let bake_seen = false; let req_seen = false; while i < tokens.len() {
+        let arg = tokens[i]; if arg == "--" { break }; let sp = cf_split_byte(arg.clone(), 61u8); let name = match sp.clone() { .Some(p) => p.0, .None => arg.clone() }
+        let inline: Option<str> = match sp { .Some(p) => .Some(p.1), .None => .None }; if name == "--ext-source" {
+            let val = match inline { .Some(v) => v, .None => { if i + 1u64 < tokens.len() { i = i + 1u64; tokens[i].clone() } else { "" } } }
+            sc.ext.push(cf_ext_parse_source(val)?)
+        } else if name == "--bake-actors" || name == "--bake_actors" { bake_seen = true }
+        else if name == "--require-extensions" || name == "--require_extensions" { req_seen = true }
+        else if name == "--worker" { sc.has_worker = true; if inline is .None && i + 1u64 < tokens.len() { i = i + 1u64 } }
+        else if name == "--device" { sc.has_device = true; if inline is .None && i + 1u64 < tokens.len() { i = i + 1u64 } }
+        else if name == "--background" { if inline is .Some(iv) { sc.background = iv == "true" || iv == "1" } else { sc.background = true }
+        } else if name == "--farm-calibration" || name == "--farm_calibration" {
+            let val = match inline { .Some(v) => v, .None => { if i + 1u64 < tokens.len() { i = i + 1u64; tokens[i].clone() } else { "" } } }; sc.cal = val
+        } else if name == "--json" { if inline is .None && i + 1u64 < tokens.len() { i = i + 1u64 }
+        }; i = i + 1u64
+    }; if bake_seen && req_seen { return .Err(farm_err(.Invalid, "--bake-actors cannot be combined with --require-extensions")) }
+    let cal = if sc.cal.len() > 0u64 { sc.cal.clone() } else { "default".clone() }; if sc.has_worker || sc.background || (!cloud_only && cal == "off") {
+        return .Err(farm_err(.Invalid, "cloud renders require automatic worker selection, calibration (unless --cloud-only) and foreground execution"))
+    }; if cloud_only && cal == "strict" {
+        let cnt = if has_manual { manual_count } else { worker_count }
+        if cnt < 2u64 { return .Err(farm_err(.Invalid, "strict calibration with --cloud-only requires at least 2 cloud workers for cross-checking")) } }
+    .Ok(sc) }
+priv fn cfr_copy_pre_key(mut dst: std.json.Value, src: std.json.Value, key: str) {
+    match src.get_view(key) { .Some(n) => { let owned = n.to_owned(); ba_protocol.json_obj_set(mut dst, key, owned) }, .None => {} } }
+priv fn cfr_frame_preflight_params(seq: std.json.Value) -> std.json.Value {
+    let out = ba_protocol.json_empty_obj(); ba_protocol.json_obj_set(mut out, "out_dir", .Str { value: ".".clone() })
+    let frame_v = match seq.get_view("frame") { .Some(n) => n.to_owned(), .None => std.json.Value.from_i64(1i64) }
+    let arr = ba_protocol.json_empty_arr(); ba_protocol.json_arr_push(mut arr, frame_v); ba_protocol.json_obj_set(mut out, "frames", arr)
+    for key in ["width", "height", "samples", "percentage", "engine", "device", "file_format", "film_transparent",
+        "bake_actors", "require_extensions", "farm_calibration", "chunk_size", "ext_sources"] { cfr_copy_pre_key(mut out, seq.clone(), key) }
+    out }
+priv fn cfr_is_gpu(env: FarmEnv, sel: cf_Selection) -> bool needs { FarmOs, std.sys.Fs } {
+    let rec = match reg_load(env, sel.provider.clone()) { .Ok(.Some(r)) => r, _ => return false }; let names = Vec.new<str>()
+    if sel.preset.len() > 0u64 { for p in std.text.split(sel.preset.clone(), ",") { names.push(std.text.trim(p)) } }
+    else if rec.config.default_presets.len() > 0u64 { for d in rec.config.default_presets.clone() { names.push(d.clone()) } }
+    else { for p in rec.config.presets.clone() { names.push(p.name.clone()) } }
+    for n in names { for p in rec.config.presets.clone() { if p.name == n && p.vram_gb > 0u32 { return true } } }
+    false }
+
+priv fn cfr_req_id(permit: str, cloud_only: bool) -> str {
+    if permit.len() == 0u64 { return "".clone() }
+    if cloud_only { return "cloud-only:${permit}" }
+    "cloud:${permit}" }
+priv fn cfr_call_permit(g: cf_Globals, globals_bsl: [u8], req_id: str, cmd: str, params: std.json.Value,
+    start_mode: u8, pretty: bool) -> Result<str, (i32, str)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, ba_supervisor.SupOs, FarmCli, FarmOs } {
+    if req_id.len() == 0u64 { return FarmCli.session_call(globals_bsl, cmd, ba_protocol.json_encode_sorted(params), start_mode) }
+    let pair = match FarmCli.resolve_session(globals_bsl, start_mode) { .Ok(v) => v, .Err(t) => return .Err(t) }
+    let root = ba_supervisor.resolve_runtime_root(if g.runtime_root.len() > 0u64 { Option.Some(g.runtime_root.clone()) } else { Option.None })
+    let st = match ba_supervisor.session_observe_socket(root, pair.0.clone()) {
+        .Ok(v) => v, .Err(msg) => return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", msg, "", .None, pretty))) }
+    let req = ba_protocol.Request { id: .Some(req_id.clone()), cmd: cmd.clone(), params: params.clone(),
+        token: st.1.clone(), protocol: ba_protocol.PROTOCOL_VERSION, extensions: .None }
+    let frame = match ba_protocol.encode_frame(std.bytes.of_str(ba_protocol.Request.encode(req.clone()))) {
+        .Ok(f) => f, .Err(e) => return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", e, "", .None, pretty))) }
+    let fd = match ba_supervisor.sos_unix_connect(st.0.clone(), ba_protocol.SILENCE_LIMIT_MS) {
+        .Ok(f) => f, .Err(msg) => return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", msg, "", .None, pretty))) }
+    let wrote = match ba_supervisor.sos_sock_write_all(fd, frame.view_of(), ba_protocol.SILENCE_LIMIT_MS) {
+        .Ok(_) => true, .Err(_) => false }
+    if !wrote {
+        ba_supervisor.sos_close(fd)
+        return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket write failed", "", .None, pretty)))
+    }
+    let sigs = Vec.with_capacity<std.sys.Signal>(2u64); sigs.push(.Int); sigs.push(.Term)
+    let watcher = try { std.sys.Signals.open(sigs)? } catch {
+        std.sys.IoError { .. } => { ba_supervisor.sos_close(fd)
+            return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "cannot watch render signals", "", .None, pretty))) } }
+    let result: Result<str, (i32, str)> = .Ok("".clone()); let done = false
+    while !done {
+        let pr = ba_supervisor.sos_sock_poll_read(fd, 50u64)
+        if pr == 0i32 {
+            let sig_opt: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
+            if sig_opt is .Some(_) { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "render interrupted", "", .None, pretty))); break }
+            continue
+        }
+        if pr < 0i32 { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket poll failed", "", .None, pretty))); break }
+        let fr = match ba_supervisor.rpc_read_frame(fd, ba_protocol.SILENCE_LIMIT_MS) {
+            .Ok(v) => v,
+            .Err(msg) => { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", msg, "", .None, pretty))); break } }
+        let .Some(bytes) = fr else {
+            result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "daemon closed the socket before responding", "", .None, pretty))); break }
+        let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.decode_value_bytes(bytes.view_of(), 64u64)?) } catch { std.json.Bad { .. } => Option.None }
+        let .Some(parsed) = parsed_opt else {
+            result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket I/O error: invalid json", "", .None, pretty))); break }
+        if ba_protocol.json_obj_get(parsed.clone(), "ok") is .None { continue }
+        let resp = match ba_protocol.Response.decode(bytes) {
+            .Ok(r) => r,
+            .Err(e) => { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket I/O error: ${e}", "", .None, pretty))); break } }
+        if resp.ok {
+            let v = match resp.result { .Some(r) => r, .None => std.json.Value.Null }
+            result = .Ok(ba_protocol.json_encode_sorted(v))
+        } else {
+            match resp.error.clone() {
+                .Some(e) => {
+                    let code = if e.code.len() > 0u64 { e.code.clone() } else { "INTERNAL_ERROR".clone() }
+                    let ex = ba_protocol.exit_code_for_str(code.clone())
+                    let hint = match e.fix_hint { .Some(h) => h.clone(), .None => "".clone() }
+                    result = .Err((if ex > 0i32 { ex } else { 1i32 }, ba_protocol.format_cli_error_json(code, e.message, hint, e.details, pretty)))
+                },
+                .None => result = .Err((1i32, ba_protocol.format_cli_error_json("INTERNAL_ERROR", "daemon returned error without body", "", .None, pretty))),
+            }
+        }; done = true
+    }
+    let _ = try { std.sys.Signals.close(move watcher)?; true } catch { _ => false }
+    ba_supervisor.sos_close(fd)
+    result }
+pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str>) -> i32
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns,
+        std.sys.Poll, std.sys.Signals, std.sys.TlsRoots, std.sys.Env, ba_supervisor.SupOs, FarmOs, FarmHost, FarmCli, tls.Tls } {
+    let g = cf_globals_from_bsl(globals_bsl.clone(), env.clone()); let pretty = g.pretty
+    match cf_local_check(g.clone(), env.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }; for a in args.clone() {
+        if a == "--" { break }
+        if a == "-h" || a == "--help" { cf_print_text(cf_help_farm()); return 0 }
+    }; let pair = match cf_split_args(args.clone(), true, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let f = pair.0; let tokens = pair.1; let invite_opt = cf_flags_take(mut f, "--invite"); let cloud_only = false; let sel = cfr_sel_new(); let manual_dry = false
+    if invite_opt is .Some(_) {
+        cloud_only = cf_flags_take(mut f, "--cloud-only").is_some(); let _force = cf_flags_take(mut f, "--force-cloud")
+        let dr = cf_flags_take(mut f, "--dry-run"); manual_dry = dr.is_some()
+        match cf_flags_finish(f.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }
+    } else {
+        if cf_flags_contains(f.clone(), "--cloud-only") && !cf_flags_contains(f.clone(), "--provider") {
+            return cf_farm_fail(farm_err(.Invalid, "--cloud-only requires --provider NAME (or --invite ID); refusing to render locally on Home"), pretty)
+        }; if cmd == "render.frame" && !cf_flags_contains(f.clone(), "--count") { f.map.push(("--count".clone(), "1".clone())) }
+        let s = match cf_selection_from_flags(mut f, "") { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }; sel = s.clone(); cloud_only = s.cloud_only
+    }; let has_manual = invite_opt.is_some()
+    let manual_raw = match invite_opt { .Some(v) => v, .None => "" }; let manual_count = if has_manual { std.text.split(manual_raw.clone(), ",").len() } else { 0u64 }
+    let scan = match cfr_scan_tokens(tokens.clone(), cloud_only, has_manual, manual_count, sel.count) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    if !has_manual { match cf_check_region_env(env.clone(), sel.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) } }
+    if has_manual && manual_dry { return cf_farm_fail(farm_err(.Invalid, "--dry-run requires --provider NAME; see ba farm --help"), pretty) }
+    if !has_manual && sel.dry_run {
+        let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
+        return match cf_estimate_or_forward(env.clone(), g.clone(), opts) { .Ok(js) => { cf_print_json(js, pretty); 0 }, .Err(e) => cf_farm_fail(e, pretty) }
+    }; let params_s = match FarmCli.coerce_params(cmd.clone(), tokens.clone(), true) { .Ok(v) => v, .Err(t) => return cfr_err_tuple(t, pretty) }
+    let params_v = try { std.json.decode_value_bytes(std.bytes.of_str(params_s.clone()), 64u64)? } catch {
+        std.json.Bad { .. } => return cf_farm_fail(farm_err(.Protocol, "invalid coerced parameters"), pretty) }
+    let pre_gpu = if has_manual { false } else { cfr_is_gpu(env.clone(), sel.clone()) }
+    let require_gpu = pre_gpu && (scan.has_device || env.mock_http.is_none())
+    let pf_v = if cmd == "render.frame" { cfr_frame_preflight_params(params_v.clone()) } else { params_v.clone() }
+    ba_protocol.json_obj_set(mut pf_v, "_cloud_only", .Bool { value: cloud_only })
+    ba_protocol.json_obj_set(mut pf_v, "_cloud_require_gpu", .Bool { value: require_gpu })
+    if !has_manual {
+        let target_raw = FarmEnv.get(env.clone(), "BAKU_CLOUD_TARGET") ?? ""; let target_trim = std.text.trim(target_raw.clone())
+        let target_val = if target_trim.len() > 0u64 { target_trim } else { "linux-x86_64".clone() }
+        ba_protocol.json_obj_set(mut pf_v, "_cloud_target", .Str { value: target_val })
+    }
+    let pf_text = match FarmCli.session_call(globals_bsl.clone(), "render.farm_preflight".clone(), ba_protocol.json_encode_sorted(pf_v), 1u8) {
+        .Ok(s) => s, .Err(t) => return cfr_err_tuple(t, pretty),
+    }
+    let eta = if !has_manual && !cloud_only { match cf_check_upload_eta(env.clone(), g.clone(), sel.clone(), pf_text, pretty) { .Ok(v) => v, .Err(rc) => return rc } } else { cf_eta_none() }
+    let eta_warn = if eta.warned { eta.warn.clone() } else { "".clone() }
+    let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
+    let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
+    defer { if lease_provider.len() > 0u64 {
+        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw, hold_fds.clone()) {
+            .Ok(_) => {}, .Err(e) => cf_write_err("warning: cloud cleanup failed: ${e.message}\n") }
+    } }; if has_manual {
+        ids_raw = manual_raw.clone()
+        if cf_permit_ids(ids_raw.clone()).len() == 0u64 { return cf_farm_fail(farm_err(.Invalid, "expected public invite ID(s)"), pretty) }
+        permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    } else {
+        let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), false); opts.hold_use = true; opts.reuse_only = eta.guard
+        let up = match pool_up(env.clone(), opts) { .Ok(v) => v, .Err(e) => {
+            if eta.guard && e.where_at == "eta_guard" { cf_write_err("${eta.err_json}\n"); return cf_eta_exit_code() }
+            return cf_farm_fail(e, pretty) } }; lease_provider = sel.provider.clone()
+        if !eta.warned && !up.shared_volume && eta.warn.len() > 0u64 { cf_write_err("warning: ${eta.warn}\n"); eta_warn = eta.warn.clone() }
+        lease_tags = up.tags.clone(); hold_fds = up.hold_fds.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
+        ids_raw = std.text.join(up.invites.clone(), ",")
+        permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    }
+    if cmd == "render.frame" { ba_protocol.json_obj_set(mut params_v, "farm", .Bool { value: true }) }
+    let req_id = cfr_req_id(permit.clone(), cloud_only)
+    let start_mode: u8 = if g.no_start { 0u8 } else { 1u8 }
+    match cfr_call_permit(g.clone(), globals_bsl, req_id, cmd.clone(), params_v.clone(), start_mode, pretty) {
+        .Ok(text) => { cf_print_json(cf_attach_eta_warning(text, eta_warn), pretty); 0 },
+        .Err(t) => cfr_err_tuple(t, pretty), } }
+
+priv fn cfr_union_ids(a: Vec<str>, b: Vec<str>) -> str {
+    let out = Vec.new<str>(); for x in a { if !cf_vec_has(out.clone(), x.clone()) { out.push(x.clone()) } }
+    for x in b { if !cf_vec_has(out.clone(), x.clone()) { out.push(x.clone()) } }; std.text.join(out, ",") }
+priv fn cfr_pull_permit(env: FarmEnv, g: cf_Globals, has_cloud: bool, ids: str, cloud_only: bool) -> Result<str, FarmError>
+    needs { std.sys.Env, std.sys.Fs, FarmOs, std.sys.Clock, std.sys.Process } {
+    if !has_cloud { return .Ok("".clone()) }
+    cf_mint_permit(env, g, ids, cloud_only, false) }
+priv fn cfr_parse_json_val(text: str) -> std.json.Value {
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(text.clone()), 64u64)? } catch { std.json.Bad { .. } => return std.json.Value.Null }
+    v }
+
+pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns,
+        std.sys.Poll, std.sys.Signals, std.sys.TlsRoots, std.sys.Env, ba_supervisor.SupOs, FarmOs, FarmHost, FarmCli, tls.Tls } {
+    let g = cf_globals_from_bsl(globals_bsl.clone(), env.clone()); let pretty = g.pretty
+    match cf_local_check(g.clone(), env.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }; for a in args.clone() {
+        if a == "--" { break }
+        if a == "-h" || a == "--help" { cf_print_text(cfr_help_run()); return 0 }
+    }; let pair = match cf_split_args(args.clone(), true, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let f = pair.0; let rest = pair.1; let has_cloud = cf_flags_has(f.clone(), "--provider") || cf_flags_has(f.clone(), "--invite")
+        || cf_flags_has(f.clone(), "--cloud-only") || cf_flags_has(f.clone(), "--cloud-image")
+        || cf_flags_has(f.clone(), "--force-cloud") || cf_flags_has(f.clone(), "--dry-run")
+        || cf_flags_has(f.clone(), "--cloud-region") || cf_flags_has(f.clone(), "--region")
+        || cf_flags_has(f.clone(), "--cloud-volume") || cf_flags_has(f.clone(), "--volume-id")
+        || cf_flags_has(f.clone(), "--volume-mount") || cf_flags_has(f.clone(), "--keep-warm")
+        || cf_flags_has(f.clone(), "--max-usd") || cf_flags_has(f.clone(), "--count")
+        || cf_flags_has(f.clone(), "--preset") || cf_flags_has(f.clone(), "--image"); let invite_opt = cf_flags_take(mut f, "--invite")
+    let cloud_only = false; let sel = cfr_sel_new(); let manual_dry = false; if has_cloud {
+        if invite_opt is .Some(_) {
+            cloud_only = cf_flags_take(mut f, "--cloud-only").is_some(); let _force = cf_flags_take(mut f, "--force-cloud")
+            let dr = cf_flags_take(mut f, "--dry-run"); manual_dry = dr.is_some()
+            match cf_flags_finish(f.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }
+        } else {
+            if cf_flags_contains(f.clone(), "--cloud-only") && !cf_flags_contains(f.clone(), "--provider") {
+                return cf_farm_fail(farm_err(.Invalid, "--cloud-only requires --provider NAME (or --invite ID); refusing to run locally on Home"), pretty)
+            }; if !cf_flags_contains(f.clone(), "--provider") {
+                return cf_farm_fail(farm_err(.Invalid, "cloud flags require --provider NAME (or --invite ID); see ba farm --help"), pretty)
+            }; let s = match cf_selection_from_flags(mut f, "1") { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+            sel = s.clone(); cloud_only = s.cloud_only }
+    }; let has_manual = invite_opt.is_some(); let manual_raw = match invite_opt { .Some(v) => v, .None => "" }
+    if has_manual && manual_dry { return cf_farm_fail(farm_err(.Invalid, "--dry-run requires --provider NAME; see ba farm --help"), pretty) }
+    if has_cloud && !has_manual { match cf_check_region_env(env.clone(), sel.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) } }
+    let opts = match cfr_parse_run(rest.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let remote_worker = match opts.worker.clone() { .Some(w) => w != "home" && w != "local", .None => false }
+    let wants_render = opts.render.is_some() || opts.out_dir.is_some() || opts.frames.is_some()
+        || opts.frame_start.is_some() || opts.frame_end.is_some() || !opts.frame_list.is_empty()
+    if !has_cloud && opts.pull_scene.is_some() && !(opts.remote_run || remote_worker) {
+        return cf_print_error("VALIDATION_ERROR",
+            "--pull-scene applies to remote runs (--cloud-only, --remote-run, or --worker <NAME|ID>); use --save for local runs", "", 0i32, pretty)
+    }; if !has_cloud && !(opts.remote_run || remote_worker) {
+        return cf_print_error("VALIDATION_ERROR", "local `ba run` is handled by the pure-Blood CLI", "", 0i32, pretty)
+    }; if has_cloud && opts.worker.is_some() {
+        return cf_print_error("VALIDATION_ERROR", "cannot combine --worker with cloud --provider/--invite; cloud runs select a pod automatically", "", 0i32, pretty)
+    }; let dry = if has_cloud { if has_manual { false } else { sel.dry_run } } else { false }; if dry {
+        let po = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
+        return match cf_estimate_or_forward(env.clone(), g.clone(), po) { .Ok(js) => { cf_print_json(js, pretty); 0 }, .Err(e) => cf_farm_fail(e, pretty) }
+    }; let explicit_session = g.has_session || match FarmEnv.get(env.clone(), "BAKU_SESSION") { .Some(s) => s.len() > 0u64, .None => false }
+    let guard = ""; let scoped_bsl = globals_bsl.clone(); if !explicit_session {
+        guard = "run-${ba_supervisor.sos_getpid()}-${ba_supervisor.sos_random_hex(4u64)}"; scoped_bsl = cfr_bsl_session(globals_bsl.clone(), guard.clone())
+        g.session = guard.clone(); g.has_session = true; g.no_start = false
+    }; let sess_pair = match FarmCli.resolve_session(scoped_bsl.clone(), 1u8) { .Ok(v) => v, .Err(t) => return cfr_err_tuple(t, pretty) }; let session_id = sess_pair.0
+    defer { if guard.len() > 0u64 { match FarmCli.session_call(scoped_bsl.clone(), "session.shutdown".clone(), "{}".clone(), 0u8) { .Ok(_) => {}, .Err(_) => {} } } }
+    let t0_ms = ba_supervisor.sos_mono_ms(); let cwd = if env.cwd.len() > 0u64 { env.cwd.clone() } else { ".".clone() }
+    let inline_code: Option<str> = .None; if opts.code is .Some(c) {
+        inline_code = .Some(c.clone())
+    } else if opts.script.len() == 0u64 {
+        inline_code = .Some("use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n".clone())
+    } else if opts.script == "-" {
+        let b = std.bytes.Bytes.new(); let reading = true; while reading {
+            let rr: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut b)
+            match rr { .Ok(n) => if n == 0u64 { break }, .Err(e) => return cf_farm_fail(farm_err(.Io, "reading stdin: ${std.sys.IoKind.message(e.kind)}"), pretty) }
+        }; let txt_res: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(move b)
+        match txt_res { .Ok(t) => inline_code = .Some(t), .Err(_) => return cf_farm_fail(farm_err(.Io, "reading stdin: stream did not contain valid UTF-8"), pretty) }
+    }; let ext0 = match cfr_req_ext(opts.ext_sources.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let ext = match ext_prefetch_urls_to_cache(env.clone(), ext0.view_of()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let work_cwd = match opts.root.clone() { .Some(r) => cf_abs(r, cwd.clone()), .None => cwd.clone() }; let asset_root: Option<str> = match opts.root.clone() {
+        .Some(r) => .Some(cf_abs(r, cwd.clone())),
+        .None => match FarmEnv.get(env.clone(), "BAKU_FARM_ASSET_ROOT") { .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None }, .None => .None },
+    }; let pack_frames = match cfr_pack_frames(opts.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let pre_provider = if has_cloud && !has_manual { sel.provider.clone() } else { "".clone() }
+    let pre_preset = if has_cloud && !has_manual { sel.preset.clone() } else { "".clone() }
+    let pre_volume = if has_cloud && !has_manual { match sel.volume_id.clone() { .Some(v) => v, .None => "".clone() } } else { "".clone() }
+    let spec = cfr_build_spec(opts.clone(), session_id.clone(), explicit_session || opts.keep_session, pre_provider, pre_preset, pre_volume, pack_frames, ext)
+    let temp_base = ba_protocol.temp_dir(); let temp_dir = farm_path_join(temp_base, "ba-remote-run-${ba_supervisor.sos_getpid()}-${ba_supervisor.sos_random_hex(4u64)}")
+    let _ = try { std.sys.Fs.make_dir_all(temp_dir.clone())?; true } catch { _ => return cf_farm_fail(farm_err(.Io, "creating temp bundle dir"), pretty) }
+    defer { cfr_cleanup(temp_dir.clone()) }; let bundle_path = farm_path_join(temp_dir.clone(), "input.brrb")
+    let result_path = farm_path_join(temp_dir.clone(), "result.brrr")
+    let packed = match cfr_pack_bundle(env.clone(), opts.clone(), opts.script.clone(), inline_code, work_cwd, asset_root, bundle_path.clone(), spec) {
+        .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let bundle_bytes = packed.0; let input_files = packed.1; let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
+    let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
+    defer { if lease_provider.len() > 0u64 {
+        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw, hold_fds.clone()) {
+            .Ok(_) => {}, .Err(e) => cf_write_err("warning: cloud cleanup failed: ${e.message}\n") }
+    } }; if has_cloud {
+        if has_manual {
+            ids_raw = manual_raw.clone()
+            if cf_permit_ids(ids_raw.clone()).len() == 0u64 { return cf_farm_fail(farm_err(.Invalid, "expected public invite ID(s)"), pretty) }
+            permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+        } else {
+            let initial = if cloud_only && wants_render && sel.count > 1u64 { 1u64 } else { sel.count }
+            let rec_opt: Option<ProviderRecord> = match cdv_load_provider(env.clone(), sel.provider.clone()) { .Ok(v) => v, .Err(_) => Option.None }
+            let idle_s = match rec_opt { .Some(rec) => rec.config.limits.idle_shutdown_s, .None => 0u64 }
+            let mid_kw = match sel.keep_warm_s { .Some(k) => if k > 0u64 { k } else { 0u64 }, .None => if initial < sel.count { idle_s } else { 0u64 } }
+            let sel_i = sel.clone(); sel_i.count = initial; let opts1 = cf_opts_from_sel(sel_i, g.session.clone(), false); opts1.keep_warm_s = mid_kw; opts1.hold_use = true
+            let up1 = match pool_up(env.clone(), opts1) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+            lease_provider = sel.provider.clone(); lease_tags = up1.tags.clone(); hold_fds = up1.hold_fds.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
+            ids_raw = std.text.join(up1.invites.clone(), ","); if initial < sel.count {
+                let extra_n = sel.count - initial
+                let sel2 = sel.clone(); sel2.count = extra_n; let opts2 = cf_opts_from_sel(sel2, g.session.clone(), false); opts2.keep_warm_s = mid_kw; opts2.hold_use = true
+                if sel.max_usd_micro is .Some(cap) { opts2.max_usd_micro = .Some(sat_sub_u64(cap, up1.reserved_new_micro)) }
+                match pool_up(env.clone(), opts2) {
+                    .Ok(up2) => {
+                        let added = 0u64; for inv in up2.invites.clone() { if !cf_vec_has(up1.invites.clone(), inv.clone()) { added = added + 1u64 } }
+                        if added == 0u64 {
+                            cf_write_err("warning: partial cloud scale-out for provider '${sel.provider}' (0/${extra_n})\n")
+                            cf_write_err("warning: cloud scale-out added 0/${extra_n} extra worker(s); continuing render on ${up1.invites.len()} ready worker(s)\n")
+                        } else if added < extra_n {
+                            cf_write_err("warning: partial cloud scale-out for provider '${sel.provider}' (${added}/${extra_n})\n")
+                            cf_write_err("warning: cloud scale-out added ${added}/${extra_n} extra worker(s); rendering on ${up1.invites.len() + added} worker(s)\n")
+                        }
+                        ids_raw = cfr_union_ids(up1.invites.clone(), up2.invites.clone())
+                        let lt = up1.tags.clone(); for t in up2.tags.clone() { if !lt.contains(t.clone()) { lt.push(t.clone()) } }; lease_tags = lt
+                        for fd in up2.hold_fds.clone() { hold_fds.push(fd) }
+                    },
+                    .Err(e) => {
+                        cf_write_err("warning: partial cloud scale-out for provider '${sel.provider}' (0/${extra_n}): ${e.message}\n")
+                        cf_write_err("warning: cloud scale-out added 0/${extra_n} extra worker(s); continuing render on ${up1.invites.len()} ready worker(s)\n")
+                    },
+                }
+            }
+            permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) } }
+    }; let root_rt = ba_supervisor.resolve_runtime_root(if g.runtime_root.len() > 0u64 { Option.Some(g.runtime_root.clone()) } else { Option.None })
+    let obs = match ba_supervisor.session_observe_socket(root_rt, session_id.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(farm_err(.Unavailable, e), pretty) }
+    let worker_sel = match opts.worker.clone() { .Some(w) => w, .None => "".clone() }
+    let call = ba_ui_rpc.Call.RemoteRun { session: session_id.clone(), permit: permit.clone(), worker: worker_sel.clone(),
+        bundle_path: bundle_path.clone(), result_path: result_path.clone() }
+    let resp = match cfr_bku1_call(obs.0.clone(), obs.1.clone(), call, 1u32) { .Ok(r) => r, .Err(msg) => return cf_print_error("INTERNAL_ERROR", msg, "", 1i32, pretty) }
+    match resp.clone() {
+        .Error { code, message, fix_hint } => {
+            let c = if code.len() > 0u64 { code } else { "INTERNAL_ERROR".clone() }; return cf_print_error(c, message, fix_hint, 0i32, pretty)
+        },
+        .RemoteRun { .. } => {},
+        other => return cf_print_error("INTERNAL_ERROR", "unexpected BKU1 reply for RemoteRun", "", 1i32, pretty),
+    }; let result_raw = try { std.sys.Fs.read(result_path.clone())? } catch { _ => return cf_print_error("IO_ERROR", "reading remote-run result", "", 1i32, pretty) }
+    let decoded = try { wire_remote_run_result_decode(result_raw.view_of())? } catch {
+        FarmError { message, .. } => return cf_print_error("INTERNAL_ERROR", "decoding BRRR0001 result: ${message}", "", 1i32, pretty) }
+    let run_ok = match decoded {
+        .Err { err } => {
+            let code = if err.error_code.len() > 0u64 { err.error_code.clone() } else { "VALIDATION_ERROR".clone() }
+            return cf_print_error(code, err.message.clone(), err.hint.clone(), 0i32, pretty)
+        },
+        .Ok { ok } => ok,
+    }; let pin = run_ok.pin.clone(); let home_recv: u64 = 0u64; let pulled_val: Option<std.json.Value> = .None; if opts.pull_scene is .Some(dest) {
+        let abs_dest = cf_abs(dest, cwd.clone())
+        let ppermit = match cfr_pull_permit(env.clone(), g.clone(), has_cloud, ids_raw.clone(), cloud_only) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+        let call2 = ba_ui_rpc.Call.PullScene { session: session_id.clone(), permit: ppermit, dest_path: abs_dest.clone() }
+        let resp2 = match cfr_bku1_call(obs.0.clone(), obs.1.clone(), call2, 1u32) { .Ok(r) => r, .Err(msg) => return cf_print_error("INTERNAL_ERROR", msg, "", 1i32, pretty) }
+        match resp2 {
+            .PullScene { bytes, sha256_hex } => {
+                home_recv = bytes; let po = ba_protocol.json_empty_obj()
+                ba_protocol.json_obj_set(mut po, "path", .Str { value: abs_dest.clone() }); ba_protocol.json_obj_set(mut po, "bytes", .from_u64(bytes))
+                ba_protocol.json_obj_set(mut po, "sha256", .Str { value: sha256_hex.clone() }); pulled_val = .Some(po)
+            },
+            .Error { code, message, fix_hint } => {
+                let c = if code.len() > 0u64 { code } else { "INTERNAL_ERROR".clone() }; return cf_print_error(c, message, fix_hint, 0i32, pretty)
+            },
+            other => return cf_print_error("INTERNAL_ERROR", "unexpected BKU1 reply for PullScene", "", 1i32, pretty), }
+    }; let render_val: Option<std.json.Value> = .None; if opts.render is .Some(still) {
+        let abs_still = cf_abs(still, cwd.clone()); let params = ba_protocol.json_empty_obj()
+        ba_protocol.json_obj_set(mut params, "path", .Str { value: abs_still.clone() }); ba_protocol.json_obj_set(mut params, "farm", .Bool { value: true })
+        ba_protocol.json_obj_set(mut params, "frame", .from_i64((match opts.at_frame { .Some(f) => f, .None => 1i32 }).to_i64()))
+        if opts.width is .Some(w) { ba_protocol.json_obj_set(mut params, "width", .from_u64(w.to_u64())) }
+        if opts.height is .Some(h) { ba_protocol.json_obj_set(mut params, "height", .from_u64(h.to_u64())) }
+        if opts.samples is .Some(s) { ba_protocol.json_obj_set(mut params, "samples", .from_u64(s.to_u64())) }
+        if opts.file_format is .Some(f) { ba_protocol.json_obj_set(mut params, "file_format", .Str { value: f.clone() }) }
+        if opts.film_transparent is .Some(ft) { ba_protocol.json_obj_set(mut params, "film_transparent", .Bool { value: ft }) }
+        if opts.device_explicit { ba_protocol.json_obj_set(mut params, "device", .Str { value: opts.device.clone() }) }
+        if worker_sel.len() > 0u64 { ba_protocol.json_obj_set(mut params, "worker", .Str { value: worker_sel.clone() }) }
+        let req_id = ""
+        if has_cloud {
+            let pp = match cfr_pull_permit(env.clone(), g.clone(), true, ids_raw.clone(), cloud_only) {
+                .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+            req_id = cfr_req_id(pp, cloud_only)
+        }
+        match cfr_call_permit(g.clone(), scoped_bsl.clone(), req_id, "render.frame".clone(), params.clone(), 1u8, pretty) {
+            .Ok(text) => { render_val = .Some(cfr_parse_json_val(text)) },
+            .Err(t) => return cfr_err_tuple(t, pretty), }
+    }; let seq_val: Option<std.json.Value> = .None
+    let wants_seq = opts.out_dir.is_some() || opts.frames.is_some() || opts.frame_start.is_some() || opts.frame_end.is_some() || !opts.frame_list.is_empty()
+    if wants_seq || (opts.out_dir.is_some() && opts.render.is_none()) {
+        let out_dir = match opts.out_dir.clone() { .Some(d) => cf_abs(d, cwd.clone()), .None => farm_path_join(cwd.clone(), "frames") }
+        let params = ba_protocol.json_empty_obj(); ba_protocol.json_obj_set(mut params, "out_dir", .Str { value: out_dir.clone() }); if !opts.frame_list.is_empty() {
+            let arr = ba_protocol.json_empty_arr(); for f in opts.frame_list.clone() { ba_protocol.json_arr_push(mut arr, .from_i64(f.to_i64())) }
+            ba_protocol.json_obj_set(mut params, "frames", arr)
+        } else if opts.frame_start is .Some(_) || opts.frame_end is .Some(_) {
+            if opts.frame_start is .Some(a) { ba_protocol.json_obj_set(mut params, "frame_start", .from_i64(a.to_i64())) }
+            if opts.frame_end is .Some(b) { ba_protocol.json_obj_set(mut params, "frame_end", .from_i64(b.to_i64())) }
+        } else if opts.frames is .Some(n) {
+            ba_protocol.json_obj_set(mut params, "frame_start", .from_i64(1i64)); ba_protocol.json_obj_set(mut params, "frame_end", .from_i64(n.to_i32().to_i64()))
+        }; if opts.width is .Some(w) { ba_protocol.json_obj_set(mut params, "width", .from_u64(w.to_u64())) }
+        if opts.height is .Some(h) { ba_protocol.json_obj_set(mut params, "height", .from_u64(h.to_u64())) }
+        if opts.samples is .Some(s) { ba_protocol.json_obj_set(mut params, "samples", .from_u64(s.to_u64())) }
+        if opts.file_format is .Some(f) { ba_protocol.json_obj_set(mut params, "file_format", .Str { value: f.clone() }) }
+        if opts.film_transparent is .Some(ft) { ba_protocol.json_obj_set(mut params, "film_transparent", .Bool { value: ft }) }
+        if opts.device_explicit { ba_protocol.json_obj_set(mut params, "device", .Str { value: opts.device.clone() }) }
+        if worker_sel.len() > 0u64 { ba_protocol.json_obj_set(mut params, "worker", .Str { value: worker_sel.clone() }) }
+        let req_id = ""
+        if has_cloud {
+            let pp = match cfr_pull_permit(env.clone(), g.clone(), true, ids_raw.clone(), cloud_only) {
+                .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+            req_id = cfr_req_id(pp, cloud_only)
+        }
+        match cfr_call_permit(g.clone(), scoped_bsl.clone(), req_id, "render.sequence".clone(), params.clone(), 1u8, pretty) {
+            .Ok(text) => { seq_val = .Some(cfr_parse_json_val(text)) },
+            .Err(t) => return cfr_err_tuple(t, pretty), }
+    }; let out = ba_protocol.json_empty_obj()
+    ba_protocol.json_obj_set(mut out, "schema", .Str { value: "baku.run/1".clone() }); ba_protocol.json_obj_set(mut out, "ok", .Bool { value: true })
+    ba_protocol.json_obj_set(mut out, "remote", .Bool { value: true }); ba_protocol.json_obj_set(mut out, "session", .Str { value: session_id.clone() })
+    ba_protocol.json_obj_set(mut out, "seeder", .Str { value: hex_32(pin.seeder_id.raw) })
+    ba_protocol.json_obj_set(mut out, "manifest_sha256", .Str { value: hex_32(pin.manifest_sha256.raw) })
+    ba_protocol.json_obj_set(mut out, "scene_sha256", .Str { value: hex_32(pin.meta.raw_scene_sha256.raw) })
+    ba_protocol.json_obj_set(mut out, "logical_bytes", .from_u64(pin.logical_bytes))
+    ba_protocol.json_obj_set(mut out, "raw_scene_bytes", .from_u64(pin.meta.raw_scene_len))
+    ba_protocol.json_obj_set(mut out, "blend_bytes", .from_u64(pin.meta.blend_bytes)); ba_protocol.json_obj_set(mut out, "sim_bytes", .from_u64(pin.meta.sim_bytes))
+    ba_protocol.json_obj_set(mut out, "has_sim_bundle", .Bool { value: pin.meta.has_sim_bundle })
+    ba_protocol.json_obj_set(mut out, "shared_volume", .Bool { value: pin.shared_volume })
+    ba_protocol.json_obj_set(mut out, "input_bundle_bytes", .from_u64(bundle_bytes)); ba_protocol.json_obj_set(mut out, "input_file_count", .from_u64(input_files))
+    ba_protocol.json_obj_set(mut out, "input_bytes_uploaded", .from_u64(pin.input_bytes_uploaded))
+    ba_protocol.json_obj_set(mut out, "input_cache_hit_bytes", .from_u64(pin.input_cache_hit_bytes))
+    ba_protocol.json_obj_set(mut out, "cas_new_bytes", .from_u64(pin.cas_new_bytes))
+    ba_protocol.json_obj_set(mut out, "cas_reused_bytes", .from_u64(pin.cas_reused_bytes)); ba_protocol.json_obj_set(mut out, "home_bake_bytes_sent", .from_u64(0u64))
+    ba_protocol.json_obj_set(mut out, "home_bake_bytes_recv", .from_u64(home_recv))
+    ba_protocol.json_obj_set(mut out, "artifact_hash", .Str { value: run_ok.artifact_hash.clone() })
+    ba_protocol.json_obj_set(mut out, "cache_hit", .Bool { value: run_ok.cache_hit }); ba_protocol.json_obj_set(mut out, "compile_ms", .from_u64(run_ok.compile_ms))
+    ba_protocol.json_obj_set(mut out, "exec_ms", .from_u64(run_ok.exec_ms)); ba_protocol.json_obj_set(mut out, "pack_ms", .from_u64(run_ok.pack_ms))
+    ba_protocol.json_obj_set(mut out, "total_ms", .from_u64(ba_supervisor.sos_mono_ms() - t0_ms))
+    ba_protocol.json_obj_set(mut out, "stdout", .Str { value: run_ok.stdout.clone() })
+    if run_ok.qa_summary.len() > 0u64 { ba_protocol.json_obj_set(mut out, "qa_summary", .Str { value: run_ok.qa_summary.clone() }) }
+    if pin.meta.warnings.len() > 0u64 {
+        let wa = ba_protocol.json_empty_arr(); for w in pin.meta.warnings.clone() { ba_protocol.json_arr_push(mut wa, .Str { value: w.clone() }) }
+        ba_protocol.json_obj_set(mut out, "warnings", wa)
+    }; if pulled_val is .Some(v) { ba_protocol.json_obj_set(mut out, "pulled_scene", v.clone()) }
+    if render_val is .Some(v) { ba_protocol.json_obj_set(mut out, "render", v.clone()) }
+    if seq_val is .Some(v) { ba_protocol.json_obj_set(mut out, "sequence", v.clone()) }
+    let rendered = if pretty { ba_protocol.json_encode_pretty_sorted(out) } else { ba_protocol.json_encode_sorted(out) }; cf_write_out("${rendered}\n")
+    0 }

@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Legacy-external status.json serializer for Home and Worker snapshots.
+
+pub struct WorkerStatusSnap {
+    pub id: [u8; 32], pub epoch: u64, pub pid: u32, pub state: str, pub reason: Option<str>, pub stale_rejections: u64,
+    pub hostname: str, pub label: str, pub cycles: Device, pub bsg1: Bsg1Profile, pub conn_info: ConnInfo,
+    pub leased: Vec<i32>, pub cache_used_bytes: u64, pub cache_budget_bytes: u64, pub cache_chunks: u64,
+    pub cache_evictions: u64, pub outbox_frames: u64, pub health_status: str, pub ineligibility: Option<str>,
+    pub waiting: u64, pub queue: Vec<(u64, str)>,
+}
+
+pub fn status_write_conn_info(mut w: JsonWriter, ci: ConnInfo) -> () {
+    w.field_str("path", ci.path.as_str())
+    w.key("rtt_ms"); if ci.rtt_us > 0u64 { w.u64(ci.rtt_us / 1000u64) } else if ci.rtt_ms > 0u64 { w.u64(ci.rtt_ms) } else { w.null() }
+    w.key("rtt_us"); if ci.rtt_us > 0u64 { w.u64(ci.rtt_us) } else { w.null() }
+    w.field_str("path_detail", ci.path_detail.clone()); w.field_str("srflx", ci.srflx.clone())
+    w.field_u64("ice_gen", ci.ice_gen); w.field_u64("ice_restarts", ci.ice_restarts.to_u64())
+    w.field_u64("direct_upgrades", ci.direct_upgrades.to_u64()); w.field_u64("relay_failovers", ci.relay_failovers.to_u64())
+    w.field_u64("bytes_tx_direct", ci.bytes_tx_direct); w.field_u64("bytes_tx_relay", ci.bytes_tx_relay)
+    w.field_u64("bytes_rx_direct", ci.bytes_rx_direct); w.field_u64("bytes_rx_relay", ci.bytes_rx_relay)
+    w.key("relay_limits")
+    match ci.relay_limits.clone() {
+        .Some(l) => { w.begin_obj(); w.field_u64("max_relay_data_bytes", l.max_relay_data_bytes)
+            w.field_u64("max_tx_buf_bytes", l.max_tx_buf_bytes); w.field_u64("rate_per_sec", l.rate_per_sec)
+            w.field_u64("rate_burst", l.rate_burst); w.end_obj() },
+        .None => w.null(),
+    }
+    w.field_bool("relay_paused", ci.relay_paused); w.field_u64("relay_bp_pauses", ci.relay_bp_pauses)
+    w.field_u64("relay_bp_resumes", ci.relay_bp_resumes); w.field_u64("relay_bp_drops", ci.relay_bp_drops)
+    w.field_u64("relay_cwnd_bytes", ci.relay_cwnd_bytes); w.field_u64("relay_max_cwnd_bytes", ci.relay_max_cwnd_bytes)
+    w.field_u64("relay_rate_limited", ci.relay_rate_limited); w.field_u64("relay_fast_rtx", ci.relay_fast_rtx)
+    w.field_u64("dup_frames_dropped", ci.dup_frames_dropped); w.field_u64("tx_full_count", ci.tx_full_count)
+}
+priv fn st_hash32_array(mut w: JsonWriter, name: str, raw: [u8; 32]) -> () {
+    w.key(name); w.begin_arr(); for i in 0..32u64 { w.u64(raw[i].to_u64()) }; w.end_arr()
+}
+priv fn st_write_bsg1(mut w: JsonWriter, b: Bsg1Profile) -> () {
+    w.begin_obj(); w.field_u64("cycles_worker_version", b.cycles_worker_version.to_u64()); w.field_str("gpu", b.gpu.clone())
+    st_hash32_array(mut w, "bsg1_schema_hash", b.bsg1_schema_hash.raw); st_hash32_array(mut w, "ocio_hash", b.ocio_hash.raw)
+    w.end_obj()
+}
+priv fn st_cal_str(c: Calibration) -> str {
+    match c { .Default => "default".clone(), .Strict => "strict".clone(), .Off => "off".clone() }
+}
+priv fn st_job_state(s: SchedJobState) -> str {
+    match s { .Queued => "queued".clone(), .Running => "running".clone(), .Done => "done".clone(), .Failed => "failed".clone(), .Cancelled => "cancelled".clone() }
+}
+priv fn st_job_stage(r: BrokerRun, ji: Option<JobInspect>, cancelled_record: bool) -> str {
+    if cancelled_record || r.stage == "cancelled" { return "cancelled".clone() }
+    if r.stage == "failed" { return "failed".clone() }
+    if r.stage == "complete" { return "complete".clone() }
+    if r.stage == "publishing" { return "publishing".clone() }
+    if r.is_remote_run { return "remote".clone() }
+    match ji { .Some(j) => match j.state { .Done => "publishing".clone(), .Failed => "failed".clone(),
+        .Cancelled => "cancelled".clone(), _ => "render".clone() }, .None => "render".clone() }
+}
+priv fn st_leased_for_peer(st: BrokerState, peer: [u8; 32]) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    let leases = st.sched.worker_active_leases(peer)
+    for i in 0..leases.len() {
+        let job_id = leases[i].0; let task_id = leases[i].1; let kind = leases[i].3
+        match kind { .RenderFrame { .. } => {
+            for k in 0..st.runs.len() {
+                if st.runs[k].job_id == job_id {
+                    let ord = match std.Map.get_cloned(st.runs[k].task_to_ordinal, task_id) { .Some(v) => v, .None => 0u32 }
+                    let frame = if ord.to_u64() < st.runs[k].spec.frames.len() { st.runs[k].spec.frames[ord.to_u64()] } else { 0i32 }
+                    out.push(frame)
+                }
+            }
+        }, _ => {} }
+    }
+    out
+}
+priv fn st_queue_for_peer(st: BrokerState, peer: [u8; 32]) -> Vec<(u64, str)> {
+    let out = Vec.new<(u64, str)>(); let pos = 0u64
+    for i in 0..st.waiters.len() {
+        if st.waiters[i].target_peer == peer { pos = pos + 1u64; out.push((pos, st.waiters[i].session_id.clone())) }
+    }
+    out
+}
+priv fn st_peer_lane_sums(st: BrokerState, peer: [u8; 32]) -> (u64, u64, u64) {
+    let home = 0u64; let peerb = 0u64; let hit = 0u64
+    for i in 0..st.runs.len() {
+        for k in 0..st.runs[i].lanes.len() {
+            if st.runs[i].lanes[k].peer_id == peer {
+                home = sat_add_u64(home, st.runs[i].lanes[k].home_bytes)
+                peerb = sat_add_u64(peerb, st.runs[i].lanes[k].peer_bytes)
+                hit = sat_add_u64(hit, st.runs[i].lanes[k].cache_hit_bytes)
+            }
+        }
+    }
+    (home, peerb, hit)
+}
+priv fn st_write_row(mut w: JsonWriter, id: str, hostname: str, label: str, state_s: str, cycles: str, role: str,
+  ci: ConnInfo, leased: Vec<i32>, cache_used: u64, cache_budget: u64, home_bytes: u64, peer_bytes: u64, hit_bytes: u64,
+  outbox: u64, health: str, grace_s: u64, reason: Option<str>, inelig: Option<str>, bsg1: Bsg1Profile, stale: u64,
+  queue: Vec<(u64, str)>) -> () {
+    w.begin_obj(); w.field_str("id", id.clone()); w.field_str("hostname", hostname.clone()); w.field_str("label", label.clone())
+    w.field_str("state", state_s.clone()); w.field_str("cycles", cycles.clone()); w.field_str("role", role.clone())
+    status_write_conn_info(mut w, ci); w.field_opt_str("reason", reason.clone())
+    w.key("leased"); w.begin_arr(); for i in 0..leased.len() { w.i64(leased[i].to_i64()) }; w.end_arr()
+    w.field_u64("rtt_baseline_us", 0u64); w.field_str("congestion", "ok"); w.field_u64("tx_bps", 0u64); w.field_u64("rx_bps", 0u64)
+    w.field_u64("peer_tx_bps", 0u64); w.field_u64("peer_rx_bps", 0u64); w.field_u64("cache_used_bytes", cache_used)
+    w.field_u64("cache_budget_bytes", cache_budget); w.field_u64("home_bytes_sent", home_bytes)
+    w.field_u64("peer_bytes_transferred", peer_bytes); w.field_u64("cache_hit_bytes", hit_bytes)
+    w.field_u64("input_bytes_sent", home_bytes); w.field_null("relay_peer_id"); w.field_u64("outbox_frames", outbox)
+    let hs = if health == "healthy" || health == "unhealthy" || health == "terminated" || health == "unknown" { health.clone() } else { "unknown".clone() }
+    w.field_str("health_status", hs)
+    w.field_u64("grace_remaining_s", grace_s); w.field_u64("waiting", queue.len()); w.key("queue"); w.begin_arr()
+    for i in 0..queue.len() { w.begin_obj(); w.field_u64("position", queue[i].0); w.field_str("session", queue[i].1.clone()); w.end_obj() }
+    w.end_arr(); w.field_u64("stale_rejections", stale); w.field_opt_str("ineligibility", inelig.clone())
+    w.key("bsg1"); st_write_bsg1(mut w, bsg1); w.end_obj()
+}
+priv fn st_write_job(mut w: JsonWriter, r: BrokerRun, ji: Option<JobInspect>, cancelled_record: bool, with_prov: bool) -> () {
+    let stage = st_job_stage(r.clone(), ji.clone(), cancelled_record)
+    let state_s = if cancelled_record { "cancelled".clone() } else { match ji.clone() { .Some(j) => st_job_state(j.state), .None => "unknown".clone() } }
+    let total = if cancelled_record { r.spec.frames.len() } else { match ji.clone() { .Some(j) => j.total_tasks, .None => 0u64 } }
+    let verified = if cancelled_record { 0u64 } else { match ji.clone() { .Some(j) => j.done_tasks, .None => 0u64 } }
+    let in_flight = if cancelled_record { 0u64 } else { match ji.clone() { .Some(j) => j.running_tasks, .None => 0u64 } }
+    let retries = if cancelled_record { 0u64 } else { match ji.clone() { .Some(j) => j.retries, .None => 0u64 } }
+    let home_frames = if cancelled_record { 0u64 } else { match ji.clone() { .Some(j) => j.home_done, .None => 0u64 } }
+    let stolen = if cancelled_record { 0u64 } else { match ji.clone() { .Some(j) => j.stolen_tasks, .None => 0u64 } }
+    let spec_leases = if cancelled_record { 0u64 } else { match ji.clone() { .Some(j) => j.speculative_leases, .None => 0u64 } }
+    let hedged = if cancelled_record { 0u64 } else { match ji.clone() { .Some(j) => j.hedged_in_flight, .None => 0u64 } }
+    let stale = 0u64; for i in 0..r.lanes.len() { stale = sat_add_u64(stale, r.lanes[i].stale) }
+    let last_opt: Option<i32> = .None
+    for i in 0..r.lanes.len() { for k in 0..r.lanes[i].frames.len() {
+        let f = r.lanes[i].frames[k]; match last_opt { .None => last_opt = .Some(f), .Some(cur) => if f > cur { last_opt = .Some(f) } }
+    } }
+    for i in 0..r.provenance.len() {
+        let f = r.provenance[i].frame; match last_opt { .None => last_opt = .Some(f), .Some(cur) => if f > cur { last_opt = .Some(f) } }
+    }
+    w.begin_obj(); w.field_str("session", r.session_id.clone())
+    w.key("job"); match r.job_name.clone() { .Some(j) => w.str(j.clone()), .None => w.null() }
+    w.field_str("stage", stage); w.field_str("state", state_s)
+    w.field_u64("verified", verified); w.field_u64("total", total); w.field_u64("in_flight", in_flight); w.field_u64("retries", retries)
+    w.field_u64("stale_rejections", stale); w.field_u64("p2p_attempted", sat_add_u64(r.p2p_succeeded_total, r.p2p_fallbacks_total))
+    w.field_u64("p2p_succeeded", r.p2p_succeeded_total); w.field_u64("p2p_fallbacks", r.p2p_fallbacks_total)
+    w.key("p2p_fallback_reasons"); w.begin_obj(); w.end_obj(); w.field_u64("p2p_saved_bytes", r.peer_bytes_total)
+    let hb_sent = sat_add_u64(r.home_bytes_total, r.desc_bytes_total)
+    w.field_u64("home_bytes_sent", hb_sent); w.field_u64("home_scene_bytes_sent", r.home_bytes_total)
+    w.field_u64("home_bytes_transferred", hb_sent); w.field_u64("peer_bytes_transferred", r.peer_bytes_total)
+    w.field_u64("fluid_sample_bytes", r.sample_bytes); w.field_u64("max_fluid_slice_bytes", r.sample_bytes)
+    w.field_u64("input_bytes_sent", r.home_bytes_total); w.field_u64("cache_hit_bytes", r.cache_hit_bytes_total)
+    w.field_u64("output_bytes", r.output_bytes); w.field_u64("eta_s", 0u64); w.field_u64("relay_bytes", 0u64); w.field_null("ineligibility")
+    w.key("last_committed_frame"); match last_opt { .Some(f) => w.i64(f.to_i64()), .None => w.null() }
+    w.field_u64("home_frames", home_frames); w.field_bool("skip_home", r.skip_home)
+    w.key("lanes"); w.begin_arr()
+    for i in 0..r.lanes.len() {
+        if r.lanes[i].verified > 0u64 { w.begin_obj(); w.field_str("id", hex_32(r.lanes[i].peer_id)); w.field_u64("verified", r.lanes[i].verified); w.end_obj() }
+    }
+    w.end_arr(); w.field_str("cycles", r.spec.recipe.device.to_str())
+    w.key("calibration"); w.begin_arr(); w.end_arr(); w.key("calibration_mode")
+    if r.pinned_peer is .Some(_) { w.str("single_worker") } else if r.skip_home { if r.spec.calibration == .Off { w.str("off") } else { w.str("cloud_single") } } else { w.null() }
+    w.field_str("farm_calibration", st_cal_str(r.spec.calibration))
+    w.field_u64("stolen_frames", stolen); w.field_u64("speculative_leases", spec_leases); w.field_u64("hedged_in_flight", hedged)
+    w.key("provenance"); w.begin_arr()
+    if with_prov {
+        for i in 0..r.provenance.len() {
+            let pr = r.provenance[i].clone(); w.begin_obj(); w.field_i64("frame", pr.frame.to_i64())
+            w.field_str("cycles", pr.cycles.to_str()); w.field_str("sha256", hex_32(pr.sha256))
+            w.field_u64("elapsed_ms", pr.elapsed_ms); w.field_u64("received_ms", pr.received_ms); w.end_obj()
+        }
+    }
+    w.end_arr(); w.key("seeder"); match r.seeder { .Some(s) => w.str(hex_32(s)), .None => w.null() }; w.end_obj()
+}
+
+pub fn status_encode_home(st: BrokerState, pid: u32, now_unix_ms: u64, now_mono_ms: u64) -> str {
+    let w = JsonWriter.new()
+    let active = 0u64
+    for i in 0..st.runs.len() {
+        if st.runs[i].stage == "render" || st.runs[i].stage == "publishing" || st.runs[i].stage == "remote" { active = active + 1u64 }
+    }
+    let overall = if active > 0u64 { "rendering".clone() } else { "idle".clone() }
+    let reason_opt: Option<str> = match st.reason.clone() { .Some(r) => .Some(r), .None => {
+        let rr: Option<str> = .None; for i in 0..st.peers.len() { if st.peers[i].ineligibility is .Some(_) { rr = st.peers[i].ineligibility.clone(); break } }; rr } }
+    w.begin_obj(); w.field_u64("v", 1u64); w.field_u64("published_at_ms", now_unix_ms); w.key("snapshot"); w.begin_obj()
+    w.field_str("role", "home"); w.field_u64("epoch", st.epoch); w.field_str("id", hex_32(st.home_id)); w.field_u64("pid", pid.to_u64())
+    w.field_str("state", overall); w.field_u64("updated_at", now_unix_ms / 1000u64); w.field_opt_str("reason", reason_opt)
+    w.field_u64("stale_rejections", st.stale_rejections); w.key("bsg1"); st_write_bsg1(mut w, st.bsg1.clone())
+    w.key("cache"); w.begin_obj(); w.field_u64("used_bytes", st.cache_used_bytes); w.field_u64("budget_bytes", st.cache_budget_bytes)
+    w.field_u64("chunks", st.cache_chunks); w.field_u64("evictions", st.cache_evictions); w.end_obj()
+    w.key("workers"); w.begin_arr()
+    let home_ins = st.sched.inspect_worker(st.home_id)
+    let home_state = if home_ins.state == .Busy || home_ins.active_leases > 0u64 {
+        match home_ins.active_phase { .Some(.Staging) => "staging".clone(), _ => "rendering".clone() }
+    } else { "idle".clone() }
+    let hci = ConnInfo.empty(); hci.path = .Direct
+    let hleased = st_leased_for_peer(st, st.home_id)
+    st_write_row(mut w, "home".clone(), "home".clone(), "home".clone(), home_state, broker_primary_device(st.home_devices.clone()).to_str(),
+        "home".clone(), hci, hleased, st.cache_used_bytes, st.cache_budget_bytes, 0u64, 0u64, 0u64, 0u64, "unknown".clone(),
+        0u64, .None, .None, st.bsg1.clone(), st.stale_rejections, Vec.new<(u64, str)>())
+    for i in 0..st.peers.len() {
+        let p = st.peers[i].clone(); let ins = st.sched.inspect_worker(p.id)
+        if !p.connected && !broker_peer_reconnecting(p.clone(), now_mono_ms) {
+            w.begin_obj(); w.field_str("id", hex_32(p.id)); w.field_str("state", "offline"); w.field_str("reason", "worker_offline")
+            w.key("leased"); w.begin_arr(); w.end_arr(); w.field_u64("waiting", 0u64); w.key("queue"); w.begin_arr(); w.end_arr(); w.end_obj()
+            continue
+        }
+        let st_s = broker_peer_state(p.clone(), ins.clone(), now_mono_ms)
+        let reason = broker_peer_reason(p.clone(), ins.clone(), now_mono_ms)
+        let agg = st_peer_lane_sums(st, p.id)
+        let role_s = if p.role_cloud { "cloud".clone() } else { "lan".clone() }
+        st_write_row(mut w, hex_32(p.id), p.hostname.clone(), p.name.clone(), st_s, broker_primary_device(p.devices.clone()).to_str(),
+            role_s, p.conn_info.clone(), st_leased_for_peer(st, p.id), p.cache_used, p.cache_budget, agg.0, agg.1, agg.2,
+            p.outbox_frames, p.health_status.clone(), broker_peer_grace_remaining_s(p.clone(), now_mono_ms), reason,
+            p.ineligibility.clone(), p.bsg1.clone(), ins.stale_rejections, st_queue_for_peer(st, p.id))
+    }
+    w.end_arr(); w.key("jobs"); w.begin_arr(); let emitted = 0u64; let ri = st.runs.len()
+    while ri > 0u64 {
+        ri = ri - 1u64; let r = st.runs[ri].clone()
+        if r.job_id == 0u64 { st_write_job(mut w, r, .None, true, emitted == 0u64); emitted = emitted + 1u64; continue }
+        match broker_run_inspect(st, r.clone()) {
+            .Some(ji) => if ji.ever_dispatched || ji.state == .Queued { st_write_job(mut w, r, .Some(ji), false, emitted == 0u64); emitted = emitted + 1u64 },
+            .None => {},
+        }
+    }
+    w.end_arr(); w.key("cloud_summary"); w.begin_obj(); w.field_u64("active_pods", st.cloud_summary.active_pods)
+    w.key("usd_per_hour"); w.f64(st.cloud_summary.hourly_micro.to_f64() / 1000000.0f64)
+    w.key("spent_usd"); w.f64(st.cloud_summary.spent_micro.to_f64() / 1000000.0f64)
+    w.key("headroom_micro_hr"); match st.cloud_summary.headroom_micro { .Some(hm) => w.u64(hm), .None => w.null() }
+    w.end_obj(); w.end_obj(); w.end_obj(); w.finish()
+}
+
+pub fn status_encode_worker(snap: WorkerStatusSnap, now_unix_ms: u64) -> str {
+    let w = JsonWriter.new(); w.begin_obj(); w.field_u64("v", 1u64); w.field_u64("published_at_ms", now_unix_ms)
+    w.key("snapshot"); w.begin_obj(); w.field_str("role", "worker"); w.field_u64("epoch", snap.epoch)
+    w.field_str("id", hex_32(snap.id)); w.field_u64("pid", snap.pid.to_u64()); w.field_str("state", snap.state.clone())
+    w.field_u64("updated_at", now_unix_ms / 1000u64); w.field_opt_str("reason", snap.reason.clone())
+    w.field_u64("stale_rejections", snap.stale_rejections); w.key("bsg1"); st_write_bsg1(mut w, snap.bsg1.clone())
+    w.key("cache"); w.begin_obj(); w.field_u64("used_bytes", snap.cache_used_bytes); w.field_u64("budget_bytes", snap.cache_budget_bytes)
+    w.field_u64("chunks", snap.cache_chunks); w.field_u64("evictions", snap.cache_evictions); w.end_obj()
+    w.key("workers"); w.begin_arr()
+    st_write_row(mut w, hex_32(snap.id), snap.hostname.clone(), gpu_os_label(), snap.state.clone(), snap.cycles.to_str(),
+        "worker".clone(), snap.conn_info.clone(), snap.leased.clone(), snap.cache_used_bytes, snap.cache_budget_bytes,
+        0u64, 0u64, 0u64, snap.outbox_frames, snap.health_status.clone(), 0u64, snap.reason.clone(),
+        snap.ineligibility.clone(), snap.bsg1.clone(), snap.stale_rejections, snap.queue.clone())
+    w.end_arr(); w.key("jobs"); w.begin_arr(); w.end_arr(); w.end_obj(); w.end_obj(); w.finish()
+}
+
+pub fn status_publish_atomic(status_path: str, json: str) -> Result<(), FarmError> needs { std.sys.Fs, FarmOs } {
+    if status_path.len() == 0u64 { return .Err(farm_err_at(.Invalid, "status path is empty", "farm status", "pass a valid status path")) }
+    let parent = match farm_path_parent(status_path.clone()) { .Some(p) => p,
+        .None => return .Err(farm_err_at(.Invalid, "status path has no parent", "farm status", "use an absolute status path")) }
+    let base = farm_path_base(status_path.clone())
+    std.sys.Fs.make_dir_all(parent.clone()) catch { _ => return .Err(farm_err_at(.Io, "cannot create status directory ${parent}", "farm status", "check permissions")) }
+    let d = FarmOs.open_dir_anchored(std.bytes.of_str(parent.clone()), 0i32, 0u32)
+    if d < 0i32 { return .Err(farm_err_at(.Io, "cannot open status directory ${parent}", "farm status", "check permissions")) }
+    defer { let _ = FarmOs.fd_close(d) }
+    let tname = ""; let tfd: i32 = -1i32; let attempt = 0u64
+    while true {
+        let mix = std.perf.now_ns() ^ (FarmOs.getpid().to_u64() << 32u64) ^ attempt
+        let t = ".${base}.${std.text.fmt_hex_u64(mix, 16u64)}.tmp"
+        let r = FarmOs.openat_nofollow(d, std.bytes.of_str(t.clone()), 13u32, FOS_MODE_PRIVATE_FILE)
+        if r >= 0i32 { tfd = r; tname = t; break }
+        let e = FarmOs.last_errno(); if e == 17i32 || e == 183i32 { attempt = attempt + 1u64; continue }
+        return .Err(farm_err_at(.Io, "cannot create status temporary file", "farm status", "check directory permissions"))
+    }
+    let _ = FarmOs.fchmod(tfd, FOS_MODE_PRIVATE_FILE)
+    let bytes = std.bytes.of_str(json); let data = bytes.view_of(); let off = 0u64
+    while off < data.len() {
+        let n: u64 = 0u64; let wrc = FarmOs.fd_write(tfd, data[off..data.len()], -1i32, mut n)
+        if wrc != 0i32 || n == 0u64 {
+            let _ = FarmOs.fd_close(tfd); let _ = FarmOs.unlinkat(d, std.bytes.of_str(tname.clone()), 0i32)
+            return .Err(farm_err_at(.Io, "cannot write status snapshot", "farm status", "check free space"))
+        }
+        off = off + n
+    }
+    let fsr = FarmOs.fsync(tfd, 0i32); let crc = FarmOs.fd_close(tfd)
+    if fsr != 0i32 || crc != 0i32 {
+        let _ = FarmOs.unlinkat(d, std.bytes.of_str(tname.clone()), 0i32)
+        return .Err(farm_err_at(.Io, "cannot flush status snapshot", "farm status", "check free space"))
+    }
+    let rrc = FarmOs.renameat(d, std.bytes.of_str(tname.clone()), std.bytes.of_str(base.clone()))
+    if rrc != 0i32 {
+        let _ = FarmOs.unlinkat(d, std.bytes.of_str(tname.clone()), 0i32)
+        return .Err(farm_err_at(.Io, "cannot rename status snapshot into place", "farm status", "check permissions"))
+    }
+    let drc = FarmOs.fsync(d, 1i32)
+    if drc != 0i32 { return .Err(farm_err_at(.Io, "cannot sync status directory", "farm status", "check filesystem")) }
+    .Ok(())
+}

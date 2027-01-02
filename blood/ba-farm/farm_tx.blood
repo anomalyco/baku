@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+pub struct TxScheduler {
+    slice_bytes: u64
+    conn_tx_budget: u64
+    control_reserve: u64
+    in_flight_bytes: u64
+    control_sent: u64
+    control_bytes: u64
+    blob_slices_sent: u64
+    blob_bytes_sent: u64
+    paused_skips: u64
+    relay_paused: bool
+    control_q: std.VecDeque<Vec<u8>>
+    blob_q: std.VecDeque<(u64, u64, u64)>
+    active: Set<u64>
+    canceled: Set<u64>
+}
+
+pub fn TxScheduler.new(cfg: TxConfig) -> Result<TxScheduler, WireError> {
+    if cfg.slice_bytes == 0u64 || cfg.conn_tx_budget < cfg.control_reserve {
+        return .Err(.Overflow)
+    }
+    let control_q: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    let blob_q: std.VecDeque<(u64, u64, u64)> = std.VecDeque.new()
+    let active: Set<u64> = Set.new<u64>()
+    let canceled: Set<u64> = Set.new<u64>()
+    .Ok(TxScheduler {
+        slice_bytes: cfg.slice_bytes, conn_tx_budget: cfg.conn_tx_budget,
+        control_reserve: cfg.control_reserve, in_flight_bytes: 0u64,
+        control_sent: 0u64, control_bytes: 0u64, blob_slices_sent: 0u64,
+        blob_bytes_sent: 0u64, paused_skips: 0u64, relay_paused: false,
+        control_q, blob_q, active, canceled,
+    })
+}
+
+pub fn TxScheduler.enqueue_control(mut tx: TxScheduler, move frame: Vec<u8>) {
+    tx.control_q.push_back(move frame)
+}
+
+pub fn TxScheduler.register_blob_stream(mut tx: TxScheduler, stream_id: u64, total_bytes: u64) {
+    if total_bytes == 0u64 { return }
+    let _ = tx.active.insert(stream_id)
+    let cur: (u64, u64, u64) = (stream_id, 0u64, total_bytes)
+    tx.blob_q.push_back(move cur)
+}
+
+pub fn TxScheduler.cancel_blob_stream(mut tx: TxScheduler, stream_id: u64) -> bool {
+    if !tx.active.remove(stream_id) { return false }
+    let _ = tx.canceled.insert(stream_id)
+    true
+}
+
+pub fn TxScheduler.set_relay_paused(mut tx: TxScheduler, paused: bool) {
+    tx.relay_paused = paused
+}
+
+pub fn TxScheduler.on_acked(mut tx: TxScheduler, bytes: u64) {
+    if bytes >= tx.in_flight_bytes { tx.in_flight_bytes = 0u64 }
+    else { tx.in_flight_bytes -= bytes }
+}
+
+pub fn TxScheduler.next_tx(mut tx: TxScheduler) -> TxStep {
+    if tx.control_q.len() > 0u64 {
+        let flen: u64 = match tx.control_q.front() {
+            .Some(f) => f.len()
+            .None => 0u64
+        }
+        let can: bool = tx.in_flight_bytes == 0u64
+            || (flen <= tx.conn_tx_budget && tx.in_flight_bytes <= tx.conn_tx_budget - flen)
+        if !can { return .Blocked }
+        if flen > std.u64.MAX - tx.in_flight_bytes { return .Blocked }
+        if flen > std.u64.MAX - tx.control_bytes { return .Blocked }
+        let .Some(frame) = tx.control_q.pop_front() else { return .Idle }
+        tx.in_flight_bytes += flen
+        tx.control_bytes += flen
+        if tx.control_sent < std.u64.MAX { tx.control_sent += 1u64 }
+        return .Control { frame }
+    }
+    if tx.active.len() == 0u64 { return .Idle }
+    if tx.relay_paused {
+        if tx.paused_skips < std.u64.MAX { tx.paused_skips += 1u64 }
+        return .Blocked
+    }
+    let bulk_cap: u64 = tx.conn_tx_budget - tx.control_reserve
+    if tx.in_flight_bytes >= bulk_cap { return .Blocked }
+    let avail: u64 = bulk_cap - tx.in_flight_bytes
+    loop {
+        let .Some(cur) = tx.blob_q.pop_front() else { return .Idle }
+        let sid: u64 = cur.0
+        if tx.canceled.contains(sid) {
+            let _ = tx.canceled.remove(sid)
+            continue
+        }
+        let old: u64 = cur.1
+        let total: u64 = cur.2
+        let rem: u64 = total - old
+        let cap: u64 = if tx.slice_bytes < avail { tx.slice_bytes } else { avail }
+        let n: u64 = if rem < cap { rem } else { cap }
+        if n == 0u64 {
+            tx.blob_q.push_back(move cur)
+            return .Blocked
+        }
+        let new_off: u64 = old + n
+        let is_last: bool = new_off == total
+        if !is_last {
+            let next_cur: (u64, u64, u64) = (sid, new_off, total)
+            tx.blob_q.push_back(move next_cur)
+        } else {
+            let _ = tx.active.remove(sid)
+        }
+        tx.in_flight_bytes += n
+        if n > std.u64.MAX - tx.blob_bytes_sent { tx.blob_bytes_sent = std.u64.MAX }
+        else { tx.blob_bytes_sent += n }
+        if tx.blob_slices_sent < std.u64.MAX { tx.blob_slices_sent += 1u64 }
+        return .BlobSlice { stream_id: sid, offset: old, len: n, is_last }
+    }
+}
+
+pub fn TxScheduler.stats(tx: TxScheduler) -> TxStats {
+    TxStats {
+        in_flight_bytes: tx.in_flight_bytes,
+        control_sent: tx.control_sent,
+        control_bytes: tx.control_bytes,
+        blob_slices_sent: tx.blob_slices_sent,
+        blob_bytes_sent: tx.blob_bytes_sent,
+        active_blob_streams: tx.active.len(),
+        queued_control: tx.control_q.len(),
+        relay_paused: tx.relay_paused,
+        paused_skips: tx.paused_skips,
+    }
+}

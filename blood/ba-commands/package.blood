@@ -11,6 +11,6 @@ Package {
         Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
     ]
     ffi: Ffi {
-        symbols: ["ba_sos_*", "ba_sup_*", "ba_fos_*"]
+        symbols: ["ba_sos_*", "ba_sup_*", "ba_farmos_*"]
     }
 }

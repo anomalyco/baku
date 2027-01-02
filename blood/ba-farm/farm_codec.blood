@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Compact binary, legacy-edge JSON, encoding, crypto and strict scalar helpers shared by
+// the farm v2 modules. No FarmError dependency: binary readers return Result<T, str>.
+
+pub struct BinWriter {
+    buf: std.bytes.Bytes
+}
+
+pub fn BinWriter.new() -> BinWriter { BinWriter { buf: std.bytes.Bytes.new() } }
+pub fn BinWriter.with_capacity(cap: u64) -> BinWriter { BinWriter { buf: std.bytes.Bytes.with_capacity(cap) } }
+pub fn BinWriter.len(w: BinWriter) -> u64 { w.buf.len() }
+pub fn BinWriter.finish(move w: BinWriter) -> Vec<u8> { std.bytes.Bytes.into_vec(move w.buf) }
+pub fn BinWriter.u8(mut w: BinWriter, v: u8) { w.buf.push_byte(v) }
+pub fn BinWriter.bool(mut w: BinWriter, v: bool) { w.buf.push_byte(if v { 1u8 } else { 0u8 }) }
+pub fn BinWriter.u16_le(mut w: BinWriter, v: u16) { w.buf.push_u16_le(v) }
+pub fn BinWriter.u16_be(mut w: BinWriter, v: u16) { w.buf.push_u16_be(v) }
+pub fn BinWriter.u32_le(mut w: BinWriter, v: u32) { w.buf.push_u32_le(v) }
+pub fn BinWriter.u32_be(mut w: BinWriter, v: u32) { w.buf.push_u32_be(v) }
+pub fn BinWriter.i32_le(mut w: BinWriter, v: i32) { w.buf.push_u32_le(v.to_u32()) }
+pub fn BinWriter.u64_le(mut w: BinWriter, v: u64) { w.buf.push_u64_le(v) }
+pub fn BinWriter.u64_be(mut w: BinWriter, v: u64) { w.buf.push_u64_be(v) }
+pub fn BinWriter.i64_le(mut w: BinWriter, v: i64) { w.buf.push_u64_le(v.to_u64()) }
+pub fn BinWriter.f32_le(mut w: BinWriter, v: f32) { w.buf.push_u32_le(std.f32.to_bits(v)) }
+pub fn BinWriter.f64_le(mut w: BinWriter, v: f64) { w.buf.push_u64_le(std.f64.to_bits(v)) }
+pub fn BinWriter.raw(mut w: BinWriter, data: [u8]) { w.buf.push_bytes(data) }
+pub fn BinWriter.var_u64(mut w: BinWriter, v: u64) {
+    let x = v
+    while x >= 0x80u64 {
+        w.buf.push_byte((x & 0x7fu64).to_u8() | 0x80u8)
+        x = x >> 7u64
+    }
+    w.buf.push_byte(x.to_u8())
+}
+
+pub fn BinWriter.var_u32(mut w: BinWriter, v: u32) { w.var_u64(v.to_u64()) }
+pub fn BinWriter.lp_bytes(mut w: BinWriter, data: [u8]) { w.buf.push_u32_le(data.len().to_u32()); w.buf.push_bytes(data) }
+pub fn BinWriter.lp_str(mut w: BinWriter, s: str) { w.buf.push_u32_le(s.len().to_u32()); w.buf.push_str(s) }
+pub fn BinWriter.lp64_bytes(mut w: BinWriter, data: [u8]) { w.buf.push_u64_le(data.len()); w.buf.push_bytes(data) }
+pub fn BinWriter.lp64_str(mut w: BinWriter, s: str) { w.buf.push_u64_le(s.len()); w.buf.push_str(s) }
+pub fn BinWriter.var_bytes(mut w: BinWriter, data: [u8]) { w.var_u64(data.len()); w.buf.push_bytes(data) }
+pub fn BinWriter.var_str(mut w: BinWriter, s: str) { w.var_u64(s.len()); w.buf.push_str(s) }
+
+pub fn BinWriter.opt_u32(mut w: BinWriter, v: Option<u32>) {
+    match v { .None => w.u8(0u8), .Some(x) => { w.u8(1u8); w.u32_le(x) } }
+}
+pub fn BinWriter.opt_str(mut w: BinWriter, v: Option<str>) {
+    match v { .None => w.u8(0u8), .Some(s) => { w.u8(1u8); w.var_str(s) } }
+}
+pub fn BinWriter.opt_bool(mut w: BinWriter, v: Option<bool>) {
+    match v { .None => w.u8(0u8), .Some(b) => { w.u8(1u8); w.bool(b) } }
+}
+pub fn BinWriter.opt_bytes32(mut w: BinWriter, v: Option<[u8; 32]>) {
+    match v { .None => w.u8(0u8), .Some(b) => { w.u8(1u8); w.bytes32(b) } }
+}
+
+pub fn BinWriter.bytes32(mut w: BinWriter, v: [u8; 32]) { w.buf.push_bytes(v) }
+pub fn BinWriter.bytes16(mut w: BinWriter, v: [u8; 16]) { w.buf.push_bytes(v) }
+pub fn BinWriter.bytes64(mut w: BinWriter, v: [u8; 64]) { w.buf.push_bytes(v) }
+@derive(Copy)
+pub struct BinCur {
+    src: [u8]
+    at: u64
+}
+
+pub fn BinCur.new(src: [u8]) -> BinCur from { src } { BinCur { src: src, at: 0u64 } }
+pub fn BinCur.pos(c: BinCur) -> u64 { c.at }
+pub fn BinCur.remaining(c: BinCur) -> u64 { if c.at >= c.src.len() { 0u64 } else { c.src.len() - c.at } }
+pub fn BinCur.is_empty(c: BinCur) -> bool { c.at >= c.src.len() }
+pub fn BinCur.finish(c: BinCur) -> Result<(), str> {
+    let left = c.remaining()
+    if left != 0u64 { return .Err("trailing bytes after value: ${left} byte(s) remain at offset ${c.at}") }
+    .Ok(())
+}
+
+pub fn BinCur.take(mut c: BinCur, n: u64) -> Result<[u8], str> from { c } {
+    let rem = c.remaining()
+    if n > rem { return .Err("truncated input at offset ${c.at}: need ${n} byte(s), ${rem} remain") }
+    let start = c.at
+    c.at = start + n
+    .Ok(c.src[start..start + n])
+}
+
+pub fn BinCur.u8(mut c: BinCur) -> Result<u8, str> {
+    let b = c.take(1u64)?
+    .Ok(b[0u64])
+}
+pub fn BinCur.bool(mut c: BinCur) -> Result<bool, str> {
+    let v = c.u8()?
+    if v == 0u8 { return .Ok(false) }
+    if v == 1u8 { return .Ok(true) }
+    .Err("invalid bool byte ${v}")
+}
+
+pub fn BinCur.u16_le(mut c: BinCur) -> Result<u16, str> { let b = c.take(2u64)?; .Ok(std.bytes.load_u16_le(b, 0u64)) }
+pub fn BinCur.u16_be(mut c: BinCur) -> Result<u16, str> { let b = c.take(2u64)?; .Ok(std.bytes.load_u16_be(b, 0u64)) }
+pub fn BinCur.u32_le(mut c: BinCur) -> Result<u32, str> { let b = c.take(4u64)?; .Ok(std.bytes.load_u32_le(b, 0u64)) }
+pub fn BinCur.u32_be(mut c: BinCur) -> Result<u32, str> { let b = c.take(4u64)?; .Ok(std.bytes.load_u32_be(b, 0u64)) }
+pub fn BinCur.i32_le(mut c: BinCur) -> Result<i32, str> { let b = c.take(4u64)?; .Ok(std.bytes.load_i32_le(b, 0u64)) }
+pub fn BinCur.u64_le(mut c: BinCur) -> Result<u64, str> { let b = c.take(8u64)?; .Ok(std.bytes.load_u64_le(b, 0u64)) }
+pub fn BinCur.u64_be(mut c: BinCur) -> Result<u64, str> { let b = c.take(8u64)?; .Ok(std.bytes.load_u64_be(b, 0u64)) }
+pub fn BinCur.i64_le(mut c: BinCur) -> Result<i64, str> { let b = c.take(8u64)?; .Ok(std.bytes.load_i64_le(b, 0u64)) }
+pub fn BinCur.f32_le(mut c: BinCur) -> Result<f32, str> { let b = c.u32_le()?; .Ok(std.f32.from_bits(b)) }
+pub fn BinCur.f64_le(mut c: BinCur) -> Result<f64, str> { let b = c.u64_le()?; .Ok(std.f64.from_bits(b)) }
+
+priv fn cd_read_var(mut c: BinCur, max_bytes: u64, max_last: u8) -> Result<u64, str> {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let index: u64 = 0u64
+    while index < max_bytes {
+        let b = c.u8()?
+        if index > 0u64 && b == 0u8 { return .Err("non-canonical varint at offset ${c.at - 1u64}") }
+        if index == max_bytes - 1u64 && b > max_last { return .Err("varint overflow at offset ${c.at - 1u64}") }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 { return .Ok(result) }
+        shift += 7u64
+        index += 1u64
+    }
+    .Err("varint overflow")
+}
+
+pub fn BinCur.var_u64(mut c: BinCur) -> Result<u64, str> { cd_read_var(mut c, 10u64, 1u8) }
+
+pub fn BinCur.var_u32(mut c: BinCur) -> Result<u32, str> {
+    let v = cd_read_var(mut c, 5u64, 0x0fu8)?
+    .Ok(v.to_u32())
+}
+
+priv fn cd_utf8(b: [u8]) -> Result<str, str> {
+    try {
+        .Ok(std.text.from_utf8_slice(b)?)
+    } catch {
+        _ => .Err("invalid UTF-8 string"),
+    }
+}
+
+pub fn BinCur.lp_bytes(mut c: BinCur) -> Result<Vec<u8>, str> {
+    .Ok(c.take(c.u32_le()?.to_u64())?.to_vec())
+}
+pub fn BinCur.lp_str(mut c: BinCur) -> Result<str, str> {
+    let b = c.lp_bytes()?
+    cd_utf8(b.view_of())
+}
+pub fn BinCur.lp64_bytes(mut c: BinCur) -> Result<Vec<u8>, str> {
+    .Ok(c.take(c.u64_le()?)?.to_vec())
+}
+pub fn BinCur.lp64_str(mut c: BinCur) -> Result<str, str> {
+    let b = c.lp64_bytes()?
+    cd_utf8(b.view_of())
+}
+pub fn BinCur.var_bytes(mut c: BinCur) -> Result<Vec<u8>, str> {
+    .Ok(c.take(c.var_u64()?)?.to_vec())
+}
+pub fn BinCur.var_str(mut c: BinCur) -> Result<str, str> {
+    let b = c.var_bytes()?
+    cd_utf8(b.view_of())
+}
+pub fn BinCur.opt_u32(mut c: BinCur) -> Result<Option<u32>, str> {
+    match c.u8()? { 0u8 => .Ok(.None), 1u8 => .Ok(.Some(c.u32_le()?)), tag => .Err("invalid option tag ${tag}") }
+}
+pub fn BinCur.opt_str(mut c: BinCur) -> Result<Option<str>, str> {
+    match c.u8()? { 0u8 => .Ok(.None), 1u8 => .Ok(.Some(c.var_str()?)), tag => .Err("invalid option tag ${tag}") }
+}
+pub fn BinCur.opt_bool(mut c: BinCur) -> Result<Option<bool>, str> {
+    match c.u8()? { 0u8 => .Ok(.None), 1u8 => .Ok(.Some(c.bool()?)), tag => .Err("invalid option tag ${tag}") }
+}
+pub fn BinCur.opt_bytes32(mut c: BinCur) -> Result<Option<[u8; 32]>, str> {
+    match c.u8()? { 0u8 => .Ok(.None), 1u8 => .Ok(.Some(c.bytes32()?)), tag => .Err("invalid option tag ${tag}") }
+}
+
+pub fn BinCur.bytes32(mut c: BinCur) -> Result<[u8; 32], str> {
+    let b = c.take(32u64)?; let out: [u8; 32] = [0u8; 32]; for i in 0..32u64 { out[i] = b[i] }
+    .Ok(out)
+}
+pub fn BinCur.bytes16(mut c: BinCur) -> Result<[u8; 16], str> {
+    let b = c.take(16u64)?; let out: [u8; 16] = [0u8; 16]; for i in 0..16u64 { out[i] = b[i] }
+    .Ok(out)
+}
+pub fn BinCur.bytes64(mut c: BinCur) -> Result<[u8; 64], str> {
+    let b = c.take(64u64)?; let out: [u8; 64] = [0u8; 64]; for i in 0..64u64 { out[i] = b[i] }
+    .Ok(out)
+}
+
+// Legacy-edge JSON writer and strict Cursor validation for external JSON surfaces only.
+pub struct JsonWriter {
+    out: std.bytes.Bytes
+    stack: Vec<bool>
+    after_key: bool = false
+}
+
+pub fn JsonWriter.new() -> JsonWriter {
+    JsonWriter { out: std.bytes.Bytes.new(), stack: Vec.new<bool>(), after_key: false }
+}
+
+pub fn JsonWriter.finish(move w: JsonWriter) -> str { std.bytes.Bytes.into_str_lossy(move w.out) }
+
+pub fn JsonWriter.finish_pretty(move w: JsonWriter) -> str {
+    let compact = JsonWriter.finish(move w)
+    std.json.format_pretty(compact.clone()) catch { std.json.Bad { .. } => compact }
+}
+
+priv fn cd_jw_item(mut w: JsonWriter) {
+    let n = w.stack.len()
+    if n > 0u64 {
+        let top = n - 1u64
+        if w.stack[top] { w.out.push_byte(',') } else { w.stack[top] = true }
+    }
+}
+
+priv fn cd_jw_pre(mut w: JsonWriter) {
+    if w.after_key {
+        w.out.push_byte(':')
+        w.after_key = false
+    } else {
+        cd_jw_item(mut w)
+    }
+}
+
+pub fn JsonWriter.begin_obj(mut w: JsonWriter) { cd_jw_pre(mut w); w.out.push_byte('{'); w.stack.push(false) }
+pub fn JsonWriter.end_obj(mut w: JsonWriter) { let _ = w.stack.pop() ?? false; w.out.push_byte('}') }
+pub fn JsonWriter.begin_arr(mut w: JsonWriter) { cd_jw_pre(mut w); w.out.push_byte('['); w.stack.push(false) }
+pub fn JsonWriter.end_arr(mut w: JsonWriter) { let _ = w.stack.pop() ?? false; w.out.push_byte(']') }
+
+pub fn JsonWriter.key(mut w: JsonWriter, name: str) {
+    cd_jw_item(mut w)
+    std.json.push_str_with(mut w.out, name, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    w.after_key = true
+}
+
+pub fn JsonWriter.null(mut w: JsonWriter) { cd_jw_pre(mut w); w.out.push_str("null") }
+pub fn JsonWriter.bool(mut w: JsonWriter, v: bool) { cd_jw_pre(mut w); w.out.push_str(if v { "true" } else { "false" }) }
+pub fn JsonWriter.u64(mut w: JsonWriter, v: u64) { cd_jw_pre(mut w); w.out.push_u64(v) }
+pub fn JsonWriter.i64(mut w: JsonWriter, v: i64) { cd_jw_pre(mut w); w.out.push_i64(v) }
+
+pub fn JsonWriter.f64(mut w: JsonWriter, v: f64) {
+    cd_jw_pre(mut w)
+    if !std.f64.is_finite(v) {
+        w.out.push_str("null")
+    } else {
+        let s: str = ""
+        std.text.push_f64_shortest(mut s, v)
+        w.out.push_str(s)
+    }
+}
+
+pub fn JsonWriter.str(mut w: JsonWriter, v: str) {
+    cd_jw_pre(mut w)
+    std.json.push_str_with(mut w.out, v, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn JsonWriter.raw(mut w: JsonWriter, raw: str) { cd_jw_pre(mut w); w.out.push_str(raw) }
+pub fn JsonWriter.field_str(mut w: JsonWriter, name: str, v: str) { w.key(name); w.str(v) }
+pub fn JsonWriter.field_u64(mut w: JsonWriter, name: str, v: u64) { w.key(name); w.u64(v) }
+pub fn JsonWriter.field_i64(mut w: JsonWriter, name: str, v: i64) { w.key(name); w.i64(v) }
+pub fn JsonWriter.field_bool(mut w: JsonWriter, name: str, v: bool) { w.key(name); w.bool(v) }
+pub fn JsonWriter.field_null(mut w: JsonWriter, name: str) { w.key(name); w.null() }
+pub fn JsonWriter.field_raw(mut w: JsonWriter, name: str, raw: str) { w.key(name); w.raw(raw) }
+
+pub fn JsonWriter.field_opt_str(mut w: JsonWriter, name: str, v: Option<str>) {
+    w.key(name)
+    match v { .Some(s) => w.str(s), .None => w.null() }
+}
+pub fn JsonWriter.field_opt_u64(mut w: JsonWriter, name: str, v: Option<u64>) {
+    w.key(name)
+    match v { .Some(x) => w.u64(x), .None => w.null() }
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    let quoted = std.bytes.Bytes.into_str_lossy(move b)
+    if quoted.len() >= 2u64 { return quoted[1u64..quoted.len() - 1u64].clone() }
+    ""
+}
+
+pub fn json_pretty(s: str) -> Result<str, str> {
+    try {
+        .Ok(std.json.format_pretty(s)?)
+    } catch {
+        e => .Err("invalid JSON: ${e}"),
+    }
+}
+
+priv fn cd_json_bad(e: std.json.Bad) -> str { "invalid JSON: ${e}" }
+
+priv fn cd_jkind(c: std.json.Cursor) -> Result<std.json.Kind, str> {
+    try { .Ok(c.kind()?) } catch { e => .Err(cd_json_bad(e)) }
+}
+priv fn cd_jnext_field(mut c: std.json.Cursor) -> Result<Option<std.json.Field>, str> {
+    try { .Ok(c.next_field()?) } catch { e => .Err(cd_json_bad(e)) }
+}
+priv fn cd_jkey(f: std.json.Field) -> Result<str, str> {
+    try { .Ok(f.key_str()?) } catch { e => .Err(cd_json_bad(e)) }
+}
+priv fn cd_jnext_elem(mut c: std.json.Cursor) -> Result<Option<std.json.Cursor>, str> {
+    try { .Ok(c.next_elem()?) } catch { e => .Err(cd_json_bad(e)) }
+}
+priv fn cd_jskip(mut c: std.json.Cursor) -> Result<(), str> {
+    try { c.skip_value()?; .Ok(()) } catch { e => .Err(cd_json_bad(e)) }
+}
+
+priv fn cd_json_check_value(c: std.json.Cursor, depth: u64) -> Result<(), str> {
+    if depth > std.json.MAX_DEPTH { return .Err("invalid JSON: nesting depth exceeds ${std.json.MAX_DEPTH}") }
+    match cd_jkind(c)? {
+        .Object => {
+            let seen = Set.new<str>()
+            let cur = c
+            while true {
+                let fo = cd_jnext_field(mut cur)?
+                let .Some(f) = fo else { break }
+                let key = cd_jkey(f)?
+                if seen.contains(key.clone()) { return .Err("duplicate field `${key}`") }
+                let _ = seen.insert(key)
+                cd_json_check_value(f.value, depth + 1u64)?
+            }
+        },
+        .Array => {
+            let cur = c
+            while true {
+                let eo = cd_jnext_elem(mut cur)?
+                let .Some(ec) = eo else { break }
+                cd_json_check_value(ec, depth + 1u64)?
+            }
+        },
+        _ => {
+            let sc = c
+            cd_jskip(mut sc)?
+        },
+    }
+    .Ok(())
+}
+
+pub fn json_parse_strict_doc(src: [u8]) -> Result<std.json.Cursor, str> {
+    let start = std.json.skip_ws(src, 0u64)
+    if start >= src.len() { return .Err("invalid JSON: empty input") }
+    let at = start
+    let r: Result<(), str> = try {
+        std.json.skip_value(src, mut at)?
+        .Ok(())
+    } catch {
+        e => .Err(cd_json_bad(e)),
+    }
+    r?
+    let end = std.json.skip_ws(src, at)
+    if end < src.len() { return .Err("invalid JSON: trailing data at byte ${end}") }
+    let root = std.json.Cursor.new(src)
+    cd_json_check_value(root, 0u64)?
+    .Ok(root)
+}
+
+pub fn json_obj_check_keys(c: std.json.Cursor, allowed: [str]) -> Result<(), str> {
+    let kind = cd_jkind(c)?
+    if !(kind is .Object) { return .Err("invalid type: expected JSON object") }
+    let seen = Set.new<str>()
+    let cur = c
+    while true {
+        let fo = cd_jnext_field(mut cur)?
+        let .Some(f) = fo else { break }
+        let key = cd_jkey(f)?
+        if seen.contains(key.clone()) { return .Err("duplicate field `${key}`") }
+        let known = false
+        for i in 0..allowed.len() { if allowed[i] == key { known = true } }
+        if !known { return .Err("unknown field `${key}`") }
+        let _ = seen.insert(key)
+    }
+    .Ok(())
+}
+
+// Encoding and digest wrappers.
+pub fn hex_32(data: [u8; 32]) -> str { std.enc.hex_32(data) }
+pub fn hex_16(data: [u8; 16]) -> str { std.enc.hex_str(data) }
+pub fn hex_encode(data: [u8]) -> str { std.enc.hex_str(data) }
+
+pub fn hex_decode_vec(s: str) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(std.enc.hex_decode_vec(s)?)
+    } catch {
+        _ => .Err("invalid hex string"),
+    }
+}
+
+pub fn hex_decode_32(s: str) -> Result<[u8; 32], str> {
+    let v = hex_decode_vec(s)?
+    if v.len() != 32u64 { return .Err("hex string decodes to ${v.len()} byte(s), expected 32") }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    .Ok(out)
+}
+
+pub fn hex_decode_16(s: str) -> Result<[u8; 16], str> {
+    let v = hex_decode_vec(s)?
+    if v.len() != 16u64 { return .Err("hex string decodes to ${v.len()} byte(s), expected 16") }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = v[i] }
+    .Ok(out)
+}
+
+pub fn is_lower_hex_exact(s: str, n: u64) -> bool {
+    if s.len() != n { return false }
+    for i in 0..s.len() {
+        if !std.enc.is_lower_hex_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn b32_lower_encode(data: [u8]) -> str {
+    std.text.ascii_lower_str(std.enc.base32_str(data, std.enc.Base32.StandardNoPad))
+}
+
+pub fn b32_lower_decode(s: str) -> Result<Vec<u8>, str> {
+    let n = s.len()
+    let rem = n % 8u64
+    if rem == 1u64 || rem == 3u64 || rem == 6u64 { return .Err("invalid base32 length ${n}") }
+    for i in 0..n {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '2' && b <= '7')) {
+            return .Err("invalid base32 byte at offset ${i}")
+        }
+    }
+    let upper = std.text.ascii_upper_str(s)
+    let bytes = std.enc.base32_decode_vec(upper, std.enc.Base32.StandardNoPad) catch {
+        _ => return .Err("invalid base32 string"),
+    }
+    if b32_lower_encode(bytes.view_of()) != s { return .Err("non-canonical base32 string") }
+    .Ok(bytes)
+}
+
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] { std.crypto.sha256(data) }
+
+pub fn sha256_parts(parts: [Vec<u8>]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    for i in 0..parts.len() { h.update(parts[i].view_of()) }
+    h.finish()
+}
+
+pub fn ed25519_pubkey(seed: [u8; 32]) -> [u8; 32] { std.crypto.ed25519_public(seed) }
+pub fn ed25519_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] { std.crypto.ed25519_sign_bytes(seed, msg) }
+
+pub fn ed25519_verify(pubk: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
+    match std.crypto.ed25519_verify_bytes(pubk, msg, sig) {
+        .Valid => true,
+        _ => false,
+    }
+}
+
+pub fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool { std.crypto.ct_eq_fixed(a, b) }
+pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }
+
+pub fn fnv1a64_hex(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    std.text.fmt_hex_u64(std.hash.fnv1a(b.view_of()), 16u64)
+}
+
+priv fn cd_entropy_fallback(n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let h = std.hash.fnv1a_from(std.perf.now_ns(), b"ba_farm_entropy")
+    for i in 0..n { out.push(((h >> ((i % 8u64) * 8u64)) & 0xffu64).to_u8()) }
+    out
+}
+
+pub fn rand_bytes_16() -> [u8; 16] needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => cd_entropy_fallback(16u64),
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = raw[i] }
+    out
+}
+
+pub fn rand_bytes_32() -> [u8; 32] needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => cd_entropy_fallback(32u64),
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+pub fn now_mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000u64 }
+
+pub fn now_unix_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { return 0u64 }
+    ns.to_u64() / 1000000000u64
+}
+
+pub fn now_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { return 0u64 }
+    ns.to_u64() / 1000000u64
+}
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0u64 { return }
+    let v: i64 = if ms > std.i64.MAX.to_u64() { std.i64.MAX } else { ms.to_i64() }
+    std.sys.Clock.sleep(std.time.millis(v))
+}
+
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+    }
+    .Some(v)
+}
+
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let neg = s.byte(0u64) == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let mag: u64 = 0u64
+    for i in start..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if mag > (std.u64.MAX - d) / 10u64 { return .None }
+        mag = mag * 10u64 + d
+    }
+    if neg {
+        if mag == 0u64 { return .Some(0i64) }
+        if mag > 9223372036854775808u64 { return .None }
+        if mag == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+        return .Some(-mag.to_i64())
+    }
+    if mag > 9223372036854775807u64 { return .None }
+    .Some(mag.to_i64())
+}
+
+pub fn parse_i32_strict(s: str) -> Option<i32> {
+    let v = parse_i64_strict(s) ?? return .None
+    if v < -2147483648i64 || v > 2147483647i64 { return .None }
+    .Some(v.to_i32())
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 { if a <= b { 0u64 } else { a - b } }
+
+pub fn str_strip_bom_crlf(s: str) -> str {
+    let n = s.len()
+    let start: u64 = if n >= 3u64 && s.byte(0u64) == 239u8 && s.byte(1u64) == 187u8 && s.byte(2u64) == 191u8 { 3u64 } else { 0u64 }
+    let end = n
+    if end >= start + 2u64 && s.byte(end - 2u64) == 13u8 && s.byte(end - 1u64) == 10u8 {
+        end = end - 2u64
+    } else if end > start && (s.byte(end - 1u64) == 10u8 || s.byte(end - 1u64) == 13u8) {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}

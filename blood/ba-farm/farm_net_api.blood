@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Thread-safe farm network handle, shared queues, stream views, and wait helpers.
+
+pub const NET_STREAM_TX_WINDOW: u64 = 2097152u64; pub const NET_STREAM_RX_WINDOW: u64 = 2097152u64; pub const NET_STATS_INTERVAL_NS: u64 = 50000000u64
+pub const NET_POLL_TICK_NS: u64 = 10000000u64
+
+pub struct NetConfig {
+    pub seed: [u8; 32], pub bind_port: u16, pub policy: FarmPolicy, pub accept_inbound: bool, pub allowed_peers: Vec<[u8; 32]>, pub allow_unknown_inbound: bool
+}
+
+pub enum NetCtrlEvent {
+    PeerConnected { peer: [u8; 32], conn_gen: u64 }, PeerDisconnected { peer: [u8; 32], conn_gen: u64, reason: str }
+    ControlFrame { peer: [u8; 32], conn_gen: u64, frame: RawFrame }, RelayReady { authed: bool, url: str } }
+
+pub enum StreamRecv {
+    Data(Vec<u8>), Eof, Reset, Timeout
+}
+
+pub struct NetPeerView {
+    pub peer: [u8; 32], pub conn_gen: u64, pub connected: bool, pub info: ConnInfo, pub control_tx: std.VecDeque<Vec<u8>>,
+}
+
+pub struct NetStreamView {
+    pub stream_id: u64, pub kind: StreamKind, pub peer: [u8; 32], pub conn_gen: u64,
+    pub rx: std.VecDeque<Vec<u8>>, pub rx_bytes: u64, pub tx: std.VecDeque<Vec<u8>>, pub tx_bytes: u64, pub fin_requested: bool, pub reset: bool, pub remote_eof: bool,
+    pub eof_delivered: bool, pub fin_sent: bool, pub local_closed: bool = false,
+}
+
+pub enum NetCmd {
+    Dial { peer: [u8; 32], routes: Vec<Route> }, OpenStream { stream_id: u64, peer: [u8; 32], kind: StreamKind }, AddRoutes { peer: [u8; 32], routes: Vec<Route> }
+    Disconnect { peer: [u8; 32] }, Revoke { peer: [u8; 32] }, Unrevoke { peer: [u8; 32] }, ResetStream { stream_id: u64 } }
+
+pub linear struct NetShared {
+    pub policy: FarmPolicy, pub local_pub: [u8; 32], pub accept_inbound: bool, pub allow_unknown_inbound: bool, pub allowed_peers: Vec<[u8; 32]>, pub revoked: Vec<[u8; 32]>
+    pub bell: std.sync.Shared<std.sync.WaitFlag>, pub bell_waiters: u64, pub waker: Option<std.sys.Waker>, pub init_done: bool, pub init_failed: bool, pub init_msg: str
+    pub shutting_down: bool, pub work_gen: u64, pub bound_v4_port: u16, pub bound_v6_port: u16, pub relay_authed: bool, pub relay_url: str
+    pub relay_limits: Option<RelayLimits>, pub relay_fatal: Option<str>, pub local_routes: Vec<Route>, pub peers: Vec<NetPeerView>, pub streams: Map<u64, NetStreamView>
+    pub next_stream_id: u64, pub next_conn_gen: u64, pub ctrl_events: std.VecDeque<NetCtrlEvent>, pub accept_pull: std.VecDeque<(u64, [u8; 32])>
+    pub accept_push: std.VecDeque<(u64, [u8; 32])>, pub accept_watch: std.VecDeque<(u64, [u8; 32])>, pub cmds: std.VecDeque<NetCmd>
+    pub mdns_routes: Vec<([u8; 32], Vec<Route>)>
+}
+
+pub linear struct NetHandle { priv state: std.sync.Shared<std.sync.Mutex<NetShared>> }
+pub linear struct FarmNet { priv state: std.sync.Shared<std.sync.Mutex<NetShared>>, priv reactor: Option<std.sys.Thread<()>> }
+
+priv linear enum fna_CtrlStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done { ev: Option<NetCtrlEvent> } }
+priv linear enum fna_AcceptStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done { item: Option<(u64, [u8; 32])> } }
+priv linear enum fna_RecvStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Data { bytes: Vec<u8>, wake: bool }, Eof, Reset, Timeout }
+priv linear enum fna_SendStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Ok, Err { msg: str } }
+priv linear enum fna_BoolStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done { ok: bool } }
+
+pub fn net_drop_wait_flag(move f: std.sync.Shared<std.sync.WaitFlag>) { std.sync.Shared.release_with(move f, { move wf => std.sync.WaitFlag.close(move wf) }) }
+
+pub fn net_drop_shared(move s: NetShared) {
+    let NetShared { bell, waker, .. } = move s; net_drop_wait_flag(move bell); match move waker { .Some(w) => std.sys.Waker.release(move w), .None => () } }
+
+pub fn net_release_state(move st: std.sync.Shared<std.sync.Mutex<NetShared>>) { std.sync.Shared.release_mutex_with(move st, { move s => net_drop_shared(move s) }) }
+
+pub fn net_ring_bell(mut st: NetShared) {
+    if st.bell_waiters == 0u64 { return }; let old = std.mem.replace<std.sync.Shared<std.sync.WaitFlag>>(mut st.bell, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    st.bell_waiters = 0u64; let _ = std.sync.Shared.with(old, { wf => std.sync.WaitFlag.notify_all(wf) }); net_drop_wait_flag(move old)
+}
+
+pub fn net_notify_locked(mut st: NetShared) { if st.work_gen < std.u64.MAX { st.work_gen += 1u64 }; net_ring_bell(mut st) }
+
+pub fn net_wake_reactor(state: view std.sync.Shared<std.sync.Mutex<NetShared>>) {
+    let wk_opt: Option<std.sys.Waker> = std.sync.Shared.with_mutex(state, { g => match g.waker { .Some(w) => Option.Some(std.sys.Waker.share(w)), .None => Option.None } })
+    match move wk_opt { .Some(wk) => { std.sys.Waker.wake(wk); std.sys.Waker.release(move wk) }, .None => () } }
+
+pub fn net_wait_bell(move bell: std.sync.Shared<std.sync.WaitFlag>, wait_ns: u64) {
+    let _ = std.sync.Shared.with(bell, { wf => std.sync.WaitFlag.wait_timeout(wf, wait_ns) }); net_drop_wait_flag(move bell)
+}
+
+priv fn fna_wait_ns(deadline: u64, has_deadline: bool) -> u64 needs { std.sys.Clock } {
+    if !has_deadline { return 1000000000u64 }; let now = std.sys.Clock.now(); if now >= deadline { return 0u64 }; deadline - now
+}
+
+pub fn FarmNet.handle(net: view FarmNet) -> NetHandle { NetHandle { state: std.sync.Shared.share(net.state) } }
+pub fn FarmNet.share(net: view FarmNet) -> NetHandle { FarmNet.handle(net) }
+pub fn NetHandle.share(net: view NetHandle) -> NetHandle { NetHandle { state: std.sync.Shared.share(net.state) } }
+pub fn NetHandle.close(move net: NetHandle) { let NetHandle { state } = move net; net_release_state(move state) }
+
+pub fn NetHandle.peer_id(net: NetHandle) -> [u8; 32] { std.sync.Shared.with_mutex(net.state, { g => g.local_pub }) }
+
+pub fn NetHandle.local_port(net: NetHandle) -> u16 { std.sync.Shared.with_mutex(net.state, { g => if g.bound_v4_port != 0u16 { g.bound_v4_port } else { g.bound_v6_port } }) }
+
+pub fn NetHandle.local_addr(net: NetHandle) -> EndpointAddr {
+    std.sync.Shared.with_mutex(net.state, { g => EndpointAddr { id: Hash32 { raw: g.local_pub }, routes: g.local_routes.clone() } })
+}
+
+pub fn NetHandle.relay_authed(net: NetHandle) -> bool { std.sync.Shared.with_mutex(net.state, { g => g.relay_authed }) }
+pub fn NetHandle.relay_limits(net: NetHandle) -> Option<RelayLimits> { std.sync.Shared.with_mutex(net.state, { g => g.relay_limits.clone() }) }
+pub fn NetHandle.relay_fatal_err(net: NetHandle) -> Option<str> { std.sync.Shared.with_mutex(net.state, { g => g.relay_fatal.clone() }) }
+
+pub fn FarmNet.local_addr(net: view FarmNet) -> EndpointAddr {
+    std.sync.Shared.with_mutex(net.state, { g => EndpointAddr { id: Hash32 { raw: g.local_pub }, routes: g.local_routes.clone() } })
+}
+pub fn FarmNet.relay_authed(net: view FarmNet) -> bool { std.sync.Shared.with_mutex(net.state, { g => g.relay_authed }) }
+pub fn FarmNet.relay_limits(net: view FarmNet) -> Option<RelayLimits> { std.sync.Shared.with_mutex(net.state, { g => g.relay_limits.clone() }) }
+pub fn FarmNet.relay_fatal_err(net: view FarmNet) -> Option<str> { std.sync.Shared.with_mutex(net.state, { g => g.relay_fatal.clone() }) }
+pub fn FarmNet.local_port(net: view FarmNet) -> u16 { std.sync.Shared.with_mutex(net.state, { g => if g.bound_v4_port != 0u16 { g.bound_v4_port } else { g.bound_v6_port } }) }
+
+pub fn NetHandle.dial(net: NetHandle, addr: EndpointAddr) {
+    let self_id = NetHandle.peer_id(net); if ct_eq_32(addr.id.raw, self_id) { return }; let routes = addr.routes.clone(); let peer = addr.id.raw
+    let _ = std.sync.Shared.with_mutex(net.state, { mut g => g.cmds.push_back(NetCmd.Dial { peer, routes }); net_notify_locked(mut g); true }); net_wake_reactor(net.state)
+}
+
+pub fn NetHandle.add_peer_routes(net: NetHandle, peer: [u8; 32], routes: Vec<Route>) {
+    let _ = std.sync.Shared.with_mutex(net.state, { mut g => g.cmds.push_back(NetCmd.AddRoutes { peer, routes: routes.clone() }); net_notify_locked(mut g); true })
+    net_wake_reactor(net.state)
+}
+
+pub fn NetHandle.mdns_routes(net: NetHandle, peer: [u8; 32]) -> Vec<Route> {
+    std.sync.Shared.with_mutex(net.state, { g => for e in g.mdns_routes { if ct_eq_32(e.0, peer) { return e.1.clone() } }; Vec.new<Route>() })
+}
+
+pub fn NetHandle.is_connected(net: NetHandle, peer: [u8; 32]) -> bool {
+    std.sync.Shared.with_mutex(net.state, { g => for p in g.peers { if ct_eq_32(p.peer, peer) { return p.connected } }; false })
+}
+
+pub fn NetHandle.conn_info(net: NetHandle, peer: [u8; 32]) -> Option<ConnInfo> {
+    std.sync.Shared.with_mutex(net.state, { g => for p in g.peers { if ct_eq_32(p.peer, peer) && p.connected { return .Some(p.info.clone()) } }; .None })
+}
+
+pub fn NetHandle.all_conn_info(net: NetHandle) -> Vec<([u8; 32], ConnInfo)> {
+    std.sync.Shared.with_mutex(net.state, { g =>
+        let out = Vec.new<([u8; 32], ConnInfo)>(); for p in g.peers { if p.connected { out.push((p.peer, p.info.clone())) } }; out
+    })
+}
+
+pub fn NetHandle.recv_control(net: NetHandle, timeout_ms: u64) -> Option<NetCtrlEvent> needs { std.sys.Clock } {
+    let has_dl = timeout_ms != 0u64; let deadline = if has_dl { std.sys.Clock.now() + timeout_ms * 1000000u64 } else { 0u64 }
+    loop {
+        let step = std.sync.Shared.with_mutex(net.state, { mut g =>
+            match g.ctrl_events.pop_front() {
+                .Some(ev) => fna_CtrlStep.Done { ev: Option.Some(ev) }
+                .None => {
+                    if timeout_ms == 0u64 || g.shutting_down || (has_dl && std.sys.Clock.now() >= deadline) { fna_CtrlStep.Done { ev: Option.None } }
+                    else { g.bell_waiters += 1u64; fna_CtrlStep.Wait { bell: std.sync.Shared.share(g.bell) } } } }
+        })
+        match move step { .Done { ev } => return ev, .Wait { bell } => net_wait_bell(move bell, fna_wait_ns(deadline, has_dl)) } } }
+
+pub fn NetHandle.accept_stream(net: NetHandle, kind: StreamKind, timeout_ms: u64) -> Option<(u64, [u8; 32])> needs { std.sys.Clock } {
+    let has_dl = timeout_ms != 0u64; let deadline = if has_dl { std.sys.Clock.now() + timeout_ms * 1000000u64 } else { 0u64 }
+    loop {
+        let step = std.sync.Shared.with_mutex(net.state, { mut g =>
+            let item: Option<(u64, [u8; 32])> = match kind {
+                .BlobPull => g.accept_pull.pop_front(), .BlobPush => g.accept_push.pop_front(), .Watch => g.accept_watch.pop_front(), .Control => Option.None
+            }
+            match item {
+                .Some(v) => fna_AcceptStep.Done { item: Option.Some(v) }
+                .None => {
+                    if timeout_ms == 0u64 || kind == .Control || g.shutting_down || (has_dl && std.sys.Clock.now() >= deadline) { fna_AcceptStep.Done { item: Option.None } }
+                    else { g.bell_waiters += 1u64; fna_AcceptStep.Wait { bell: std.sync.Shared.share(g.bell) } } } }
+        })
+        match move step { .Done { item } => return item, .Wait { bell } => net_wait_bell(move bell, fna_wait_ns(deadline, has_dl)) } } }
+
+pub fn NetHandle.open_stream(net: NetHandle, peer: [u8; 32], kind: StreamKind) -> u64 {
+    let sid = std.sync.Shared.with_mutex(net.state, { mut g =>
+        let id = g.next_stream_id; g.next_stream_id += 1u64; let gen = 0u64; for p in g.peers { if ct_eq_32(p.peer, peer) { gen = p.conn_gen } }
+        let v = NetStreamView { stream_id: id, kind, peer, conn_gen: gen, rx: std.VecDeque.new<Vec<u8>>(), rx_bytes: 0u64,
+            tx: std.VecDeque.new<Vec<u8>>(), tx_bytes: 0u64, fin_requested: false, reset: false, remote_eof: false,
+            eof_delivered: false, fin_sent: false }
+        std.Map.insert(mut g.streams, id, v); g.cmds.push_back(NetCmd.OpenStream { stream_id: id, peer, kind }); net_notify_locked(mut g); id
+    })
+    net_wake_reactor(net.state); sid
+}
+
+pub fn NetHandle.stream_send(net: NetHandle, stream_id: u64, move data: Vec<u8>, fin: bool) -> Result<(), str> {
+    let n = data.len(); let holder: Option<Vec<u8>> = Option.Some(data)
+    loop {
+        let step = std.sync.Shared.with_mutex(net.state, { mut g =>
+            let old = std.Map.remove(mut g.streams, stream_id); let .Some(s) = move old else { return fna_SendStep.Err { msg: "unknown stream".clone() } }
+            if s.reset { return fna_SendStep.Err { msg: "stream reset".clone() } }; if s.fin_requested { return fna_SendStep.Err { msg: "stream fin already sent".clone() } }
+            if n > 0u64 && s.tx_bytes + n > NET_STREAM_TX_WINDOW {
+                std.Map.insert(mut g.streams, stream_id, move s); if g.shutting_down { return fna_SendStep.Err { msg: "network stopped".clone() } }
+                g.bell_waiters += 1u64; return fna_SendStep.Wait { bell: std.sync.Shared.share(g.bell) } }
+            if n > 0u64 { let .Some(d) = std.mem.take(mut holder) else { return fna_SendStep.Err { msg: "send state".clone() } }; s.tx.push_back(move d); s.tx_bytes += n }
+            if fin { s.fin_requested = true }; std.Map.insert(mut g.streams, stream_id, move s); net_notify_locked(mut g); fna_SendStep.Ok
+        })
+        match move step { .Ok => { net_wake_reactor(net.state); return .Ok(()) }, .Err { msg } => return .Err(msg), .Wait { bell } => net_wait_bell(move bell, 1000000000u64) } }
+}
+
+pub fn NetHandle.stream_try_send(net: NetHandle, stream_id: u64, move data: Vec<u8>, fin: bool) -> Result<bool, str> {
+    let n = data.len()
+    let res = std.sync.Shared.with_mutex(net.state, { mut g =>
+        let old = std.Map.remove(mut g.streams, stream_id); let .Some(s) = move old else { return Result<bool, str>.Err("unknown stream") }
+        if s.reset { std.Map.insert(mut g.streams, stream_id, move s); return Result<bool, str>.Err("stream reset") }
+        if s.fin_requested { std.Map.insert(mut g.streams, stream_id, move s); return Result<bool, str>.Err("stream fin already sent") }
+        if n > 0u64 && s.tx_bytes + n > NET_STREAM_TX_WINDOW { std.Map.insert(mut g.streams, stream_id, move s); return Result<bool, str>.Ok(false) }
+        if n > 0u64 { s.tx.push_back(move data); s.tx_bytes += n }; if fin { s.fin_requested = true }
+        std.Map.insert(mut g.streams, stream_id, move s); net_notify_locked(mut g); Result<bool, str>.Ok(true)
+    })
+    match res { .Ok(true) => { net_wake_reactor(net.state); .Ok(true) }, other => other } }
+
+pub fn NetHandle.stream_queued_bytes(net: NetHandle, stream_id: u64) -> u64 {
+    std.sync.Shared.with_mutex(net.state, { g => match std.Map.get_cloned(g.streams, stream_id) { .Some(s) => s.tx_bytes, .None => 0u64 } })
+}
+pub fn NetHandle.stream_conn_gen(net: NetHandle, stream_id: u64) -> u64 {
+    std.sync.Shared.with_mutex(net.state, { g => match std.Map.get_view(g.streams, stream_id) { .Some(s) => s.conn_gen, .None => 0u64 } })
+}
+
+pub fn NetHandle.stream_recv(net: NetHandle, stream_id: u64, timeout_ms: u64) -> StreamRecv needs { std.sys.Clock } {
+    let has_dl = timeout_ms != 0u64; let deadline = if has_dl { std.sys.Clock.now() + timeout_ms * 1000000u64 } else { 0u64 }
+    loop {
+        let step = std.sync.Shared.with_mutex(net.state, { mut g =>
+            let old = std.Map.remove(mut g.streams, stream_id); let .Some(s) = move old else { return fna_RecvStep.Reset }
+            if s.reset { return fna_RecvStep.Reset }
+            match s.rx.pop_front() {
+                .Some(b) => { let was_full = s.rx_bytes >= NET_STREAM_RX_WINDOW; let n = b.len(); s.rx_bytes = if n >= s.rx_bytes { 0u64 } else { s.rx_bytes - n };
+                    let wake = was_full && s.rx_bytes < NET_STREAM_RX_WINDOW; if wake { net_notify_locked(mut g) }; std.Map.insert(mut g.streams, stream_id, move s);
+                    fna_RecvStep.Data { bytes: b, wake } }
+                .None => {
+                    let eof = s.remote_eof
+                    if eof {
+                        if s.fin_requested && s.tx_bytes == 0u64 && s.rx.len() == 0u64 { } else {
+                            s.eof_delivered = true; std.Map.insert(mut g.streams, stream_id, move s) }
+                        fna_RecvStep.Eof
+                    } else if timeout_ms == 0u64 || g.shutting_down || (has_dl && std.sys.Clock.now() >= deadline) {
+                        std.Map.insert(mut g.streams, stream_id, move s); fna_RecvStep.Timeout
+                    } else { std.Map.insert(mut g.streams, stream_id, move s); g.bell_waiters += 1u64;
+                        fna_RecvStep.Wait { bell: std.sync.Shared.share(g.bell) } } } }
+        })
+        match move step {
+            .Data { bytes, wake } => { if wake { net_wake_reactor(net.state) }; return StreamRecv.Data(bytes) }, .Eof => return StreamRecv.Eof, .Reset => return StreamRecv.Reset,
+            .Timeout => return StreamRecv.Timeout, .Wait { bell } => net_wait_bell(move bell, fna_wait_ns(deadline, has_dl))
+        } } }
+
+pub fn NetHandle.stream_close(net: NetHandle, stream_id: u64) {
+    let _ = std.sync.Shared.with_mutex(net.state, { mut g =>
+        let old = std.Map.remove(mut g.streams, stream_id)
+        match move old { .Some(s) => { if !s.reset { s.fin_requested = true; s.local_closed = true; s.rx.clear(); s.rx_bytes = 0u64 }
+            let drop_it = s.reset || (s.fin_sent && s.tx_bytes == 0u64)
+            if !drop_it { std.Map.insert(mut g.streams, stream_id, move s) }; net_notify_locked(mut g) }, .None => () }; true
+    })
+    net_wake_reactor(net.state)
+}
+
+pub fn NetHandle.stream_reset(net: NetHandle, stream_id: u64) {
+    let _ = std.sync.Shared.with_mutex(net.state, { mut g =>
+        let old = std.Map.remove(mut g.streams, stream_id)
+        match move old {
+            .Some(_s) => { g.cmds.push_back(NetCmd.ResetStream { stream_id }); net_notify_locked(mut g) }
+            .None => ()
+        }; true
+    })
+    net_wake_reactor(net.state)
+}
+
+pub fn NetHandle.send_control(net: NetHandle, peer: [u8; 32], move frame: Vec<u8>) -> bool {
+    let ok = std.sync.Shared.with_mutex(net.state, { mut g =>
+        for r in g.revoked { if ct_eq_32(r, peer) { return false } }
+        for p in mut g.peers { if ct_eq_32(p.peer, peer) && p.connected { p.control_tx.push_back(move frame); net_notify_locked(mut g); return true } }; false
+    })
+    if ok { net_wake_reactor(net.state) }; ok
+}
+
+pub fn NetHandle.disconnect_peer(net: NetHandle, peer: [u8; 32]) {
+    let _ = std.sync.Shared.with_mutex(net.state, { mut g => g.cmds.push_back(NetCmd.Disconnect { peer }); net_notify_locked(mut g); true }); net_wake_reactor(net.state)
+}
+
+pub fn NetHandle.revoke_peer(net: NetHandle, peer: [u8; 32]) {
+    let _ = std.sync.Shared.with_mutex(net.state, { mut g =>
+        let has = false; for r in g.revoked { if ct_eq_32(r, peer) { has = true } }; if !has { g.revoked.push(peer) }
+        g.cmds.push_back(NetCmd.Revoke { peer }); net_notify_locked(mut g); true
+    })
+    net_wake_reactor(net.state)
+}
+
+pub fn NetHandle.unrevoke_peer(net: NetHandle, peer: [u8; 32]) {
+    let _ = std.sync.Shared.with_mutex(net.state, { mut g =>
+        let kept = Vec.new<[u8; 32]>(); let old = std.mem.replace<Vec<[u8; 32]>>(mut g.revoked, Vec.new<[u8; 32]>())
+        for r in move old { if !ct_eq_32(r, peer) { kept.push(r) } }; g.revoked = kept; g.cmds.push_back(NetCmd.Unrevoke { peer }); net_notify_locked(mut g); true
+    })
+    net_wake_reactor(net.state)
+}
+
+pub fn NetHandle.wait_relay_ready(net: NetHandle, stop: view std.sync.Shared<std.sync.Atomic<bool>>, timeout_ms: Option<u64>) -> bool needs { std.sys.Clock } {
+    let has_dl = timeout_ms is .Some(_); let now0 = std.sys.Clock.now()
+    let deadline = match timeout_ms { .Some(ms) => if ms == 0u64 { now0 } else { now0 + ms * 1000000u64 }, .None => 0u64 }
+    loop {
+        let stop_now = std.sync.Shared.with(stop, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) }); if stop_now { return false }
+        let step = std.sync.Shared.with_mutex(net.state, { mut g =>
+            if g.relay_authed { return fna_BoolStep.Done { ok: true } };
+                if g.shutting_down || g.init_failed || (has_dl && std.sys.Clock.now() >= deadline) { return fna_BoolStep.Done { ok: false } }
+            g.bell_waiters += 1u64; fna_BoolStep.Wait { bell: std.sync.Shared.share(g.bell) }
+        })
+        match move step { .Done { ok } => return ok, .Wait { bell } => net_wait_bell(move bell, fna_wait_ns(deadline, has_dl)) } } }
+
+
+pub fn net_stream_open_hdr(kind: StreamKind, pub_key: [u8; 32]) -> [u8; 33] {
+    let out: [u8; 33] = [0u8; 33]
+    out[0u64] = wire_encode_stream_open(kind)
+    for i in 0..32u64 { out[1u64 + i] = pub_key[i] }
+    out
+}
+
+pub fn net_parse_stream_open_hdr(bytes: [u8]) -> Option<(StreamKind, [u8; 32])> {
+    if bytes.len() < 33u64 { return .None }
+    let .Ok(kind) = wire_decode_stream_open(bytes[0u64]) else { return .None }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { pk[i] = bytes[1u64 + i] }
+    .Some((kind, pk))
+}
+
+pub fn net_pid_in(list: [[u8; 32]], pid: [u8; 32]) -> Option<[u8; 32]> needs { crypto.Crypto } {
+    for pk in list { if ct_eq_32(p2p_core.mc_ed25519_peer_id(pk), pid) { return .Some(pk) } }
+    .None
+}

@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+@derive(Copy, std.Eq) pub struct BlobRef { pub digest: [u8; 32], pub size: u64 }
+@derive(Copy, std.Eq) pub enum TaskKind { BuildExt, Bake, RenderFrame { frame: i32 } }
+@derive(Copy, std.Eq) pub enum DeviceKind { Cpu, Cuda, Optix, Hip, Metal, Oneapi }
+@derive(Copy, std.Eq) pub enum FailureKind { Retryable, Oom, Sigkill, Fatal, Yielded, PrepLost }
+@derive(Copy, std.Eq) pub enum TaskPhase { Staging, Executing, Uploading }
+@derive(Copy, std.Eq) pub struct TaskProgress { pub phase: TaskPhase, pub bytes_done: u64, pub bytes_total: u64, pub units_done: u64, pub units_total: u64 }
+pub struct TaskSpec {
+    pub kind: TaskKind, pub inputs: Vec<BlobRef>, pub deps: Vec<u64>, pub inherit_dep_outputs: bool, pub idempotent: bool,
+    pub required_device: Option<DeviceKind>, pub gpu_arch: str, pub os_abi: str, pub allow_mixed_gpu: bool,
+    pub pinned_worker: Option<[u8; 32]>, pub cloud_only: bool, pub local_only: bool, pub max_retries: Option<u64>, pub allow_peers: Vec<[u8; 32]>,
+}
+pub struct WorkerCaps { pub os_abi: str, pub gpu_arch: str, pub devices: Vec<DeviceKind>, pub is_cloud: bool, pub is_home: bool, pub cluster_id: str, pub slots: u64 }
+@derive(Copy, std.Eq) pub struct SchedConfig { pub lease_window_ms: Option<u64>, pub max_hedges_per_task: Option<u64>,
+    pub hedge_min_age_ms: u64, pub hedge_require_warm_or_staging: bool }
+@derive(Copy, std.Eq) pub enum SchedError { EmptyJob, InvalidDep { task_index: u64, dep_index: u64 }, ConflictingPlacement { task_index: u64 }, Overflow }
+@derive(Copy, std.Eq) pub enum WaitReason { NoWork, Yielded, AtCapacity, UnknownWorker, BlockedOnDeps }
+@derive(Copy, std.Eq) pub enum DropReason { Superseded, Cancelled, Expired, Revoked, Crashed, FatalFailure }
+pub enum ClaimOutcome {
+    Assigned { job_id: u64, task_id: u64, kind: TaskKind, lease_token: u64, attempt: u64, inputs: Vec<BlobRef>, peer_hints: Vec<[u8; 32]>, is_hedge: bool },
+    Wait { reason: WaitReason }, Drain, Revoked,
+}
+@derive(Copy, std.Eq) pub enum HeartbeatOutcome { Ok, Drop { reason: DropReason }, Unknown, Revoked }
+@derive(Copy, std.Eq) pub enum CompleteOutcome { Accepted, Superseded, Stale, Rejected }
+@derive(Copy, std.Eq) pub enum FailOutcome { Requeued, StillRunningHedge, TaskFailed, Superseded, Stale }
+@derive(Copy, std.Eq) pub enum CancelOutcome { CancelledPreDispatch, CancelledActive, AlreadyTerminal, NotFound }
+@derive(Copy, std.Eq) pub enum SchedEvent {
+    DropLease { peer: [u8; 32], job_id: u64, task_id: u64, lease_token: u64, reason: DropReason },
+    LeaseExpired { peer: [u8; 32], job_id: u64, task_id: u64, lease_token: u64 }, WorkerRevoked { peer: [u8; 32] },
+    JobDone { job_id: u64 }, JobFailed { job_id: u64, task_id: u64 }, JobCancelled { job_id: u64, pre_dispatch: bool },
+}
+@derive(Copy, std.Eq) pub enum SchedWorkerState { Idle, Busy, Yielded, Draining, Reconnecting, Offline, Revoked, Unknown }
+@derive(Copy, std.Eq) pub enum SchedJobState { Queued, Running, Done, Failed, Cancelled }
+@derive(std.Eq) pub struct WorkerInspect {
+    pub state: SchedWorkerState, pub active_leases: u64, pub active_kind: Option<TaskKind>, pub active_phase: Option<TaskPhase>, pub warm_blob_count: u64, pub eviction_gen: u64,
+    pub verified_count: u64, pub stale_rejections: u64, pub draining: bool, pub yielded: bool, pub is_cloud: bool, pub last_seen_ms: u64,
+}
+pub struct JobInspect {
+    pub job_id: u64, pub session_id: str, pub state: SchedJobState, pub ever_dispatched: bool, pub total_tasks: u64, pub done_tasks: u64, pub running_tasks: u64,
+    pub ready_tasks: u64, pub retries: u64, pub speculative_leases: u64, pub hedged_in_flight: u64, pub stolen_tasks: u64, pub home_done: u64,
+}
+@derive(Copy, std.Eq) pub struct DemandSignal { pub pending_cloud_slots: u64, pub active_cloud_slots: u64, pub total_ready: u64, pub total_running: u64 }
+@derive(Copy, std.Eq) priv enum sc_TaskState { Blocked, Ready, Running, Done, Failed, Cancelled }
+@derive(std.Eq) priv struct sc_Lease { peer: [u8; 32], lease_token: u64, started_ms: u64, last_hb_ms: u64, is_hedge: bool, last_progress: TaskProgress }
+@derive(Copy, std.Eq) priv struct sc_RetiredHedge { peer: [u8; 32], lease_token: u64 }
+@derive(Copy, std.Eq) priv struct sc_HintCand { peer: [u8; 32], same_cluster: bool, is_home: bool, warm: u64 }
+@derive(Copy, std.Eq) priv struct sc_Cand1 { p: u64, f: u64, warm: u64, rank: u64, tid: u64, ti: u64 }
+@derive(Copy, std.Eq) priv struct sc_Cand2 { p: u64, f: u64, stg: bool, warm: u64, age: u64, al: u64, tid: u64, ti: u64 }
+priv struct sc_WorkerRec {
+    peer: [u8; 32], caps: WorkerCaps, revoked: bool, online: bool, offline: bool, reconnecting: bool, draining: bool, yielded: bool, last_seen_ms: u64,
+    warm_blobs: Vec<[u8; 32]>, eviction_gen: u64, evicted_at_gen: bool, verified_count: u64, stale_rejections: u64,
+}
+priv struct sc_TaskRec {
+    task_id: u64, job_id: u64, alive: bool, kind: TaskKind, inputs: Vec<BlobRef>, deps: Vec<u64>, inherit_dep_outputs: bool, idempotent: bool,
+    required_device: Option<DeviceKind>, gpu_arch: str, os_abi: str, allow_mixed_gpu: bool, pinned_worker: Option<[u8; 32]>, cloud_only: bool,
+    local_only: bool, max_retries: Option<u64>, allow_peers: Vec<[u8; 32]>, restricted: bool, state: sc_TaskState, retries: u64, attempts_issued: u64,
+    outputs: Vec<BlobRef>, winning_token: Option<u64>, winning_peer: Option<[u8; 32]>, leases: Vec<sc_Lease>, retired_hedges: Vec<sc_RetiredHedge>,
+}
+priv struct sc_JobRec {
+    job_id: u64, alive: bool, session_id: str, priority: u64, fifo_seq: u64, state: SchedJobState, ever_dispatched: bool, task_ids: Vec<u64>,
+    retries: u64, speculative_leases: u64, stolen_tasks: u64, home_done: u64,
+}
+pub struct Scheduler {
+    priv cfg: SchedConfig, priv workers: Vec<sc_WorkerRec>, priv jobs: Vec<sc_JobRec>, priv tasks: Vec<sc_TaskRec>,
+    priv next_job_id: u64, priv next_task_id: u64, priv next_token: u64, priv next_fifo: u64,
+}
+// ---------------- helpers ----------------
+priv fn sc_sat_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+priv fn sc_find_worker(s: Scheduler, peer: [u8; 32]) -> Option<u64> { s.workers.find_index { w => w.peer == peer } }
+priv fn sc_find_job(s: Scheduler, job_id: u64) -> Option<u64> { s.jobs.find_index { j => j.alive && j.job_id == job_id } }
+priv fn sc_find_task(s: Scheduler, task_id: u64) -> Option<u64> { s.tasks.find_index { t => t.alive && t.task_id == task_id } }
+priv fn sc_has_blob(warm: Vec<[u8; 32]>, d: [u8; 32]) -> bool { warm.contains(d) }
+priv fn sc_deps_contain(deps: Vec<u64>, task_id: u64) -> bool { deps.contains(task_id) }
+priv fn sc_devices_has(ds: Vec<DeviceKind>, d: DeviceKind) -> bool { ds.contains(d) }
+priv fn sc_inputs_has_digest(inputs: Vec<BlobRef>, d: [u8; 32]) -> bool { inputs.find_index { b => b.digest == d } is .Some(_) }
+priv fn sc_holds_any_input(inputs: Vec<BlobRef>, warm: Vec<[u8; 32]>) -> bool { inputs.find_index { b => sc_has_blob(warm, b.digest) } is .Some(_) }
+priv fn sc_warm_bytes_for(inputs: Vec<BlobRef>, warm: Vec<[u8; 32]>) -> u64 {
+    inputs.fold(0u64, { acc, b => if sc_has_blob(warm, b.digest) { sc_sat_add(acc, b.size) } else { acc } })
+}
+priv fn sc_total_input_bytes(inputs: Vec<BlobRef>) -> u64 { inputs.fold(0u64, { acc, b => sc_sat_add(acc, b.size) }) }
+priv fn sc_active_count(s: Scheduler, peer: [u8; 32]) -> u64 {
+    s.tasks.fold(0u64, { acc, t => if t.alive { t.leases.fold(acc, { a, l => if l.peer == peer { a + 1u64 } else { a } }) } else { acc } })
+}
+priv fn sc_lease_index_of(t: sc_TaskRec, peer: [u8; 32], token: u64) -> Option<u64> { t.leases.find_index { l => l.lease_token == token && l.peer == peer } }
+priv fn sc_retired_has(t: sc_TaskRec, peer: [u8; 32], token: u64) -> bool { t.retired_hedges.find_index { r => r.lease_token == token && r.peer == peer } is .Some(_) }
+priv fn sc_worker_holds_task(t: sc_TaskRec, peer: [u8; 32]) -> bool { t.leases.find_index { l => l.peer == peer } is .Some(_) }
+priv fn sc_drop_ev(peer: [u8; 32], job_id: u64, task_id: u64, token: u64, reason: DropReason) -> SchedEvent {
+    .DropLease { peer: peer, job_id: job_id, task_id: task_id, lease_token: token, reason: reason }
+}
+priv fn sc_deps_done(s: Scheduler, ti: u64) -> bool {
+    let missing = s.tasks[ti].deps.find_index { d => match sc_find_task(s, d) { .Some(di) => s.tasks[di].state != .Done, .None => true } }
+    missing is .None
+}
+priv fn sc_kind_rank(k: TaskKind) -> u64 { match k { .BuildExt => 0u64, .Bake => 1u64, .RenderFrame { .. } => 2u64 } }
+priv fn sc_initial_progress() -> TaskProgress { TaskProgress { phase: .Staging, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 0u64 } }
+priv fn sc_worker_eligible(s: Scheduler, wi: u64, ti: u64) -> bool {
+    let allowed = (!s.tasks[ti].restricted && s.tasks[ti].allow_peers.len() == 0u64) || s.tasks[ti].allow_peers.contains(s.workers[wi].peer)
+    allowed && !(s.tasks[ti].cloud_only && !s.workers[wi].caps.is_cloud) && !(s.tasks[ti].local_only && s.workers[wi].caps.is_cloud)
+        && !(s.tasks[ti].pinned_worker is .Some(p) && p != s.workers[wi].peer) && !(s.tasks[ti].os_abi.len() > 0u64 && s.tasks[ti].os_abi != s.workers[wi].caps.os_abi)
+        && !(s.tasks[ti].required_device is .Some(d) && !sc_devices_has(s.workers[wi].caps.devices, d))
+        && !(s.tasks[ti].gpu_arch.len() > 0u64 && !s.tasks[ti].allow_mixed_gpu && s.tasks[ti].gpu_arch != s.workers[wi].caps.gpu_arch)
+}
+priv fn sc_alloc_token(mut s: Scheduler) -> u64 {
+    let t = s.next_token
+    s.next_token = t + 1u64
+    t
+}
+priv fn sc_mark_online(mut s: Scheduler, wi: u64, now_ms: u64) {
+    s.workers[wi].online = true
+    s.workers[wi].offline = false
+    s.workers[wi].reconnecting = false
+    if now_ms > s.workers[wi].last_seen_ms { s.workers[wi].last_seen_ms = now_ms }
+}
+priv fn sc_mark_gone(mut s: Scheduler, wi: u64) {
+    s.workers[wi].online = false
+    s.workers[wi].offline = true
+    s.workers[wi].reconnecting = false
+}
+priv fn sc_cmp_peer(a: [u8; 32], b: [u8; 32]) -> Ordering {
+    for i in 0..32u64 { if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } } }; .Equal
+}
+priv fn sc_hint_cmp(a: sc_HintCand, b: sc_HintCand) -> Ordering {
+    if a.same_cluster != b.same_cluster { if a.same_cluster { .Less } else { .Greater } }
+    else if a.is_home != b.is_home { if a.is_home { .Greater } else { .Less } }
+    else if a.warm != b.warm { if a.warm > b.warm { .Less } else { .Greater } } else { sc_cmp_peer(a.peer, b.peer) }
+}
+priv fn sc_peer_hints(s: Scheduler, self_peer: [u8; 32], inputs: Vec<BlobRef>) -> Vec<[u8; 32]> {
+    let self_cluster: str = ""
+    if sc_find_worker(s, self_peer) is .Some(wi) { self_cluster = s.workers[wi].caps.cluster_id.clone() }
+    let cands = Vec.new<sc_HintCand>()
+    for i in 0..s.workers.len() {
+        if s.workers[i].online && !s.workers[i].revoked && s.workers[i].peer != self_peer && sc_holds_any_input(inputs, s.workers[i].warm_blobs) {
+            let same = self_cluster.len() > 0u64 && s.workers[i].caps.cluster_id == self_cluster
+            cands.push(sc_HintCand { peer: s.workers[i].peer, same_cluster: same, is_home: s.workers[i].caps.is_home,
+                warm: sc_warm_bytes_for(inputs, s.workers[i].warm_blobs) })
+        }
+    }
+    cands.sort_by { a, b => sc_hint_cmp(a, b) }
+    let out = Vec.new<[u8; 32]>()
+    for k in 0..cands.len() { out.push(cands[k].peer) }
+    out
+}
+priv fn sc_cand_better1(a: sc_Cand1, b: sc_Cand1) -> bool {
+    (a.p > b.p) || (a.p == b.p && (a.f < b.f || (a.f == b.f && (a.warm > b.warm || (a.warm == b.warm && (a.rank < b.rank || (a.rank == b.rank && a.tid < b.tid)))))))
+}
+priv fn sc_cand_better2(a: sc_Cand2, b: sc_Cand2) -> bool {
+    if a.p != b.p { a.p > b.p } else if a.f != b.f { a.f < b.f } else if a.stg != b.stg { a.stg }
+    else if a.warm != b.warm { a.warm > b.warm } else if a.age != b.age { a.age > b.age } else if a.al != b.al { a.al < b.al } else { a.tid < b.tid }
+}
+priv fn sc_reclaim_leases(mut s: Scheduler, peer: [u8; 32], only_job: Option<u64>, reason: DropReason) -> Vec<SchedEvent> {
+    let events = Vec.new<SchedEvent>()
+    for ti in 0..s.tasks.len() {
+        let job_ok = match only_job { .Some(j) => s.tasks[ti].job_id == j, .None => true }
+        if job_ok && s.tasks[ti].alive && sc_worker_holds_task(s.tasks[ti], peer) {
+            for k in 0..s.tasks[ti].leases.len() {
+                let l = s.tasks[ti].leases[k].clone()
+                if l.peer == peer { events.push(sc_drop_ev(l.peer, s.tasks[ti].job_id, s.tasks[ti].task_id, l.lease_token, reason)) }
+            }
+            s.tasks[ti].leases.retain { l => l.peer != peer }
+            if s.tasks[ti].leases.len() == 0u64 && s.tasks[ti].state == .Running {
+                s.tasks[ti].state = .Ready
+                if sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) { s.jobs[ji].retries = sc_sat_add(s.jobs[ji].retries, 1u64) }
+            }
+        }
+    }
+    events
+}
+priv fn sc_drop_task_leases(mut s: Scheduler, ti: u64, reason: DropReason) -> Vec<SchedEvent> {
+    let events = Vec.new<SchedEvent>()
+    for k in 0..s.tasks[ti].leases.len() {
+        events.push(sc_drop_ev(s.tasks[ti].leases[k].peer, s.tasks[ti].job_id, s.tasks[ti].task_id, s.tasks[ti].leases[k].lease_token, reason))
+    }
+    s.tasks[ti].leases = Vec.new<sc_Lease>()
+    events
+}
+priv fn sc_drop_job_leases(mut s: Scheduler, job_id: u64, reason: DropReason) -> Vec<SchedEvent> {
+    let events = Vec.new<SchedEvent>()
+    for ti in 0..s.tasks.len() { if s.tasks[ti].alive && s.tasks[ti].job_id == job_id { events.append_copy(sc_drop_task_leases(mut s, ti, reason)) } }
+    events
+}
+priv fn sc_propagate_outputs(mut s: Scheduler, job_id: u64, dep_task_id: u64) {
+    let .Some(dep_i) = sc_find_task(s, dep_task_id) else { return }
+    let outs = s.tasks[dep_i].outputs.clone()
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].job_id == job_id && s.tasks[ti].state != .Done {
+            if s.tasks[ti].inherit_dep_outputs && sc_deps_contain(s.tasks[ti].deps, dep_task_id) {
+                for k in 0..outs.len() { if !sc_inputs_has_digest(s.tasks[ti].inputs, outs[k].digest) { s.tasks[ti].inputs.push(outs[k]) } }
+            }
+            if s.tasks[ti].state == .Blocked && sc_deps_done(s, ti) { s.tasks[ti].state = .Ready }
+        }
+    }
+}
+priv fn sc_job_all_done(s: Scheduler, job_id: u64) -> bool { s.tasks.find_index { t => t.alive && t.job_id == job_id && t.state != .Done } is .None }
+priv fn sc_fail_whole_job(mut s: Scheduler, job_id: u64, failed_task_id: u64, reason: DropReason) -> Vec<SchedEvent> {
+    let events = sc_drop_job_leases(mut s, job_id, reason)
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].job_id == job_id {
+            if s.tasks[ti].task_id == failed_task_id { s.tasks[ti].state = .Failed }
+            else if s.tasks[ti].state != .Done { s.tasks[ti].state = .Cancelled }
+        }
+    }
+    if sc_find_job(s, job_id) is .Some(ji) { s.jobs[ji].state = .Failed }
+    events.push(.JobFailed { job_id: job_id, task_id: failed_task_id })
+    events
+}
+priv fn sc_assign_task(mut s: Scheduler, peer: [u8; 32], ti: u64, now_ms: u64, is_hedge: bool) -> ClaimOutcome {
+    let (job_id, task_id, kind) = (s.tasks[ti].job_id, s.tasks[ti].task_id, s.tasks[ti].kind)
+    let attempt = sc_sat_add(s.tasks[ti].attempts_issued, 1u64)
+    s.tasks[ti].attempts_issued = attempt
+    let inputs = s.tasks[ti].inputs.clone()
+    let hints = sc_peer_hints(s, peer, s.tasks[ti].inputs)
+    let token = sc_alloc_token(mut s)
+    s.tasks[ti].leases.push(sc_Lease { peer: peer, lease_token: token, started_ms: now_ms, last_hb_ms: now_ms,
+        is_hedge: is_hedge, last_progress: sc_initial_progress() })
+    s.tasks[ti].state = .Running
+    if is_hedge && sc_find_job(s, job_id) is .Some(ji) { s.jobs[ji].speculative_leases += 1u64 }
+    if sc_find_job(s, job_id) is .Some(ji) && !s.jobs[ji].ever_dispatched { s.jobs[ji].ever_dispatched = true }
+    if sc_find_job(s, job_id) is .Some(ji) && s.jobs[ji].state == .Queued { s.jobs[ji].state = .Running }
+    .Assigned { job_id: job_id, task_id: task_id, kind: kind, lease_token: token, attempt: attempt, inputs: inputs, peer_hints: hints, is_hedge: is_hedge }
+}
+priv fn sc_pick_pass1(s: Scheduler, wi: u64) -> Option<u64> {
+    let best: Option<sc_Cand1> = .None
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].state == .Ready && s.tasks[ti].leases.len() == 0u64 && sc_worker_eligible(s, wi, ti) && sc_deps_done(s, ti) {
+            if sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) {
+                if s.jobs[ji].state == .Queued || s.jobs[ji].state == .Running {
+                    let c = sc_Cand1 { p: s.jobs[ji].priority, f: s.jobs[ji].fifo_seq, warm: sc_warm_bytes_for(s.tasks[ti].inputs, s.workers[wi].warm_blobs),
+                        rank: sc_kind_rank(s.tasks[ti].kind), tid: s.tasks[ti].task_id, ti: ti }
+                    if (if best is .Some(b) { sc_cand_better1(c, b) } else { true }) { best = .Some(c) }
+                }
+            }
+        }
+    }
+    match best { .Some(c) => .Some(c.ti), .None => .None }
+}
+priv fn sc_pick_pass2(s: Scheduler, wi: u64, now_ms: u64) -> Option<u64> {
+    let best: Option<sc_Cand2> = .None
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].state == .Running && s.tasks[ti].idempotent && s.tasks[ti].leases.len() > 0u64 &&
+            !sc_worker_holds_task(s.tasks[ti], s.workers[wi].peer) && sc_worker_eligible(s, wi, ti) {
+            let allowed = if s.cfg.max_hedges_per_task is .Some(m) { s.tasks[ti].leases.len() - 1u64 < m } else { true }
+            if allowed && sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) && s.jobs[ji].state == .Running {
+                let any_stg: bool = false; let alive_ok: bool = true
+                let min_warm: u64 = std.u64.MAX; let oldest: u64 = std.u64.MAX
+                for k in 0..s.tasks[ti].leases.len() {
+                    let l = s.tasks[ti].leases[k].clone()
+                    if l.last_progress.phase == .Staging { any_stg = true }
+                    if l.started_ms < oldest { oldest = l.started_ms }
+                    let h_on = if sc_find_worker(s, l.peer) is .Some(hwi) { s.workers[hwi].online && !s.workers[hwi].reconnecting } else { false }
+                    let hb_fresh = l.last_hb_ms > l.started_ms && (if s.cfg.lease_window_ms is .Some(lw) { now_ms >= l.last_hb_ms && now_ms - l.last_hb_ms <= lw / 5u64 && l.last_hb_ms - l.started_ms >= s.cfg.hedge_min_age_ms / 2u64 } else { true })
+                    if !h_on || !hb_fresh { alive_ok = false }
+                    let hw = if sc_find_worker(s, l.peer) is .Some(hwi) { sc_warm_bytes_for(s.tasks[ti].inputs, s.workers[hwi].warm_blobs) } else { 0u64 }
+                    if hw < min_warm { min_warm = hw }
+                }
+                let age = if now_ms >= oldest { now_ms - oldest } else { 0u64 }
+                let my_warm = sc_warm_bytes_for(s.tasks[ti].inputs, s.workers[wi].warm_blobs)
+                let total = sc_total_input_bytes(s.tasks[ti].inputs)
+                let warm_ok = my_warm == total || (my_warm >= min_warm && any_stg) || my_warm > min_warm || total == 0u64
+                if alive_ok && age >= s.cfg.hedge_min_age_ms && (!s.cfg.hedge_require_warm_or_staging || warm_ok) {
+                    let c = sc_Cand2 { p: s.jobs[ji].priority, f: s.jobs[ji].fifo_seq, stg: any_stg, warm: my_warm, age: age, al: s.tasks[ti].leases.len(),
+                        tid: s.tasks[ti].task_id, ti: ti }
+                    if (if best is .Some(b) { sc_cand_better2(c, b) } else { true }) { best = .Some(c) }
+                }
+            }
+        }
+    }
+    match best { .Some(c) => .Some(c.ti), .None => .None }
+}
+pub fn Scheduler.new(cfg: SchedConfig) -> Scheduler {
+    Scheduler { cfg: cfg, workers: Vec.new<sc_WorkerRec>(), jobs: Vec.new<sc_JobRec>(), tasks: Vec.new<sc_TaskRec>(),
+        next_job_id: 1u64, next_task_id: 1u64, next_token: 1u64, next_fifo: 1u64 }
+}
+pub fn Scheduler.register_worker(mut s: Scheduler, peer: [u8; 32], move caps: WorkerCaps, now_ms: u64) -> bool {
+    if sc_find_worker(s, peer) is .Some(i) {
+        if s.workers[i].revoked { return false }
+        s.workers[i].caps = caps
+        sc_mark_online(mut s, i, now_ms)
+        return true
+    }
+    s.workers.push(sc_WorkerRec {
+        peer: peer, caps: caps, revoked: false, online: true, offline: false, reconnecting: false, draining: false, yielded: false,
+        last_seen_ms: now_ms, warm_blobs: Vec.new<[u8; 32]>(), eviction_gen: 0u64, evicted_at_gen: false, verified_count: 0u64, stale_rejections: 0u64,
+    })
+    true
+}
+pub fn Scheduler.report_cache(mut s: Scheduler, peer: [u8; 32], eviction_gen: u64, move warm_blobs: Vec<[u8; 32]>) -> bool {
+    let .Some(i) = sc_find_worker(s, peer) else { return false }
+    if s.workers[i].revoked || eviction_gen < s.workers[i].eviction_gen { return false }
+    if eviction_gen == s.workers[i].eviction_gen && s.workers[i].evicted_at_gen { return false }
+    if eviction_gen > s.workers[i].eviction_gen { s.workers[i].evicted_at_gen = false }
+    s.workers[i].eviction_gen = eviction_gen
+    let ded = Vec.new<[u8; 32]>()
+    for k in 0..warm_blobs.len() { if !sc_has_blob(ded, warm_blobs[k]) { ded.push(warm_blobs[k]) } }
+    s.workers[i].warm_blobs = ded
+    true
+}
+pub fn Scheduler.note_blob_evicted(mut s: Scheduler, peer: [u8; 32], eviction_gen: u64, digest: [u8; 32]) -> bool {
+    let .Some(i) = sc_find_worker(s, peer) else { return false }
+    if s.workers[i].revoked || eviction_gen < s.workers[i].eviction_gen { return false }
+    s.workers[i].eviction_gen = eviction_gen
+    s.workers[i].evicted_at_gen = true
+    s.workers[i].warm_blobs.retain { d => d != digest }
+    true
+}
+pub fn Scheduler.set_worker_yield(mut s: Scheduler, peer: [u8; 32], local_gpu_busy: bool) {
+    if sc_find_worker(s, peer) is .Some(i) && !s.workers[i].revoked { s.workers[i].yielded = local_gpu_busy }
+}
+pub fn Scheduler.set_worker_draining(mut s: Scheduler, peer: [u8; 32], draining: bool) {
+    if sc_find_worker(s, peer) is .Some(i) && !s.workers[i].revoked { s.workers[i].draining = draining }
+}
+pub fn Scheduler.touch_worker(mut s: Scheduler, peer: [u8; 32], now_ms: u64) {
+    let .Some(i) = sc_find_worker(s, peer) else { return }
+    if !s.workers[i].revoked && sc_active_count(s, peer) == 0u64 { sc_mark_online(mut s, i, now_ms) }
+    if !s.workers[i].revoked && sc_active_count(s, peer) > 0u64 && now_ms > s.workers[i].last_seen_ms { s.workers[i].last_seen_ms = now_ms }
+}
+pub fn Scheduler.disconnect_worker(mut s: Scheduler, peer: [u8; 32], now_ms: u64) {
+    if sc_find_worker(s, peer) is .Some(i) && !s.workers[i].revoked {
+        s.workers[i].online = false
+        s.workers[i].reconnecting = true
+        s.workers[i].offline = false
+        if now_ms > s.workers[i].last_seen_ms { s.workers[i].last_seen_ms = now_ms }
+    }
+}
+pub fn Scheduler.worker_crashed(mut s: Scheduler, peer: [u8; 32], now_ms: u64) -> Vec<SchedEvent> {
+    let .Some(i) = sc_find_worker(s, peer) else { return Vec.new<SchedEvent>() }
+    if s.workers[i].revoked { return Vec.new<SchedEvent>() }
+    sc_mark_gone(mut s, i)
+    if now_ms > s.workers[i].last_seen_ms { s.workers[i].last_seen_ms = now_ms }
+    sc_reclaim_leases(mut s, peer, .None, .Crashed)
+}
+pub fn Scheduler.revoke_worker(mut s: Scheduler, peer: [u8; 32], now_ms: u64) -> Vec<SchedEvent> {
+    let events = Vec.new<SchedEvent>()
+    if sc_find_worker(s, peer) is .Some(i) {
+        if s.workers[i].revoked { return events }
+        s.workers[i].revoked = true
+        sc_mark_gone(mut s, i)
+        s.workers[i].draining = false; s.workers[i].yielded = false; s.workers[i].warm_blobs = Vec.new<[u8; 32]>()
+        if now_ms > s.workers[i].last_seen_ms { s.workers[i].last_seen_ms = now_ms }
+    } else {
+        let caps = WorkerCaps { os_abi: "", gpu_arch: "", devices: Vec.new<DeviceKind>(), is_cloud: false, is_home: false, cluster_id: "", slots: 0u64 }
+        s.workers.push(sc_WorkerRec {
+            peer: peer, caps: caps, revoked: true, online: false, offline: true, reconnecting: false, draining: false, yielded: false,
+            last_seen_ms: now_ms, warm_blobs: Vec.new<[u8; 32]>(), eviction_gen: 0u64, evicted_at_gen: false, verified_count: 0u64, stale_rejections: 0u64,
+        })
+    }
+    events.append_copy(sc_reclaim_leases(mut s, peer, .None, .Revoked))
+    events.push(.WorkerRevoked { peer: peer })
+    events
+}
+pub fn Scheduler.submit_job(mut s: Scheduler, session_id: str, priority: u64, move specs: Vec<TaskSpec>, now_ms: u64) -> Result<(u64, Vec<u64>), SchedError> {
+    let _ = now_ms
+    let n = specs.len()
+    if n == 0u64 { return .Err(.EmptyJob) }
+    for i in 0..n {
+        if specs[i].cloud_only && specs[i].local_only { return .Err(.ConflictingPlacement { task_index: i }) }
+        if (specs[i].deps.find_index { d => d >= i }) is .Some(k) { return .Err(.InvalidDep { task_index: i, dep_index: specs[i].deps[k] }) }
+    }
+    if s.next_job_id == std.u64.MAX || s.next_fifo == std.u64.MAX || s.next_task_id > std.u64.MAX - n { return .Err(.Overflow) }
+    let (job_id, fifo, base_task_id, ji) = (s.next_job_id, s.next_fifo, s.next_task_id, s.jobs.len())
+    s.jobs.push(sc_JobRec {
+        job_id: job_id, alive: true, session_id: session_id.clone(), priority: priority,
+        fifo_seq: fifo, state: .Queued, ever_dispatched: false, task_ids: Vec.new<u64>(),
+        retries: 0u64, speculative_leases: 0u64, stolen_tasks: 0u64, home_done: 0u64,
+    })
+    let task_ids = Vec.new<u64>()
+    for i in 0..n {
+        let tid = base_task_id + i
+        task_ids.push(tid)
+        let deps = Vec.new<u64>()
+        for k in 0..specs[i].deps.len() { deps.push(base_task_id + specs[i].deps[k]) }
+        let state: sc_TaskState = if deps.len() == 0u64 { .Ready } else { .Blocked }
+        s.tasks.push(sc_TaskRec {
+            task_id: tid, job_id: job_id, alive: true, kind: specs[i].kind, state: state, idempotent: specs[i].idempotent,
+            inputs: specs[i].inputs.clone(), deps: deps, inherit_dep_outputs: specs[i].inherit_dep_outputs, required_device: specs[i].required_device,
+            max_retries: specs[i].max_retries, gpu_arch: specs[i].gpu_arch.clone(), os_abi: specs[i].os_abi.clone(), allow_mixed_gpu: specs[i].allow_mixed_gpu,
+            pinned_worker: specs[i].pinned_worker, cloud_only: specs[i].cloud_only, local_only: specs[i].local_only, allow_peers: specs[i].allow_peers.clone(), restricted: specs[i].allow_peers.len() > 0u64,
+            retries: 0u64, attempts_issued: 0u64, outputs: Vec.new<BlobRef>(), winning_token: .None, winning_peer: .None,
+            leases: Vec.new<sc_Lease>(), retired_hedges: Vec.new<sc_RetiredHedge>(),
+        })
+    }
+    s.jobs[ji].task_ids = task_ids.clone()
+    s.next_job_id = job_id + 1u64
+    s.next_fifo = fifo + 1u64
+    s.next_task_id = base_task_id + n
+    .Ok((job_id, task_ids))
+}
+pub fn Scheduler.claim_task(mut s: Scheduler, peer: [u8; 32], now_ms: u64) -> ClaimOutcome {
+    let .Some(wi) = sc_find_worker(s, peer) else { return .Wait { reason: .UnknownWorker } }
+    if s.workers[wi].revoked { return .Revoked }
+    sc_mark_online(mut s, wi, now_ms)
+    if s.workers[wi].draining { return .Drain }
+    if s.workers[wi].yielded { return .Wait { reason: .Yielded } }
+    if sc_active_count(s, peer) >= s.workers[wi].caps.slots { return .Wait { reason: .AtCapacity } }
+    if s.next_token == std.u64.MAX { return .Wait { reason: .NoWork } }
+    if sc_pick_pass1(s, wi) is .Some(ti) { return sc_assign_task(mut s, peer, ti, now_ms, false) }
+    if sc_pick_pass2(s, wi, now_ms) is .Some(ti) { return sc_assign_task(mut s, peer, ti, now_ms, true) }
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].state == .Blocked && sc_find_job(s, s.tasks[ti].job_id) is .Some(ji)
+            && (s.jobs[ji].state == .Queued || s.jobs[ji].state == .Running) { return .Wait { reason: .BlockedOnDeps } }
+    }
+    .Wait { reason: .NoWork }
+}
+pub fn Scheduler.heartbeat(mut s: Scheduler, peer: [u8; 32], task_id: u64, lease_token: u64, progress: TaskProgress, now_ms: u64) -> HeartbeatOutcome {
+    let wi_opt = sc_find_worker(s, peer)
+    if wi_opt is .Some(i) && s.workers[i].revoked { return .Revoked }
+    let .Some(ti) = sc_find_task(s, task_id) else { return .Unknown }
+    if sc_lease_index_of(s.tasks[ti], peer, lease_token) is .Some(li) {
+        if now_ms > s.tasks[ti].leases[li].last_hb_ms { s.tasks[ti].leases[li].last_hb_ms = now_ms }
+        s.tasks[ti].leases[li].last_progress = progress
+        if wi_opt is .Some(i) { sc_mark_online(mut s, i, now_ms) }
+        return .Ok
+    }
+    if sc_retired_has(s.tasks[ti], peer, lease_token) { return .Drop { reason: .Superseded } }
+    if sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) && s.jobs[ji].state == .Cancelled { return .Drop { reason: .Cancelled } }
+    if s.tasks[ti].state == .Done { return .Drop { reason: .Expired } }
+    .Unknown
+}
+pub fn Scheduler.complete_task(mut s: Scheduler, peer: [u8; 32], task_id: u64, lease_token: u64, move outputs: Vec<BlobRef>, now_ms: u64) -> (CompleteOutcome, Vec<SchedEvent>) {
+    let _ = now_ms
+    let events = Vec.new<SchedEvent>()
+    let wi_opt = sc_find_worker(s, peer)
+    if wi_opt is .Some(i) && s.workers[i].revoked {
+        s.workers[i].stale_rejections += 1u64
+        return (.Stale, events)
+    }
+    let .Some(ti) = sc_find_task(s, task_id) else {
+        if wi_opt is .Some(i) { s.workers[i].stale_rejections += 1u64 }
+        return (.Stale, events)
+    }
+    if s.tasks[ti].state == .Running && sc_lease_index_of(s.tasks[ti], peer, lease_token) is .Some(li) {
+        let lease = s.tasks[ti].leases[li].clone()
+        let job_id = s.tasks[ti].job_id
+        if lease.is_hedge && sc_find_job(s, job_id) is .Some(ji) { s.jobs[ji].stolen_tasks += 1u64 }
+        for k in 0..s.tasks[ti].leases.len() {
+            let l = s.tasks[ti].leases[k].clone()
+            if !(l.lease_token == lease_token && l.peer == peer) {
+                s.tasks[ti].retired_hedges.push(sc_RetiredHedge { peer: l.peer, lease_token: l.lease_token })
+                events.push(sc_drop_ev(l.peer, job_id, task_id, l.lease_token, .Superseded))
+            }
+        }
+        s.tasks[ti].leases = Vec.new<sc_Lease>()
+        s.tasks[ti].state = .Done
+        s.tasks[ti].winning_token = .Some(lease_token)
+        s.tasks[ti].winning_peer = .Some(peer)
+        s.tasks[ti].outputs = outputs
+        if wi_opt is .Some(i) {
+            for k2 in 0..s.tasks[ti].outputs.len() {
+                if !sc_has_blob(s.workers[i].warm_blobs, s.tasks[ti].outputs[k2].digest) { s.workers[i].warm_blobs.push(s.tasks[ti].outputs[k2].digest) }
+            }
+            s.workers[i].verified_count += 1u64
+            if s.workers[i].caps.is_home && sc_find_job(s, job_id) is .Some(ji) { s.jobs[ji].home_done += 1u64 }
+        }
+        sc_propagate_outputs(mut s, job_id, task_id)
+        if sc_job_all_done(s, job_id) {
+            if sc_find_job(s, job_id) is .Some(ji) { s.jobs[ji].state = .Done }
+            events.push(.JobDone { job_id: job_id })
+        }
+        return (.Accepted, events)
+    }
+    if sc_retired_has(s.tasks[ti], peer, lease_token) { return (.Superseded, events) }
+    if wi_opt is .Some(i) { s.workers[i].stale_rejections += 1u64 }
+    (.Stale, events)
+}
+pub fn Scheduler.fail_task(mut s: Scheduler, peer: [u8; 32], task_id: u64, lease_token: u64, kind: FailureKind, now_ms: u64) -> (FailOutcome, Vec<SchedEvent>) {
+    let _ = now_ms
+    let events = Vec.new<SchedEvent>()
+    let .Some(ti) = sc_find_task(s, task_id) else { return (.Stale, events) }
+    if sc_retired_has(s.tasks[ti], peer, lease_token) { return (.Superseded, events) }
+    if sc_lease_index_of(s.tasks[ti], peer, lease_token) is .None { return (.Stale, events) }
+    s.tasks[ti].leases.retain { l => !(l.lease_token == lease_token && l.peer == peer) }
+    let job_id = s.tasks[ti].job_id
+    if kind == .Yielded || kind == .PrepLost {
+        if s.tasks[ti].leases.len() > 0u64 { return (.StillRunningHedge, events) }
+        s.tasks[ti].state = .Ready
+        return (.Requeued, events)
+    }
+    if kind == .Fatal {
+        events.append_copy(sc_fail_whole_job(mut s, job_id, task_id, .FatalFailure))
+        return (.TaskFailed, events)
+    }
+    s.tasks[ti].retries += 1u64
+    if sc_find_job(s, job_id) is .Some(ji) { s.jobs[ji].retries += 1u64 }
+    if s.tasks[ti].leases.len() > 0u64 { return (.StillRunningHedge, events) }
+    if s.tasks[ti].max_retries is .Some(m) && s.tasks[ti].retries > m {
+        events.append_copy(sc_fail_whole_job(mut s, job_id, task_id, .FatalFailure))
+        return (.TaskFailed, events)
+    }
+    s.tasks[ti].state = .Ready
+    (.Requeued, events)
+}
+pub fn Scheduler.cancel_job(mut s: Scheduler, job_id: u64, now_ms: u64) -> (CancelOutcome, Vec<SchedEvent>) {
+    let _ = now_ms
+    let events = Vec.new<SchedEvent>()
+    let .Some(ji) = sc_find_job(s, job_id) else { return (.NotFound, events) }
+    if s.jobs[ji].state == .Done || s.jobs[ji].state == .Failed || s.jobs[ji].state == .Cancelled { return (.AlreadyTerminal, events) }
+    if !s.jobs[ji].ever_dispatched {
+        s.jobs.retain { j => j.alive && j.job_id != job_id }
+        s.tasks.retain { t => t.alive && t.job_id != job_id }
+        events.push(.JobCancelled { job_id: job_id, pre_dispatch: true })
+        return (.CancelledPreDispatch, events)
+    }
+    events.append_copy(sc_drop_job_leases(mut s, job_id, .Cancelled))
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].job_id == job_id && s.tasks[ti].state != .Done { s.tasks[ti].state = .Cancelled }
+    }
+    s.jobs[ji].state = .Cancelled
+    events.push(.JobCancelled { job_id: job_id, pre_dispatch: false })
+    (.CancelledActive, events)
+}
+pub fn Scheduler.tick(mut s: Scheduler, now_ms: u64) -> Vec<SchedEvent> {
+    let events = Vec.new<SchedEvent>()
+    let .Some(w) = s.cfg.lease_window_ms else { return events }
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].leases.len() > 0u64 {
+            let kept = Vec.new<sc_Lease>()
+            for k in 0..s.tasks[ti].leases.len() {
+                let l = s.tasks[ti].leases[k].clone()
+                if now_ms >= l.last_hb_ms && now_ms - l.last_hb_ms >= w {
+                    events.push(.LeaseExpired { peer: l.peer, job_id: s.tasks[ti].job_id, task_id: s.tasks[ti].task_id, lease_token: l.lease_token })
+                    events.push(sc_drop_ev(l.peer, s.tasks[ti].job_id, s.tasks[ti].task_id, l.lease_token, .Expired))
+                    if sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) { s.jobs[ji].retries += 1u64 }
+                } else { kept.push(l) }
+            }
+            if kept.len() != s.tasks[ti].leases.len() {
+                s.tasks[ti].leases = kept
+                if s.tasks[ti].leases.len() == 0u64 && s.tasks[ti].state == .Running { s.tasks[ti].state = .Ready }
+            }
+        }
+    }
+    for wi in 0..s.workers.len() {
+        if !s.workers[wi].revoked && now_ms >= s.workers[wi].last_seen_ms && now_ms - s.workers[wi].last_seen_ms >= w
+            && sc_active_count(s, s.workers[wi].peer) == 0u64 { sc_mark_gone(mut s, wi) }
+    }
+    events
+}
+pub fn Scheduler.task_outputs(s: Scheduler, task_id: u64) -> Option<Vec<BlobRef>> {
+    let .Some(ti) = sc_find_task(s, task_id) else { return .None }
+    if s.tasks[ti].state != .Done { return .None }
+    .Some(s.tasks[ti].outputs.clone())
+}
+pub fn Scheduler.task_winner(s: Scheduler, task_id: u64) -> Option<[u8; 32]> { match sc_find_task(s, task_id) { .Some(ti) => s.tasks[ti].winning_peer, .None => .None } }
+pub fn Scheduler.worker_active_leases(s: Scheduler, peer: [u8; 32]) -> Vec<(u64, u64, u64, TaskKind, TaskProgress)> {
+    let out = Vec.new<(u64, u64, u64, TaskKind, TaskProgress)>()
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive { for k in 0..s.tasks[ti].leases.len() {
+            let l = s.tasks[ti].leases[k].clone()
+            if l.peer == peer { out.push((s.tasks[ti].job_id, s.tasks[ti].task_id, l.lease_token, s.tasks[ti].kind, l.last_progress)) }
+        } }
+    }
+    out
+}
+pub fn Scheduler.active_task_ids(s: Scheduler, job_id: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for ti in 0..s.tasks.len() { if s.tasks[ti].alive && s.tasks[ti].job_id == job_id && s.tasks[ti].leases.len() > 0u64 { out.push(s.tasks[ti].task_id) } }
+    out
+}
+priv fn sc_active_kind_phase(s: Scheduler, peer: [u8; 32]) -> (Option<TaskKind>, Option<TaskPhase>) {
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive { for k in 0..s.tasks[ti].leases.len() {
+            if s.tasks[ti].leases[k].peer == peer { return (.Some(s.tasks[ti].kind), .Some(s.tasks[ti].leases[k].last_progress.phase)) }
+        } }
+    }
+    (.None, .None)
+}
+priv fn sc_unknown_inspect() -> WorkerInspect {
+    WorkerInspect { state: .Unknown, active_leases: 0u64, active_kind: .None, active_phase: .None, warm_blob_count: 0u64, eviction_gen: 0u64,
+        verified_count: 0u64, stale_rejections: 0u64, draining: false, yielded: false, is_cloud: false, last_seen_ms: 0u64 }
+}
+pub fn Scheduler.inspect_worker(s: Scheduler, peer: [u8; 32]) -> WorkerInspect {
+    let .Some(wi) = sc_find_worker(s, peer) else { return sc_unknown_inspect() }
+    let active = sc_active_count(s, peer)
+    let (kind, phase) = sc_active_kind_phase(s, peer)
+    let base: SchedWorkerState = if s.workers[wi].yielded { .Yielded } else if s.workers[wi].draining { .Draining }
+        else if s.workers[wi].reconnecting { .Reconnecting } else if s.workers[wi].offline { .Offline } else { .Idle }
+    let state: SchedWorkerState = if s.workers[wi].revoked { .Revoked } else if active > 0u64 { .Busy } else { base }
+    WorkerInspect {
+        state: state, active_leases: active, active_kind: kind, active_phase: phase,
+        warm_blob_count: s.workers[wi].warm_blobs.len(), eviction_gen: s.workers[wi].eviction_gen,
+        verified_count: s.workers[wi].verified_count, stale_rejections: s.workers[wi].stale_rejections,
+        draining: s.workers[wi].draining, yielded: s.workers[wi].yielded, is_cloud: s.workers[wi].caps.is_cloud, last_seen_ms: s.workers[wi].last_seen_ms,
+    }
+}
+pub fn Scheduler.inspect_job(s: Scheduler, job_id: u64) -> Option<JobInspect> {
+    let .Some(ji) = sc_find_job(s, job_id) else { return .None }
+    let (done, running, ready, hedged) = (0u64, 0u64, 0u64, 0u64)
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive && s.tasks[ti].job_id == job_id {
+            if s.tasks[ti].state == .Done { done = done + 1u64 }
+            if s.tasks[ti].state == .Running { running = running + 1u64 }
+            if s.tasks[ti].state == .Ready { ready = ready + 1u64 }
+            for k in 0..s.tasks[ti].leases.len() { if s.tasks[ti].leases[k].is_hedge { hedged = hedged + 1u64 } }
+        }
+    }
+    .Some(JobInspect {
+        job_id: job_id, session_id: s.jobs[ji].session_id.clone(), state: s.jobs[ji].state,
+        ever_dispatched: s.jobs[ji].ever_dispatched, total_tasks: s.jobs[ji].task_ids.len(), done_tasks: done,
+        running_tasks: running, ready_tasks: ready, retries: s.jobs[ji].retries, speculative_leases: s.jobs[ji].speculative_leases,
+        hedged_in_flight: hedged, stolen_tasks: s.jobs[ji].stolen_tasks, home_done: s.jobs[ji].home_done })
+}
+pub fn Scheduler.visible_jobs(s: Scheduler) -> Vec<JobInspect> {
+    let out = Vec.new<JobInspect>()
+    for i in 0..s.jobs.len() { if s.jobs[i].alive && s.jobs[i].ever_dispatched && Scheduler.inspect_job(s, s.jobs[i].job_id) is .Some(ji) { out.push(ji) } }
+    out
+}
+pub fn Scheduler.pinned_queue_position(s: Scheduler, job_id: u64) -> Option<u64> {
+    let .Some(ji) = sc_find_job(s, job_id) else { return .None }
+    if s.jobs[ji].ever_dispatched || s.jobs[ji].state != .Queued || s.jobs[ji].task_ids.len() == 0u64 { return .None }
+    let .Some(ti) = sc_find_task(s, s.jobs[ji].task_ids[0]) else { return .None }
+    let .Some(p) = s.tasks[ti].pinned_worker else { return .None }
+    let count: u64 = 0u64
+    for j in 0..s.jobs.len() {
+        if j != ji && s.jobs[j].alive && !s.jobs[j].ever_dispatched && s.jobs[j].state == .Queued && s.jobs[j].task_ids.len() > 0u64 {
+            if sc_find_task(s, s.jobs[j].task_ids[0]) is .Some(fti) && s.tasks[fti].pinned_worker is .Some(p2) && p2 == p {
+                if s.jobs[j].priority > s.jobs[ji].priority || (s.jobs[j].priority == s.jobs[ji].priority && s.jobs[j].fifo_seq < s.jobs[ji].fifo_seq) { count = count + 1u64 }
+            }
+        }
+    }
+    .Some(count)
+}
+pub fn Scheduler.prune_finished_job(mut s: Scheduler, job_id: u64) -> bool {
+    let .Some(ji) = sc_find_job(s, job_id) else { return false }
+    if s.jobs[ji].state != .Done && s.jobs[ji].state != .Failed && s.jobs[ji].state != .Cancelled { return false }
+    s.jobs.retain { j => j.alive && j.job_id != job_id }
+    s.tasks.retain { t => t.alive && t.job_id != job_id }
+    true
+}
+pub fn Scheduler.retained_retired_count(s: Scheduler) -> u64 {
+    s.tasks.fold(0u64, { acc, t => if t.alive { acc + t.retired_hedges.len() } else { acc } })
+}
+pub fn Scheduler.demand(s: Scheduler) -> DemandSignal {
+    let (pending, active_cloud, total_ready, total_running) = (0u64, 0u64, 0u64, 0u64)
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive {
+            if s.tasks[ti].state == .Ready { total_ready = total_ready + 1u64 }
+            if s.tasks[ti].state == .Ready && !s.tasks[ti].local_only { pending = pending + 1u64 }
+            if s.tasks[ti].state == .Running { total_running = total_running + 1u64 }
+            for k in 0..s.tasks[ti].leases.len() {
+                if sc_find_worker(s, s.tasks[ti].leases[k].peer) is .Some(wi) && s.workers[wi].caps.is_cloud { active_cloud = active_cloud + 1u64 }
+            }
+        }
+    }
+    DemandSignal { pending_cloud_slots: pending, active_cloud_slots: active_cloud, total_ready: total_ready, total_running: total_running }
+}
+pub fn Scheduler.check_invariants(s: Scheduler) -> Result<(), str> {
+    let tokens = Vec.new<u64>()
+    for ti in 0..s.tasks.len() {
+        if s.tasks[ti].alive {
+            let (st, lc) = (s.tasks[ti].state, s.tasks[ti].leases.len())
+            if (st == .Done || st == .Cancelled || st == .Failed) && lc != 0u64 { return .Err("terminal task holds lease") }
+            if st == .Running && lc == 0u64 { return .Err("running task has no lease") }
+            if st == .Ready && lc != 0u64 { return .Err("ready task holds lease") }
+            if !s.tasks[ti].idempotent && lc > 1u64 { return .Err("non-idempotent task has multiple leases") }
+            for a in 0..lc {
+                let la = s.tasks[ti].leases[a].clone()
+                if la.lease_token >= s.next_token { return .Err("lease token not below next_token") }
+                if tokens.contains(la.lease_token) { return .Err("duplicate active lease token") }
+                tokens.push(la.lease_token)
+                let .Some(wi) = sc_find_worker(s, la.peer) else { return .Err("unknown worker holds lease") }
+                if s.workers[wi].revoked { return .Err("revoked worker holds lease") }
+                for b in (a + 1u64)..lc { if s.tasks[ti].leases[b].peer == la.peer { return .Err("worker holds two leases on one task") } }
+            }
+        }
+    }
+    for wi in 0..s.workers.len() {
+        if sc_active_count(s, s.workers[wi].peer) > 0u64 && Scheduler.inspect_worker(s, s.workers[wi].peer).state != .Busy { return .Err("worker with active leases is not busy") }
+    }
+    let visible = Scheduler.visible_jobs(s)
+    for vi in 0..visible.len() { if !visible[vi].ever_dispatched { return .Err("visible job never dispatched") } }
+    for ji in 0..s.jobs.len() {
+        if s.jobs[ji].alive && (s.jobs[ji].state == .Done || s.jobs[ji].state == .Failed || s.jobs[ji].state == .Cancelled) {
+            for t in 0..s.tasks.len() { if s.tasks[t].alive && s.tasks[t].job_id == s.jobs[ji].job_id && s.tasks[t].leases.len() > 0u64 { return .Err("terminal job holds lease") } }
+        } }
+    .Ok(()) }
+pub fn Scheduler.allow_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
+    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id && !s.tasks[i].allow_peers.contains(peer) { s.tasks[i].allow_peers.push(peer) } } }
+pub fn Scheduler.deny_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
+    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id { s.tasks[i].restricted = true; s.tasks[i].allow_peers.retain { p => p != peer } } } }
+pub fn Scheduler.reclaim_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) -> Vec<SchedEvent> { sc_reclaim_leases(mut s, peer, .Some(job_id), .Revoked) }
+pub fn Scheduler.unrevoke_worker(mut s: Scheduler, peer: [u8; 32]) { if sc_find_worker(s, peer) is .Some(i) { s.workers[i].revoked = false } }

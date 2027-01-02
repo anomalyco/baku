@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+priv struct wk_CfArg { priv listen_fd: i32, priv cap: [u8; 32], priv sock_path: str, priv cap_path: str,
+    priv rpc: std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>> }
+
+priv fn wk_read_exact_fd(fd: i32, n: u64) -> Result<Vec<u8>, FarmError> needs { FarmOs } {
+    let out = Vec.filled(n, 0u8); let off = 0u64
+    while off < n {
+        let got: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut out[off..n], -1i32, mut got)
+        if rc != 0i32 { return .Err(farm_err(.Io, "cloud forward socket read failed: ${fos_reason(rc)}")) }
+        if got == 0u64 { return .Err(farm_err(.Closed, "cloud forward socket closed early")) }
+        off = off + got
+    }
+    .Ok(out)
+}
+priv fn wk_cf_read_req(fd: i32, expected_cap: [u8; 32]) -> Result<(u8, u32, Vec<u8>), FarmError> needs { FarmOs } {
+    if !uds_check_peer_same_user(fd) { return .Err(farm_err(.Auth, "wrong peer on cloud forward socket")) }
+    let cap = wk_read_exact_fd(fd, 32u64)?
+    if !cap_verify(expected_cap, cap.view_of()) { return .Err(farm_err(.Auth, "invalid cloud forward capability")) }
+    let (tag, rid, raw) = admin_frame_read(fd, -1i32)?
+    if tag != 1u8 { return .Err(farm_err(.Protocol, "unexpected cloud forward request tag")) }
+    if raw.len() < 1u64 { return .Err(farm_err(.Protocol, "empty cloud forward request")) }
+    let body = if raw.len() > 1u64 { raw[1u64..raw.len()].to_vec() } else { Vec.new<u8>() }
+    .Ok((raw[0u8], rid, body))
+}
+priv fn wk_cf_handle(fd: i32, cap: [u8; 32], rpc: view std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) needs { FarmOs, std.sys.Clock } {
+    let req = match wk_cf_read_req(fd, cap) { .Ok(v) => v, .Err(_) => return }
+    let op = if req.0 == ADMIN_OP_CLOUD_PROVIDERS { 1u8 } else { req.0 }
+    let sub_id = std.sync.Shared.with_mutex(rpc, { mut r => r.submit(op, req.2.view_of()) })
+    let reply: Option<Vec<u8>> = .None
+    while !wk_flag(stop) {
+        let got = std.sync.Shared.with_mutex(rpc, { mut r => r.poll_reply(sub_id) })
+        match got { .Some(b) => { reply = .Some(b); break }, .None => {
+            if FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) != 0i32 { let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(sub_id); true } }); return }
+            sleep_ms(20u64) } }
+    }
+    match reply {
+        .Some(b) => { let _ = admin_server_write_ok(fd, req.1, b.view_of()) },
+        .None => { let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(sub_id); true } }); let _ = admin_server_write_err(fd, req.1, farm_err(.Closed, "cloud forward stopped")) },
+    }
+}
+priv fn wk_admin_cloud_providers(fd: i32, rpc: view std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>,
+    snap: view std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<Vec<u8>, FarmError> needs { FarmOs, std.sys.Clock } {
+    if std.sync.Shared.with_mutex(snap, { sn => sn.state == "reconnecting" }) {
+        return .Err(dm_reject("disconnected from Home"))
+    }
+    let rid = std.sync.Shared.with_mutex(rpc, { mut r => r.submit(1u8, Vec.new<u8>().view_of()) })
+    while !dm_stop_get(stop) {
+        let got = std.sync.Shared.with_mutex(rpc, { mut r => r.poll_reply(rid) })
+        if got is .Some(b) {
+            let parts = decode_bsl(b.view_of())
+            if parts.len() >= 2u64 && parts[0u64] == "error" { return .Err(dm_reject(parts[1u64].clone())) }
+            return .Ok(b)
+        }
+        if FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) != 0i32 {
+            let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(rid); true } })
+            return .Err(dm_reject("client disconnected"))
+        }
+        if std.sync.Shared.with_mutex(snap, { sn => sn.state == "reconnecting" }) {
+            let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(rid); true } })
+            return .Err(dm_reject("disconnected from Home"))
+        }
+        sleep_ms(20u64)
+    }
+    let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(rid); true } })
+    .Err(dm_reject("cloud forward stopped"))
+}
+priv fn wk_cf_entry(move a: wk_CfArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let wk_CfArg { listen_fd: lfd, cap, sock_path, cap_path, rpc, stop } = move a
+    while !wk_flag(stop) {
+        let cfd = FarmOs.unix_accept(lfd, 100i32)
+        if cfd < 0i32 { continue }
+        wk_cf_handle(cfd, cap, rpc, stop); let _ = FarmOs.fd_close(cfd)
+    }
+    let _ = FarmOs.fd_close(lfd); uds_unlink_quiet(sock_path, cap_path)
+    std.sync.Shared.release_mutex(move rpc); std.sync.Shared.release_atomic(move stop)
+}
+pub fn worker_spawn_cloud_forward(sock_path: str, cap_path: str,
+    rpc: std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    -> Result<std.sys.Thread<()>, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Random } {
+    let pair = uds_listen_private(sock_path.clone(), cap_path.clone())?
+    let arg = wk_CfArg { listen_fd: pair.0, cap: pair.1, sock_path: sock_path.clone(), cap_path: cap_path.clone(),
+        rpc: std.sync.Shared.share(rpc), stop: std.sync.Shared.share(stop) }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: Option.Some("farm-cloud-forward".clone()),
+        stack_bytes: Option.None }, wk_cf_entry) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: a, error } = move e; let _ = error
+            let wk_CfArg { listen_fd: lfd, cap: _cap, sock_path: sp, cap_path: cp, rpc: r, stop: st } = move a
+            let _ = FarmOs.fd_close(lfd); uds_unlink_quiet(sp, cp)
+            std.sync.Shared.release_mutex(move r); std.sync.Shared.release_atomic(move st)
+            .Err(farm_err(.Unavailable, "failed to spawn cloud forward server"))
+        },
+    }
+}
+priv fn wk_outbox_meta(e: OutboxEntry) -> CompleteMeta {
+    CompleteMeta { sha256: e.sha256, output_len: e.len, render_ms: 0u64, stage_ms: 0u64,
+        home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64,
+        p2p_fallbacks: 0u64, device_used: .Cpu, width: 0u32, height: 0u32, format: "".clone(),
+        warnings: Vec.new<str>(), remote_result: Vec.new<u8>(), out_manifest: .None, out_scene_bytes: 0u64,
+        run_id: e.run_id, home_gen: 0u64 }
+}
+priv fn wk_outbox_sent(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>, task_id: u64, lease_token: u64) -> bool {
+    std.sync.Shared.with_mutex(slot, { s => {
+        let found = false
+        for i in 0..s.sent_outbox.len() { let p = s.sent_outbox[i]; if p.0 == task_id && p.1 == lease_token { found = true } }
+        found } })
+}
+priv fn wk_outbox_entry_meta(outbox: Outbox, e: OutboxEntry) -> CompleteMeta needs { std.sys.Fs } {
+    match Outbox.meta_bytes(outbox, e.clone()) {
+        .Some(raw) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m, .Err(_) => wk_outbox_meta(e.clone()) },
+        .None => wk_outbox_meta(e.clone()),
+    }
+}
+priv fn wk_sync_outbox_gen(outbox: Outbox, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>) needs { std.sys.Fs } {
+    let cur_gen = std.sync.Shared.with_mutex(slot, { s => s.home_boot_gen })
+    let entries = Outbox.list(outbox); let old_n = 0u64
+    if cur_gen != 0u64 {
+        for i in 0..entries.len() {
+            let m = wk_outbox_entry_meta(outbox, entries[i].clone())
+            if m.home_gen != cur_gen { old_n = old_n + 1u64 }
+        }
+    }
+    let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+        s.outbox_frames = entries.len(); s.outbox_ready = true
+        if s.home_boot_gen == cur_gen { s.old_ob_count = old_n; s.old_ob_checked_gen = cur_gen }
+        true } })
+}
+priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let entries = Outbox.list(outbox)
+    for i in 0..entries.len() {
+        if wk_flag(stop) { break }
+        let (cur_gen, cur_seq, cur_max) = std.sync.Shared.with_mutex(slot, { s => (s.home_boot_gen, s.conn_seq, s.home_cas_max) })
+        if cur_seq == 0u64 { break }
+        let e = entries[i].clone()
+        if wk_outbox_sent(slot, e.task_id, e.lease_token) { continue }
+        let meta = match Outbox.try_meta_bytes(outbox, e.clone()) {
+            .Ok(.Some(raw)) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m, .Err(_) => wk_outbox_meta(e.clone()) },
+            .Ok(.None) => wk_outbox_meta(e.clone()),
+            .Err(_) => continue,
+        }
+        let over_home = match cur_max { .Some(mb) => e.len > mb, .None => false }
+        if (cur_gen != 0u64 && meta.home_gen != cur_gen) || over_home {
+            // Prior Home boot generation or frame larger than Home CAS budget: skip uploading pixels
+            // so Home replies with CompleteAck (stale or failed) and the outbox entry drains.
+            let ok_c = std.sync.Shared.with_mutex(slot, { mut s => {
+                if s.home_boot_gen != cur_gen || s.conn_seq != cur_seq { s.flush_req = true; return false }
+                let dup = false; for q in s.sent_outbox.view_of() { if q.0 == e.task_id && q.1 == e.lease_token { dup = true } }
+                if !dup {
+                    s.posts.push_back(wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: Vec.new<WireBlob>(), meta: meta, from_outbox: true })
+                    s.sent_outbox.push((e.task_id, e.lease_token)) }; true } })
+            if !ok_c { break }; continue
+        }
+        let path = Outbox.data_path(outbox, e.clone())
+        let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+        let .Some(data) = data_opt else { continue }
+        match swarm_push_bytes(net, home_id, data.view_of(), stop) {
+            .Ok(digest) => {
+                let outputs = Vec.new<WireBlob>(); outputs.push(WireBlob { digest: digest, size: e.len })
+                let ok_c = std.sync.Shared.with_mutex(slot, { mut s => {
+                    if s.home_boot_gen != cur_gen || s.conn_seq != cur_seq { s.flush_req = true; return false }
+                    let dup = false; for q in s.sent_outbox.view_of() { if q.0 == e.task_id && q.1 == e.lease_token { dup = true } }
+                    if !dup {
+                        s.posts.push_back(wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: outputs, meta: meta, from_outbox: true })
+                        s.sent_outbox.push((e.task_id, e.lease_token)) }; true } })
+                if !ok_c { break }
+            },
+            .Err(_) => { break },
+        }
+    }
+}
+
+pub struct BrokerUploadSet { pub peer: [u8; 32], pub sgen: u64, pub lease_token: u64, pub counts: std.Map<str, u64> }
+
+priv fn hm_cloud_peer_expired(st: BrokerState, peer: [u8; 32], now_s: u64) -> bool {
+    let .Some(pi) = bk_peer_index(st, peer) else { return false }
+    if !st.peers[pi].role_cloud { return false }
+    match st.peers[pi].invite_id { .Some(iid) => !bka_grant_bound_live(st, iid, now_s), .None => true }
+}
+priv fn hm_cloud_peer_expired_now(mut st: BrokerState, peer: [u8; 32]) -> bool needs { std.sys.Clock } {
+    let now_s = now_unix_s()
+    if now_s > st.last_unix_s { st.last_unix_s = now_s }
+    hm_cloud_peer_expired(st, peer, st.last_unix_s)
+}
+priv fn wk_outbox_remove_or_requeue(mut outbox: Outbox, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>,
+    task_id: u64, lease_token: u64, run_id: Id16, home_gen: u64) needs { std.sys.Fs } {
+    match Outbox.remove_by_ack_run(mut outbox, task_id, lease_token, run_id, home_gen) {
+        .Ok(n) => if n > 0u64 {
+            let cnt = outbox.count()
+            let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                s.outbox_frames = cnt; s.sent_outbox.retain { q => !(q.0 == task_id && q.1 == lease_token) }; true } })
+        },
+        .Err(_) => {
+            let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                let dup = false
+                for a in s.acked.view_of() { if a.0 == task_id && a.1 == lease_token && id16_eq(a.2, run_id) && a.3 == home_gen { dup = true } }
+                if !dup { s.acked.push((task_id, lease_token, run_id, home_gen)) }; true } })
+        },
+    }
+}
+priv fn wk_bump_conn(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>) {
+    let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.conn_seq = sat_add_u64(s.conn_seq, 1u64); true } })
+}
+
+// O(1) lease-bound, refcounted per-(peer, conn_gen, lease_token, digest) upload CAS pins.
+// Always called under broker mutex (lock order: broker -> cas).
+priv fn hm_peer_render_lease(st: BrokerState, peer: [u8; 32]) -> u64 {
+    let ls = st.sched.worker_active_leases(peer)
+    for i in 0..ls.len() { if ls[i].3 is .RenderFrame { .. } { return ls[i].2 } }
+    0u64
+}
+priv fn hm_peer_has_lease(st: BrokerState, peer: [u8; 32], lease_token: u64) -> bool {
+    if lease_token == 0u64 { return false }
+    let ls = st.sched.worker_active_leases(peer)
+    for i in 0..ls.len() { if ls[i].2 == lease_token { return true } }
+    false
+}
+priv fn hm_peer_has_task_lease(st: BrokerState, peer: [u8; 32], task_id: u64, lease_token: u64) -> bool {
+    if lease_token == 0u64 { return false }
+    let ls = st.sched.worker_active_leases(peer)
+    for i in 0..ls.len() { if ls[i].1 == task_id && ls[i].2 == lease_token { return true } }
+    false
+}
+priv fn hm_upload_pin_add(mut st: BrokerState, peer: [u8; 32], sgen: u64, lease_token: u64, digest: [u8; 32]) {
+    let pk = hex_32(peer); let dk = hex_32(digest)
+    let us = match std.Map.remove(mut st.upload_pins, pk.clone()) {
+        .Some(v) => v,
+        .None => BrokerUploadSet { peer, sgen, lease_token, counts: std.Map.new<str, u64>() },
+    }
+    let cur = match std.Map.lookup_str(us.counts, dk.clone()) { .Some(n) => n, .None => 0u64 }
+    std.Map.insert(mut us.counts, dk, sat_add_u64(cur, 1u64))
+    std.Map.insert(mut st.upload_pins, pk, move us)
+}
+// Decrements one ref for (peer, sgen, lease_token, digest) in O(1). Returns (removed, now_zero).
+priv fn hm_upload_pin_take(mut st: BrokerState, peer: [u8; 32], sgen: u64, lease_token: u64, digest: [u8; 32]) -> (bool, bool) {
+    let pk = hex_32(peer)
+    let .Some(us) = std.Map.remove(mut st.upload_pins, pk.clone()) else { return (false, false) }
+    if us.sgen != sgen || us.lease_token != lease_token {
+        std.Map.insert(mut st.upload_pins, pk, move us); return (false, false)
+    }
+    let dk = hex_32(digest)
+    let cur = match std.Map.lookup_str(us.counts, dk.clone()) { .Some(n) => n, .None => 0u64 }
+    if cur == 0u64 { std.Map.insert(mut st.upload_pins, pk, move us); return (false, false) }
+    let zero = cur == 1u64
+    if zero { let _ = std.Map.remove(mut us.counts, dk) } else { std.Map.insert(mut us.counts, dk, cur - 1u64) }
+    if us.counts.len() > 0u64 { std.Map.insert(mut st.upload_pins, pk, move us) }
+    (true, zero)
+}
+priv fn hm_upload_pin_clear(mut st: BrokerState, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32]) {
+    let _ = std.Map.remove(mut st.upload_pins, hex_32(peer))
+    let owner = hm_upload_owner(peer)
+    let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner(owner) })
+}
+priv fn hm_upload_pin_prune_peer(mut st: BrokerState, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32]) {
+    let pk = hex_32(peer)
+    let lt_opt: Option<u64> = match std.Map.get_view(st.upload_pins, pk) { .Some(us) => .Some(us.lease_token), .None => .None }
+    let .Some(lt) = lt_opt else { return }
+    if !hm_peer_has_lease(st, peer, lt) { hm_upload_pin_clear(mut st, cas, peer) }
+}
+priv fn hm_upload_pin_prune_all(mut st: BrokerState, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>) {
+    if st.upload_pins.len() == 0u64 { return }
+    let ks = std.Map.keys(st.upload_pins)
+    for pk in ks {
+        let info: Option<([u8; 32], u64)> = match std.Map.get_view(st.upload_pins, pk) {
+            .Some(us) => .Some((us.peer, us.lease_token)), .None => .None }
+        if info is .Some(p) && !hm_peer_has_lease(st, p.0, p.1) { hm_upload_pin_clear(mut st, cas, p.0) }
+    }
+}
+priv fn hm_upload_commit(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], sgen: u64,
+    digest: [u8; 32], raw: [u8], owner: str) -> Result<u64, CasError> needs { std.sys.Fs } {
+    if !ct_eq_32(std.hash.blake3(raw), digest) { return .Err(CasError.Corrupt { digest }) }
+    std.sync.Shared.with_mutex(broker, { mut st =>
+        if !broker_peer_push_ok(st, peer, sgen) { return Result<u64, CasError>.Err(CasError.Denied) }
+        let lt = hm_peer_render_lease(st, peer)
+        // No active RenderFrame lease: hm_complete_core never reads CAS for stale/cancelled leases.
+        // Acknowledge the verified upload without writing/pinning so outbox replay can drain cleanly.
+        if lt == 0u64 { return Result<u64, CasError>.Ok(0u64) }
+        let stale_set = match std.Map.get_view(st.upload_pins, hex_32(peer)) {
+            .Some(us) => us.sgen != sgen || us.lease_token != lt, .None => false }
+        if stale_set { hm_upload_pin_clear(mut st, cas, peer) }
+        let r = std.sync.Shared.with_mutex(cas, { mut c =>
+            match c.put_chunk_verified(digest, raw, Option.Some(owner.clone())) {
+                .Ok(_) => Result<u64, CasError>.Ok(lt), .Err(e) => Result<u64, CasError>.Err(e) } })
+        if r is .Ok(_) { hm_upload_pin_add(mut st, peer, sgen, lt, digest) }
+        r })
+}
+priv fn hm_upload_pin_transfer_one(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], sgen: u64,
+    task_id: u64, lease_token: u64, run_id: Id16, home_gen: u64, digest: [u8; 32], comp_owner: str) {
+    let owner = hm_upload_owner(peer)
+    let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+        if st.revoked_peers.contains(peer) || home_gen == 0u64 || home_gen != st.boot_gen { return false }
+        if !broker_task_matches_run(st, task_id, run_id) || !hm_peer_has_task_lease(st, peer, task_id, lease_token) { return false }
+        let tk = hm_upload_pin_take(mut st, peer, sgen, lease_token, digest)
+        if tk.0 {
+            let _ = std.sync.Shared.with_mutex(cas, { mut c =>
+                let _ = c.pin_chunk(digest, comp_owner.clone())
+                if tk.1 { let _ = c.unpin_chunk(digest, owner) }
+                true })
+        }
+        true })
+}

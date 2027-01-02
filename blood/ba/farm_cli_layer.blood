@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MIT
+namespace ba_cli
+
+// Live ba_farm.FarmCli layer: bridges farm CLI commands back to canonical
+// ba_cli parameter coercion and session RPC helpers without duplicating them.
+// ba_farm.FarmCli is shareable, so the layer forwards through a shared box and
+// a needs-free @c_fn hook that provides the host stack, like FarmHostLive.
+
+pub shareable extern service FarmCliSyms {
+    @c_symbol("ba_cli_farm_cli_hook")
+    fn hook_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> i32>;
+}
+
+priv const fcli_OP_COERCE: u32 = 1u32
+priv const fcli_OP_RESOLVE: u32 = 2u32
+priv const fcli_OP_SESSION: u32 = 3u32
+
+priv struct fcli_CallBox {
+    pub payload: Vec<u8>
+    pub ok: bool
+    pub code: i32
+    pub a: str
+    pub b: str
+}
+
+priv fn fcli_bool(v: str) -> bool { v == "1" || v == "true" }
+priv fn fcli_mode_str(mode: u8) -> str { if mode == 2u8 { "2".clone() } else if mode == 1u8 { "1".clone() } else { "0".clone() } }
+priv fn fcli_mode_u8(s: str) -> u8 { if s == "2" { 2u8 } else if s == "1" { 1u8 } else { 0u8 } }
+priv fn fcli_bytes_str(data: [u8]) -> str { std.text.from_utf8_lossy(data) }
+
+priv fn fcli_item_str(items: Vec<Vec<u8>>, i: u64) -> str {
+    if i < items.len() { return fcli_bytes_str(items[i].view_of()) }
+    "".clone()
+}
+
+priv fn fcli_push_item(mut items: Vec<Vec<u8>>, data: [u8]) { items.push(data.to_vec()) }
+priv fn fcli_push_str_item(mut items: Vec<Vec<u8>>, s: str) { items.push(std.bytes.of_str(s)) }
+
+priv fn fcli_call_hook(op: u32, payload: Vec<u8>) -> fcli_CallBox needs { ba_host.HostOs, FarmCliSyms } {
+    let req = fcli_CallBox { payload: payload.clone(), ok: false, code: 0i32, a: "".clone(), b: "".clone() }
+    let box_id = match std.hot.try_box_new_shared<fcli_CallBox>(move req) {
+        .Ok(id) => id
+        .Err(_) => return fcli_CallBox { payload: Vec.new<u8>(), ok: false, code: 1i32, a: "failed to allocate farm cli request".clone(), b: "".clone() }
+    }
+    let addr = std.ffi.CFn.raw(FarmCliSyms.hook_sym())
+    let _ = ba_host.call_hook(addr, box_id, op, [])
+    match std.hot.try_box_into_inner<fcli_CallBox>(box_id) {
+        .Some(b) => b
+        .None => fcli_CallBox { payload: Vec.new<u8>(), ok: false, code: 1i32, a: "failed to read farm cli reply".clone(), b: "".clone() }
+    }
+}
+
+priv fn fcli_globals_from_bsl(globals_bsl: [u8]) -> Globals {
+    let items = ba_host.decode_bsl(globals_bsl)
+    let g = default_globals()
+    let i: u64 = 0u64
+    while i + 1u64 < items.len() {
+        let k = items[i].clone()
+        let v = items[i + 1u64].clone()
+        match k {
+            "session" => { g.session = v.clone(); g.has_session = true }
+            "runtime_dir" => g.runtime_dir = v.clone()
+            "socket" => g.socket = v.clone()
+            "token" => g.token = v.clone()
+            "native" => g.native = fcli_bool(v.clone())
+            "native_strict" => g.native_strict = fcli_bool(v.clone())
+            "daemon" => g.daemon = fcli_bool(v.clone())
+            "no_start" => g.no_start = fcli_bool(v.clone())
+            "pretty" => g.pretty = fcli_bool(v.clone())
+            "quiet" => g.quiet = fcli_bool(v.clone())
+            "request_key" => g.request_key = v.clone()
+            "timeout_secs" => g.timeout_secs = v.clone()
+            "gpu" => g.gpu = v.clone()
+            "no_default_exts" => g.no_default_exts = fcli_bool(v.clone())
+            "disable_ext" => g.disable_exts.push(v.clone())
+            _ => { g.extra_kv.push(k.clone()); g.extra_kv.push(v.clone()) }
+        }
+        i = i + 2u64
+    }
+    g
+}
+
+priv fn fcli_err_tuple(e: CliError, pretty: bool) -> (i32, str) {
+    let code = if e.exit_code > 0 { e.exit_code } else { ba_protocol.exit_code_for_str(e.code.clone()) }
+    let msg = ba_protocol.format_cli_error_json(e.code.clone(), e.message.clone(), e.fix_hint.clone(), e.details.clone(), pretty)
+    (code, msg)
+}
+
+/// Maps service start_mode values onto canonical session attach policies:
+/// 0 = existing-only (no start), 1 = default (may start/recover),
+/// 2 = create-if-missing for command.
+priv fn fcli_start_for_mode(mode: u8, g: Globals) -> SessionStart {
+    if mode == 0u8 || g.no_start {
+        return .Disabled
+    }
+    .Auto
+}
+
+priv fn fcli_mode_globals(g: Globals, mode: u8) -> Globals {
+    let out = g.clone()
+    if mode == 0u8 {
+        out.no_start = true
+    }
+    out
+}
+
+priv fn fcli_do_coerce(cmd: str, tokens: Vec<str>, allow_stdin: bool) -> Result<str, (i32, str)>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let command = cmd.clone()
+    let spec_opt: Option<ba_spec.CommandSpec> = if command == "bake" {
+        match ba_spec.SpecRegistry.find_command("bake.cycles".clone()) {
+            .Some(s) => {
+                s.name = "bake".clone()
+                .Some(s)
+            }
+            .None => .None
+        }
+    } else {
+        ba_spec.SpecRegistry.find_command(command.clone())
+    }
+    let .Some(spec) = spec_opt else {
+        return .Err(fcli_err_tuple(unknown_command_err(command.clone()), false))
+    }
+    let eff_tokens = if command == "bake" || command == "bake.cycles" || command == "bake.snow" {
+        let cycles = command == "bake" || command == "bake.cycles"
+        normalize_bake_tokens(tokens.clone(), cycles)
+    } else {
+        tokens.clone()
+    }
+    let params_res = if allow_stdin {
+        coerce_cli_params_with_stdin(spec.clone(), eff_tokens, .None)
+    } else {
+        coerce_cli_params(spec.clone(), eff_tokens)
+    }
+    let params = match params_res {
+        .Ok(p) => p
+        .Err(e) => return .Err(fcli_err_tuple(e, false))
+    }
+    let out = params
+    ba_spec.coerce_params(mut out, spec.params_schema.clone())
+    .Ok(ba_protocol.json_encode_sorted(out))
+}
+
+priv fn fcli_do_resolve(globals_bsl: [u8], start_mode: u8) -> Result<(str, str), (i32, str)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
+    let g = fcli_globals_from_bsl(globals_bsl)
+    let pretty = g.pretty
+    let start = fcli_start_for_mode(start_mode, g.clone())
+    let resolved = match sess_resolve_for_call(g, start) {
+        .Ok(s) => s
+        .Err(e) => return .Err(fcli_err_tuple(e, pretty))
+    }
+    .Ok((resolved.session_id, resolved.socket_path))
+}
+
+priv fn fcli_do_session(globals_bsl: [u8], cmd: str, params_json: str, start_mode: u8) -> Result<str, (i32, str)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
+    let g0 = fcli_globals_from_bsl(globals_bsl)
+    let g = fcli_mode_globals(g0, start_mode)
+    let pretty = g.pretty
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(params_json.clone())
+    let params = match parsed {
+        .Ok(v) => v
+        .Err(e) => {
+            let err = cli_err_validation("invalid params JSON: ${std.json.Bad.format(e)}")
+            return .Err(fcli_err_tuple(err, pretty))
+        }
+    }
+    match sess_logical_dispatch(g.clone(), cmd.clone(), params.clone()) {
+        .Ok(.Some(value)) => return .Ok(ba_protocol.json_encode_sorted(value))
+        .Ok(.None) => {}
+        .Err(e) => return .Err(fcli_err_tuple(e, pretty))
+    }
+    match cli_send_session_rpc(g, cmd, params) {
+        .Ok(value) => .Ok(ba_protocol.json_encode_sorted(value))
+        .Err(e) => .Err(fcli_err_tuple(e, pretty))
+    }
+}
+
+priv fn fcli_hook_run(box_id: u64, op: u32) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
+    let res = std.hot.try_with_box_mut<fcli_CallBox, i32>(box_id, |mut b: fcli_CallBox| -> i32 {
+        let items = ba_host.decode_bsl_bytes(b.payload.view_of())
+        if op == fcli_OP_COERCE {
+            let cmd = fcli_item_str(items, 0u64)
+            let allow_stdin = fcli_item_str(items, 1u64) == "1"
+            let tokens = Vec.with_capacity<str>(items.len())
+            let i: u64 = 2u64
+            while i < items.len() { tokens.push(fcli_item_str(items, i)); i = i + 1u64 }
+            match fcli_do_coerce(cmd, tokens, allow_stdin) {
+                .Ok(v) => { b.ok = true; b.a = v }
+                .Err(e) => { b.ok = false; b.code = e.0; b.a = e.1 }
+            }
+        } else if op == fcli_OP_RESOLVE {
+            let gbsl = if items.len() > 0u64 { items[0].view_of().to_vec() } else { Vec.new<u8>() }
+            let mode = fcli_mode_u8(fcli_item_str(items, 1u64))
+            match fcli_do_resolve(gbsl, mode) {
+                .Ok(pair) => { b.ok = true; b.a = pair.0; b.b = pair.1 }
+                .Err(e) => { b.ok = false; b.code = e.0; b.a = e.1 }
+            }
+        } else if op == fcli_OP_SESSION {
+            let gbsl = if items.len() > 0u64 { items[0].view_of().to_vec() } else { Vec.new<u8>() }
+            let mode = fcli_mode_u8(fcli_item_str(items, 1u64))
+            let cmd = fcli_item_str(items, 2u64)
+            let params_json = fcli_item_str(items, 3u64)
+            match fcli_do_session(gbsl, cmd, params_json, mode) {
+                .Ok(v) => { b.ok = true; b.a = v }
+                .Err(e) => { b.ok = false; b.code = e.0; b.a = e.1 }
+            }
+        }
+        0i32
+    })
+    match res { .Some(rc) => rc, .None => -1i32 }
+}
+
+@c_fn("ba_cli_farm_cli_hook")
+pub fn fcli_hook_entry(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write_out: u64, write_ctx: u64) -> i32 {
+    let _ = in_ptr
+    let _ = in_len
+    let _ = write_out
+    let _ = write_ctx
+    provide { std.sys.Host, std.sys.FsSys, ba_host.LiveOsServices } {
+        fcli_hook_run(ctx, op)
+    }
+}
+
+pub layer FarmCliLive: ba_farm.FarmCli needs { ba_host.HostOs, FarmCliSyms } {
+    fn coerce_params(cmd: str, tokens: Vec<str>, allow_stdin: bool) -> Result<str, (i32, str)> {
+        let items = Vec.new<Vec<u8>>()
+        fcli_push_str_item(mut items, cmd)
+        fcli_push_str_item(mut items, if allow_stdin { "1".clone() } else { "0".clone() })
+        let i: u64 = 0u64
+        while i < tokens.len() { fcli_push_str_item(mut items, tokens[i].clone()); i = i + 1u64 }
+        let r = fcli_call_hook(fcli_OP_COERCE, ba_host.encode_bsl_bytes(items))
+        if r.ok { .Ok(r.a) } else { .Err((r.code, r.a)) }
+    }
+
+    fn resolve_session(globals_bsl: [u8], start_mode: u8) -> Result<(str, str), (i32, str)> {
+        let items = Vec.new<Vec<u8>>()
+        fcli_push_item(mut items, globals_bsl)
+        fcli_push_str_item(mut items, fcli_mode_str(start_mode))
+        let r = fcli_call_hook(fcli_OP_RESOLVE, ba_host.encode_bsl_bytes(items))
+        if r.ok { .Ok((r.a, r.b)) } else { .Err((r.code, r.a)) }
+    }
+
+    fn session_call(globals_bsl: [u8], cmd: str, params_json: str, start_mode: u8) -> Result<str, (i32, str)> {
+        let items = Vec.new<Vec<u8>>()
+        fcli_push_item(mut items, globals_bsl)
+        fcli_push_str_item(mut items, fcli_mode_str(start_mode))
+        fcli_push_str_item(mut items, cmd)
+        fcli_push_str_item(mut items, params_json)
+        let r = fcli_call_hook(fcli_OP_SESSION, ba_host.encode_bsl_bytes(items))
+        if r.ok { .Ok(r.a) } else { .Err((r.code, r.a)) }
+    }
+}

@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Private Unix-socket/admin control channel for Baku Farm: .cap capability
+// files, BFA1 admin framing, typed admin clients and the `--farm-admin` CLI.
+pub const ADMIN_OP_WHO: u8 = 1u8
+pub const ADMIN_OP_JOIN: u8 = 2u8
+pub const ADMIN_OP_RESUME: u8 = 3u8
+pub const ADMIN_OP_REVOKE: u8 = 4u8
+pub const ADMIN_OP_HOST: u8 = 6u8
+pub const ADMIN_OP_UNHOST: u8 = 7u8
+pub const ADMIN_OP_PERMIT: u8 = 8u8
+pub const ADMIN_OP_INVITE: u8 = 9u8
+pub const ADMIN_OP_INSPECT: u8 = 10u8
+pub const ADMIN_OP_HEALTH: u8 = 11u8
+pub const ADMIN_OP_CLOUD_PROVIDERS: u8 = 12u8
+pub const ADMIN_OP_CLOUD_FORWARD_PREPARE: u8 = 13u8
+priv const ad_MAGIC: [u8; 4] = b"BFA1"
+priv const ad_VERSION: u8 = 1u8
+priv const ad_HEADER_LEN: u64 = 14u64
+priv const ad_REQ_TAG: u8 = 1u8
+priv const ad_TAG_WHO: u8 = 1u8
+priv const ad_TAG_TICKET: u8 = 2u8
+priv const ad_TAG_INVITATION: u8 = 3u8
+priv const ad_TAG_STATE: u8 = 4u8
+priv const ad_TAG_PERMIT: u8 = 5u8
+priv const ad_TAG_CLOUD_PROVIDERS: u8 = 6u8
+priv const ad_TAG_OK: u8 = 7u8
+priv const ad_TAG_REJECTED: u8 = 8u8
+priv fn ad_codec_err(what: str, msg: str) -> FarmError { farm_err(.Protocol, "${what}: ${msg}") }
+priv fn ad_io_err(what: str, rc: i32) -> FarmError needs { FarmOs } {
+    let e = FosError.from_rc(what, rc); farm_err_at(.Io, e.msg, what, "check the path, ownership and permissions")
+}
+// ---------------- capability files and private UDS helpers ----------------
+pub fn cap_path_for(sock_path: str) -> str { "${sock_path}.cap" }
+pub fn cap_write_new(cap_path: str) -> Result<[u8; 32], FarmError> needs { FarmOs, std.sys.Random, std.sys.Fs } {
+    let parent = match farm_path_parent(cap_path.clone()) { .Some(p) => p, .None => return .Err(farm_err(.Invalid, "capability path has no parent directory: ${cap_path}")) }
+    let base = farm_path_base(cap_path.clone())
+    if base.len() == 0u64 { return .Err(farm_err(.Invalid, "capability path has no file name: ${cap_path}")) }
+    let cap = rand_bytes_32(); let d = FarmOs.open_dir_anchored(std.bytes.of_str(parent), 0i32, 0u32)
+    if d < 0i32 { return .Err(ad_io_err("open capability directory", d)) }; defer { let _ = FarmOs.fd_close(d) }
+    let attempt: u64 = 0u64; let tmp = ""; let fd: i32 = -1i32
+    while true {
+        let mix = std.perf.now_ns() ^ (FarmOs.getpid().to_u64() << 32u64) ^ attempt
+        let tname = ".${base}.${std.text.fmt_hex_u64(mix, 16u64)}.tmp"
+        let r = FarmOs.openat_nofollow(d, std.bytes.of_str(tname.clone()), 13u32, FOS_MODE_PRIVATE_FILE)
+        if r >= 0i32 { fd = r; tmp = tname; break }
+        let e = FarmOs.last_errno(); if e == 17i32 || e == 183i32 { attempt = attempt + 1u64; continue }
+        return .Err(ad_io_err("create capability temporary file", r))
+    }
+    let closed = false; defer { if !closed { let _ = FarmOs.fd_close(fd) } }
+    let tb = std.bytes.of_str(tmp.clone()); let _ = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_FILE)
+    let data = Vec.with_capacity<u8>(32u64); data.push_bytes(cap); let off: u64 = 0u64
+    while off < 32u64 {
+        let n: u64 = 0u64; let wrc = FarmOs.fd_write(fd, data.view_of()[off..32u64], -1i32, mut n)
+        if wrc != 0i32 || n == 0u64 { let _ = FarmOs.unlinkat(d, tb, 0i32)
+            if wrc != 0i32 { return .Err(ad_io_err("write capability file", wrc)) }; return .Err(farm_err(.Io, "write capability file: short write")) }
+        off = off + n
+    }
+    let src = FarmOs.fsync(fd, 0i32); if src != 0i32 { let _ = FarmOs.unlinkat(d, tb, 0i32); return .Err(ad_io_err("flush capability file", src)) }
+    let crc = FarmOs.fd_close(fd); closed = true; if crc != 0i32 { let _ = FarmOs.unlinkat(d, tb, 0i32); return .Err(ad_io_err("close capability file", crc)) }
+    let rrc = FarmOs.renameat(d, tb, std.bytes.of_str(base))
+    if rrc != 0i32 { let _ = FarmOs.unlinkat(d, tb, 0i32); return .Err(ad_io_err("rename capability file into place", rrc)) }
+    let drc = FarmOs.fsync(d, 1i32); if drc != 0i32 { return .Err(ad_io_err("sync capability directory", drc)) }
+    .Ok(cap)
+}
+pub fn cap_read(cap_path: str) -> Result<[u8; 32], FarmError> needs { FarmOs } {
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(cap_path.clone()), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 { if fd == -6i32 { return .Err(farm_err(.Auth, "invalid broker capability: ${cap_path} is a symlink")) }; return .Err(ad_io_err("open farm capability file", fd)) }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let raw = Vec.filled(48u64, 0u8); let src = FarmOs.fstat(fd, mut raw); if src != 0i32 { return .Err(ad_io_err("stat farm capability file", src)) }
+    let st = FosStat.from_bytes(raw)
+    if st.kind != FOS_KIND_REG { return .Err(farm_err(.Auth, "invalid broker capability: ${cap_path} is not a regular file")) }
+    if st.size != 32u64 { return .Err(farm_err(.Auth, "invalid broker capability: expected 32 bytes, got ${st.size}")) }
+    let buf = Vec.filled(32u64, 0u8); let off: u64 = 0u64
+    while off < 32u64 {
+        let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut buf[off..32u64], -1i32, mut n)
+        if rc != 0i32 { return .Err(ad_io_err("read farm capability file", rc)) }
+        if n == 0u64 { return .Err(farm_err(.Auth, "invalid broker capability: truncated to ${off} bytes")) }
+        off = off + n
+    }
+    let out: [u8; 32] = [0u8; 32]; for i in 0..32u64 { out[i] = buf[i] }; .Ok(out)
+}
+pub fn cap_verify(expected: [u8; 32], got: [u8]) -> bool { got.len() == 32u64 && ct_eq_bytes(expected, got) }
+pub fn uds_listen_private(sock_path: str, cap_path: str) -> Result<(i32, [u8; 32]), FarmError> needs { FarmOs, std.sys.Random, std.sys.Fs } {
+    let parent = match farm_path_parent(sock_path.clone()) { .Some(p) => p, .None => return .Err(farm_err(.Invalid, "farm socket path has no parent directory: ${sock_path}")) }
+    let dfd = match try trust_open_private_dir(parent, true) { .Ok(v) => v, .Err(e) => return .Err(e) }; let _ = FarmOs.fd_close(dfd)
+    let _ = try { std.sys.Fs.remove(sock_path.clone())?; true } catch { _ => false }
+    let cap = cap_write_new(cap_path.clone())?
+    let fd = FarmOs.unix_listen(std.bytes.of_str(sock_path), FOS_MODE_PRIVATE_FILE, 128i32, 1i32)
+    if fd < 0i32 { let _ = try { std.sys.Fs.remove(cap_path)?; true } catch { _ => false }; return .Err(ad_io_err("listen on farm Unix socket", fd)) }
+    .Ok((fd, cap))
+}
+pub fn uds_check_peer_same_user(fd: i32) -> bool needs { FarmOs } {
+    let uid: u32 = 0u32; let pid: u32 = 0u32; let rc = FarmOs.unix_peer(fd, mut uid, mut pid)
+    rc == 0i32 && uid == FarmOs.geteuid()
+}
+pub fn uds_unlink_quiet(sock_path: str, cap_path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.remove(cap_path)?; true } catch { _ => false }
+}
+// ---------------- BFA1 admin framing and client calls ----------------
+priv fn ad_write_all(fd: i32, data: [u8], timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let n: u64 = 0u64; let rc = FarmOs.fd_write(fd, data[off..data.len()], timeout_ms, mut n)
+        if rc != 0i32 { return .Err(ad_io_err("write farm admin frame", rc)) }
+        if n == 0u64 { return .Err(farm_err(.Closed, "farm admin peer stopped accepting socket bytes")) }
+        off = off + n
+    }
+    .Ok(())
+}
+priv fn ad_read_exact(fd: i32, mut buf: [u8], timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    let off: u64 = 0u64
+    while off < buf.len() {
+        let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut buf[off..], timeout_ms, mut n)
+        if rc != 0i32 {
+            if rc == FOS_EOF { return .Err(farm_err(.Closed, "farm admin peer closed the connection mid-message")) }
+            return .Err(ad_io_err("read farm admin frame", rc))
+        }
+        if n == 0u64 { return .Err(farm_err(.Closed, "farm admin peer closed the connection mid-message")) }
+        off = off + n
+    }
+    .Ok(())
+}
+priv fn ad_valid_op(op: u8) -> bool { (op >= 1u8 && op <= 4u8) || (op >= 6u8 && op <= 13u8) }
+pub fn admin_frame_write(fd: i32, op: u8, req_id: u32, body: [u8], timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    if body.len() >= 4294967295u64 { return .Err(farm_err(.Protocol, "admin request body is too large")) }
+    let w = BinWriter.with_capacity(15u64 + body.len())
+    w.raw(ad_MAGIC); w.u8(ad_VERSION); w.u8(ad_REQ_TAG); w.u32_le(req_id); w.u32_le((body.len() + 1u64).to_u32()); w.u8(op); w.raw(body)
+    let frame = w.finish(); ad_write_all(fd, frame.view_of(), timeout_ms)
+}
+pub fn admin_frame_read(fd: i32, timeout_ms: i32) -> Result<(u8, u32, Vec<u8>), FarmError> needs { FarmOs } {
+    let hdr = Vec.filled(ad_HEADER_LEN, 0u8); ad_read_exact(fd, mut hdr, timeout_ms)?
+    if hdr[0] != ad_MAGIC[0] || hdr[1] != ad_MAGIC[1] || hdr[2] != ad_MAGIC[2] || hdr[3] != ad_MAGIC[3] {
+        return .Err(farm_err(.Protocol, "invalid farm admin frame magic: expected BFA1"))
+    }
+    if hdr[4] != ad_VERSION { return .Err(farm_err(.Protocol, "unsupported farm admin frame version ${hdr[4]}")) }
+    let tag = hdr[5]; if tag < 1u8 || tag > 8u8 { return .Err(farm_err(.Protocol, "unknown admin reply tag ${tag}")) }
+    let rid = std.bytes.load_u32_le(hdr, 6u64); let len = std.bytes.load_u32_le(hdr, 10u64).to_u64()
+    if len == 0u64 { return .Ok((tag, rid, Vec.new<u8>())) }
+    let body = Vec.filled(len, 0u8); ad_read_exact(fd, mut body, timeout_ms)?; .Ok((tag, rid, body))
+}
+pub fn admin_server_read_req(fd: i32, expected_cap: [u8; 32], timeout_ms: i32) -> Result<(u8, u32, Vec<u8>), FarmError> needs { FarmOs } {
+    if !uds_check_peer_same_user(fd) { return .Err(farm_err(.Auth, "wrong peer on farm admin socket")) }
+    let cap = Vec.filled(32u64, 0u8); ad_read_exact(fd, mut cap, timeout_ms)?
+    if !cap_verify(expected_cap, cap.view_of()) { return .Err(farm_err(.Auth, "invalid broker capability")) }
+    let (tag, rid, raw) = admin_frame_read(fd, timeout_ms)?
+    if tag != ad_REQ_TAG { return .Err(farm_err(.Protocol, "unexpected farm admin request frame tag ${tag}")) }
+    if raw.len() < 1u64 { return .Err(farm_err(.Protocol, "invalid farm admin request length 0")) }
+    let op = raw[0]; if !ad_valid_op(op) { return .Err(farm_err(.Protocol, "unknown farm admin operation code ${op}")) }
+    let payload = Vec.with_capacity<u8>(raw.len() - 1u64); if raw.len() > 1u64 { payload.push_bytes(raw.view_of()[1u64..raw.len()]) }
+    .Ok((op, rid, payload))
+}
+pub fn admin_server_write_reply(fd: i32, tag: u8, req_id: u32, body: [u8], timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    if tag < 1u8 || tag > 8u8 { return .Err(farm_err(.Protocol, "unknown admin reply tag ${tag}")) }
+    if body.len() > 4294967295u64 { return .Err(farm_err(.Protocol, "admin reply body is too large")) }
+    let w = BinWriter.with_capacity(ad_HEADER_LEN + body.len())
+    w.raw(ad_MAGIC); w.u8(ad_VERSION); w.u8(tag); w.u32_le(req_id); w.u32_le(body.len().to_u32()); w.raw(body)
+    let frame = w.finish(); ad_write_all(fd, frame.view_of(), timeout_ms)
+}
+pub fn admin_server_write_ok(fd: i32, req_id: u32, body: [u8]) -> Result<(), FarmError> needs { FarmOs } {
+    admin_server_write_reply(fd, ad_TAG_OK, req_id, body, -1i32)
+}
+pub fn admin_server_write_err(fd: i32, req_id: u32, err: FarmError) -> Result<(), FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(err.message); let body = w.finish(); admin_server_write_reply(fd, ad_TAG_REJECTED, req_id, body.view_of(), -1i32)
+}
+priv fn ad_cur_str(mut c: BinCur, what: str) -> Result<str, FarmError> {
+    match c.lp_str() { .Ok(v) => .Ok(v), .Err(m) => .Err(ad_codec_err(what, m)) }
+}
+priv fn ad_cur_finish(c: BinCur, what: str) -> Result<(), FarmError> {
+    match c.finish() { .Ok(_) => .Ok(()), .Err(m) => .Err(ad_codec_err(what, m)) }
+}
+priv fn ad_decode_str(body: [u8]) -> Result<str, FarmError> {
+    let c = BinCur.new(body); let s = ad_cur_str(mut c, "invalid admin reply")?; ad_cur_finish(c, "invalid admin reply")?; .Ok(s)
+}
+priv fn ad_reject_err(body: [u8]) -> FarmError {
+    let msg = match ad_decode_str(body) { .Ok(s) => s, .Err(_) => "broker rejected the request".clone() }
+    farm_err_at(.Other, msg, "admin socket", "check the request arguments and broker state")
+}
+priv fn ad_decode_who(body: [u8]) -> Result<(str, bool), FarmError> {
+    let c = BinCur.new(body); let id = ad_cur_str(mut c, "invalid worker identity reply")?
+    let paired = match c.bool() { .Ok(v) => v, .Err(m) => return .Err(ad_codec_err("invalid worker identity reply", m)) }
+    ad_cur_finish(c, "invalid worker identity reply")?; .Ok((id, paired))
+}
+priv fn ad_decode_id_pair(body: [u8]) -> Result<(str, str), FarmError> {
+    let c = BinCur.new(body); let id = ad_cur_str(mut c, "invalid invitation reply")?
+    let token = ad_cur_str(mut c, "invalid invitation reply")?; ad_cur_finish(c, "invalid invitation reply")?; .Ok((id, token))
+}
+priv fn ad_decode_ticket(body: [u8]) -> Result<(str, str, u64, str), FarmError> {
+    let c = BinCur.new(body); let home = ad_cur_str(mut c, "invalid admin ticket reply")?
+    let invite = ad_cur_str(mut c, "invalid admin ticket reply")?
+    let expires = match c.u64_le() { .Ok(v) => v, .Err(m) => return .Err(ad_codec_err("invalid admin ticket reply", m)) }
+    let text = ad_cur_str(mut c, "invalid admin ticket reply")?; ad_cur_finish(c, "invalid admin ticket reply")?; .Ok((home, invite, expires, text))
+}
+priv fn ad_exchange_optional(sock_path: str, op: u8, body: [u8], timeout_ms: i32) -> Result<Option<(u8, Vec<u8>)>, FarmError> needs { FarmOs } {
+    let cap = match cap_read(cap_path_for(sock_path.clone())) { .Ok(c) => c, .Err(_) => return .Ok(.None) }
+    let fd = FarmOs.unix_connect(std.bytes.of_str(sock_path), timeout_ms); if fd < 0i32 { return .Ok(.None) }
+    defer { let _ = FarmOs.fd_close(fd) }
+    if !uds_check_peer_same_user(fd) { return .Err(farm_err(.Auth, "wrong peer on farm admin socket")) }
+    ad_write_all(fd, cap, timeout_ms)?; admin_frame_write(fd, op, 1u32, body, timeout_ms)?
+    let (tag, rid, resp) = admin_frame_read(fd, timeout_ms)?; let _ = rid; .Ok(.Some((tag, resp)))
+}
+priv fn ad_call_tags(sock_path: str, op: u8, body: [u8], timeout_ms: i32) -> Result<(u8, Vec<u8>), FarmError> needs { FarmOs } {
+    let (tag, resp) = match ad_exchange_optional(sock_path, op, body, timeout_ms)? { .Some(v) => v, .None => return .Err(farm_err(.Io, "cannot connect to farm admin socket")) }
+    if tag == ad_TAG_REJECTED { return .Err(ad_reject_err(resp.view_of())) }; .Ok((tag, resp))
+}
+pub fn admin_call(sock_path: str, op: u8, body: [u8], timeout_ms: i32) -> Result<Vec<u8>, FarmError> needs { FarmOs } {
+    let (tag, resp) = ad_call_tags(sock_path, op, body, timeout_ms)?; let _ = tag; .Ok(resp)
+}
+priv fn ad_expect_ok(tag: u8, body: Vec<u8>, what: str) -> Result<(), FarmError> {
+    if tag != ad_TAG_OK { return .Err(farm_err(.Protocol, "${what}: unexpected admin reply tag ${tag}")) }
+    if body.len() != 0u64 { return .Err(farm_err(.Protocol, "admin Ok reply carries ${body.len()} unexpected byte(s)")) }; .Ok(())
+}
+pub fn admin_who(sock_path: str, timeout_ms: i32) -> Result<(str, bool), FarmError> needs { FarmOs } {
+    let empty = Vec.new<u8>(); let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_WHO, empty.view_of(), timeout_ms)?
+    if tag != ad_TAG_WHO { return .Err(farm_err(.Protocol, "unexpected reply from worker broker")) }; ad_decode_who(resp.view_of())
+}
+pub fn admin_join(sock_path: str, ticket: str, timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(ticket); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_JOIN, body.view_of(), timeout_ms)?; ad_expect_ok(tag, resp, "join")
+}
+pub fn admin_resume(sock_path: str, timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    let empty = Vec.new<u8>(); let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_RESUME, empty.view_of(), timeout_ms)?; ad_expect_ok(tag, resp, "resume")
+}
+pub fn admin_revoke(sock_path: str, id_text: str, timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(id_text); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_REVOKE, body.view_of(), timeout_ms)?; ad_expect_ok(tag, resp, "revoke")
+}
+pub fn admin_host(sock_path: str, session: str, worker_hex: str, timeout_ms: i32) -> Result<Option<(str, str, u64, str)>, FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(session); w.lp_str(worker_hex); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_HOST, body.view_of(), timeout_ms)?
+    if tag == ad_TAG_OK { if resp.len() != 0u64 { return .Err(farm_err(.Protocol, "invalid admin Ok reply")) }; return .Ok(.None) }
+    if tag != ad_TAG_TICKET { return .Err(farm_err(.Protocol, "invalid admin reply tag ${tag}")) }
+    let (home, invite, expires, text) = ad_decode_ticket(resp.view_of())?; .Ok(.Some((home, invite, expires, text)))
+}
+pub fn admin_unhost(sock_path: str, session: str, worker_hex: str, timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(session); w.lp_str(worker_hex); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_UNHOST, body.view_of(), timeout_ms)?; ad_expect_ok(tag, resp, "unhost")
+}
+pub fn admin_permit(sock_path: str, session: str, ids: Vec<Id16>, skip_home: bool, timeout_ms: i32) -> Result<str, FarmError> needs { FarmOs } {
+    if ids.len() > 4294967295u64 { return .Err(farm_err(.Protocol, "too many invitation IDs")) }
+    let w = BinWriter.new(); w.lp_str(session); w.u32_le(ids.len().to_u32()); for id in ids { w.bytes16(id.raw) }; w.bool(skip_home); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_PERMIT, body.view_of(), timeout_ms)?
+    if tag != ad_TAG_PERMIT { return .Err(farm_err(.Protocol, "invalid permit reply")) }; ad_decode_str(resp.view_of())
+}
+pub fn admin_invite(sock_path: str, session: str, lifetime_s: u64, loopback: bool, timeout_ms: i32) -> Result<(str, str), FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(session); w.u64_le(lifetime_s); w.bool(loopback); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_INVITE, body.view_of(), timeout_ms)?
+    if tag != ad_TAG_INVITATION { return .Err(farm_err(.Protocol, "invalid invitation reply")) }; ad_decode_id_pair(resp.view_of())
+}
+pub fn admin_inspect(sock_path: str, invite_id: str, timeout_ms: i32) -> Result<str, FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(invite_id); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_INSPECT, body.view_of(), timeout_ms)?
+    if tag != ad_TAG_STATE { return .Err(farm_err(.Protocol, "invalid inspection reply")) }
+    let state = ad_decode_str(resp.view_of())?
+    if state == "pending" || state == "idle" || state == "busy" || state == "reconnecting" || state == "gone" { return .Ok(state) }
+    .Err(farm_err(.Protocol, "invalid inspection reply"))
+}
+pub fn admin_health(sock_path: str, invite_id: str, status: str, timeout_ms: i32) -> Result<(), FarmError> needs { FarmOs } {
+    let w = BinWriter.new(); w.lp_str(invite_id); w.lp_str(status); let body = w.finish()
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_HEALTH, body.view_of(), timeout_ms)?; ad_expect_ok(tag, resp, "health")
+}
+pub fn admin_cloud_providers(sock_path: str, timeout_ms: i32) -> Result<Vec<u8>, FarmError> needs { FarmOs } {
+    let empty = Vec.new<u8>(); let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_CLOUD_PROVIDERS, empty.view_of(), timeout_ms)?
+    if tag != ad_TAG_CLOUD_PROVIDERS { return .Err(farm_err(.Protocol, "invalid cloud-providers reply")) }; .Ok(resp)
+}
+pub fn admin_cloud_forward_prepare(sock_path: str, selection: [u8], timeout_ms: i32) -> Result<str, FarmError> needs { FarmOs } {
+    let (tag, resp) = ad_call_tags(sock_path, ADMIN_OP_CLOUD_FORWARD_PREPARE, selection, timeout_ms)?
+    if tag != ad_TAG_PERMIT { return .Err(farm_err(.Protocol, "invalid cloud-forward-prepare reply")) }; ad_decode_str(resp.view_of())
+}
+// ---------------- role resolution and broker lifecycle ----------------
+pub fn admin_resolve_role_paths(paths: FarmPaths, role: Role) -> Result<(str, str), FarmError> needs { FarmOs } {
+    let dir = match try trust_role_dir(paths.trust_dir.clone(), role) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if dir == paths.trust_dir { return .Ok((paths.admin_path(), paths.broker_lock_path(role.as_str(), true))) }
+    let sock = paths.role_admin_path(role.as_str()); let lock = paths.broker_lock_path(role.as_str(), false); .Ok((sock, lock))
+}
+priv fn ad_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }; exists
+}
+priv fn ad_broker_lock_held(lock_path: str) -> bool needs { FarmOs, std.sys.Fs } {
+    if !ad_path_exists(lock_path.clone()) { return false }
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(lock_path), FOS_OPEN_RDWR | FOS_OPEN_CREAT, FOS_MODE_PRIVATE_FILE)
+    if fd < 0i32 { return false }
+    let rc = FarmOs.flock(fd, FOS_FLOCK_EXCL_NB)
+    if rc == 0i32 { let _ = FarmOs.flock(fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(fd); return false }
+    let _ = FarmOs.fd_close(fd); rc == -2i32
+}
+priv fn ad_broker_responds(sock_path: str) -> bool needs { FarmOs } {
+    let empty = Vec.new<u8>()
+    match ad_exchange_optional(sock_path, ADMIN_OP_WHO, empty.view_of(), -1i32) { .Ok(.Some(_)) => true, _ => false }
+}
+priv fn ad_env_get(env: FarmEnv, key: str) -> str {
+    for kv in env.vars { if kv.key == key && kv.value.len() > 0u64 { return kv.value.clone() } }; "".clone()
+}
+priv fn ad_abs(p: str, cwd: str) -> str {
+    if p.len() == 0u64 || p.byte(0u64) == 47u8 { return p.clone() }
+    if farm_is_windows() && p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8) { return p.clone() }
+    if cwd.len() > 0u64 { return farm_path_join(cwd, p.clone()) }; p.clone()
+}
+priv fn ad_env_paths(env: FarmEnv) -> Result<FarmPaths, FarmError> {
+    let cwd = env.cwd.clone()
+    let home = { let h = ad_env_get(env.clone(), "HOME"); if h.len() > 0u64 { h } else { ad_env_get(env.clone(), "USERPROFILE") } }
+    let state_over = ad_env_get(env.clone(), "BAKU_STATE_DIR"); let xdg_state = ad_env_get(env.clone(), "XDG_STATE_HOME"); let localapp = ad_env_get(env.clone(), "LOCALAPPDATA")
+    let state = if state_over.len() > 0u64 { state_over.clone() }
+        else if xdg_state.len() > 0u64 { farm_path_join(xdg_state, "baku") }
+        else if farm_is_windows() && localapp.len() > 0u64 { farm_path_join(localapp, "baku") }
+        else if home.len() > 0u64 { farm_path_join(farm_path_join(farm_path_join(home.clone(), ".local"), "state"), "baku") }
+        else { return .Err(farm_err(.Invalid, "cannot resolve the farm state directory")) }
+    let runtime_over = ad_env_get(env.clone(), "BAKU_RUNTIME_DIR")
+    let runtime = if runtime_over.len() > 0u64 { runtime_over }
+        else if state_over.len() > 0u64 { farm_path_join(state_over, "runtime") }
+        else if home.len() > 0u64 { farm_path_join(home.clone(), ".baku") }
+        else { return .Err(farm_err(.Invalid, "cannot resolve the farm runtime directory")) }
+    let xdg_config = ad_env_get(env.clone(), "XDG_CONFIG_HOME"); let appdata = ad_env_get(env.clone(), "APPDATA")
+    let config_root = if xdg_config.len() > 0u64 { xdg_config } else if farm_is_windows() && appdata.len() > 0u64 { appdata }
+        else if home.len() > 0u64 { farm_path_join(home, ".config") } else { return .Err(farm_err(.Invalid, "cannot resolve the farm configuration directory")) }
+    let config_dir = farm_path_join(config_root, "baku")
+    let paths = FarmPaths.new(ad_abs(runtime, cwd.clone()), ad_abs(state, cwd.clone()), ad_abs(config_dir, cwd.clone()))
+    let cfg_over = ad_env_get(env.clone(), "BAKU_CONFIG"); if cfg_over.len() > 0u64 { paths.config_file = ad_abs(cfg_over, cwd) }; .Ok(paths)
+}
+priv fn ad_env_key(line: str) -> str {
+    let i: u64 = 0u64; while i < line.len() { if line.byte(i) == 61u8 { return line[0u64..i].clone() }; i = i + 1u64 }; line.clone()
+}
+priv fn ad_is_key_name(key: str) -> bool { std.text.starts_with(key.clone(), "BAKU_") && std.text.ends_with(key, "_API_KEY") }
+priv fn ad_child_env(env: FarmEnv, role: Role) -> Vec<str> needs { FarmOs } {
+    let snapshot = try { fos_env_snapshot()? } catch { _ => Vec.new<Vec<u8>>() }
+    let out = Vec.new<str>(); let has_bt = false
+    if snapshot.len() > 0u64 {
+        for raw in snapshot {
+            let line = std.text.from_utf8_lossy(raw.view_of()); let key = ad_env_key(line.clone())
+            let drop = key.len() == 0u64 || key == "BAKU_JOIN_TOKEN" || key == "BAKU_TOKEN" || key == "BAKU_REQUIRE_CHECKPOINT" || ad_is_key_name(key.clone())
+            if !drop { if key == "RUST_BACKTRACE" { has_bt = true }; out.push(line) }
+        }
+    } else {
+        for kv in env.vars {
+            let key = kv.key; let drop = key.len() == 0u64 || key == "BAKU_JOIN_TOKEN" || key == "BAKU_TOKEN" || key == "BAKU_REQUIRE_CHECKPOINT" || ad_is_key_name(key.clone())
+            if !drop { if key == "RUST_BACKTRACE" { has_bt = true }; out.push("${key}=${kv.value}") }
+        }
+    }
+    if !has_bt { out.push("RUST_BACKTRACE=1".clone()) }
+    if role == .Home { for kv in env.cloud_keys { let prefix = "${kv.key}="; let kept = Vec.new<str>()
+        for item in out { if !std.text.starts_with(item, prefix.clone()) { kept.push(item.clone()) } }
+        out = kept; out.push("${kv.key}=${kv.value}") } }
+    out
+}
+pub fn admin_ensure_broker(env: FarmEnv, paths: FarmPaths, role: Role, extra_flags: Vec<str>) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pair = admin_resolve_role_paths(paths.clone(), role)?; let sock_path = pair.0; let lock_path = pair.1
+    if ad_broker_responds(sock_path.clone()) { return .Ok(()) }
+    let dfd = match try trust_open_private_dir(paths.farm_runtime.clone(), true) { .Ok(v) => v, .Err(e) => return .Err(e) }; let _ = FarmOs.fd_close(dfd)
+    let start_lock = farm_path_join(paths.farm_runtime.clone(), "start.lock")
+    let lock_fd = FarmOs.open_nofollow(std.bytes.of_str(start_lock), FOS_OPEN_RDWR | FOS_OPEN_CREAT, FOS_MODE_PRIVATE_FILE)
+    if lock_fd < 0i32 { return .Err(ad_io_err("open broker start lock", lock_fd)) }
+    defer { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd) }
+    let lrc = FarmOs.flock(lock_fd, FOS_FLOCK_EXCL); if lrc != 0i32 { return .Err(ad_io_err("lock broker startup", lrc)) }
+    if ad_broker_responds(sock_path.clone()) { return .Ok(()) }
+    if ad_broker_lock_held(lock_path.clone()) {
+        loop {
+            if ad_broker_responds(sock_path.clone()) { return .Ok(()) }
+            if !ad_broker_lock_held(lock_path.clone()) { break }
+            sleep_ms(20u64)
+        }
+    }
+    let args = Vec.new<str>(); if role == .Home { args.push("--farm-home".clone()) } else { args.push("--farm-worker".clone()) }
+    args.push("--resume".clone()); args.push("--activate".clone()); for f in extra_flags { args.push(f.clone()) }
+    let argv = if env.self_exe.len() > 0u64 { farm_daemon_argv_for(env.self_exe.clone(), args) }
+        else { match try farm_daemon_argv(args) { .Ok(v) => v, .Err(e) => return .Err(farm_err(.Io, e.msg)) } }
+    let logs_dir = farm_path_join(paths.runtime_root.clone(), "logs")
+    let lfd = match try trust_open_private_dir(logs_dir.clone(), true) { .Ok(v) => v, .Err(e) => return .Err(e) }; let _ = FarmOs.fd_close(lfd)
+    let log_path = farm_path_join(logs_dir, "farm-${role.as_str()}-resume.log"); let cmd = std.sys.argv_command(argv)
+    let env_list = ad_child_env(env.clone(), role); if env_list.len() > 0u64 { cmd.env = .Some(env_list) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log_path.clone(), append: true },
+        stderr: .File { path: log_path.clone(), append: true }, own_group: true, reset_sigpipe: true, detached: true }
+    let child = match try std.sys.spawn_io(cmd, opts) { .Ok(c) => c, .Err(e) => return .Err(farm_err(.Io, "cannot start broker (${e.kind.message()})")) }
+    loop {
+        if ad_broker_responds(sock_path.clone()) {
+            match std.sys.IoChild.detach(move child) { .Ok(_pid) => {}, .Err(err) => {
+                let std.sys.IoDetachError { child: c2, error: _ } = move err; std.sys.IoChild.abort(move c2) } }
+            return .Ok(())
+        }
+        let waited = match try std.sys.IoChild.try_wait(mut child) { .Ok(v) => v,
+            .Err(_) => { std.sys.IoChild.abort(move child); return .Err(farm_err(.Io, "cannot check broker startup")) } }
+        if waited is .Some(_exit) {
+            std.sys.IoChild.abort(move child); let raw = try { std.sys.Fs.read(log_path.clone())? } catch { _ => Vec.new<u8>() }
+            let text = std.text.trim(std.text.from_utf8_lossy(raw.view_of())).clone()
+            let detail = if text.len() > 0u64 { text } else { "broker exited before becoming ready".clone() }
+            return .Err(farm_err_at(.Io, "cannot start broker: ${detail}", "broker launch", "check the broker diagnostic on stderr"))
+        }
+        sleep_ms(20u64)
+    }
+}
+// ---------------- CLI helpers ----------------
+priv fn ad_stdout_raw(data: [u8]) -> Result<(), FarmError> needs { std.sys.Stdio } {
+    let ok = try { std.sys.Stdio.write_out(data)?; true } catch { _ => false }; if !ok { return .Err(farm_err(.Io, "cannot deliver administration output")) }; .Ok(())
+}
+priv fn ad_stdout_line(s: str) -> Result<(), FarmError> needs { std.sys.Stdio } { let b = std.bytes.of_str("${s}\n"); ad_stdout_raw(b.view_of()) }
+priv fn ad_eprintln(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+priv fn ad_diag(e: FarmError) -> str {
+    if e.where_at.len() == 0u64 && e.fix.len() == 0u64 { return e.message.clone() }
+    if e.where_at.len() == 0u64 { return "${e.message} (fix: ${e.fix})" }
+    if e.fix.len() == 0u64 { return "${e.message} (at ${e.where_at})" }; "${e.message} (at ${e.where_at}; fix: ${e.fix})"
+}
+priv fn ad_require_pipe(what: str) -> Result<(), FarmError> needs { FarmOs } {
+    if FarmOs.is_pipe_fd(1i32) != 1i32 { return .Err(farm_err_at(.Invalid, what, "stdout", "redirect stdout to a private pipe or FIFO")) }; .Ok(())
+}
+priv fn ad_session_ok(session: str) -> bool {
+    if session.len() == 0u64 || session.len() > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < session.len() {
+        let b = session.byte(i); let first = i == 0u64
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if first && !alnum { return false }; if !alnum && !(b == 46u8 || b == 95u8 || b == 45u8) { return false }; i = i + 1u64
+    }
+    true
+}
+priv fn ad_parse_id16(raw: str) -> Result<Id16, FarmError> {
+    if !is_lower_hex_exact(raw.clone(), 32u64) { return .Err(farm_err_at(.Invalid, "invalid invitation ID", "invitation ID", "pass 32 lowercase hexadecimal characters")) }
+    match hex_decode_16(raw) { .Ok(r) => .Ok(Id16 { raw: r }), .Err(m) => .Err(farm_err_at(.Invalid, m, "invitation ID", "pass 32 lowercase hexadecimal characters")) }
+}
+priv fn ad_parse_u64_arg(raw: str) -> Result<u64, FarmError> {
+    match parse_u64_strict(raw) { .Some(v) => .Ok(v),
+        .None => .Err(farm_err_at(.Invalid, "invalid invitation lifetime", "seconds argument", "pass a non-negative integer number of seconds")) }
+}
+priv fn ad_health_ok(status: str) -> bool { status == "healthy" || status == "unhealthy" || status == "terminated" || status == "unknown" }
+priv fn ad_require_session(session: str) -> Result<(), FarmError> {
+    if !ad_session_ok(session) { return .Err(farm_err_at(.Invalid, "invalid session ID", "session argument", "use an alphanumeric session name")) }; .Ok(())
+}
+priv fn ad_permit_ids(raw: str) -> Result<Vec<Id16>, FarmError> {
+    let out = Vec.new<Id16>(); let parts = std.text.split(raw, ",")
+    for part in parts {
+        if !is_lower_hex_exact(part.clone(), 32u64) {
+            return .Err(farm_err_at(.Invalid, "expected distinct full invitation IDs", "permit IDs", "pass comma-separated 32 lowercase hexadecimal invitation IDs")) }
+        let id = ad_parse_id16(part)?; for old in out { if id16_eq(old, id) {
+            return .Err(farm_err_at(.Invalid, "expected distinct full invitation IDs", "permit IDs", "pass comma-separated 32 lowercase hexadecimal invitation IDs")) } }
+        out.push(id)
+    }
+    .Ok(out)
+}
+priv fn ad_opt_str_check(mut c: BinCur) -> Result<(), FarmError> {
+    let flag = match c.u8() { .Ok(v) => v, .Err(m) => return .Err(ad_codec_err("invalid cloud selection", m)) }
+    if flag == 0u8 { return .Ok(()) }; if flag != 1u8 { return .Err(farm_err(.Protocol, "invalid BCB1 option flag ${flag}")) }
+    let _ = ad_cur_str(mut c, "invalid cloud selection")?; .Ok(())
+}
+priv fn ad_opt_u64_check(mut c: BinCur) -> Result<(), FarmError> {
+    let flag = match c.u8() { .Ok(v) => v, .Err(m) => return .Err(ad_codec_err("invalid cloud selection", m)) }
+    if flag == 0u8 { return .Ok(()) }; if flag != 1u8 { return .Err(farm_err(.Protocol, "invalid BCB1 option flag ${flag}")) }
+    let _ = match c.u64_le() { .Ok(v) => v, .Err(m) => return .Err(ad_codec_err("invalid cloud selection", m)) }; .Ok(())
+}
+priv fn ad_sel_check(bytes: [u8]) -> Result<(), FarmError> {
+    if bytes.len() < 10u64 { return .Err(farm_err(.Protocol, "truncated BCB1 selection header")) }
+    if bytes[0] != 66u8 || bytes[1] != 67u8 || bytes[2] != 66u8 || bytes[3] != 49u8 { return .Err(farm_err(.Protocol, "invalid BCB1 frame magic")) }
+    if bytes[4] != 1u8 { return .Err(farm_err(.Protocol, "unsupported BCB1 version ${bytes[4]}")) }
+    if bytes[5] != 2u8 { return .Err(farm_err(.Protocol, "unexpected BCB1 selection tag ${bytes[5]}")) }
+    let len = std.bytes.load_u32_le(bytes, 6u64).to_u64(); if bytes.len() - 10u64 != len { return .Err(farm_err(.Protocol, "BCB1 selection length mismatch")) }
+    let c = BinCur.new(bytes[10u64..bytes.len()]); let _ = ad_cur_str(mut c, "invalid cloud selection")?; let _ = ad_cur_str(mut c, "invalid cloud selection")?
+    let _ = match c.u32_le() { .Ok(v) => v, .Err(m) => return .Err(ad_codec_err("invalid cloud selection", m)) }
+    ad_opt_str_check(mut c)?; ad_opt_u64_check(mut c)?; ad_opt_u64_check(mut c)?
+    let _ = match c.bool() { .Ok(v) => v, .Err(m) => return .Err(ad_codec_err("invalid cloud selection", m)) }
+    ad_opt_str_check(mut c)?; ad_opt_str_check(mut c)?; ad_opt_str_check(mut c)?; ad_cur_finish(c, "invalid cloud selection")
+}
+priv fn ad_read_stdin_all() -> Result<Vec<u8>, FarmError> needs { FarmOs } {
+    let out = Vec.new<u8>()
+    loop { let chunk = Vec.filled(65536u64, 0u8); let n: u64 = 0u64; let rc = FarmOs.fd_read(0i32, mut chunk, -1i32, mut n)
+        if rc != 0i32 { return .Err(ad_io_err("read stdin", rc)) }; if n == 0u64 { break }; out.push_bytes(chunk.view_of()[0u64..n]) }
+    .Ok(out)
+}
+priv fn ad_read_ticket() -> Result<str, FarmError> needs { FarmOs } {
+    let buf = Vec.new<u8>()
+    loop { let chunk = Vec.filled(4096u64, 0u8); let n: u64 = 0u64; let rc = FarmOs.fd_read(0i32, mut chunk, -1i32, mut n)
+        if rc != 0i32 { return .Err(ad_io_err("read ticket from stdin", rc)) }; if n == 0u64 { break }
+        let stop = false; let i: u64 = 0u64; while i < n { let b = chunk[i]; if b == 10u8 { stop = true; break }; buf.push(b); i = i + 1u64 }; if stop { break } }
+    let end = buf.len(); while end > 0u64 && (buf[end - 1u64] == 10u8 || buf[end - 1u64] == 13u8) { end = end - 1u64 }
+    let text = std.text.from_utf8_lossy(buf.view_of()[0u64..end])
+    if text.len() == 0u64 { return .Err(farm_err_at(.Invalid, "invalid ticket length", "stdin ticket", "pass one invitation ticket line")) }; .Ok(text)
+}
+priv fn ad_role_has(paths: FarmPaths, role: Role) -> bool needs { FarmOs } fails { FarmError } {
+    let dir = trust_role_dir(paths.trust_dir.clone(), role)?; let seen = trust_peek_role(dir)?; seen is .Some(r) && r == role
+}
+priv fn ad_role_active_trust(paths: FarmPaths, role: Role) -> bool needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let dir = trust_role_dir(paths.trust_dir.clone(), role)?
+    let opened: Result<TrustStore, FarmError> = try trust_open_readonly(dir, role)
+    let t = match opened { .Ok(v) => v, .Err(_) => return false }
+    let active = trust_has_any_active_peer_or_grant(t.clone()); trust_close(t); active
+}
+priv fn ad_other_role_active(paths: FarmPaths, self_role: Role) -> bool needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let other: Role = if self_role == .Home { .Worker } else { .Home }; let p = admin_resolve_role_paths(paths.clone(), other)?; let lock_path = p.1
+    if ad_path_exists(lock_path.clone()) {
+        let fd = FarmOs.open_nofollow(std.bytes.of_str(lock_path), FOS_OPEN_RDWR | FOS_OPEN_CREAT, FOS_MODE_PRIVATE_FILE)
+        if fd >= 0i32 { let rc = FarmOs.flock(fd, FOS_FLOCK_EXCL_NB)
+            if rc != 0i32 { let _ = FarmOs.fd_close(fd); return true }; let _ = FarmOs.flock(fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(fd) }
+    }
+    if !ad_role_has(paths.clone(), other)? { return false }; ad_role_active_trust(paths, other)?
+}
+priv fn ad_set_farm(paths: FarmPaths, on: bool) needs { std.sys.Fs } { let _ = try { config_set_farm_flag(paths.config_dir.clone(), on)?; true } catch { _ => false } }
+priv fn ad_purge_cache(paths: FarmPaths) needs { std.sys.Fs } {
+    let cache = paths.cache_dir.clone(); if !ad_path_exists(cache.clone()) { return }
+    let st = try { std.sys.Fs.lstat(cache.clone())? } catch { _ => return }
+    if st.kind is .Symlink { return }; let _ = try { std.sys.Fs.remove_tree(cache)?; true } catch { _ => false }
+}
+
+priv fn ad_maybe_disable(paths: FarmPaths, role: Role) needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let active = ad_role_active_trust(paths.clone(), role)?; if active { return }
+    if role == .Worker { ad_purge_cache(paths.clone()) }
+    let other = ad_other_role_active(paths.clone(), role)?; if !other { ad_set_farm(paths, false) }
+}
+priv fn ad_worker_identity(paths: FarmPaths) -> (Hash32, bool) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let (sock, _lock) = admin_resolve_role_paths(paths.clone(), .Worker)?; let empty = Vec.new<u8>()
+    let resp: Option<(u8, Vec<u8>)> = match ad_exchange_optional(sock, ADMIN_OP_WHO, empty.view_of(), -1i32) { .Ok(v) => v, .Err(_) => Option.None }
+    if resp is .Some(pair) {
+        let (tag, body) = pair
+        if tag == ad_TAG_WHO { let decoded = ad_decode_who(body.view_of()); if decoded is .Ok(v) {
+            let (id_hex, paired) = v; if is_lower_hex_exact(id_hex.clone(), 64u64) { let raw = hex_decode_32(id_hex)
+                if raw is .Ok(vals) { return (Hash32 { raw: vals }, paired) } } } }
+    }
+    let ro_res: Result<TrustStore, FarmError> = try trust_open_readonly(paths.trust_dir.clone(), .Worker)
+    match ro_res {
+        .Ok(opened) => { let id = trust_id(opened.clone()); let paired = trust_peers(opened.clone()).len() > 0u64; trust_close(opened); return (id, paired) },
+        .Err(_) => {},
+    }
+    let opened = match try trust_open(paths.trust_dir.clone(), .Worker) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == .Conflict {
+                let ro = trust_open_readonly(paths.trust_dir.clone(), .Worker)?;
+                let id = trust_id(ro.clone()); let paired = trust_peers(ro.clone()).len() > 0u64; trust_close(ro); return (id, paired)
+            }
+            fail e
+        },
+    }
+    let id = trust_id(opened.clone()); let paired = trust_peers(opened.clone()).len() > 0u64; trust_close(opened); (id, paired)
+}
+priv fn ad_local_revoke(paths: FarmPaths, role: Role, id_text: str) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let dir = trust_role_dir(paths.trust_dir.clone(), role)?; let opened = trust_open(dir, role)?
+    let t = if role == .Home {
+        let names = trust_names_open(paths.farm_state.clone(), paths.runtime_root.clone(), paths.trust_dir.clone(), paths.config_file.clone())
+        let o2 = opened.clone(); let wrapped: Result<TrustStore, FarmError> = try trust_with_names(mut o2, names)
+        match wrapped { .Ok(v) => v, .Err(e) => { trust_close(opened); fail e } }
+    } else { opened }
+    let t2 = t.clone(); let rr: Result<(), FarmError> = try trust_revoke(mut t2, id_text); trust_close(t)
+    match rr { .Ok(_) => {}, .Err(e) => fail e }
+}
+// ---------------- `--farm-admin` CLI ----------------
+priv fn ad_cli_dispatch(env: FarmEnv, paths: FarmPaths, args: Vec<str>) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { FarmError } {
+    let n = args.len()
+    if n == 1u64 && args[0] == "id" {
+        let (id, paired) = ad_worker_identity(paths)?; ad_stdout_line(if paired { "${hex_32(id.raw)} paired" } else { hex_32(id.raw) })?; return
+    }
+    if n == 3u64 && args[0] == "invite" {
+        let session = args[1].clone(); let lifetime = ad_parse_u64_arg(args[2].clone())?
+        ad_require_pipe("a cloud invitation needs a private stdout pipe")?; ad_require_session(session.clone())?
+        let policy = policy_load(paths.config_dir.clone())?
+        if policy.loopback == policy.relay { fail farm_err_at(.Invalid, "enable relay or loopback in farm-policy.json", "farm-policy.json", "set loopback or relay") }
+        admin_ensure_broker(env.clone(), paths.clone(), .Home, Vec.new<str>())?; let p = admin_resolve_role_paths(paths.clone(), .Home)?
+        let (id, token) = admin_invite(p.0, session, lifetime, policy.loopback, -1i32)?; ad_set_farm(paths.clone(), true)
+        let w = JsonWriter.new(); w.begin_obj(); w.field_str("id", id.clone()); w.field_str("token", token); w.end_obj(); let line = "${JsonWriter.finish(move w)}\n"
+        let delivered = try { ad_stdout_raw(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        if !delivered { let _ = try { let p2 = admin_resolve_role_paths(paths.clone(), .Home)?; admin_revoke(p2.0, id.clone(), -1i32)?; true } catch { _ => false }
+            fail farm_err_at(.Io, "cannot deliver cloud invitation", "stdout", "keep the private invitation pipe open") }
+        return
+    }
+    if n == 2u64 && args[0] == "inspect" {
+        let invite_id = args[1].clone(); let _ = ad_parse_id16(invite_id.clone())?; let p = admin_resolve_role_paths(paths, .Home)?; let sock = p.0; let state = "gone".clone()
+        if ad_path_exists(sock.clone()) {
+            let w = BinWriter.new(); w.lp_str(invite_id); let body = w.finish()
+            let resp_opt: Option<(u8, Vec<u8>)> = match ad_exchange_optional(sock.clone(), ADMIN_OP_INSPECT, body.view_of(), -1i32) {
+                .Ok(v) => v, .Err(e) => { if ad_path_exists(sock.clone()) { fail e }; Option.None } }
+            if resp_opt is .Some(pair) { let (tag, resp) = pair; if tag == ad_TAG_REJECTED { fail ad_reject_err(resp.view_of()) }
+                if tag != ad_TAG_STATE { fail farm_err(.Protocol, "invalid inspection reply") }; let s = ad_decode_str(resp.view_of())?
+                if !(s == "pending" || s == "idle" || s == "busy" || s == "reconnecting" || s == "gone") { fail farm_err(.Protocol, "invalid inspection reply") }; state = s }
+        }
+        ad_stdout_line(state)?; return
+    }
+    if n == 3u64 && args[0] == "health" {
+        let invite_id = args[1].clone(); let status = args[2].clone(); let _ = ad_parse_id16(invite_id.clone())?
+        if !ad_health_ok(status.clone()) { fail farm_err_at(.Invalid, "invalid health status", "health status", "use healthy, unhealthy, terminated or unknown") }
+        let p = admin_resolve_role_paths(paths, .Home)?; let sock = p.0; if !ad_path_exists(sock.clone()) { return }
+        let w = BinWriter.new(); w.lp_str(invite_id); w.lp_str(status); let body = w.finish()
+        let resp_opt: Option<(u8, Vec<u8>)> = match ad_exchange_optional(sock.clone(), ADMIN_OP_HEALTH, body.view_of(), -1i32) {
+            .Ok(v) => v, .Err(e) => { if ad_path_exists(sock.clone()) { fail e }; Option.None } }
+        if resp_opt is .Some(pair) { let (tag, resp) = pair; if tag == ad_TAG_REJECTED { fail ad_reject_err(resp.view_of()) }
+            if !(tag == ad_TAG_OK && resp.len() == 0u64) { fail farm_err(.Protocol, "invalid health reply") } }; return
+    }
+    if n >= 3u64 && args[0] == "permit" {
+        let tail_ok = n == 3u64 || (n == 4u64 && args[3] == "--cloud-only")
+        if tail_ok {
+            ad_require_pipe("a render permit needs a private stdout pipe")?; let session = args[1].clone()
+            ad_require_session(session.clone())?; let ids = ad_permit_ids(args[2].clone())?
+            let p = admin_resolve_role_paths(paths, .Home)?
+            if !ad_path_exists(p.0.clone()) { fail farm_err_at(.Io, "home broker is not running", "home admin socket", "start the home broker first") }
+            let permit = admin_permit(p.0, session, ids, n == 4u64, -1i32)?; if !is_lower_hex_exact(permit.clone(), 32u64) { fail farm_err(.Protocol, "invalid render permit") }
+            ad_stdout_line(permit)?; return
+        }
+    }
+    if n == 3u64 && args[0] == "host" {
+        let session = args[1].clone(); let worker = args[2].clone(); ad_require_session(session.clone())?
+        if !is_lower_hex_exact(worker.clone(), 64u64) { fail farm_err_at(.Invalid, "invalid worker ID", "worker ID", "pass 64 lowercase hexadecimal characters") }
+        admin_ensure_broker(env.clone(), paths.clone(), .Home, Vec.new<str>())?; let p = admin_resolve_role_paths(paths.clone(), .Home)?
+        let ticket = admin_host(p.0, session, worker, -1i32)?; ad_set_farm(paths, true)
+        if ticket is .Some(tk) { let (_home, _invite, _expires, text) = tk; let parsed = invite_decode_lan(text.clone())?
+            ad_eprintln("home ${hex_32(parsed.home.id.raw)}"); ad_eprintln("invite ${hex_16(parsed.id.raw)} expires at ${parsed.expires_at} (Unix seconds)")
+            ad_stdout_line(text)? } else { ad_eprintln("session authorized for ${worker}") }
+        return
+    }
+    if n == 3u64 && args[0] == "unhost" {
+        let session = args[1].clone(); let worker = args[2].clone(); ad_require_session(session.clone())?
+        if !is_lower_hex_exact(worker.clone(), 64u64) { fail farm_err_at(.Invalid, "invalid worker ID", "worker ID", "pass 64 lowercase hexadecimal characters") }
+        if !ad_role_has(paths.clone(), .Home)? {
+            fail farm_err_at(.Invalid, "this installation is not a farm home", "unhost", "run unhost on the installation that hosts the worker") }
+        admin_ensure_broker(env.clone(), paths.clone(), .Home, Vec.new<str>())?; let p = admin_resolve_role_paths(paths.clone(), .Home)?
+        admin_unhost(p.0, session, worker, -1i32)?; ad_maybe_disable(paths, .Home)?; return
+    }
+    if n == 1u64 && args[0] == "join" {
+        let ticket = ad_read_ticket()?; let (worker_id, _paired) = ad_worker_identity(paths.clone())?
+        let parsed = invite_parse_for_worker(ticket.clone(), worker_id)?;
+        ad_eprintln("home ${hex_32(parsed.addr.id.raw)} (compare on your trusted channel)")
+        admin_ensure_broker(env.clone(), paths.clone(), .Worker, Vec.new<str>())?; let p = admin_resolve_role_paths(paths.clone(), .Worker)?
+        let _ = try { admin_join(p.0, ticket.clone(), -1i32)?; true } catch { FarmError { kind, message, where_at, fix } => {
+            let needle = std.text.trim(ticket.clone()); let msg = if needle.len() > 0u64 { std.text.replace(message, needle, "<redacted>") } else { message }
+            fail farm_err_at(kind, msg, where_at, fix) } }
+        ad_set_farm(paths, true); return
+    }
+    if n == 1u64 && args[0] == "cloud-providers" {
+        ad_require_pipe("cloud-providers needs a private stdout pipe")?; if !ad_role_has(paths.clone(), .Worker)? {
+            fail farm_err_at(.Invalid, "this machine is not a paired LAN worker; run `ba worker join` first", "cloud-providers", "pair this machine with a Home broker") }
+        admin_ensure_broker(env.clone(), paths.clone(), .Worker, Vec.new<str>())?; let p = admin_resolve_role_paths(paths, .Worker)?
+        let cat = admin_cloud_providers(p.0, -1i32)?; ad_stdout_raw(cat.view_of())?; return
+    }
+    if n == 1u64 && args[0] == "cloud-forward-prepare" {
+        ad_require_pipe("cloud-forward-prepare needs a private stdout pipe")?; if !ad_role_has(paths.clone(), .Worker)? {
+            fail farm_err_at(.Invalid, "this machine is not a paired LAN worker; run `ba worker join` first", "cloud-forward-prepare", "pair this machine with a Home broker") }
+        let raw = ad_read_stdin_all()?; ad_sel_check(raw.view_of())?; admin_ensure_broker(env.clone(), paths.clone(), .Worker, Vec.new<str>())?
+        let p = admin_resolve_role_paths(paths, .Worker)?; let permit = admin_cloud_forward_prepare(p.0, raw.view_of(), -1i32)?
+        if !is_lower_hex_exact(permit.clone(), 32u64) { fail farm_err_at(.Protocol, "invalid cloud-forward permit", "admin reply", "restart the worker broker") }
+        ad_stdout_line(permit)?; return
+    }
+    if n == 1u64 && args[0] == "resume" {
+        admin_ensure_broker(env.clone(), paths.clone(), .Worker, Vec.new<str>())?; let p = admin_resolve_role_paths(paths.clone(), .Worker)?
+        admin_resume(p.0, -1i32)?; ad_set_farm(paths, true); return
+    }
+    if n == 2u64 && args[0] == "revoke" {
+        let id_text = args[1].clone(); if !(is_lower_hex_exact(id_text.clone(), 32u64) || is_lower_hex_exact(id_text.clone(), 64u64)) {
+            fail farm_err_at(.Invalid, "invalid worker or invitation ID", "revoke ID", "pass 64 or 32 lowercase hexadecimal characters") }
+        let roles = Vec.new<Role>(); if ad_role_has(paths.clone(), .Home)? { roles.push(.Home) }; if ad_role_has(paths.clone(), .Worker)? { roles.push(.Worker) }
+        if roles.len() == 0u64 { fail farm_err_at(.NotFound, "no farm trust store found on this installation", "revoke", "pair or host a worker first") }
+        let revoked_any = false; let last_err = ""; let has_last = false
+        for role in roles {
+            let p = admin_resolve_role_paths(paths.clone(), role)?; let w = BinWriter.new(); w.lp_str(id_text.clone()); let body = w.finish()
+            let resp_opt: Option<(u8, Vec<u8>)> = match ad_exchange_optional(p.0, ADMIN_OP_REVOKE, body.view_of(), -1i32) { .Ok(v) => v, .Err(_) => Option.None }
+            if resp_opt is .Some(pair) {
+                let (tag, resp) = pair
+                if tag == ad_TAG_OK && resp.len() == 0u64 { revoked_any = true; if role == .Worker { ad_maybe_disable(paths.clone(), role)? } }
+                else { if tag == ad_TAG_REJECTED { let e = ad_reject_err(resp.view_of()); last_err = e.message } else { last_err = "revocation failed".clone() }; has_last = true }
+            } else {
+                let removed = try { ad_local_revoke(paths.clone(), role, id_text.clone())?; true } catch {
+                    FarmError { message, .. } => { last_err = message; has_last = true; false } }
+                if removed { revoked_any = true; ad_maybe_disable(paths.clone(), role)? }
+            }
+        }
+        if !revoked_any { let msg = if has_last { last_err } else { "unknown worker, home or invitation '${id_text}'" }
+            fail farm_err_at(.NotFound, msg, "revoke", "pass a known worker or invitation ID") }
+        return
+    }
+    fail farm_err_at(.Invalid, "invalid worker administration request", "farm-admin",
+        "pass id, invite, inspect, health, permit, host, unhost, join, cloud-providers, cloud-forward-prepare, resume or revoke")
+}
+pub fn admin_run_cli(env: FarmEnv, args: Vec<str>) -> i32 needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let code = try { let paths = ad_env_paths(env.clone())?; ad_cli_dispatch(env, paths, args)?; 0i32 } catch {
+        FarmError { kind, message, where_at, fix } => { let e = FarmError { kind, message, where_at, fix }; ad_eprintln("ba: ${ad_diag(e)}"); 1i32 }
+    }
+    code
+}

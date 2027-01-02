@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+pub const TR_STORE_VERSION: u8 = 1u8
+pub const TR_STATE_FILE: str = "workers.json"
+pub const TR_KEY_FILE: str = "identity.key"
+pub const TR_LOCK_FILE: str = "lock"
+pub const TR_SESSIONS_FILE: str = "sessions.json"
+pub const TR_KEY_MAGIC: [u8; 22] = b"baku.farm.identity.v1\n"
+pub const TR_KEY_MAGIC_DPAPI: [u8; 28] = b"baku.farm.identity.dpapi.v1\n"
+priv const ti_NAMES_DOMAIN: [u8; 17] = b"baku/farm/names/1"
+priv const ti_DOMAIN_LAN: [u8; 13] = b"baku/invite/1"
+priv const ti_DOMAIN_CLOUD: [u8; 19] = b"baku/cloud/invite/1"
+pub struct TrustNames { pub dir: str, pub scope: Hash32 }
+pub struct TrPeer { pub id: Hash32, pub role: Role, pub grants: Vec<Id16>, pub paired_at: Option<u64>, pub routes: Vec<Route>, pub revoked_at: Option<u64> }
+pub struct TrInvite { pub id: Id16, pub worker: Hash32, pub grant: Id16, pub token_digest: Hash32, pub expires_at: u64, pub deadline_ms: u64 }
+pub struct TrPending { pub id: Hash32, pub routes: Vec<Route>, pub at: u64 }
+pub struct TrState {
+    pub v: u8, pub role: Role, pub self_id: Hash32, pub epoch: u64,
+    pub peers: Vec<TrPeer>, pub invites: Vec<TrInvite>, pub pending_home: Option<TrPending>,
+}
+pub struct TiBinding { pub session: str, pub nonce: Id16, pub documents: Vec<(Hash32, Id16)> }
+pub fn tr_digest_lan(id: Id16, token: Hash32) -> Hash32 {
+    let v = Vec.with_capacity<u8>(61u64); v.push_bytes(ti_DOMAIN_LAN); v.push_bytes(id.raw); v.push_bytes(token.raw)
+    Hash32 { raw: sha256_bytes(v.view_of()) }
+}
+pub fn tr_digest_cloud(id: Id16, nonce: Hash32) -> Hash32 {
+    let v = Vec.with_capacity<u8>(67u64); v.push_bytes(ti_DOMAIN_CLOUD); v.push_bytes(id.raw); v.push_bytes(nonce.raw)
+    Hash32 { raw: sha256_bytes(v.view_of()) }
+}
+priv fn ti_hex_digit(v: u8) -> str { let d = "0123456789abcdef"; let i = v.to_u64(); d[i..i + 1u64].clone() }
+priv fn ti_hex4(v: u16) -> str {
+    let x = v.to_u32(); let s = ti_hex_digit(((x >> 12u32) & 15u32).to_u8())
+    s = "${s}${ti_hex_digit(((x >> 8u32) & 15u32).to_u8())}"
+    s = "${s}${ti_hex_digit(((x >> 4u32) & 15u32).to_u8())}"
+    "${s}${ti_hex_digit((x & 15u32).to_u8())}"
+}
+priv fn ti_v6_host(o: [u8; 16]) -> str {
+    let s = "["
+    for i in 0..8u64 {
+        if i > 0u64 { s = "${s}:" }
+        let hi = o[i * 2u64].to_u16(); let lo = o[i * 2u64 + 1u64].to_u16()
+        s = "${s}${ti_hex4((hi << 8u16) | lo)}"
+    }
+    "${s}]"
+}
+priv fn ti_relay_route_ok(raw: str) -> bool {
+    let n = raw.len(); if n == 0u64 { return false }
+    for i in 0..n { let b = raw.byte(i); if b <= 0x20u8 || b >= 0x7fu8 || b == '@' || b == '?' || b == '#' { return false } }
+    let l = std.text.ascii_lower_str(raw)
+    let se: u64 = if std.text.starts_with(l, "https://") { 8u64 } else if std.text.starts_with(l, "http://") { 7u64 } else { return false }
+    if n <= se { return false }
+    let ae = n; let j = se
+    while j < n { if raw.byte(j) == '/' { ae = j; break }; j = j + 1u64 }
+    if ae <= se { return false }
+    if raw.byte(se) == '[' {
+        let rb: i64 = -1i64; let k = se + 1u64
+        while k < ae { if raw.byte(k) == ']' { rb = k.to_i64(); break }; k = k + 1u64 }
+        return rb > se.to_i64() + 1i64
+    }
+    let k = se
+    while k < ae { if raw.byte(k) == ':' { return k > se }; k = k + 1u64 }
+    true
+}
+pub fn tr_route_ok(r: Route) -> bool {
+    match r {
+        .Relay { url } => ti_relay_route_ok(url),
+        .Ipv4 { octets: o, port } => {
+            if port == 0u16 { return false }
+            if o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8 { return false }
+            if o[0] == 255u8 && o[1] == 255u8 && o[2] == 255u8 && o[3] == 255u8 { return false }
+            (o[0] & 0xf0u8) != 224u8
+        },
+        .Ipv6 { octets: o, port } => {
+            if port == 0u16 { return false }
+            let all0 = true; for i in 0..16u64 { if o[i] != 0u8 { all0 = false } }
+            if all0 { return false }
+            o[0] != 0xffu8
+        },
+    }
+}
+pub fn tr_routes_check(routes: Vec<Route>) -> () fails { FarmError } {
+    for r in routes { if !tr_route_ok(r) { fail farm_err(.Invalid, "route is not permitted by the farm route policy") } }
+}
+priv fn ti_parse_hex_group(s: str) -> Option<u16> {
+    if s.len() == 0u64 || s.len() > 4u64 { return .None }
+    let v: u16 = 0u16
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u16 = if b >= '0' && b <= '9' { (b - '0').to_u16() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u16() + 10u16 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u16() + 10u16 } else { return .None }
+        v = v * 16u16 + d
+    }
+    .Some(v)
+}
+priv fn ti_split_colon(s: str) -> Vec<str> {
+    let out = Vec.new<str>(); let start: u64 = 0u64; let i: u64 = 0u64
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == ':' { out.push(s[start..i].clone()); start = i + 1u64 }
+        i = i + 1u64
+    }
+    out
+}
+priv fn ti_parse_v6(s: str) -> Option<[u8; 16]> {
+    if s.len() == 0u64 { return .None }
+    let dc: i64 = -1i64; for i in 0..s.len() - 1u64 { if s.byte(i) == ':' && s.byte(i + 1u64) == ':' { dc = i.to_i64(); break } }
+    let groups = Vec.new<u16>()
+    if dc < 0i64 {
+        let parts = ti_split_colon(s); if parts.len() != 8u64 { return .None }
+        for p in parts { let .Some(g) = ti_parse_hex_group(p) else { return .None }; groups.push(g) }
+    } else {
+        let d = dc.to_u64(); let lp = if d > 0u64 { ti_split_colon(s[0u64..d].clone()) } else { Vec.new<str>() }
+        let rp = if d + 2u64 < s.len() { ti_split_colon(s[d + 2u64..s.len()].clone()) } else { Vec.new<str>() }
+        let lc = lp.len(); let rc = rp.len(); if lc + rc >= 8u64 { return .None }
+        for p in lp { let .Some(g) = ti_parse_hex_group(p) else { return .None }; groups.push(g) }
+        let z: u64 = 0u64; while z < 8u64 - lc - rc { groups.push(0u16); z = z + 1u64 }
+        for p in rp { let .Some(g) = ti_parse_hex_group(p) else { return .None }; groups.push(g) }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for gi in 0..8u64 { let g = groups[gi]; out[gi * 2u64] = (g >> 8u16).to_u8(); out[gi * 2u64 + 1u64] = (g & 255u16).to_u8() }
+    .Some(out)
+}
+priv fn ti_port_u16(s: str) -> Option<u16> {
+    let .Some(v) = parse_u64_strict(s) else { return .None }
+    if v == 0u64 || v > 65535u64 { return .None }
+    .Some(v.to_u16())
+}
+priv fn ti_parse_route_str(s: str) -> Option<Route> {
+    if s.len() == 0u64 { return .None }
+    if s.byte(0u64) == '[' {
+        let rb: i64 = -1i64; for k in 1..s.len() { if s.byte(k) == ']' { rb = k.to_i64(); break } }
+        if rb < 2i64 { return .None }
+        let close = rb.to_u64(); if close + 2u64 >= s.len() || s.byte(close + 1u64) != ':' { return .None }
+        let .Some(port) = ti_port_u16(s[close + 2u64..s.len()].clone()) else { return .None }
+        let .Some(octets) = ti_parse_v6(s[1u64..close].clone()) else { return .None }
+        return .Some(.Ipv6 { octets: octets, port: port })
+    }
+    let colon: i64 = -1i64; for k in 0..s.len() { if s.byte(k) == ':' { colon = k.to_i64(); break } }
+    if colon <= 0i64 { return .None }
+    let port_part = s[colon.to_u64() + 1u64..s.len()].clone(); if std.text.contains(port_part, ":") { return .None }
+    let .Some(port) = ti_port_u16(port_part) else { return .None }
+    let parts = ti_split_dot(s[0u64..colon.to_u64()].clone()); if parts.len() != 4u64 { return .None }
+    let octets: [u8; 4] = [0u8; 4]
+    for i in 0..4u64 { let .Some(v) = parse_u64_strict(parts[i]) else { return .None }; if v > 255u64 { return .None }; octets[i] = v.to_u8() }
+    .Some(.Ipv4 { octets: octets, port: port })
+}
+priv fn ti_split_dot(s: str) -> Vec<str> {
+    let out = Vec.new<str>(); let start: u64 = 0u64; let i: u64 = 0u64
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == '.' { out.push(s[start..i].clone()); start = i + 1u64 }
+        i = i + 1u64
+    }
+    out
+}
+priv fn ti_corrupt(path: str) -> FarmError { farm_err(.Corrupt, "the farm trust store ${path} is corrupt; refusing to guess at it") }
+priv fn ti_field(c: std.json.Cursor, key: str, path: str) -> Option<std.json.Cursor> fails { FarmError } {
+    let r = try { c.get_field(key)? } catch { _ => fail ti_corrupt(path) }; r
+}
+priv fn ti_str(c: std.json.Cursor, key: str, path: str) -> str fails { FarmError } {
+    let .Some(n) = ti_field(c, key, path)? else { fail ti_corrupt(path) }; try { n.as_str()? } catch { _ => fail ti_corrupt(path) }
+}
+priv fn ti_u64(c: std.json.Cursor, key: str, path: str) -> u64 fails { FarmError } {
+    let .Some(n) = ti_field(c, key, path)? else { fail ti_corrupt(path) }; try { n.as_u64()? } catch { _ => fail ti_corrupt(path) }
+}
+priv fn ti_nullable_u64(c: std.json.Cursor, key: str, path: str) -> Option<u64> fails { FarmError } {
+    let .Some(n) = ti_field(c, key, path)? else { fail ti_corrupt(path) }
+    let k = try { n.kind()? } catch { _ => fail ti_corrupt(path) }; if k is .Null { return .None }
+    let v = try { n.as_u64()? } catch { _ => fail ti_corrupt(path) }; .Some(v)
+}
+priv fn ti_hex16(s: str, path: str) -> Id16 fails { FarmError } {
+    match hex_decode_16(s) { .Ok(raw) => Id16 { raw: raw }, .Err(_) => { fail ti_corrupt(path) } }
+}
+priv fn ti_hex32(s: str, path: str) -> Hash32 fails { FarmError } {
+    match hex_decode_32(s) { .Ok(raw) => Hash32 { raw: raw }, .Err(_) => { fail ti_corrupt(path) } }
+}
+priv fn ti_write_id_array(mut w: JsonWriter, id: Id16) {
+    w.begin_arr(); for i in 0..16u64 { w.u64(id.raw[i].to_u64()) }; w.end_arr()
+}
+priv fn ti_write_routes(mut w: JsonWriter, routes: Vec<Route>) {
+    w.begin_arr()
+    for r in routes {
+        w.begin_obj()
+        match r {
+            .Relay { url } => { w.key("Relay"); w.str(url) },
+            .Ipv4 { octets: o, port } => { w.key("Ip"); w.str("${o[0]}.${o[1]}.${o[2]}.${o[3]}:${port}") },
+            .Ipv6 { octets: o, port } => { w.key("Ip"); w.str("${ti_v6_host(o)}:${port}") },
+        }
+        w.end_obj()
+    }
+    w.end_arr()
+}
+priv fn ti_parse_routes_field(c: std.json.Cursor, path: str) -> Vec<Route> fails { FarmError } {
+    let out = Vec.new<Route>(); let .Some(n) = ti_field(c, "routes", path)? else { fail ti_corrupt(path) }
+    let k = try { n.kind()? } catch { _ => fail ti_corrupt(path) }; if !(k is .Array) { fail ti_corrupt(path) }
+    let cur = n
+    while true {
+        let eo = try { cur.next_elem()? } catch { _ => fail ti_corrupt(path) }; let .Some(ec) = eo else { break }
+        let ek = try { ec.kind()? } catch { _ => fail ti_corrupt(path) }; if !(ek is .Object) { fail ti_corrupt(path) }
+        let cur2 = ec; let .Some(f) = (try { cur2.next_field()? } catch { _ => fail ti_corrupt(path) }) else { fail ti_corrupt(path) }
+        let rk = try { f.key_str()? } catch { _ => fail ti_corrupt(path) }
+        let extra = try { cur2.next_field()? } catch { _ => fail ti_corrupt(path) }; if extra is .Some { fail ti_corrupt(path) }
+        let rv = try { f.value.as_str()? } catch { _ => fail ti_corrupt(path) }
+        if rk == "Relay" { out.push(.Relay { url: rv.clone() }) }
+        else if rk == "Ip" { let .Some(r) = ti_parse_route_str(rv) else { fail ti_corrupt(path) }; out.push(r) }
+        else { fail ti_corrupt(path) }
+    }
+    out
+}
+priv fn ti_keys_ok(c: std.json.Cursor, keys: [str], path: str) -> () fails { FarmError } {
+    let ck = json_obj_check_keys(c, keys)
+    match ck { .Ok(_) => {}, .Err(_) => { fail ti_corrupt(path) } }
+}
+priv fn ti_parse_peer_node(c: std.json.Cursor, path: str) -> TrPeer fails { FarmError } {
+    let k = try { c.kind()? } catch { _ => fail ti_corrupt(path) }; if !(k is .Object) { fail ti_corrupt(path) }
+    ti_keys_ok(c, ["id", "role", "grants", "paired_at", "routes", "revoked_at"], path)?
+    let id = ti_hex32(ti_str(c, "id", path)?, path)?; let .Some(role) = Role.from_str(ti_str(c, "role", path)?) else { fail ti_corrupt(path) }
+    let grants = Vec.new<Id16>(); let .Some(gn) = ti_field(c, "grants", path)? else { fail ti_corrupt(path) }
+    let gk = try { gn.kind()? } catch { _ => fail ti_corrupt(path) }; if !(gk is .Array) { fail ti_corrupt(path) }
+    let gcur = gn
+    while true {
+        let eo = try { gcur.next_elem()? } catch { _ => fail ti_corrupt(path) }; let .Some(ec) = eo else { break }
+        let gs = try { ec.as_str()? } catch { _ => fail ti_corrupt(path) }; grants.push(ti_hex16(gs, path)?)
+    }
+    let paired_at = ti_nullable_u64(c, "paired_at", path)?; let routes = ti_parse_routes_field(c, path)?
+    let revoked_at = ti_nullable_u64(c, "revoked_at", path)?
+    TrPeer { id: id, role: role, grants: grants, paired_at: paired_at, routes: routes, revoked_at: revoked_at }
+}
+priv fn ti_parse_invite_node(c: std.json.Cursor, path: str) -> TrInvite fails { FarmError } {
+    let k = try { c.kind()? } catch { _ => fail ti_corrupt(path) }; if !(k is .Object) { fail ti_corrupt(path) }
+    ti_keys_ok(c, ["id", "worker", "grant", "token_digest", "expires_at"], path)?
+    let id = ti_hex16(ti_str(c, "id", path)?, path)?; let worker = ti_hex32(ti_str(c, "worker", path)?, path)?
+    let grant = ti_hex16(ti_str(c, "grant", path)?, path)?; let digest = ti_hex32(ti_str(c, "token_digest", path)?, path)?
+    let expires_at = ti_u64(c, "expires_at", path)?
+    TrInvite { id: id, worker: worker, grant: grant, token_digest: digest, expires_at: expires_at, deadline_ms: 0u64 }
+}
+priv fn ti_parse_pending_node(c: std.json.Cursor, path: str) -> TrPending fails { FarmError } {
+    let k = try { c.kind()? } catch { _ => fail ti_corrupt(path) }; if !(k is .Object) { fail ti_corrupt(path) }
+    ti_keys_ok(c, ["id", "routes", "at"], path)?
+    let id = ti_hex32(ti_str(c, "id", path)?, path)?; let routes = ti_parse_routes_field(c, path)?
+    TrPending { id: id, routes: routes, at: ti_u64(c, "at", path)? }
+}
+priv fn ti_role_counterpart(r: Role) -> Role { if r == .Home { .Worker } else { .Home } }
+priv fn ti_short_id(id: Hash32) -> str { hex_encode(id.raw[0u64..5u64]) }
+pub fn tr_validate_state(s: TrState, role: Role, self_id: Hash32, path: str) -> () fails { FarmError } {
+    if s.v != TR_STORE_VERSION { fail farm_err(.Corrupt, "${path} has version ${s.v.to_u64()}, expected 1") }
+    if s.role != role || !hash32_eq(s.self_id, self_id) || s.epoch < 1u64 { fail ti_corrupt(path) }
+    let seen = Vec.new<Hash32>(); let cp = ti_role_counterpart(role)
+    for p in s.peers {
+        for q in seen { if hash32_eq(q, p.id) { fail ti_corrupt(path) } }
+        seen.push(p.id)
+        if hash32_eq(p.id, self_id) || p.role != cp { fail ti_corrupt(path) }
+        for r in p.routes.clone() { if !tr_route_ok(r) { fail ti_corrupt(path) } }
+        if p.revoked_at is .Some && (p.grants.len() != 0u64 || p.paired_at is .Some) { fail ti_corrupt(path) }
+    }
+    let seen_inv = Vec.new<Id16>()
+    for inv in s.invites {
+        if role != .Home { fail ti_corrupt(path) }
+        for q in seen_inv { if id16_eq(q, inv.id) { fail ti_corrupt(path) } }
+        seen_inv.push(inv.id)
+        if hash32_eq(inv.worker, self_id) || inv.expires_at == 0u64 { fail ti_corrupt(path) }
+    }
+    if s.pending_home is .Some(home) {
+        if role == .Home || hash32_eq(home.id, self_id) { fail ti_corrupt(path) }
+        for r in home.routes { if !tr_route_ok(r) { fail ti_corrupt(path) } }
+    }
+}
+pub fn ti_state_parse(bytes: [u8], path: str, role: Role, self_id: Hash32) -> TrState fails { FarmError } {
+    let root = match json_parse_strict_doc(bytes) { .Ok(r) => r, .Err(_) => fail ti_corrupt(path) }
+    let k = try { root.kind()? } catch { _ => fail ti_corrupt(path) }
+    if !(k is .Object) { fail ti_corrupt(path) }
+    ti_keys_ok(root, ["v", "role", "self_id", "epoch", "peers", "invites", "pending_home"], path)?
+    let v64 = ti_u64(root, "v", path)?; if v64 > 255u64 { fail ti_corrupt(path) }
+    let .Some(srole) = Role.from_str(ti_str(root, "role", path)?) else { fail ti_corrupt(path) }
+    let sid = ti_hex32(ti_str(root, "self_id", path)?, path)?
+    let epoch = ti_u64(root, "epoch", path)?
+    let peers = Vec.new<TrPeer>(); let pn_opt = ti_field(root, "peers", path)?
+    if pn_opt is .Some(pn) {
+        let pk = try { pn.kind()? } catch { _ => fail ti_corrupt(path) }
+        if !(pk is .Array) { fail ti_corrupt(path) }
+        let cur = pn
+        while true {
+            let eo = try { cur.next_elem()? } catch { _ => fail ti_corrupt(path) }
+            let .Some(ec) = eo else { break }
+            peers.push(ti_parse_peer_node(ec, path)?)
+        }
+    }
+    let invites = Vec.new<TrInvite>(); let in_opt = ti_field(root, "invites", path)?
+    if in_opt is .Some(inv) {
+        let ik = try { inv.kind()? } catch { _ => fail ti_corrupt(path) }
+        if !(ik is .Array) { fail ti_corrupt(path) }
+        let cur = inv
+        while true {
+            let eo = try { cur.next_elem()? } catch { _ => fail ti_corrupt(path) }
+            let .Some(ec) = eo else { break }
+            invites.push(ti_parse_invite_node(ec, path)?)
+        }
+    }
+    let pending: Option<TrPending> = .None
+    let ph_opt = ti_field(root, "pending_home", path)?
+    if ph_opt is .Some(ph) {
+        let hk = try { ph.kind()? } catch { _ => fail ti_corrupt(path) }
+        if !(hk is .Null) { pending = .Some(ti_parse_pending_node(ph, path)?) }
+    }
+    let s = TrState { v: v64.to_u8(), role: srole, self_id: sid, epoch: epoch, peers: peers, invites: invites, pending_home: pending }
+    let check = s.clone(); tr_validate_state(check, role, self_id, path)?; s
+}
+pub fn ti_state_encode(s: TrState) -> Vec<u8> {
+    let w = JsonWriter.new(); w.begin_obj()
+    w.field_u64("v", s.v.to_u64()); w.field_str("role", s.role.as_str())
+    w.field_str("self_id", hex_32(s.self_id.raw)); w.field_u64("epoch", s.epoch)
+    w.key("peers"); w.begin_arr()
+    for p in s.peers {
+        w.begin_obj(); w.field_str("id", hex_32(p.id.raw)); w.field_str("role", p.role.as_str())
+        w.key("grants"); w.begin_arr(); for g in p.grants { w.str(hex_16(g.raw)) }; w.end_arr()
+        w.field_opt_u64("paired_at", p.paired_at); w.key("routes"); ti_write_routes(mut w, p.routes)
+        w.field_opt_u64("revoked_at", p.revoked_at); w.end_obj()
+    }
+    w.end_arr(); w.key("invites"); w.begin_arr()
+    for inv in s.invites {
+        w.begin_obj(); w.field_str("id", hex_16(inv.id.raw)); w.field_str("worker", hex_32(inv.worker.raw))
+        w.field_str("grant", hex_16(inv.grant.raw)); w.field_str("token_digest", hex_32(inv.token_digest.raw))
+        w.field_u64("expires_at", inv.expires_at); w.end_obj()
+    }
+    w.end_arr(); w.key("pending_home")
+    match s.pending_home {
+        .Some(home) => {
+            w.begin_obj(); w.field_str("id", hex_32(home.id.raw)); w.key("routes")
+            ti_write_routes(mut w, home.routes); w.field_u64("at", home.at); w.end_obj()
+        },
+        .None => w.null(),
+    }
+    w.end_obj(); std.bytes.of_str(JsonWriter.finish(move w))
+}
+priv fn ti_scope_path(p: str) -> str { if farm_is_windows() { std.path.normalize_in(std.path.host_flavor(), p) } else { p.clone() } }
+pub fn trust_names_open(state: str, runtime: str, config: str, file: str) -> TrustNames {
+    let v = Vec.with_capacity<u8>(128u64); v.push_bytes(ti_NAMES_DOMAIN)
+    v.push_byte(0u8); v.push_str(ti_scope_path(state)); v.push_byte(0u8); v.push_str(ti_scope_path(runtime))
+    v.push_byte(0u8); v.push_str(ti_scope_path(config)); v.push_byte(0u8); v.push_str(ti_scope_path(file))
+    let h = sha256_bytes(v.view_of())
+    TrustNames { dir: farm_path_join(state, "names-${hex_encode(h)}"), scope: Hash32 { raw: h } }
+}
+pub fn trust_names_scope(n: TrustNames) -> Hash32 { n.scope }
+pub fn trust_names_dir(n: TrustNames) -> str { n.dir.clone() }
+pub fn trust_names_grant_id(scope: Hash32, nonce: Id16, session: str) -> Id16 {
+    let v = Vec.with_capacity<u8>(32u64 + 16u64 + session.len()); v.push_bytes(scope.raw); v.push_bytes(nonce.raw); v.push_str(session)
+    let h = sha256_bytes(v.view_of()); let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = h[i] }
+    Id16 { raw: out }
+}
+priv fn ti_parse_id_array(c: std.json.Cursor, path: str) -> Id16 fails { FarmError } {
+    let k = try { c.kind()? } catch { _ => fail ti_corrupt(path) }; if !(k is .Array) { fail ti_corrupt(path) }
+    let raw: [u8; 16] = [0u8; 16]; let cur = c; let count: u64 = 0u64
+    while true {
+        let eo = try { cur.next_elem()? } catch { _ => fail ti_corrupt(path) }; let .Some(ec) = eo else { break }
+        if count >= 16u64 { fail ti_corrupt(path) }
+        let v = try { ec.as_u64()? } catch { _ => fail ti_corrupt(path) }; if v > 255u64 { fail ti_corrupt(path) }
+        raw[count] = v.to_u8(); count = count + 1u64
+    }
+    if count != 16u64 { fail ti_corrupt(path) }
+    Id16 { raw: raw }
+}
+priv fn ti_names_corrupt(path: str) -> FarmError { farm_err(.Corrupt, "the farm sessions index ${path} is corrupt; refusing to guess at it") }
+pub fn ti_names_read(n: TrustNames) -> Vec<TiBinding> needs { FarmOs } fails { FarmError } {
+    let out = Vec.new<TiBinding>(); let path = farm_path_join(n.dir, TR_SESSIONS_FILE)
+    let .Some(bytes) = trust_read_private_anchored(n.dir, TR_SESSIONS_FILE, std.u64.MAX)? else { return out }
+    let root = match json_parse_strict_doc(bytes.view_of()) { .Ok(r) => r, .Err(_) => fail ti_names_corrupt(path) }
+    let rk = try { root.kind()? } catch { _ => fail ti_names_corrupt(path) }; if !(rk is .Object) { fail ti_names_corrupt(path) }
+    let cur = root
+    while true {
+        let .Some(f) = (try { cur.next_field()? } catch { _ => fail ti_names_corrupt(path) }) else { break }
+        let session = try { f.key_str()? } catch { _ => fail ti_names_corrupt(path) }
+        let bn = f.value; let bk = try { bn.kind()? } catch { _ => fail ti_names_corrupt(path) }; if !(bk is .Object) { fail ti_names_corrupt(path) }
+        let ck = json_obj_check_keys(bn, ["nonce", "documents"]); match ck { .Ok(_) => {}, .Err(_) => { fail ti_names_corrupt(path) } }
+        let .Some(nn) = ti_field(bn, "nonce", path)? else { fail ti_names_corrupt(path) }; let nonce = ti_parse_id_array(nn, path)?
+        let .Some(dn) = ti_field(bn, "documents", path)? else { fail ti_names_corrupt(path) }
+        let dk = try { dn.kind()? } catch { _ => fail ti_names_corrupt(path) }; if !(dk is .Object) { fail ti_names_corrupt(path) }
+        let docs = Vec.new<(Hash32, Id16)>(); let dcur = dn
+        while true {
+            let .Some(df) = (try { dcur.next_field()? } catch { _ => fail ti_names_corrupt(path) }) else { break }
+            let pkh = try { df.key_str()? } catch { _ => fail ti_names_corrupt(path) }
+            let peer = ti_hex32(pkh, path)?; let did = ti_parse_id_array(df.value, path)?; docs.push((peer, did))
+        }
+        out.push(TiBinding { session: session.clone(), nonce: nonce, documents: docs })
+    }
+    out
+}
+pub fn ti_names_write(n: TrustNames, bindings: Vec<TiBinding>) needs { FarmOs } fails { FarmError } {
+    let d = trust_open_private_dir(n.dir, true)?; let _ = FarmOs.fd_close(d)
+    let w = JsonWriter.new(); w.begin_obj()
+    for b in bindings {
+        w.key(b.session); w.begin_obj(); w.key("nonce"); ti_write_id_array(mut w, b.nonce); w.key("documents"); w.begin_obj()
+        for doc in b.documents { w.key(hex_32(doc.0.raw)); ti_write_id_array(mut w, doc.1) }
+        w.end_obj(); w.end_obj()
+    }
+    w.end_obj(); let bytes = std.bytes.of_str(JsonWriter.finish(move w))
+    trust_write_atomic_anchored(n.dir, TR_SESSIONS_FILE, bytes.view_of())?
+}
+pub fn trust_names_lookup(n: TrustNames, session: str) -> Option<Id16> needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let bindings = ti_names_read(n)?
+    for b in bindings { if b.session == session { return .Some(trust_names_grant_id(n.scope, b.nonce, session)) } }
+    .None
+}

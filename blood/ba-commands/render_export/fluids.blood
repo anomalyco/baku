@@ -3084,7 +3084,7 @@ priv fn sim_confined_read(path: str, strict_root: Option<str>) -> Result<(str, V
             }
         },
     }
-    let data: Vec<u8> = match ba_commands.render_export.policy.read_verified_asset(canonical.clone(), strict_root, ba_farm.MAX_SCENE_BYTES) {
+    let data: Vec<u8> = match ba_commands.render_export.policy.read_verified_asset(canonical.clone(), strict_root, std.u64.MAX) {
         .Ok(b) => b,
         .Err(err) => {
             let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())

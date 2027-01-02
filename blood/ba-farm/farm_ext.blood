@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+pub struct ExtResolved {
+    pub id: str, pub version: str, pub target: Option<str>, pub source: str, pub is_url: bool,
+    pub clean_url: str, pub integrity: ExtIntegrity, pub local_dir: Option<str>,
+    pub local_archive: Option<str>, pub provenance: Option<ExtProvenance>,
+}
+pub struct ExtStaged {
+    pub id: str, pub version: str, pub target: Option<str>, pub source: str, pub is_url: bool,
+    pub in_cas: bool, pub manifest_digest: [u8; 32], pub tree_blake3: [u8; 32], pub size: u64,
+    pub integrity: ExtIntegrity, pub local_dir: Option<str>, pub manifest_len: u64 = 0u64,
+}
+priv const ex_STAGED_MAGIC: [u8; 8] = b"BAEXTS01"
+priv const ex_STAGED_VERSION: u32 = 1u32
+priv fn ex_err(kind: FarmErrKind, msg: str) -> FarmError { farm_err(kind, msg) }
+priv fn ex_err_at(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError { farm_err_at(kind, msg, where_at, fix) }
+priv fn ex_zero32() -> [u8; 32] { [0u8; 32] }
+priv fn ex_opt_str_eq(a: Option<str>, b: Option<str>) -> bool { match a { .Some(av) => match b { .Some(bv) => av == bv, .None => false }, .None => b is .None } }
+priv fn ex_src_target_ok(tgt: Option<str>, host_tgt: str, want_none: bool) -> bool { match tgt { .Some(t) => !want_none && t == host_tgt, .None => want_none } }
+priv fn ex_is_ready_dir(dir: str) -> bool needs { std.sys.Fs } { ef_is_file(farm_path_join(dir.clone(), ".ready")) && ef_is_file(farm_path_join(dir.clone(), "extension.toml")) }
+pub fn ext_safe_id(id: str) -> Result<str, FarmError> {
+    if id.len() == 0u64 { return .Err(ex_err(.Invalid, "extension id must not be empty")) }
+    if id == "." || id == ".." { return .Err(ex_err(.Invalid, "invalid extension id '${id}'")) }
+    for i in 0u64..id.len() {
+        let b = id.byte(i); let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 45u8 || b == 95u8
+        if !ok { return .Err(ex_err(.Invalid, "invalid extension id '${id}': only [A-Za-z0-9._-] are allowed")) }
+    }
+    .Ok(id.clone())
+}
+// ---------------- farm-extensions.toml registry ----------------
+pub fn ext_reg_config_path(env: FarmEnv) -> str {
+    match FarmEnv.get(env.clone(), "BAKU_FARM_EXT_CONFIG".clone()) { .Some(v) => if v.len() > 0u64 { return v.clone() }, .None => {} }
+    match FarmEnv.get(env.clone(), "XDG_CONFIG_HOME".clone()) {
+        .Some(v) => if v.len() > 0u64 { return farm_path_join(farm_path_join(v.clone(), "baku".clone()), "farm-extensions.toml".clone()) }, .None => {},
+    }
+    match FarmEnv.get(env.clone(), "APPDATA".clone()) {
+        .Some(v) => if v.len() > 0u64 { return farm_path_join(farm_path_join(v.clone(), "baku".clone()), "farm-extensions.toml".clone()) }, .None => {},
+    }
+    match FarmEnv.get(env.clone(), "HOME".clone()) { .Some(v) => if v.len() > 0u64 {
+        return farm_path_join(farm_path_join(farm_path_join(v.clone(), ".config".clone()), "baku".clone()), "farm-extensions.toml".clone())
+    }, .None => {} }
+    let base = if env.cwd.len() > 0u64 { env.cwd.clone() } else { ".".clone() }
+    farm_path_join(farm_path_join(farm_path_join(base, ".config".clone()), "baku".clone()), "farm-extensions.toml".clone())
+}
+pub fn ext_reg_load(env: FarmEnv) -> Result<Vec<ExtSource>, FarmError> needs { std.sys.Fs } {
+    let path = ext_reg_config_path(env)
+    match ef_lstat_opt(path.clone())? {
+        .None => return .Ok(Vec.new<ExtSource>()),
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err(ex_err(.Io, "reading ${path}: symlink refused")) }
+            if !(st.kind is std.sys.FileKind.File) { return .Err(ex_err(.Io, "reading ${path}: not a regular file")) }
+        },
+    }
+    let raw = std.sys.Fs.read(path.clone()) catch { e => return .Err(ef_io("reading farm extension config", path, e)) }
+    let text = std.text.from_utf8(raw) catch { _ => return .Err(ex_err(.Invalid, "farm extension config '${path}' is not valid UTF-8")) }
+    let parsed = toml.parse(text) catch { toml.Error { line, col, msg, .. } => return .Err(ex_err(.Invalid, "parsing ${path}: ${msg} (line ${line}, column ${col})")) }
+    let out = Vec.new<ExtSource>()
+    match toml.Value.get_array(parsed.clone(), "source".clone()) {
+        .None => if toml.Value.get(parsed.clone(), "source".clone()) is .Some(_) { return .Err(ex_err(.Invalid, "parsing ${path}: source must be an array of tables")) },
+        .Some(rows) => for i in 0u64..rows.len() {
+            let row = rows[i].clone(); let bad = "parsing ${path}: missing or invalid field in [[source]] entry"
+            let id = match toml.Value.get_str(row.clone(), "id".clone()) { .Some(v) => v, .None => return .Err(ex_err(.Invalid, bad.clone())) }
+            let source = match toml.Value.get_str(row.clone(), "source".clone()) { .Some(v) => v, .None => return .Err(ex_err(.Invalid, bad.clone())) }
+            let tgt_opt = toml.Value.get_str(row.clone(), "target".clone())
+            if toml.Value.get(row.clone(), "target".clone()) is .Some(_) && tgt_opt is .None {
+                return .Err(ex_err(.Invalid, "parsing ${path}: invalid target type"))
+            }
+            out.push(ExtSource { id: id, source: source, target: tgt_opt })
+        },
+    }
+    .Ok(out)
+}
+pub fn ext_reg_list(env: FarmEnv) -> Result<Vec<ExtSource>, FarmError> needs { std.sys.Fs } { ext_reg_load(env) }
+pub fn ext_reg_save(env: FarmEnv, sources: [ExtSource]) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let sorted = Vec.new<ExtSource>(); for i in 0u64..sources.len() { sorted.push(sources[i].clone()) }
+    sorted.sort_by { a, b =>
+        let c = std.text.cmp(a.id, b.id)
+        if c != .Equal { c } else {
+            match (a.target.clone(), b.target.clone()) {
+                (.None, .None) => .Equal,
+                (.None, .Some(_)) => .Less,
+                (.Some(_), .None) => .Greater,
+                (.Some(ta), .Some(tb)) => std.text.cmp(ta, tb),
+            }
+        }
+    }
+    let text = ""; let first = true
+    for i in 0u64..sorted.len() {
+        let s = sorted[i].clone(); if !first { text.push("\n") }; first = false
+        text.push("[[source]]\nid = "); text.push(toml.format_toml_string(s.id.clone()))
+        text.push("\nsource = "); text.push(toml.format_toml_string(s.source.clone())); text.push("\n")
+        match s.target { .Some(t) => { text.push("target = "); text.push(toml.format_toml_string(t.clone())); text.push("\n") }, .None => {} }
+    }
+    let path = ext_reg_config_path(env); let parent = match farm_path_parent(path.clone()) { .Some(p) => if p.len() > 0u64 { p } else { ".".clone() }, .None => ".".clone() }
+    let tmp = ef_temp_file(parent.clone(), ".toml".clone())?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp.clone()), .Truncate, 0o600u32) catch { e => {
+        ef_remove_quiet(tmp.clone()); return .Err(ef_io("create config temp", tmp, e))
+    } }
+    let body = std.bytes.of_str(text.clone())
+    std.sys.Fs.write_all(fd, body.view_of()) catch { e => {
+        std.sys.Fs.close_quiet(move fd); ef_remove_quiet(tmp.clone()); return .Err(ef_io("write config temp", tmp, e))
+    } }
+    std.sys.Fs.sync(fd, .Stable) catch { e => {
+        std.sys.Fs.close_quiet(move fd); ef_remove_quiet(tmp.clone()); return .Err(ef_io("sync config temp", tmp, e))
+    } }
+    std.sys.Fs.close(move fd) catch { e => {
+        ef_remove_quiet(tmp.clone()); return .Err(ef_io("close config temp", tmp, e))
+    } }
+    std.sys.Fs.rename(tmp.clone(), path.clone()) catch { e => {
+        ef_remove_quiet(tmp.clone()); return .Err(ef_io("replace farm extension config", path, e))
+    } }
+    .Ok(())
+}
+pub fn ext_reg_add(env: FarmEnv, id: str, source: str, target: Option<str>) -> Result<ExtSource, FarmError> needs { std.sys.Fs } {
+    let sid = ext_safe_id(std.text.trim(id.clone()))?; let src = std.text.trim(source.clone())
+    if src.len() == 0u64 { return .Err(ex_err(.Invalid, "extension source must not be empty")) }
+    let tgt_opt: Option<str> = match target {
+        .Some(t) => { let tt = std.text.trim(t.clone()); if tt.len() == 0u64 { return .Err(ex_err(.Invalid, "empty extension target")) }; .Some(tt) },
+        .None => .None,
+    }
+    if ext_is_url(src.clone()) { let _parsed = ext_parse_url_integrity(src.clone())? }
+    let entry = ExtSource { id: sid.clone(), source: src.clone(), target: tgt_opt.clone() }; let sources = ext_reg_load(env.clone())?; let found = false
+    for i in 0u64..sources.len() {
+        if sources[i].id == sid && ex_opt_str_eq(sources[i].target.clone(), tgt_opt.clone()) { sources[i] = entry.clone(); found = true }
+    }
+    if !found { sources.push(entry.clone()) }; ext_reg_save(env.clone(), sources.view_of())?
+    .Ok(entry)
+}
+pub fn ext_reg_remove_target(env: FarmEnv, id: str, target: Option<str>) -> Result<u64, FarmError> needs { std.sys.Fs } {
+    let sid = std.text.trim(id.clone()); let sources = ext_reg_load(env.clone())?; let kept = Vec.new<ExtSource>(); let removed: u64 = 0u64
+    for i in 0u64..sources.len() {
+        let s = sources[i].clone(); let id_match = s.id == sid; let target_match = match target { .Some(t) => ex_opt_str_eq(s.target.clone(), .Some(t.clone())), .None => true }
+        if id_match && target_match { removed = removed + 1u64 } else { kept.push(s) }
+    }
+    ext_reg_save(env.clone(), kept.view_of())?
+    .Ok(removed)
+}
+pub fn ext_reg_remove(env: FarmEnv, id: str) -> Result<u64, FarmError> needs { std.sys.Fs } { ext_reg_remove_target(env, id, .None) }
+// ---------------- capabilities + source resolution ----------------
+priv fn ex_temp_name(name: str) -> bool { name.starts_with(".tmp".clone()) || name.starts_with(".stage".clone()) || name == ".ready" || name == "tmp" }
+priv fn ex_temp_root(path: str) -> bool {
+    let p = std.text.trim(path.clone()); if p.len() == 0u64 || p == "/" || p == "." || p == "\\" { return true }; farm_path_base(p) == "tmp"
+}
+priv fn ex_add_installed(mut out: Vec<InstalledExt>, mut keys: Set<str>, id: str, version: str, digest: [u8; 32]) {
+    let key = "${id}/${hex_32(digest)}"; if keys.insert(key) { out.push(InstalledExt { id: id.clone(), version: version.clone(), blake3: Hash32 { raw: digest } }) }
+}
+priv fn ex_scan_installed_dir(base: str, mut out: Vec<InstalledExt>, mut keys: Set<str>) needs { std.sys.Fs, ba_ext.ExtOs } {
+    if !ef_is_dir(base.clone()) { return }; let dpath = farm_path_join(base.clone(), "extension.toml".clone())
+    let dpath_present = match ef_lstat_opt(dpath.clone()) { .Ok(v) => v is .Some(_), .Err(_) => false }
+    if ef_is_file(dpath.clone()) || dpath_present {
+        let m = match ef_parse_manifest(base.clone()) { .Ok(v) => v, .Err(_) => return }
+        let digest = match ext_verify_dir_digest(base.clone()) { .Ok(v) => v, .Err(_) => return }
+        ex_add_installed(mut out, mut keys, m.id.clone(), m.version.clone(), digest); return
+    }
+    let entries = std.sys.Fs.list(base.clone()) catch { _ => return }; entries.sort_by { a, b => ef_cmp_str(a.name.clone(), b.name.clone()) }
+    for ent in entries.view_of() {
+        let name = ent.name.clone(); if ex_temp_name(name.clone()) { continue }; let child = farm_path_join(base.clone(), name.clone())
+        if !ef_is_dir(child.clone()) || !ef_is_file(farm_path_join(child.clone(), "extension.toml".clone())) { continue }
+        let m = match ef_parse_manifest(child.clone()) { .Ok(v) => v, .Err(_) => continue }
+        let digest = match ext_verify_dir_digest(child.clone()) { .Ok(v) => v, .Err(_) => continue }
+        ex_add_installed(mut out, mut keys, m.id.clone(), m.version.clone(), digest)
+    }
+}
+priv fn ex_scan_cache(cache_dir: str, mut out: Vec<InstalledExt>, mut keys: Set<str>) needs { std.sys.Fs, ba_ext.ExtOs } {
+    let ext_root = farm_path_join(cache_dir.clone(), "ext".clone())
+    if ef_is_dir(ext_root.clone()) {
+        let ids = std.sys.Fs.list(ext_root.clone()) catch { _ => Vec.new<std.sys.DirEntry>() }
+        for ie in ids.view_of() {
+            if ex_temp_name(ie.name.clone()) { continue }; let id_dir = farm_path_join(ext_root.clone(), ie.name.clone()); if !ef_is_dir(id_dir.clone()) { continue }
+            let builds = std.sys.Fs.list(id_dir.clone()) catch { _ => Vec.new<std.sys.DirEntry>() }
+            for be in builds.view_of() {
+                let bname = be.name.clone(); if bname.len() != 64u64 { continue }
+                let bdir = farm_path_join(id_dir.clone(), bname.clone()); if !ex_is_ready_dir(bdir.clone()) { continue }
+                let digest = match hex_decode_32(bname.clone()) { .Ok(v) => v, .Err(_) => continue }
+                let m = match ef_parse_manifest(bdir.clone()) { .Ok(v) => v, .Err(_) => continue }; ex_add_installed(mut out, mut keys, m.id.clone(), m.version.clone(), digest)
+            }
+        }
+    }
+    let builds_root = farm_path_join(cache_dir.clone(), "ext-builds".clone())
+    if ef_is_dir(builds_root.clone()) {
+        let list = std.sys.Fs.list(builds_root.clone()) catch { _ => Vec.new<std.sys.DirEntry>() }
+        for be in list.view_of() {
+            let name = be.name.clone(); if ex_temp_name(name.clone()) || name.len() < 66u64 || name.byte(64u64) != 45u8 { continue }
+            let bdir = farm_path_join(builds_root.clone(), name.clone()); if !ex_is_ready_dir(bdir.clone()) { continue }
+            let digest = match hex_decode_32(name[0u64..64u64].clone()) { .Ok(v) => v, .Err(_) => continue }
+            let m = match ef_parse_manifest(bdir.clone()) { .Ok(v) => v, .Err(_) => continue }; ex_add_installed(mut out, mut keys, m.id.clone(), m.version.clone(), digest)
+        }
+    }
+}
+priv fn ex_cmp_installed(a: InstalledExt, b: InstalledExt) -> Ordering {
+    let c = ef_cmp_str(a.id.clone(), b.id.clone()); if c is .Equal { return ef_cmp_str(hex_32(a.blake3.raw), hex_32(b.blake3.raw)) }; c
+}
+pub fn ext_caps_scan(cache_dir: str, env_ext_dir: Option<str>) -> ExtCaps needs { std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let target = gpu_host_abi_tag(); let has_blood = ef_locate_blood_binary() is .Some; let out = Vec.new<InstalledExt>(); let keys = Set.new<str>()
+    if cache_dir.len() > 0u64 { ex_scan_cache(cache_dir.clone(), mut out, mut keys) }; let extra_dirs = Vec.new<str>()
+    match env_ext_dir {
+        .Some(d) => { let t = std.text.trim(d.clone()); if t.len() > 0u64 { extra_dirs.push(t) } },
+        .None => match std.sys.Env.var("BA_EXTENSIONS_DIR".clone()) {
+            .Some(v) => for part in std.path.split_paths_in(std.path.host_flavor(), v.clone()).view_of() {
+                let t = std.text.trim(part.clone()); if t.len() > 0u64 { extra_dirs.push(t) }
+            },
+            .None => {},
+        },
+    }
+    for d in extra_dirs.view_of() { if !ex_temp_root(d.clone()) { ex_scan_installed_dir(d.clone(), mut out, mut keys) } }; out.sort_by { a, b => ex_cmp_installed(a, b) }
+    ExtCaps { target: target, has_blood: has_blood, installed: out }
+}
+priv fn ex_prov_integrity(req: ExtRequirement) -> ExtIntegrity {
+    let empty = ExtIntegrity { blake3: .None, sha256: .None }
+    match req.provenance { .Some(p) => match p.blake3 { .Some(h) => ExtIntegrity { blake3: .Some(h.raw), sha256: .None }, .None => empty }, .None => empty }
+}
+priv fn ex_prov_version(req: ExtRequirement) -> str { match req.provenance { .Some(p) => p.version.clone(), .None => "".clone() } }
+priv fn ex_resolved_url(req: ExtRequirement, src: ExtSource) -> Result<ExtResolved, FarmError> {
+    let split = ext_parse_url_integrity(src.source.clone())?; let merged = ef_merge_integrity(split.1, ex_prov_integrity(req.clone()), src.source.clone())?
+    if merged.blake3 is .None && merged.sha256 is .None {
+        return .Err(ex_err_at(.Invalid, "extension URL '${src.source}' requires a sha256 or blake3 integrity pin", "resolving farm extensions", "add a digest pin to the URL"))
+    }
+    .Ok(ExtResolved { id: req.id.clone(), version: ex_prov_version(req.clone()), target: src.target.clone(), source: src.source.clone(),
+        is_url: true, clean_url: split.0, integrity: merged, local_dir: .None, local_archive: .None, provenance: req.provenance.clone() })
+}
+priv fn ex_resolved_local_dir(req: ExtRequirement, path: str, checked_id: bool) -> Result<Option<ExtResolved>, FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    let canonical = std.sys.Fs.resolve(path.clone()) catch { e => return .Err(ef_io("resolve extension source", path, e)) }
+    let manifest = ef_parse_manifest(path.clone())?; if checked_id && manifest.id != req.id { return .Ok(.None) }
+    if !checked_id && manifest.id != req.id { return .Err(ex_err(.Invalid, "extension source '${path}' declares '${manifest.id}', expected '${req.id}'")) }
+    .Ok(.Some(ExtResolved { id: manifest.id.clone(), version: manifest.version.clone(), target: .None, source: path.clone(),
+        is_url: false, clean_url: "".clone(), integrity: ExtIntegrity { blake3: .None, sha256: .None },
+        local_dir: .Some(canonical), local_archive: .None, provenance: req.provenance.clone() }))
+}
+priv fn ex_find_discovered_root(base: str, id: str) -> Option<str> needs { std.sys.Fs, ba_ext.ExtOs } {
+    if ex_temp_root(base.clone()) || !ef_is_dir(base.clone()) { return .None }; let direct = farm_path_join(base.clone(), "extension.toml".clone())
+    match ef_lstat_opt(direct.clone()) {
+        .Ok(.Some(_)) => { let m = match ef_parse_manifest(base.clone()) { .Ok(v) => v, .Err(_) => return .None }; if m.id == id { return .Some(base.clone()) } },
+        _ => {},
+    }
+    let entries = std.sys.Fs.list(base.clone()) catch { _ => return .None }; entries.sort_by { a, b => ef_cmp_str(a.name.clone(), b.name.clone()) }
+    for ent in entries.view_of() {
+        let name = ent.name.clone(); if ex_temp_name(name.clone()) { continue }; let child = farm_path_join(base.clone(), name.clone())
+        if !ef_is_dir(child.clone()) || !ef_is_file(farm_path_join(child.clone(), "extension.toml".clone())) { continue }
+        let m = match ef_parse_manifest(child.clone()) { .Ok(v) => v, .Err(_) => continue }; if m.id == id { return .Some(child.clone()) }
+    }
+    .None
+}
+priv fn ex_candidate(req: ExtRequirement, src: ExtSource, mut tried: Vec<str>) -> Result<Option<ExtResolved>, FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    let path = std.text.trim(src.source.clone()); if ext_is_url(path.clone()) { return .Ok(.Some(ex_resolved_url(req.clone(), src.clone())?)) }
+    if path.len() == 0u64 { tried.push("source is empty".clone()); return .Ok(.None) }
+    if ef_is_dir(path.clone()) {
+        let direct = farm_path_join(path.clone(), "extension.toml".clone())
+        if ef_lstat_opt(direct.clone())? is .Some(_) { let r = ex_resolved_local_dir(req.clone(), path, false)?; return .Ok(match r { .Some(v) => { v.target = src.target.clone(); .Some(v) }, .None => .None }) }
+        let found = ex_find_discovered_root(path.clone(), req.id.clone()); if found is .Some(root) { let r = ex_resolved_local_dir(req.clone(), root.clone(), false)?; return .Ok(match r { .Some(v) => { v.target = src.target.clone(); .Some(v) }, .None => .None }) }
+        tried.push("source ${path}: no matching extension.toml for '${req.id}'".clone()); return .Ok(.None)
+    }
+    if ef_is_file(path.clone()) {
+        let base = farm_path_base(path.clone())
+        if base.eq_ignore_ascii_case("extension.toml".clone()) {
+            match farm_path_parent(path.clone()) { .Some(par) => { let r = ex_resolved_local_dir(req.clone(), par.clone(), false)?; return .Ok(match r { .Some(v) => { v.target = src.target.clone(); .Some(v) }, .None => .None }) }, .None => {} }
+        }
+        .Ok(.Some(ExtResolved { id: req.id.clone(), version: ex_prov_version(req.clone()), target: src.target.clone(), source: path.clone(),
+            is_url: false, clean_url: "".clone(), integrity: ExtIntegrity { blake3: .None, sha256: .None },
+            local_dir: .None, local_archive: .Some(path.clone()), provenance: req.provenance.clone() }))
+    } else { tried.push("source ${path}: path does not exist".clone()); .Ok(.None) }
+}
+pub fn ext_resolve_sources(env: FarmEnv, spec: ExtSpec, script_parent: Option<str>) -> Result<Vec<ExtResolved>, FarmError>
+    needs { std.sys.Fs, ba_ext.ExtOs } {
+    ext_resolve_sources_for(env, spec, script_parent, [gpu_host_abi_tag()])
+}
+priv fn ex_resolve_one_target(req: ExtRequirement, id: str, tgt: str, spec: ExtSpec, configured: [ExtSource],
+    mut tried: Vec<str>) -> Result<Option<ExtResolved>, FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    for pass in 0u64..2u64 {
+        let want_none = pass == 1u64
+        for si in 0u64..spec.sources.len() {
+            let src = spec.sources[si].clone()
+            if src.id != id || !ex_src_target_ok(src.target.clone(), tgt.clone(), want_none) { continue }
+            match ex_candidate(req.clone(), src.clone(), mut tried) {
+                .Ok(.Some(v)) => return .Ok(.Some(v)), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
+            }
+        }
+    }
+    for pass in 0u64..2u64 {
+        let want_none = pass == 1u64
+        for ci in 0u64..configured.len() {
+            let src = configured[ci].clone()
+            if src.id != id || !ex_src_target_ok(src.target.clone(), tgt.clone(), want_none) { continue }
+            match ex_candidate(req.clone(), src.clone(), mut tried) {
+                .Ok(.Some(v)) => return .Ok(.Some(v)), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
+            }
+        }
+    }
+    .Ok(.None)
+}
+pub fn ext_resolve_sources_for(env: FarmEnv, spec: ExtSpec, script_parent: Option<str>, targets: [str]) -> Result<Vec<ExtResolved>, FarmError>
+    needs { std.sys.Fs, ba_ext.ExtOs } {
+    let out = Vec.new<ExtResolved>(); if spec.required.len() == 0u64 { return .Ok(out) }; let configured = ext_reg_load(env.clone())?; let env_dirs = Vec.new<str>()
+    match FarmEnv.get(env.clone(), "BA_EXTENSIONS_DIR".clone()) {
+        .Some(v) => for part in std.path.split_paths_in(std.path.host_flavor(), v.clone()).view_of() {
+            let t = std.text.trim(part.clone()); if t.len() > 0u64 && !ex_temp_root(t.clone()) { env_dirs.push(t) }
+        },
+        .None => {},
+    }
+    let parent_opt: Option<str> = match script_parent {
+        .Some(p) => { let t = std.text.trim(p.clone()); if t.len() > 0u64 && !ex_temp_root(t.clone()) { .Some(t) } else { .None } },
+        .None => .None,
+    }
+    let tgts = Vec.new<str>()
+    for t in targets { let tt = std.text.trim(t.clone()); if tt.len() > 0u64 && !tgts.contains(tt.clone()) { tgts.push(tt) } }
+    if tgts.len() == 0u64 { tgts.push(gpu_host_abi_tag()) }
+    for ri in 0u64..spec.required.len() {
+        let req = spec.required[ri].clone(); let id = ext_safe_id(req.id.clone())?; let tried = Vec.new<str>(); let found: Option<ExtResolved> = .None
+        let matched = Vec.new<ExtResolved>()
+        for ti in 0u64..tgts.len() {
+            if ex_resolve_one_target(req.clone(), id.clone(), tgts[ti].clone(), spec.clone(), configured.view_of(), mut tried)? is .Some(v) {
+                let dup = false
+                for m in matched.view_of() { if m.source == v.source && m.target == v.target { dup = true } }
+                if !dup { matched.push(v.clone()) }
+                if found is .None { found = .Some(v) }
+            }
+        }
+        if matched.len() > 1u64 { for mi in 1u64..matched.len() { out.push(matched[mi].clone()) } }
+        for di in 0u64..env_dirs.len() {
+            if found is .Some(_) { break }; let root_opt = ex_find_discovered_root(env_dirs[di].clone(), id.clone())
+            match root_opt { .Some(root) => match ex_resolved_local_dir(req.clone(), root.clone(), true)? { .Some(v) => found = .Some(v), .None => {} }, .None => {} }
+        }
+        match parent_opt {
+            .Some(par) => {
+                if found is .None {
+                    let root_opt = ex_find_discovered_root(par.clone(), id.clone())
+                    match root_opt { .Some(root) => match ex_resolved_local_dir(req.clone(), root.clone(), true)? { .Some(v) => found = .Some(v), .None => {} }, .None => {} }
+                }
+                if found is .None && !ex_temp_root(par.clone()) {
+                    let ext_dir = farm_path_join(farm_path_join(par.clone(), ".baku".clone()), "extensions".clone())
+                    let root_opt = ex_find_discovered_root(ext_dir.clone(), id.clone())
+                    match root_opt { .Some(root) => match ex_resolved_local_dir(req.clone(), root.clone(), true)? { .Some(v) => found = .Some(v), .None => {} }, .None => {} }
+                }
+            },
+            .None => {},
+        }
+        match found {
+            .Some(v) => out.push(v),
+            .None => {
+                let msg = "missing_extension: extension '${id}' could not be resolved"; let lines = msg; for t in tried.view_of() { lines = "${lines}\n      tried: ${t}" }
+                let fix = "`ba farm ext add ${id} --source <path|url>`, BA_EXTENSIONS_DIR, --ext-source ${id}=<path|url>, or script parent"
+                let lines = "${lines}\n      fix: ${fix}"
+                return .Err(farm_err_at(.MissingExt, lines, "resolving farm extensions", "Register the required extension source and retry."))
+            },
+        }
+    }
+    .Ok(out)
+}
+// ---------------- staging + install + build ----------------
+priv fn ex_cas_err(e: CasError) -> FarmError {
+    match e {
+        .DiskFull { .. } => ex_err(.DiskFull, "CAS disk full while staging extension"), .Overflow => ex_err(.Invalid, "CAS overflow while staging extension"),
+        .Io { kind, path } => farm_err_at(.Io, "CAS staging '${path}': ${std.sys.IoKind.message(kind)}", "CAS staging", "check permissions and free space"),
+        .Corrupt { .. } => ex_err(.Corrupt, "CAS corrupt extension staging blob"), .BadManifest => ex_err(.Corrupt, "CAS manifest error while staging extension"),
+        .BadBundle => ex_err(.Corrupt, "CAS bundle error while staging extension"), _ => ex_err(.Io, "CAS error while staging extension"),
+    }
+}
+pub fn ext_stage_local_to_cas(mut cas: CasStore, resolved: [ExtResolved], pin_owner: str) -> Result<Vec<ExtStaged>, FarmError>
+    needs { std.sys.Fs, ba_ext.ExtOs } {
+    let out = Vec.new<ExtStaged>(); let cas_root = cas.root()
+    for i in 0u64..resolved.len() {
+        let r = resolved[i].clone()
+        if r.is_url {
+            let pin_b3: [u8; 32] = match r.integrity.blake3 { .Some(v) => v, .None => ex_zero32() }
+            out.push(ExtStaged { id: r.id.clone(), version: r.version.clone(), target: r.target.clone(), source: r.source.clone(), is_url: true, in_cas: false,
+                manifest_digest: ex_zero32(), tree_blake3: pin_b3, size: 0u64, integrity: r.integrity.clone(), local_dir: .None }); continue
+        }
+        let archive_opt: Option<str> = match r.local_dir {
+            .Some(dir) => {
+                let tmp = match ef_temp_file(cas_root.clone(), ".baext".clone()) { .Ok(v) => v, .Err(e) => return .Err(ex_wrap_missing(r.id.clone(), e)) }
+                defer { ef_remove_quiet(tmp.clone()) }
+                let packed = match ext_pack_baextb01(dir.clone(), tmp.clone()) { .Ok(v) => v, .Err(e) => return .Err(ex_wrap_missing(r.id.clone(), e)) }
+                let tree_b3 = packed.0; let size = packed.1
+                let report = match cas.ingest_file(tmp.clone(), .Some(pin_owner.clone())) { .Ok(v) => v, .Err(e) => return .Err(ex_cas_err(e)) }
+                out.push(ExtStaged { id: r.id.clone(), version: r.version.clone(), target: r.target.clone(), source: r.source.clone(), is_url: false, in_cas: true,
+                    manifest_digest: report.manifest_digest, tree_blake3: tree_b3, size: if report.total_bytes > 0u64 { report.total_bytes } else { size },
+                    integrity: r.integrity.clone(), local_dir: .Some(dir.clone()), manifest_len: sat_add_u64(report.chunk_count * 40u64, 64u64) }); continue
+            },
+            .None => r.local_archive.clone(),
+        }
+        match archive_opt {
+            .Some(apath) => {
+                let bytes = ef_read_all(apath.clone(), "reading extension archive")?; let tree_b3 = std.hash.blake3(bytes.view_of()); let size = bytes.len()
+                let report = match cas.ingest_file(apath.clone(), .Some(pin_owner.clone())) { .Ok(v) => v, .Err(e) => return .Err(ex_cas_err(e)) }
+                out.push(ExtStaged { id: r.id.clone(), version: r.version.clone(), target: r.target.clone(), source: apath.clone(), is_url: false, in_cas: true,
+                    manifest_digest: report.manifest_digest, tree_blake3: tree_b3, size: size, integrity: r.integrity.clone(), local_dir: .None, manifest_len: sat_add_u64(report.chunk_count * 40u64, 64u64) })
+            },
+            .None => return .Err(ex_err(.MissingExt, "missing_extension: extension '${r.id}' has no local directory or archive")),
+        }
+    }
+    .Ok(out)
+}
+priv fn ex_find_unpacked_root(temp: str, id: str) -> Result<str, FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    let direct = farm_path_join(temp.clone(), "extension.toml".clone()); if ef_lstat_opt(direct.clone())? is .Some(_) { return .Ok(temp.clone()) }
+    let entries = std.sys.Fs.list(temp.clone()) catch { e => return .Err(ef_io("listing unpacked extension", temp, e)) }
+    entries.sort_by { a, b => ef_cmp_str(a.name.clone(), b.name.clone()) }; let single: Option<str> = .None
+    for ent in entries.view_of() {
+        let name = ent.name.clone(); if ex_temp_name(name.clone()) { continue }; let child = farm_path_join(temp.clone(), name.clone())
+        if !ef_is_dir(child.clone()) || !ef_is_file(farm_path_join(child.clone(), "extension.toml".clone())) { continue }
+        match ef_parse_manifest(child.clone()) { .Ok(m) => if m.id == id { return .Ok(child.clone()) }, .Err(_) => {} }; if single is .None { single = .Some(child.clone()) }
+    }
+    match single { .Some(c) => .Ok(c), .None => .Err(ex_err(.Invalid, "extension '${id}' archive is missing extension.toml")) }
+}
+pub fn ext_install_from_archive(cache_dir: str, id: str, expected_blake3: Option<[u8; 32]>, archive_path: str) -> Result<str, FarmError>
+    needs { std.sys.Fs, ba_ext.ExtOs } {
+    let sid = ext_safe_id(id.clone())?; let bytes = ef_read_all(archive_path.clone(), "reading extension archive")?; let raw_b3 = std.hash.blake3(bytes.view_of())
+    match expected_blake3 {
+        .Some(pin) => if !ct_eq_32(raw_b3, pin) { return .Err(ex_err(.Corrupt, "extension '${sid}' bundle BLAKE3 mismatch: expected ${hex_32(pin)}, got ${hex_32(raw_b3)}")) },
+        .None => {},
+    }
+    let is_bundle = bytes.len() >= 8u64 && std.bytes.eq(bytes[0u64..8u64], b"BAEXTB01".clone()); let temp = ef_temp_dir(cache_dir.clone())?
+    defer { ef_remove_tree_quiet(temp.clone()) }
+    ef_unpack_bytes(bytes.view_of(), archive_path.clone(), temp.clone())?; let root = ex_find_unpacked_root(temp.clone(), sid.clone())?
+    let manifest = ef_parse_manifest(root.clone())?
+    if manifest.id != sid { return .Err(ex_err(.Invalid, "extension bundle ID mismatch: expected '${sid}', got '${manifest.id}'")) }
+    let bundle_b3: [u8; 32] = if is_bundle { raw_b3 } else { let pair = ef_pack_dir_bytes(root.clone())?; pair.1 }
+    ef_write_ready(root.clone())?; let parent = farm_path_join(farm_path_join(cache_dir.clone(), "ext".clone()), sid.clone()); ef_ensure_dir(parent.clone())?
+    let dest = farm_path_join(parent.clone(), hex_32(bundle_b3)); if ex_is_ready_dir(dest.clone()) { return .Ok(dest) }
+    std.sys.Fs.rename(root.clone(), dest.clone()) catch { e => {
+        if ex_is_ready_dir(dest.clone()) { return .Ok(dest) }; return .Err(ef_io("install extension cache", dest, e))
+    } }
+    .Ok(dest)
+}
+priv fn ex_parse_package_name(text: str) -> Option<str> {
+    for raw in std.text.split(text, "\n".clone()).view_of() {
+        let line = std.text.trim(raw.clone()); if line.len() == 0u64 || !line.starts_with("name".clone()) { continue }
+        let colon = std.text.find(line.clone(), ":".clone()) catch { _ => continue }; let rest = std.text.trim(line[colon + 1u64..line.len()].clone())
+        if !rest.starts_with("\"".clone()) { continue }; let q2 = std.text.find_from(rest.clone(), "\"".clone(), 1u64) catch { _ => continue }
+        if q2 > 1u64 { return .Some(rest[1u64..q2].clone()) }
+    }
+    .None
+}
+pub fn ext_ensure_built(cache_dir: str, ext_dir: str, ext_blake3: str, host_abi: str, cancel: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> Result<str, FarmError> needs { std.sys.Fs, std.sys.Env, FarmOs, ba_ext.ExtOs } {
+    if ef_cancelled(cancel) { return .Err(ex_err(.Cancelled, "extension build cancelled")) }
+    let built_dir = farm_path_join(farm_path_join(cache_dir.clone(), "ext-builds".clone()), "${ext_blake3}-${host_abi}")
+    if ex_is_ready_dir(built_dir.clone()) { return .Ok(built_dir) }; let manifest = ef_parse_manifest(ext_dir.clone())?; let id = ext_safe_id(manifest.id.clone())?
+    match ba_ext.resolve_library_path_for_target(ext_dir.clone(), manifest.library_name.clone(), host_abi.clone(), true) {
+        .Ok(.Some(_)) => return .Ok(ext_dir.clone()),
+        .Ok(.None) => {},
+        .Err(e) => return .Err(ex_err(.Invalid, "extension '${id}' library path: ${ba_ext.NativeExtError.format(e)}")),
+    }
+    let blood = match ef_locate_blood_binary() {
+        .Some(v) => v,
+        .None => {
+            let msg = "cannot compile Blood source extension at '${ext_dir}': `blood` compiler is not installed on ${host_abi}"
+            return .Err(farm_err_at(.MissingExt, msg, "locating the Blood compiler", "install the Blood toolchain or set BLOOD_BIN, then retry"))
+        },
+    }
+    if ba_ext.blood_entry_for_dir(ext_dir.clone(), manifest.clone()) is .None {
+        return .Err(ex_err(.MissingExt, "missing_extension: extension '${id}' has no library for '${host_abi}' and no Blood source entry"))
+    }
+    let tmp = ef_temp_dir(cache_dir.clone())?
+    defer { ef_remove_tree_quiet(tmp.clone()) }
+    ef_copy_tree(ext_dir.clone(), tmp.clone())?
+    let entry = match ba_ext.blood_entry_for_dir(tmp.clone(), manifest.clone()) {
+        .Some(v) => v, .None => return .Err(ex_err(.MissingExt, "extension '${id}' Blood source entry missing after staging")),
+    }
+    let out_lib = if manifest.library_name.contains("/".clone()) || manifest.library_name.contains("\\".clone()) {
+        farm_path_join(tmp.clone(), ef_validate_rel_path(manifest.library_name.clone())?)
+    } else {
+        let names = ba_ext.target_lib_filenames(manifest.library_name.clone(), host_abi.clone())
+        if names.len() == 0u64 { return .Err(ex_err(.Invalid, "unsupported host target '${host_abi}'")) }
+        farm_path_join(farm_path_join(farm_path_join(tmp.clone(), "lib".clone()), host_abi.clone()), names[0u64].clone())
+    }
+    match farm_path_parent(out_lib.clone()) { .Some(p) => ef_ensure_dir(p.clone())?, .None => {} }
+    let argv = Vec.new<str>(); argv.push(blood.clone()); argv.push("--no-color".clone()); argv.push("build".clone())
+    let cwd = if farm_path_base(entry.clone()) == "package.blood" {
+        let pkg_raw = ef_read_all(entry.clone(), "reading package.blood")?
+        let pkg_text = std.text.from_utf8(pkg_raw) catch { _ => return .Err(ex_err(.Invalid, "package.blood '${entry}' is not valid UTF-8")) }
+        let chosen = ex_parse_package_name(pkg_text)
+        let final_name: Option<str> = match chosen { .Some(v) => .Some(v), .None => match manifest.blood_package { .Some(bp) => .Some(bp.package_name.clone()), .None => .None } }
+        match final_name { .Some(nm) => if nm.len() > 0u64 { argv.push(nm) }, .None => {} }; match farm_path_parent(entry.clone()) { .Some(p) => p, .None => tmp.clone() }
+    } else { argv.push(entry.clone()); tmp.clone() }
+    argv.push("--release".clone()); argv.push("--emit".clone()); argv.push("cdylib".clone()); argv.push("-o".clone()); argv.push(out_lib.clone()); let base_env = Vec.new<str>()
+    for kv in std.sys.Env.vars() { base_env.push("${kv.0}=${kv.1}") }
+    let toolchain = match std.sys.Env.var("BLOOD_TOOLCHAIN".clone()) { .Some(v) => if v.len() > 0u64 { v } else { "local".clone() }, .None => "local".clone() }
+    let cache_env = match std.sys.Env.var("BLOOD_CACHE_DIR".clone()) { .Some(v) => v, .None => "".clone() }
+    let cache_base = if cache_dir.len() > 0u64 { cache_dir.clone() } else { match farm_path_parent(tmp.clone()) { .Some(p) => p, .None => ".".clone() } }
+    let blood_cache = if cache_env.len() > 0u64 { cache_env.clone() } else { farm_path_join(cache_base.clone(), "blood-cache".clone()) }
+    if cache_env.len() == 0u64 { ef_ensure_dir(blood_cache.clone())? }; let overrides = Vec.new<(str, str)>()
+    overrides.push(("BLOOD_TOOLCHAIN".clone(), toolchain.clone())); overrides.push(("BLOOD_CACHE_DIR".clone(), blood_cache.clone()))
+    if std.sys.Env.var("PATH".clone()) is .None { overrides.push(("PATH".clone(), "/usr/local/bin:/usr/bin:/bin".clone())) }
+    let env_vec = sandbox_scrub_env(base_env, overrides, true)
+    let opts = FosSpawnOpts { exact_env: true, isolate_group: true, pipe_stdout: true, pipe_stderr: true, null_stdin: true, close_extra_fds: true }
+    let child = fos_spawn(argv, env_vec, cwd, opts) catch { e => {
+        let msg = "spawning '${blood}' to build extension '${id}': ${e.msg}"
+        return .Err(farm_err_at(.Io, msg, "Blood extension compilation", "check blood compiler and directory"))
+    } }
+    let pair = ef_drain_wait(child, cancel, "blood build for extension '${id}'")?; let exit = pair.0; let out_s = pair.1; let err_s = pair.2
+    if exit.sig != 0i32 || exit.code != 0i32 {
+        let status = if exit.sig != 0i32 { "signal: ${exit.sig}" } else { "exit status: ${exit.code}" }
+        return .Err(ex_err(.Invalid, "blood build failed for extension '${id}' (${status}):\nstdout:\n${out_s}\nstderr:\n${err_s}"))
+    }
+    if !ef_is_file(out_lib.clone()) { return .Err(ex_err(.Permanent, "blood build succeeded for extension '${id}' but did not produce ${out_lib}")) }
+    ef_write_ready(tmp.clone())?; let builds_root = farm_path_join(cache_dir.clone(), "ext-builds".clone()); ef_ensure_dir(builds_root.clone())?
+    std.sys.Fs.rename(tmp.clone(), built_dir.clone()) catch { e => {
+        if ex_is_ready_dir(built_dir.clone()) { return .Ok(built_dir) }; return .Err(ef_io("install built extension cache", built_dir, e))
+    } }
+    .Ok(built_dir)
+}
+priv fn ex_wrap_missing(id: str, e: FarmError) -> FarmError {
+    let ev = e.clone(); if ev.kind is .Cancelled { return ev }; let at = if ev.where_at.len() > 0u64 { ev.where_at.clone() } else { "extension '${id}'" }
+    farm_err_at(.MissingExt, "missing_extension: extension '${id}': ${ev.message}", at, ev.fix.clone())
+}
+pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)], allow_loopback: bool,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<Vec<str>, FarmError>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, FarmOs, std.sys.Env, ba_ext.ExtOs } {
+    let _ = allow_loopback
+    let loop_ok = match std.sys.Env.var("BAKU_EXT_ALLOW_LOOPBACK".clone()) {
+        .Some(v) => { let t = std.text.trim(v); t == "1" || std.text.eq_ignore_ascii_case(t.clone(), "true") },
+        .None => false,
+    }
+    ef_ensure_dir(cache_dir.clone())?; let out = Vec.new<str>(); let host_tgt = gpu_host_abi_tag()
+    for ri in 0u64..spec.required.len() {
+        if ef_cancelled(cancel) { return .Err(ex_err(.Cancelled, "extension preparation cancelled")) }
+        let req = spec.required[ri].clone(); let id = ext_safe_id(req.id.clone())?; let staged_path: Option<str> = .None
+        for pi in 0u64..staged_blobs.len() { if staged_blobs[pi].0 == id { staged_path = .Some(staged_blobs[pi].1.clone()) } }
+        let cleanup_path = ""; let archive_opt: Option<str> = .None; let expected_b3: Option<[u8; 32]> = .None
+        match staged_path {
+            .Some(p) => archive_opt = .Some(p.clone()),
+            .None => {
+                let src_opt: Option<ExtSource> = .None
+                for pass in 0u64..2u64 {
+                    let want_none = pass == 1u64
+                    if src_opt is .Some(_) { break }
+                    for si in 0u64..spec.sources.len() {
+                        if src_opt is .Some(_) { break }
+                        let cand = spec.sources[si].clone(); if cand.id != id || !ext_is_url(cand.source.clone()) { continue }
+                        if ex_src_target_ok(cand.target.clone(), host_tgt.clone(), want_none) { src_opt = .Some(cand.clone()) }
+                    }
+                }
+                match src_opt {
+                    .Some(src) => {
+                        let bdir = farm_path_join(cache_dir.clone(), "url-blobs")
+                        ef_ensure_dir(bdir.clone())?
+                        let exp = ex_prov_integrity(req.clone())
+                        let has_pin = match ext_parse_url_integrity(src.source.clone()) {
+                            .Ok(sp) => sp.1.blake3 is .Some(_) || sp.1.sha256 is .Some(_) || exp.blake3 is .Some(_) || exp.sha256 is .Some(_),
+                            .Err(_) => false,
+                        }
+                        let pin_key = if has_pin { hex_32(std.hash.blake3(std.bytes.of_str(src.source.clone()))) } else { "".clone() }
+                        if pin_key.len() == 64u64 {
+                            let cpath = farm_path_join(bdir.clone(), "${pin_key}.baext")
+                            let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(cpath.clone())?) } catch { _ => Option.None }
+                            let ok_hit = match raw_opt {
+                                .Some(raw) => {
+                                    let b_ok = match exp.blake3 { .Some(p) => ct_eq_32(std.hash.blake3(raw.view_of()), p), .None => true }
+                                    let s_ok = match exp.sha256 { .Some(p) => ct_eq_32(sha256_bytes(raw.view_of()), p), .None => true }
+                                    let u_ok = match ext_parse_url_integrity(src.source.clone()) {
+                                        .Ok(sp) => (match sp.1.blake3 { .Some(p) => ct_eq_32(std.hash.blake3(raw.view_of()), p), .None => true })
+                                            && (match sp.1.sha256 { .Some(p) => ct_eq_32(sha256_bytes(raw.view_of()), p), .None => true }),
+                                        .Err(_) => false,
+                                    }
+                                    if b_ok && s_ok && u_ok { expected_b3 = .Some(std.hash.blake3(raw.view_of())); true } else { false }
+                                },
+                                .None => false,
+                            }
+                            if ok_hit { archive_opt = .Some(cpath) } else { ef_remove_quiet(cpath) }
+                        }
+                        if archive_opt is .None {
+                            let tmp_res = ef_temp_file(cache_dir.clone(), ".bin".clone())
+                            let tmp = match tmp_res { .Ok(v) => v, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)) }
+                            match ext_fetch_url_to_file(src.source.clone(), exp, tmp.clone(), loop_ok) {
+                                .Ok(info) => {
+                                    expected_b3 = .Some(info.1)
+                                    let key = if pin_key.len() == 64u64 { pin_key } else { hex_32(info.1) }
+                                    let dst = farm_path_join(bdir, "${key}.baext")
+                                    ef_remove_quiet(dst.clone())
+                                    let moved = try { std.sys.Fs.rename(tmp.clone(), dst.clone())?; true } catch { _ => false }
+                                    if moved { archive_opt = .Some(dst) } else { cleanup_path = tmp.clone(); archive_opt = .Some(tmp) }
+                                },
+                                .Err(e) => {
+                                    ef_remove_quiet(tmp.clone()); if e.kind is .Cancelled { return .Err(e) }; return .Err(ex_wrap_missing(id.clone(), e))
+                                },
+                            }
+                        }
+                    },
+                    .None => return .Err(ex_err(.MissingExt, "missing_extension: extension '${id}' has no staged archive or URL source")),
+                }
+            },
+        }
+        let archive = match archive_opt { .Some(v) => v, .None => return .Err(ex_err(.MissingExt, "missing_extension: extension '${id}' archive missing")) }
+        let inst_res = ext_install_from_archive(cache_dir.clone(), id.clone(), expected_b3, archive.clone()); if cleanup_path.len() > 0u64 { ef_remove_quiet(cleanup_path.clone()) }
+        let ext_dir = match inst_res {
+            .Ok(v) => v,
+            .Err(e) => { if e.kind is .Cancelled { return .Err(e) }; return .Err(ex_wrap_missing(id.clone(), e)) },
+        }
+        let b3_hex = farm_path_base(ext_dir.clone())
+        match ext_ensure_built(cache_dir.clone(), ext_dir.clone(), b3_hex, gpu_host_abi_tag(), cancel) {
+            .Ok(d) => if !out.contains(d.clone()) { out.push(d) },
+            .Err(e) => { if e.kind is .Cancelled { return .Err(e) }; return .Err(ex_wrap_missing(id.clone(), e)) },
+        }
+    }
+    .Ok(out)
+}
+pub fn ext_preflight_check(env: FarmEnv, spec: ExtSpec, worker_caps: [ExtCaps]) -> Result<Vec<str>, FarmError>
+    needs { std.sys.Fs, ba_ext.ExtOs } {
+    let wt = Vec.new<str>(); for wc in worker_caps { let t = wc.target.trim(); if t.len() > 0u64 { wt.push(t) } }
+    let resolved = ext_resolve_sources_for(env, spec, .None, wt.view_of())?; let ids = Vec.new<str>()
+    for i in 0u64..resolved.len() {
+        let r = resolved[i].clone(); let ok = true; let tried = ""
+        if r.is_url {
+            if worker_caps.len() == 0u64 { ok = false; tried = "no worker capability advertised".clone() }
+            for wi in 0u64..worker_caps.len() {
+                let caps = worker_caps[wi].clone(); if caps.target.trim().len() == 0u64 { ok = false; tried = "${tried}\n      worker: did not advertise a target triple" }
+            }
+        } else if r.local_dir is .Some(dir) {
+            let m = ef_parse_manifest(dir.clone())?; let any_ok = false
+            for wi in 0u64..worker_caps.len() {
+                let caps = worker_caps[wi].clone(); let tgt = caps.target.trim()
+                if tgt.len() == 0u64 { tried = "${tried}\n      worker: did not advertise a target triple"; continue }
+                let has_pre = match ba_ext.resolve_library_path_for_target(dir.clone(), m.library_name.clone(), tgt.clone(), true) { .Ok(v) => v is .Some(_), .Err(_) => false }
+                if has_pre { any_ok = true; continue }; if ba_ext.blood_entry_for_dir(dir.clone(), m.clone()) is .Some(_) && caps.has_blood { any_ok = true; continue }
+                tried = "${tried}\n      worker (${tgt}): no compatible library or Blood compiler"
+            }
+            if worker_caps.len() == 0u64 || !any_ok { ok = false }
+        }
+        if !ok {
+            let msg = "missing_extension: extension '${r.id}' cannot be satisfied by worker capabilities${tried}"
+            return .Err(farm_err_at(.MissingExt, msg, "farm extension preflight", "Install or provide the required extension bundle, then retry."))
+        }
+        ids.push(r.id.clone())
+    }
+    .Ok(ids)
+}
+// ---------------- staged plan codec (packed LE) ----------------
+pub fn ext_staged_encode(items: [ExtStaged]) -> Vec<u8> {
+    let w = BinWriter.with_capacity(64u64 + items.len() * 128u64); w.raw(ex_STAGED_MAGIC); w.u32_le(ex_STAGED_VERSION); w.u32_le(items.len().to_u32())
+    for i in 0u64..items.len() {
+        let it = items[i].clone(); w.lp_str(it.id.clone()); w.lp_str(it.version.clone()); w.opt_str(it.target.clone()); w.lp_str(it.source.clone())
+        w.bool(it.is_url); w.bool(it.in_cas); w.bytes32(it.manifest_digest); w.bytes32(it.tree_blake3); w.u64_le(it.size)
+        w.opt_bytes32(it.integrity.blake3); w.opt_bytes32(it.integrity.sha256); w.opt_str(it.local_dir.clone()); w.u64_le(it.manifest_len)
+    }
+    w.finish()
+}
+priv fn ex_decode_staged(mut c: BinCur) -> Result<ExtStaged, FarmError> {
+    let id = ef_unwrap_str(c.lp_str(), "BAEXTS01 id")?; let version = ef_unwrap_str(c.lp_str(), "BAEXTS01 version")?
+    let target = ef_unwrap_opt_str(c.opt_str(), "BAEXTS01 target")?; let source = ef_unwrap_str(c.lp_str(), "BAEXTS01 source")?
+    let is_url = ef_unwrap_bool(c.bool(), "BAEXTS01 is_url")?; let in_cas = ef_unwrap_bool(c.bool(), "BAEXTS01 in_cas")?
+    let manifest_digest = ef_unwrap_arr32(c.bytes32(), "BAEXTS01 manifest_digest")?
+    let tree_blake3 = ef_unwrap_arr32(c.bytes32(), "BAEXTS01 tree_blake3")?; let size = ef_unwrap_u64(c.u64_le(), "BAEXTS01 size")?
+    let b3 = ef_unwrap_opt_arr32(c.opt_bytes32(), "BAEXTS01 blake3")?; let sha = ef_unwrap_opt_arr32(c.opt_bytes32(), "BAEXTS01 sha256")?
+    let local_dir = ef_unwrap_opt_str(c.opt_str(), "BAEXTS01 local_dir")?; let manifest_len = ef_unwrap_u64(c.u64_le(), "BAEXTS01 manifest_len")?
+    .Ok(ExtStaged { id: id, version: version, target: target, source: source, is_url: is_url, in_cas: in_cas,
+        manifest_digest: manifest_digest, tree_blake3: tree_blake3, size: size, integrity: ExtIntegrity { blake3: b3, sha256: sha }, local_dir: local_dir, manifest_len: manifest_len })
+}
+pub fn ext_staged_decode(bytes: [u8]) -> Result<Vec<ExtStaged>, FarmError> {
+    if bytes.len() < 16u64 || !std.bytes.eq(bytes[0u64..8u64], ex_STAGED_MAGIC[0u64..8u64]) { return .Err(ex_err(.Protocol, "invalid BAEXTS01 magic")) }
+    let c = BinCur.new(bytes[8u64..bytes.len()]); let version = ef_unwrap_u32(c.u32_le(), "BAEXTS01 version")?
+    if version != ex_STAGED_VERSION { return .Err(ex_err(.Protocol, "unsupported BAEXTS01 version ${version.to_u64()}")) }
+    let count = ef_unwrap_u32(c.u32_le(), "BAEXTS01 count")?; let out = Vec.new<ExtStaged>(); let i: u64 = 0u64
+    while i < count.to_u64() { let rec = ex_decode_staged(mut c)?; out.push(rec); i = i + 1u64 }
+    match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(ex_err(.Protocol, "trailing bytes in BAEXTS01")) }
+    .Ok(out)
+}

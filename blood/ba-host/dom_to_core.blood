@@ -3242,7 +3242,7 @@ priv fn dtc_load_master_object(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.O
                     return .Ok(Option<dtc_MasterObj>.None)
                 },
             }
-            match ba_commands.render_export.policy.read_verified_asset(canon, .Some(root), ba_farm.MAX_SCENE_BYTES) {
+            match ba_commands.render_export.policy.read_verified_asset(canon, .Some(root), std.u64.MAX) {
                 .Ok(b) => .Some(b),
                 .Err(err) => {
                     if err.code == ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT {
@@ -3260,7 +3260,7 @@ priv fn dtc_load_master_object(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.O
                 .Ok(c) => c,
                 .Err(_) => return .Ok(Option<dtc_MasterObj>.None),
             }
-            match ba_commands.render_export.policy.read_verified_asset(canon, .None, ba_farm.MAX_SCENE_BYTES) {
+            match ba_commands.render_export.policy.read_verified_asset(canon, .None, std.u64.MAX) {
                 .Ok(b) => .Some(b),
                 .Err(_) => .None,
             }

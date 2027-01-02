@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Caller-facing v1-compatible binary codecs: BRRB0001/BRRC0001/BRSP0001/BRRR0001 magic frames, BCB1 run spec, shared ext spec.
+pub const wire_BSG1_SCHEMA_HASH: [u8; 32] = [
+    0x6eu8, 0x98u8, 0x87u8, 0xd3u8, 0xe7u8, 0xbfu8, 0x01u8, 0x51u8,
+    0x49u8, 0x40u8, 0xc5u8, 0x5du8, 0x1eu8, 0xd7u8, 0xb7u8, 0x53u8,
+    0xf9u8, 0xbbu8, 0x57u8, 0x12u8, 0xc0u8, 0xaeu8, 0x7du8, 0x9bu8,
+    0x94u8, 0xb9u8, 0xd3u8, 0x81u8, 0x0fu8, 0x93u8, 0x14u8, 0x1du8,
+]
+priv const wc_BUNDLE_MAGIC: [u8; 8] = b"BRRB0001"
+priv const wc_PIN_MAGIC: [u8; 8] = b"BRSP0001"
+priv const wc_RESULT_MAGIC: [u8; 8] = b"BRRR0001"
+priv const wc_CHILD_MAGIC: [u8; 8] = b"BRRC0001"
+priv const wc_PROV_MAGIC: [u8; 8] = b"BAEXTM01"
+priv const wc_CHILD_HDR: u64 = 16u64
+
+pub enum WireChildResp {
+    Progress { stage: u8, elapsed_ms: u64 },
+    Done {
+        meta: RemoteSceneMeta, stdout: str, artifact_hash: str, cache_hit: bool,
+        compile_ms: u64, exec_ms: u64, pack_ms: u64, qa_summary: str,
+    },
+    Error { err: RemoteRunErr },
+}
+
+priv fn wc_err(e: str) -> FarmError { farm_err(.Protocol, e) }
+priv fn wc_cmp(a: str, b: str) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+priv fn wc_opt_str_put(mut w: BinWriter, v: Option<str>) { match v { .Some(s) => { w.u8(1u8); w.lp_str(s) }, .None => w.u8(0u8) } }
+priv fn wc_opt_str_get(mut c: BinCur) -> Result<Option<str>, str> { match c.u8()? { 0u8 => .Ok(.None), 1u8 => .Ok(.Some(c.lp_str()?)), t => .Err("bad opt tag ${t}") } }
+
+priv fn wc_magic_eq(b: [u8], m: [u8; 8]) -> bool { if b.len() < 8u64 { return false }; for i in 0..8u64 { if b[i] != m[i] { return false } }; true }
+
+priv fn wc_part_bad(part: str) -> bool {
+    if part.len() == 0u64 || part.len() > 255u64 { return true }
+    let last = part.byte(part.len() - 1u64); if last == 46u8 || last == 32u8 { return true }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+        if b == 92u8 || b == 58u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 || b == 63u8 || b == 42u8 { return true }
+        if b == 0xc2u8 && i + 1u64 < part.len() && part.byte(i + 1u64) >= 0x80u8 && part.byte(i + 1u64) <= 0x9fu8 { return true }
+    }
+    let dot = part.len(); for i in 0..part.len() { if part.byte(i) == 46u8 { dot = i; break } }
+    let raw: str = if dot < part.len() { part[0u64..dot].clone() } else { part.clone() }
+    let stem = std.text.ascii_upper_str(std.text.trim_end(raw))
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" { return true }
+    if stem == "COM¹" || stem == "COM²" || stem == "COM³" || stem == "LPT¹" || stem == "LPT²" || stem == "LPT³" { return true }
+    if stem.len() == 4u64 && (std.text.starts_with(stem, "COM") || std.text.starts_with(stem, "LPT")) {
+        let c = stem.byte(3u64)
+        if c >= 48u8 && c <= 57u8 { return true }
+    }
+    false
+}
+
+priv fn wc_name_portable(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 1024u64 { return false }; let parts = std.text.split(name, "/")
+    if parts.len() > 64u64 { return false }
+    for i in 0..parts.len() { if wc_part_bad(parts[i]) { return false } }
+    true
+}
+
+priv fn wc_prov_enc(p: ExtProvenance) -> Vec<u8> {
+    let w = BinWriter.with_capacity(96u64)
+    w.raw(wc_PROV_MAGIC); w.u32_le(1u32); w.u32_le(1u32); w.lp_str(p.id); w.lp_str(p.version)
+    let evals = p.eval_ids.clone(); evals.sort_by { a, b => wc_cmp(a, b) }
+    let uniq = Vec.new<str>(); for i in 0..evals.len() {
+        if uniq.len() == 0u64 || uniq[uniq.len() - 1u64] != evals[i] { uniq.push(evals[i].clone()) }
+    }
+    w.u32_le(uniq.len().to_u32())
+    for i in 0..uniq.len() { w.lp_str(uniq[i]) }
+    w.lp_str(p.source); w.lp_str(p.repository); w.lp_str(p.commit)
+    match p.blake3 { .Some(h) => { w.u8(1u8); w.bytes32(h.raw) }, .None => w.u8(0u8) }
+    let rels = p.releases.clone(); rels.sort_by { a, b => wc_cmp(a.target, b.target) }
+    w.u32_le(rels.len().to_u32())
+    for i in 0..rels.len() { w.lp_str(rels[i].target); w.lp_str(rels[i].url) }
+    w.finish()
+}
+
+priv fn wc_prov_dec(bytes: [u8]) -> Result<ExtProvenance, str> {
+    let c = BinCur.new(bytes)
+    let magic = c.take(8u64)?; if !wc_magic_eq(magic, wc_PROV_MAGIC) { return .Err("invalid BAEXTM01 magic") }
+    let ver = c.u32_le()?
+    if ver != 1u32 { return .Err("unsupported BAEXTM01 version ${ver}") }
+    let count = c.u32_le()?
+    if count != 1u32 { return .Err("expected single BAEXTM01 provenance record, found ${count}") }
+    let id = c.lp_str()?; let version = c.lp_str()?; let ec = c.u32_le()?.to_u64()
+    if ec > c.remaining() / 4u64 { return .Err("truncated BAEXTM01 eval_ids") }
+    let eval_ids = Vec.with_capacity<str>(ec); for _ in 0..ec { eval_ids.push(c.lp_str()?) }
+    let source = c.lp_str()?; let repository = c.lp_str()?; let commit = c.lp_str()?
+    let hf = c.u8()?
+    let blake3: Option<Hash32> = if hf == 0u8 { .None } else if hf == 1u8 { .Some(Hash32 { raw: c.bytes32()? }) } else { return .Err("invalid BAEXTM01 blake3 flag ${hf}") }
+    let rc = c.u32_le()?.to_u64()
+    if rc > c.remaining() / 8u64 { return .Err("truncated BAEXTM01 releases") }
+    let releases = Vec.with_capacity<ExtRelease>(rc); for _ in 0..rc { let k = c.lp_str()?; let u = c.lp_str()?; releases.push(ExtRelease { target: k, url: u }) }
+    c.finish()?
+    .Ok(ExtProvenance { id, version, eval_ids, source, repository, commit, blake3, releases })
+}
+
+priv fn wc_put_reqs(mut w: BinWriter, reqs: [ExtRequirement]) {
+    w.u32_le(reqs.len().to_u32())
+    for i in 0..reqs.len() {
+        let r = reqs[i]
+        w.lp_str(r.id); w.u32_le(r.eval_ids.len().to_u32())
+        for j in 0..r.eval_ids.len() { w.lp_str(r.eval_ids[j]) }
+        match r.provenance { .Some(p) => { w.u8(1u8); w.lp_bytes(wc_prov_enc(p)) }, .None => w.u8(0u8) }
+    }
+}
+
+priv fn wc_get_reqs(mut c: BinCur) -> Result<Vec<ExtRequirement>, str> {
+    let count = c.u32_le()?.to_u64()
+    if count > c.remaining() { return .Err("extension requirement count exceeds remaining body") }
+    let out = Vec.with_capacity<ExtRequirement>(count)
+    for _ in 0..count {
+        let id = c.lp_str()?
+        let ec = c.u32_le()?.to_u64()
+        if ec > c.remaining() / 4u64 { return .Err("extension eval id count exceeds remaining body") }
+        let eval_ids = Vec.with_capacity<str>(ec)
+        for _ in 0..ec { eval_ids.push(c.lp_str()?) }
+        let hp = c.u8()?
+        if hp > 1u8 { return .Err("invalid extension provenance flag ${hp}") }
+        let provenance: Option<ExtProvenance> = if hp == 1u8 { let pb = c.lp_bytes()?; .Some(wc_prov_dec(pb.view_of())?) } else { .None }
+        out.push(ExtRequirement { id, eval_ids, provenance })
+    }
+    .Ok(out)
+}
+
+pub fn wire_ext_spec_encode(mut w: BinWriter, spec: ExtSpec) {
+    wc_put_reqs(mut w, spec.required)
+    w.u32_le(spec.sources.len().to_u32())
+    for i in 0..spec.sources.len() {
+        let s = spec.sources[i]
+        w.lp_str(s.id); w.lp_str(s.source)
+        match s.target { .Some(t) => { w.u8(1u8); w.lp_str(t) }, .None => w.u8(0u8) }
+    }
+    w.u8(if spec.bake_actors { 1u8 } else { 0u8 })
+}
+
+pub fn wire_ext_spec_decode(mut c: BinCur) -> Result<ExtSpec, str> {
+    let required = wc_get_reqs(mut c)?
+    let sc = c.u32_le()?.to_u64()
+    if sc > c.remaining() / 8u64 { return .Err("extension source count exceeds remaining body") }
+    let sources = Vec.with_capacity<ExtSource>(sc)
+    for _ in 0..sc {
+        let id = c.lp_str()?; let source = c.lp_str()?; let ht = c.u8()?
+        if ht > 1u8 { return .Err("invalid extension target flag ${ht}") }
+        let target: Option<str> = if ht == 1u8 { .Some(c.lp_str()?) } else { .None }
+        sources.push(ExtSource { id, source, target })
+    }
+    let bake = c.u8()?
+    if bake > 1u8 { return .Err("invalid extension bake_actors flag ${bake}") }
+    .Ok(ExtSpec { required, sources, bake_actors: bake == 1u8 })
+}
+
+priv fn wc_rspec_enc(s: RemoteRunSpec) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64)
+    w.u32_le(1u32)
+    w.lp_str(s.session_id); w.bool(s.keep_session); w.bool(s.reset); w.u8(s.entry_mode.to_u8())
+    w.lp_str(s.entry); w.lp_str(s.rel_cwd); w.u32_le(s.inputs.len().to_u32())
+    for i in 0..s.inputs.len() { w.lp_str(s.inputs[i]) }
+    w.u32_le(s.args.len().to_u32())
+    for i in 0..s.args.len() { let p = s.args[i]; w.lp_str(p.0); w.lp_str(p.1) }
+    w.bool(s.denoise); w.bool(s.include_qa); w.bool(s.bake_actors); w.u32_le(s.frames.len().to_u32())
+    for i in 0..s.frames.len() { w.i32_le(s.frames[i]) }
+    w.opt_u32(s.width); w.opt_u32(s.height); w.opt_u32(s.samples)
+    wc_opt_str_put(mut w, s.file_format); w.opt_bool(s.film_transparent); wc_opt_str_put(mut w, s.engine)
+    match s.preferred_seeder { .Some(h) => { w.u8(1u8); w.bytes32(h.raw) }, .None => w.u8(0u8) }
+    w.bool(s.require_preferred_seeder); w.lp_str(s.provider); w.lp_str(s.preset); w.lp_str(s.volume_id)
+    wire_ext_spec_encode(mut w, s.extensions)
+    w.finish()
+}
+
+priv fn wc_rspec_dec(bytes: [u8]) -> Result<RemoteRunSpec, str> {
+    let c = BinCur.new(bytes)
+    let ver = c.u32_le()?
+    if ver != 1u32 { return .Err("unsupported RemoteRunSpec version ${ver}") }
+    let session_id = c.lp_str()?; let keep_session = c.bool()?; let reset = c.bool()?
+    let emc = c.u8()?
+    let entry_mode = match EntryMode.from_u8(emc) { .Some(m) => m, .None => return .Err("unknown remote-run entry mode ${emc}") }
+    let entry = c.lp_str()?; let rel_cwd = c.lp_str()?
+    if rel_cwd.len() > 0u64 && !wc_name_portable(rel_cwd) { return .Err("non-portable remote-run rel_cwd: ${rel_cwd}") }
+    if entry_mode == .Path && entry.len() > 0u64 && !wc_name_portable(entry) { return .Err("non-portable remote-run entry path: ${entry}") }
+    let ic = c.u32_le()?.to_u64()
+    if ic > c.remaining() / 4u64 { return .Err("truncated remote-run inputs") }
+    let inputs = Vec.with_capacity<str>(ic)
+    for _ in 0..ic {
+        let p = c.lp_str()?
+        if !wc_name_portable(p) { return .Err("non-portable remote-run input path: ${p}") }
+        inputs.push(p)
+    }
+    let ac = c.u32_le()?.to_u64()
+    if ac > c.remaining() / 8u64 { return .Err("truncated remote-run args") }
+    let args = Vec.with_capacity<(str, str)>(ac)
+    for _ in 0..ac { let k = c.lp_str()?; let v = c.lp_str()?; args.push((k, v)) }
+    let denoise = c.bool()?; let include_qa = c.bool()?; let bake_actors = c.bool()?
+    let fc = c.u32_le()?.to_u64()
+    if fc > c.remaining() / 4u64 { return .Err("truncated remote-run frames") }
+    let frames = Vec.with_capacity<i32>(fc); for _ in 0..fc { frames.push(c.i32_le()?) }
+    let width = c.opt_u32()?; let height = c.opt_u32()?; let samples = c.opt_u32()?
+    let file_format = wc_opt_str_get(mut c)?; let film_transparent = c.opt_bool()?; let engine = wc_opt_str_get(mut c)?
+    let preferred_seeder: Option<Hash32> = match c.opt_bytes32()? { .Some(b) => .Some(Hash32 { raw: b }), .None => .None }
+    let require_preferred_seeder = c.bool()?
+    let provider = c.lp_str()?; let preset = c.lp_str()?; let volume_id = c.lp_str()?
+    let extensions = wire_ext_spec_decode(mut c)?
+    c.finish()?
+    .Ok(RemoteRunSpec {
+        session_id, keep_session, reset, entry_mode, entry, rel_cwd, inputs, args, denoise, include_qa,
+        bake_actors, frames, width, height, samples, file_format, film_transparent, engine,
+        preferred_seeder, require_preferred_seeder, provider, preset, volume_id, extensions,
+    })
+}
+
+pub fn wire_remote_spec_encode(s: RemoteRunSpec) -> Vec<u8> fails { FarmError } { wc_rspec_enc(s) }
+pub fn wire_remote_spec_decode(bytes: [u8]) -> RemoteRunSpec fails { FarmError } { match wc_rspec_dec(bytes) { .Ok(v) => v, .Err(e) => fail wc_err(e) } }
+
+priv fn wc_meta_put(mut w: BinWriter, m: RemoteSceneMeta) -> Result<(), str> {
+    if !std.f32.is_finite(m.fps) || m.fps <= 0.0f32 { return .Err("RemoteSceneMeta fps must be finite and positive") }
+    w.u32_le(m.width); w.u32_le(m.height); w.u32_le(m.percentage); w.u32_le(m.samples)
+    w.u8(m.device.to_u8()); w.i32_le(m.frame_start); w.i32_le(m.frame_end); w.f32_le(m.fps)
+    w.lp_str(m.engine); w.lp_str(m.file_format); w.lp_str(m.color_mode); w.lp_str(m.color_depth)
+    w.bool(m.film_transparent); w.u32_le(m.packed_frames.len().to_u32())
+    for i in 0..m.packed_frames.len() { w.i32_le(m.packed_frames[i]) }
+    w.bool(m.has_sim_bundle); w.u64_le(m.sim_bytes); w.u64_le(m.blend_bytes); w.u64_le(m.raw_scene_len)
+    w.bytes32(m.raw_scene_sha256.raw); w.bool(m.has_ext_envelope)
+    wc_put_reqs(mut w, m.required_extensions)
+    w.u32_le(m.warnings.len().to_u32())
+    for i in 0..m.warnings.len() { w.lp_str(m.warnings[i]) }
+    .Ok(())
+}
+
+priv fn wc_meta_get(mut c: BinCur) -> Result<RemoteSceneMeta, str> {
+    let width = c.u32_le()?; let height = c.u32_le()?; let percentage = c.u32_le()?; let samples = c.u32_le()?
+    let dc = c.u8()?
+    let device = match Device.from_u8(dc) { .Some(d) => d, .None => return .Err("unknown device code ${dc}") }
+    let frame_start = c.i32_le()?; let frame_end = c.i32_le()?; let fps = c.f32_le()?
+    if !std.f32.is_finite(fps) || fps <= 0.0f32 { return .Err("invalid RemoteSceneMeta fps") }
+    let engine = c.lp_str()?; let file_format = c.lp_str()?; let color_mode = c.lp_str()?; let color_depth = c.lp_str()?
+    let film_transparent = c.bool()?
+    let pc = c.u32_le()?.to_u64()
+    if pc > c.remaining() / 4u64 { return .Err("truncated RemoteSceneMeta packed_frames") }
+    let packed_frames = Vec.with_capacity<i32>(pc)
+    for _ in 0..pc { packed_frames.push(c.i32_le()?) }
+    let has_sim_bundle = c.bool()?; let sim_bytes = c.u64_le()?; let blend_bytes = c.u64_le()?; let raw_scene_len = c.u64_le()?
+    let raw_scene_sha256 = Hash32 { raw: c.bytes32()? }; let has_ext_envelope = c.bool()?
+    let required_extensions = wc_get_reqs(mut c)?
+    let wc_count = c.u32_le()?.to_u64()
+    if wc_count > c.remaining() / 4u64 { return .Err("truncated RemoteSceneMeta warnings") }
+    let warnings = Vec.with_capacity<str>(wc_count); for _ in 0..wc_count { warnings.push(c.lp_str()?) }
+    .Ok(RemoteSceneMeta {
+        width, height, percentage, samples, device, frame_start, frame_end, fps,
+        engine, file_format, color_mode, color_depth, film_transparent, packed_frames,
+        has_sim_bundle, sim_bytes, blend_bytes, raw_scene_len, raw_scene_sha256,
+        has_ext_envelope, required_extensions, warnings,
+    })
+}
+
+priv fn wc_meta_enc(m: RemoteSceneMeta) -> Result<Vec<u8>, str> {
+    let w = BinWriter.with_capacity(256u64)
+    wc_meta_put(mut w, m)?
+    .Ok(w.finish())
+}
+
+priv fn wc_meta_dec(bytes: [u8]) -> Result<RemoteSceneMeta, str> {
+    let c = BinCur.new(bytes); let meta = wc_meta_get(mut c)?; c.finish()?; .Ok(meta)
+}
+
+priv fn wc_pin_enc(p: RemoteScenePin) -> Result<Vec<u8>, str> {
+    let w = BinWriter.with_capacity(512u64)
+    w.raw(wc_PIN_MAGIC); w.u32_le(if p.sim_slices is .Some { 2u32 } else { 1u32 })
+    w.lp_bytes(p.manifest_descriptor); w.bytes32(p.manifest_sha256.raw); w.u64_le(p.logical_bytes)
+    w.bytes32(p.seeder_id.raw); w.bool(p.shared_volume)
+    w.lp_str(p.volume_id); w.lp_str(p.provider); w.lp_str(p.preset)
+    wc_meta_put(mut w, p.meta)?
+    w.u64_le(p.input_bytes_uploaded); w.u64_le(p.input_cache_hit_bytes); w.u64_le(p.cas_new_bytes); w.u64_le(p.cas_reused_bytes)
+    match p.sim_slices {
+        .Some(s) => {
+            if s.frames.len() > std.u32.MAX.to_u64() { return .Err("BRSP0001 remote sim slice frame count overflow") }
+            w.lp_bytes(s.base_manifest_descriptor); w.bytes32(s.base_manifest_sha256.raw); w.u64_le(s.base_logical_bytes)
+            w.u32_le(s.frames.len().to_u32())
+            for i in 0..s.frames.len() {
+                let f = s.frames[i]
+                w.i32_le(f.frame); w.lp_bytes(f.manifest_descriptor); w.bytes32(f.manifest_sha256.raw)
+                w.u64_le(f.logical_bytes); w.u64_le(f.sample_bytes)
+            }
+        },
+        .None => {}
+    }
+    .Ok(w.finish())
+}
+
+priv fn wc_pin_dec(bytes: [u8]) -> Result<RemoteScenePin, str> {
+    let c = BinCur.new(bytes)
+    let magic = c.take(8u64)?; if !wc_magic_eq(magic, wc_PIN_MAGIC) { return .Err("invalid BRSP0001 magic") }
+    let ver = c.u32_le()?
+    if ver != 1u32 && ver != 2u32 { return .Err("unsupported BRSP0001 version ${ver}") }
+    let manifest_descriptor = c.lp_bytes()?; let manifest_sha256 = Hash32 { raw: c.bytes32()? }
+    let logical_bytes = c.u64_le()?; let seeder_id = Hash32 { raw: c.bytes32()? }; let shared_volume = c.bool()?
+    let volume_id = c.lp_str()?; let provider = c.lp_str()?; let preset = c.lp_str()?
+    let meta = wc_meta_get(mut c)?
+    let input_bytes_uploaded = c.u64_le()?; let input_cache_hit_bytes = c.u64_le()?
+    let cas_new_bytes = c.u64_le()?; let cas_reused_bytes = c.u64_le()?
+    let sim_slices: Option<RemoteSimSlices> = if ver == 2u32 {
+        let base_desc = c.lp_bytes()?
+        let base_sha = Hash32 { raw: c.bytes32()? }; let base_logical = c.u64_le()?
+        let count = c.u32_le()?.to_u64()
+        if count > c.remaining() / 56u64 { return .Err("truncated BRSP0001 remote sim slice frames") }
+        let frames = Vec.with_capacity<RemoteFrameSlice>(count)
+        let prev: Option<i32> = .None
+        for _ in 0..count {
+            let frame = c.i32_le()?
+            match prev { .Some(pv) => { if frame <= pv { return .Err("BRSP0001 remote sim slice frames must be strictly ascending") } }, .None => {} }
+            prev = .Some(frame)
+            let fd = c.lp_bytes()?; let fsha = Hash32 { raw: c.bytes32()? }
+            let fl = c.u64_le()?; let fs = c.u64_le()?
+            frames.push(RemoteFrameSlice { frame, manifest_descriptor: fd, manifest_sha256: fsha, logical_bytes: fl, sample_bytes: fs })
+        }
+        .Some(RemoteSimSlices { base_manifest_descriptor: base_desc, base_manifest_sha256: base_sha, base_logical_bytes: base_logical, frames })
+    } else { .None }
+    c.finish()?
+    .Ok(RemoteScenePin {
+        manifest_descriptor, manifest_sha256, logical_bytes, seeder_id, shared_volume, volume_id,
+        provider, preset, meta, input_bytes_uploaded, input_cache_hit_bytes, cas_new_bytes,
+        cas_reused_bytes, sim_slices,
+    })
+}
+
+pub fn wire_remote_scene_pin_encode(p: RemoteScenePin) -> Vec<u8> fails { FarmError } { match wc_pin_enc(p) { .Ok(v) => v, .Err(e) => fail wc_err(e) } }
+pub fn wire_remote_scene_pin_decode(bytes: [u8]) -> RemoteScenePin fails { FarmError } { match wc_pin_dec(bytes) { .Ok(v) => v, .Err(e) => fail wc_err(e) } }
+
+priv fn wc_result_enc(r: RemoteRunResult) -> Result<Vec<u8>, str> {
+    let w = BinWriter.with_capacity(512u64)
+    w.raw(wc_RESULT_MAGIC); w.u32_le(1u32)
+    match r {
+        .Ok { ok } => {
+            w.u8(1u8); let pin = wc_pin_enc(ok.pin)?; w.lp_bytes(pin)
+            w.lp_str(ok.stdout); w.lp_str(ok.artifact_hash); w.bool(ok.cache_hit)
+            w.u64_le(ok.compile_ms); w.u64_le(ok.exec_ms); w.u64_le(ok.pack_ms); w.lp_str(ok.qa_summary)
+        },
+        .Err { err } => {
+            w.u8(0u8)
+            w.lp_str(err.error_code); w.lp_str(err.message); w.lp_str(err.hint); w.lp_str(err.stdout)
+        },
+    }
+    .Ok(w.finish())
+}
+
+priv fn wc_result_dec(bytes: [u8]) -> Result<RemoteRunResult, str> {
+    let c = BinCur.new(bytes)
+    let magic = c.take(8u64)?; if !wc_magic_eq(magic, wc_RESULT_MAGIC) { return .Err("invalid BRRR0001 magic") }
+    let ver = c.u32_le()?
+    if ver != 1u32 { return .Err("unsupported BRRR0001 version ${ver}") }
+    let ok = c.bool()?
+    let result: RemoteRunResult = if ok {
+        let pb = c.lp_bytes()?
+        let pin = match wc_pin_dec(pb.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let stdout = c.lp_str()?; let artifact_hash = c.lp_str()?; let cache_hit = c.bool()?
+        let compile_ms = c.u64_le()?; let exec_ms = c.u64_le()?; let pack_ms = c.u64_le()?; let qa_summary = c.lp_str()?
+        RemoteRunResult.Ok { ok: RemoteRunOk { pin, stdout, artifact_hash, cache_hit, compile_ms, exec_ms, pack_ms, qa_summary } }
+    } else {
+        let error_code = c.lp_str()?; let message = c.lp_str()?; let hint = c.lp_str()?; let stdout = c.lp_str()?
+        RemoteRunResult.Err { err: RemoteRunErr { error_code, message, hint, stdout } }
+    }
+    c.finish()?
+    .Ok(result)
+}
+
+pub fn wire_remote_run_result_encode(r: RemoteRunResult) -> Vec<u8> fails { FarmError } { match wc_result_enc(r) { .Ok(v) => v, .Err(e) => fail wc_err(e) } }
+pub fn wire_remote_run_result_decode(bytes: [u8]) -> RemoteRunResult fails { FarmError } { match wc_result_dec(bytes) { .Ok(v) => v, .Err(e) => fail wc_err(e) } }
+
+priv fn wc_bundle_enc(spec: RemoteRunSpec, file_count: u32) -> Result<Vec<u8>, str> {
+    let sb = wc_rspec_enc(spec)
+    if sb.len() > std.u32.MAX.to_u64() { return .Err("remote-run spec overflow") }
+    let w = BinWriter.with_capacity(16u64 + sb.len())
+    w.raw(wc_BUNDLE_MAGIC); w.u32_le(1u32); w.u32_le(sb.len().to_u32()); w.raw(sb); w.u32_le(file_count)
+    .Ok(w.finish())
+}
+
+pub fn wire_bundle_header_encode(spec: RemoteRunSpec, file_count: u32) -> Vec<u8> fails { FarmError } {
+    match wc_bundle_enc(spec, file_count) { .Ok(v) => v, .Err(e) => fail wc_err(e) }
+}
+
+pub fn wire_child_header_encode(body_len: u32) -> Vec<u8> {
+    let w = BinWriter.with_capacity(wc_CHILD_HDR)
+    w.raw(wc_CHILD_MAGIC); w.u32_le(1u32); w.u32_le(body_len)
+    w.finish()
+}
+
+pub fn wire_child_header_decode(hdr: [u8]) -> u32 fails { FarmError } {
+    if hdr.len() < wc_CHILD_HDR { fail wc_err("BRRC0001 header is ${hdr.len()} bytes, expected ${wc_CHILD_HDR}") }
+    if !wc_magic_eq(hdr, wc_CHILD_MAGIC) { fail wc_err("invalid BRRC0001 magic") }
+    let ver = std.bytes.load_u32_le(hdr, 8u64)
+    if ver != 1u32 { fail wc_err("unsupported BRRC0001 version ${ver}") }
+    std.bytes.load_u32_le(hdr, 12u64)
+}
+
+priv fn wc_child_wrap(body: [u8]) -> Result<Vec<u8>, str> {
+    if body.len() > std.u32.MAX.to_u64() { return .Err("BRRC0001 frame overflow") }
+    let w = BinWriter.with_capacity(wc_CHILD_HDR + body.len())
+    w.raw(wc_CHILD_MAGIC); w.u32_le(1u32); w.u32_le(body.len().to_u32()); w.raw(body)
+    .Ok(w.finish())
+}
+
+priv fn wc_child_body(r: WireChildResp) -> Result<Vec<u8>, str> {
+    let w = BinWriter.with_capacity(256u64)
+    match r {
+        .Progress { stage, elapsed_ms } => { w.u8(1u8); w.u8(stage); w.u64_le(elapsed_ms) },
+        .Done { meta, stdout, artifact_hash, cache_hit, compile_ms, exec_ms, pack_ms, qa_summary } => {
+            w.u8(2u8); wc_meta_put(mut w, meta)?
+            w.lp_str(stdout); w.lp_str(artifact_hash); w.bool(cache_hit)
+            w.u64_le(compile_ms); w.u64_le(exec_ms); w.u64_le(pack_ms); w.lp_str(qa_summary)
+        },
+        .Error { err } => {
+            w.u8(3u8)
+            w.lp_str(err.error_code); w.lp_str(err.message); w.lp_str(err.hint); w.lp_str(err.stdout)
+        },
+    }
+    .Ok(w.finish())
+}
+
+pub fn wire_child_resp_encode(r: WireChildResp) -> Vec<u8> fails { FarmError } {
+    let body = match wc_child_body(r) { .Ok(b) => b, .Err(e) => fail wc_err(e) }
+    match wc_child_wrap(body.view_of()) { .Ok(v) => v, .Err(e) => fail wc_err(e) }
+}
+
+priv fn wc_child_resp_dec(body: [u8]) -> Result<WireChildResp, str> {
+    let c = BinCur.new(body)
+    let tag = c.u8()?
+    let resp = match tag {
+        1u8 => WireChildResp.Progress { stage: c.u8()?, elapsed_ms: c.u64_le()? },
+        2u8 => {
+            let meta = wc_meta_get(mut c)?
+            let stdout = c.lp_str()?; let artifact_hash = c.lp_str()?; let cache_hit = c.bool()?
+            let compile_ms = c.u64_le()?; let exec_ms = c.u64_le()?; let pack_ms = c.u64_le()?; let qa_summary = c.lp_str()?
+            WireChildResp.Done { meta, stdout, artifact_hash, cache_hit, compile_ms, exec_ms, pack_ms, qa_summary }
+        },
+        3u8 => WireChildResp.Error {
+            err: RemoteRunErr { error_code: c.lp_str()?, message: c.lp_str()?, hint: c.lp_str()?, stdout: c.lp_str()? },
+        },
+        _ => return .Err("unknown BRRC0001 response tag ${tag}"),
+    }
+    c.finish()?
+    .Ok(resp)
+}
+
+pub fn wire_child_resp_decode(body: [u8]) -> WireChildResp fails { FarmError } { match wc_child_resp_dec(body) { .Ok(v) => v, .Err(e) => fail wc_err(e) } }
+
+priv fn wc_run_spec_enc(spec: RunSpec) -> Vec<u8> {
+    let w = BinWriter.with_capacity(128u64)
+    wc_opt_str_put(mut w, spec.worker); w.u8(spec.calibration.to_u8()); w.lp_str(spec.session); wc_opt_str_put(mut w, spec.job)
+    w.u8(spec.recipe.product.to_u8()); w.u8(spec.recipe.device.to_u8())
+    w.u32_le(spec.recipe.width); w.u32_le(spec.recipe.height); w.u32_le(spec.recipe.percentage); w.u32_le(spec.recipe.samples)
+    w.u32_le(spec.frames.len().to_u32())
+    for i in 0..spec.frames.len() { w.i32_le(spec.frames[i]) }
+    w.u32_le(spec.chunk_size); wire_ext_spec_encode(mut w, spec.extensions)
+    w.finish()
+}
+
+pub fn cb_encode_run_spec(spec: RunSpec) -> Vec<u8> { wc_run_spec_enc(spec) }
+
+priv fn wc_run_spec_dec(bytes: [u8]) -> Result<RunSpec, str> {
+    let c = BinCur.new(bytes)
+    let worker = wc_opt_str_get(mut c)?; let cc = c.u8()?
+    let calibration = match Calibration.from_u8(cc) { .Some(v) => v, .None => return .Err("invalid BCB1 calibration code ${cc}") }
+    let session = c.lp_str()?; let job = wc_opt_str_get(mut c)?; let pc = c.u8()?
+    let product = match Product.from_u8(pc) { .Some(v) => v, .None => return .Err("invalid BCB1 product code ${pc}") }
+    if product == .ContactSheet { return .Err("invalid BCB1 product code ${pc}") }
+    let dc = c.u8()?
+    let device = match Device.from_u8(dc) { .Some(v) => v, .None => return .Err("invalid BCB1 device code ${dc}") }
+    let width = c.u32_le()?; let height = c.u32_le()?; let percentage = c.u32_le()?; let samples = c.u32_le()?
+    let fc = c.u32_le()?.to_u64()
+    if fc > c.remaining() / 4u64 { return .Err("truncated BCB1 run-spec frame list") }
+    let frames = Vec.with_capacity<i32>(fc); for _ in 0..fc { frames.push(c.i32_le()?) }
+    let chunk_size = c.u32_le()?; let extensions = wire_ext_spec_decode(mut c)?
+    c.finish()?
+    .Ok(RunSpec { worker, calibration, session, job, recipe: Recipe { product, device, width, height, percentage, samples }, frames, chunk_size, extensions })
+}
+
+pub fn cb_decode_run_spec(bytes: [u8]) -> RunSpec fails { FarmError } { match wc_run_spec_dec(bytes) { .Ok(v) => v, .Err(e) => fail wc_err(e) } }

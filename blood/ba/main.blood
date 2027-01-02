@@ -156,12 +156,15 @@ pub fn run_cli_body() -> u8 needs {
     ba_supervisor.SupOs,
     ba_supervisor.SupSyms,
     ba_farm.FarmHost,
-    ba_farm.FarmTransport,
+    ba_farm.FarmCli,
     ba_farm.FarmOs,
     ba_farm.CloudMock,
     ba_edit.EditOs,
     ba_edit.codec.EditMedia,
     tls.Tls,
+    crypto.Crypto,
+    dtls.awslc.Sys,
+    tls.awslc.Sys,
     graphics.gpu.Gpu
 } {
     std.sys.Process.ignore_sigpipe()
@@ -285,14 +288,14 @@ pub fn ba_cli_root_stock_macos() -> i32 {
             !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
         }
         if has_gpu {
-            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu_runtime.Metal } {
+            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, FarmCliLive, tls.Unaudited, graphics.gpu_runtime.Metal } {
                 provide { ba_ffi.LiveCmdServices } {
                     return run_cli_body().to_i32()
                 }
             }
         }
     }
-    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu.Gpu.Sim } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, FarmCliLive, tls.Unaudited, graphics.gpu.Gpu.Sim } {
         provide { ba_ffi.LiveCmdServices } {
             run_cli_body().to_i32()
         }
@@ -310,14 +313,14 @@ pub fn ba_cli_root_stock_linux() -> i32 {
             }
         }
         if has_gpu {
-            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited } {
+            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, FarmCliLive, tls.Unaudited } {
                 provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
                     return run_cli_body().to_i32()
                 }
             }
         }
     }
-    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu.Gpu.Sim } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, FarmCliLive, tls.Unaudited, graphics.gpu.Gpu.Sim } {
         provide { ba_ffi.LiveCmdServices } {
             run_cli_body().to_i32()
         }
@@ -335,14 +338,14 @@ pub fn ba_cli_root_stock_windows() -> i32 {
             }
         }
         if has_gpu {
-            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited } {
+            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, FarmCliLive, tls.Unaudited } {
                 provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
                     return run_cli_body().to_i32()
                 }
             }
         }
     }
-    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu.Gpu.Sim } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, FarmCliLive, tls.Unaudited, graphics.gpu.Gpu.Sim } {
         provide { ba_ffi.LiveCmdServices } {
             run_cli_body().to_i32()
         }
