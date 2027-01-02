@@ -35,11 +35,16 @@ pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     {
         return "Sibling `.blood` files in the same directory share the package namespace automatically (no `mod foo;` or `use ./foo`); keep `use baku;` at the top and call sibling functions directly. See `ba guide blood` or the `blood` skill."
     }
+    if lower.contains("convention_mismatch")
+        || (lower.contains("takes argument ") && lower.contains(" by "))
+    {
+        return "Parameter convention mismatch: match the callee's `view`, `mut`, or `move` convention at the call site (drop `move`/`mut` for `view`, or pass `mut`/`move` as required). See `ba guide blood` or the `blood` skill."
+    }
     if lower.contains("arity")
         || lower.contains("too many arguments")
         || lower.contains("too few arguments")
         || (lower.contains("expected ") && lower.contains(" argument"))
-        || (lower.contains("takes ") && lower.contains(" argument"))
+        || (lower.contains("takes ") && lower.contains(" argument") && !lower.contains("takes argument "))
     {
         return "Argument count mismatch: check the exact function/method signature in `bindings/blood/*.blood`, `ba guide blood`, or the `blood` skill."
     }
