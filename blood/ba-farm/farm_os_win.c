@@ -116,6 +116,7 @@ int32_t ba_farmos_win_sock_alloc(SOCKET s); SOCKET ba_farmos_win_sock_get(int32_
 int ba_farmos_win_peer_same_user(SOCKET s, uint32_t *out_pid);
 BOOL ba_farmos_win_mkdir_mode(const wchar_t *path, uint32_t mode, DWORD *out_err);
 HANDLE ba_farmos_win_create_file(const wchar_t *path, DWORD access, DWORD disp, uint32_t flags, uint32_t mode, DWORD *out_err);
+void ba_farmos_win_stat_sec(HANDLE h, int is_dir, uint32_t *out_uid, uint32_t *out_mode); int ba_farmos_win_set_private_dacl(HANDLE h, DWORD *out_err);
 static HANDLE win_fd_handle(int32_t fd) {
     if (fd >= BA_WIN_SOCK_FD_BASE) { SOCKET s = ba_farmos_win_sock_get(fd); return s == INVALID_SOCKET ? INVALID_HANDLE_VALUE : (HANDLE)(uintptr_t)s; }
     if (fd < 0) return INVALID_HANDLE_VALUE; _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(win_invalid_parameter_noop);
@@ -163,7 +164,8 @@ static int win_stat_handle(HANDLE h, uint8_t *out, size_t n) {
     BY_HANDLE_FILE_INFORMATION fi; if (!GetFileInformationByHandle(h, &fi)) return err_ret((int)GetLastError());
     uint32_t kind = win_kind(fi.dwFileAttributes); uint64_t size = ((uint64_t)fi.nFileSizeHigh << 32) | (uint64_t)fi.nFileSizeLow;
     uint64_t ino = ((uint64_t)fi.nFileIndexHigh << 32) | (uint64_t)fi.nFileIndexLow;
-    return pack_stat(out, n, kind, kind == 2u ? 0700u : 0600u, 0u, fi.nNumberOfLinks, size,
+    uint32_t suid = 0u, smode = kind == 2u ? 0700u : 0600u; ba_farmos_win_stat_sec(h, kind == 2u, &suid, &smode);
+    return pack_stat(out, n, kind, smode, suid, fi.nNumberOfLinks, size,
                      (uint64_t)fi.dwVolumeSerialNumber, ino, (int64_t)win_filetime_secs(&fi.ftLastWriteTime));
 }
 static int win_stat_path(const wchar_t *w, uint8_t *out, size_t n) {
@@ -174,7 +176,7 @@ static int win_stat_path(const wchar_t *w, uint8_t *out, size_t n) {
         if (fh != INVALID_HANDLE_VALUE) { if (fd.dwReserved0 == 0x80000023u) kind = 4u; FindClose(fh); }
         return pack_stat(out, n, kind, 0600u, 0u, 1u, 0, 0, 0, 0);
     }
-    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h == INVALID_HANDLE_VALUE) return err_ret((int)GetLastError()); int rc = win_stat_handle(h, out, n); CloseHandle(h); return rc;
 }
@@ -200,7 +202,7 @@ static int win_open_w(const wchar_t *w, uint32_t flags, uint32_t mode) {
     if (exists && (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(flags & 64u)) { g_err = EISDIR; return -1; }
     if (!exists && (flags & 64u)) { g_err = ENOENT; return -1; }
     if (flags & 64u) {
-        HANDLE h = CreateFileW(w, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        HANDLE h = CreateFileW(w, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h == INVALID_HANDLE_VALUE) return err_ret((int)GetLastError()); BY_HANDLE_FILE_INFORMATION fi;
@@ -374,7 +376,7 @@ int32_t ba_farmos_open_dir_anchored(const uint8_t *abs_path, size_t n, int32_t c
         }
         if (*slash == 0) break; p = next;
     }
-    free(w); HANDLE h = CreateFileW(cur, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+    free(w); HANDLE h = CreateFileW(cur, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     int e = h == INVALID_HANDLE_VALUE ? (int)GetLastError() : 0; free(cur); if (h == INVALID_HANDLE_VALUE) return err_ret(e); return win_fd_from_handle(h);
@@ -404,7 +406,7 @@ int32_t ba_farmos_fstat(int32_t fd, uint8_t *out, size_t n) {
 int32_t ba_farmos_fstatat_nofollow(int32_t dirfd, const uint8_t *name, size_t n, uint8_t *out, size_t out_len) {
     wchar_t *full = NULL; int prc = win_dir_join(dirfd, name, n, &full); if (prc != 0) return prc; int rc = win_stat_path(full, out, out_len); free(full); return rc;
 }
-int32_t ba_farmos_fchmod(int32_t fd, uint32_t mode) { (void)fd; (void)mode; g_err = ENOTSUP; return -7; }
+int32_t ba_farmos_fchmod(int32_t fd, uint32_t mode) { HANDLE h = win_fd_handle(fd); if (h == INVALID_HANDLE_VALUE) return inv_ret(); if ((mode & 077u) != 0u) { g_err = ENOTSUP; return -7; } DWORD e = 0u; return ba_farmos_win_set_private_dacl(h, &e) ? 0 : err_ret((int)e); }
 int32_t ba_farmos_fsync(int32_t fd, int32_t allow_unsup) {
     HANDLE h = win_fd_handle(fd); if (h == INVALID_HANDLE_VALUE) return inv_ret(); if (FlushFileBuffers(h)) return 0; DWORD e = GetLastError();
     if (e == ERROR_ACCESS_DENIED || e == ERROR_INVALID_HANDLE || e == ERROR_NOT_SUPPORTED) {

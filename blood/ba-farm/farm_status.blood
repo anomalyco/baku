@@ -212,7 +212,7 @@ pub fn status_encode_home(st: BrokerState, pid: u32, now_unix_ms: u64, now_mono_
     while ri > 0u64 {
         ri = ri - 1u64; let r = st.runs[ri].clone()
         if r.job_id == 0u64 { st_write_job(mut w, r, .None, true, emitted == 0u64); emitted = emitted + 1u64; continue }
-        match st.sched.inspect_job(r.job_id) {
+        match broker_run_inspect(st, r.clone()) {
             .Some(ji) => if ji.ever_dispatched || ji.state == .Queued { st_write_job(mut w, r, .Some(ji), false, emitted == 0u64); emitted = emitted + 1u64 },
             .None => {},
         }

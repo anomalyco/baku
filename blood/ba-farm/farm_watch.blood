@@ -84,7 +84,7 @@ pub fn watch_build_update(st: BrokerState, seq: u64, mask: u8, now_ms: u64) -> V
     for ri in 0..st.runs.len() {
         let r = st.runs[ri].clone()
         for ti in 0..r.task_ids.len() {
-            match Scheduler.task_winner(st.sched, r.task_ids[ti]) {
+            match broker_run_task_winner(st, r.clone(), ti) {
                 .Some(wp) => match wt_id_index(node_ids, wp) { .Some(idx) => if idx < verified.len() { verified[idx] = verified[idx] + 1u32 }, .None => {} }, .None => {}
             }
         }
@@ -146,7 +146,7 @@ pub fn watch_build_update(st: BrokerState, seq: u64, mask: u8, now_ms: u64) -> V
     let jobs = Vec.new<ba_ui_rpc.FarmJob>(); let rb = st.runs.len()
     while rb > 0u64 {
         rb = rb - 1u64; let r = st.runs[rb].clone()
-        let ji_opt: Option<JobInspect> = if r.job_id != 0u64 { st.sched.inspect_job(r.job_id) } else { .None }
+        let ji_opt: Option<JobInspect> = broker_run_inspect(st, r.clone())
         let stage_s = wt_job_stage(r.clone(), ji_opt.clone())
         let total_u: u64 = match ji_opt.clone() {
             .Some(ji) => if ji.total_tasks > 0u64 { ji.total_tasks } else { r.spec.frames.len() },
@@ -162,7 +162,7 @@ pub fn watch_build_update(st: BrokerState, seq: u64, mask: u8, now_ms: u64) -> V
             let tid: u64 = if fi < r.task_ids.len() { r.task_ids[fi] } else { 0u64 }
             let state = 0u8; let owner = 255u8
             if tid != 0u64 {
-                match Scheduler.task_winner(st.sched, tid) {
+                match broker_run_task_winner(st, r.clone(), fi) {
                     .Some(wp) => { state = 2u8; match wt_id_index(node_ids, wp) { .Some(oi) => owner = oi.to_u8(), .None => {} } },
                     .None => { let found = false
                         for ai in 0..act_task.len() { if act_job[ai] == r.job_id && act_task[ai] == tid { found = true; state = 1u8; owner = act_owner[ai] } }

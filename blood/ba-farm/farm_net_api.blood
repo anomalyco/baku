@@ -25,7 +25,7 @@ pub struct NetPeerView {
 pub struct NetStreamView {
     pub stream_id: u64, pub kind: StreamKind, pub peer: [u8; 32], pub conn_gen: u64,
     pub rx: std.VecDeque<Vec<u8>>, pub rx_bytes: u64, pub tx: std.VecDeque<Vec<u8>>, pub tx_bytes: u64, pub fin_requested: bool, pub reset: bool, pub remote_eof: bool,
-    pub eof_delivered: bool, pub fin_sent: bool,
+    pub eof_delivered: bool, pub fin_sent: bool, pub local_closed: bool = false,
 }
 
 pub enum NetCmd {
@@ -198,6 +198,9 @@ pub fn NetHandle.stream_try_send(net: NetHandle, stream_id: u64, move data: Vec<
 pub fn NetHandle.stream_queued_bytes(net: NetHandle, stream_id: u64) -> u64 {
     std.sync.Shared.with_mutex(net.state, { g => match std.Map.get_cloned(g.streams, stream_id) { .Some(s) => s.tx_bytes, .None => 0u64 } })
 }
+pub fn NetHandle.stream_conn_gen(net: NetHandle, stream_id: u64) -> u64 {
+    std.sync.Shared.with_mutex(net.state, { g => match std.Map.get_view(g.streams, stream_id) { .Some(s) => s.conn_gen, .None => 0u64 } })
+}
 
 pub fn NetHandle.stream_recv(net: NetHandle, stream_id: u64, timeout_ms: u64) -> StreamRecv needs { std.sys.Clock } {
     let has_dl = timeout_ms != 0u64; let deadline = if has_dl { std.sys.Clock.now() + timeout_ms * 1000000u64 } else { 0u64 }
@@ -228,8 +231,8 @@ pub fn NetHandle.stream_recv(net: NetHandle, stream_id: u64, timeout_ms: u64) ->
 pub fn NetHandle.stream_close(net: NetHandle, stream_id: u64) {
     let _ = std.sync.Shared.with_mutex(net.state, { mut g =>
         let old = std.Map.remove(mut g.streams, stream_id)
-        match move old { .Some(s) => { if !s.reset { s.fin_requested = true }
-            let drop_it = s.reset || (s.eof_delivered && s.fin_sent && s.tx_bytes == 0u64 && s.rx.len() == 0u64)
+        match move old { .Some(s) => { if !s.reset { s.fin_requested = true; s.local_closed = true; s.rx.clear(); s.rx_bytes = 0u64 }
+            let drop_it = s.reset || (s.fin_sent && s.tx_bytes == 0u64)
             if !drop_it { std.Map.insert(mut g.streams, stream_id, move s) }; net_notify_locked(mut g) }, .None => () }; true
     })
     net_wake_reactor(net.state)
@@ -239,8 +242,7 @@ pub fn NetHandle.stream_reset(net: NetHandle, stream_id: u64) {
     let _ = std.sync.Shared.with_mutex(net.state, { mut g =>
         let old = std.Map.remove(mut g.streams, stream_id)
         match move old {
-            .Some(s) => { s.reset = true; s.rx.clear(); s.rx_bytes = 0u64; s.tx.clear(); s.tx_bytes = 0u64; std.Map.insert(mut g.streams, stream_id, move s);
-                g.cmds.push_back(NetCmd.ResetStream { stream_id }); net_notify_locked(mut g) }
+            .Some(_s) => { g.cmds.push_back(NetCmd.ResetStream { stream_id }); net_notify_locked(mut g) }
             .None => ()
         }; true
     })

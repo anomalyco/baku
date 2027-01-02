@@ -41,7 +41,7 @@ pub struct BrokerRun {
     pub started_ms: Option<u64>, pub finished_ms: Option<u64>, pub error_code: str, pub error_msg: str, pub stage: str,
     pub cancelled_predispatch: bool, pub home_bytes_total: u64, pub peer_bytes_total: u64, pub cache_hit_bytes_total: u64,
     pub p2p_succeeded_total: u64, pub p2p_fallbacks_total: u64, pub allowed_peers: Vec<[u8; 32]>,
-    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64,
+    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64, pub final_inspect: Option<JobInspect> = .None, pub final_winners: Vec<Option<[u8; 32]>> = Vec.new<Option<[u8; 32]>>(),
 }
 pub struct BrokerState {
     pub home_id: [u8; 32], pub seed: [u8; 32], pub epoch: u64, pub policy: FarmPolicy, pub paths: FarmPaths,
@@ -189,7 +189,7 @@ priv fn bk_fail_lost_runs(mut st: BrokerState, now_ms: u64) -> () {
     let all_dead = true
     for k in 0..r.allowed_peers.len() { if !bk_peer_dead(st, r.allowed_peers[k], now_ms) { all_dead = false } }
     match r.pinned_peer {
-      .Some(pp) => if bk_peer_dead(st, pp, now_ms) { bk_fail_run(mut st, i, "worker_unavailable".clone(), "requested worker is offline or revoked".clone(), now_ms) },
+      .Some(pp) => if bk_peer_dead(st, pp, now_ms) || !r.allowed_peers.contains(pp) { bk_fail_run(mut st, i, "worker_unavailable".clone(), "requested worker is offline or revoked".clone(), now_ms) },
       .None => if all_dead { let code = if r.cloud_only { "worker_unavailable".clone() } else { "worker_offline".clone() }
         bk_fail_run(mut st, i, code, "all eligible workers are unavailable (offline or revoked)".clone(), now_ms) }, } } }
 pub fn broker_peer_revoke(mut st: BrokerState, peer_id: [u8; 32], now_ms: u64) -> (Vec<SchedEvent>, Vec<u64>) {
@@ -411,12 +411,12 @@ pub fn broker_start_pinned_remote(mut st: BrokerState, run_id: Id16, spec: RunSp
     if !p.connected || p.ineligibility is .Some(_) || st.revoked_peers.contains(pinned_peer) {
         return .Err(broker_refusal("worker_offline", "pinned seeder is offline or ineligible", "Re-run the cloud bake or use a shared scratch volume.")) }
     if p.max_scene_bytes is .Some(mx) && out_scene_bytes > mx { return .Err(bk_quota_refusal(hex_32(pinned_peer), out_scene_bytes, mx)) }
-    let pool = authorized_peers.clone(); if !pool.contains(pinned_peer) { pool.push(pinned_peer) }
+    if !authorized_peers.contains(pinned_peer) { return .Err(broker_refusal("worker_unavailable", "pinned seeder is not authorized for this session", "Host the seeder for this session or re-run the bake.")) }
+    let pool = authorized_peers.clone()
     if spec.frames.len() > 0u64 {
-        let mixed = match st.policy.mixed { .Some(v) => v, .None => false }
-        let eligible = broker_allowed_peers(st, pool, cloud_only, true, spec.recipe.device, out_scene_bytes, .None)
+        let mixed = match st.policy.mixed { .Some(v) => v, .None => false }; let allow_cloud = cloud_only || p.role_cloud
+        let eligible = broker_allowed_peers(st, pool, allow_cloud, true, spec.recipe.device, out_scene_bytes, .None)
         if eligible.len() == 0u64 { return .Err(broker_refusal("no_compatible_worker", "no compatible worker is available", "Start a compatible worker or retry.")) }
-        if !eligible.contains(pinned_peer) { eligible.push(pinned_peer) }
         let gateway = bk_select_gateways(st, eligible.clone()).0; std.Map.insert(mut gateway, bk_cluster_key(p.cluster_id.clone()), pinned_peer)
         let specs = Vec.new<TaskSpec>(); for i in 0..spec.frames.len() {
             specs.push(broker_task_spec(spec.clone(), spec.frames[i], out_manifest, out_scene_bytes, .None, cloud_only, eligible.clone(), st.home_gpu_arch.clone(), mixed)) }
@@ -550,7 +550,7 @@ pub fn broker_complete_task(mut st: BrokerState, peer: [u8; 32], task_id: u64, l
   meta: CompleteMeta, now_ms: u64) -> (CompleteOutcome, Vec<SchedEvent>) {
     match bk_run_by_task(st, task_id) { .Some(ri) => {
         let bad = (!id16_is_zero(meta.run_id) && !id16_eq(meta.run_id, st.runs[ri].run_id)) || (meta.home_gen != 0u64 && meta.home_gen != st.boot_gen)
-        if bad { st.stale_rejections = st.stale_rejections + 1u64; st.changed_seq = st.changed_seq + 1u64; return (.Stale, Vec.new()) }
+        if bad || st.runs[ri].final_inspect is .Some(_) { st.stale_rejections = st.stale_rejections + 1u64; st.changed_seq = st.changed_seq + 1u64; return (.Stale, Vec.new()) }
     }, .None => {} }
     let (outcome, events) = st.sched.complete_task(peer, task_id, lease_token, outputs.clone(), now_ms)
     if outcome != .Accepted {
@@ -622,7 +622,7 @@ pub fn broker_mark_published(mut st: BrokerState, run_id: Id16, ordinal: u32) ->
     let .Some(ri) = bk_run_index(st, run_id) else { return false }
     let inserted = st.runs[ri].published.insert(ordinal)
     if inserted && !st.runs[ri].is_remote_run && st.runs[ri].stage == "publishing" && st.runs[ri].published.len() >= st.runs[ri].task_ids.len() {
-        st.runs[ri].stage = "complete".clone(); if st.runs[ri].finished_ms is .None { st.runs[ri].finished_ms = .Some(st.runs[ri].created_ms) }
+        st.runs[ri].stage = "complete".clone(); if st.runs[ri].finished_ms is .None { st.runs[ri].finished_ms = .Some(st.runs[ri].created_ms) }; broker_prune_finished_run(mut st, ri)
     }
     inserted
 }
@@ -653,7 +653,7 @@ pub fn broker_tick(mut st: BrokerState, now_ms: u64, now_s: u64) -> BrokerTickOu
     bk_fail_lost_runs(mut st, now_ms)
     for i in 0..st.runs.len() {
         let r = st.runs[i].clone()
-        if r.job_id == 0u64 || r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { continue }
+        if r.job_id == 0u64 { continue }; if r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { broker_prune_finished_run(mut st, i); continue }
         let .Some(ji) = st.sched.inspect_job(r.job_id) else { continue }; if !ji.ever_dispatched { continue }
         if ji.state == .Done && r.stage != "publishing" {
             if r.is_remote_run { st.runs[i].stage = "complete".clone(); st.runs[i].finished_ms = .Some(now_ms); out.jobs_done.push(r.job_id) }

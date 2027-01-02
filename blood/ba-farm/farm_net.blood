@@ -53,9 +53,9 @@ priv fn fn_shared_push_accept(rs: fn_Rt, kind: StreamKind, stream_id: u64, peer:
 priv fn fn_shared_stream_apply(rs: fn_Rt, stream_id: u64, op: u8, move bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
     std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g => let old = std.Map.remove(mut g.streams, stream_id);
-        match move old { .Some(s) => { if op == 0u8 { if !s.reset && bytes.len() > 0u64 { s.rx_bytes += bytes.len();
-            s.rx.push_back(move bytes) } } else if op == 1u8 { if s.remote_eof { std.Map.insert(mut g.streams, stream_id, move s); return true }; s.remote_eof = true } else { s.reset = true; s.rx.clear(); s.rx_bytes = 0u64; s.tx.clear(); s.tx_bytes = 0u64 };
-                std.Map.insert(mut g.streams, stream_id, move s); net_ring_bell(mut g) }, .None => () }; true })
+        match move old { .Some(s) => { if op == 0u8 { if !s.reset && !s.local_closed && bytes.len() > 0u64 { s.rx_bytes += bytes.len();
+            s.rx.push_back(move bytes) }; std.Map.insert(mut g.streams, stream_id, move s) } else if op == 1u8 { if s.remote_eof { std.Map.insert(mut g.streams, stream_id, move s); return true };
+            s.remote_eof = true; std.Map.insert(mut g.streams, stream_id, move s) }; net_ring_bell(mut g) }, .None => () }; true })
 }
 priv fn fn_shared_stream_tx_state(rs: fn_Rt, stream_id: u64) -> (bool, u64, bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
     std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
@@ -123,7 +123,7 @@ priv fn fn_shared_update_info(rs: fn_Rt, peer: [u8;
 priv fn fn_shared_fin_sent(rs: fn_Rt, lid: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
     std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g => let old = std.Map.remove(mut g.streams, lid);
-        match move old { .Some(s) => { s.fin_sent = true; if !(s.eof_delivered && s.rx.len() == 0u64 && s.tx_bytes == 0u64) {
+        match move old { .Some(s) => { s.fin_sent = true; if !(s.tx_bytes == 0u64 && (s.local_closed || (s.eof_delivered && s.rx.len() == 0u64))) {
             std.Map.insert(mut g.streams, lid, move s) } }, .None => () }; true })
 }
 priv fn fn_is_revoked_pid(rs: fn_Rt, pid: [u8; 32]) -> bool needs { crypto.Crypto } { if net_pid_in(rs.cfg.revoked.view_of(), pid) is .Some(_) { return true }
@@ -297,6 +297,7 @@ priv fn fn_start_direct(mut rs: fn_Rt, pi: u64, routes: Vec<Route>, now_ns: u64)
 
 priv fn fn_open_local_stream(mut rs: fn_Rt, pi: u64, stream_id: u64, kind: StreamKind) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
     std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    if kind != .Control { let st0 = fn_shared_stream_tx_state(rs, stream_id); if !st0.0 || st0.3 { return } }
     let peer = rs.peers[pi].peer; let gen = rs.peers[pi].conn_gen; let cid_opt = rs.peers[pi].ep_id
     let .Some(cid) = cid_opt else { rs.peers[pi].pending_opens.push((stream_id, kind)); return }; let opened = p2p_endpoint.me_open_stream(mut rs.ep, cid)
     match move opened {
@@ -361,7 +362,8 @@ priv fn fn_reset_rt_at(mut rs: fn_Rt, pi: u64, lid: u64, code: u16, call_ep: boo
 priv fn fn_reset_local_stream(mut rs: fn_Rt, stream_id: u64, code: u16, call_ep: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
     std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let i: u64 = 0u64
-    while i < rs.peers.len() { if std.Map.get_view(rs.streams, stream_id) is .Some(rt) { if ct_eq_32(rt.peer, rs.peers[i].peer) { fn_reset_rt_at(mut rs, i, stream_id, code,
+    while i < rs.peers.len() { rs.peers[i].pending_opens.retain { o => o.0 != stream_id }
+        if std.Map.get_view(rs.streams, stream_id) is .Some(rt) { if ct_eq_32(rt.peer, rs.peers[i].peer) { fn_reset_rt_at(mut rs, i, stream_id, code,
         call_ep); return } }; i += 1u64 }
     fn_shared_stream_apply(rs, stream_id, 2u8, Vec.new<u8>())
 }
@@ -376,7 +378,10 @@ priv fn fn_direct_packet(mut rs: fn_Rt, remote: p2p_core.SocketAddr, raw: [u8], 
     let old = std.mem.take(mut rs.peers[pi].direct); let dpeer = match move old { .Some(x) => x, .None => nd_peer_new() }
     let events = nd_handle_packet(mut rs.ep, rs.cfg, mut rs.de, mut dpeer, peer, remote, move pkt, now_ns); rs.peers[pi].direct = .Some(move dpeer); let removed = false
     for item in mut events { let ev = std.mem.replace(mut item, DirectEvent.Failed { reason: "" }); match move ev {
-        .Started { old, new } => { rs.peers[pi].ep_id = .Some(new); match old { .Some(oldc) => if oldc != new { fn_replace_peer_conn(mut rs, pi) }, .None => () } },
+        .Started { old, new } => { let prev = rs.peers[pi].ep_id; rs.peers[pi].ep_id = .Some(new); rs.peers[pi].is_relay = false
+            let prev_diff = match prev { .Some(pc) => pc != new, .None => false }; let old_diff = match old { .Some(oc) => oc != new, .None => false }
+            if prev is .Some(pc) && pc != new && old is .None { p2p_endpoint.me_abort_conn(mut rs.ep, pc, .LocalClose, 0u64) }
+            if prev_diff || old_diff { fn_replace_peer_conn(mut rs, pi) } },
         .Failed { reason } => { let connected = rs.peers[pi].connected; let gen = rs.peers[pi].conn_gen;
             if connected { fn_shared_mark_peer_disconnected(rs, peer, gen, reason.clone()) }; fn_remove_peer_at(mut rs, pi); removed = true; break }
     } }

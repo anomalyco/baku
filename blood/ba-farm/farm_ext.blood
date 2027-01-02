@@ -261,6 +261,34 @@ priv fn ex_candidate(req: ExtRequirement, src: ExtSource, mut tried: Vec<str>) -
 }
 pub fn ext_resolve_sources(env: FarmEnv, spec: ExtSpec, script_parent: Option<str>) -> Result<Vec<ExtResolved>, FarmError>
     needs { std.sys.Fs, ba_ext.ExtOs } {
+    ext_resolve_sources_for(env, spec, script_parent, [gpu_host_abi_tag()])
+}
+priv fn ex_resolve_one_target(req: ExtRequirement, id: str, tgt: str, spec: ExtSpec, configured: [ExtSource],
+    mut tried: Vec<str>) -> Result<Option<ExtResolved>, FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    for pass in 0u64..2u64 {
+        let want_none = pass == 1u64
+        for si in 0u64..spec.sources.len() {
+            let src = spec.sources[si].clone()
+            if src.id != id || !ex_src_target_ok(src.target.clone(), tgt.clone(), want_none) { continue }
+            match ex_candidate(req.clone(), src.clone(), mut tried) {
+                .Ok(.Some(v)) => return .Ok(.Some(v)), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
+            }
+        }
+    }
+    for pass in 0u64..2u64 {
+        let want_none = pass == 1u64
+        for ci in 0u64..configured.len() {
+            let src = configured[ci].clone()
+            if src.id != id || !ex_src_target_ok(src.target.clone(), tgt.clone(), want_none) { continue }
+            match ex_candidate(req.clone(), src.clone(), mut tried) {
+                .Ok(.Some(v)) => return .Ok(.Some(v)), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
+            }
+        }
+    }
+    .Ok(.None)
+}
+pub fn ext_resolve_sources_for(env: FarmEnv, spec: ExtSpec, script_parent: Option<str>, targets: [str]) -> Result<Vec<ExtResolved>, FarmError>
+    needs { std.sys.Fs, ba_ext.ExtOs } {
     let out = Vec.new<ExtResolved>(); if spec.required.len() == 0u64 { return .Ok(out) }; let configured = ext_reg_load(env.clone())?; let env_dirs = Vec.new<str>()
     match FarmEnv.get(env.clone(), "BA_EXTENSIONS_DIR".clone()) {
         .Some(v) => for part in std.path.split_paths_in(std.path.host_flavor(), v.clone()).view_of() {
@@ -272,31 +300,21 @@ pub fn ext_resolve_sources(env: FarmEnv, spec: ExtSpec, script_parent: Option<st
         .Some(p) => { let t = std.text.trim(p.clone()); if t.len() > 0u64 && !ex_temp_root(t.clone()) { .Some(t) } else { .None } },
         .None => .None,
     }
-    let host_tgt = gpu_host_abi_tag()
+    let tgts = Vec.new<str>()
+    for t in targets { let tt = std.text.trim(t.clone()); if tt.len() > 0u64 && !tgts.contains(tt.clone()) { tgts.push(tt) } }
+    if tgts.len() == 0u64 { tgts.push(gpu_host_abi_tag()) }
     for ri in 0u64..spec.required.len() {
         let req = spec.required[ri].clone(); let id = ext_safe_id(req.id.clone())?; let tried = Vec.new<str>(); let found: Option<ExtResolved> = .None
-        for pass in 0u64..2u64 {
-            let want_none = pass == 1u64
-            for si in 0u64..spec.sources.len() {
-                if found is .Some(_) { break }
-                let src = spec.sources[si].clone()
-                if src.id != id || !ex_src_target_ok(src.target.clone(), host_tgt.clone(), want_none) { continue }
-                match ex_candidate(req.clone(), src.clone(), mut tried) {
-                    .Ok(.Some(v)) => found = .Some(v), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
-                }
+        let matched = Vec.new<ExtResolved>()
+        for ti in 0u64..tgts.len() {
+            if ex_resolve_one_target(req.clone(), id.clone(), tgts[ti].clone(), spec.clone(), configured.view_of(), mut tried)? is .Some(v) {
+                let dup = false
+                for m in matched.view_of() { if m.source == v.source && m.target == v.target { dup = true } }
+                if !dup { matched.push(v.clone()) }
+                if found is .None { found = .Some(v) }
             }
         }
-        for pass in 0u64..2u64 {
-            let want_none = pass == 1u64
-            for ci in 0u64..configured.len() {
-                if found is .Some(_) { break }
-                let src = configured[ci].clone()
-                if src.id != id || !ex_src_target_ok(src.target.clone(), host_tgt.clone(), want_none) { continue }
-                match ex_candidate(req.clone(), src.clone(), mut tried) {
-                    .Ok(.Some(v)) => found = .Some(v), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
-                }
-            }
-        }
+        if matched.len() > 1u64 { for mi in 1u64..matched.len() { out.push(matched[mi].clone()) } }
         for di in 0u64..env_dirs.len() {
             if found is .Some(_) { break }; let root_opt = ex_find_discovered_root(env_dirs[di].clone(), id.clone())
             match root_opt { .Some(root) => match ex_resolved_local_dir(req.clone(), root.clone(), true)? { .Some(v) => found = .Some(v), .None => {} }, .None => {} }
@@ -577,7 +595,8 @@ pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)]
 }
 pub fn ext_preflight_check(env: FarmEnv, spec: ExtSpec, worker_caps: [ExtCaps]) -> Result<Vec<str>, FarmError>
     needs { std.sys.Fs, ba_ext.ExtOs } {
-    let resolved = ext_resolve_sources(env, spec, .None)?; let ids = Vec.new<str>()
+    let wt = Vec.new<str>(); for wc in worker_caps { let t = wc.target.trim(); if t.len() > 0u64 { wt.push(t) } }
+    let resolved = ext_resolve_sources_for(env, spec, .None, wt.view_of())?; let ids = Vec.new<str>()
     for i in 0u64..resolved.len() {
         let r = resolved[i].clone(); let ok = true; let tried = ""
         if r.is_url {

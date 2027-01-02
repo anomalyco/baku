@@ -102,7 +102,7 @@ priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
                     .None => wk_outbox_meta(e.clone()),
                 }
                 let outputs = Vec.new<WireBlob>(); outputs.push(WireBlob { digest: digest, size: e.len })
-                wk_push_post(slot, wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: outputs, meta: meta })
+                wk_push_post(slot, wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: outputs, meta: meta, from_outbox: true })
                 wk_outbox_mark_sent(slot, e.task_id, e.lease_token)
             },
             .Err(_) => { break },

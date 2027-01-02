@@ -393,18 +393,17 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
     let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
     let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
     defer { if lease_provider.len() > 0u64 {
-        pool_unhold_tags(hold_fds.clone())
-        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw) {
+        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw, hold_fds.clone()) {
             .Ok(_) => {}, .Err(e) => cf_write_err("warning: cloud cleanup failed: ${e.message}\n") }
     } }; if has_manual {
         ids_raw = manual_raw.clone()
         if cf_permit_ids(ids_raw.clone()).len() == 0u64 { return cf_farm_fail(farm_err(.Invalid, "expected public invite ID(s)"), pretty) }
         permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     } else {
-        let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), false)
+        let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), false); opts.hold_use = true
         let up = match pool_up(env.clone(), opts) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }; lease_provider = sel.provider.clone()
-        lease_tags = up.tags.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
-        ids_raw = std.text.join(up.invites.clone(), ","); hold_fds = pool_hold_tags(env.clone(), lease_tags.clone())
+        lease_tags = up.tags.clone(); hold_fds = up.hold_fds.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
+        ids_raw = std.text.join(up.invites.clone(), ",")
         permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     }
     if cmd == "render.frame" { ba_protocol.json_obj_set(mut params_v, "farm", .Bool { value: true }) }
@@ -505,8 +504,7 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     let bundle_bytes = packed.0; let input_files = packed.1; let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
     let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
     defer { if lease_provider.len() > 0u64 {
-        pool_unhold_tags(hold_fds.clone())
-        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw) {
+        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw, hold_fds.clone()) {
             .Ok(_) => {}, .Err(e) => cf_write_err("warning: cloud cleanup failed: ${e.message}\n") }
     } }; if has_cloud {
         if has_manual {
@@ -518,12 +516,12 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
             let rec_opt: Option<ProviderRecord> = match cdv_load_provider(env.clone(), sel.provider.clone()) { .Ok(v) => v, .Err(_) => Option.None }
             let idle_s = match rec_opt { .Some(rec) => rec.config.limits.idle_shutdown_s, .None => 0u64 }
             let mid_kw = match sel.keep_warm_s { .Some(k) => if k > 0u64 { k } else { 0u64 }, .None => if initial < sel.count { idle_s } else { 0u64 } }
-            let sel_i = sel.clone(); sel_i.count = initial; let opts1 = cf_opts_from_sel(sel_i, g.session.clone(), false); opts1.keep_warm_s = mid_kw
+            let sel_i = sel.clone(); sel_i.count = initial; let opts1 = cf_opts_from_sel(sel_i, g.session.clone(), false); opts1.keep_warm_s = mid_kw; opts1.hold_use = true
             let up1 = match pool_up(env.clone(), opts1) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
-            lease_provider = sel.provider.clone(); lease_tags = up1.tags.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
+            lease_provider = sel.provider.clone(); lease_tags = up1.tags.clone(); hold_fds = up1.hold_fds.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
             ids_raw = std.text.join(up1.invites.clone(), ","); if initial < sel.count {
                 let extra_n = sel.count - initial
-                let sel2 = sel.clone(); sel2.count = sel.count; let opts2 = cf_opts_from_sel(sel2, g.session.clone(), false); opts2.keep_warm_s = mid_kw
+                let sel2 = sel.clone(); sel2.count = extra_n; let opts2 = cf_opts_from_sel(sel2, g.session.clone(), false); opts2.keep_warm_s = mid_kw; opts2.hold_use = true
                 if sel.max_usd_micro is .Some(cap) { opts2.max_usd_micro = .Some(sat_sub_u64(cap, up1.reserved_new_micro)) }
                 match pool_up(env.clone(), opts2) {
                     .Ok(up2) => {
@@ -537,12 +535,13 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
                         }
                         ids_raw = cfr_union_ids(up1.invites.clone(), up2.invites.clone())
                         let lt = up1.tags.clone(); for t in up2.tags.clone() { if !lt.contains(t.clone()) { lt.push(t.clone()) } }; lease_tags = lt
+                        for fd in up2.hold_fds.clone() { hold_fds.push(fd) }
                     },
                     .Err(e) => {
                         cf_write_err("warning: cloud scale-out failed for ${extra_n} extra worker(s) (${e.message}); continuing render on ${up1.invites.len()} ready worker(s)\n")
                     },
                 }
-            }; hold_fds = pool_hold_tags(env.clone(), lease_tags.clone())
+            }
             permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) } }
     }; let root_rt = ba_supervisor.resolve_runtime_root(if g.runtime_root.len() > 0u64 { Option.Some(g.runtime_root.clone()) } else { Option.None })
     let obs = match ba_supervisor.session_observe_socket(root_rt, session_id.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(farm_err(.Unavailable, e), pretty) }

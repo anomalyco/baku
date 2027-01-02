@@ -84,6 +84,7 @@ pub fn SwarmAuthState.revoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) {
     std.Map.for_each_mut(mut st.active, { _j, mut g =>
         let kept = Vec.new<SwarmRosterEntry>(); for e in g.body.roster { if !ct_eq_32(e.peer_id, peer) { kept.push(e.clone()) } }; g.body.roster = kept }) }
 pub fn SwarmAuthState.unrevoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) { st.revoked_peers.retain { p => !ct_eq_32(p, peer) } }
+pub fn SwarmAuthState.clear_active(mut st: SwarmAuthState) { st.active = Map.new<u64, sw_ActiveGrant>() }
 pub fn SwarmAuthState.is_job_revoked(st: SwarmAuthState, job_id: u64, issued: u64) -> bool {
     match std.Map.lookup(st.revoked_issued, job_id) { .Some(rev) => issued <= rev, .None => false } }
 pub fn SwarmAuthState.authorize_pull(st: SwarmAuthState, caller_peer: [u8; 32], job_id: u64,
@@ -402,7 +403,7 @@ priv fn sw_pull_chunks_from_source(net: NetHandle, cas: view std.sync.Shared<std
             .Missing => { net.stream_reset(sid); return .Ok(.Missing) }, .Denied => { net.stream_reset(sid); return .Ok(.Denied) }, } }
     net.stream_close(sid); .Ok(.Done) }
 priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route>, req: SwarmFetchReq,
-    use_auth: bool, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    use_auth: bool, max_bytes: Option<u64>, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) -> Result<Option<Vec<u8>>, FarmError> needs { std.sys.Clock } {
     net.dial(EndpointAddr { id: Hash32 { raw: peer_id }, routes: routes.clone() })
     let sid = net.open_stream(peer_id, .BlobPull)
@@ -416,7 +417,7 @@ priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route
         .Ok(_) => (),
         .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled { return .Err(e) }; return .Ok(.None) } }
     let rxbuf = std.bytes.Bytes.new(); let acc = std.bytes.Bytes.new()
-    let total_len = 0u64; let have_total = false; let idle = sw_idle_opt(req.peer_idle_ms)
+    let total_len = 0u64; let have_total = false; let hdr_ok = false; let idle = sw_idle_opt(req.peer_idle_ms)
     loop {
         if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
         if use_auth && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); if req.is_remote_only { return .Err(sw_cancelled()) }; return .Ok(.None) }
@@ -426,16 +427,25 @@ priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route
         match msg {
             BlobMsg.ManifestData { digest, total_len: tl, offset, is_last, data } => {
                 if !ct_eq_32(digest, req.manifest_digest) { net.stream_reset(sid); return .Ok(.None) }
-                if !have_total { have_total = true; total_len = tl } else if total_len != tl { net.stream_reset(sid); return .Ok(.None) }
+                if !have_total {
+                    let over = match max_bytes { .Some(mb) => tl > mb, .None => false }
+                    if tl < 64u64 || (tl - 64u64) % 40u64 != 0u64 || over { net.stream_reset(sid); return .Ok(.None) }
+                    have_total = true; total_len = tl
+                } else if total_len != tl { net.stream_reset(sid); return .Ok(.None) }
                 if offset != acc.len() || data.len() > total_len - acc.len() { net.stream_reset(sid); return .Ok(.None) }
                 acc.push_bytes(data.view_of())
+                if !hdr_ok && acc.len() >= 32u64 {
+                    let hv = acc.view_of(); let cc = std.bytes.load_u64_le(hv, 24u64)
+                    if std.bytes.load_u64_le(hv, 0u64) != 0x32303030464d4b42u64 || std.bytes.load_u32_le(hv, 8u64) != 2u32
+                        || cc > (std.u64.MAX - 64u64) / 40u64 || cc * 40u64 + 64u64 != total_len { net.stream_reset(sid); return .Ok(.None) }
+                    hdr_ok = true }
                 if is_last {
                     if acc.len() != total_len { net.stream_reset(sid); return .Ok(.None) }
                     let valid = match cas_decode_manifest(acc.view_of()) { .Ok(md) => ct_eq_32(md.digest, req.manifest_digest), .Err(_) => false }
                     if !valid { net.stream_reset(sid); return .Ok(.None) }
                     let bytes = std.bytes.Bytes.into_vec(move acc); net.stream_close(sid); return .Ok(.Some(bytes)) } },
             _ => { net.stream_reset(sid); return .Ok(.None) }, } } }
-priv fn sw_fetch_manifest_remote(net: NetHandle, req: SwarmFetchReq,
+priv fn sw_fetch_manifest_remote(net: NetHandle, req: SwarmFetchReq, max_bytes: Option<u64>,
     cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) -> Result<Vec<u8>, FarmError> needs { std.sys.Clock } {
     let self_id = net.peer_id(); let ordered = sw_order_peers(req, self_id)
@@ -445,12 +455,12 @@ priv fn sw_fetch_manifest_remote(net: NetHandle, req: SwarmFetchReq,
             if sw_revoked(auth, req.job_id, req.grant_issued) { if req.is_remote_only { return .Err(sw_cancelled()) }; break }
             let h = ordered[i]
             let use_auth = !ct_eq_32(h.peer_id, req.home_id) && !ct_eq_32(self_id, req.home_id) && req.grant_bytes.len() > 0u64
-            match sw_try_get_manifest(net, h.peer_id, h.routes.clone(), req, use_auth, cancel, auth)? {
+            match sw_try_get_manifest(net, h.peer_id, h.routes.clone(), req, use_auth, max_bytes, cancel, auth)? {
                 .Some(b) => return .Ok(b), .None => () } } }
     if !req.is_remote_only {
         if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
         let routes = sw_hint_routes(req.peers, req.home_id); let hreq = req.clone(); hreq.peer_idle_ms = 0u64
-        match sw_try_get_manifest(net, req.home_id, routes, hreq, false, cancel, auth)? {
+        match sw_try_get_manifest(net, req.home_id, routes, hreq, false, max_bytes, cancel, auth)? {
             .Some(b) => return .Ok(b), .None => () } }
     .Err(sw_err(.NotFound, "swarm manifest unavailable from peers or home")) }
 priv fn sw_cas_eviction_gen(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>) -> u64 {
@@ -468,7 +478,8 @@ priv fn sw_fetch_core(net: NetHandle, cas: view std.sync.Shared<std.sync.Mutex<C
     let m = match local {
         .Ok(v) => v,
         .Err(_) => {
-            let bytes = sw_fetch_manifest_remote(net, req, cancel, auth)?
+            let mb = std.sync.Shared.with_mutex(cas, { c => c.max_bytes() })
+            let bytes = sw_fetch_manifest_remote(net, req, mb, cancel, auth)?
             let put = std.sync.Shared.with_mutex(cas, { mut c => c.put_manifest_bytes(bytes.view_of()) })
             match put {
                 .Ok(v) => if ct_eq_32(v.digest, req.manifest_digest) { v } else { return .Err(sw_err(.Corrupt, "swarm manifest digest mismatch")) },

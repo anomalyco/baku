@@ -399,18 +399,16 @@ pub fn provider_build_create(cfg: ProviderConfig, spec: LaunchSpec, api_key: str
         for pair in body.volume_constants.clone() { cp_jb_const(mut b, pair.0.clone(), pair.1)? }
     }
     for pair in body.constants.clone() { cp_jb_const(mut b, pair.0.clone(), pair.1)? }
-    let rem: Option<u64> = if spec.expires_at_s > 0u64 && spec.expires_at_s > spec.now_s { .Some(spec.expires_at_s - spec.now_s) } else { .None }
+    if spec.expires_at_s > 0u64 && spec.expires_at_s <= spec.now_s { return .Err(cp_err(.Invalid, "insufficient time left to schedule job")) }
+    let rem: Option<u64> = if spec.expires_at_s > 0u64 { .Some(spec.expires_at_s - spec.now_s) } else { .None }
     match body.expiry.clone() {
         .Rfc3339(p) => { if rem is .Some(_) { cp_jb_str(mut b, p, cp_format_rfc3339(spec.expires_at_s)?)? } },
         .Unix(p) => { if rem is .Some(_) { cp_jb_u64(mut b, p, spec.expires_at_s)? } },
         .SingleAttempt { attempts, schedule_s, runtime_s } => {
             cp_jb_u64(mut b, attempts, 1u64)?; if rem is .Some(rv) {
-                if rv <= 5u64 { return .Err(cp_err(.Invalid, "insufficient time left to schedule job")) }
-                let queue = rv / 3u64
-                if queue < 5u64 { queue = 5u64 }
-                if queue > 120u64 { queue = 120u64 }
-                cp_jb_u64(mut b, schedule_s, queue)?
-                cp_jb_u64(mut b, runtime_s, rv - queue)?
+                if rv < 2u64 { return .Err(cp_err(.Invalid, "insufficient time left to schedule job")) }
+                let queue = if rv / 3u64 > 0u64 { rv / 3u64 } else { 1u64 }
+                cp_jb_u64(mut b, schedule_s, queue)?; cp_jb_u64(mut b, runtime_s, rv - queue)?
             }
         },
     }

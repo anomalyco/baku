@@ -97,7 +97,7 @@ pub fn ipc_connect(path: str) -> IpcStream needs { FarmOs, std.sys.Fs, std.sys.C
     let fd = try { fos_unix_connect(path.clone(), -1i32)? } catch {
         FosError { msg, .. } => fail ip_fail(.Io, "connect to farm IPC socket: ${msg}"),
     }
-    let uid = 0u32; let pid = 0u32; let prc = FarmOs.unix_peer(fd, mut uid, mut pid); if prc == 0i32 && uid != FarmOs.geteuid() {
+    let uid = 0u32; let pid = 0u32; let prc = FarmOs.unix_peer(fd, mut uid, mut pid); if prc != 0i32 || uid != FarmOs.geteuid() {
         let _ = FarmOs.fd_close(fd); fail ip_fail(.Auth, "wrong peer on farm IPC socket: peer uid ${uid}")
     }
     let cap_path = cap_path_for(path.clone()); let cap_res = cap_read(cap_path.clone()); let cap = match cap_res {
@@ -535,4 +535,28 @@ pub fn ipc_client_send_render_failed(c: IpcClient, attempt: Id16, unit: Unit, re
     needs { FarmOs, std.sys.Clock } fails { FarmError } {
     let w = BinWriter.with_capacity(128u64); w.raw(attempt.raw); ip_unit_w(mut w, unit); w.lp_str(reason); w.lp_str(detail); w.lp_str(hint)
     ip_frame_write(c.stream, ipc_TAG_RENDER_FAILED, 1u32, w.finish())?
+}
+priv fn ips_read_body_hb(fd: i32, total: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, lease_in: Option<(u64, u64)>)
+    -> Result<(Vec<u8>, Option<(u64, u64)>), FarmError> needs { FarmOs, std.sys.Clock } {
+    if total == 0u64 { return .Ok((Vec.new<u8>(), lease_in)) }
+    let buf = Vec.filled(total, 0u8); let off = 0u64; let lease = lease_in; let last_hb = now_mono_ms()
+    while off < total {
+        if ips_flag(stop) { return .Err(ip_fail(.Closed, "truncated farm IPC frame body")) }
+        let now = now_mono_ms()
+        if now >= sat_add_u64(last_hb, 1000u64) { lease = ips_home_hb(broker, lease); last_hb = now }
+        let pr = FarmOs.fd_poll(fd, FOS_POLL_IN, ips_POLL_MS)
+        if pr == 0i32 { continue }
+        if pr < 0i32 { return .Err(ips_io("poll farm IPC socket", pr)) }
+        let n = 0u64; let rc = FarmOs.fd_read(fd, mut buf[off..], 0i32, mut n)
+        if rc != 0i32 {
+            if rc == FOS_TIMEOUT { continue }
+            if rc == FOS_EOF { return .Err(ip_fail(.Closed, "farm IPC peer closed mid-message")) }
+            return .Err(ips_io("read farm IPC socket", rc))
+        }
+        if n == 0u64 { return .Err(ip_fail(.Closed, "farm IPC peer closed mid-message")) }
+        off = off + n
+    }
+    lease = ips_home_hb(broker, lease)
+    .Ok((buf, lease))
 }

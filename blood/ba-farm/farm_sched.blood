@@ -148,10 +148,11 @@ priv fn sc_cand_better2(a: sc_Cand2, b: sc_Cand2) -> bool {
     if a.p != b.p { a.p > b.p } else if a.f != b.f { a.f < b.f } else if a.stg != b.stg { a.stg }
     else if a.warm != b.warm { a.warm > b.warm } else if a.age != b.age { a.age > b.age } else if a.al != b.al { a.al < b.al } else { a.tid < b.tid }
 }
-priv fn sc_reclaim_leases(mut s: Scheduler, peer: [u8; 32], reason: DropReason) -> Vec<SchedEvent> {
+priv fn sc_reclaim_leases(mut s: Scheduler, peer: [u8; 32], only_job: Option<u64>, reason: DropReason) -> Vec<SchedEvent> {
     let events = Vec.new<SchedEvent>()
     for ti in 0..s.tasks.len() {
-        if s.tasks[ti].alive && sc_worker_holds_task(s.tasks[ti], peer) {
+        let job_ok = match only_job { .Some(j) => s.tasks[ti].job_id == j, .None => true }
+        if job_ok && s.tasks[ti].alive && sc_worker_holds_task(s.tasks[ti], peer) {
             for k in 0..s.tasks[ti].leases.len() {
                 let l = s.tasks[ti].leases[k].clone()
                 if l.peer == peer { events.push(sc_drop_ev(l.peer, s.tasks[ti].job_id, s.tasks[ti].task_id, l.lease_token, reason)) }
@@ -326,7 +327,7 @@ pub fn Scheduler.worker_crashed(mut s: Scheduler, peer: [u8; 32], now_ms: u64) -
     if s.workers[i].revoked { return Vec.new<SchedEvent>() }
     sc_mark_gone(mut s, i)
     if now_ms > s.workers[i].last_seen_ms { s.workers[i].last_seen_ms = now_ms }
-    sc_reclaim_leases(mut s, peer, .Crashed)
+    sc_reclaim_leases(mut s, peer, .None, .Crashed)
 }
 pub fn Scheduler.revoke_worker(mut s: Scheduler, peer: [u8; 32], now_ms: u64) -> Vec<SchedEvent> {
     let events = Vec.new<SchedEvent>()
@@ -334,9 +335,7 @@ pub fn Scheduler.revoke_worker(mut s: Scheduler, peer: [u8; 32], now_ms: u64) ->
         if s.workers[i].revoked { return events }
         s.workers[i].revoked = true
         sc_mark_gone(mut s, i)
-        s.workers[i].draining = false
-        s.workers[i].yielded = false
-        s.workers[i].warm_blobs = Vec.new<[u8; 32]>()
+        s.workers[i].draining = false; s.workers[i].yielded = false; s.workers[i].warm_blobs = Vec.new<[u8; 32]>()
         if now_ms > s.workers[i].last_seen_ms { s.workers[i].last_seen_ms = now_ms }
     } else {
         let caps = WorkerCaps { os_abi: "", gpu_arch: "", devices: Vec.new<DeviceKind>(), is_cloud: false, is_home: false, cluster_id: "", slots: 0u64 }
@@ -345,7 +344,7 @@ pub fn Scheduler.revoke_worker(mut s: Scheduler, peer: [u8; 32], now_ms: u64) ->
             last_seen_ms: now_ms, warm_blobs: Vec.new<[u8; 32]>(), eviction_gen: 0u64, evicted_at_gen: false, verified_count: 0u64, stale_rejections: 0u64,
         })
     }
-    events.append_copy(sc_reclaim_leases(mut s, peer, .Revoked))
+    events.append_copy(sc_reclaim_leases(mut s, peer, .None, .Revoked))
     events.push(.WorkerRevoked { peer: peer })
     events
 }
@@ -677,4 +676,5 @@ pub fn Scheduler.allow_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]
     for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id && !s.tasks[i].allow_peers.contains(peer) { s.tasks[i].allow_peers.push(peer) } } }
 pub fn Scheduler.deny_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
     for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id { s.tasks[i].restricted = true; s.tasks[i].allow_peers.retain { p => p != peer } } } }
+pub fn Scheduler.reclaim_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) -> Vec<SchedEvent> { sc_reclaim_leases(mut s, peer, .Some(job_id), .Revoked) }
 pub fn Scheduler.unrevoke_worker(mut s: Scheduler, peer: [u8; 32]) { if sc_find_worker(s, peer) is .Some(i) { s.workers[i].revoked = false } }

@@ -109,6 +109,11 @@ priv fn cdo_reconcile_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provi
         let present = false; for o in obs.view_of() { if o.provider_pod_id == lp.0 { present = true } }
         if !present { obs.push(ObservedPod { provider_pod_id: lp.0.clone(), tag: lp.1.clone(), alive: true, actual_rate_micro: lp.2 }) }
     }
+    for p in st.pods() {
+        if p.state == .Terminated || p.provider_pod_id.len() == 0u64 || !blocked.contains(p.tag.clone()) { continue }
+        let present = false; for o in obs.view_of() { if o.provider_pod_id == p.provider_pod_id { present = true } }
+        if !present { obs.push(ObservedPod { provider_pod_id: p.provider_pod_id.clone(), tag: p.tag.clone(), alive: true, actual_rate_micro: p.actual_rate_micro }) }
+    }
     let acts = st.on_list_observed(obs, now_ms)
     let q = Vec.new<CloudAction>(); cdv_append(mut q, acts); cdv_pump(mut r, mut st, mut q)?; let rs = Vec.new<str>(); for p in st.pods() {
         if p.state == .Terminated { continue }; let t = p.tag.clone(); let term = p.state == .Terminating || p.recovered_orphan || (p.state == .PendingCreate && p.ambiguous_create)
@@ -170,11 +175,13 @@ pub fn pool_hold_tags(env: FarmEnv, tags: Vec<str>) -> Vec<i32> needs { FarmOs, 
     out
 }
 pub fn pool_unhold_tags(fds: Vec<i32>) needs { FarmOs } { for fd in fds { cdv_lock_release(fd) } }
-pub fn pool_release_tags(env: FarmEnv, provider: str, session_id: str, tags: Vec<str>, keep_warm_s: u64) -> Result<(), FarmError>
+pub fn pool_release_tags(env: FarmEnv, provider: str, session_id: str, tags: Vec<str>, keep_warm_s: u64, hold_fds: Vec<i32>) -> Result<(), FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let released = false; defer { if !released { pool_unhold_tags(hold_fds.clone()) } }
     let rec = cdv_require_provider(env.clone(), provider.clone())?
     let api_key = match reg_resolve_api_key(env.clone(), rec.config.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
+    pool_unhold_tags(hold_fds.clone()); released = true
     r.session = session_id.clone(); r.keep_warm_s = keep_warm_s; r.now_ms = now_unix_ms(); r.now_s = r.now_ms / 1000u64
     for tag in tags.clone() {
         if keep_warm_s == 0u64 { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } else {

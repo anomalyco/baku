@@ -335,7 +335,8 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv, fd: i32) -> Resul
             try { let v = trust_unhost_session(mut t, worker, session.clone())?; .Ok(v) } catch { e => .Err(e) } })
         let removed = match uns { .Ok(v) => v, .Err(e) => return .Err(e) }
         if !removed { return .Err(dm_reject("worker ${worker_hex} is not hosted for session '${session}'")) }
-        let (uh_jobs, uh_ms) = std.sync.Shared.with_mutex(s.broker, { mut st => broker_unhost_session_peer(mut st, session.clone(), worker_raw) })
+        let (uh_jobs, uh_ms, uh_evs) = std.sync.Shared.with_mutex(s.broker, { mut st => broker_unhost_session_peer(mut st, session.clone(), worker_raw, now_mono_ms()) })
+        home_dispatch_sched_events(s.net, uh_evs.view_of())
         if uh_ms.len() > 0u64 { let _ = std.sync.Shared.with_mutex(s.cas, { mut c => { for m in uh_ms { c.revoke_manifest_for_peer(worker_raw, m) }; true } }) }
         for jid in uh_jobs.clone() { hm_revoke_swarm_job(s.net, s.broker, s.auth, jid) }
         if uh_jobs.len() > 0u64 { broker_reissue_swarm_grants(s.net, s.broker, s.auth, uh_jobs.view_of()) }

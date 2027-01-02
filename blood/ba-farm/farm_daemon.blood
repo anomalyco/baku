@@ -192,15 +192,15 @@ priv fn dm_state_of(t: TrustStore) -> Result<TrState,FarmError> needs { } {
     let st = try { ti_state_parse(t.state_bytes.view_of(), path, t.role, t.id)? } catch { e => return .Err(e) }
     .Ok(st)
 }
-priv fn dm_seed_net(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, net: NetHandle, st: TrState, now_ms: u64, budget: u64) {
-    for p in st.peers.clone() { if p.revoked_at is .Some(_) { net.revoke_peer(p.id.raw) } }
+priv fn dm_seed_net(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, net: NetHandle, st: TrState, now_ms: u64, budget: u64) {
+    for p in st.peers.clone() { if p.revoked_at is .Some(_) { net.revoke_peer(p.id.raw); let _ = std.sync.Shared.with_mutex(auth, { mut a => { a.revoke_peer(p.id.raw); true } }) } }
     let _ = std.sync.Shared.with_mutex(broker, { mut b =>
         b.cache_budget_bytes = budget
         for p in st.peers.clone() {
-            if p.revoked_at is .None && p.paired_at is .Some(_) {
+            if p.revoked_at is .Some(_) { if !b.revoked_peers.contains(p.id.raw) { b.revoked_peers.push(p.id.raw) }; let _ = b.sched.revoke_worker(p.id.raw, now_ms) }
+            else if p.paired_at is .Some(_) {
                 let bp = BrokerPeer.new(p.id.raw, p.paired_at ?? 0u64, now_ms)
-                bp.connected = false; bp.grace_ms = 0u64; bp.disconnected_at_ms = .Some(now_ms)
-                b.peers.push(bp)
+                bp.connected = false; bp.hello_ok = false; bp.grace_ms = 0u64; bp.disconnected_at_ms = .Some(now_ms); b.peers.push(bp)
             }
         }
         b.changed_seq = b.changed_seq + 1u64; true })
@@ -393,7 +393,7 @@ priv fn dm_home_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> nee
     let cas_sh = std.sync.Shared.new_mutex(cas0)
     let auth_sh = std.sync.Shared.new_mutex(SwarmAuthState.new(home_id, true))
     let stop_sh = std.sync.Shared.new_atomic<bool>(false)
-    dm_seed_net(broker, nh, st, now_ms, cas_setup.budget)
+    dm_seed_net(broker, auth_sh, nh, st, now_ms, cas_setup.budget)
     let err: Option<FarmError> = .None
     let cfg = HomeCfg { env: env.clone(), paths: paths.clone(), policy: policy.clone(), home_id: home_id, seed: seed, epoch: epoch,
         bsg1: bsg1.clone(), pid: FarmOs.getpid(), heartbeat_ms: DEFAULT_HEARTBEAT_MS, lease_window_ms: DEFAULT_LEASE_MS,

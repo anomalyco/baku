@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Broker helpers for CAS cleanup on per-run exclusion, scheduler pruning,
+// and worker extension-target collection.
+
+pub fn broker_revoke_peer_task_cas(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], task_id: u64) {
+    let drops = std.sync.Shared.with_mutex(broker, { st =>
+        let out = Vec.new<[u8; 32]>()
+        if peer == st.home_id { return out }
+        let z = Id16 { raw: [0u8; 16] }
+        for i in 0..st.runs.len() {
+            if !std.Map.contains(st.runs[i].task_to_ordinal, task_id) { continue }
+            let r = st.runs[i].clone()
+            if r.allowed_peers.contains(peer) { continue }
+            let ms = bka_run_manifests(r)
+            for mi in 0..ms.len() {
+                if !bka_peer_still_needs_manifest(st, peer, ms[mi], z) && !out.contains(ms[mi]) { out.push(ms[mi]) }
+            }
+        }
+        out })
+    if drops.len() == 0u64 { return }
+    let _ = std.sync.Shared.with_mutex(cas, { mut c =>
+        for i in 0..drops.len() { c.revoke_manifest_for_peer(peer, drops[i]) }; true })
+}
+
+pub fn broker_prune_finished_run(mut st: BrokerState, ri: u64) {
+    if ri >= st.runs.len() { return }
+    let jid = st.runs[ri].job_id
+    if jid == 0u64 || st.runs[ri].final_inspect is .Some(_) { return }
+    let sg = st.runs[ri].stage.clone()
+    if sg != "complete" && sg != "failed" && sg != "cancelled" { return }
+    let .Some(ji) = st.sched.inspect_job(jid) else { return }
+    if ji.state != .Done && ji.state != .Failed && ji.state != .Cancelled { return }
+    let winners = Vec.with_capacity<Option<[u8; 32]>>(st.runs[ri].task_ids.len())
+    for ti in 0..st.runs[ri].task_ids.len() {
+        winners.push(Scheduler.task_winner(st.sched, st.runs[ri].task_ids[ti]))
+    }
+    st.runs[ri].final_inspect = .Some(ji)
+    st.runs[ri].final_winners = winners
+    let _ = st.sched.prune_finished_job(jid)
+}
+
+pub fn broker_run_inspect(st: BrokerState, r: BrokerRun) -> Option<JobInspect> {
+    if r.final_inspect is .Some(ji) { return .Some(ji.clone()) }
+    if r.job_id != 0u64 { st.sched.inspect_job(r.job_id) } else { .None }
+}
+
+pub fn broker_run_task_winner(st: BrokerState, r: BrokerRun, ti: u64) -> Option<[u8; 32]> {
+    if r.final_inspect is .Some(_) {
+        if ti < r.final_winners.len() { return r.final_winners[ti] }
+        return .None
+    }
+    if ti < r.task_ids.len() && r.task_ids[ti] != 0u64 { Scheduler.task_winner(st.sched, r.task_ids[ti]) } else { .None }
+}
+
+pub fn broker_ext_targets(st: BrokerState, peers: [([u8; 32])], include_home: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..st.peers.len() {
+        let p = st.peers[i].clone()
+        if !p.connected { continue }
+        let in_pool = false; for q in peers { if ct_eq_32(q, p.id) { in_pool = true } }
+        if !in_pool { continue }
+        let tgt = std.text.trim(p.ext_caps.target.clone())
+        let use_t = if tgt.len() > 0u64 { tgt } else { std.text.trim(p.os_abi.clone()) }
+        if use_t.len() > 0u64 && !out.contains(use_t.clone()) { out.push(use_t) }
+    }
+    if include_home || out.len() == 0u64 {
+        let ht = gpu_host_abi_tag()
+        if !out.contains(ht.clone()) { out.push(ht) }
+    }
+    out
+}
+
+pub fn broker_commit_journal_atomic(mut st: BrokerState, mut j: RunJournal, commit: JournalCommit,
+    peer: [u8; 32], task_id: u64, lease_token: u64, outputs: Vec<BlobRef>, meta: CompleteMeta,
+    now_ms: u64) -> (u8, CompleteOutcome, Vec<SchedEvent>) needs { std.sys.Fs } {
+    // Returns tag: 0 = committed, 1 = lease not active (skip journal), 2 = journal failed.
+    let leases = st.sched.worker_active_leases(peer); let active = false
+    for i in 0..leases.len() { if leases[i].1 == task_id && leases[i].2 == lease_token { active = true } }
+    if !active { return (1u8, .Stale, Vec.new<SchedEvent>()) }
+    if bk_run_by_task(st, task_id) is .Some(ri) {
+        let bad = (!id16_is_zero(meta.run_id) && !id16_eq(meta.run_id, st.runs[ri].run_id))
+            || (meta.home_gen != 0u64 && meta.home_gen != st.boot_gen)
+        if bad { return (1u8, .Stale, Vec.new<SchedEvent>()) }
+    } else { return (1u8, .Rejected, Vec.new<SchedEvent>()) }
+    let j_ok = match j.append_commit(commit) {
+        .Ok(_) => true,
+        .Err(e) => if e.kind == .Conflict {
+            let ok = false
+            if j.replay() is .Ok(pair) {
+                let cs = pair.1
+                for i in 0..cs.len() {
+                    if cs[i].ordinal == commit.ordinal && ct_eq_32(cs[i].sha256, meta.sha256)
+                        && cs[i].len == meta.output_len { ok = true }
+                }
+            }
+            ok
+        } else { false },
+    }
+    if !j_ok { return (2u8, .Rejected, Vec.new<SchedEvent>()) }
+    let (oc, evs) = broker_complete_task(mut st, peer, task_id, lease_token, outputs, meta, now_ms)
+    (0u8, oc, evs)
+}

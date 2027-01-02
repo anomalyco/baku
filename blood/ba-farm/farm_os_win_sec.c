@@ -15,6 +15,7 @@
 #include <mstcpip.h>
 #include <windows.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -200,4 +201,88 @@ HANDLE ba_farmos_win_create_file(const wchar_t *path, DWORD access, DWORD disp, 
     ba_farmos_win_free_sd(sd);
     if (out_err) *out_err = e;
     return h;
+}
+
+static int win_sid_trusted(PSID sid, PSID self_sid) {
+    if (!sid || !IsValidSid(sid)) return 0;
+    if (self_sid && EqualSid(sid, self_sid)) return 1;
+    if (IsWellKnownSid(sid, WinLocalSystemSid)) return 1;
+    if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) return 1;
+    return 0;
+}
+
+void ba_farmos_win_stat_sec(HANDLE h, int is_dir, uint32_t *out_uid, uint32_t *out_mode) {
+    *out_uid = 1u;
+    *out_mode = is_dir ? 0777u : 0666u;
+    TOKEN_USER *tu = win_proc_token_user(GetCurrentProcess());
+    if (!tu) return;
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD rc = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                               &owner, NULL, &dacl, NULL, &sd);
+    if (rc != ERROR_SUCCESS) {
+        free(tu);
+        return;
+    }
+    if (win_sid_trusted(owner, tu->User.Sid)) *out_uid = 0u;
+    int priv_ok = 0;
+    if (dacl != NULL) {
+        priv_ok = 1;
+        for (DWORD i = 0u; i < (DWORD)dacl->AceCount; i++) {
+            LPVOID ace_p = NULL;
+            if (!GetAce(dacl, i, &ace_p) || !ace_p) { priv_ok = 0; break; }
+            ACE_HEADER *hdr = (ACE_HEADER *)ace_p;
+            if (hdr->AceType == ACCESS_DENIED_ACE_TYPE ||
+                hdr->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE ||
+                hdr->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+                hdr->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) {
+                continue;
+            }
+            if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE ||
+                hdr->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
+                ACCESS_ALLOWED_ACE *aa = (ACCESS_ALLOWED_ACE *)ace_p;
+                PSID sid = (PSID)&aa->SidStart;
+                if ((hdr->AceFlags & INHERIT_ONLY_ACE) && IsWellKnownSid(sid, WinCreatorOwnerSid)) continue;
+                if (!win_sid_trusted(sid, tu->User.Sid)) { priv_ok = 0; break; }
+            } else {
+                priv_ok = 0;
+                break;
+            }
+        }
+    }
+    if (priv_ok) *out_mode = is_dir ? 0700u : 0600u;
+    if (sd) LocalFree(sd);
+    free(tu);
+}
+
+int ba_farmos_win_set_private_dacl(HANDLE h, DWORD *out_err) {
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(h, &fi)) { if (out_err) *out_err = GetLastError(); return 0; }
+    int is_dir = (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+    SECURITY_ATTRIBUTES sa;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ba_farmos_win_private_sa(is_dir, &sa, &sd)) { if (out_err) *out_err = ERROR_ACCESS_DENIED; return 0; }
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = NULL;
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) {
+        ba_farmos_win_free_sd(sd);
+        if (out_err) *out_err = ERROR_ACCESS_DENIED;
+        return 0;
+    }
+    HANDLE wh = ReOpenFile(h, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    if (wh == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        ba_farmos_win_free_sd(sd);
+        if (out_err) *out_err = e;
+        return 0;
+    }
+    DWORD rc = SetSecurityInfo(wh, SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                               NULL, NULL, dacl, NULL);
+    CloseHandle(wh);
+    ba_farmos_win_free_sd(sd);
+    if (out_err) *out_err = rc;
+    return rc == ERROR_SUCCESS ? 1 : 0;
 }

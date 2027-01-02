@@ -3,13 +3,13 @@ namespace ba_farm
 pub struct PoolUpOpts {
     pub provider: str, pub preset: str, pub count: u64, pub image: str, pub keep_warm_s: u64,
     pub max_usd_micro: Option<u64>, pub dry_run: bool, pub session_id: str, pub cloud_region: str,
-    pub volume_id: str, pub volume_mount: str, pub staged: bool, pub force_cloud: bool,
+    pub volume_id: str, pub volume_mount: str, pub staged: bool, pub force_cloud: bool, pub hold_use: bool = false,
 }
 pub struct PoolUpResult {
     pub provider: str, pub provider_id: str, pub invites: Vec<str>, pub tags: Vec<str>,
     pub reused: u64, pub created: u64, pub preset_used: str, pub reserved_micro: u64,
     pub spent_micro: u64, pub spent_actual_micro: u64, pub warnings: Vec<str>, pub json: str,
-    pub reserved_new_micro: u64 = 0u64,
+    pub reserved_new_micro: u64 = 0u64, pub hold_fds: Vec<i32> = Vec.new<i32>(),
 }
 pub struct PoolAggSummary {
     pub active_pods: u64, pub hourly_micro: u64, pub spent_micro: u64, pub spent_actual_micro: u64,
@@ -350,9 +350,10 @@ priv fn cdv_do_provision(mut r: cdv_Run, mut st: CloudState, tag: str, ikey: str
     let pref = if r.region_name.len() > 0u64 { r.region_name.clone() } else { preset.region_name.clone() }; let dc = Vec.new<str>()
     if r.cfg.adapter.create.body.data_centers.len() > 0u64 && pref.len() > 0u64 { dc = cdv_resolve_dcs(r.clone(), preset.gpu.clone(), pref) }
     let spec_rgn = if dc.len() > 0u64 { std.text.join(dc.clone(), ",") } else if r.region_name.len() > 0u64 { r.region_name.clone() } else { "".clone() }
-    let exp_s = if r.cfg.limits.max_lifetime_s > 0u64 { sat_add_u64(r.now_s, r.cfg.limits.max_lifetime_s) } else { 0u64 }
+    let cur_s = now_unix_ms() / 1000u64; let start_s = match cdv_find_pod(st.clone(), tag.clone()) { .Some(pd) => if pd.started_at_ms > 0u64 { pd.started_at_ms / 1000u64 } else { r.now_s }, .None => r.now_s }
+    let exp_s = if r.cfg.limits.max_lifetime_s > 0u64 { sat_add_u64(start_s, r.cfg.limits.max_lifetime_s) } else { 0u64 }
     let spec = LaunchSpec { tag: tag.clone(), idempotency_key: ikey.clone(), preset: preset.clone(), image: img, join_token: token.clone(),
-        region_name: spec_rgn, volume_id: r.volume_id.clone(), volume_mount: vmnt, env_extra: extra, expires_at_s: exp_s, now_s: r.now_s }
+        region_name: spec_rgn, volume_id: r.volume_id.clone(), volume_mount: vmnt, env_extra: extra, expires_at_s: exp_s, now_s: cur_s }
     let call = match provider_build_create(r.cfg.clone(), spec, r.api_key.clone()) { .Ok(c) => c, .Err(e) => { cdv_reject(mut r, mut st, mut queue, tag, e.message); return } }
     let outcome: Option<ProvisionResult> = .None; let final_resp: Option<HttpResponse> = .None
     let max_tries = if CloudState.at_last_preset(st.clone()) { 3u64 } else { 1u64 }; let tries = 1u64
@@ -639,14 +640,14 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
 }
 priv fn cdv_up_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv_Run) -> Result<PoolUpResult, FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
-    let _ = cdv_core(env.clone(), opts, rec, mut r, .None)?; let now_ms = r.now_ms; let sigs = Vec.new<WorkerSignal>(); let zero_peer: [u8; 32] = [0u8; 32]
+    let keep_hold = opts.hold_use; let _ = cdv_core(env.clone(), opts, rec, mut r, .None)?; let now_ms = r.now_ms; let sigs = Vec.new<WorkerSignal>(); let zero_peer: [u8; 32] = [0u8; 32]
     for tag in r.lease_tags.clone() { sigs.push(WorkerSignal { tag: tag.clone(), peer_id: zero_peer, busy: false, alive: true }) }
     cdv_ensure_cloud_dir(r.cloud_dir.clone())?;
     let lock_opt = cdv_lock_open(r.cloud_dir.clone(), "${r.name}.lock", true, false)?;
     let .Some(lfd) = lock_opt else { cdv_release_use_fds(mut r); return .Err(farm_err(.Conflict, "cloud provider busy")) }
     let st_res = ledger_load(r.state_dir.clone(), r.name.clone(), r.cfg.clone(), r.key)
     let st = match st_res { .Ok(v) => v, .Err(e) => { cdv_lock_release(lfd); cdv_release_use_fds(mut r); return .Err(e) } }
-    st.on_worker_signals(sigs, now_ms); let _ = cdv_save(r.clone(), st.clone()); cdv_lock_release(lfd); cdv_release_use_fds(mut r)
+    st.on_worker_signals(sigs, now_ms); let _ = cdv_save(r.clone(), st.clone()); let held = if keep_hold { std.mem.replace<Vec<i32>>(mut r.use_fds, Vec.new<i32>()) } else { cdv_release_use_fds(mut r); Vec.new<i32>() }; cdv_lock_release(lfd)
     if r.keep_warm_s > 0u64 || r.cfg.limits.max_lifetime_s > 0u64 { cdv_spawn_reaper(r.clone()) }
     let sum = st.summary(); let preset_used = std.text.join(r.out_presets.clone(), ",")
     let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider", r.name.clone()); w.field_u64("created", r.created); w.field_u64("reused", r.reused)
@@ -660,7 +661,7 @@ priv fn cdv_up_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: c
     .Ok(PoolUpResult { provider: r.name.clone(), provider_id: provider_id, invites: r.lease_invites.clone(), tags: r.lease_tags.clone(),
         reused: r.reused, created: r.created, preset_used: preset_used, reserved_micro: sum.reserved_micro,
         spent_micro: sum.spent_ceiling_micro, spent_actual_micro: sum.spent_actual_micro, warnings: r.warnings.clone(), json: js,
-        reserved_new_micro: r.req_reserved_micro })
+        reserved_new_micro: r.req_reserved_micro, hold_fds: held })
 }
 pub fn pool_up(env: FarmEnv, opts: PoolUpOpts) -> Result<PoolUpResult, FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
