@@ -2153,6 +2153,50 @@ test "passes image_apply_glare writes bloomed png end to end" {
         assert missing_status == .Io
     }
 }
+test "passes warm plan writes scanline beauty alpha transmittance exr" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.test.TempDir.with_prefix("shader-optics-warm-exr")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let out_path = "${root}/warm.exr"
+        let linear = Vec.with_capacity<[f32; 4]>(4u64)
+        linear.push([2.5f32, 0.25f32, 0.0f32, 1.0f32])
+        linear.push([3.0f32, 0.5f32, 0.1f32, 0.5f32])
+        linear.push([4.0f32, 0.75f32, 0.2f32, 0.25f32])
+        linear.push([5.0f32, 1.0f32, 0.3f32, 0.0f32])
+        let plan_opt = passes_parse_warm_plan("beauty,alpha,transmittance", false, .None)
+        match plan_opt {
+            .Some(plan) => {
+                assert plan.beauty && plan.alpha && plan.transmittance && !plan.diagnostic
+                passes_write_warm_exr(2u32, 2u32, linear.view_of(), plan, out_path)?
+            },
+            .None => assert false,
+        }
+        assert passes_parse_warm_plan("beauty,depth", false, .None) is .None
+        assert passes_parse_warm_plan("beauty", true, .None) is .None
+        match passes_parse_warm_plan("clay", false, .Some("clay")) {
+            .Some(diag) => assert diag.diagnostic && !diag.beauty,
+            .None => assert false,
+        }
+        let bytes = std.sys.Fs.read(out_path)?
+        let meta = ba_imaging.exr_io.parse_exr_meta(bytes.view_of())?
+        assert meta.headers.len() == 1u64
+        assert !meta.is_tiled
+        let hdr = meta.headers[0u64]
+        assert hdr.compression == ba_imaging.exr_io.Compression.Zip16
+        assert hdr.part_type is .Some(pt) && pt == "scanlineimage"
+        assert hdr.channels.len() == 6u64
+        assert hdr.channels[0u64].name == "alpha"
+        assert hdr.channels[1u64].name == "beauty.A"
+        assert hdr.channels[4u64].name == "beauty.R"
+        assert hdr.channels[5u64].name == "transmittance"
+        let decoded = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes.view_of(), .Some("beauty"))?
+        assert decoded.pixels.len() == 4u64
+        assert decoded.pixels[0u64][0u64] == 2.5f32
+        assert decoded.pixels[3u64][3u64] == 0.0f32
+    }
+}
+
 // ---------------------------------------------------------------------------
 // texture.blood tests
 // ---------------------------------------------------------------------------

@@ -782,6 +782,47 @@ test "multilayer aov passes write named layers" {
     assert p0[0u64] >= 5.48f32 && p0[0u64] <= 5.52f32
 }
 
+test "scanline named channels encode single-part zip16 beauty alpha transmittance" {
+    let n = 4u64
+    let channels = Vec.with_capacity<ExrNamedChannel>(6u64)
+    channels.push(ExrNamedChannel { name: "beauty.R", values: [2.5f32, 3.0f32, 4.0f32, 5.0f32].to_vec() })
+    channels.push(ExrNamedChannel { name: "beauty.G", values: [0.25f32, 0.5f32, 0.75f32, 1.0f32].to_vec() })
+    channels.push(ExrNamedChannel { name: "beauty.B", values: [0.0f32, 0.1f32, 0.2f32, 0.3f32].to_vec() })
+    channels.push(ExrNamedChannel { name: "beauty.A", values: [1.0f32, 0.5f32, 0.25f32, 0.0f32].to_vec() })
+    channels.push(ExrNamedChannel { name: "alpha", values: [1.0f32, 0.5f32, 0.25f32, 0.0f32].to_vec() })
+    channels.push(ExrNamedChannel { name: "transmittance", values: [0.0f32, 0.5f32, 0.75f32, 1.0f32].to_vec() })
+    let bytes = encode_exr_scanline_channels(
+        channels.view_of(),
+        .Float,
+        .Zip,
+        ExrWindow.full(2u32, 2u32)
+    )?
+    let meta = parse_exr_meta(bytes.view_of())?
+    assert meta.headers.len() == 1u64
+    assert !meta.is_multipart
+    assert !meta.is_tiled
+    let hdr = meta.headers[0u64]
+    assert hdr.compression == .Zip16
+    assert hdr.part_type is .Some(pt) && pt == "scanlineimage"
+    assert hdr.tiles is .None
+    assert hdr.color_interop_id is .Some(cid) && cid == LIN_REC709_SCENE
+    assert hdr.channels.len() == 6u64
+    assert hdr.channels[0u64].name == "alpha"
+    assert hdr.channels[1u64].name == "beauty.A"
+    assert hdr.channels[2u64].name == "beauty.B"
+    assert hdr.channels[3u64].name == "beauty.G"
+    assert hdr.channels[4u64].name == "beauty.R"
+    assert hdr.channels[5u64].name == "transmittance"
+    let verified = verify_exr(bytes.view_of(), .Some([2u32, 2u32]), { _ => {} })?
+    assert verified.depth == 32u8
+    let dec = read_exr_rgba_from_bytes(bytes.view_of(), .Some("beauty"))?
+    assert dec.pixels.len() == n
+    let p0 = dec.pixels[0u64]
+    assert p0[0u64] == 2.5f32 && p0[1u64] == 0.25f32 && p0[2u64] == 0.0f32 && p0[3u64] == 1.0f32
+    let p3 = dec.pixels[3u64]
+    assert p3[0u64] == 5.0f32 && p3[3u64] == 0.0f32
+}
+
 test "scene linear exr writes color interop id and rec709 chromaticities" {
     let px = et_gradient(8u32, 6u32)
     let single = encode_exr_single(px.view_of(), ExrOptions {

@@ -1447,12 +1447,13 @@ pub struct WarmWorkerEntry {
 
 pub struct WarmWorkerMap {
     pub entries: Map<u64, WarmWorkerEntry>
+    pub keys: Vec<u64>
 }
 
 pub fn warm_worker_get(scene_handle: u64) -> Option<WarmWorkerEntry> needs { FfiOs } {
     let r = try with_singleton<WarmWorkerMap, Option<WarmWorkerEntry>>(
         SLOT_WARM_WORKERS,
-        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>() } },
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>(), keys: Vec.new<u64>() } },
     ) { mut m =>
         .Ok(m.entries.lookup(scene_handle))
     }
@@ -1463,16 +1464,29 @@ pub fn warm_worker_get(scene_handle: u64) -> Option<WarmWorkerEntry> needs { Ffi
 }
 
 /// Replace the warm worker for `scene_handle`, returning any previous worker ID to close.
+/// A zero `worker_id` clears the association and returns the prior worker ID.
 pub fn warm_worker_replace(scene_handle: u64, move entry: WarmWorkerEntry) -> u64 needs { FfiOs } {
     let r = try with_singleton<WarmWorkerMap, u64>(
         SLOT_WARM_WORKERS,
-        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>() } },
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>(), keys: Vec.new<u64>() } },
     ) { mut m =>
-        let prev = match m.entries.lookup(scene_handle) {
+        let prev = match m.entries.remove(scene_handle) {
             .Some(e) => e.worker_id,
             .None => 0u64,
         }
-        m.entries.insert(scene_handle, entry.clone())
+        if prev != 0u64 {
+            let next_keys = Vec.with_capacity<u64>(m.keys.len())
+            for k in m.keys.view_of() {
+                if k != scene_handle {
+                    next_keys.push(k)
+                }
+            }
+            m.keys = next_keys
+        }
+        if entry.worker_id != 0u64 {
+            m.entries.insert(scene_handle, entry.clone())
+            m.keys.push(scene_handle)
+        }
         .Ok(prev)
     }
     match r {
@@ -1486,17 +1500,103 @@ pub fn warm_worker_take(scene_handle: u64) -> u64 needs { FfiOs } {
     if FfiOs.slot_get(SLOT_WARM_WORKERS) == 0u64 { return 0u64 }
     let r = try with_singleton<WarmWorkerMap, u64>(
         SLOT_WARM_WORKERS,
-        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>() } },
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>(), keys: Vec.new<u64>() } },
     ) { mut m =>
         let prev = match m.entries.remove(scene_handle) {
             .Some(e) => e.worker_id,
             .None => 0u64,
+        }
+        if prev != 0u64 {
+            let next_keys = Vec.with_capacity<u64>(m.keys.len())
+            for k in m.keys.view_of() {
+                if k != scene_handle {
+                    next_keys.push(k)
+                }
+            }
+            m.keys = next_keys
         }
         .Ok(prev)
     }
     match r {
         .Ok(v) => v,
         .Err(_) => 0u64,
+    }
+}
+
+/// Move an owner's warm worker entry onto a borrowed scene handle.
+/// Returns a displaced worker ID at `scene_handle` that the caller must close.
+pub fn warm_worker_attach(owner_key: u64, scene_handle: u64) -> u64 needs { FfiOs } {
+    if owner_key == scene_handle { return 0u64 }
+    let entry_opt = warm_worker_get(owner_key)
+    match entry_opt {
+        .Some(entry) => {
+            let moved = entry.worker_id
+            let _ = warm_worker_take(owner_key)
+            if moved == 0u64 {
+                return 0u64
+            }
+            let prev = warm_worker_replace(scene_handle, entry)
+            if prev == moved { 0u64 } else { prev }
+        },
+        .None => 0u64,
+    }
+}
+
+/// Move a borrowed scene handle's warm worker entry back to its persistent owner key.
+/// Returns a displaced worker ID at `owner_key` that the caller must close.
+pub fn warm_worker_detach(owner_key: u64, scene_handle: u64) -> u64 needs { FfiOs } {
+    if owner_key == scene_handle { return 0u64 }
+    let entry_opt = warm_worker_get(scene_handle)
+    match entry_opt {
+        .Some(entry) => {
+            let moved = entry.worker_id
+            let _ = warm_worker_take(scene_handle)
+            if moved == 0u64 {
+                return 0u64
+            }
+            let prev = warm_worker_replace(owner_key, entry)
+            if prev == moved { 0u64 } else { prev }
+        },
+        .None => 0u64,
+    }
+}
+
+/// Number of live owner-key warm worker associations (for tests/diagnostics).
+pub fn warm_worker_owner_count() -> u64 needs { FfiOs } {
+    if FfiOs.slot_get(SLOT_WARM_WORKERS) == 0u64 { return 0u64 }
+    let r = try with_singleton<WarmWorkerMap, u64>(
+        SLOT_WARM_WORKERS,
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>(), keys: Vec.new<u64>() } },
+    ) { mut m =>
+        .Ok(m.keys.len())
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Atomically remove every warm-worker owner association, returning worker IDs to close.
+pub fn warm_worker_take_all() -> Vec<u64> needs { FfiOs } {
+    let ids = Vec.new<u64>()
+    if FfiOs.slot_get(SLOT_WARM_WORKERS) == 0u64 { return ids }
+    let r = try with_singleton<WarmWorkerMap, Vec<u64>>(
+        SLOT_WARM_WORKERS,
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>(), keys: Vec.new<u64>() } },
+    ) { mut m =>
+        let out = Vec.with_capacity<u64>(m.keys.len())
+        for k in m.keys.view_of() {
+            match m.entries.remove(k) {
+                .Some(e) => if e.worker_id != 0u64 { out.push(e.worker_id) },
+                .None => {},
+            }
+        }
+        m.keys = Vec.new<u64>()
+        .Ok(out)
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u64>(),
     }
 }
 

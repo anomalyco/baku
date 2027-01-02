@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.blood
+
+priv fn bot_make_output(pid: Option<u32>, worker_ms: f64) -> ProgramRunOutput {
+    ProgramRunOutput {
+        resolved: ResolvedPlugin {
+            plugin_path: "/cache/plugin.so".clone(),
+            artifact_hash: "abc123".clone(),
+            compile_ms: 1.5f64,
+            cache_hit: false,
+        },
+        dlopen_exec_ms: 2.5f64,
+        sync_ms: 0.0f64,
+        render_ms: 3.0f64,
+        worker_render_ms: worker_ms,
+        worker_pid: pid,
+        artifacts: ba_commands.jv.obj(),
+        previews: Vec.new<str>(),
+        qa: ba_commands.jv.null_v(),
+        stdout: "".clone(),
+        warnings: Vec.new<str>(),
+        state_bytes: .None,
+    }
+}
+
+test "program.run output carries worker pid and worker render ms" {
+    let present = format_output(bot_make_output(.Some(4242u32), 12.375f64))
+    assert ba_commands.jv.u64_at(present.clone(), "worker_pid") == .Some(4242u64)
+    assert ba_commands.jv.f64_at(present.clone(), "worker_render_ms") == .Some(12.375f64)
+
+    let absent = format_output(bot_make_output(.None, 0.0f64))
+    match ba_commands.jv.get(absent.clone(), "worker_pid") {
+        .Some(v) => assert v is .Null,
+        .None => assert false,
+    }
+    assert ba_commands.jv.f64_at(absent.clone(), "worker_render_ms") == .Some(0.0f64)
+}

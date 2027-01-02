@@ -606,6 +606,7 @@ priv fn eb_configure_cache(
 }
 
 priv fn eb_dispose_box(move eb: eb_Box) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    ba_commands.svc.host.PluginSvc.release_warm_cycles()
     match eb.permit {
         .Some(h) => {
             ba_supervisor.res_release(h)

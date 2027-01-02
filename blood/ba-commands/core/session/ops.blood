@@ -549,6 +549,7 @@ pub fn handle_reset(mut ctx: ba_commands.state.CommandContext, params: std.json.
         .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
     }
     ctx.engine.stop_renderer()
+    ba_commands.svc.host.PluginSvc.release_warm_cycles()
     ba_commands.svc.host.RenderExecSvc.cancel(true)
     ba_commands.svc.core.CoreSvc.release_preview_idle()
     let old_lease = ctx.state.access.lease.clone()
@@ -1577,6 +1578,7 @@ pub fn handle_shutdown(mut ctx: ba_commands.state.CommandContext, params: std.js
     }
     ctx.state.shutdown_requested = true
     ctx.state.access.lease = .None
+    ba_commands.svc.host.PluginSvc.release_warm_cycles()
     let pid = std.os.current_pid()
     let out = ba_commands.jv.obj()
     jput(mut out, "bye", ba_commands.jv.bool_v(true))

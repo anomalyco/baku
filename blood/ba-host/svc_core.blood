@@ -2782,6 +2782,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         std.sys.Process,
         std.sys.Stdio,
         ba_commands.svc.host.JobSvc,
+        ba_commands.svc.host.PluginSvc,
         ba_farm.FarmOs,
 } {
     fn render_preview(
@@ -2823,15 +2824,20 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         e: ba_commands.dom.NativeEngine,
         cfg: ba_commands.dom.LiveConfig,
     ) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
+        let owner_key = e.backend_handle
         let dg = e.doc_gen
         let ar = e.authored_rev_val
-        let device = if cfg.device.len() > 0u64 { cfg.device.clone() } else { "CPU" }
+        let device = if cfg.device.len() > 0u64 { cfg.device.clone() } else { "CPU".clone() }
         let pair = match core_slot_take_synced(e) {
             .Ok(v) => v,
             .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
         }
         let handle = pair.0
         let ce = pair.1
+        if !ce.gpu && !std.text.eq_ignore_ascii_case(device.clone(), "CPU".clone()) {
+            sc_release_core(handle, move ce, dg, ar)
+            return .Err(ba_commands.dom.ShimError.invalid("GPU rendering is disabled for this session"))
+        }
         let cp = ce.checkpoint()
         sc_apply_cycles_cfg(mut ce, cfg.clone())
         let _cam_cp = match sc_prepare_camera(mut ce, cfg.camera.clone(), cfg.view_matrix, cfg.proj_matrix, cfg.width, cfg.height) {
@@ -2842,13 +2848,51 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
                 return .Err(sc_core_shim(err))
             },
         }
-        let core_cfg = sc_live_config(cfg.clone())
-        let timeout = std.time.Duration { ns: sc_INFINITE_TIMEOUT_NS }
-        let res = ce.render_cycles_output_cancellable(core_cfg, timeout, { => false }, { _fr => {} })
+        let snap = match ce.snapshot() {
+            .Ok(v) => v,
+            .Err(err) => {
+                let _ = ce.restore(mut cp)
+                sc_release_core(handle, move ce, dg, ar)
+                return .Err(sc_core_shim(err))
+            },
+        }
+        let desc = snap.descriptor()
+        let arena = sc_core_arena(snap.clone())
+        let started_ns = ba_core.os_monotonic_ns()
+        let frame_res = ba_commands.svc.host.PluginSvc.warm_render_cycles(
+            owner_key,
+            desc,
+            arena,
+            cfg.width,
+            cfg.height,
+            cfg.samples,
+            device.clone(),
+            cfg.denoise,
+            true,
+        )
+        let now_ns = ba_core.os_monotonic_ns()
+        let wall_ms = if now_ns >= started_ns { (now_ns - started_ns).to_f64() / 1000000.0 } else { 0.0f64 }
         let limit_warnings = ce.take_shader_limit_warnings()
-        let result_res: Result<ba_commands.dom.RenderOutput, ba_core.dom.ShimError> = match res {
-            .Ok(out) => {
-                let conv = sc_cycles_output(out, device.clone())
+        let result_res: Result<ba_commands.dom.RenderOutput, ba_core.dom.ShimError> = match frame_res {
+            .Ok(frame) => {
+                let conv = ba_commands.dom.RenderOutput.default_output()
+                let frame_pid = frame.worker_pid
+                let frame_ms = frame.elapsed_ms
+                let frame_samples = frame.samples_done
+                conv.width = frame.width
+                conv.height = frame.height
+                conv.rgba = frame.rgba8
+                conv.linear = frame.linear_rgba
+                conv.frame = snap.root_record().frame
+                conv.revision = snap.revision()
+                conv.samples = frame_samples
+                let worker_ms: f64 = if std.f64.is_finite(frame_ms) && frame_ms >= 0.0f64 { frame_ms } else { wall_ms }
+                conv.render_ms = worker_ms
+                conv.elapsed_ms = wall_ms
+                conv.engine = "CYCLES".clone()
+                conv.device = device.clone()
+                conv.backend = "Cycles".clone()
+                conv.worker_pid = frame_pid
                 let aov_err: Option<ba_core.dom.ShimError> = .None
                 if cfg.passes.len() > 0u64 {
                     let worker: str = if cfg.worker.len() > 0u64 {
@@ -2886,7 +2930,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
                     }
                 }
             },
-            .Err(err) => .Err(err),
+            .Err(err) => .Err(ba_core.dom.ShimError.io(err.message)),
         }
         let _ = ce.restore(mut cp)
         sc_release_core(handle, move ce, dg, ar)

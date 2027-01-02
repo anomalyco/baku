@@ -247,11 +247,19 @@ pub fn LiveScene.close(s: LiveScene) -> () needs { FfiOs, RenderBackend } fails 
     if wid2 != 0u64 && wid2 != wid { RenderBackend.warm_close(wid2) }
 }
 
-priv fn host_finish_borrowed_scene(handle: u64) -> SceneState needs { FfiOs } fails { FfiError } {
+priv fn host_finish_borrowed_scene(handle: u64) -> SceneState needs { FfiOs, RenderBackend } fails { FfiError } {
     let (s_idx, s_bid, st) = scene_take(handle)?
     let snapshot = st.clone()
     scene_put(s_idx, s_bid, move st)
     let _ = table_remove<SceneState>(SLOT_SCENES, handle)?
+    let wid = warm_worker_take(handle)
+    let wid2 = snapshot.warm_worker_id
+    if wid != 0u64 {
+        RenderBackend.warm_close(wid)
+    }
+    if wid2 != 0u64 && wid2 != wid {
+        RenderBackend.warm_close(wid2)
+    }
     snapshot
 }
 
@@ -260,7 +268,7 @@ priv fn host_finish_borrowed_scene(handle: u64) -> SceneState needs { FfiOs } fa
 pub fn with_engine_scene<R>(
     move engine: SceneState,
     f: (u64) -> Result<R, FfiError> from { f },
-) -> (SceneState, R, bool) needs { FfiOs } fails { FfiError } {
+) -> (SceneState, R, bool) needs { FfiOs, RenderBackend } fails { FfiError } {
     let was_engine = engine.is_engine
     let was_borrowed = engine.live_borrowed
     engine.is_engine = true
@@ -285,7 +293,7 @@ pub fn with_engine_scene_overlay<R>(
     move engine: SceneState,
     move overlay: EngineOverlay,
     f: (u64) -> Result<R, FfiError> from { f },
-) -> (SceneState, EngineOverlay, R, bool) needs { FfiOs } fails { FfiError } {
+) -> (SceneState, EngineOverlay, R, bool) needs { FfiOs, RenderBackend } fails { FfiError } {
     let original_overlay = engine.overlay.clone()
     engine.overlay = move overlay
     let was_engine = engine.is_engine
