@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+// Armature modifier evaluation for evaluated mesh reads. Poses come from the
+// same solver as `eval_armature_local`; skinning is the core engine's.
+namespace ba_ffi
+
+// `ArmatureModifierData.deformflag` bit for dual quaternion skinning.
+priv const skin_DEF_QUATERNION: u32 = 4u32
+
+priv fn skin_core_matrix(m: Mat4) -> math.Mat4 {
+    let a = m.m
+    math.Mat4.from_cols(
+        math.Vec4.new(a[0u64], a[1u64], a[2u64], 0.0f32),
+        math.Vec4.new(a[4u64], a[5u64], a[6u64], 0.0f32),
+        math.Vec4.new(a[8u64], a[9u64], a[10u64], 0.0f32),
+        math.Vec4.new(a[12u64], a[13u64], a[14u64], 1.0f32),
+    )
+}
+
+/// Deform `mesh`, the evaluated geometry of object `obj_id`, by the pose of
+/// the armature that `entry` targets at the scene's current frame. A modifier
+/// without an armature leaves the mesh unchanged, as in Blender.
+priv fn armature_skin_mesh(scene: SceneState, obj_id: u32, entry: ModifierEntry, retopologized: bool, mut mesh: MeshData) -> () fails { FfiError } {
+    let .Some(rig_id) = engine_mesh_mat_modifier_target_id(scene, entry) else { return }
+    let .Some(roi) = scene.find_object_idx(rig_id) else { return }
+    if scene.objects[roi].kind != BA_OBJ_ARMATURE { return }
+    let .Some(did) = scene.objects[roi].data_id else { return }
+    let .Some(ai) = scene.find_armature_idx(did) else { return }
+    let nv = mesh.positions.len()
+    if nv == 0u64 || mesh.vertex_groups.is_empty() { return }
+    if retopologized {
+        fail err_invalid("armature modifier '${entry.name}' follows a modifier that changes topology | fix: move the armature modifier above it")
+    }
+
+    let arm = scene.armatures[ai].clone()
+    if arm.bones.is_empty() { return }
+    let posed = eval_armature_local(scene, scene.objects[roi].name.clone(), scene.frame_current.to_f32())?
+    let mesh_world = scene.world_matrix(obj_id)?
+    let rig_world = scene.world_matrix(rig_id)?
+    let mesh_inv = engine_mesh_mat_invert_checked(mesh_world, "mesh transform")?
+    let rig_inv = engine_mesh_mat_invert_checked(rig_world, "armature transform")?
+    let to_rig = rig_inv.mul(mesh_world)
+    let to_mesh = mesh_inv.mul(rig_world)
+
+    let bone_of = Map.new<str, u64>()
+    for bi in 0u64..arm.bones.len() {
+        if (arm.bones[bi].flags & 1u32) != 0u32 && !bone_of.contains(arm.bones[bi].name.clone()) {
+            bone_of.insert(arm.bones[bi].name.clone(), bi)
+        }
+    }
+    let palette = Vec.new<math.Mat4>()
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(nv)
+    for _ in 0u64..nv { weights.push(Vec.new<(u32, f32)>()) }
+    for gi in 0u64..mesh.vertex_groups.len() {
+        let .Some(bi) = bone_of.lookup(mesh.vertex_groups[gi].name.clone()) else { continue }
+        if bi >= posed.len() { continue }
+        let .Some(rest_inv) = armature_rest_matrix(arm.bones[bi].clone()).inverse_affine() else { continue }
+        let pose = Mat4 { m: posed[bi].1 }
+        let slot = palette.len().to_u32()
+        palette.push(skin_core_matrix(to_mesh.mul(pose.mul(rest_inv)).mul(to_rig)))
+        let pairs = mesh.vertex_groups[gi].weights.clone()
+        for pair in pairs {
+            let vi = pair.0.to_u64()
+            if vi < nv && pair.1 > 0.0f32 {
+                weights[vi].push((slot, pair.1))
+            }
+        }
+    }
+    if palette.is_empty() { return }
+
+    let has_normals = mesh.normals.len() == nv
+    let positions = Vec.with_capacity<math.Vec4>(nv)
+    let normals = Vec.with_capacity<math.Vec4>(nv)
+    for vi in 0u64..nv {
+        let p = mesh.positions[vi]
+        positions.push(math.Vec4.new(p[0u64], p[1u64], p[2u64], 1.0f32))
+        let n = if has_normals { mesh.normals[vi] } else { [0.0f32, 0.0f32, 1.0f32] }
+        normals.push(math.Vec4.new(n[0u64], n[1u64], n[2u64], 0.0f32))
+    }
+    let input = ba_core.geonodes.Mesh {
+        positions: positions,
+        normals: normals,
+        uvs: Vec.new<math.Vec2>(),
+        topology: ba_core.geonodes.Topology.empty(),
+        indices: Vec.new<u32>(),
+        face_offsets: Vec.new<u32>(),
+        materials: Vec.new<u32>(),
+        smooth: Vec.new<u32>(),
+    }
+    let skin = ba_core.geonodes.Armature {
+        bones: palette,
+        weights: weights,
+        dual_quaternion: (entry.spec.flags & skin_DEF_QUATERNION) != 0u32,
+    }
+    let out = match skin.apply(ba_core.geonodes.Engine.cpu(), input) {
+        .Ok(m) => m,
+        .Err(e) => fail err_invalid(ba_core.Error.format(e)),
+    }
+    for vi in 0u64..nv {
+        let p = out.positions[vi]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) {
+            fail err_invalid("evaluated armature produced non-finite position")
+        }
+        mesh.positions[vi] = [p.x, p.y, p.z]
+        if has_normals {
+            let n = out.normals[vi]
+            mesh.normals[vi] = [n.x, n.y, n.z]
+        }
+    }
+}

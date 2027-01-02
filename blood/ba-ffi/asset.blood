@@ -1003,7 +1003,8 @@ priv fn asset_install_armature(mut st: SceneState, asset_id: u32, joints: Vec<Ho
             head: head,
             tail: tail,
             roll: 0.0f32,
-            flags: 0u32,
+            // Imported joints deform the meshes bound to them.
+            flags: 1u32,
             pose_quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
             pose_loc: [0.0f32, 0.0f32, 0.0f32],
             pose_scale: [1.0f32, 1.0f32, 1.0f32],

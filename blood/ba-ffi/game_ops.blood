@@ -2816,7 +2816,7 @@ priv fn game_ops_eval_subsurf_mesh(mesh: MeshData, levels: u32) -> MeshData fail
     engine_mesh_mat_subsurf_mesh(mesh, levels, false, creases, true)
 }
 
-/// Evaluate a mesh object's shape keys and enabled modifiers for `evaluated = 1` reads.
+/// Evaluate a mesh object's shape keys, armature and enabled modifiers for `evaluated = 1` reads.
 pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { FfiError } {
     let (oi, mi) = scene.resolve_mesh_obj(obj_id)?
     let out = scene.meshes[mi].clone()
@@ -2866,9 +2866,18 @@ pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { 
         }
     }
     let mods = scene.objects[oi].modifiers
+    let retopologized = false
     for k in 0u64..mods.len() {
         let entry = mods[k]
         if !entry.enabled { continue }
+        if entry.kind == BA_MOD_ARMATURE {
+            armature_skin_mesh(scene, obj_id, entry, retopologized, mut out)?
+            continue
+        }
+        if (entry.kind == BA_MOD_SUBSURF && entry.spec.count > 0u32) || entry.kind == BA_MOD_BEVEL
+            || entry.kind == BA_MOD_SOLIDIFY || entry.kind == BA_MOD_MASK {
+            retopologized = true
+        }
         if entry.kind == BA_MOD_SUBSURF {
             let levels = entry.spec.count
             let creases = if out.edges.len() > 0u64 && out.edges.len() == out.edge_creases.len() {
