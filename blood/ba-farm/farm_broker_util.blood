@@ -106,9 +106,9 @@ pub fn broker_commit_journal_atomic(mut st: BrokerState, mut j: RunJournal, comm
 
 pub fn broker_cas_allow_if_authorized(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, job_id: u64, peer: [u8; 32],
-    manifest: [u8; 32], extra: [u8]) needs { std.sys.Fs } {
-    let _ = std.sync.Shared.with_mutex(broker, { st =>
-        if st.revoked_peers.contains(peer) { return false }
+    manifest: [u8; 32], extra: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+        if st.revoked_peers.contains(peer) || hm_cloud_peer_expired_now(mut st, peer) { return false }
         let ok = false
         for i in 0..st.runs.len() {
             if st.runs[i].job_id == job_id {
@@ -333,11 +333,11 @@ pub fn broker_push_swarm_grant(net: NetHandle, broker: view std.sync.Shared<std.
 
 pub fn broker_send_claim_grant(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
-    job_id: u64, peer: [u8; 32], pl_manifest: [u8; 32], pl_extra: [u8], raw_grant: [u8]) needs { std.sys.Fs } {
-    let _ = std.sync.Shared.with_mutex(broker, { st =>
+    job_id: u64, peer: [u8; 32], pl_manifest: [u8; 32], pl_extra: [u8], raw_grant: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = std.sync.Shared.with_mutex(broker, { mut st =>
         let .Some(ri) = bk_run_by_job(st, job_id) else { return false }
         if broker_run_is_terminal(st.runs[ri].stage) || st.revoked_peers.contains(peer)
-            || !st.runs[ri].allowed_peers.contains(peer) { return false }
+            || !st.runs[ri].allowed_peers.contains(peer) || hm_cloud_peer_expired_now(mut st, peer) { return false }
         let .Ok(pre) = swarm_grant_verify(raw_grant, st.home_id) else { return false }
         if pre.issued != st.runs[ri].swarm_last_issued { return false }
         for i in 0..pre.roster.len() {
@@ -373,7 +373,7 @@ pub fn broker_send_claim_grant(net: NetHandle, broker: view std.sync.Shared<std.
 pub fn broker_send_assigned_if_live(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, req_id: u64, job_id: u64, task_id: u64,
     kind_tag: u8, frame_no: i32, lease_token: u64, attempt: u64, is_hedge: bool,
-    blobs: Vec<WireBlob>, peer_hints: Vec<[u8; 32]>, pl_in: TaskPayload, peer: [u8; 32], now_ms: u64) -> (u8, Vec<SchedEvent>) {
+    blobs: Vec<WireBlob>, peer_hints: Vec<[u8; 32]>, pl_in: TaskPayload, peer: [u8; 32], now_ms: u64) -> (u8, Vec<SchedEvent>) needs { std.sys.Clock } {
     // Returns (0 = sent, 1 = send failed, 2 = run terminal/unauthorized/lease reclaimed, events).
     std.sync.Shared.with_mutex(broker, { mut st =>
         let .Some(ri) = bk_run_by_job(st, job_id) else { return (2u8, Vec.new<SchedEvent>()) }
@@ -381,7 +381,7 @@ pub fn broker_send_assigned_if_live(net: NetHandle, broker: view std.sync.Shared
         let ls = st.sched.worker_active_leases(peer)
         for i in 0..ls.len() { if ls[i].1 == task_id && ls[i].2 == lease_token { lease_ok = true; break } }
         if broker_run_is_terminal(st.runs[ri].stage) || st.revoked_peers.contains(peer)
-            || !st.runs[ri].allowed_peers.contains(peer) || !lease_ok {
+            || !st.runs[ri].allowed_peers.contains(peer) || !lease_ok || hm_cloud_peer_expired_now(mut st, peer) {
             let evs = if lease_ok {
                 broker_fail_task(mut st, peer, task_id, lease_token, .PrepLost,
                     "unhosted".clone(), "worker no longer authorized for run".clone(), now_ms).1

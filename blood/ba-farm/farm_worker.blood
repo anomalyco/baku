@@ -49,7 +49,7 @@ priv enum wk_Post { Complete { task_id: u64, lease_token: u64, outputs: Vec<Wire
 priv struct wk_Slot { priv assignment: Option<wk_Assign>, priv posts: std.VecDeque<wk_Post>, priv flush_req: bool,
     priv close_spool_req: bool, priv close_pool_req: bool, priv outbox_frames: u64, priv fatal: Option<str>, priv stale: u64 = 0u64,
     priv acked: Vec<(u64, u64, Id16, u64)>, priv sent_outbox: Vec<(u64, u64)>, priv outbox_ready: bool = false,
-    priv home_boot_gen: u64 = 0u64, priv old_ob_count: u64 = 0u64, priv old_ob_checked_gen: u64 = 0u64, priv conn_seq: u64 = 0u64 }
+    priv home_boot_gen: u64 = 0u64, priv old_ob_count: u64 = 0u64, priv old_ob_checked_gen: u64 = 0u64, priv conn_seq: u64 = 0u64, priv home_cas_max: Option<u64> = .None }
 priv struct wk_ExecArg { priv cfg: WorkerCfg, priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>, priv net: NetHandle,
     priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
     priv slot: std.sync.Shared<std.sync.Mutex<wk_Slot>>, priv env_map: std.sys.EnvMap }
@@ -179,9 +179,7 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                 let acked = std.sync.Shared.with_mutex(slot, { mut s => std.mem.replace<Vec<(u64, u64, Id16, u64)>>(mut s.acked, Vec.new<(u64, u64, Id16, u64)>()) })
                 for ai in 0..acked.len() {
                     let ap = acked[ai]
-                    let removed = match Outbox.remove_by_ack_run(mut outbox, ap.0, ap.1, ap.2, ap.3) { .Ok(n) => n, .Err(_) => 0u64 }
-                    if removed > 0u64 { let cnt = outbox.count(); let _ = std.sync.Shared.with_mutex(slot, { mut s => {
-                        s.outbox_frames = cnt; s.sent_outbox.retain { q => !(q.0 == ap.0 && q.1 == ap.1) }; true } }) }
+                    wk_outbox_remove_or_requeue(mut outbox, slot, ap.0, ap.1, ap.2, ap.3)
                 }
                 wk_sync_outbox_gen(outbox, slot)
                 let do_flush = std.sync.Shared.with_mutex(slot, { mut s => { let v = s.flush_req; s.flush_req = false; v } })
@@ -298,19 +296,17 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                                     let entry = OutboxEntry { job_id: job_id, task_id: task_id, lease_token: lease_token,
                                         run_id: payload.run_id, ordinal: payload.ordinal, frame: frame, sha256: ok.sha256,
                                         len: ok.bytes.len(), meta_bytes: 0u64, created_ms: 0u64 }
-                                    let meta_raw = complete_meta_encode(meta.clone())
-                                    let ob_res = Outbox.push_with_meta(mut outbox, entry, ok.bytes.view_of(), meta_raw.view_of())
+                                    let over_home = std.sync.Shared.with_mutex(slot, { s => match s.home_cas_max { .Some(mb) => ok.bytes.len() > mb, .None => false } })
                                     let pushed: Option<[u8; 32]> = .None
-                                    match ob_res {
-                                        .Err(oe) => failure = .Some(wk_fail(.Fatal, "worker_outbox_failed", oe.message.clone())),
-                                        .Ok(_) => {
-                                            wk_slot_outbox(slot, outbox.count()); let push_seq = std.sync.Shared.with_mutex(slot, { s => s.conn_seq })
-                                            match swarm_push_bytes(net, home_id, ok.bytes.view_of(), cancel) {
-                                                .Ok(d) => { comp_has_push = true; comp_push_seq = push_seq; pushed = .Some(d) },
-                                                .Err(_e) => if wk_flag(cancel) { let _ = Outbox.remove_by_ack_run(mut outbox, task_id, lease_token, payload.run_id, payload.home_gen); wk_slot_outbox(slot, outbox.count()) },
-                                            }
-                                        },
-                                    }
+                                    if over_home { failure = .Some(wk_fail(.Fatal, "worker_output_too_large", "rendered frame exceeds Home CAS budget")) }
+                                    else { let meta_raw = complete_meta_encode(meta.clone())
+                                        match Outbox.push_with_meta(mut outbox, entry, ok.bytes.view_of(), meta_raw.view_of()) {
+                                            .Err(oe) => failure = .Some(wk_fail(.Fatal, "worker_outbox_failed", oe.message.clone())),
+                                            .Ok(_) => { wk_slot_outbox(slot, outbox.count()); let push_seq = std.sync.Shared.with_mutex(slot, { s => s.conn_seq })
+                                                match swarm_push_bytes(net, home_id, ok.bytes.view_of(), cancel) {
+                                                    .Ok(d) => { comp_has_push = true; comp_push_seq = push_seq; pushed = .Some(d) },
+                                                    .Err(_e) => if wk_flag(cancel) { wk_outbox_remove_or_requeue(mut outbox, slot, task_id, lease_token, payload.run_id, payload.home_gen) },
+                                                } }, } }
                                     match pushed {
                                         .Some(d) => {
                                             let outputs = Vec.new<WireBlob>()
@@ -362,8 +358,7 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                 }
                 let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner("task-${task_id}") })
                 if wk_flag(cancel) {
-                    if Outbox.remove_by_ack_run(mut outbox, task_id, lease_token, payload.run_id, payload.home_gen) is .Ok(rn) && rn > 0u64 { wk_slot_outbox(slot, outbox.count()) }
-                    let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.sent_outbox.retain { q => !(q.0 == task_id && q.1 == lease_token) }; true } })
+                    wk_outbox_remove_or_requeue(mut outbox, slot, task_id, lease_token, payload.run_id, payload.home_gen)
                     wk_push_post(slot, wk_Post.Finished { task_id: task_id, lease_token: lease_token }) }
                 else {
                     match failure {
@@ -480,7 +475,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                                                     else if cm.remote_result.len() == 0u64 && co.len() > 0u64 { kept.push_back(wk_Post.Finished { task_id: ct, lease_token: cl }) }
                                                     else { kept.push_back(wk_Post.Complete { task_id: ct, lease_token: cl, outputs: co, meta: cm, from_outbox: false }) } },
                                                 other => kept.push_back(other) } }
-                                            s.posts = kept; s.home_boot_gen = hm.home_gen; s.conn_seq = sat_add_u64(s.conn_seq, 1u64); s.sent_outbox.clear(); s.flush_req = true; true } }) },
+                                            s.posts = kept; s.home_boot_gen = hm.home_gen; s.home_cas_max = hm.cas_max_bytes; s.conn_seq = sat_add_u64(s.conn_seq, 1u64); s.sent_outbox.clear(); s.flush_req = true; true } }) },
                                     .Err(_) => { exit_kind = Option.Some(WorkerExit.AuthRejected {
                                         code: "protocol".clone(), reason: "invalid hello ack metadata".clone() }) }, }
                             } else if !accepted {

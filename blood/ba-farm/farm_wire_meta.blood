@@ -9,7 +9,7 @@ pub struct HelloMeta {
 }
 pub struct HelloAckMeta {
     pub routes: Vec<Route>, pub bsg1: Bsg1Profile, pub lease_window_ms: u64, pub heartbeat_ms: u64,
-    pub expires_at_s: u64, pub grant_ids: Vec<Id16>, pub home_gen: u64 = 0u64,
+    pub expires_at_s: u64, pub grant_ids: Vec<Id16>, pub home_gen: u64 = 0u64, pub cas_max_bytes: Option<u64> = .None,
 }
 pub struct PeerRouteHint { pub peer_id: [u8; 32], pub epoch: u64, pub cluster_id: str, pub routes: Vec<Route> }
 pub struct TaskPayload {
@@ -114,7 +114,7 @@ pub fn hello_ack_meta_encode(m: HelloAckMeta) -> Vec<u8> {
     routes_encode(mut w, m.routes.view_of()); wm_bsg1_put(mut w, m.bsg1)
     w.u64_le(m.lease_window_ms); w.u64_le(m.heartbeat_ms); w.u64_le(m.expires_at_s); w.var_u64(m.grant_ids.len())
     for i in 0..m.grant_ids.len() { w.bytes16(m.grant_ids[i].raw) }
-    w.u64_le(m.home_gen); w.finish()
+    w.u64_le(m.home_gen); match m.cas_max_bytes { .Some(mb) => { w.bool(true); w.u64_le(mb) }, .None => w.bool(false) }; w.finish()
 }
 pub fn hello_ack_meta_decode(bytes: [u8]) -> Result<HelloAckMeta, str> {
     let c = BinCur.new(bytes)
@@ -124,8 +124,9 @@ pub fn hello_ack_meta_decode(bytes: [u8]) -> Result<HelloAckMeta, str> {
     let grant_ids = Vec.with_capacity<Id16>(gn)
     for _ in 0..gn { grant_ids.push(Id16 { raw: c.bytes16()? }) }
     let home_gen = c.u64_le()?
+    let cas_max_bytes: Option<u64> = if c.bool()? { .Some(c.u64_le()?) } else { .None }
     c.finish()?
-    .Ok(HelloAckMeta { routes, bsg1, lease_window_ms, heartbeat_ms, expires_at_s, grant_ids, home_gen })
+    .Ok(HelloAckMeta { routes, bsg1, lease_window_ms, heartbeat_ms, expires_at_s, grant_ids, home_gen, cas_max_bytes })
 }
 
 priv fn wm_hint_put(mut w: BinWriter, h: PeerRouteHint) { w.bytes32(h.peer_id); w.u64_le(h.epoch); w.var_str(h.cluster_id); routes_encode(mut w, h.routes.view_of()) }

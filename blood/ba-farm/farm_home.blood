@@ -385,7 +385,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
             let cs = std.sync.Shared.with_mutex(cas, { c => c.stats() }); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
                 let budget = st.cache_budget_bytes; let stale = st.stale_rejections
                 broker_set_local_cache(mut st, cs.used_bytes, budget, cs.chunk_count, cs.evicted_chunks, stale); true })
-            let now_s = now_unix_s(); let tick = std.sync.Shared.with_mutex(broker, { mut st => { let t = broker_tick(mut st, now, now_s); hm_upload_pin_prune_all(mut st, cas); t } })
+            let tick = std.sync.Shared.with_mutex(broker, { mut st => { let t = broker_tick(mut st, now, now_unix_s()); hm_upload_pin_prune_all(mut st, cas); t } })
             hm_after_events(net, broker, cas, auth, tick.events.clone(), now)
             for i in 0..tick.swarm_revoke.len() { hm_revoke_swarm_job(net, broker, auth, tick.swarm_revoke[i]) }
             for i in 0..tick.jobs_done.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_done[i]) }
@@ -517,7 +517,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                     let grants = std.sync.Shared.with_mutex(trust, { t => trust_peer_grants(t, Hash32 { raw: peer }) }); let la = net.local_addr()
                                     let ackm = HelloAckMeta { routes: la.routes.clone(), bsg1: cfg.bsg1.clone(),
                                         lease_window_ms: cfg.lease_window_ms, heartbeat_ms: cfg.heartbeat_ms,
-                                        expires_at_s: aout.expires_at_s, grant_ids: grants, home_gen: bgen }
+                                        expires_at_s: aout.expires_at_s, grant_ids: grants, home_gen: bgen, cas_max_bytes: std.sync.Shared.with_mutex(cas, { c => c.max_bytes() }) }
                                     let _ = hm_send(net, peer, ControlMsg.HelloAck { accepted: true, home_id: cfg.home_id, epoch: cfg.epoch,
                                         code: "".clone(), reason: "".clone(), meta: hello_ack_meta_encode(ackm) })
                                     if aout.is_cloud { broker_refresh_cloud_summary(broker, cfg.env.clone()) }
@@ -530,9 +530,8 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                         let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_peer_rx_touch(mut st, peer, now_ms) }); sessions[sidx].last_rx_ms = now_ms
                         match msg {
                             .ClaimTask { req_id } => {
-                                let now_cs = now_unix_s(); let (outcome, payload, cexp) = std.sync.Shared.with_mutex(broker, { mut st =>
-                                    if now_cs > st.last_unix_s { st.last_unix_s = now_cs }
-                                    if hm_cloud_peer_expired(st, peer, now_cs) { (ClaimOutcome.Drain, Option<TaskPayload>.None, true) }
+                                let (outcome, payload, cexp) = std.sync.Shared.with_mutex(broker, { mut st =>
+                                    if hm_cloud_peer_expired_now(mut st, peer) { (ClaimOutcome.Drain, Option<TaskPayload>.None, true) }
                                     else { let cp = broker_claim_for_peer(mut st, peer, now_ms); (cp.0, cp.1, false) } })
                                 if cexp { last_maint = 0u64 }; match outcome {
                                     .Assigned { job_id, task_id, kind, lease_token, attempt, inputs, peer_hints, is_hedge } => {
@@ -548,7 +547,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                                 if src != 0u8 {
                                                     if evs2.len() > 0u64 { hm_after_events(net, broker, cas, auth, evs2, now_ms) }
                                                     let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 })
-                                                    if src == 1u8 { let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid) }
+                                                    if src == 2u8 { last_maint = 0u64 } else if src == 1u8 { let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid) }
                                                 }; dirty = true
                                             }, .None => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 }) }, } },
                                     .Wait { reason } => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_wait_tag(reason) }) },

@@ -447,9 +447,13 @@ pub fn Outbox.list(o: Outbox) -> Vec<OutboxEntry> {
 }
 pub fn Outbox.count(o: Outbox) -> u64 { o.entries.len() }
 pub fn Outbox.data_path(o: Outbox, entry: OutboxEntry) -> str { farm_path_join(o.dir, "${jn_outbox_stem(entry)}.bin") }
-pub fn Outbox.meta_bytes(o: Outbox, entry: OutboxEntry) -> Option<Vec<u8>> needs { std.sys.Fs } {
+pub fn Outbox.try_meta_bytes(o: Outbox, entry: OutboxEntry) -> Result<Option<Vec<u8>>, FarmError> needs { std.sys.Fs } {
     let path = farm_path_join(o.dir, "${jn_outbox_stem(entry)}.cmeta")
-    try { Option<Vec<u8>>.Some(std.sys.Fs.read(path)?) } catch { _ => Option<Vec<u8>>.None }
+    let raw = std.sys.Fs.read(path.clone()) catch { e => if e.kind == .NotFound { return .Ok(.None) } else { return .Err(jn_io_err("read ${path}", move e)) } }
+    .Ok(.Some(raw))
+}
+pub fn Outbox.meta_bytes(o: Outbox, entry: OutboxEntry) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match Outbox.try_meta_bytes(o, entry) { .Ok(v) => v, .Err(_) => .None }
 }
 pub fn Outbox.remove_by_ack(mut o: Outbox, task_id: u64, lease_token: u64) -> Result<u64, FarmError> needs { std.sys.Fs } {
     let keep = Vec.new<OutboxEntry>(); let removed = 0u64
@@ -466,7 +470,7 @@ pub fn Outbox.remove_by_ack_run(mut o: Outbox, task_id: u64, lease_token: u64, r
         let e = o.entries[i].clone()
         let hit = e.task_id == task_id && e.lease_token == lease_token && id16_eq(e.run_id, run_id)
         if hit {
-            let eg = match Outbox.meta_bytes(o, e.clone()) {
+            let eg = match Outbox.try_meta_bytes(o, e.clone())? {
                 .Some(raw) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m.home_gen, .Err(_) => 0u64 },
                 .None => 0u64,
             }

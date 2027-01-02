@@ -2129,5 +2129,12 @@ test "ack_run_rpc_cancel_grant_and_permit_guards" {
         assert !hm_cloud_peer_expired(st, p_yld, 499u64)
         assert hm_cloud_peer_expired(st, p_yld, 500u64)
         assert hm_cloud_peer_expired(st, p_seed, 252u64)
+        // 11. HelloAckMeta preserves cas_max_bytes (.Some and .None).
+        let ham1 = HelloAckMeta { routes: Vec.new<Route>(), bsg1: bsg1.clone(), lease_window_ms: 15000u64, heartbeat_ms: 3000u64, expires_at_s: 0u64, grant_ids: Vec.new<Id16>(), home_gen: 7u64, cas_max_bytes: .Some(1073741824u64) }
+        let .Ok(ham1d) = hello_ack_meta_decode(hello_ack_meta_encode(ham1).view_of()) else { assert false; return }
+        assert ham1d.cas_max_bytes == .Some(1073741824u64)
+        let ham2 = HelloAckMeta { routes: Vec.new<Route>(), bsg1: bsg1, lease_window_ms: 15000u64, heartbeat_ms: 3000u64, expires_at_s: 0u64, grant_ids: Vec.new<Id16>(), home_gen: 7u64, cas_max_bytes: .None }
+        let .Ok(ham2d) = hello_ack_meta_decode(hello_ack_meta_encode(ham2).view_of()) else { assert false; return }
+        assert ham2d.cas_max_bytes is .None
     }
 }

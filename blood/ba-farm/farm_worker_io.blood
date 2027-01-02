@@ -136,14 +136,19 @@ priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
     let entries = Outbox.list(outbox)
     for i in 0..entries.len() {
         if wk_flag(stop) { break }
-        let (cur_gen, cur_seq) = std.sync.Shared.with_mutex(slot, { s => (s.home_boot_gen, s.conn_seq) })
+        let (cur_gen, cur_seq, cur_max) = std.sync.Shared.with_mutex(slot, { s => (s.home_boot_gen, s.conn_seq, s.home_cas_max) })
         if cur_seq == 0u64 { break }
         let e = entries[i].clone()
         if wk_outbox_sent(slot, e.task_id, e.lease_token) { continue }
-        let meta = wk_outbox_entry_meta(outbox, e.clone())
-        if cur_gen != 0u64 && meta.home_gen != cur_gen {
-            // Prior Home boot generation: Home rejects on home_gen without reading CAS, so skip
-            // uploading pixels (prevents a smaller post-restart CAS budget from stalling drain).
+        let meta = match Outbox.try_meta_bytes(outbox, e.clone()) {
+            .Ok(.Some(raw)) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m, .Err(_) => wk_outbox_meta(e.clone()) },
+            .Ok(.None) => wk_outbox_meta(e.clone()),
+            .Err(_) => continue,
+        }
+        let over_home = match cur_max { .Some(mb) => e.len > mb, .None => false }
+        if (cur_gen != 0u64 && meta.home_gen != cur_gen) || over_home {
+            // Prior Home boot generation or frame larger than Home CAS budget: skip uploading pixels
+            // so Home replies with CompleteAck (stale or failed) and the outbox entry drains.
             let ok_c = std.sync.Shared.with_mutex(slot, { mut s => {
                 if s.home_boot_gen != cur_gen || s.conn_seq != cur_seq { s.flush_req = true; return false }
                 let dup = false; for q in s.sent_outbox.view_of() { if q.0 == e.task_id && q.1 == e.lease_token { dup = true } }
@@ -177,6 +182,27 @@ priv fn hm_cloud_peer_expired(st: BrokerState, peer: [u8; 32], now_s: u64) -> bo
     let .Some(pi) = bk_peer_index(st, peer) else { return false }
     if !st.peers[pi].role_cloud { return false }
     match st.peers[pi].invite_id { .Some(iid) => !bka_grant_bound_live(st, iid, now_s), .None => true }
+}
+priv fn hm_cloud_peer_expired_now(mut st: BrokerState, peer: [u8; 32]) -> bool needs { std.sys.Clock } {
+    let now_s = now_unix_s()
+    if now_s > st.last_unix_s { st.last_unix_s = now_s }
+    hm_cloud_peer_expired(st, peer, st.last_unix_s)
+}
+priv fn wk_outbox_remove_or_requeue(mut outbox: Outbox, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>,
+    task_id: u64, lease_token: u64, run_id: Id16, home_gen: u64) needs { std.sys.Fs } {
+    match Outbox.remove_by_ack_run(mut outbox, task_id, lease_token, run_id, home_gen) {
+        .Ok(n) => if n > 0u64 {
+            let cnt = outbox.count()
+            let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                s.outbox_frames = cnt; s.sent_outbox.retain { q => !(q.0 == task_id && q.1 == lease_token) }; true } })
+        },
+        .Err(_) => {
+            let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                let dup = false
+                for a in s.acked.view_of() { if a.0 == task_id && a.1 == lease_token && id16_eq(a.2, run_id) && a.3 == home_gen { dup = true } }
+                if !dup { s.acked.push((task_id, lease_token, run_id, home_gen)) }; true } })
+        },
+    }
 }
 priv fn wk_bump_conn(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>) {
     let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.conn_seq = sat_add_u64(s.conn_seq, 1u64); true } })
