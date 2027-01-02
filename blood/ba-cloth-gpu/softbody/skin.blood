@@ -70,8 +70,70 @@ priv struct Scratch {
     priv best: Vec<[f32; 3]>
     priv groups: Vec<(f64, f64)>
     priv caps: Vec<PreparedCapsule>
-    priv cap_offsets: Vec<u32>
+    priv cap_offsets: Vec<u64>
     priv cap_indices: Vec<u32>
+    priv wild_caps: Vec<u32>
+    priv free_of: Vec<u32>
+    priv face_n0: Vec<[f64; 3]>
+    priv face_inv: Vec<f64>
+    priv opp_nodes: Vec<OppNode>
+    priv bvh_order: Vec<u32>
+    priv bvh_stack: Vec<u64>
+    priv bvh_ready: bool
+    priv had_limited: bool
+    priv step_len: Vec<f64>
+    priv opp_sum: Vec<[f64; 3]>
+    priv opp_cnt: Vec<u64>
+    priv seed_dir: Vec<[f64; 3]>
+    priv reg_bad: Vec<bool>
+    priv adj_ready: bool
+    priv bent_ready: bool
+    priv v_off: Vec<u64>
+    priv v_faces: Vec<u64>
+    priv adj_cursor: Vec<u64>
+    priv bent: Vec<BentPair>
+    priv tdir: Vec<[f64; 3]>
+    priv sdir: Vec<[f64; 3]>
+    priv cap_q: Vec<u32>
+    priv cap_seen: Vec<bool>
+    priv cap_ref: Vec<[f64; 3]>
+    priv step: Vec<[f64; 3]>
+    priv v_limit: Vec<f64>
+    priv dir: Vec<[f64; 3]>
+    priv next_dir: Vec<[f64; 3]>
+    priv smooth_w: Vec<f64>
+    priv admit: Vec<f64>
+    priv raw_res: Vec<f64>
+    priv p_r: Vec<f64>
+    priv p_use: Vec<f64>
+    priv denom: Vec<f64>
+    priv denom2: Vec<f64>
+    priv last_step: Vec<[f32; 3]>
+    priv strain_in_list: Vec<bool>
+    priv strain_in_dirty: Vec<bool>
+    priv strain_seed_mark: Vec<bool>
+    priv strain_u_mark: Vec<bool>
+    priv strain_list: Vec<u64>
+    priv strain_dirty: Vec<u64>
+    priv strain_next: Vec<u64>
+    priv strain_seed: Vec<u64>
+    priv strain_seed_k: Vec<f64>
+    priv strain_viol: Vec<u64>
+    priv strain_changed: bool
+    priv halo_mark: Vec<bool>
+    priv halo: Vec<u32>
+    priv halo_q: Vec<u32>
+    priv halo_next: Vec<u32>
+    priv halo_new: Vec<[f32; 3]>
+    priv full_snap: Vec<[f32; 3]>
+    priv comp_mark: Vec<bool>
+    priv comp_verts: Vec<u32>
+    priv comp_faces: Vec<u64>
+    priv comp_q: Vec<u32>
+    priv comp_seen: Vec<u32>
+    priv comp_snap: Vec<[f64; 3]>
+    priv nb_gen: Vec<u64>
+    priv nb_epoch: u64
 }
 
 priv fn sbs_scratch_new() -> Scratch {
@@ -86,8 +148,70 @@ priv fn sbs_scratch_new() -> Scratch {
         best: Vec.new<[f32; 3]>()
         groups: Vec.new<(f64, f64)>()
         caps: Vec.new<PreparedCapsule>()
-        cap_offsets: Vec.new<u32>()
+        cap_offsets: Vec.new<u64>()
         cap_indices: Vec.new<u32>()
+        wild_caps: Vec.new<u32>()
+        free_of: Vec.new<u32>()
+        face_n0: Vec.new<[f64; 3]>()
+        face_inv: Vec.new<f64>()
+        opp_nodes: Vec.new<OppNode>()
+        bvh_order: Vec.new<u32>()
+        bvh_stack: Vec.new<u64>()
+        bvh_ready: false
+        had_limited: false
+        step_len: Vec.new<f64>()
+        opp_sum: Vec.new<[f64; 3]>()
+        opp_cnt: Vec.new<u64>()
+        seed_dir: Vec.new<[f64; 3]>()
+        reg_bad: Vec.new<bool>()
+        adj_ready: false
+        bent_ready: false
+        v_off: Vec.new<u64>()
+        v_faces: Vec.new<u64>()
+        adj_cursor: Vec.new<u64>()
+        bent: Vec.new<BentPair>()
+        tdir: Vec.new<[f64; 3]>()
+        sdir: Vec.new<[f64; 3]>()
+        cap_q: Vec.new<u32>()
+        cap_seen: Vec.new<bool>()
+        cap_ref: Vec.new<[f64; 3]>()
+        step: Vec.new<[f64; 3]>()
+        v_limit: Vec.new<f64>()
+        dir: Vec.new<[f64; 3]>()
+        next_dir: Vec.new<[f64; 3]>()
+        smooth_w: Vec.new<f64>()
+        admit: Vec.new<f64>()
+        raw_res: Vec.new<f64>()
+        p_r: Vec.new<f64>()
+        p_use: Vec.new<f64>()
+        denom: Vec.new<f64>()
+        denom2: Vec.new<f64>()
+        last_step: Vec.new<[f32; 3]>()
+        strain_in_list: Vec.new<bool>()
+        strain_in_dirty: Vec.new<bool>()
+        strain_seed_mark: Vec.new<bool>()
+        strain_u_mark: Vec.new<bool>()
+        strain_list: Vec.new<u64>()
+        strain_dirty: Vec.new<u64>()
+        strain_next: Vec.new<u64>()
+        strain_seed: Vec.new<u64>()
+        strain_seed_k: Vec.new<f64>()
+        strain_viol: Vec.new<u64>()
+        strain_changed: false
+        halo_mark: Vec.new<bool>()
+        halo: Vec.new<u32>()
+        halo_q: Vec.new<u32>()
+        halo_next: Vec.new<u32>()
+        halo_new: Vec.new<[f32; 3]>()
+        full_snap: Vec.new<[f32; 3]>()
+        comp_mark: Vec.new<bool>()
+        comp_verts: Vec.new<u32>()
+        comp_faces: Vec.new<u64>()
+        comp_q: Vec.new<u32>()
+        comp_seen: Vec.new<u32>()
+        comp_snap: Vec.new<[f64; 3]>()
+        nb_gen: Vec.new<u64>()
+        nb_epoch: 0u64
     }
 }
 
@@ -104,7 +228,7 @@ priv fn sbs_any_lt(a: [f32; 3], b: [f32; 3]) -> bool {
 }
 
 priv fn sbs_any_gt(a: [f32; 3], b: [f32; 3]) -> bool {
-    a[0u64] > b[0u64] || a[1u64] > b[0u64] || a[2u64] > b[2u64]
+    a[0u64] > b[0u64] || a[1u64] > b[1u64] || a[2u64] > b[2u64]
 }
 
 priv fn sbs_v3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -151,49 +275,43 @@ priv fn sbs_contact(
     plane_n: [f32; 3],
     plane_w: f32,
     plane_len2: f32,
-    cap_ids: [u32],
+    reg_ids: [u32],
+    wild_ids: [u32],
     caps: [PreparedCapsule],
 ) -> [f32; 3] fails { ba_cloth_gpu.Error } {
     if !ba_cloth_gpu.v3_is_finite(p) {
         fail ba_cloth_gpu.err("nonfinite embedded skin")
     }
     if plane_len2 > 0.0f32 && std.f32.is_finite(plane_len2) {
-        let pen = plane_w - ba_cloth_gpu.v3_dot(plane_n, p)
-        if pen > 0.0f32 {
-            let corr = pen / plane_len2
-            let q = ba_cloth_gpu.v3_add(p, ba_cloth_gpu.v3_scale(plane_n, corr))
-            if std.f32.is_finite(corr) && ba_cloth_gpu.v3_is_finite(q) {
-                p = q
-            } else {
-                // Scale-invariant fallback on a very small or very large plane
-                // normal so contact still resolves without non-finite points.
-                let nx = plane_n[0u64].to_f64()
-                let ny = plane_n[1u64].to_f64()
-                let nz = plane_n[2u64].to_f64()
-                let px = p[0u64].to_f64()
-                let py = p[1u64].to_f64()
-                let pz = p[2u64].to_f64()
-                let len2 = nx * nx + ny * ny + nz * nz
-                let gap = plane_w.to_f64() - (nx * px + ny * py + nz * pz)
-                if !(len2 > 0.0f64 && std.f64.is_finite(len2) && gap > 0.0f64 && std.f64.is_finite(gap)) {
-                    fail ba_cloth_gpu.err("nonfinite skin contact")
-                }
-                let scale = gap / len2
-                let q2 = [
-                    (px + nx * scale).to_f32(),
-                    (py + ny * scale).to_f32(),
-                    (pz + nz * scale).to_f32(),
-                ]
-                if !ba_cloth_gpu.v3_is_finite(q2) {
-                    fail ba_cloth_gpu.err("nonfinite skin contact")
-                }
-                p = q2
+        let pn64 = sbs_d3p(plane_n)
+        let pl2 = ba_cloth_gpu.d3_len2(pn64)
+        let pw = plane_w.to_f64()
+        let pd = sbs_d3p(p)
+        let pen = pw - ba_cloth_gpu.d3_dot(pn64, pd)
+        if pl2 > 0.0f64 && std.f64.is_finite(pl2) && pen > 0.0f64 {
+            let scale = pen / pl2
+            let q64 = ba_cloth_gpu.d3_add(pd, ba_cloth_gpu.d3_scale(pn64, scale))
+            let q = [q64[0u64].to_f32(), q64[1u64].to_f32(), q64[2u64].to_f32()]
+            if !ba_cloth_gpu.v3_is_finite(q) {
+                fail ba_cloth_gpu.err("nonfinite skin contact")
             }
+            p = q
         }
     }
-    let k = 0u64
-    while k < cap_ids.len() {
-        let ci = cap_ids[k].to_u64()
+    let ri = 0u64
+    let wi = 0u64
+    while ri < reg_ids.len() || wi < wild_ids.len() {
+        let ci = if wi < wild_ids.len()
+            && (ri >= reg_ids.len() || wild_ids[wi] < reg_ids[ri])
+        {
+            let v = wild_ids[wi].to_u64()
+            wi = wi + 1u64
+            v
+        } else {
+            let v = reg_ids[ri].to_u64()
+            ri = ri + 1u64
+            v
+        }
         let cap_min = [
             caps[ci].min[0u64],
             caps[ci].min[1u64],
@@ -264,7 +382,6 @@ priv fn sbs_contact(
                 p = q
             }
         }
-        k = k + 1u64
     }
     sbs_copy3(p)
 }
@@ -407,59 +524,54 @@ priv fn sbs_run(
     }
 
     let num_groups = max_region + 1u64
-    // Build per-region capsule index lists (CSR), preserving the caller's exact
-    // capsule order for every region (including wildcard region == 0 capsules).
+    // Build a compact per-region capsule CSR plus a separate wildcard list.
+    // Wildcard capsules are never replicated across regions, so the total
+    // index storage is at most capsules.len() regardless of region count.
     s.cap_offsets.clear()
+    s.cap_offsets.reserve(num_groups + 1u64)
     let co0 = 0u64
     while co0 < num_groups + 1u64 {
-        s.cap_offsets.push(0u32)
+        s.cap_offsets.push(0u64)
         co0 = co0 + 1u64
     }
     s.cap_indices.clear()
-    if capsules.len() > 0u64 {
-        let wild = 0u32
+    s.wild_caps.clear()
+    if s.free.len() > 0u64 && capsules.len() > 0u64 {
+        s.wild_caps.reserve(capsules.len())
+        s.cap_indices.reserve(capsules.len())
         let wci = 0u64
         while wci < capsules.len() {
             let creg = capsules[wci].r#region
             if creg == 0u32 {
-                wild = wild + 1u32
+                s.wild_caps.push(wci.to_u32())
             } else if creg.to_u64() < num_groups {
                 let at = creg.to_u64() + 1u64
-                s.cap_offsets[at] = s.cap_offsets[at] + 1u32
+                s.cap_offsets[at] = s.cap_offsets[at] + 1u64
             }
             wci = wci + 1u64
         }
         let cr = 1u64
         while cr < num_groups {
             let at = cr + 1u64
-            s.cap_offsets[at] = s.cap_offsets[at] + s.cap_offsets[cr] + wild
+            s.cap_offsets[at] = s.cap_offsets[at] + s.cap_offsets[cr]
             cr = cr + 1u64
         }
-        let total = s.cap_offsets[num_groups].to_u64()
+        let total = s.cap_offsets[num_groups]
         let ti = 0u64
         while ti < total {
             s.cap_indices.push(0u32)
             ti = ti + 1u64
         }
-        // Advance cap_offsets[r] as the write cursor, then shift back below.
         let ci1 = 0u64
         while ci1 < capsules.len() {
             let ci = ci1.to_u32()
             let creg = capsules[ci1].r#region
-            if creg == 0u32 {
-                let rr2 = 1u64
-                while rr2 < num_groups {
-                    let at = s.cap_offsets[rr2].to_u64()
-                    s.cap_indices[at] = ci
-                    s.cap_offsets[rr2] = s.cap_offsets[rr2] + 1u32
-                    rr2 = rr2 + 1u64
-                }
-            } else {
+            if creg != 0u32 {
                 let rr2 = creg.to_u64()
                 if rr2 < num_groups {
-                    let at = s.cap_offsets[rr2].to_u64()
+                    let at = s.cap_offsets[rr2]
                     s.cap_indices[at] = ci
-                    s.cap_offsets[rr2] = s.cap_offsets[rr2] + 1u32
+                    s.cap_offsets[rr2] = at + 1u64
                 }
             }
             ci1 = ci1 + 1u64
@@ -469,11 +581,13 @@ priv fn sbs_run(
             rr = rr - 1u64
             s.cap_offsets[rr] = s.cap_offsets[rr - 1u64]
         }
-        s.cap_offsets[0u64] = 0u32
+        s.cap_offsets[0u64] = 0u64
     }
 
     s.active.clear()
     s.active.reserve(faces.len())
+    s.face_n0.clear()
+    s.face_inv.clear()
     let fli = 0u64
     while fli < faces.len() {
         let face = [faces[fli][0u64], faces[fli][1u64], faces[fli][2u64]]
@@ -509,6 +623,33 @@ priv fn sbs_run(
             } else {
                 std.u32.MAX
             }
+            let rx = ba_cloth_gpu.d3_sub(
+                [s.rest[ju][0u64].to_f64(), s.rest[ju][1u64].to_f64(), s.rest[ju][2u64].to_f64()],
+                [s.rest[iu][0u64].to_f64(), s.rest[iu][1u64].to_f64(), s.rest[iu][2u64].to_f64()],
+            )
+            let ry = ba_cloth_gpu.d3_sub(
+                [s.rest[ku][0u64].to_f64(), s.rest[ku][1u64].to_f64(), s.rest[ku][2u64].to_f64()],
+                [s.rest[iu][0u64].to_f64(), s.rest[iu][1u64].to_f64(), s.rest[iu][2u64].to_f64()],
+            )
+            let rz = ba_cloth_gpu.d3_sub(ry, rx)
+            let n0 = ba_cloth_gpu.d3_cross(rx, ry)
+            let nn = ba_cloth_gpu.d3_len2(n0)
+            let ex = ba_cloth_gpu.d3_len2(rx)
+            let ey = ba_cloth_gpu.d3_len2(ry)
+            let ez = ba_cloth_gpu.d3_len2(rz)
+            let e_max = std.f64.max(
+                ex * ey,
+                std.f64.max(ex * ez, ey * ez),
+            )
+            let inv_nn = if nn > 0.0f64
+                && std.f64.is_finite(nn)
+                && std.f64.is_finite(e_max)
+                && nn > sbs_DEGEN_SIN2 * e_max
+            {
+                1.0f64 / nn
+            } else {
+                0.0f64
+            }
             s.active.push(ActiveFace {
                 x: x,
                 y: y,
@@ -518,23 +659,137 @@ priv fn sbs_run(
                 k: face[2u64],
                 r#region: r#region,
             })
+            s.face_n0.push(n0)
+            s.face_inv.push(inv_nn)
         }
         fli = fli + 1u64
+    }
+
+    s.adj_ready = false
+    s.bent_ready = false
+    s.v_off.clear()
+    s.v_faces.clear()
+    s.adj_cursor.clear()
+    s.bent.clear()
+    s.free_of.clear()
+    let fof = 0u64
+    while fof < count {
+        s.free_of.push(std.u32.MAX)
+        fof = fof + 1u64
+    }
+    fof = 0u64
+    while fof < s.free.len() {
+        let fidx = s.free[fof].idx.to_u64()
+        s.free_of[fidx] = fof.to_u32()
+        fof = fof + 1u64
+    }
+    let nfree = s.free.len()
+    let na = s.active.len()
+    s.tdir.clear()
+    s.step.clear()
+    s.v_limit.clear()
+    s.dir.clear()
+    s.next_dir.clear()
+    s.smooth_w.clear()
+    s.admit.clear()
+    s.last_step.clear()
+    s.halo_mark.clear()
+    s.comp_mark.clear()
+    s.nb_gen.clear()
+    s.nb_epoch = 0u64
+    s.had_limited = false
+    s.bvh_ready = false
+    s.opp_nodes.clear()
+    s.bvh_order.clear()
+    s.bvh_stack.clear()
+    s.strain_in_list.clear()
+    s.strain_in_dirty.clear()
+    s.strain_seed_mark.clear()
+    s.strain_u_mark.clear()
+    s.strain_in_list.reserve(na)
+    s.strain_in_dirty.reserve(na)
+    s.strain_seed_mark.reserve(na)
+    s.strain_u_mark.reserve(na)
+    let ai = 0u64
+    while ai < na {
+        s.strain_in_list.push(false)
+        s.strain_in_dirty.push(false)
+        s.strain_seed_mark.push(false)
+        s.strain_u_mark.push(false)
+        ai = ai + 1u64
+    }
+    s.halo_mark.reserve(count)
+    s.comp_mark.reserve(count)
+    s.nb_gen.reserve(count)
+    let vi = 0u64
+    while vi < count {
+        s.halo_mark.push(false)
+        s.comp_mark.push(false)
+        s.nb_gen.push(0u64)
+        vi = vi + 1u64
+    }
+    s.step_len.clear()
+    s.opp_sum.clear()
+    s.opp_cnt.clear()
+    s.seed_dir.clear()
+    s.sdir.clear()
+    s.cap_q.clear()
+    s.cap_seen.clear()
+    s.cap_ref.clear()
+    s.step_len.reserve(nfree)
+    s.opp_sum.reserve(nfree)
+    s.opp_cnt.reserve(nfree)
+    s.seed_dir.reserve(nfree)
+    s.sdir.reserve(nfree)
+    s.cap_q.reserve(s.caps.len())
+    s.cap_seen.reserve(s.caps.len())
+    s.cap_ref.reserve(s.caps.len())
+    let csi = 0u64
+    while csi < s.caps.len() {
+        s.cap_seen.push(false)
+        csi = csi + 1u64
+    }
+    vi = 0u64
+    while vi < nfree {
+        s.tdir.push([0.0f64, 0.0f64, 0.0f64])
+        s.sdir.push([0.0f64, 0.0f64, 0.0f64])
+        s.step.push([0.0f64, 0.0f64, 0.0f64])
+        s.v_limit.push(1.0f64)
+        s.dir.push([0.0f64, 0.0f64, 0.0f64])
+        s.next_dir.push([0.0f64, 0.0f64, 0.0f64])
+        s.smooth_w.push(0.0f64)
+        s.admit.push(1.0f64)
+        s.last_step.push([0.0f32, 0.0f32, 0.0f32])
+        s.step_len.push(0.0f64)
+        s.opp_sum.push([0.0f64, 0.0f64, 0.0f64])
+        s.opp_cnt.push(0u64)
+        s.seed_dir.push([0.0f64, 0.0f64, 0.0f64])
+        vi = vi + 1u64
+    }
+    s.best.clear()
+    s.groups.clear()
+    s.raw_res.clear()
+    s.p_r.clear()
+    s.p_use.clear()
+    s.denom.clear()
+    s.denom2.clear()
+    s.reg_bad.clear()
+    s.reg_bad.reserve(num_groups)
+    let gi0 = 0u64
+    while gi0 < num_groups {
+        s.groups.push((0.0f64, 0.0f64))
+        s.raw_res.push(0.0f64)
+        s.p_r.push(0.0f64)
+        s.p_use.push(0.0f64)
+        s.denom.push(0.0f64)
+        s.denom2.push(0.0f64)
+        s.reg_bad.push(false)
+        gi0 = gi0 + 1u64
     }
 
     let fvi = 0u64
     while fvi < s.free.len() {
         let fidx = s.free[fvi].idx.to_u64()
-        let freg = s.free[fvi].r#region.to_u64()
-        let fplane_n = [
-            s.free[fvi].plane_n[0u64],
-            s.free[fvi].plane_n[1u64],
-            s.free[fvi].plane_n[2u64],
-        ]
-        let fplane_w = s.free[fvi].plane_w
-        let fplane_len2 = s.free[fvi].plane_len2
-        let start = s.cap_offsets[freg].to_u64()
-        let end = s.cap_offsets[freg + 1u64].to_u64()
         let p0 = ba_cloth_gpu.v3_add(
             [s.rest[fidx][0u64], s.rest[fidx][1u64], s.rest[fidx][2u64]],
             [
@@ -546,7 +801,7 @@ priv fn sbs_run(
         if !ba_cloth_gpu.v3_is_finite(p0) {
             fail ba_cloth_gpu.err("nonfinite embedded skin")
         }
-        let m = sbs_contact(mut p0, fplane_n, fplane_w, fplane_len2, s.cap_indices.view_of()[start..end], s.caps.view_of())?
+        let m = sbs_apply_contact_feasible(s, fvi, p0)?
         s.moved[fidx] = m
         s.disp[fidx] = ba_cloth_gpu.v3_sub(
             m,
@@ -554,6 +809,7 @@ priv fn sbs_run(
         )
         fvi = fvi + 1u64
     }
+    let _ = sbs_limit_strain(mut s, true)?
 
     s.groups.clear()
     let g0i = 0u64
@@ -569,7 +825,18 @@ priv fn sbs_run(
     // prevents any further reduction. Keep the best feasible iterate.
     let previous = std.f64.INFINITY
     let iterations = 0u64
+    let backtrack = 0u64
+    let step_alpha = 1.0f32
+    let prev_bt_res = std.f64.INFINITY
+    let last_modified = false
+    let last_nonzero = false
     while true {
+        let zgf = 0u64
+        while zgf < s.free.len() {
+            let zidx = s.free[zgf].idx.to_u64()
+            s.grad[zidx] = [0.0f32, 0.0f32, 0.0f32]
+            zgf = zgf + 1u64
+        }
         let gr = 0u64
         while gr < num_groups {
             s.groups[gr] = (0.0f64, 0.0f64)
@@ -675,18 +942,24 @@ priv fn sbs_run(
                     ok1,
                 )
             }
-            s.grad[fi3] = ba_cloth_gpu.v3_add(
-                [s.grad[fi3][0u64], s.grad[fi3][1u64], s.grad[fi3][2u64]],
-                normal,
-            )
-            s.grad[fj3] = ba_cloth_gpu.v3_add(
-                [s.grad[fj3][0u64], s.grad[fj3][1u64], s.grad[fj3][2u64]],
-                normal,
-            )
-            s.grad[fk3] = ba_cloth_gpu.v3_add(
-                [s.grad[fk3][0u64], s.grad[fk3][1u64], s.grad[fk3][2u64]],
-                normal,
-            )
+            if s.free_of[fi3] != std.u32.MAX {
+                s.grad[fi3] = ba_cloth_gpu.v3_add(
+                    [s.grad[fi3][0u64], s.grad[fi3][1u64], s.grad[fi3][2u64]],
+                    normal,
+                )
+            }
+            if s.free_of[fj3] != std.u32.MAX {
+                s.grad[fj3] = ba_cloth_gpu.v3_add(
+                    [s.grad[fj3][0u64], s.grad[fj3][1u64], s.grad[fj3][2u64]],
+                    normal,
+                )
+            }
+            if s.free_of[fk3] != std.u32.MAX {
+                s.grad[fk3] = ba_cloth_gpu.v3_add(
+                    [s.grad[fk3][0u64], s.grad[fk3][1u64], s.grad[fk3][2u64]],
+                    normal,
+                )
+            }
             afi = afi + 1u64
         }
         let residual = 0.0f64
@@ -699,10 +972,58 @@ priv fn sbs_run(
             fail ba_cloth_gpu.err("nonfinite surface flux")
         }
         if residual >= previous {
+            let next_alpha = step_alpha * 0.5f32
+            let better_progress = backtrack == 0u64
+                || (residual - previous) < 0.99f64 * (prev_bt_res - previous)
+            if last_modified
+                && last_nonzero
+                && step_alpha > 0.0f32
+                && next_alpha > 0.0f32
+                && better_progress
+            {
+                prev_bt_res = residual
+                backtrack = backtrack + 1u64
+                step_alpha = next_alpha
+                let any_bt_moved = false
+                let bfi = 0u64
+                while bfi < s.free.len() {
+                    let idx = s.free[bfi].idx.to_u64()
+                    let base = [
+                        s.best[bfi][0u64],
+                        s.best[bfi][1u64],
+                        s.best[bfi][2u64],
+                    ]
+                    let p = ba_cloth_gpu.v3_add(
+                        base,
+                        ba_cloth_gpu.v3_scale(
+                            [s.last_step[bfi][0u64], s.last_step[bfi][1u64], s.last_step[bfi][2u64]],
+                            step_alpha,
+                        ),
+                    )
+                    let m = sbs_apply_contact_feasible(s, bfi, p)?
+                    if !sbs_v3_same(m, base) {
+                        any_bt_moved = true
+                    }
+                    s.moved[idx] = [m[0u64], m[1u64], m[2u64]]
+                    s.disp[idx] = ba_cloth_gpu.v3_sub(
+                        m,
+                        [s.rest[idx][0u64], s.rest[idx][1u64], s.rest[idx][2u64]],
+                    )
+                    bfi = bfi + 1u64
+                }
+                if any_bt_moved {
+                    let _ = sbs_limit_strain(mut s, false)?
+                    continue
+                }
+            }
             let bi = 0u64
             while bi < s.free.len() {
                 let idx = s.free[bi].idx.to_u64()
                 s.moved[idx] = [s.best[bi][0u64], s.best[bi][1u64], s.best[bi][2u64]]
+                s.disp[idx] = ba_cloth_gpu.v3_sub(
+                    s.best[bi],
+                    [s.rest[idx][0u64], s.rest[idx][1u64], s.rest[idx][2u64]],
+                )
                 bi = bi + 1u64
             }
             break
@@ -715,6 +1036,9 @@ priv fn sbs_run(
         }
         previous = residual
         iterations = iterations + 1u64
+        backtrack = 0u64
+        step_alpha = 1.0f32
+        prev_bt_res = std.f64.INFINITY
         let largest = 0.0f64
         let fv2 = 0u64
         while fv2 < s.free.len() {
@@ -741,15 +1065,44 @@ priv fn sbs_run(
             // Active half-space: only the tangential pressure response
             // contributes to the volume derivative on a platen.
             if length > 0.0f32 && plane_len2 > 0.0f32 {
-                let dot = ba_cloth_gpu.v3_dot(gi, plane_n)
-                let sgn = std.f64.signum(s.groups[reg].0).to_f32()
+                let gd = sbs_d3p(gi)
+                let pn64 = sbs_d3p(plane_n)
+                let dot64 = ba_cloth_gpu.d3_dot(gd, pn64)
+                let raw_g = s.groups[reg].0
+                let sgn64 = if raw_g == 0.0f64 {
+                    0.0f64
+                } else {
+                    std.f64.signum(raw_g)
+                }
                 let mpt = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
-                if dot * sgn > 0.0f32
-                    && ba_cloth_gpu.v3_dot(plane_n, mpt) <= plane_w + std.f32.EPSILON
+                if dot64 * sgn64 > 0.0f64
+                    && sbs_plane_active(plane_n, plane_w, plane_len2, mpt)
                 {
-                    let tangent = dot * dot / (plane_len2 * length)
-                    if std.f32.is_finite(tangent) {
-                        area = std.f32.max(length - tangent, 0.0f32)
+                    let pl2_64 = ba_cloth_gpu.d3_len2(pn64)
+                    let gl2_64 = ba_cloth_gpu.d3_len2(gd)
+                    let gl64 = std.f64.sqrt(gl2_64)
+                    if pl2_64 > 0.0f64
+                        && std.f64.is_finite(pl2_64)
+                        && gl64 > 0.0f64
+                        && std.f64.is_finite(gl64)
+                    {
+                        // |g_tangent| / |g| = |g x n| / (|n| * |g|): exact
+                        // zero when parallel, with zero catastrophic cancellation.
+                        let cr = ba_cloth_gpu.d3_cross(gd, pn64)
+                        let cr2 = ba_cloth_gpu.d3_len2(cr)
+                        let a64 = if cr2
+                            <= 64.0f64 * std.f64.EPSILON * std.f64.EPSILON * gl2_64 * pl2_64
+                        {
+                            0.0f64
+                        } else {
+                            cr2 / (pl2_64 * gl64)
+                        }
+                        let af = a64.to_f32()
+                        area = if std.f64.is_finite(a64) && std.f32.is_finite(af) {
+                            af
+                        } else {
+                            0.0f32
+                        }
                     } else {
                         area = 0.0f32
                     }
@@ -765,6 +1118,8 @@ priv fn sbs_run(
             let raw0 = s.groups[ngi].0
             let raw1 = s.groups[ngi].1
             let new0 = if raw1 > 0.0f64 { raw0 / raw1 } else { 0.0f64 }
+            s.raw_res[ngi] = raw0
+            s.p_r[ngi] = new0
             s.groups[ngi] = (new0, raw1)
             if !std.f32.is_finite(new0.to_f32()) {
                 fail ba_cloth_gpu.err("nonfinite surface flux")
@@ -778,43 +1133,60 @@ priv fn sbs_run(
             break
         }
         s.best.clear()
-        let fv3 = 0u64
-        while fv3 < s.free.len() {
-            let idx = s.free[fv3].idx.to_u64()
-            let cur = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
-            s.best.push(cur)
-            let reg = s.free[fv3].r#region.to_u64()
-            let plane_n = [
-                s.free[fv3].plane_n[0u64],
-                s.free[fv3].plane_n[1u64],
-                s.free[fv3].plane_n[2u64],
-            ]
-            let plane_w = s.free[fv3].plane_w
-            let plane_len2 = s.free[fv3].plane_len2
-            let mobility = s.free[fv3].mobility
-            let offset = mobility * s.groups[reg].0.to_f32()
-            let gi = [s.grad[idx][0u64], s.grad[idx][1u64], s.grad[idx][2u64]]
-            let gl = ba_cloth_gpu.v3_len(gi)
-            let grcp = 1.0f32 / gl
-            let nrm = if std.f32.is_finite(grcp) && grcp > 0.0f32 {
-                ba_cloth_gpu.v3_scale(gi, grcp)
-            } else {
-                [0.0f32, 0.0f32, 0.0f32]
+        let bsave = 0u64
+        while bsave < s.free.len() {
+            let idx = s.free[bsave].idx.to_u64()
+            s.best.push([
+                s.moved[idx][0u64],
+                s.moved[idx][1u64],
+                s.moved[idx][2u64],
+            ])
+            bsave = bsave + 1u64
+        }
+        backtrack = 0u64
+        step_alpha = 1.0f32
+        let any_limited = sbs_prepare_pressure_step(mut s)?
+        if !any_limited {
+            let any_nonzero = false
+            let fv3 = 0u64
+            while fv3 < s.free.len() {
+                let idx = s.free[fv3].idx.to_u64()
+                let cur = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
+                let reg = s.free[fv3].r#region.to_u64()
+                let mobility = s.free[fv3].mobility
+                let offset = mobility * s.groups[reg].0.to_f32()
+                let gi = [s.grad[idx][0u64], s.grad[idx][1u64], s.grad[idx][2u64]]
+                let gl = ba_cloth_gpu.v3_len(gi)
+                let grcp = 1.0f32 / gl
+                let nrm = if std.f32.is_finite(grcp) && grcp > 0.0f32 {
+                    ba_cloth_gpu.v3_scale(gi, grcp)
+                } else {
+                    [0.0f32, 0.0f32, 0.0f32]
+                }
+                let p = ba_cloth_gpu.v3_sub(cur, ba_cloth_gpu.v3_scale(nrm, offset))
+                if !std.f32.is_finite(offset) || !ba_cloth_gpu.v3_is_finite(p) {
+                    fail ba_cloth_gpu.err("nonfinite surface flux")
+                }
+                let m = sbs_apply_contact_feasible(s, fv3, p)?
+                s.moved[idx] = m
+                s.disp[idx] = ba_cloth_gpu.v3_sub(
+                    m,
+                    [s.rest[idx][0u64], s.rest[idx][1u64], s.rest[idx][2u64]],
+                )
+                let stp = ba_cloth_gpu.v3_sub(m, cur)
+                s.last_step[fv3] = [stp[0u64], stp[1u64], stp[2u64]]
+                if stp[0u64] != 0.0f32 || stp[1u64] != 0.0f32 || stp[2u64] != 0.0f32 {
+                    any_nonzero = true
+                }
+                fv3 = fv3 + 1u64
             }
-            let p = ba_cloth_gpu.v3_sub(cur, ba_cloth_gpu.v3_scale(nrm, offset))
-            if !std.f32.is_finite(offset) || !ba_cloth_gpu.v3_is_finite(p) {
-                fail ba_cloth_gpu.err("nonfinite surface flux")
-            }
-            let start = s.cap_offsets[reg].to_u64()
-            let end = s.cap_offsets[reg + 1u64].to_u64()
-            let m = sbs_contact(mut p, plane_n, plane_w, plane_len2, s.cap_indices.view_of()[start..end], s.caps.view_of())?
-            s.moved[idx] = m
-            s.disp[idx] = ba_cloth_gpu.v3_sub(
-                m,
-                [s.rest[idx][0u64], s.rest[idx][1u64], s.rest[idx][2u64]],
-            )
-            s.grad[idx] = [0.0f32, 0.0f32, 0.0f32]
-            fv3 = fv3 + 1u64
+            let strain_moved = sbs_limit_strain(mut s, false)?
+            last_modified = strain_moved
+            last_nonzero = any_nonzero
+        } else {
+            let nz = sbs_limited_apply(mut s, num_groups)?
+            last_modified = true
+            last_nonzero = nz
         }
     }
 }

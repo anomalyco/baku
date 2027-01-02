@@ -1,0 +1,4514 @@
+namespace ba_cloth_gpu.softbody.skin
+
+// Non-inverting projected signed-area strain limiter and curvature-,
+// crowding- and contact-aware volume-return pressure step. Everything is
+// dimensionless and scale invariant; no topology is prebuilt unless a face
+// actually falls below the easing threshold.
+
+priv const sbs_DEGEN_SIN2: f64 = 1.0e-12f64
+priv const sbs_AREA_EASE: f64 = 0.50f64
+priv const sbs_AREA_KEEP: f64 = 0.25f64
+priv const sbs_AREA_FLOOR: f64 = 0.10f64
+priv const sbs_AREA_LIFT: f64 = 0.15f64
+priv const sbs_AREA_SLACK: f64 = 0.002f64
+priv const sbs_BENT_COS: f64 = 0.98f64
+priv const sbs_CHORD_KEEP: f64 = 0.25f64
+priv const sbs_CHORD_STEP_MAX: f64 = 0.50f64
+priv const sbs_OPP_COS: f64 = 0.25f64
+
+priv struct OppNode {
+    priv pmin: [f64; 3]
+    priv pmax: [f64; 3]
+    priv nmin: [f64; 3]
+    priv nmax: [f64; 3]
+    priv max_step: f64
+    priv left: u64
+    priv right: u64
+    priv start: u64
+    priv count: u64
+}
+
+@derive(Copy)
+priv struct EdgePage {
+    priv u: u32
+    priv v: u32
+    priv c: u32
+    priv f: u64
+}
+
+@derive(Copy)
+priv struct EdgeAng {
+    priv p: EdgePage
+    priv ang: f64
+}
+
+@derive(Copy)
+priv struct EscState {
+    priv found: bool
+    priv q: [f32; 3]
+    priv pen: f64
+    priv d2: f64
+    priv rd2: f64
+}
+
+@derive(Copy)
+priv struct BentPair {
+    priv c: u32
+    priv d: u32
+    priv rest_chord: [f64; 3]
+    priv inv_rest_len2: f64
+}
+
+@derive(Copy)
+priv struct OpenEval {
+    priv valid: bool
+    priv kk: f64
+    priv pa: [f32; 3]
+    priv pb: [f32; 3]
+    priv pc: [f32; 3]
+}
+
+@derive(Copy)
+priv struct OpenTry {
+    priv hit: bool
+    priv kk: f64
+    priv have: bool
+    priv best_k: f64
+    priv pa: [f32; 3]
+    priv pb: [f32; 3]
+    priv pc: [f32; 3]
+}
+
+priv fn sbs_d3p(p: [f32; 3]) -> [f64; 3] {
+    [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]
+}
+
+priv fn sbs_f32p(p: [f64; 3]) -> [f32; 3] {
+    [p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()]
+}
+
+priv fn sbs_v3_same(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+priv fn sbs_plane_gap_tol(
+    plane_n: [f32; 3],
+    plane_w: f32,
+    plane_len2: f32,
+    p: [f32; 3],
+) -> (bool, f64, f64) {
+    if !(plane_len2 > 0.0f32 && std.f32.is_finite(plane_len2)) {
+        return (false, 0.0f64, 0.0f64)
+    }
+    let pn = sbs_d3p(plane_n)
+    let pl2 = ba_cloth_gpu.d3_len2(pn)
+    let pl = std.f64.sqrt(pl2)
+    if !(pl2 > 0.0f64 && pl > 0.0f64 && std.f64.is_finite(pl)) {
+        return (false, 0.0f64, 0.0f64)
+    }
+    let pd = sbs_d3p(p)
+    let pw = plane_w.to_f64()
+    let gap = (ba_cloth_gpu.d3_dot(pn, pd) - pw) / pl
+    let abs_dot = std.f64.abs(pn[0u64] * pd[0u64])
+        + std.f64.abs(pn[1u64] * pd[1u64])
+        + std.f64.abs(pn[2u64] * pd[2u64])
+    // 0.5 * f32.EPSILON * sum(|n_k p_k|) / |n| is the irreducible f32
+    // quantization floor of a projected point on an oblique plane; use 2x.
+    let tol = std.f32.EPSILON.to_f64() * ((abs_dot + std.f64.abs(pw)) / pl)
+    (true, gap, tol)
+}
+
+priv fn sbs_plane_active(
+    plane_n: [f32; 3],
+    plane_w: f32,
+    plane_len2: f32,
+    p: [f32; 3],
+) -> bool {
+    let r = sbs_plane_gap_tol(plane_n, plane_w, plane_len2, p)
+    r.0 && r.1 <= r.2
+}
+
+priv fn sbs_safe_step_fraction(k0: f64, c1: f64, c2: f64, floor: f64) -> f64 {
+    if !std.f64.is_finite(k0) || !std.f64.is_finite(c1) || !std.f64.is_finite(c2) {
+        return 0.0f64
+    }
+    let q0 = k0 - floor
+    if q0 <= 0.0f64 {
+        if c1 < 0.0f64 {
+            return 0.0f64
+        }
+        if c1 == 0.0f64 && c2 < 0.0f64 {
+            return 0.0f64
+        }
+        if c2 < 0.0f64 {
+            let t_ret = -c1 / c2
+            if !std.f64.is_finite(t_ret) {
+                return 1.0f64
+            }
+            return std.f64.clamp(t_ret, 0.0f64, 1.0f64)
+        }
+        return 1.0f64
+    }
+    let m = std.f64.max(q0, std.f64.max(std.f64.abs(c1), std.f64.abs(c2)))
+    if !(m > 0.0f64 && std.f64.is_finite(m)) {
+        return 0.0f64
+    }
+    let q = q0 / m
+    let b = c1 / m
+    let a = c2 / m
+    if std.f64.abs(a) <= 1.0e-18f64 * (q + std.f64.abs(b)) {
+        if b < 0.0f64 && q + b < 0.0f64 {
+            return std.f64.clamp(q / (-b), 0.0f64, 1.0f64)
+        }
+        return 1.0f64
+    }
+    if a < 0.0f64 {
+        if q + b + a >= 0.0f64 {
+            return 1.0f64
+        }
+        let rt = std.f64.sqrt(std.f64.max(0.0f64, b * b - 4.0f64 * a * q))
+        if b > 0.0f64 {
+            return std.f64.clamp((b + rt) / (-2.0f64 * a), 0.0f64, 1.0f64)
+        }
+        let den = rt - b
+        if den > 0.0f64 {
+            return std.f64.clamp(2.0f64 * q / den, 0.0f64, 1.0f64)
+        }
+        return 0.0f64
+    }
+    if b >= 0.0f64 {
+        return 1.0f64
+    }
+    let t_v = -b / (2.0f64 * a)
+    if t_v >= 1.0f64 && q + b + a >= 0.0f64 {
+        return 1.0f64
+    }
+    let disc = b * b - 4.0f64 * a * q
+    if disc <= 0.0f64 {
+        return 1.0f64
+    }
+    let den2 = -b + std.f64.sqrt(disc)
+    if den2 > 0.0f64 {
+        return std.f64.clamp(2.0f64 * q / den2, 0.0f64, 1.0f64)
+    }
+    0.0f64
+}
+
+priv fn sbs_tri_kept(
+    pa: [f32; 3],
+    pb: [f32; 3],
+    pc: [f32; 3],
+    n0: [f64; 3],
+    inv_nn: f64,
+) -> f64 {
+    if inv_nn == 0.0f64 {
+        return 1.0f64
+    }
+    let a = sbs_d3p(pa)
+    let u = ba_cloth_gpu.d3_sub(sbs_d3p(pb), a)
+    let v = ba_cloth_gpu.d3_sub(sbs_d3p(pc), a)
+    ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_cross(u, v), n0) * inv_nn
+}
+
+priv fn sbs_face_kept(s: Scratch, afi: u64) -> f64 {
+    let af = s.active[afi]
+    let inv_nn = s.face_inv[afi]
+    if inv_nn == 0.0f64 {
+        return 1.0f64
+    }
+    let a = [s.moved[af.i.to_u64()][0u64], s.moved[af.i.to_u64()][1u64], s.moved[af.i.to_u64()][2u64]]
+    let b = [s.moved[af.j.to_u64()][0u64], s.moved[af.j.to_u64()][1u64], s.moved[af.j.to_u64()][2u64]]
+    let c = [s.moved[af.k.to_u64()][0u64], s.moved[af.k.to_u64()][1u64], s.moved[af.k.to_u64()][2u64]]
+    sbs_tri_kept(a, b, c, s.face_n0[afi], inv_nn)
+}
+
+priv fn sbs_apply_contact(s: Scratch, fv_idx: u64, p: [f32; 3]) -> [f32; 3] fails { ba_cloth_gpu.Error } {
+    let fv = s.free[fv_idx]
+    let reg = fv.r#region.to_u64()
+    let start = s.cap_offsets[reg]
+    let end = s.cap_offsets[reg + 1u64]
+    let p0 = [p[0u64], p[1u64], p[2u64]]
+    sbs_contact(
+        mut p0,
+        [fv.plane_n[0u64], fv.plane_n[1u64], fv.plane_n[2u64]],
+        fv.plane_w,
+        fv.plane_len2,
+        s.cap_indices.view_of()[start..end],
+        s.wild_caps.view_of(),
+        s.caps.view_of(),
+    )?
+}
+
+priv fn sbs_contact_excess_pen(s: Scratch, fv_idx: u64, p: [f32; 3]) -> f64 {
+    let fv = s.free[fv_idx]
+    let pd = sbs_d3p(p)
+    let max_pen = 0.0f64
+    let pr = sbs_plane_gap_tol(fv.plane_n, fv.plane_w, fv.plane_len2, p)
+    if pr.0 {
+        let ex = (-pr.1) - pr.2
+        if ex > max_pen {
+            max_pen = ex
+        }
+    }
+    let reg = fv.r#region.to_u64()
+    let start = s.cap_offsets[reg]
+    let end = s.cap_offsets[reg + 1u64]
+    let reg_ids = s.cap_indices.view_of()[start..end]
+    let wild_ids = s.wild_caps.view_of()
+    let ri = 0u64
+    let wi = 0u64
+    while ri < reg_ids.len() || wi < wild_ids.len() {
+        let ci = if wi < wild_ids.len()
+            && (ri >= reg_ids.len() || wild_ids[wi] < reg_ids[ri])
+        {
+            let v = wild_ids[wi].to_u64()
+            wi = wi + 1u64
+            v
+        } else {
+            let v = reg_ids[ri].to_u64()
+            ri = ri + 1u64
+            v
+        }
+        let cap = s.caps[ci]
+        let ca = sbs_d3p(cap.a)
+        let cab = sbs_d3p(cap.ab)
+        let cab2 = ba_cloth_gpu.d3_len2(cab)
+        let t = if cab2 > 0.0f64 {
+            std.f64.clamp(
+                ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(pd, ca), cab) / cab2,
+                0.0f64,
+                1.0f64,
+            )
+        } else {
+            0.0f64
+        }
+        let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+        let dist = ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_sub(pd, origin))
+        let rad = cap.radius.to_f64()
+        let tol = 16.0f64 * std.f32.EPSILON.to_f64() * (rad + ba_cloth_gpu.d3_len(pd))
+        let ex = (rad - dist) - tol
+        if ex > max_pen {
+            max_pen = ex
+        }
+    }
+    max_pen
+}
+
+priv fn sbs_escape_update(
+    s: Scratch,
+    fv_idx: u64,
+    cand_f: [f32; 3],
+    pd_in: [f64; 3],
+    rd: [f64; 3],
+    st_in: EscState,
+) -> EscState fails { ba_cloth_gpu.Error } {
+    if !ba_cloth_gpu.v3_is_finite(cand_f) {
+        return st_in
+    }
+    let cq = sbs_apply_contact(s, fv_idx, cand_f)?
+    let cp = sbs_contact_excess_pen(s, fv_idx, cq)
+    let cqd = sbs_d3p(cq)
+    let cd2 = ba_cloth_gpu.d3_len2(ba_cloth_gpu.d3_sub(cqd, pd_in))
+    let crd2 = ba_cloth_gpu.d3_len2(ba_cloth_gpu.d3_sub(cqd, rd))
+    let dtol = 1.0e-12f64 * (cd2 + st_in.d2 + 1.0e-30f64)
+    let better_dist = !st_in.found
+        || cd2 < st_in.d2 - dtol
+        || (std.f64.abs(cd2 - st_in.d2) <= dtol && crd2 < st_in.rd2)
+    let take = if cp <= 0.0f64 {
+        st_in.pen > 0.0f64 || better_dist
+    } else {
+        cp < 0.99f64 * st_in.pen
+    }
+    if take {
+        EscState {
+            found: true,
+            q: [cq[0u64], cq[1u64], cq[2u64]],
+            pen: cp,
+            d2: cd2,
+            rd2: crd2,
+        }
+    } else {
+        EscState {
+            found: st_in.found,
+            q: [st_in.q[0u64], st_in.q[1u64], st_in.q[2u64]],
+            pen: st_in.pen,
+            d2: st_in.d2,
+            rd2: st_in.rd2,
+        }
+    }
+}
+
+priv fn sbs_apply_contact_feasible(
+    s: Scratch,
+    fv_idx: u64,
+    p: [f32; 3],
+) -> [f32; 3] fails { ba_cloth_gpu.Error } {
+    let fv = s.free[fv_idx]
+    let reg = fv.r#region.to_u64()
+    let reg_start = s.cap_offsets[reg]
+    let reg_end = s.cap_offsets[reg + 1u64]
+    let q = sbs_apply_contact(s, fv_idx, p)?
+    if reg_start == reg_end && s.wild_caps.len() == 0u64 && fv.plane_len2 == 0.0f32 {
+        return q
+    }
+    let pen = sbs_contact_excess_pen(s, fv_idx, q)
+    if pen <= 0.0f64 {
+        return q
+    }
+    let best_q = [q[0u64], q[1u64], q[2u64]]
+    let best_pen = pen
+    let stall = 0u64
+    let qcur = [q[0u64], q[1u64], q[2u64]]
+    let pd_in = sbs_d3p(p)
+    let rd = sbs_d3p(s.rest[fv.idx.to_u64()])
+    let reg_ids = s.cap_indices.view_of()[reg_start..reg_end]
+    let wild_ids = s.wild_caps.view_of()
+    while true {
+        while true {
+            let q2 = sbs_apply_contact(s, fv_idx, qcur)?
+            if sbs_v3_same(q2, qcur) {
+                break
+            }
+            let pen2 = sbs_contact_excess_pen(s, fv_idx, q2)
+            if pen2 <= 0.0f64 {
+                return q2
+            }
+            if pen2 < 0.99f64 * best_pen {
+                best_pen = pen2
+                best_q = [q2[0u64], q2[1u64], q2[2u64]]
+                stall = 0u64
+            } else {
+                if pen2 < best_pen {
+                    best_pen = pen2
+                    best_q = [q2[0u64], q2[1u64], q2[2u64]]
+                }
+                stall = stall + 1u64
+                if stall >= 4u64 {
+                    break
+                }
+            }
+            qcur = [q2[0u64], q2[1u64], q2[2u64]]
+        }
+        if best_pen <= 0.0f64 {
+            return best_q
+        }
+        let esc = EscState {
+            found: false,
+            q: [best_q[0u64], best_q[1u64], best_q[2u64]],
+            pen: best_pen,
+            d2: std.f64.INFINITY,
+            rd2: std.f64.INFINITY,
+        }
+        if fv.plane_len2 > 0.0f32 && std.f32.is_finite(fv.plane_len2) {
+            let pn = sbs_d3p(fv.plane_n)
+            let pl2 = ba_cloth_gpu.d3_len2(pn)
+            let pl = std.f64.sqrt(pl2)
+            if pl2 > 0.0f64 && pl > 0.0f64 && std.f64.is_finite(pl) {
+                let un = ba_cloth_gpu.d3_scale(pn, 1.0f64 / pl)
+                let pw = fv.plane_w.to_f64() / pl
+                let bq = sbs_d3p(best_q)
+                let bq_pen = pw - ba_cloth_gpu.d3_dot(un, bq)
+                let qp = if bq_pen > 0.0f64 {
+                    ba_cloth_gpu.d3_add(bq, ba_cloth_gpu.d3_scale(un, bq_pen))
+                } else {
+                    bq
+                }
+                let ri = 0u64
+                let wi = 0u64
+                while ri < reg_ids.len() || wi < wild_ids.len() {
+                    let ci = if wi < wild_ids.len()
+                        && (ri >= reg_ids.len() || wild_ids[wi] < reg_ids[ri])
+                    {
+                        let vv = wild_ids[wi].to_u64()
+                        wi = wi + 1u64
+                        vv
+                    } else {
+                        let vv = reg_ids[ri].to_u64()
+                        ri = ri + 1u64
+                        vv
+                    }
+                    let cap = s.caps[ci]
+                    let rad = cap.radius.to_f64()
+                    if rad > 0.0f64 {
+                        let ca = sbs_d3p(cap.a)
+                        let cab = sbs_d3p(cap.ab)
+                        let cab2 = ba_cloth_gpu.d3_len2(cab)
+                        let t = if cab2 > 0.0f64 {
+                            std.f64.clamp(
+                                ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(qp, ca), cab) / cab2,
+                                0.0f64,
+                                1.0f64,
+                            )
+                        } else {
+                            0.0f64
+                        }
+                        let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+                        if ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_sub(qp, origin)) < rad {
+                            let d_pl = ba_cloth_gpu.d3_dot(un, origin) - pw
+                            if d_pl * d_pl < rad * rad {
+                                let c_pl = ba_cloth_gpu.d3_sub(
+                                    origin,
+                                    ba_cloth_gpu.d3_scale(un, d_pl),
+                                )
+                                let r_pl = std.f64.sqrt(
+                                    std.f64.max(0.0f64, rad * rad - d_pl * d_pl),
+                                )
+                                let vt_a0 = ba_cloth_gpu.d3_sub(pd_in, c_pl)
+                                let vt_a = ba_cloth_gpu.d3_sub(
+                                    vt_a0,
+                                    ba_cloth_gpu.d3_scale(
+                                        un,
+                                        ba_cloth_gpu.d3_dot(un, vt_a0),
+                                    ),
+                                )
+                                let vt_b0 = ba_cloth_gpu.d3_sub(rd, c_pl)
+                                let vt_b = ba_cloth_gpu.d3_sub(
+                                    vt_b0,
+                                    ba_cloth_gpu.d3_scale(
+                                        un,
+                                        ba_cloth_gpu.d3_dot(un, vt_b0),
+                                    ),
+                                )
+                                let vt_c = ba_cloth_gpu.d3_cross(cab, un)
+                                let th_a = 1.0e-24f64 * rad * rad
+                                let vt_sel = if ba_cloth_gpu.d3_len2(vt_a) > th_a {
+                                    vt_a
+                                } else if ba_cloth_gpu.d3_len2(vt_b) > th_a {
+                                    vt_b
+                                } else if ba_cloth_gpu.d3_len2(vt_c)
+                                    > 1.0e-24f64 * (cab2 + 1.0e-30f64)
+                                {
+                                    vt_c
+                                } else {
+                                    let sign = std.f64.signum(un[2u64])
+                                    let a_d = -1.0f64 / (sign + un[2u64])
+                                    let b_d = un[0u64] * un[1u64] * a_d
+                                    [b_d, sign + un[1u64] * un[1u64] * a_d, -un[1u64]]
+                                }
+                                let vlen = ba_cloth_gpu.d3_len(vt_sel)
+                                if vlen > 0.0f64 && std.f64.is_finite(vlen) {
+                                    let td = ba_cloth_gpu.d3_scale(vt_sel, 1.0f64 / vlen)
+                                    let off = ba_cloth_gpu.d3_scale(td, r_pl)
+                                    let c1 = ba_cloth_gpu.d3_add(c_pl, off)
+                                    let c2 = ba_cloth_gpu.d3_sub(c_pl, off)
+                                    esc = sbs_escape_update(
+                                        s, fv_idx, sbs_f32p(c1), pd_in, rd, esc,
+                                    )?
+                                    esc = sbs_escape_update(
+                                        s, fv_idx, sbs_f32p(c2), pd_in, rd, esc,
+                                    )?
+                                }
+                                if cab2 > 0.0f64 {
+                                    let tax0 = ba_cloth_gpu.d3_cross(cab, un)
+                                    let tax2 = ba_cloth_gpu.d3_len2(tax0)
+                                    if tax2 > 0.0f64 && std.f64.is_finite(tax2) {
+                                        let tax = ba_cloth_gpu.d3_scale(
+                                            tax0, 1.0f64 / std.f64.sqrt(tax2),
+                                        )
+                                        let offx = ba_cloth_gpu.d3_scale(tax, r_pl)
+                                        let cx1 = ba_cloth_gpu.d3_add(c_pl, offx)
+                                        let cx2 = ba_cloth_gpu.d3_sub(c_pl, offx)
+                                        esc = sbs_escape_update(
+                                            s, fv_idx, sbs_f32p(cx1), pd_in, rd, esc,
+                                        )?
+                                        esc = sbs_escape_update(
+                                            s, fv_idx, sbs_f32p(cx2), pd_in, rd, esc,
+                                        )?
+                                    }
+                                }
+                            }
+                            if d_pl + rad >= 0.0f64 {
+                                let cpole = ba_cloth_gpu.d3_add(
+                                    origin,
+                                    ba_cloth_gpu.d3_scale(un, rad),
+                                )
+                                esc = sbs_escape_update(
+                                    s, fv_idx, sbs_f32p(cpole), pd_in, rd, esc,
+                                )?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if esc.found {
+            if esc.pen <= 0.0f64 {
+                return esc.q
+            }
+            if esc.pen < 0.99f64 * best_pen {
+                best_q = [esc.q[0u64], esc.q[1u64], esc.q[2u64]]
+                best_pen = esc.pen
+                qcur = [esc.q[0u64], esc.q[1u64], esc.q[2u64]]
+                stall = 0u64
+                continue
+            }
+        }
+        return best_q
+    }
+    best_q
+}
+
+priv fn sbs_project_dir_contacts(
+    s: Scratch,
+    fv_idx: u64,
+    p: [f32; 3],
+    dir_in: [f64; 3],
+) -> [f64; 3] {
+    let fv = s.free[fv_idx]
+    let dir = [dir_in[0u64], dir_in[1u64], dir_in[2u64]]
+    let pd = sbs_d3p(p)
+    if sbs_plane_active(fv.plane_n, fv.plane_w, fv.plane_len2, p) {
+        let pn = sbs_d3p(fv.plane_n)
+        let pl2 = ba_cloth_gpu.d3_len2(pn)
+        if pl2 > 0.0f64 && std.f64.is_finite(pl2) {
+            let dn = ba_cloth_gpu.d3_dot(pn, dir)
+            if dn < 0.0f64 {
+                dir = ba_cloth_gpu.d3_sub(dir, ba_cloth_gpu.d3_scale(pn, dn / pl2))
+            }
+        }
+    }
+    let reg = fv.r#region.to_u64()
+    let start = s.cap_offsets[reg]
+    let end = s.cap_offsets[reg + 1u64]
+    let reg_ids = s.cap_indices.view_of()[start..end]
+    let wild_ids = s.wild_caps.view_of()
+    let ri = 0u64
+    let wi = 0u64
+    while ri < reg_ids.len() || wi < wild_ids.len() {
+        let ci = if wi < wild_ids.len()
+            && (ri >= reg_ids.len() || wild_ids[wi] < reg_ids[ri])
+        {
+            let v = wild_ids[wi].to_u64()
+            wi = wi + 1u64
+            v
+        } else {
+            let v = reg_ids[ri].to_u64()
+            ri = ri + 1u64
+            v
+        }
+        let cap = s.caps[ci]
+        let ca = sbs_d3p(cap.a)
+        let cab = sbs_d3p(cap.ab)
+        let cab2 = ba_cloth_gpu.d3_len2(cab)
+        let t = if cab2 > 0.0f64 {
+            std.f64.clamp(ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(pd, ca), cab) / cab2, 0.0f64, 1.0f64)
+        } else {
+            0.0f64
+        }
+        let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+        let dv = ba_cloth_gpu.d3_sub(pd, origin)
+        let dist = ba_cloth_gpu.d3_len(dv)
+        let r = cap.radius.to_f64()
+        let tol = 16.0f64 * std.f32.EPSILON.to_f64() * (r + ba_cloth_gpu.d3_len(pd))
+        if dist > 0.0f64 && dist <= r + tol {
+            let nc = ba_cloth_gpu.d3_scale(dv, 1.0f64 / dist)
+            let dn = ba_cloth_gpu.d3_dot(nc, dir)
+            if dn < 0.0f64 {
+                dir = ba_cloth_gpu.d3_sub(dir, ba_cloth_gpu.d3_scale(nc, dn))
+            }
+        }
+    }
+    dir
+}
+
+priv fn sbs_ensure_adj(mut s: Scratch) {
+    if s.adj_ready {
+        return
+    }
+    let count = s.rest.len()
+    s.v_off.clear()
+    let zi = 0u64
+    while zi < count + 1u64 {
+        s.v_off.push(0u64)
+        zi = zi + 1u64
+    }
+    let f = 0u64
+    while f < s.active.len() {
+        let af = s.active[f]
+        let a = af.i.to_u64()
+        let b = af.j.to_u64()
+        let c = af.k.to_u64()
+        s.v_off[a + 1u64] = s.v_off[a + 1u64] + 1u64
+        s.v_off[b + 1u64] = s.v_off[b + 1u64] + 1u64
+        s.v_off[c + 1u64] = s.v_off[c + 1u64] + 1u64
+        f = f + 1u64
+    }
+    let v = 0u64
+    while v < count {
+        s.v_off[v + 1u64] = s.v_off[v + 1u64] + s.v_off[v]
+        v = v + 1u64
+    }
+    let total = s.v_off[count]
+    s.v_faces.clear()
+    let ti = 0u64
+    while ti < total {
+        s.v_faces.push(0u64)
+        ti = ti + 1u64
+    }
+    s.adj_cursor.clear()
+    let ci = 0u64
+    while ci < count {
+        s.adj_cursor.push(s.v_off[ci])
+        ci = ci + 1u64
+    }
+    f = 0u64
+    while f < s.active.len() {
+        let af = s.active[f]
+        let a = af.i.to_u64()
+        let b = af.j.to_u64()
+        let c = af.k.to_u64()
+        let ia = s.adj_cursor[a]
+        s.v_faces[ia] = f
+        s.adj_cursor[a] = ia + 1u64
+        let ib = s.adj_cursor[b]
+        s.v_faces[ib] = f
+        s.adj_cursor[b] = ib + 1u64
+        let ic = s.adj_cursor[c]
+        s.v_faces[ic] = f
+        s.adj_cursor[c] = ic + 1u64
+        f = f + 1u64
+    }
+    s.adj_ready = true
+}
+
+priv fn sbs_edge_page_cmp(a: EdgePage, b: EdgePage) -> std.Ordering {
+    if a.u != b.u {
+        return if a.u < b.u { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.v != b.v {
+        return if a.v < b.v { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.c != b.c {
+        return if a.c < b.c { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.f != b.f {
+        return if a.f < b.f { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+priv fn sbs_edge_ang_cmp(a: EdgeAng, b: EdgeAng) -> std.Ordering {
+    if a.ang != b.ang {
+        return if a.ang < b.ang { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.p.c != b.p.c {
+        return if a.p.c < b.p.c { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.p.f != b.p.f {
+        return if a.p.f < b.p.f { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+priv fn sbs_perp_basis(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ax = std.f64.abs(axis[0u64])
+    let ay = std.f64.abs(axis[1u64])
+    let az = std.f64.abs(axis[2u64])
+    let ref = if ax <= ay && ax <= az {
+        [1.0f64, 0.0f64, 0.0f64]
+    } else if ay <= az {
+        [0.0f64, 1.0f64, 0.0f64]
+    } else {
+        [0.0f64, 0.0f64, 1.0f64]
+    }
+    let b1 = ba_cloth_gpu.d3_norm(ba_cloth_gpu.d3_cross(axis, ref))
+    let b2 = ba_cloth_gpu.d3_norm(ba_cloth_gpu.d3_cross(axis, b1))
+    (b1, b2)
+}
+
+priv fn sbs_push_bent_pair(
+    mut s: Scratch,
+    u: u64,
+    v: u64,
+    c: u64,
+    f1: u64,
+    d: u64,
+    f2: u64,
+) {
+    if s.face_inv[f1] <= 0.0f64 || s.face_inv[f2] <= 0.0f64 {
+        return
+    }
+    if s.free_of[c] == std.u32.MAX && s.free_of[d] == std.u32.MAX {
+        return
+    }
+    let cos_a = ba_cloth_gpu.d3_dot(s.face_n0[f1], s.face_n0[f2])
+        * std.f64.sqrt(s.face_inv[f1])
+        * std.f64.sqrt(s.face_inv[f2])
+    if cos_a < sbs_BENT_COS {
+        let rc0 = ba_cloth_gpu.d3_sub(sbs_d3p(s.rest[d]), sbs_d3p(s.rest[c]))
+        let edge = ba_cloth_gpu.d3_sub(sbs_d3p(s.rest[v]), sbs_d3p(s.rest[u]))
+        let edge2 = ba_cloth_gpu.d3_len2(edge)
+        let rc = [rc0[0u64], rc0[1u64], rc0[2u64]]
+        if edge2 > 0.0f64 && std.f64.is_finite(edge2) {
+            let proj = ba_cloth_gpu.d3_dot(rc0, edge) / edge2
+            let perp = ba_cloth_gpu.d3_sub(rc0, ba_cloth_gpu.d3_scale(edge, proj))
+            rc[0u64] = perp[0u64]
+            rc[1u64] = perp[1u64]
+            rc[2u64] = perp[2u64]
+        }
+        let len2 = ba_cloth_gpu.d3_len2(rc)
+        if len2 > 0.0f64 && std.f64.is_finite(len2) {
+            s.bent.push(BentPair {
+                c: c.to_u32(),
+                d: d.to_u32(),
+                rest_chord: rc,
+                inv_rest_len2: 1.0f64 / len2,
+            })
+        }
+    }
+}
+
+priv fn sbs_ensure_bent_pairs(mut s: Scratch) {
+    if s.bent_ready {
+        return
+    }
+    sbs_ensure_adj(mut s)
+    s.bent.clear()
+    let nf = s.active.len()
+    let pages = Vec.with_capacity<EdgePage>(nf * 3u64)
+    let f = 0u64
+    while f < nf {
+        if s.face_inv[f] > 0.0f64 {
+            let af = s.active[f]
+            let cs = [af.i.to_u64(), af.j.to_u64(), af.k.to_u64()]
+            let e = 0u64
+            while e < 3u64 {
+                let a = cs[e]
+                let b = cs[(e + 1u64) % 3u64]
+                let c = cs[(e + 2u64) % 3u64]
+                let u = if a < b { a } else { b }
+                let v = if a < b { b } else { a }
+                pages.push(EdgePage {
+                    u: u.to_u32(),
+                    v: v.to_u32(),
+                    c: c.to_u32(),
+                    f: f,
+                })
+                e = e + 1u64
+            }
+        }
+        f = f + 1u64
+    }
+    pages.sort_by { a, b => sbs_edge_page_cmp(a, b) }
+    let uniq = Vec.new<EdgePage>()
+    let fan = Vec.new<EdgeAng>()
+    let p = 0u64
+    let plen = pages.len()
+    while p < plen {
+        let u = pages[p].u.to_u64()
+        let v = pages[p].v.to_u64()
+        let end = p
+        while end < plen
+            && pages[end].u == pages[p].u
+            && pages[end].v == pages[p].v
+        {
+            end = end + 1u64
+        }
+        uniq.clear()
+        let k = p
+        while k < end {
+            let pg = pages[k]
+            if uniq.len() == 0u64 || uniq[uniq.len() - 1u64].c != pg.c {
+                uniq.push(pg)
+            }
+            k = k + 1u64
+        }
+        let deg = uniq.len()
+        if deg == 2u64 {
+            let p0 = uniq[0u64]
+            let p1 = uniq[1u64]
+            sbs_push_bent_pair(
+                mut s, u, v,
+                p0.c.to_u64(), p0.f,
+                p1.c.to_u64(), p1.f,
+            )
+        } else if deg > 2u64 {
+            let edge = ba_cloth_gpu.d3_sub(sbs_d3p(s.rest[v]), sbs_d3p(s.rest[u]))
+            let edge2 = ba_cloth_gpu.d3_len2(edge)
+            if edge2 > 0.0f64 && std.f64.is_finite(edge2) {
+                let basis = sbs_perp_basis(edge)
+                let b1 = basis.0
+                let b2 = basis.1
+                fan.clear()
+                let ui = 0u64
+                while ui < deg {
+                    let pg = uniq[ui]
+                    let rel = ba_cloth_gpu.d3_sub(
+                        sbs_d3p(s.rest[pg.c.to_u64()]),
+                        sbs_d3p(s.rest[u]),
+                    )
+                    let ang = std.f64.atan2(
+                        ba_cloth_gpu.d3_dot(rel, b2),
+                        ba_cloth_gpu.d3_dot(rel, b1),
+                    )
+                    fan.push(EdgeAng { p: pg, ang: ang })
+                    ui = ui + 1u64
+                }
+                fan.sort_by { a, b => sbs_edge_ang_cmp(a, b) }
+                let fi = 0u64
+                while fi < deg {
+                    let p1 = fan[fi].p
+                    let p2 = fan[(fi + 1u64) % deg].p
+                    sbs_push_bent_pair(
+                        mut s, u, v,
+                        p1.c.to_u64(), p1.f,
+                        p2.c.to_u64(), p2.f,
+                    )
+                    fi = fi + 1u64
+                }
+            }
+        }
+        p = end
+    }
+    s.bent_ready = true
+}
+
+priv fn sbs_step_at(s: Scratch, c: u64) -> [f64; 3] {
+    let fv = s.free_of[c]
+    if fv != std.u32.MAX {
+        let st = s.step[fv.to_u64()]
+        return [st[0u64], st[1u64], st[2u64]]
+    }
+    [0.0f64, 0.0f64, 0.0f64]
+}
+
+priv fn sbs_eval_step_limits(mut s: Scratch) -> bool {
+    let nf = s.free.len()
+    let zi = 0u64
+    while zi < nf {
+        s.v_limit[zi] = 1.0f64
+        zi = zi + 1u64
+    }
+    let any_limited = false
+    let f = 0u64
+    while f < s.active.len() {
+        let af = s.active[f]
+        if s.face_inv[f] > 0.0f64 {
+            let n0f = s.face_n0[f]
+            let invf = s.face_inv[f]
+            let i = af.i.to_u64()
+            let j = af.j.to_u64()
+            let k = af.k.to_u64()
+            let mi = sbs_d3p(s.moved[i])
+            let mj = sbs_d3p(s.moved[j])
+            let mk = sbs_d3p(s.moved[k])
+            let u = ba_cloth_gpu.d3_sub(mj, mi)
+            let v = ba_cloth_gpu.d3_sub(mk, mi)
+            let si = sbs_step_at(s, i)
+            let sj = sbs_step_at(s, j)
+            let sk = sbs_step_at(s, k)
+            let s1 = ba_cloth_gpu.d3_sub(sj, si)
+            let s2 = ba_cloth_gpu.d3_sub(sk, si)
+            let k0 = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_cross(u, v), n0f) * invf
+            let c1 = ba_cloth_gpu.d3_dot(
+                ba_cloth_gpu.d3_add(
+                    ba_cloth_gpu.d3_cross(u, s2),
+                    ba_cloth_gpu.d3_cross(s1, v),
+                ),
+                n0f,
+            ) * invf
+            let c2 = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_cross(s1, s2), n0f) * invf
+            let floor = if k0 < sbs_AREA_KEEP { k0 } else { sbs_AREA_KEEP }
+            let t = sbs_safe_step_fraction(k0, c1, c2, floor)
+            if t < 1.0f64 {
+                any_limited = true
+                let fv = s.free_of[i]
+                if fv != std.u32.MAX {
+                    let fi = fv.to_u64()
+                    if t < s.v_limit[fi] {
+                        s.v_limit[fi] = t
+                    }
+                }
+                let fvj = s.free_of[j]
+                if fvj != std.u32.MAX {
+                    let fj = fvj.to_u64()
+                    if t < s.v_limit[fj] {
+                        s.v_limit[fj] = t
+                    }
+                }
+                let fvk = s.free_of[k]
+                if fvk != std.u32.MAX {
+                    let fk = fvk.to_u64()
+                    if t < s.v_limit[fk] {
+                        s.v_limit[fk] = t
+                    }
+                }
+            }
+        }
+        f = f + 1u64
+    }
+    let bi = 0u64
+    while bi < s.bent.len() {
+        let bp = s.bent[bi]
+        let c = bp.c.to_u64()
+        let d = bp.d.to_u64()
+        let chord = ba_cloth_gpu.d3_sub(sbs_d3p(s.moved[d]), sbs_d3p(s.moved[c]))
+        let chord2 = ba_cloth_gpu.d3_len2(chord)
+        let ds = ba_cloth_gpu.d3_sub(sbs_step_at(s, d), sbs_step_at(s, c))
+        let mut_t = 1.0f64
+        let closing = -ba_cloth_gpu.d3_dot(ds, chord)
+        if chord2 > 0.0f64 && closing > sbs_CHORD_STEP_MAX * chord2 {
+            let t1 = sbs_CHORD_STEP_MAX * chord2 / closing
+            if t1 < mut_t {
+                mut_t = t1
+            }
+        }
+        let cur_gap = ba_cloth_gpu.d3_dot(chord, bp.rest_chord) * bp.inv_rest_len2
+        let rate = -ba_cloth_gpu.d3_dot(ds, bp.rest_chord) * bp.inv_rest_len2
+        if rate > 0.0f64 {
+            if cur_gap <= sbs_CHORD_KEEP {
+                mut_t = 0.0f64
+            } else if cur_gap - rate < sbs_CHORD_KEEP {
+                let t2 = (cur_gap - sbs_CHORD_KEEP) / rate
+                if t2 < mut_t {
+                    mut_t = t2
+                }
+            }
+        }
+        if mut_t < 1.0f64 {
+            if mut_t < 0.0f64 {
+                mut_t = 0.0f64
+            }
+            any_limited = true
+            let fc = s.free_of[c]
+            if fc != std.u32.MAX {
+                let fi = fc.to_u64()
+                if mut_t < s.v_limit[fi] {
+                    s.v_limit[fi] = mut_t
+                }
+            }
+            let fd = s.free_of[d]
+            if fd != std.u32.MAX {
+                let fi = fd.to_u64()
+                if mut_t < s.v_limit[fi] {
+                    s.v_limit[fi] = mut_t
+                }
+            }
+        }
+        bi = bi + 1u64
+    }
+    any_limited
+}
+
+priv fn sbs_min_dot_box(a: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let x = if a[0u64] >= 0.0f64 { a[0u64] * lo[0u64] } else { a[0u64] * hi[0u64] }
+    let y = if a[1u64] >= 0.0f64 { a[1u64] * lo[1u64] } else { a[1u64] * hi[1u64] }
+    let z = if a[2u64] >= 0.0f64 { a[2u64] * lo[2u64] } else { a[2u64] * hi[2u64] }
+    x + y + z
+}
+
+priv fn sbs_aabb_dist2(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let dx = if p[0u64] < lo[0u64] {
+        lo[0u64] - p[0u64]
+    } else if p[0u64] > hi[0u64] {
+        p[0u64] - hi[0u64]
+    } else {
+        0.0f64
+    }
+    let dy = if p[1u64] < lo[1u64] {
+        lo[1u64] - p[1u64]
+    } else if p[1u64] > hi[1u64] {
+        p[1u64] - hi[1u64]
+    } else {
+        0.0f64
+    }
+    let dz = if p[2u64] < lo[2u64] {
+        lo[2u64] - p[2u64]
+    } else if p[2u64] > hi[2u64] {
+        p[2u64] - hi[2u64]
+    } else {
+        0.0f64
+    }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn sbs_bvh_build(mut s: Scratch) {
+    let nf = s.free.len()
+    s.opp_nodes.clear()
+    s.bvh_order.clear()
+    s.bvh_stack.clear()
+    s.bvh_ready = false
+    if nf == 0u64 {
+        s.bvh_ready = true
+        return
+    }
+    s.bvh_order.reserve(nf)
+    s.opp_nodes.reserve(nf * 2u64)
+    s.bvh_stack.reserve(nf * 2u64)
+    let fi = 0u64
+    while fi < nf {
+        s.bvh_order.push(fi.to_u32())
+        fi = fi + 1u64
+    }
+    s.opp_nodes.push(OppNode {
+        pmin: [0.0f64, 0.0f64, 0.0f64],
+        pmax: [0.0f64, 0.0f64, 0.0f64],
+        nmin: [0.0f64, 0.0f64, 0.0f64],
+        nmax: [0.0f64, 0.0f64, 0.0f64],
+        max_step: 0.0f64,
+        left: 0u64,
+        right: 0u64,
+        start: 0u64,
+        count: nf,
+    })
+    s.bvh_stack.push(0u64)
+    while s.bvh_stack.len() > 0u64 {
+        let ni = s.bvh_stack.pop() ?? 0u64
+        let start = s.opp_nodes[ni].start
+        let count = s.opp_nodes[ni].count
+        let pmin = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+        let pmax = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+        let nmin = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+        let nmax = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+        let k = start
+        let ke = start + count
+        while k < ke {
+            let fv = s.bvh_order[k].to_u64()
+            let idx = s.free[fv].idx.to_u64()
+            let p = sbs_d3p(s.moved[idx])
+            let n_raw = s.sdir[fv]
+            let n_l2 = ba_cloth_gpu.d3_len2(n_raw)
+            let n = if n_l2 > 0.0f64 && std.f64.is_finite(n_l2) {
+                ba_cloth_gpu.d3_scale(n_raw, 1.0f64 / std.f64.sqrt(n_l2))
+            } else {
+                [0.0f64, 0.0f64, 0.0f64]
+            }
+            let a = 0u64
+            while a < 3u64 {
+                if p[a] < pmin[a] {
+                    pmin[a] = p[a]
+                }
+                if p[a] > pmax[a] {
+                    pmax[a] = p[a]
+                }
+                if n[a] < nmin[a] {
+                    nmin[a] = n[a]
+                }
+                if n[a] > nmax[a] {
+                    nmax[a] = n[a]
+                }
+                a = a + 1u64
+            }
+            k = k + 1u64
+        }
+        s.opp_nodes[ni].pmin = [pmin[0u64], pmin[1u64], pmin[2u64]]
+        s.opp_nodes[ni].pmax = [pmax[0u64], pmax[1u64], pmax[2u64]]
+        s.opp_nodes[ni].nmin = [nmin[0u64], nmin[1u64], nmin[2u64]]
+        s.opp_nodes[ni].nmax = [nmax[0u64], nmax[1u64], nmax[2u64]]
+        s.opp_nodes[ni].max_step = 0.0f64
+        if count <= 8u64 {
+            s.opp_nodes[ni].left = 0u64
+            s.opp_nodes[ni].right = 0u64
+        } else {
+            let ex = pmax[0u64] - pmin[0u64]
+            let ey = pmax[1u64] - pmin[1u64]
+            let ez = pmax[2u64] - pmin[2u64]
+            let ax = if ex >= ey && ex >= ez {
+                0u64
+            } else if ey >= ez {
+                1u64
+            } else {
+                2u64
+            }
+            let mid_val = 0.5f64 * (pmin[ax] + pmax[ax])
+            let lo = start
+            let hi = start + count
+            while lo < hi {
+                let fv = s.bvh_order[lo].to_u64()
+                let idx = s.free[fv].idx.to_u64()
+                let p = sbs_d3p(s.moved[idx])
+                let coord = if ax == 0u64 {
+                    p[0u64]
+                } else if ax == 1u64 {
+                    p[1u64]
+                } else {
+                    p[2u64]
+                }
+                if coord < mid_val {
+                    lo = lo + 1u64
+                } else {
+                    hi = hi - 1u64
+                    let tmp = s.bvh_order[lo]
+                    s.bvh_order[lo] = s.bvh_order[hi]
+                    s.bvh_order[hi] = tmp
+                }
+            }
+            let split = if lo == start || lo == start + count {
+                start + count / 2u64
+            } else {
+                lo
+            }
+            let left = s.opp_nodes.len()
+            s.opp_nodes.push(OppNode {
+                pmin: [0.0f64, 0.0f64, 0.0f64],
+                pmax: [0.0f64, 0.0f64, 0.0f64],
+                nmin: [0.0f64, 0.0f64, 0.0f64],
+                nmax: [0.0f64, 0.0f64, 0.0f64],
+                max_step: 0.0f64,
+                left: 0u64,
+                right: 0u64,
+                start: start,
+                count: split - start,
+            })
+            let right = s.opp_nodes.len()
+            s.opp_nodes.push(OppNode {
+                pmin: [0.0f64, 0.0f64, 0.0f64],
+                pmax: [0.0f64, 0.0f64, 0.0f64],
+                nmin: [0.0f64, 0.0f64, 0.0f64],
+                nmax: [0.0f64, 0.0f64, 0.0f64],
+                max_step: 0.0f64,
+                left: 0u64,
+                right: 0u64,
+                start: split,
+                count: start + count - split,
+            })
+            s.opp_nodes[ni].left = left
+            s.opp_nodes[ni].right = right
+            s.opp_nodes[ni].count = 0u64
+            s.bvh_stack.push(right)
+            s.bvh_stack.push(left)
+        }
+    }
+    s.bvh_ready = true
+}
+
+priv fn sbs_bvh_refit_steps(mut s: Scratch) {
+    let nf = s.free.len()
+    let fi = 0u64
+    while fi < nf {
+        s.step_len[fi] = ba_cloth_gpu.d3_len(s.step[fi])
+        fi = fi + 1u64
+    }
+    let num = s.opp_nodes.len()
+    let ni = num
+    while ni > 0u64 {
+        ni = ni - 1u64
+        let count = s.opp_nodes[ni].count
+        if count > 0u64 {
+            let start = s.opp_nodes[ni].start
+            let mx = 0.0f64
+            let k = start
+            let ke = start + count
+            while k < ke {
+                let sl = s.step_len[s.bvh_order[k].to_u64()]
+                if sl > mx {
+                    mx = sl
+                }
+                k = k + 1u64
+            }
+            s.opp_nodes[ni].max_step = mx
+        } else {
+            let l = s.opp_nodes[ni].left
+            let r = s.opp_nodes[ni].right
+            let ml = s.opp_nodes[l].max_step
+            let mr = s.opp_nodes[r].max_step
+            s.opp_nodes[ni].max_step = std.f64.max(ml, mr)
+        }
+    }
+}
+
+priv fn sbs_eval_opp_limits(mut s: Scratch, collect_opp: bool) -> bool {
+    let nf = s.free.len()
+    sbs_bvh_refit_steps(mut s)
+    if collect_opp {
+        let zi = 0u64
+        while zi < nf {
+            s.opp_sum[zi] = [0.0f64, 0.0f64, 0.0f64]
+            s.opp_cnt[zi] = 0u64
+            zi = zi + 1u64
+        }
+    }
+    if !s.bvh_ready || s.opp_nodes.len() == 0u64 {
+        return false
+    }
+    let any = false
+    let u = 0u64
+    while u < nf {
+        let su_len = s.step_len[u]
+        let tu = s.sdir[u]
+        let tu2 = ba_cloth_gpu.d3_len2(tu)
+        if tu2 == 0.0f64 {
+            u = u + 1u64
+            continue
+        }
+        let tun = ba_cloth_gpu.d3_scale(tu, 1.0f64 / std.f64.sqrt(tu2))
+        let reg_u = s.free[u].r#region.to_u64()
+        let raw_u = s.raw_res[reg_u]
+        let push_u = if raw_u == 0.0f64 {
+            0.0f64
+        } else {
+            -std.f64.signum(raw_u)
+        }
+        let idx_u = s.free[u].idx.to_u64()
+        let pu = sbs_d3p(s.moved[idx_u])
+        let ru = sbs_d3p(s.rest[idx_u])
+        s.bvh_stack.clear()
+        s.bvh_stack.push(0u64)
+        while s.bvh_stack.len() > 0u64 {
+            let ni = s.bvh_stack.pop() ?? 0u64
+            let max_step = s.opp_nodes[ni].max_step
+            let reach = (su_len + max_step) / sbs_CHORD_STEP_MAX
+            if reach <= 0.0f64 {
+                continue
+            }
+            if sbs_min_dot_box(
+                tun,
+                s.opp_nodes[ni].nmin,
+                s.opp_nodes[ni].nmax,
+            ) >= sbs_OPP_COS {
+                continue
+            }
+            let reach2 = reach * reach
+            if std.f64.is_finite(reach2)
+                && sbs_aabb_dist2(pu, s.opp_nodes[ni].pmin, s.opp_nodes[ni].pmax) > reach2
+            {
+                continue
+            }
+            let count = s.opp_nodes[ni].count
+            if count == 0u64 {
+                s.bvh_stack.push(s.opp_nodes[ni].right)
+                s.bvh_stack.push(s.opp_nodes[ni].left)
+            } else {
+                let start = s.opp_nodes[ni].start
+                let k = start
+                let ke = start + count
+                while k < ke {
+                    let v = s.bvh_order[k].to_u64()
+                    if v > u {
+                        let tv = s.sdir[v]
+                        let tv2 = ba_cloth_gpu.d3_len2(tv)
+                        if tv2 > 0.0f64
+                            && ba_cloth_gpu.d3_dot(tu, tv)
+                                < sbs_OPP_COS * std.f64.sqrt(tu2 * tv2)
+                        {
+                            let idx_v = s.free[v].idx.to_u64()
+                            let pv = sbs_d3p(s.moved[idx_v])
+                            let c = ba_cloth_gpu.d3_sub(pv, pu)
+                            let c2 = ba_cloth_gpu.d3_len2(c)
+                            if c2 > 0.0f64 {
+                                let pair_reach = (su_len + s.step_len[v]) / sbs_CHORD_STEP_MAX
+                                let pr2 = pair_reach * pair_reach
+                                if !std.f64.is_finite(pr2) || c2 <= pr2 {
+                                    let reg_v = s.free[v].r#region.to_u64()
+                                    let raw_v = s.raw_res[reg_v]
+                                    let push_v = if raw_v == 0.0f64 {
+                                        0.0f64
+                                    } else {
+                                        -std.f64.signum(raw_v)
+                                    }
+                                    let su = s.step[u]
+                                    let sv = s.step[v]
+                                    let ds = ba_cloth_gpu.d3_sub(sv, su)
+                                    let closing = -ba_cloth_gpu.d3_dot(ds, c)
+                                    if closing > 0.0f64 {
+                                        let ds2 = ba_cloth_gpu.d3_len2(ds)
+                                        if closing * closing >= 0.25f64 * ds2 * c2 {
+                                            let dot_su = ba_cloth_gpu.d3_dot(su, c)
+                                            let dot_sv = ba_cloth_gpu.d3_dot(sv, c)
+                                            if dot_su >= 0.0f64 && dot_sv <= 0.0f64 {
+                                                let tu_c = ba_cloth_gpu.d3_dot(tu, c)
+                                                let tv_c = ba_cloth_gpu.d3_dot(tv, c)
+                                                let opposite_walls = (tu_c > 0.0f64 && tv_c < 0.0f64)
+                                                    || (tu_c < 0.0f64 && tv_c > 0.0f64)
+                                                let u_advances = dot_su > 0.0f64 && tu_c * push_u > 0.0f64
+                                                let v_advances = dot_sv < 0.0f64 && tv_c * push_v < 0.0f64
+                                                if opposite_walls && (u_advances || v_advances) {
+                                                    let mut_t = 1.0f64
+                                                    if closing > sbs_CHORD_STEP_MAX * c2 {
+                                                        let t1 = sbs_CHORD_STEP_MAX * c2 / closing
+                                                        if t1 < mut_t {
+                                                            mut_t = t1
+                                                        }
+                                                    }
+                                                    let r0 = ba_cloth_gpu.d3_sub(sbs_d3p(s.rest[idx_v]), ru)
+                                                    let r02 = ba_cloth_gpu.d3_len2(r0)
+                                                    if r02 > 0.0f64 && std.f64.is_finite(r02) {
+                                                        let cur_gap = ba_cloth_gpu.d3_dot(c, r0) / r02
+                                                        let rate = -ba_cloth_gpu.d3_dot(ds, r0) / r02
+                                                        if rate > 0.0f64 {
+                                                            if cur_gap <= sbs_CHORD_KEEP {
+                                                                mut_t = 0.0f64
+                                                            } else if cur_gap - rate < sbs_CHORD_KEEP {
+                                                                let t2 = (cur_gap - sbs_CHORD_KEEP) / rate
+                                                                if t2 < mut_t {
+                                                                    mut_t = t2
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if mut_t < 1.0f64 {
+                                                        let tt = std.f64.max(0.0f64, mut_t)
+                                                        any = true
+                                                        if tt < s.v_limit[u] {
+                                                            s.v_limit[u] = tt
+                                                        }
+                                                        if tt < s.v_limit[v] {
+                                                            s.v_limit[v] = tt
+                                                        }
+                                                        if collect_opp && reg_u == reg_v {
+                                                            let su_sum = s.opp_sum[u]
+                                                            s.opp_sum[u] = [
+                                                                su_sum[0u64] + tv[0u64],
+                                                                su_sum[1u64] + tv[1u64],
+                                                                su_sum[2u64] + tv[2u64],
+                                                            ]
+                                                            s.opp_cnt[u] = s.opp_cnt[u] + 1u64
+                                                            let sv_sum = s.opp_sum[v]
+                                                            s.opp_sum[v] = [
+                                                                sv_sum[0u64] + tu[0u64],
+                                                                sv_sum[1u64] + tu[1u64],
+                                                                sv_sum[2u64] + tu[2u64],
+                                                            ]
+                                                            s.opp_cnt[v] = s.opp_cnt[v] + 1u64
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+        }
+        u = u + 1u64
+    }
+    any
+}
+
+priv fn sbs_vert_in_contact(s: Scratch, fv_idx: u64, p: [f32; 3]) -> bool {
+    let fv = s.free[fv_idx]
+    let pd = sbs_d3p(p)
+    if sbs_plane_active(fv.plane_n, fv.plane_w, fv.plane_len2, p) {
+        return true
+    }
+    let reg = fv.r#region.to_u64()
+    let start = s.cap_offsets[reg]
+    let end = s.cap_offsets[reg + 1u64]
+    let reg_ids = s.cap_indices.view_of()[start..end]
+    let wild_ids = s.wild_caps.view_of()
+    let ri = 0u64
+    let wi = 0u64
+    while ri < reg_ids.len() || wi < wild_ids.len() {
+        let ci = if wi < wild_ids.len()
+            && (ri >= reg_ids.len() || wild_ids[wi] < reg_ids[ri])
+        {
+            let v = wild_ids[wi].to_u64()
+            wi = wi + 1u64
+            v
+        } else {
+            let v = reg_ids[ri].to_u64()
+            ri = ri + 1u64
+            v
+        }
+        let cap = s.caps[ci]
+        let ca = sbs_d3p(cap.a)
+        let cab = sbs_d3p(cap.ab)
+        let cab2 = ba_cloth_gpu.d3_len2(cab)
+        let t = if cab2 > 0.0f64 {
+            std.f64.clamp(
+                ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(pd, ca), cab) / cab2,
+                0.0f64,
+                1.0f64,
+            )
+        } else {
+            0.0f64
+        }
+        let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+        let dist = ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_sub(pd, origin))
+        let rad = cap.radius.to_f64()
+        let tol = 16.0f64 * std.f32.EPSILON.to_f64() * (rad + ba_cloth_gpu.d3_len(pd))
+        if dist <= rad + tol {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sbs_face_touches_contact(s: Scratch, afi: u64) -> bool {
+    let af = s.active[afi]
+    let cs = [af.i.to_u64(), af.j.to_u64(), af.k.to_u64()]
+    let j = 0u64
+    while j < 3u64 {
+        let fv = s.free_of[cs[j]]
+        if fv != std.u32.MAX {
+            let v = cs[j]
+            if sbs_vert_in_contact(s, fv.to_u64(), s.moved[v]) {
+                return true
+            }
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+priv fn sbs_lift_mid_planes(
+    s: Scratch,
+    a: u64,
+    b: u64,
+    c: u64,
+    mid_in: [f64; 3],
+) -> [f64; 3] {
+    let mid = [mid_in[0u64], mid_in[1u64], mid_in[2u64]]
+    let pass = 0u64
+    while pass < 2u64 {
+        let cs = [a, b, c]
+        let j = 0u64
+        while j < 3u64 {
+            let v = cs[j]
+            let fv = s.free_of[v]
+            if fv != std.u32.MAX {
+                let f = s.free[fv.to_u64()]
+                if f.plane_len2 > 0.0f32 && std.f32.is_finite(f.plane_len2) {
+                    let pn = sbs_d3p(f.plane_n)
+                    let pl2 = ba_cloth_gpu.d3_len2(pn)
+                    if pl2 > 0.0f64 && std.f64.is_finite(pl2) {
+                        let rv = sbs_d3p(s.rest[v])
+                        let pen = f.plane_w.to_f64() - ba_cloth_gpu.d3_dot(pn, ba_cloth_gpu.d3_add(rv, mid))
+                        if pen > 0.0f64 {
+                            let dmid = ba_cloth_gpu.d3_scale(pn, pen / pl2)
+                            mid[0u64] = mid[0u64] + dmid[0u64]
+                            mid[1u64] = mid[1u64] + dmid[1u64]
+                            mid[2u64] = mid[2u64] + dmid[2u64]
+                        }
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+        pass = pass + 1u64
+    }
+    mid
+}
+
+priv fn sbs_capsule_lift_mid(
+    s: Scratch,
+    a: u64,
+    b: u64,
+    c: u64,
+    mid_in: [f64; 3],
+) -> [f64; 3] fails { ba_cloth_gpu.Error } {
+    let mid = [mid_in[0u64], mid_in[1u64], mid_in[2u64]]
+    let pass = 0u64
+    while pass < 2u64 {
+        let cs = [a, b, c]
+        let j = 0u64
+        while j < 3u64 {
+            let v = cs[j]
+            let fv = s.free_of[v]
+            if fv != std.u32.MAX {
+                let rv = sbs_d3p(s.rest[v])
+                let q0f = sbs_f32p(ba_cloth_gpu.d3_add(rv, mid))
+                if ba_cloth_gpu.v3_is_finite(q0f) {
+                    let q1 = sbs_apply_contact_feasible(s, fv.to_u64(), q0f)?
+                    let dq = ba_cloth_gpu.d3_sub(sbs_d3p(q1), sbs_d3p(q0f))
+                    let dm = ba_cloth_gpu.d3_add(mid, dq)
+                    mid[0u64] = dm[0u64]
+                    mid[1u64] = dm[1u64]
+                    mid[2u64] = dm[2u64]
+                }
+            }
+            j = j + 1u64
+        }
+        pass = pass + 1u64
+    }
+    mid
+}
+
+priv fn sbs_face_contact_blocked(s: Scratch, afi: u64) -> bool fails { ba_cloth_gpu.Error } {
+    if !sbs_face_touches_contact(s, afi) {
+        return false
+    }
+    let af = s.active[afi]
+    let a = af.i.to_u64()
+    let b = af.j.to_u64()
+    let c = af.k.to_u64()
+    let fa = s.free_of[a]
+    let fb = s.free_of[b]
+    let fc = s.free_of[c]
+    let free = (if fa != std.u32.MAX { 1.0f64 } else { 0.0f64 })
+        + (if fb != std.u32.MAX { 1.0f64 } else { 0.0f64 })
+        + (if fc != std.u32.MAX { 1.0f64 } else { 0.0f64 })
+    let mid = [0.0f64, 0.0f64, 0.0f64]
+    if free == 3.0f64 {
+        let da = ba_cloth_gpu.d3_sub(sbs_d3p(s.moved[a]), sbs_d3p(s.rest[a]))
+        let db = ba_cloth_gpu.d3_sub(sbs_d3p(s.moved[b]), sbs_d3p(s.rest[b]))
+        let dc = ba_cloth_gpu.d3_sub(sbs_d3p(s.moved[c]), sbs_d3p(s.rest[c]))
+        let m0 = ba_cloth_gpu.d3_scale(
+            ba_cloth_gpu.d3_add(ba_cloth_gpu.d3_add(da, db), dc),
+            1.0f64 / 3.0f64,
+        )
+        let m1 = sbs_lift_mid_planes(s, a, b, c, m0)
+        let m2 = sbs_capsule_lift_mid(s, a, b, c, m1)?
+        mid[0u64] = m2[0u64]
+        mid[1u64] = m2[1u64]
+        mid[2u64] = m2[2u64]
+    }
+    let qa = if fa != std.u32.MAX {
+        let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[a]), mid))
+        if !ba_cloth_gpu.v3_is_finite(q) { [s.rest[a][0u64], s.rest[a][1u64], s.rest[a][2u64]] } else { sbs_apply_contact_feasible(s, fa.to_u64(), q)? }
+    } else {
+        [s.rest[a][0u64], s.rest[a][1u64], s.rest[a][2u64]]
+    }
+    let qb = if fb != std.u32.MAX {
+        let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[b]), mid))
+        if !ba_cloth_gpu.v3_is_finite(q) { [s.rest[b][0u64], s.rest[b][1u64], s.rest[b][2u64]] } else { sbs_apply_contact_feasible(s, fb.to_u64(), q)? }
+    } else {
+        [s.rest[b][0u64], s.rest[b][1u64], s.rest[b][2u64]]
+    }
+    let qc = if fc != std.u32.MAX {
+        let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[c]), mid))
+        if !ba_cloth_gpu.v3_is_finite(q) { [s.rest[c][0u64], s.rest[c][1u64], s.rest[c][2u64]] } else { sbs_apply_contact_feasible(s, fc.to_u64(), q)? }
+    } else {
+        [s.rest[c][0u64], s.rest[c][1u64], s.rest[c][2u64]]
+    }
+    let kk = sbs_tri_kept(qa, qb, qc, s.face_n0[afi], s.face_inv[afi])
+    if kk >= sbs_AREA_FLOOR {
+        return false
+    }
+    // Local contraction-feasibility heuristic (not a global proof of
+    // infeasibility for arbitrary non-convex multi-capsule obstacles): it
+    // only reports whether contracting toward rest + mid or rest can open
+    // the face, so an unresolved contact-pinned face does not collapse an
+    // entire connected component.
+    if free == 3.0f64 {
+        let k_rest = sbs_face_zero_kept(s, afi, [0.0f64, 0.0f64, 0.0f64])?
+        if k_rest >= sbs_AREA_FLOOR {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sbs_open_eval(
+    s: Scratch,
+    a: u64,
+    b: u64,
+    c: u64,
+    fa: u32,
+    fb: u32,
+    fc: u32,
+    qa: [f64; 3],
+    qb: [f64; 3],
+    qc: [f64; 3],
+    n0: [f64; 3],
+    inv_nn: f64,
+) -> OpenEval fails { ba_cloth_gpu.Error } {
+    let bad = [0.0f32, 0.0f32, 0.0f32]
+    let pa = if fa != std.u32.MAX {
+        if !ba_cloth_gpu.d3_is_finite(qa) {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        let q = sbs_f32p(qa)
+        if !ba_cloth_gpu.v3_is_finite(q) {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        let oldp = [s.moved[a][0u64], s.moved[a][1u64], s.moved[a][2u64]]
+        let old_pen = sbs_contact_excess_pen(s, fa.to_u64(), oldp)
+        let m = sbs_apply_contact_feasible(s, fa.to_u64(), q)?
+        if sbs_contact_excess_pen(s, fa.to_u64(), m) > old_pen {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        m
+    } else {
+        [s.rest[a][0u64], s.rest[a][1u64], s.rest[a][2u64]]
+    }
+    let pb = if fb != std.u32.MAX {
+        if !ba_cloth_gpu.d3_is_finite(qb) {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        let q = sbs_f32p(qb)
+        if !ba_cloth_gpu.v3_is_finite(q) {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        let oldp = [s.moved[b][0u64], s.moved[b][1u64], s.moved[b][2u64]]
+        let old_pen = sbs_contact_excess_pen(s, fb.to_u64(), oldp)
+        let m = sbs_apply_contact_feasible(s, fb.to_u64(), q)?
+        if sbs_contact_excess_pen(s, fb.to_u64(), m) > old_pen {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        m
+    } else {
+        [s.rest[b][0u64], s.rest[b][1u64], s.rest[b][2u64]]
+    }
+    let pc = if fc != std.u32.MAX {
+        if !ba_cloth_gpu.d3_is_finite(qc) {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        let q = sbs_f32p(qc)
+        if !ba_cloth_gpu.v3_is_finite(q) {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        let oldp = [s.moved[c][0u64], s.moved[c][1u64], s.moved[c][2u64]]
+        let old_pen = sbs_contact_excess_pen(s, fc.to_u64(), oldp)
+        let m = sbs_apply_contact_feasible(s, fc.to_u64(), q)?
+        if sbs_contact_excess_pen(s, fc.to_u64(), m) > old_pen {
+            return OpenEval { valid: false, kk: 0.0f64, pa: bad, pb: bad, pc: bad }
+        }
+        m
+    } else {
+        [s.rest[c][0u64], s.rest[c][1u64], s.rest[c][2u64]]
+    }
+    let kk = sbs_tri_kept(pa, pb, pc, n0, inv_nn)
+    OpenEval { valid: true, kk: kk, pa: pa, pb: pb, pc: pc }
+}
+
+priv fn sbs_open_consider(
+    s: Scratch,
+    a: u64,
+    b: u64,
+    c: u64,
+    fa: u32,
+    fb: u32,
+    fc: u32,
+    qa: [f64; 3],
+    qb: [f64; 3],
+    qc: [f64; 3],
+    n0: [f64; 3],
+    inv_nn: f64,
+    goal: f64,
+    slack: f64,
+    have_in: bool,
+    best_k_in: f64,
+    bpa_in: [f32; 3],
+    bpb_in: [f32; 3],
+    bpc_in: [f32; 3],
+) -> OpenTry fails { ba_cloth_gpu.Error } {
+    let ev = sbs_open_eval(s, a, b, c, fa, fb, fc, qa, qb, qc, n0, inv_nn)?
+    let hit = false
+    let have = have_in
+    let best_k = best_k_in
+    let pa = [bpa_in[0u64], bpa_in[1u64], bpa_in[2u64]]
+    let pb = [bpb_in[0u64], bpb_in[1u64], bpb_in[2u64]]
+    let pc = [bpc_in[0u64], bpc_in[1u64], bpc_in[2u64]]
+    let kk = -std.f64.INFINITY
+    if ev.valid {
+        kk = ev.kk
+        if ev.kk >= goal - slack {
+            hit = true
+            have = true
+            best_k = ev.kk
+            pa = [ev.pa[0u64], ev.pa[1u64], ev.pa[2u64]]
+            pb = [ev.pb[0u64], ev.pb[1u64], ev.pb[2u64]]
+            pc = [ev.pc[0u64], ev.pc[1u64], ev.pc[2u64]]
+        } else if ev.kk > best_k_in + 1.0e-9f64 {
+            have = true
+            best_k = ev.kk
+            pa = [ev.pa[0u64], ev.pa[1u64], ev.pa[2u64]]
+            pb = [ev.pb[0u64], ev.pb[1u64], ev.pb[2u64]]
+            pc = [ev.pc[0u64], ev.pc[1u64], ev.pc[2u64]]
+        }
+    }
+    OpenTry { hit: hit, kk: kk, have: have, best_k: best_k, pa: pa, pb: pb, pc: pc }
+}
+
+priv fn sbs_wrap_angle(a: f64) -> f64 {
+    let ta = a
+    let twopi = 2.0f64 * std.f64.PI
+    while ta > std.f64.PI {
+        ta = ta - twopi
+    }
+    while ta < -std.f64.PI {
+        ta = ta + twopi
+    }
+    ta
+}
+
+priv fn sbs_cap_pose_escape(
+    mut s: Scratch,
+    fv_idx: u64,
+    pv: [f64; 3],
+    gv: [f64; 3],
+    n0: [f64; 3],
+    need: f64,
+) -> (bool, [f32; 3], bool, [f32; 3]) fails { ba_cloth_gpu.Error } {
+    let fv = s.free[fv_idx]
+    let idx = fv.idx.to_u64()
+    let reg = fv.r#region.to_u64()
+    let start = s.cap_offsets[reg]
+    let end = s.cap_offsets[reg + 1u64]
+    let reg_ids = s.cap_indices.view_of()[start..end]
+    let wild_ids = s.wild_caps.view_of()
+    let pvf = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
+    let old_pen = sbs_contact_excess_pen(s, fv_idx, pvf)
+    s.cap_q.clear()
+    s.cap_ref.clear()
+    let ri = 0u64
+    let wi = 0u64
+    while ri < reg_ids.len() || wi < wild_ids.len() {
+        let ci = if wi < wild_ids.len()
+            && (ri >= reg_ids.len() || wild_ids[wi] < reg_ids[ri])
+        {
+            let vv = wild_ids[wi].to_u64()
+            wi = wi + 1u64
+            vv
+        } else {
+            let vv = reg_ids[ri].to_u64()
+            ri = ri + 1u64
+            vv
+        }
+        let cap = s.caps[ci]
+        let rad = cap.radius.to_f64()
+        if rad > 0.0f64 && !s.cap_seen[ci] {
+            let ca = sbs_d3p(cap.a)
+            let cab = sbs_d3p(cap.ab)
+            let cab2 = ba_cloth_gpu.d3_len2(cab)
+            let t = if cab2 > 0.0f64 {
+                std.f64.clamp(
+                    ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(pv, ca), cab) / cab2,
+                    0.0f64,
+                    1.0f64,
+                )
+            } else {
+                0.0f64
+            }
+            let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+            let dv = ba_cloth_gpu.d3_sub(pv, origin)
+            let dist = ba_cloth_gpu.d3_len(dv)
+            let tol = 16.0f64 * std.f32.EPSILON.to_f64()
+                * (rad + ba_cloth_gpu.d3_len(pv))
+            if dist <= rad + tol {
+                let blocking = if dist == 0.0f64 {
+                    true
+                } else {
+                    let nc = ba_cloth_gpu.d3_scale(dv, 1.0f64 / dist)
+                    ba_cloth_gpu.d3_dot(gv, nc) < 0.0f64
+                }
+                if blocking {
+                    s.cap_seen[ci] = true
+                    s.cap_q.push(ci.to_u32())
+                    s.cap_ref.push([pv[0u64], pv[1u64], pv[2u64]])
+                }
+            }
+        }
+    }
+    let arc_found = false
+    let arc_q = [0.0f32, 0.0f32, 0.0f32]
+    let arc_d2 = std.f64.INFINITY
+    let dot_found = false
+    let dot_q = [0.0f32, 0.0f32, 0.0f32]
+    let dot_val = -std.f64.INFINITY
+    let dot_d2 = std.f64.INFINITY
+    let pole_found = false
+    let pole_q = [0.0f32, 0.0f32, 0.0f32]
+    let pole_val = -std.f64.INFINITY
+    let pole_d2 = std.f64.INFINITY
+    let qi = 0u64
+    while qi < s.cap_q.len() {
+        let ci = s.cap_q[qi].to_u64()
+        let ref_p = s.cap_ref[qi]
+        let cap = s.caps[ci]
+        let rad = cap.radius.to_f64()
+        if rad > 0.0f64 {
+            let ca = sbs_d3p(cap.a)
+            let cab = sbs_d3p(cap.ab)
+            let cab2 = ba_cloth_gpu.d3_len2(cab)
+            let t = if cab2 > 0.0f64 {
+                std.f64.clamp(
+                    ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(ref_p, ca), cab) / cab2,
+                    0.0f64,
+                    1.0f64,
+                )
+            } else {
+                0.0f64
+            }
+            let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+            let dv = ba_cloth_gpu.d3_sub(pv, origin)
+            let dist = ba_cloth_gpu.d3_len(dv)
+            let nc = if dist > 0.0f64 && std.f64.is_finite(dist) {
+                ba_cloth_gpu.d3_scale(dv, 1.0f64 / dist)
+            } else {
+                let gl = ba_cloth_gpu.d3_len(gv)
+                if gl > 0.0f64 {
+                    ba_cloth_gpu.d3_scale(gv, -1.0f64 / gl)
+                } else {
+                    [0.0f64, 0.0f64, 1.0f64]
+                }
+            }
+            let n02 = ba_cloth_gpu.d3_len2(n0)
+            let t1_raw = ba_cloth_gpu.d3_cross(n0, nc)
+            let t1r2 = ba_cloth_gpu.d3_len2(t1_raw)
+            let t1 = if t1r2 > 1.0e-12f64 * n02 && t1r2 > 0.0f64
+                && std.f64.is_finite(t1r2)
+            {
+                ba_cloth_gpu.d3_scale(t1_raw, 1.0f64 / std.f64.sqrt(t1r2))
+            } else {
+                let sign = std.f64.signum(nc[2u64])
+                let a_d = -1.0f64 / (sign + nc[2u64])
+                let b_d = nc[0u64] * nc[1u64] * a_d
+                [b_d, sign + nc[1u64] * nc[1u64] * a_d, -nc[1u64]]
+            }
+            let t2 = ba_cloth_gpu.d3_cross(nc, t1)
+            let ax = 0u64
+            while ax < 3u64 {
+                let c3raw = ba_cloth_gpu.d3_cross(cab, nc)
+                let c3l2 = ba_cloth_gpu.d3_len2(c3raw)
+                let has_axis = if ax < 2u64 {
+                    true
+                } else {
+                    cab2 > 0.0f64 && c3l2 > 0.0f64 && std.f64.is_finite(c3l2)
+                }
+                if has_axis {
+                    let td = if ax == 0u64 {
+                        t1
+                    } else if ax == 1u64 {
+                        t2
+                    } else {
+                        ba_cloth_gpu.d3_scale(c3raw, 1.0f64 / std.f64.sqrt(c3l2))
+                    }
+                    let ca_g = rad * ba_cloth_gpu.d3_dot(gv, nc)
+                    let cb_g = rad * ba_cloth_gpu.d3_dot(gv, td)
+                    let amp = std.f64.sqrt(ca_g * ca_g + cb_g * cb_g)
+                    let rhs = need
+                        - ba_cloth_gpu.d3_dot(gv, ba_cloth_gpu.d3_sub(origin, pv))
+                    if amp > 0.0f64 {
+                        let base_ok = rhs <= amp
+                        let phi_c = std.f64.atan2(cb_g, ca_g)
+                        let near_c = 0.0f64
+                        let far_c = 0.0f64
+                        if base_ok {
+                            let ratio = std.f64.clamp(rhs / amp, -1.0f64, 1.0f64)
+                            let dth = std.f64.acos(ratio)
+                            let th1 = sbs_wrap_angle(phi_c + dth)
+                            let th2 = sbs_wrap_angle(phi_c - dth)
+                            if std.f64.abs(th1) <= std.f64.abs(th2) {
+                                near_c = th1
+                                far_c = th2
+                            } else {
+                                near_c = th2
+                                far_c = th1
+                            }
+                        }
+                        let cnt = if base_ok { 3u64 } else { 1u64 }
+                        let ti = 0u64
+                        while ti < cnt {
+                            let th = if !base_ok {
+                                phi_c
+                            } else if ti == 0u64 {
+                                near_c
+                            } else if ti == 1u64 {
+                                far_c
+                            } else {
+                                phi_c
+                            }
+                            let qv = ba_cloth_gpu.d3_add(
+                                origin,
+                                ba_cloth_gpu.d3_add(
+                                    ba_cloth_gpu.d3_scale(nc, rad * std.f64.cos(th)),
+                                    ba_cloth_gpu.d3_scale(td, rad * std.f64.sin(th)),
+                                ),
+                            )
+                            let qf = sbs_f32p(qv)
+                            let accepted = false
+                            if ba_cloth_gpu.v3_is_finite(qf) {
+                                let cq = sbs_apply_contact_feasible(s, fv_idx, qf)?
+                                let cpen = sbs_contact_excess_pen(s, fv_idx, cq)
+                                let cqd = sbs_d3p(cq)
+                                let dotv = ba_cloth_gpu.d3_dot(
+                                    gv,
+                                    ba_cloth_gpu.d3_sub(cqd, pv),
+                                )
+                                if cpen <= old_pen && dotv > 0.0f64 {
+                                    accepted = true
+                                    let d2 = ba_cloth_gpu.d3_len2(
+                                        ba_cloth_gpu.d3_sub(cqd, pv),
+                                    )
+                                    if dotv >= 0.5f64 * need {
+                                        if !arc_found || d2 < arc_d2 {
+                                            arc_found = true
+                                            arc_q = [cq[0u64], cq[1u64], cq[2u64]]
+                                            arc_d2 = d2
+                                        }
+                                    }
+                                    if !dot_found || dotv > dot_val
+                                        || (dotv == dot_val && d2 < dot_d2)
+                                    {
+                                        dot_found = true
+                                        dot_q = [cq[0u64], cq[1u64], cq[2u64]]
+                                        dot_val = dotv
+                                        dot_d2 = d2
+                                    }
+                                    if !pole_found || dotv > pole_val
+                                        || (dotv == pole_val && d2 < pole_d2)
+                                    {
+                                        pole_found = true
+                                        pole_q = [cq[0u64], cq[1u64], cq[2u64]]
+                                        pole_val = dotv
+                                        pole_d2 = d2
+                                    }
+                                }
+                            }
+                            if !accepted && ba_cloth_gpu.d3_is_finite(qv) {
+                                let qv_len = ba_cloth_gpu.d3_len(qv)
+                                let rj = 0u64
+                                let wj = 0u64
+                                while rj < reg_ids.len() || wj < wild_ids.len() {
+                                    let cj = if wj < wild_ids.len()
+                                        && (rj >= reg_ids.len() || wild_ids[wj] < reg_ids[rj])
+                                    {
+                                        let vv = wild_ids[wj].to_u64()
+                                        wj = wj + 1u64
+                                        vv
+                                    } else {
+                                        let vv = reg_ids[rj].to_u64()
+                                        rj = rj + 1u64
+                                        vv
+                                    }
+                                    if !s.cap_seen[cj] {
+                                        let capj = s.caps[cj]
+                                        let radj = capj.radius.to_f64()
+                                        if radj > 0.0f64 {
+                                            let caj = sbs_d3p(capj.a)
+                                            let cabj = sbs_d3p(capj.ab)
+                                            let cabj2 = ba_cloth_gpu.d3_len2(cabj)
+                                            let tj = if cabj2 > 0.0f64 {
+                                                std.f64.clamp(
+                                                    ba_cloth_gpu.d3_dot(
+                                                        ba_cloth_gpu.d3_sub(qv, caj),
+                                                        cabj,
+                                                    ) / cabj2,
+                                                    0.0f64,
+                                                    1.0f64,
+                                                )
+                                            } else {
+                                                0.0f64
+                                            }
+                                            let origj = ba_cloth_gpu.d3_add(
+                                                caj,
+                                                ba_cloth_gpu.d3_scale(cabj, tj),
+                                            )
+                                            let distj = ba_cloth_gpu.d3_len(
+                                                ba_cloth_gpu.d3_sub(qv, origj),
+                                            )
+                                            let tolj = 16.0f64
+                                                * std.f32.EPSILON.to_f64()
+                                                * (radj + qv_len)
+                                            if distj < radj + tolj {
+                                                s.cap_seen[cj] = true
+                                                s.cap_q.push(cj.to_u32())
+                                                s.cap_ref.push([
+                                                    qv[0u64], qv[1u64], qv[2u64],
+                                                ])
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ti = ti + 1u64
+                        }
+                    }
+                }
+                ax = ax + 1u64
+            }
+        }
+        qi = qi + 1u64
+    }
+    let qci = 0u64
+    while qci < s.cap_q.len() {
+        s.cap_seen[s.cap_q[qci].to_u64()] = false
+        qci = qci + 1u64
+    }
+    s.cap_q.clear()
+    s.cap_ref.clear()
+    let found = arc_found || dot_found
+    let fq = if arc_found { arc_q } else { dot_q }
+    (found, fq, pole_found, pole_q)
+}
+
+priv fn sbs_open_consider_corner(
+    s: Scratch,
+    slot: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    fa: u32,
+    fb: u32,
+    fc: u32,
+    pa: [f64; 3],
+    pb: [f64; 3],
+    pc: [f64; 3],
+    qv: [f64; 3],
+    n0: [f64; 3],
+    inv_nn: f64,
+    goal: f64,
+    slack: f64,
+    have_in: bool,
+    best_k_in: f64,
+    bpa_in: [f32; 3],
+    bpb_in: [f32; 3],
+    bpc_in: [f32; 3],
+) -> OpenTry fails { ba_cloth_gpu.Error } {
+    let qa = [pa[0u64], pa[1u64], pa[2u64]]
+    let qb = [pb[0u64], pb[1u64], pb[2u64]]
+    let qc = [pc[0u64], pc[1u64], pc[2u64]]
+    if slot == 0u64 {
+        qa[0u64] = qv[0u64]
+        qa[1u64] = qv[1u64]
+        qa[2u64] = qv[2u64]
+    } else if slot == 1u64 {
+        qb[0u64] = qv[0u64]
+        qb[1u64] = qv[1u64]
+        qb[2u64] = qv[2u64]
+    } else {
+        qc[0u64] = qv[0u64]
+        qc[1u64] = qv[1u64]
+        qc[2u64] = qv[2u64]
+    }
+    sbs_open_consider(
+        s, a, b, c, fa, fb, fc, qa, qb, qc, n0, inv_nn, goal, slack,
+        have_in, best_k_in, bpa_in, bpb_in, bpc_in,
+    )?
+}
+
+priv fn sbs_open_commit(
+    mut s: Scratch,
+    a: u64,
+    b: u64,
+    c: u64,
+    fa: u32,
+    fb: u32,
+    fc: u32,
+    pa: [f32; 3],
+    pb: [f32; 3],
+    pc: [f32; 3],
+) -> bool {
+    let changed = false
+    if fa != std.u32.MAX {
+        let cur = [s.moved[a][0u64], s.moved[a][1u64], s.moved[a][2u64]]
+        if !sbs_v3_same(cur, pa) {
+            changed = true
+        }
+    }
+    if fb != std.u32.MAX {
+        let cur = [s.moved[b][0u64], s.moved[b][1u64], s.moved[b][2u64]]
+        if !sbs_v3_same(cur, pb) {
+            changed = true
+        }
+    }
+    if fc != std.u32.MAX {
+        let cur = [s.moved[c][0u64], s.moved[c][1u64], s.moved[c][2u64]]
+        if !sbs_v3_same(cur, pc) {
+            changed = true
+        }
+    }
+    if !changed {
+        return false
+    }
+    if fa != std.u32.MAX {
+        s.moved[a] = [pa[0u64], pa[1u64], pa[2u64]]
+        s.disp[a] = ba_cloth_gpu.v3_sub(pa, s.rest[a])
+    }
+    if fb != std.u32.MAX {
+        s.moved[b] = [pb[0u64], pb[1u64], pb[2u64]]
+        s.disp[b] = ba_cloth_gpu.v3_sub(pb, s.rest[b])
+    }
+    if fc != std.u32.MAX {
+        s.moved[c] = [pc[0u64], pc[1u64], pc[2u64]]
+        s.disp[c] = ba_cloth_gpu.v3_sub(pc, s.rest[c])
+    }
+    s.strain_changed = true
+    true
+}
+
+priv fn sbs_open_face(mut s: Scratch, afi: u64, goal: f64, slack: f64) -> bool fails { ba_cloth_gpu.Error } {
+    let af = s.active[afi]
+    if s.face_inv[afi] == 0.0f64 {
+        return false
+    }
+    let kept = sbs_face_kept(s, afi)
+    if kept >= goal - slack {
+        return false
+    }
+    let a = af.i.to_u64()
+    let b = af.j.to_u64()
+    let c = af.k.to_u64()
+    let fa = s.free_of[a]
+    let fb = s.free_of[b]
+    let fc = s.free_of[c]
+    let wa = if fa != std.u32.MAX { 1.0f64 } else { 0.0f64 }
+    let wb = if fb != std.u32.MAX { 1.0f64 } else { 0.0f64 }
+    let wc = if fc != std.u32.MAX { 1.0f64 } else { 0.0f64 }
+    let free = wa + wb + wc
+    if free == 0.0f64 {
+        return false
+    }
+    let fn0 = s.face_n0[afi]
+    let n0 = [fn0[0u64], fn0[1u64], fn0[2u64]]
+    let inv_nn = s.face_inv[afi]
+    let paf = [s.moved[a][0u64], s.moved[a][1u64], s.moved[a][2u64]]
+    let pbf = [s.moved[b][0u64], s.moved[b][1u64], s.moved[b][2u64]]
+    let pcf = [s.moved[c][0u64], s.moved[c][1u64], s.moved[c][2u64]]
+    let ra = sbs_d3p(s.rest[a])
+    let rb = sbs_d3p(s.rest[b])
+    let rc = sbs_d3p(s.rest[c])
+    let pa = sbs_d3p(paf)
+    let pb = sbs_d3p(pbf)
+    let pc = sbs_d3p(pcf)
+    let da = ba_cloth_gpu.d3_sub(pa, ra)
+    let db = ba_cloth_gpu.d3_sub(pb, rb)
+    let dc = ba_cloth_gpu.d3_sub(pc, rc)
+    let e1 = ba_cloth_gpu.d3_sub(rb, ra)
+    let e2 = ba_cloth_gpu.d3_sub(rc, ra)
+    let x1 = ba_cloth_gpu.d3_sub(pb, pa)
+    let x2 = ba_cloth_gpu.d3_sub(pc, pa)
+    let f1 = ba_cloth_gpu.d3_sub(db, da)
+    let f2 = ba_cloth_gpu.d3_sub(dc, da)
+    let need = goal - kept
+    let have_best = false
+    let best_k = kept
+    let best_pa = [paf[0u64], paf[1u64], paf[2u64]]
+    let best_pb = [pbf[0u64], pbf[1u64], pbf[2u64]]
+    let best_pc = [pcf[0u64], pcf[1u64], pcf[2u64]]
+    let zero3 = [0.0f64, 0.0f64, 0.0f64]
+
+    // Method A: minimum-norm posed-plane gradient projected onto the
+    // active contact tangent cone along the common-mode nullspace.
+    let gb0 = ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_cross(e2, n0), inv_nn)
+    let gc0 = ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_cross(n0, e1), inv_nn)
+    let ga0 = ba_cloth_gpu.d3_neg(ba_cloth_gpu.d3_add(gb0, gc0))
+    let ma = if fa != std.u32.MAX { sbs_project_dir_contacts(s, fa.to_u64(), paf, ga0) } else { zero3 }
+    let mb = if fb != std.u32.MAX { sbs_project_dir_contacts(s, fb.to_u64(), pbf, gb0) } else { zero3 }
+    let mc = if fc != std.u32.MAX { sbs_project_dir_contacts(s, fc.to_u64(), pcf, gc0) } else { zero3 }
+    let h1 = ba_cloth_gpu.d3_sub(mb, ma)
+    let h2 = ba_cloth_gpu.d3_sub(mc, ma)
+    let slope = ba_cloth_gpu.d3_dot(
+        ba_cloth_gpu.d3_add(
+            ba_cloth_gpu.d3_cross(x1, h2),
+            ba_cloth_gpu.d3_cross(h1, x2),
+        ),
+        n0,
+    ) * inv_nn
+    let bend = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_cross(h1, h2), n0) * inv_nn
+    let full = ba_cloth_gpu.d3_len2(ma) + ba_cloth_gpu.d3_len2(mb) + ba_cloth_gpu.d3_len2(mc)
+    let disc = slope * slope + 4.0f64 * bend * need
+    if full > 0.0f64 && slope > 0.2f64 * full && disc >= 0.0f64 {
+        let root = std.f64.sqrt(std.f64.max(0.0f64, disc))
+        let denom = slope + root
+        if denom > 0.0f64 {
+            let step = 2.0f64 * need / denom
+            let reach = std.f64.max(
+                ba_cloth_gpu.d3_len2(ma),
+                std.f64.max(ba_cloth_gpu.d3_len2(mb), ba_cloth_gpu.d3_len2(mc)),
+            )
+            let apart = std.f64.max(
+                ba_cloth_gpu.d3_len2(f1),
+                std.f64.max(
+                    ba_cloth_gpu.d3_len2(f2),
+                    ba_cloth_gpu.d3_len2(ba_cloth_gpu.d3_sub(f2, f1)),
+                ),
+            )
+            if std.f64.is_finite(step) && step * step * reach <= 4.0f64 * apart {
+                let qa = ba_cloth_gpu.d3_add(pa, ba_cloth_gpu.d3_scale(ma, step))
+                let qb = ba_cloth_gpu.d3_add(pb, ba_cloth_gpu.d3_scale(mb, step))
+                let qc = ba_cloth_gpu.d3_add(pc, ba_cloth_gpu.d3_scale(mc, step))
+                let r = sbs_open_consider(
+                    s, a, b, c, fa, fb, fc, qa, qb, qc, n0, inv_nn, goal, slack,
+                    have_best, best_k, best_pa, best_pb, best_pc,
+                )?
+                if r.hit {
+                    if sbs_open_commit(mut s, a, b, c, fa, fb, fc, r.pa, r.pb, r.pc) {
+                        return true
+                    }
+                }
+                if r.have {
+                    have_best = true
+                    best_k = r.best_k
+                    best_pa = [r.pa[0u64], r.pa[1u64], r.pa[2u64]]
+                    best_pb = [r.pb[0u64], r.pb[1u64], r.pb[2u64]]
+                    best_pc = [r.pc[0u64], r.pc[1u64], r.pc[2u64]]
+                }
+            }
+        }
+    }
+
+    // Method B: common-mode-preserving differential contraction toward a
+    // contact-lifted mean displacement.
+    let mid0 = if free == 3.0f64 {
+        ba_cloth_gpu.d3_scale(
+            ba_cloth_gpu.d3_add(ba_cloth_gpu.d3_add(da, db), dc),
+            1.0f64 / 3.0f64,
+        )
+    } else {
+        zero3
+    }
+    let mid = if free == 3.0f64 {
+        sbs_lift_mid_planes(s, a, b, c, mid0)
+    } else {
+        zero3
+    }
+    let lin = ba_cloth_gpu.d3_dot(
+        ba_cloth_gpu.d3_add(
+            ba_cloth_gpu.d3_cross(e1, f2),
+            ba_cloth_gpu.d3_cross(f1, e2),
+        ),
+        n0,
+    ) * inv_nn
+    let quad = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_cross(f1, f2), n0) * inv_nn
+    let scale = sbs_safe_step_fraction(1.0f64, lin, quad, goal)
+    let qab = ba_cloth_gpu.d3_add(
+        ba_cloth_gpu.d3_add(ra, mid),
+        ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_sub(da, mid), scale),
+    )
+    let qbb = ba_cloth_gpu.d3_add(
+        ba_cloth_gpu.d3_add(rb, mid),
+        ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_sub(db, mid), scale),
+    )
+    let qcb = ba_cloth_gpu.d3_add(
+        ba_cloth_gpu.d3_add(rc, mid),
+        ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_sub(dc, mid), scale),
+    )
+    let rb_try = sbs_open_consider(
+        s, a, b, c, fa, fb, fc, qab, qbb, qcb, n0, inv_nn, goal, slack,
+        have_best, best_k, best_pa, best_pb, best_pc,
+    )?
+    if rb_try.hit {
+        if sbs_open_commit(mut s, a, b, c, fa, fb, fc, rb_try.pa, rb_try.pb, rb_try.pc) {
+            return true
+        }
+    }
+    if rb_try.have {
+        have_best = true
+        best_k = rb_try.best_k
+        best_pa = [rb_try.pa[0u64], rb_try.pa[1u64], rb_try.pa[2u64]]
+        best_pb = [rb_try.pb[0u64], rb_try.pb[1u64], rb_try.pb[2u64]]
+        best_pc = [rb_try.pc[0u64], rb_try.pc[1u64], rb_try.pc[2u64]]
+    }
+
+    if free == 3.0f64 {
+        // Method B2: capsule-lifted mean plus an exact zero-scale sliver test.
+        let midc = sbs_capsule_lift_mid(s, a, b, c, mid)?
+        let qac = ba_cloth_gpu.d3_add(
+            ba_cloth_gpu.d3_add(ra, midc),
+            ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_sub(da, midc), scale),
+        )
+        let qbc = ba_cloth_gpu.d3_add(
+            ba_cloth_gpu.d3_add(rb, midc),
+            ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_sub(db, midc), scale),
+        )
+        let qcc = ba_cloth_gpu.d3_add(
+            ba_cloth_gpu.d3_add(rc, midc),
+            ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_sub(dc, midc), scale),
+        )
+        let rc_try = sbs_open_consider(
+            s, a, b, c, fa, fb, fc, qac, qbc, qcc, n0, inv_nn, goal, slack,
+            have_best, best_k, best_pa, best_pb, best_pc,
+        )?
+        if rc_try.hit {
+            if sbs_open_commit(mut s, a, b, c, fa, fb, fc, rc_try.pa, rc_try.pb, rc_try.pc) {
+                return true
+            }
+        }
+        if rc_try.have {
+            have_best = true
+            best_k = rc_try.best_k
+            best_pa = [rc_try.pa[0u64], rc_try.pa[1u64], rc_try.pa[2u64]]
+            best_pb = [rc_try.pb[0u64], rc_try.pb[1u64], rc_try.pb[2u64]]
+            best_pc = [rc_try.pc[0u64], rc_try.pc[1u64], rc_try.pc[2u64]]
+        }
+        if rc_try.kk < goal - slack {
+            let qa0 = ba_cloth_gpu.d3_add(ra, midc)
+            let qb0 = ba_cloth_gpu.d3_add(rb, midc)
+            let qc0 = ba_cloth_gpu.d3_add(rc, midc)
+            let r0 = sbs_open_consider(
+                s, a, b, c, fa, fb, fc, qa0, qb0, qc0, n0, inv_nn, goal, slack,
+                have_best, best_k, best_pa, best_pb, best_pc,
+            )?
+            if r0.hit {
+                if sbs_open_commit(mut s, a, b, c, fa, fb, fc, r0.pa, r0.pb, r0.pc) {
+                    return true
+                }
+            }
+            if r0.have {
+                have_best = true
+                best_k = r0.best_k
+                best_pa = [r0.pa[0u64], r0.pa[1u64], r0.pa[2u64]]
+                best_pb = [r0.pb[0u64], r0.pb[1u64], r0.pb[2u64]]
+                best_pc = [r0.pc[0u64], r0.pc[1u64], r0.pc[2u64]]
+            }
+        }
+    } else {
+        // Method B3: fixed-rim sliver retry.
+        let r3 = sbs_open_consider(
+            s, a, b, c, fa, fb, fc, ra, rb, rc, n0, inv_nn, goal, slack,
+            have_best, best_k, best_pa, best_pb, best_pc,
+        )?
+        if r3.hit {
+            if sbs_open_commit(mut s, a, b, c, fa, fb, fc, r3.pa, r3.pb, r3.pc) {
+                return true
+            }
+        }
+        if r3.have {
+            have_best = true
+            best_k = r3.best_k
+            best_pa = [r3.pa[0u64], r3.pa[1u64], r3.pa[2u64]]
+            best_pb = [r3.pb[0u64], r3.pb[1u64], r3.pb[2u64]]
+            best_pc = [r3.pc[0u64], r3.pc[1u64], r3.pc[2u64]]
+        }
+    }
+
+    // Method C: unbounded-reach contact-cone gradient steps for pinned faces,
+    // with a dimensionless reach guard against nearly orthogonal gradients.
+    let max_e2 = std.f64.max(
+        ba_cloth_gpu.d3_len2(e1),
+        std.f64.max(
+            ba_cloth_gpu.d3_len2(e2),
+            ba_cloth_gpu.d3_len2(ba_cloth_gpu.d3_sub(e2, e1)),
+        ),
+    )
+    let max_d2 = std.f64.max(
+        ba_cloth_gpu.d3_len2(da),
+        std.f64.max(ba_cloth_gpu.d3_len2(db), ba_cloth_gpu.d3_len2(dc)),
+    )
+    let reach_bound = 16.0f64 * (max_e2 + max_d2)
+    if full > 0.0f64 && slope > 1.0e-6f64 * full && disc >= 0.0f64 {
+        let rootc = std.f64.sqrt(std.f64.max(0.0f64, disc))
+        let denomc = slope + rootc
+        if denomc > 0.0f64 {
+            let sc = 2.0f64 * need / denomc
+            let reach_c = std.f64.max(
+                ba_cloth_gpu.d3_len2(ma),
+                std.f64.max(ba_cloth_gpu.d3_len2(mb), ba_cloth_gpu.d3_len2(mc)),
+            )
+            if std.f64.is_finite(sc) && sc * sc * reach_c <= reach_bound {
+                let qa = ba_cloth_gpu.d3_add(pa, ba_cloth_gpu.d3_scale(ma, sc))
+                let qb = ba_cloth_gpu.d3_add(pb, ba_cloth_gpu.d3_scale(mb, sc))
+                let qc = ba_cloth_gpu.d3_add(pc, ba_cloth_gpu.d3_scale(mc, sc))
+                let r = sbs_open_consider(
+                    s, a, b, c, fa, fb, fc, qa, qb, qc, n0, inv_nn, goal, slack,
+                    have_best, best_k, best_pa, best_pb, best_pc,
+                )?
+                if r.hit {
+                    if sbs_open_commit(mut s, a, b, c, fa, fb, fc, r.pa, r.pb, r.pc) {
+                        return true
+                    }
+                }
+                if r.have {
+                    have_best = true
+                    best_k = r.best_k
+                    best_pa = [r.pa[0u64], r.pa[1u64], r.pa[2u64]]
+                    best_pb = [r.pb[0u64], r.pb[1u64], r.pb[2u64]]
+                    best_pc = [r.pc[0u64], r.pc[1u64], r.pc[2u64]]
+                }
+            }
+        }
+    }
+    let gbc = ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_cross(x2, n0), inv_nn)
+    let gcc = ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_cross(n0, x1), inv_nn)
+    let gac = ba_cloth_gpu.d3_neg(ba_cloth_gpu.d3_add(gbc, gcc))
+    let mac = if fa != std.u32.MAX { sbs_project_dir_contacts(s, fa.to_u64(), paf, gac) } else { zero3 }
+    let mbc = if fb != std.u32.MAX { sbs_project_dir_contacts(s, fb.to_u64(), pbf, gbc) } else { zero3 }
+    let mcc = if fc != std.u32.MAX { sbs_project_dir_contacts(s, fc.to_u64(), pcf, gcc) } else { zero3 }
+    let h1c = ba_cloth_gpu.d3_sub(mbc, mac)
+    let h2c = ba_cloth_gpu.d3_sub(mcc, mac)
+    let slopec = ba_cloth_gpu.d3_dot(
+        ba_cloth_gpu.d3_add(
+            ba_cloth_gpu.d3_cross(x1, h2c),
+            ba_cloth_gpu.d3_cross(h1c, x2),
+        ),
+        n0,
+    ) * inv_nn
+    let bendc = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_cross(h1c, h2c), n0) * inv_nn
+    let fullc = ba_cloth_gpu.d3_len2(mac) + ba_cloth_gpu.d3_len2(mbc) + ba_cloth_gpu.d3_len2(mcc)
+    let discc = slopec * slopec + 4.0f64 * bendc * need
+    if fullc > 0.0f64 && slopec > 1.0e-6f64 * fullc && discc >= 0.0f64 {
+        let rootcc = std.f64.sqrt(std.f64.max(0.0f64, discc))
+        let denomcc = slopec + rootcc
+        if denomcc > 0.0f64 {
+            let sc2 = 2.0f64 * need / denomcc
+            let reach_c2 = std.f64.max(
+                ba_cloth_gpu.d3_len2(mac),
+                std.f64.max(ba_cloth_gpu.d3_len2(mbc), ba_cloth_gpu.d3_len2(mcc)),
+            )
+            if std.f64.is_finite(sc2) && sc2 * sc2 * reach_c2 <= reach_bound {
+                let qa = ba_cloth_gpu.d3_add(pa, ba_cloth_gpu.d3_scale(mac, sc2))
+                let qb = ba_cloth_gpu.d3_add(pb, ba_cloth_gpu.d3_scale(mbc, sc2))
+                let qc = ba_cloth_gpu.d3_add(pc, ba_cloth_gpu.d3_scale(mcc, sc2))
+                let r = sbs_open_consider(
+                    s, a, b, c, fa, fb, fc, qa, qb, qc, n0, inv_nn, goal, slack,
+                    have_best, best_k, best_pa, best_pb, best_pc,
+                )?
+                if r.hit {
+                    if sbs_open_commit(mut s, a, b, c, fa, fb, fc, r.pa, r.pb, r.pc) {
+                        return true
+                    }
+                }
+                if r.have {
+                    have_best = true
+                    best_k = r.best_k
+                    best_pa = [r.pa[0u64], r.pa[1u64], r.pa[2u64]]
+                    best_pb = [r.pb[0u64], r.pb[1u64], r.pb[2u64]]
+                    best_pc = [r.pc[0u64], r.pc[1u64], r.pc[2u64]]
+                }
+            }
+        }
+    }
+
+    // Method D: closed-form capsule-arc slide around blocking saddles,
+    // chaining across overlapping capsules with a deterministic BFS.
+    let d_hit = false
+    let d_dist = std.f64.INFINITY
+    let d_pa = [best_pa[0u64], best_pa[1u64], best_pa[2u64]]
+    let d_pb = [best_pb[0u64], best_pb[1u64], best_pb[2u64]]
+    let d_pc = [best_pc[0u64], best_pc[1u64], best_pc[2u64]]
+    let slot = 0u64
+    while slot < 3u64 {
+        let v = if slot == 0u64 {
+            a
+        } else if slot == 1u64 {
+            b
+        } else {
+            c
+        }
+        let fv_raw = s.free_of[v]
+        if fv_raw != std.u32.MAX {
+            let fv = s.free[fv_raw.to_u64()]
+            let pv = sbs_d3p(s.moved[v])
+            let gv = if slot == 0u64 {
+                gac
+            } else if slot == 1u64 {
+                gbc
+            } else {
+                gcc
+            }
+            let reg = fv.r#region.to_u64()
+            let start = s.cap_offsets[reg]
+            let end = s.cap_offsets[reg + 1u64]
+            let reg_ids = s.cap_indices.view_of()[start..end]
+            let wild_ids = s.wild_caps.view_of()
+            s.cap_q.clear()
+            s.cap_ref.clear()
+            // Seed with every applicable capsule actively blocking gv at pv.
+            let ri = 0u64
+            let wi = 0u64
+            while ri < reg_ids.len() || wi < wild_ids.len() {
+                let ci = if wi < wild_ids.len()
+                    && (ri >= reg_ids.len() || wild_ids[wi] < reg_ids[ri])
+                {
+                    let vv = wild_ids[wi].to_u64()
+                    wi = wi + 1u64
+                    vv
+                } else {
+                    let vv = reg_ids[ri].to_u64()
+                    ri = ri + 1u64
+                    vv
+                }
+                let cap = s.caps[ci]
+                let rad = cap.radius.to_f64()
+                if rad > 0.0f64 && !s.cap_seen[ci] {
+                    let ca = sbs_d3p(cap.a)
+                    let cab = sbs_d3p(cap.ab)
+                    let cab2 = ba_cloth_gpu.d3_len2(cab)
+                    let t = if cab2 > 0.0f64 {
+                        std.f64.clamp(
+                            ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(pv, ca), cab) / cab2,
+                            0.0f64,
+                            1.0f64,
+                        )
+                    } else {
+                        0.0f64
+                    }
+                    let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+                    let dv = ba_cloth_gpu.d3_sub(pv, origin)
+                    let dist = ba_cloth_gpu.d3_len(dv)
+                    let tol = 16.0f64 * std.f32.EPSILON.to_f64()
+                        * (rad + ba_cloth_gpu.d3_len(pv))
+                    if dist <= rad + tol {
+                        let blocking = if dist == 0.0f64 {
+                            true
+                        } else {
+                            let nc = ba_cloth_gpu.d3_scale(dv, 1.0f64 / dist)
+                            ba_cloth_gpu.d3_dot(gv, nc) < 0.0f64
+                        }
+                        if blocking {
+                            s.cap_seen[ci] = true
+                            s.cap_q.push(ci.to_u32())
+                            s.cap_ref.push([pv[0u64], pv[1u64], pv[2u64]])
+                        }
+                    }
+                }
+            }
+            let qi = 0u64
+            while qi < s.cap_q.len() {
+                let ci = s.cap_q[qi].to_u64()
+                let ref_p = s.cap_ref[qi]
+                let cap = s.caps[ci]
+                let rad = cap.radius.to_f64()
+                if rad > 0.0f64 {
+                    let ca = sbs_d3p(cap.a)
+                    let cab = sbs_d3p(cap.ab)
+                    let cab2 = ba_cloth_gpu.d3_len2(cab)
+                    let t = if cab2 > 0.0f64 {
+                        std.f64.clamp(
+                            ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(ref_p, ca), cab) / cab2,
+                            0.0f64,
+                            1.0f64,
+                        )
+                    } else {
+                        0.0f64
+                    }
+                    let origin = ba_cloth_gpu.d3_add(ca, ba_cloth_gpu.d3_scale(cab, t))
+                    let dv = ba_cloth_gpu.d3_sub(pv, origin)
+                    let dist = ba_cloth_gpu.d3_len(dv)
+                    let nc = if dist > 0.0f64 && std.f64.is_finite(dist) {
+                        ba_cloth_gpu.d3_scale(dv, 1.0f64 / dist)
+                    } else {
+                        let gl = ba_cloth_gpu.d3_len(gv)
+                        if gl > 0.0f64 {
+                            ba_cloth_gpu.d3_scale(gv, -1.0f64 / gl)
+                        } else {
+                            [0.0f64, 0.0f64, 1.0f64]
+                        }
+                    }
+                    let n02 = ba_cloth_gpu.d3_len2(n0)
+                    let t1_raw = ba_cloth_gpu.d3_cross(n0, nc)
+                    let t1r2 = ba_cloth_gpu.d3_len2(t1_raw)
+                    let t1 = if t1r2 > 1.0e-12f64 * n02 && t1r2 > 0.0f64 {
+                        ba_cloth_gpu.d3_scale(t1_raw, 1.0f64 / std.f64.sqrt(t1r2))
+                    } else {
+                        let sign = std.f64.signum(nc[2u64])
+                        let a_d = -1.0f64 / (sign + nc[2u64])
+                        let b_d = nc[0u64] * nc[1u64] * a_d
+                        [b_d, sign + nc[1u64] * nc[1u64] * a_d, -nc[1u64]]
+                    }
+                    let t2 = ba_cloth_gpu.d3_cross(nc, t1)
+                    let ax = 0u64
+                    while ax < 3u64 {
+                        let c3raw = ba_cloth_gpu.d3_cross(cab, nc)
+                        let c3l2 = ba_cloth_gpu.d3_len2(c3raw)
+                        let has_axis = if ax < 2u64 {
+                            true
+                        } else {
+                            cab2 > 0.0f64 && c3l2 > 0.0f64 && std.f64.is_finite(c3l2)
+                        }
+                        if has_axis {
+                            let td = if ax == 0u64 {
+                                t1
+                            } else if ax == 1u64 {
+                                t2
+                            } else {
+                                ba_cloth_gpu.d3_scale(c3raw, 1.0f64 / std.f64.sqrt(c3l2))
+                            }
+                            let ca_g = rad * ba_cloth_gpu.d3_dot(gv, nc)
+                            let cb_g = rad * ba_cloth_gpu.d3_dot(gv, td)
+                            let amp = std.f64.sqrt(ca_g * ca_g + cb_g * cb_g)
+                            let rhs = need
+                                - ba_cloth_gpu.d3_dot(
+                                    gv,
+                                    ba_cloth_gpu.d3_sub(origin, pv),
+                                )
+                            if amp > 0.0f64 {
+                                let base_ok = rhs <= amp
+                                let phi_c = std.f64.atan2(cb_g, ca_g)
+                                let near_c = 0.0f64
+                                let far_c = 0.0f64
+                                if base_ok {
+                                    let ratio = std.f64.clamp(
+                                        rhs / amp, -1.0f64, 1.0f64,
+                                    )
+                                    let dth = std.f64.acos(ratio)
+                                    let th1 = sbs_wrap_angle(phi_c + dth)
+                                    let th2 = sbs_wrap_angle(phi_c - dth)
+                                    if std.f64.abs(th1) <= std.f64.abs(th2) {
+                                        near_c = th1
+                                        far_c = th2
+                                    } else {
+                                        near_c = th2
+                                        far_c = th1
+                                    }
+                                }
+                                let cnt = if base_ok { 3u64 } else { 1u64 }
+                                let ti = 0u64
+                                while ti < cnt {
+                                    let th = if !base_ok {
+                                        phi_c
+                                    } else if ti == 0u64 {
+                                        near_c
+                                    } else if ti == 1u64 {
+                                        far_c
+                                    } else {
+                                        phi_c
+                                    }
+                                    let qv = ba_cloth_gpu.d3_add(
+                                        origin,
+                                        ba_cloth_gpu.d3_add(
+                                            ba_cloth_gpu.d3_scale(
+                                                nc,
+                                                rad * std.f64.cos(th),
+                                            ),
+                                            ba_cloth_gpu.d3_scale(
+                                                td,
+                                                rad * std.f64.sin(th),
+                                            ),
+                                        ),
+                                    )
+                                    let rc = sbs_open_consider_corner(
+                                        s, slot, a, b, c, fa, fb, fc,
+                                        pa, pb, pc, qv, n0, inv_nn,
+                                        goal, slack, have_best, best_k,
+                                        best_pa, best_pb, best_pc,
+                                    )?
+                                    if rc.hit {
+                                        let rc_pv = if slot == 0u64 {
+                                            [rc.pa[0u64], rc.pa[1u64], rc.pa[2u64]]
+                                        } else if slot == 1u64 {
+                                            [rc.pb[0u64], rc.pb[1u64], rc.pb[2u64]]
+                                        } else {
+                                            [rc.pc[0u64], rc.pc[1u64], rc.pc[2u64]]
+                                        }
+                                        let dd = ba_cloth_gpu.d3_len2(
+                                            ba_cloth_gpu.d3_sub(sbs_d3p(rc_pv), pv),
+                                        )
+                                        if !d_hit || dd < d_dist {
+                                            d_hit = true
+                                            d_dist = dd
+                                            d_pa = [rc.pa[0u64], rc.pa[1u64], rc.pa[2u64]]
+                                            d_pb = [rc.pb[0u64], rc.pb[1u64], rc.pb[2u64]]
+                                            d_pc = [rc.pc[0u64], rc.pc[1u64], rc.pc[2u64]]
+                                        }
+                                    }
+                                    if rc.have {
+                                        have_best = true
+                                        best_k = rc.best_k
+                                        best_pa = [rc.pa[0u64], rc.pa[1u64], rc.pa[2u64]]
+                                        best_pb = [rc.pb[0u64], rc.pb[1u64], rc.pb[2u64]]
+                                        best_pc = [rc.pc[0u64], rc.pc[1u64], rc.pc[2u64]]
+                                    }
+                                    if !rc.hit {
+                                        let qv_len = ba_cloth_gpu.d3_len(qv)
+                                        let rj = 0u64
+                                        let wj = 0u64
+                                        while rj < reg_ids.len() || wj < wild_ids.len() {
+                                            let cj = if wj < wild_ids.len()
+                                                && (rj >= reg_ids.len() || wild_ids[wj] < reg_ids[rj])
+                                            {
+                                                let vv = wild_ids[wj].to_u64()
+                                                wj = wj + 1u64
+                                                vv
+                                            } else {
+                                                let vv = reg_ids[rj].to_u64()
+                                                rj = rj + 1u64
+                                                vv
+                                            }
+                                            if !s.cap_seen[cj] {
+                                                let capj = s.caps[cj]
+                                                let radj = capj.radius.to_f64()
+                                                if radj > 0.0f64 {
+                                                    let caj = sbs_d3p(capj.a)
+                                                    let cabj = sbs_d3p(capj.ab)
+                                                    let cabj2 = ba_cloth_gpu.d3_len2(cabj)
+                                                    let tj = if cabj2 > 0.0f64 {
+                                                        std.f64.clamp(
+                                                            ba_cloth_gpu.d3_dot(
+                                                                ba_cloth_gpu.d3_sub(qv, caj),
+                                                                cabj,
+                                                            ) / cabj2,
+                                                            0.0f64,
+                                                            1.0f64,
+                                                        )
+                                                    } else {
+                                                        0.0f64
+                                                    }
+                                                    let origj = ba_cloth_gpu.d3_add(
+                                                        caj,
+                                                        ba_cloth_gpu.d3_scale(cabj, tj),
+                                                    )
+                                                    let distj = ba_cloth_gpu.d3_len(
+                                                        ba_cloth_gpu.d3_sub(qv, origj),
+                                                    )
+                                                    let tolj = 16.0f64
+                                                        * std.f32.EPSILON.to_f64()
+                                                        * (radj + qv_len)
+                                                    if distj < radj + tolj {
+                                                        s.cap_seen[cj] = true
+                                                        s.cap_q.push(cj.to_u32())
+                                                        s.cap_ref.push([
+                                                            qv[0u64],
+                                                            qv[1u64],
+                                                            qv[2u64],
+                                                        ])
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ti = ti + 1u64
+                                }
+                            }
+                        }
+                        ax = ax + 1u64
+                    }
+                }
+                qi = qi + 1u64
+            }
+            let qci = 0u64
+            while qci < s.cap_q.len() {
+                s.cap_seen[s.cap_q[qci].to_u64()] = false
+                qci = qci + 1u64
+            }
+            s.cap_q.clear()
+            s.cap_ref.clear()
+        }
+        slot = slot + 1u64
+    }
+    if d_hit {
+        if sbs_open_commit(mut s, a, b, c, fa, fb, fc, d_pa, d_pb, d_pc) {
+            return true
+        }
+    }
+    if !d_hit && free >= 2.0f64 {
+        let any_degen = false
+        if fa != std.u32.MAX
+            && ba_cloth_gpu.d3_len2(gac) <= 1.0e-18f64 * ba_cloth_gpu.d3_len2(ga0)
+        {
+            any_degen = true
+        }
+        if fb != std.u32.MAX
+            && ba_cloth_gpu.d3_len2(gbc) <= 1.0e-18f64 * ba_cloth_gpu.d3_len2(gb0)
+        {
+            any_degen = true
+        }
+        if fc != std.u32.MAX
+            && ba_cloth_gpu.d3_len2(gcc) <= 1.0e-18f64 * ba_cloth_gpu.d3_len2(gc0)
+        {
+            any_degen = true
+        }
+        if any_degen && sbs_face_touches_contact(s, afi) {
+            // Step D2a: simultaneous posed-gradient capsule escape.
+            let esc_a = [pa, pb, pc]
+            let esc_p = [pa, pb, pc]
+            let has_a = [false, false, false]
+            let has_p = [false, false, false]
+            let slot2 = 0u64
+            while slot2 < 3u64 {
+                let v2 = if slot2 == 0u64 {
+                    a
+                } else if slot2 == 1u64 {
+                    b
+                } else {
+                    c
+                }
+                let fv_raw2 = s.free_of[v2]
+                if fv_raw2 != std.u32.MAX {
+                    let fv_idx2 = fv_raw2.to_u64()
+                    let pv2 = sbs_d3p(s.moved[v2])
+                    let g0v = if slot2 == 0u64 {
+                        ga0
+                    } else if slot2 == 1u64 {
+                        gb0
+                    } else {
+                        gc0
+                    }
+                    if ba_cloth_gpu.d3_len2(g0v) > 0.0f64 {
+                        let res = sbs_cap_pose_escape(
+                            mut s, fv_idx2, pv2, g0v, n0, need,
+                        )?
+                        if res.0 {
+                            esc_a[slot2] = sbs_d3p(res.1)
+                            has_a[slot2] = true
+                        }
+                        if res.2 {
+                            esc_p[slot2] = sbs_d3p(res.3)
+                            has_p[slot2] = true
+                        }
+                    }
+                }
+                slot2 = slot2 + 1u64
+            }
+            let any_avail = has_a[0u64] || has_a[1u64] || has_a[2u64]
+                || has_p[0u64] || has_p[1u64] || has_p[2u64]
+            if any_avail {
+                let mask = 0u64
+                while mask < 8u64 {
+                    let qa2 = [pa[0u64], pa[1u64], pa[2u64]]
+                    let qb2 = [pb[0u64], pb[1u64], pb[2u64]]
+                    let qc2 = [pc[0u64], pc[1u64], pc[2u64]]
+                    let s2 = 0u64
+                    while s2 < 3u64 {
+                        let v3 = if s2 == 0u64 {
+                            a
+                        } else if s2 == 1u64 {
+                            b
+                        } else {
+                            c
+                        }
+                        if s.free_of[v3] != std.u32.MAX {
+                            let use_pole = ((mask >> s2) & 1u64) != 0u64
+                            if use_pole {
+                                if has_p[s2] {
+                                    if s2 == 0u64 {
+                                        qa2 = [esc_p[s2][0u64], esc_p[s2][1u64], esc_p[s2][2u64]]
+                                    } else if s2 == 1u64 {
+                                        qb2 = [esc_p[s2][0u64], esc_p[s2][1u64], esc_p[s2][2u64]]
+                                    } else {
+                                        qc2 = [esc_p[s2][0u64], esc_p[s2][1u64], esc_p[s2][2u64]]
+                                    }
+                                } else if has_a[s2] {
+                                    if s2 == 0u64 {
+                                        qa2 = [esc_a[s2][0u64], esc_a[s2][1u64], esc_a[s2][2u64]]
+                                    } else if s2 == 1u64 {
+                                        qb2 = [esc_a[s2][0u64], esc_a[s2][1u64], esc_a[s2][2u64]]
+                                    } else {
+                                        qc2 = [esc_a[s2][0u64], esc_a[s2][1u64], esc_a[s2][2u64]]
+                                    }
+                                }
+                            } else {
+                                if has_a[s2] {
+                                    if s2 == 0u64 {
+                                        qa2 = [esc_a[s2][0u64], esc_a[s2][1u64], esc_a[s2][2u64]]
+                                    } else if s2 == 1u64 {
+                                        qb2 = [esc_a[s2][0u64], esc_a[s2][1u64], esc_a[s2][2u64]]
+                                    } else {
+                                        qc2 = [esc_a[s2][0u64], esc_a[s2][1u64], esc_a[s2][2u64]]
+                                    }
+                                } else if has_p[s2] {
+                                    if s2 == 0u64 {
+                                        qa2 = [esc_p[s2][0u64], esc_p[s2][1u64], esc_p[s2][2u64]]
+                                    } else if s2 == 1u64 {
+                                        qb2 = [esc_p[s2][0u64], esc_p[s2][1u64], esc_p[s2][2u64]]
+                                    } else {
+                                        qc2 = [esc_p[s2][0u64], esc_p[s2][1u64], esc_p[s2][2u64]]
+                                    }
+                                }
+                            }
+                        }
+                        s2 = s2 + 1u64
+                    }
+                    let rc2 = sbs_open_consider(
+                        s, a, b, c, fa, fb, fc, qa2, qb2, qc2, n0, inv_nn,
+                        goal, slack, have_best, best_k, best_pa, best_pb, best_pc,
+                    )?
+                    if rc2.hit {
+                        if sbs_open_commit(
+                            mut s, a, b, c, fa, fb, fc, rc2.pa, rc2.pb, rc2.pc,
+                        ) {
+                            return true
+                        }
+                    }
+                    if rc2.have {
+                        have_best = true
+                        best_k = rc2.best_k
+                        best_pa = [rc2.pa[0u64], rc2.pa[1u64], rc2.pa[2u64]]
+                        best_pb = [rc2.pb[0u64], rc2.pb[1u64], rc2.pb[2u64]]
+                        best_pc = [rc2.pc[0u64], rc2.pc[1u64], rc2.pc[2u64]]
+                    }
+                    mask = mask + 1u64
+                }
+            }
+            // Step D2b: in-plane scaled rotations of the rest triangle.
+            let anchor = if fa == std.u32.MAX {
+                [pa[0u64], pa[1u64], pa[2u64]]
+            } else if fb == std.u32.MAX {
+                [pb[0u64], pb[1u64], pb[2u64]]
+            } else if fc == std.u32.MAX {
+                [pc[0u64], pc[1u64], pc[2u64]]
+            } else {
+                ba_cloth_gpu.d3_scale(
+                    ba_cloth_gpu.d3_add(ba_cloth_gpu.d3_add(pa, pb), pc),
+                    1.0f64 / 3.0f64,
+                )
+            }
+            let r_anchor = if fa == std.u32.MAX {
+                [ra[0u64], ra[1u64], ra[2u64]]
+            } else if fb == std.u32.MAX {
+                [rb[0u64], rb[1u64], rb[2u64]]
+            } else if fc == std.u32.MAX {
+                [rc[0u64], rc[1u64], rc[2u64]]
+            } else {
+                ba_cloth_gpu.d3_scale(
+                    ba_cloth_gpu.d3_add(ba_cloth_gpu.d3_add(ra, rb), rc),
+                    1.0f64 / 3.0f64,
+                )
+            }
+            let un0 = ba_cloth_gpu.d3_scale(n0, std.f64.sqrt(inv_nn))
+            let d2b_hit = false
+            let d2b_d = std.f64.INFINITY
+            let d2b_pa = [best_pa[0u64], best_pa[1u64], best_pa[2u64]]
+            let d2b_pb = [best_pb[0u64], best_pb[1u64], best_pb[2u64]]
+            let d2b_pc = [best_pc[0u64], best_pc[1u64], best_pc[2u64]]
+            let sci = 0u64
+            while sci < 2u64 {
+                let scl = if sci == 0u64 {
+                    std.f64.sqrt(goal)
+                } else {
+                    1.0f64
+                }
+                let ki = 0u64
+                while ki < 8u64 {
+                    let ang = ki.to_f64() * std.f64.PI / 4.0f64
+                    let cang = std.f64.cos(ang)
+                    let sang = std.f64.sin(ang)
+                    let omc = 1.0f64 - cang
+                    let va = ba_cloth_gpu.d3_sub(ra, r_anchor)
+                    let vb = ba_cloth_gpu.d3_sub(rb, r_anchor)
+                    let vc = ba_cloth_gpu.d3_sub(rc, r_anchor)
+                    let rota = ba_cloth_gpu.d3_add(
+                        ba_cloth_gpu.d3_add(
+                            ba_cloth_gpu.d3_scale(va, cang),
+                            ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_cross(un0, va), sang),
+                        ),
+                        ba_cloth_gpu.d3_scale(
+                            un0,
+                            ba_cloth_gpu.d3_dot(un0, va) * omc,
+                        ),
+                    )
+                    let rotb = ba_cloth_gpu.d3_add(
+                        ba_cloth_gpu.d3_add(
+                            ba_cloth_gpu.d3_scale(vb, cang),
+                            ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_cross(un0, vb), sang),
+                        ),
+                        ba_cloth_gpu.d3_scale(
+                            un0,
+                            ba_cloth_gpu.d3_dot(un0, vb) * omc,
+                        ),
+                    )
+                    let rotc = ba_cloth_gpu.d3_add(
+                        ba_cloth_gpu.d3_add(
+                            ba_cloth_gpu.d3_scale(vc, cang),
+                            ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_cross(un0, vc), sang),
+                        ),
+                        ba_cloth_gpu.d3_scale(
+                            un0,
+                            ba_cloth_gpu.d3_dot(un0, vc) * omc,
+                        ),
+                    )
+                    let qa2 = ba_cloth_gpu.d3_add(anchor, ba_cloth_gpu.d3_scale(rota, scl))
+                    let qb2 = ba_cloth_gpu.d3_add(anchor, ba_cloth_gpu.d3_scale(rotb, scl))
+                    let qc2 = ba_cloth_gpu.d3_add(anchor, ba_cloth_gpu.d3_scale(rotc, scl))
+                    let rc2 = sbs_open_consider(
+                        s, a, b, c, fa, fb, fc, qa2, qb2, qc2, n0, inv_nn,
+                        goal, slack, have_best, best_k, best_pa, best_pb, best_pc,
+                    )?
+                    if rc2.hit {
+                        let da2 = ba_cloth_gpu.d3_len2(
+                            ba_cloth_gpu.d3_sub(sbs_d3p(rc2.pa), pa),
+                        )
+                        let db2 = ba_cloth_gpu.d3_len2(
+                            ba_cloth_gpu.d3_sub(sbs_d3p(rc2.pb), pb),
+                        )
+                        let dc2 = ba_cloth_gpu.d3_len2(
+                            ba_cloth_gpu.d3_sub(sbs_d3p(rc2.pc), pc),
+                        )
+                        let tot = da2 + db2 + dc2
+                        if !d2b_hit || tot < d2b_d {
+                            d2b_hit = true
+                            d2b_d = tot
+                            d2b_pa = [rc2.pa[0u64], rc2.pa[1u64], rc2.pa[2u64]]
+                            d2b_pb = [rc2.pb[0u64], rc2.pb[1u64], rc2.pb[2u64]]
+                            d2b_pc = [rc2.pc[0u64], rc2.pc[1u64], rc2.pc[2u64]]
+                        }
+                    }
+                    if rc2.have {
+                        have_best = true
+                        best_k = rc2.best_k
+                        best_pa = [rc2.pa[0u64], rc2.pa[1u64], rc2.pa[2u64]]
+                        best_pb = [rc2.pb[0u64], rc2.pb[1u64], rc2.pb[2u64]]
+                        best_pc = [rc2.pc[0u64], rc2.pc[1u64], rc2.pc[2u64]]
+                    }
+                    ki = ki + 1u64
+                }
+                sci = sci + 1u64
+            }
+            if d2b_hit {
+                if sbs_open_commit(
+                    mut s, a, b, c, fa, fb, fc, d2b_pa, d2b_pb, d2b_pc,
+                ) {
+                    return true
+                }
+            }
+        }
+    }
+    if have_best && best_k > kept + 1.0e-6f64 {
+        if sbs_open_commit(mut s, a, b, c, fa, fb, fc, best_pa, best_pb, best_pc) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sbs_enqueue_incident(mut s: Scratch, afi: u64, use_next: bool) {
+    let af = s.active[afi]
+    let cs = [af.i.to_u64(), af.j.to_u64(), af.k.to_u64()]
+    let j = 0u64
+    while j < 3u64 {
+        let v = cs[j]
+        if s.free_of[v] != std.u32.MAX {
+            let k = s.v_off[v]
+            let ke = s.v_off[v + 1u64]
+            while k < ke {
+                let f2 = s.v_faces[k]
+                if !s.strain_in_list[f2] {
+                    s.strain_in_list[f2] = true
+                    s.strain_list.push(f2)
+                }
+                if !s.strain_in_dirty[f2] {
+                    s.strain_in_dirty[f2] = true
+                    if use_next {
+                        s.strain_next.push(f2)
+                    } else {
+                        s.strain_dirty.push(f2)
+                    }
+                }
+                k = k + 1u64
+            }
+        }
+        j = j + 1u64
+    }
+}
+
+priv fn sbs_keep_viol(s: Scratch) -> f64 {
+    let viol = 0.0f64
+    let i = 0u64
+    while i < s.strain_seed.len() {
+        let k = sbs_face_kept(s, s.strain_seed[i])
+        if k < sbs_AREA_KEEP {
+            viol = viol + (sbs_AREA_KEEP - k)
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < s.strain_list.len() {
+        let k = sbs_face_kept(s, s.strain_list[j])
+        if k < sbs_AREA_FLOOR {
+            viol = viol + (sbs_AREA_FLOOR - k)
+        }
+        j = j + 1u64
+    }
+    viol
+}
+
+priv fn sbs_gs_floor(mut s: Scratch) -> (u64, f64) fails { ba_cloth_gpu.Error } {
+    s.strain_dirty.clear()
+    s.strain_next.clear()
+    let best_viol = 0.0f64
+    let best_cnt = 0u64
+    let i = 0u64
+    while i < s.strain_list.len() {
+        let f = s.strain_list[i]
+        let k = sbs_face_kept(s, f)
+        if k < sbs_AREA_FLOOR {
+            best_viol = best_viol + (sbs_AREA_FLOOR - k)
+            best_cnt = best_cnt + 1u64
+            if !s.strain_in_dirty[f] {
+                s.strain_in_dirty[f] = true
+                s.strain_dirty.push(f)
+            }
+        }
+        i = i + 1u64
+    }
+    let sweep = 0u64
+    while s.strain_dirty.len() > 0u64 {
+        let di = 0u64
+        while di < s.strain_dirty.len() {
+            let f = s.strain_dirty[di]
+            s.strain_in_dirty[f] = false
+            let k = sbs_face_kept(s, f)
+            if k < sbs_AREA_FLOOR {
+                let moved = sbs_open_face(mut s, f, sbs_AREA_LIFT, sbs_AREA_SLACK)?
+                if moved {
+                    sbs_enqueue_incident(mut s, f, true)
+                }
+            }
+            di = di + 1u64
+        }
+        s.strain_dirty.clear()
+        let ni = 0u64
+        while ni < s.strain_next.len() {
+            s.strain_dirty.push(s.strain_next[ni])
+            ni = ni + 1u64
+        }
+        s.strain_next.clear()
+        sweep = sweep + 1u64
+        if sweep % 16u64 == 0u64 {
+            let cnt = 0u64
+            let viol = 0.0f64
+            let li = 0u64
+            while li < s.strain_list.len() {
+                let f = s.strain_list[li]
+                let k = sbs_face_kept(s, f)
+                if k < sbs_AREA_FLOOR {
+                    cnt = cnt + 1u64
+                    viol = viol + (sbs_AREA_FLOOR - k)
+                }
+                li = li + 1u64
+            }
+            if cnt == 0u64 {
+                break
+            }
+            if cnt < best_cnt || (viol < 0.90f64 * best_viol && best_viol - viol > 1.0e-12f64) {
+                if cnt < best_cnt {
+                    best_cnt = cnt
+                }
+                if viol < best_viol {
+                    best_viol = viol
+                }
+            } else {
+                break
+            }
+        }
+    }
+    let qi = 0u64
+    while qi < s.strain_dirty.len() {
+        s.strain_in_dirty[s.strain_dirty[qi]] = false
+        qi = qi + 1u64
+    }
+    s.strain_dirty.clear()
+    let qj = 0u64
+    while qj < s.strain_next.len() {
+        s.strain_in_dirty[s.strain_next[qj]] = false
+        qj = qj + 1u64
+    }
+    s.strain_next.clear()
+    let cnt = 0u64
+    let viol = 0.0f64
+    let li = 0u64
+    while li < s.strain_list.len() {
+        let f = s.strain_list[li]
+        let k = sbs_face_kept(s, f)
+        if k < sbs_AREA_FLOOR {
+            cnt = cnt + 1u64
+            viol = viol + (sbs_AREA_FLOOR - k)
+        }
+        li = li + 1u64
+    }
+    (cnt, viol)
+}
+
+priv fn sbs_collect_feasible_viol(mut s: Scratch) -> (u64, f64) fails { ba_cloth_gpu.Error } {
+    s.strain_viol.clear()
+    let cnt = 0u64
+    let viol = 0.0f64
+    let i = 0u64
+    while i < s.strain_list.len() {
+        let f = s.strain_list[i]
+        let k = sbs_face_kept(s, f)
+        if k < sbs_AREA_FLOOR {
+            let blocked = sbs_face_contact_blocked(s, f)?
+            if !blocked {
+                s.strain_viol.push(f)
+                cnt = cnt + 1u64
+                viol = viol + (sbs_AREA_FLOOR - k)
+            }
+        }
+        i = i + 1u64
+    }
+    (cnt, viol)
+}
+
+priv fn sbs_face_zero_kept(s: Scratch, afi: u64, mid: [f64; 3]) -> f64 fails { ba_cloth_gpu.Error } {
+    let af = s.active[afi]
+    let a = af.i.to_u64()
+    let b = af.j.to_u64()
+    let c = af.k.to_u64()
+    let fa = s.free_of[a]
+    let fb = s.free_of[b]
+    let fc = s.free_of[c]
+    let qa = if fa != std.u32.MAX {
+        let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[a]), mid))
+        if !ba_cloth_gpu.v3_is_finite(q) { [s.rest[a][0u64], s.rest[a][1u64], s.rest[a][2u64]] } else { sbs_apply_contact_feasible(s, fa.to_u64(), q)? }
+    } else {
+        [s.rest[a][0u64], s.rest[a][1u64], s.rest[a][2u64]]
+    }
+    let qb = if fb != std.u32.MAX {
+        let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[b]), mid))
+        if !ba_cloth_gpu.v3_is_finite(q) { [s.rest[b][0u64], s.rest[b][1u64], s.rest[b][2u64]] } else { sbs_apply_contact_feasible(s, fb.to_u64(), q)? }
+    } else {
+        [s.rest[b][0u64], s.rest[b][1u64], s.rest[b][2u64]]
+    }
+    let qc = if fc != std.u32.MAX {
+        let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[c]), mid))
+        if !ba_cloth_gpu.v3_is_finite(q) { [s.rest[c][0u64], s.rest[c][1u64], s.rest[c][2u64]] } else { sbs_apply_contact_feasible(s, fc.to_u64(), q)? }
+    } else {
+        [s.rest[c][0u64], s.rest[c][1u64], s.rest[c][2u64]]
+    }
+    sbs_tri_kept(qa, qb, qc, s.face_n0[afi], s.face_inv[afi])
+}
+
+priv fn sbs_limit_strain(mut s: Scratch, ease: bool) -> bool fails { ba_cloth_gpu.Error } {
+    s.strain_changed = false
+    s.strain_list.clear()
+    s.strain_seed.clear()
+    s.strain_seed_k.clear()
+    let thresh = if ease { sbs_AREA_EASE } else { sbs_AREA_FLOOR }
+    let f = 0u64
+    while f < s.active.len() {
+        if s.face_inv[f] > 0.0f64 {
+            let k = sbs_face_kept(s, f)
+            if k < thresh {
+                s.strain_seed.push(f)
+                s.strain_list.push(f)
+                s.strain_in_list[f] = true
+                if ease {
+                    s.strain_seed_mark[f] = true
+                }
+            }
+        }
+        f = f + 1u64
+    }
+    if s.strain_list.len() == 0u64 {
+        return false
+    }
+    sbs_ensure_adj(mut s)
+
+    if ease {
+        let i = 0u64
+        while i < s.strain_seed.len() {
+            let f = s.strain_seed[i]
+            s.strain_seed_k.push(sbs_face_kept(s, f))
+            i = i + 1u64
+        }
+        s.strain_dirty.clear()
+        let w = sbs_AREA_EASE - sbs_AREA_KEEP
+        let si = 0u64
+        while si < s.strain_seed.len() {
+            let f = s.strain_seed[si]
+            let k = s.strain_seed_k[si]
+            let goal = sbs_AREA_KEEP + w / (1.0f64 + (sbs_AREA_EASE - k) / w)
+            let moved = sbs_open_face(mut s, f, goal, 1.0e-6f64)?
+            if moved {
+                // Phase-1 worklist lives in dirty during Sweep 0.
+                sbs_enqueue_incident(mut s, f, false)
+            }
+            si = si + 1u64
+        }
+        let best_keep_viol = sbs_keep_viol(s)
+        let sweep = 0u64
+        while s.strain_dirty.len() > 0u64 {
+            let di = 0u64
+            while di < s.strain_dirty.len() {
+                let f = s.strain_dirty[di]
+                s.strain_in_dirty[f] = false
+                let k = sbs_face_kept(s, f)
+                if s.strain_seed_mark[f] || k < sbs_AREA_FLOOR {
+                    let goal = if s.strain_seed_mark[f] {
+                        sbs_AREA_KEEP
+                    } else {
+                        sbs_AREA_LIFT
+                    }
+                    let moved = sbs_open_face(mut s, f, goal, sbs_AREA_SLACK)?
+                    if moved {
+                        sbs_enqueue_incident(mut s, f, true)
+                    }
+                }
+                di = di + 1u64
+            }
+            s.strain_dirty.clear()
+            let ni = 0u64
+            while ni < s.strain_next.len() {
+                s.strain_dirty.push(s.strain_next[ni])
+                ni = ni + 1u64
+            }
+            s.strain_next.clear()
+            sweep = sweep + 1u64
+            if sweep % 8u64 == 0u64 {
+                let viol = sbs_keep_viol(s)
+                if viol >= 0.90f64 * best_keep_viol {
+                    break
+                }
+                if viol < best_keep_viol {
+                    best_keep_viol = viol
+                }
+            }
+        }
+        let qi = 0u64
+        while qi < s.strain_dirty.len() {
+            s.strain_in_dirty[s.strain_dirty[qi]] = false
+            qi = qi + 1u64
+        }
+        s.strain_dirty.clear()
+        let qj = 0u64
+        while qj < s.strain_next.len() {
+            s.strain_in_dirty[s.strain_next[qj]] = false
+            qj = qj + 1u64
+        }
+        s.strain_next.clear()
+    }
+
+    // Phase 2: hard non-inversion floor.
+    let res = sbs_gs_floor(mut s)?
+    let cnt0 = res.0
+
+    // Escalation: halo Laplacian relaxation, then exact component contraction.
+    if cnt0 > 0u64 {
+        let fv0 = sbs_collect_feasible_viol(mut s)?
+        if fv0.0 > 0u64 {
+            let radius = 1u64
+            while true {
+                // BFS over free vertices from remaining feasible violating faces.
+                let hi = 0u64
+                while hi < s.halo.len() {
+                    s.halo_mark[s.halo[hi].to_u64()] = false
+                    hi = hi + 1u64
+                }
+                s.halo.clear()
+                s.halo_q.clear()
+                s.halo_next.clear()
+                let vi = 0u64
+                while vi < s.strain_viol.len() {
+                    let af = s.active[s.strain_viol[vi]]
+                    let cs = [af.i.to_u64(), af.j.to_u64(), af.k.to_u64()]
+                    let j = 0u64
+                    while j < 3u64 {
+                        let v = cs[j]
+                        if s.free_of[v] != std.u32.MAX && !s.halo_mark[v] {
+                            s.halo_mark[v] = true
+                            s.halo.push(v.to_u32())
+                            s.halo_q.push(v.to_u32())
+                        }
+                        j = j + 1u64
+                    }
+                    vi = vi + 1u64
+                }
+                let hops = 0u64
+                let reached_full = false
+                while hops < radius {
+                    if s.halo_q.len() == 0u64 {
+                        reached_full = true
+                        break
+                    }
+                    s.halo_next.clear()
+                    let qi = 0u64
+                    while qi < s.halo_q.len() {
+                        let u = s.halo_q[qi].to_u64()
+                        let k = s.v_off[u]
+                        let ke = s.v_off[u + 1u64]
+                        while k < ke {
+                            let f2 = s.v_faces[k]
+                            let af2 = s.active[f2]
+                            let cs2 = [af2.i.to_u64(), af2.j.to_u64(), af2.k.to_u64()]
+                            let j2 = 0u64
+                            while j2 < 3u64 {
+                                let w = cs2[j2]
+                                if s.free_of[w] != std.u32.MAX && !s.halo_mark[w] {
+                                    s.halo_mark[w] = true
+                                    s.halo.push(w.to_u32())
+                                    s.halo_next.push(w.to_u32())
+                                }
+                                j2 = j2 + 1u64
+                            }
+                            k = k + 1u64
+                        }
+                        qi = qi + 1u64
+                    }
+                    s.halo_q.clear()
+                    let ni = 0u64
+                    while ni < s.halo_next.len() {
+                        s.halo_q.push(s.halo_next[ni])
+                        ni = ni + 1u64
+                    }
+                    s.halo_next.clear()
+                    hops = hops + 1u64
+                }
+                if !reached_full && s.halo_q.len() == 0u64 {
+                    reached_full = true
+                }
+
+                // Snapshot all free moved positions for a possible rollback.
+                s.full_snap.clear()
+                let fvi = 0u64
+                while fvi < s.free.len() {
+                    let idx = s.free[fvi].idx.to_u64()
+                    s.full_snap.push([
+                        s.moved[idx][0u64],
+                        s.moved[idx][1u64],
+                        s.moved[idx][2u64],
+                    ])
+                    fvi = fvi + 1u64
+                }
+
+                // Previous feasible violation over list union incident faces of halo.
+                let prev_cnt = 0u64
+                let prev_viol = 0.0f64
+                let ui = 0u64
+                while ui < s.strain_list.len() {
+                    let uf = s.strain_list[ui]
+                    if !s.strain_u_mark[uf] {
+                        s.strain_u_mark[uf] = true
+                        let kk = sbs_face_kept(s, uf)
+                        if kk < sbs_AREA_FLOOR {
+                            let blocked = sbs_face_contact_blocked(s, uf)?
+                            if !blocked {
+                                prev_cnt = prev_cnt + 1u64
+                                prev_viol = prev_viol + (sbs_AREA_FLOOR - kk)
+                            }
+                        }
+                    }
+                    ui = ui + 1u64
+                }
+                let hj = 0u64
+                while hj < s.halo.len() {
+                    let v = s.halo[hj].to_u64()
+                    let k = s.v_off[v]
+                    let ke = s.v_off[v + 1u64]
+                    while k < ke {
+                        let uf = s.v_faces[k]
+                        if !s.strain_u_mark[uf] {
+                            s.strain_u_mark[uf] = true
+                            let kk = sbs_face_kept(s, uf)
+                            if kk < sbs_AREA_FLOOR {
+                                let blocked = sbs_face_contact_blocked(s, uf)?
+                                if !blocked {
+                                    prev_cnt = prev_cnt + 1u64
+                                    prev_viol = prev_viol + (sbs_AREA_FLOOR - kk)
+                                }
+                            }
+                        }
+                        k = k + 1u64
+                    }
+                    hj = hj + 1u64
+                }
+                let uli = 0u64
+                while uli < s.strain_list.len() {
+                    s.strain_u_mark[s.strain_list[uli]] = false
+                    uli = uli + 1u64
+                }
+                let uhj = 0u64
+                while uhj < s.halo.len() {
+                    let v = s.halo[uhj].to_u64()
+                    let k = s.v_off[v]
+                    let ke = s.v_off[v + 1u64]
+                    while k < ke {
+                        s.strain_u_mark[s.v_faces[k]] = false
+                        k = k + 1u64
+                    }
+                    uhj = uhj + 1u64
+                }
+
+                // Four deterministic Jacobi Laplacian smoothing passes on halo.
+                let pass = 0u64
+                while pass < 4u64 {
+                    s.halo_new.clear()
+                    let hav = 0u64
+                    while hav < s.halo.len() {
+                        let v = s.halo[hav].to_u64()
+                        s.nb_epoch = s.nb_epoch + 1u64
+                        let epoch = s.nb_epoch
+                        let sum = [0.0f64, 0.0f64, 0.0f64]
+                        let nbc = 0u64
+                        let k = s.v_off[v]
+                        let ke = s.v_off[v + 1u64]
+                        while k < ke {
+                            let f2 = s.v_faces[k]
+                            let af2 = s.active[f2]
+                            let cs2 = [af2.i.to_u64(), af2.j.to_u64(), af2.k.to_u64()]
+                            let j2 = 0u64
+                            while j2 < 3u64 {
+                                let u = cs2[j2]
+                                if u != v && s.nb_gen[u] != epoch {
+                                    s.nb_gen[u] = epoch
+                                    let du = ba_cloth_gpu.d3_sub(
+                                        sbs_d3p(s.moved[u]),
+                                        sbs_d3p(s.rest[u]),
+                                    )
+                                    sum[0u64] = sum[0u64] + du[0u64]
+                                    sum[1u64] = sum[1u64] + du[1u64]
+                                    sum[2u64] = sum[2u64] + du[2u64]
+                                    nbc = nbc + 1u64
+                                }
+                                j2 = j2 + 1u64
+                            }
+                            k = k + 1u64
+                        }
+                        let dv = ba_cloth_gpu.d3_sub(
+                            sbs_d3p(s.moved[v]),
+                            sbs_d3p(s.rest[v]),
+                        )
+                        let avg = if nbc > 0u64 {
+                            [sum[0u64] / nbc.to_f64(), sum[1u64] / nbc.to_f64(), sum[2u64] / nbc.to_f64()]
+                        } else {
+                            dv
+                        }
+                        let nd = [
+                            0.5f64 * dv[0u64] + 0.5f64 * avg[0u64],
+                            0.5f64 * dv[1u64] + 0.5f64 * avg[1u64],
+                            0.5f64 * dv[2u64] + 0.5f64 * avg[2u64],
+                        ]
+                        s.halo_new.push(sbs_f32p(nd))
+                        hav = hav + 1u64
+                    }
+                    let ai = 0u64
+                    while ai < s.halo.len() {
+                        let v = s.halo[ai].to_u64()
+                        let nd = sbs_d3p(s.halo_new[ai])
+                        let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[v]), nd))
+                        if ba_cloth_gpu.v3_is_finite(q) {
+                            let fv_idx = s.free_of[v].to_u64()
+                            let old = [s.moved[v][0u64], s.moved[v][1u64], s.moved[v][2u64]]
+                            let old_pen = sbs_contact_excess_pen(s, fv_idx, old)
+                            let m = sbs_apply_contact_feasible(s, fv_idx, q)?
+                            if sbs_contact_excess_pen(s, fv_idx, m) <= old_pen {
+                                if !sbs_v3_same(old, m) {
+                                    s.strain_changed = true
+                                }
+                                s.moved[v] = m
+                                s.disp[v] = ba_cloth_gpu.v3_sub(m, s.rest[v])
+                            }
+                        }
+                        ai = ai + 1u64
+                    }
+                    pass = pass + 1u64
+                }
+
+                // Enlist active faces incident to halo and run local floor sweeps.
+                let hj2 = 0u64
+                while hj2 < s.halo.len() {
+                    let v = s.halo[hj2].to_u64()
+                    let k = s.v_off[v]
+                    let ke = s.v_off[v + 1u64]
+                    while k < ke {
+                        let f2 = s.v_faces[k]
+                        if !s.strain_in_list[f2] {
+                            s.strain_in_list[f2] = true
+                            s.strain_list.push(f2)
+                        }
+                        k = k + 1u64
+                    }
+                    hj2 = hj2 + 1u64
+                }
+                let _gs = sbs_gs_floor(mut s)?
+                let new_res = sbs_collect_feasible_viol(mut s)?
+                let new_cnt = new_res.0
+                let new_viol = new_res.1
+                if new_cnt == 0u64 {
+                    let hi2 = 0u64
+                    while hi2 < s.halo.len() {
+                        s.halo_mark[s.halo[hi2].to_u64()] = false
+                        hi2 = hi2 + 1u64
+                    }
+                    break
+                }
+                let all_contact = true
+                let vci = 0u64
+                while vci < s.strain_viol.len() {
+                    if !sbs_face_touches_contact(s, s.strain_viol[vci]) {
+                        all_contact = false
+                    }
+                    vci = vci + 1u64
+                }
+                if all_contact && new_cnt >= prev_cnt && new_viol >= 0.99f64 * prev_viol && radius >= 4u64 {
+                    let fvi2 = 0u64
+                    while fvi2 < s.free.len() {
+                        let idx = s.free[fvi2].idx.to_u64()
+                        let m = s.full_snap[fvi2]
+                        s.moved[idx] = [m[0u64], m[1u64], m[2u64]]
+                        s.disp[idx] = ba_cloth_gpu.v3_sub(m, s.rest[idx])
+                        fvi2 = fvi2 + 1u64
+                    }
+                    let hi3 = 0u64
+                    while hi3 < s.halo.len() {
+                        s.halo_mark[s.halo[hi3].to_u64()] = false
+                        hi3 = hi3 + 1u64
+                    }
+                    let _cur = sbs_collect_feasible_viol(mut s)?
+                    break
+                }
+                let hi4 = 0u64
+                while hi4 < s.halo.len() {
+                    s.halo_mark[s.halo[hi4].to_u64()] = false
+                    hi4 = hi4 + 1u64
+                }
+                if reached_full {
+                    break
+                }
+                radius = if radius > std.u64.MAX / 2u64 { std.u64.MAX } else { radius * 2u64 }
+            }
+
+            // Exact connected-component contraction last resort.
+            s.comp_seen.clear()
+            let vi2 = 0u64
+            while vi2 < s.strain_viol.len() {
+                let f0 = s.strain_viol[vi2]
+                let af0 = s.active[f0]
+                let cs0 = [af0.i.to_u64(), af0.j.to_u64(), af0.k.to_u64()]
+                let seed_v = 0u64
+                let found = false
+                let j0 = 0u64
+                while j0 < 3u64 {
+                    if !found && s.free_of[cs0[j0]] != std.u32.MAX {
+                        seed_v = cs0[j0]
+                        found = true
+                    }
+                    j0 = j0 + 1u64
+                }
+                if found && !s.comp_mark[seed_v] {
+                    s.comp_verts.clear()
+                    s.comp_faces.clear()
+                    s.comp_q.clear()
+                    s.comp_mark[seed_v] = true
+                    s.comp_q.push(seed_v.to_u32())
+                    let qi = 0u64
+                    while qi < s.comp_q.len() {
+                        let u = s.comp_q[qi].to_u64()
+                        s.comp_verts.push(u.to_u32())
+                        s.comp_seen.push(u.to_u32())
+                        let k = s.v_off[u]
+                        let ke = s.v_off[u + 1u64]
+                        while k < ke {
+                            let f2 = s.v_faces[k]
+                            if !s.strain_u_mark[f2] {
+                                s.strain_u_mark[f2] = true
+                                s.comp_faces.push(f2)
+                            }
+                            let af2 = s.active[f2]
+                            let cs2 = [af2.i.to_u64(), af2.j.to_u64(), af2.k.to_u64()]
+                            let j2 = 0u64
+                            while j2 < 3u64 {
+                                let w = cs2[j2]
+                                if s.free_of[w] != std.u32.MAX && !s.comp_mark[w] {
+                                    s.comp_mark[w] = true
+                                    s.comp_q.push(w.to_u32())
+                                }
+                                j2 = j2 + 1u64
+                            }
+                            k = k + 1u64
+                        }
+                        qi = qi + 1u64
+                    }
+                    let touches_fixed = false
+                    let fi2 = 0u64
+                    while fi2 < s.comp_faces.len() {
+                        let af2 = s.active[s.comp_faces[fi2]]
+                        if s.free_of[af2.i.to_u64()] == std.u32.MAX
+                            || s.free_of[af2.j.to_u64()] == std.u32.MAX
+                            || s.free_of[af2.k.to_u64()] == std.u32.MAX
+                        {
+                            touches_fixed = true
+                        }
+                        if !s.strain_in_list[s.comp_faces[fi2]] {
+                            s.strain_in_list[s.comp_faces[fi2]] = true
+                            s.strain_list.push(s.comp_faces[fi2])
+                        }
+                        fi2 = fi2 + 1u64
+                    }
+                    let mid_c = [0.0f64, 0.0f64, 0.0f64]
+                    if !touches_fixed {
+                        let msum = [0.0f64, 0.0f64, 0.0f64]
+                        let ci2 = 0u64
+                        while ci2 < s.comp_verts.len() {
+                            let v = s.comp_verts[ci2].to_u64()
+                            let dv = ba_cloth_gpu.d3_sub(
+                                sbs_d3p(s.moved[v]),
+                                sbs_d3p(s.rest[v]),
+                            )
+                            msum[0u64] = msum[0u64] + dv[0u64]
+                            msum[1u64] = msum[1u64] + dv[1u64]
+                            msum[2u64] = msum[2u64] + dv[2u64]
+                            ci2 = ci2 + 1u64
+                        }
+                        let invn = 1.0f64 / s.comp_verts.len().to_f64()
+                        mid_c[0u64] = msum[0u64] * invn
+                        mid_c[1u64] = msum[1u64] * invn
+                        mid_c[2u64] = msum[2u64] * invn
+                        let pass = 0u64
+                        while pass < 2u64 {
+                            let ci3 = 0u64
+                            while ci3 < s.comp_verts.len() {
+                                let v = s.comp_verts[ci3].to_u64()
+                                let fvi = s.free_of[v]
+                                if fvi != std.u32.MAX {
+                                    let fv = s.free[fvi.to_u64()]
+                                    if fv.plane_len2 > 0.0f32 && std.f32.is_finite(fv.plane_len2) {
+                                        let pn = sbs_d3p(fv.plane_n)
+                                        let pl2 = ba_cloth_gpu.d3_len2(pn)
+                                        if pl2 > 0.0f64 && std.f64.is_finite(pl2) {
+                                            let rv = sbs_d3p(s.rest[v])
+                                            let pen = fv.plane_w.to_f64()
+                                                - ba_cloth_gpu.d3_dot(pn, ba_cloth_gpu.d3_add(rv, mid_c))
+                                            if pen > 0.0f64 {
+                                                let dm = ba_cloth_gpu.d3_scale(pn, pen / pl2)
+                                                mid_c[0u64] = mid_c[0u64] + dm[0u64]
+                                                mid_c[1u64] = mid_c[1u64] + dm[1u64]
+                                                mid_c[2u64] = mid_c[2u64] + dm[2u64]
+                                            }
+                                        }
+                                    }
+                                }
+                                ci3 = ci3 + 1u64
+                            }
+                            pass = pass + 1u64
+                        }
+                    }
+                    let any_under = false
+                    let au = 0u64
+                    while au < s.comp_faces.len() {
+                        let cfid = s.comp_faces[au]
+                        if s.face_inv[cfid] > 0.0f64
+                            && sbs_face_kept(s, cfid) < sbs_AREA_FLOOR
+                        {
+                            any_under = true
+                        }
+                        au = au + 1u64
+                    }
+                    let s_min = 1.0f64
+                    let fi3 = 0u64
+                    while fi3 < s.comp_faces.len() {
+                        let cfid = s.comp_faces[fi3]
+                        let af2 = s.active[cfid]
+                        if s.face_inv[cfid] > 0.0f64 {
+                            let a = af2.i.to_u64()
+                            let b = af2.j.to_u64()
+                            let c = af2.k.to_u64()
+                            let e1 = ba_cloth_gpu.d3_sub(sbs_d3p(s.rest[b]), sbs_d3p(s.rest[a]))
+                            let e2 = ba_cloth_gpu.d3_sub(sbs_d3p(s.rest[c]), sbs_d3p(s.rest[a]))
+                            let da_f = ba_cloth_gpu.d3_sub(sbs_d3p(s.moved[a]), sbs_d3p(s.rest[a]))
+                            let db_f = ba_cloth_gpu.d3_sub(sbs_d3p(s.moved[b]), sbs_d3p(s.rest[b]))
+                            let dc_f = ba_cloth_gpu.d3_sub(sbs_d3p(s.moved[c]), sbs_d3p(s.rest[c]))
+                            let f1 = ba_cloth_gpu.d3_sub(db_f, da_f)
+                            let f2 = ba_cloth_gpu.d3_sub(dc_f, da_f)
+                            let lin = ba_cloth_gpu.d3_dot(
+                                ba_cloth_gpu.d3_add(
+                                    ba_cloth_gpu.d3_cross(e1, f2),
+                                    ba_cloth_gpu.d3_cross(f1, e2),
+                                ),
+                                s.face_n0[cfid],
+                            ) * s.face_inv[cfid]
+                            let quad = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_cross(f1, f2), s.face_n0[cfid]) * s.face_inv[cfid]
+                            let sf = sbs_safe_step_fraction(1.0f64, lin, quad, sbs_AREA_LIFT)
+                            if sf < s_min {
+                                let k0 = sbs_face_zero_kept(s, s.comp_faces[fi3], mid_c)?
+                                if k0 >= sbs_AREA_FLOOR {
+                                    s_min = sf
+                                }
+                            }
+                        }
+                        fi3 = fi3 + 1u64
+                    }
+                    if s_min < 1.0f64 || (!touches_fixed && any_under) {
+                        s.comp_snap.clear()
+                        let si4 = 0u64
+                        while si4 < s.comp_verts.len() {
+                            let v = s.comp_verts[si4].to_u64()
+                            s.comp_snap.push([
+                                s.moved[v][0u64].to_f64(),
+                                s.moved[v][1u64].to_f64(),
+                                s.moved[v][2u64].to_f64(),
+                            ])
+                            si4 = si4 + 1u64
+                        }
+                        let attempt = 0u64
+                        let cur_s = if s_min < 1.0f64 { s_min } else { 0.0f64 }
+                        let done = false
+                        while attempt < 3u64 && !done {
+                            let ai2 = 0u64
+                            while ai2 < s.comp_verts.len() {
+                                let v = s.comp_verts[ai2].to_u64()
+                                let od = ba_cloth_gpu.d3_sub(
+                                    s.comp_snap[ai2],
+                                    sbs_d3p(s.rest[v]),
+                                )
+                                let target = ba_cloth_gpu.d3_add(
+                                    mid_c,
+                                    ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_sub(od, mid_c), cur_s),
+                                )
+                                let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[v]), target))
+                                if ba_cloth_gpu.v3_is_finite(q) {
+                                    let fv_idx = s.free_of[v].to_u64()
+                                    let old = [s.moved[v][0u64], s.moved[v][1u64], s.moved[v][2u64]]
+                                    let old_pen = sbs_contact_excess_pen(s, fv_idx, old)
+                                    let m = sbs_apply_contact_feasible(s, fv_idx, q)?
+                                    if sbs_contact_excess_pen(s, fv_idx, m) <= old_pen {
+                                        if !sbs_v3_same(old, m) {
+                                            s.strain_changed = true
+                                        }
+                                        s.moved[v] = m
+                                        s.disp[v] = ba_cloth_gpu.v3_sub(m, s.rest[v])
+                                    }
+                                }
+                                ai2 = ai2 + 1u64
+                            }
+                            let _g2 = sbs_gs_floor(mut s)?
+                            let bad = false
+                            let fi4 = 0u64
+                            while fi4 < s.comp_faces.len() {
+                                let f4 = s.comp_faces[fi4]
+                                if sbs_face_kept(s, f4) < 0.5f64 * sbs_AREA_FLOOR {
+                                    let k0 = sbs_face_zero_kept(s, f4, mid_c)?
+                                    if k0 >= sbs_AREA_FLOOR {
+                                        bad = true
+                                    }
+                                }
+                                fi4 = fi4 + 1u64
+                            }
+                            if !bad {
+                                done = true
+                            } else {
+                                if attempt == 0u64 {
+                                    cur_s = 0.5f64 * cur_s
+                                } else {
+                                    cur_s = 0.0f64
+                                }
+                                attempt = attempt + 1u64
+                            }
+                        }
+                    }
+                    if !touches_fixed {
+                        let need_half = false
+                        let nh = 0u64
+                        while nh < s.comp_faces.len() {
+                            let f4 = s.comp_faces[nh]
+                            if s.face_inv[f4] > 0.0f64
+                                && sbs_face_kept(s, f4) < 0.5f64 * sbs_AREA_FLOOR
+                            {
+                                let zk = sbs_face_zero_kept(s, f4, [0.0f64, 0.0f64, 0.0f64])?
+                                if zk >= sbs_AREA_FLOOR {
+                                    need_half = true
+                                }
+                            }
+                            nh = nh + 1u64
+                        }
+                        if need_half {
+                            let alpha = 0.5f64
+                            while true {
+                                let mc = ba_cloth_gpu.d3_scale(mid_c, alpha)
+                                let ai3 = 0u64
+                                while ai3 < s.comp_verts.len() {
+                                    let v = s.comp_verts[ai3].to_u64()
+                                    let q = sbs_f32p(ba_cloth_gpu.d3_add(sbs_d3p(s.rest[v]), mc))
+                                    if ba_cloth_gpu.v3_is_finite(q) {
+                                        let fv_idx = s.free_of[v].to_u64()
+                                        let old = [s.moved[v][0u64], s.moved[v][1u64], s.moved[v][2u64]]
+                                        let old_pen = sbs_contact_excess_pen(s, fv_idx, old)
+                                        let m = sbs_apply_contact_feasible(s, fv_idx, q)?
+                                        if sbs_contact_excess_pen(s, fv_idx, m) <= old_pen {
+                                            if !sbs_v3_same(old, m) {
+                                                s.strain_changed = true
+                                            }
+                                            s.moved[v] = m
+                                            s.disp[v] = ba_cloth_gpu.v3_sub(m, s.rest[v])
+                                        }
+                                    }
+                                    ai3 = ai3 + 1u64
+                                }
+                                let all_ok = true
+                                let hc = 0u64
+                                while hc < s.comp_faces.len() {
+                                    let f4 = s.comp_faces[hc]
+                                    if s.face_inv[f4] > 0.0f64 {
+                                        let zk = sbs_face_zero_kept(s, f4, [0.0f64, 0.0f64, 0.0f64])?
+                                        if zk >= sbs_AREA_FLOOR
+                                            && sbs_face_kept(s, f4) < sbs_AREA_FLOOR
+                                        {
+                                            all_ok = false
+                                        }
+                                    }
+                                    hc = hc + 1u64
+                                }
+                                if all_ok {
+                                    break
+                                }
+                                if alpha == 0.0f64 {
+                                    break
+                                }
+                                let next_a = alpha * 0.5f64
+                                let mc_f = sbs_f32p(mc)
+                                if ba_cloth_gpu.d3_len2(ba_cloth_gpu.d3_scale(mid_c, next_a)) == 0.0f64
+                                    || sbs_v3_same(mc_f, [0.0f32, 0.0f32, 0.0f32])
+                                {
+                                    alpha = 0.0f64
+                                } else {
+                                    alpha = next_a
+                                }
+                            }
+                        }
+                    }
+                    let ffm = 0u64
+                    while ffm < s.comp_faces.len() {
+                        s.strain_u_mark[s.comp_faces[ffm]] = false
+                        ffm = ffm + 1u64
+                    }
+                }
+                vi2 = vi2 + 1u64
+            }
+            let cmi = 0u64
+            while cmi < s.comp_seen.len() {
+                s.comp_mark[s.comp_seen[cmi].to_u64()] = false
+                cmi = cmi + 1u64
+            }
+            s.comp_seen.clear()
+        }
+    }
+
+    // Clean scratch lists and marks.
+    let li = 0u64
+    while li < s.strain_list.len() {
+        s.strain_in_list[s.strain_list[li]] = false
+        li = li + 1u64
+    }
+    let smi = 0u64
+    while smi < s.strain_seed.len() {
+        s.strain_seed_mark[s.strain_seed[smi]] = false
+        smi = smi + 1u64
+    }
+    s.strain_list.clear()
+    s.strain_seed.clear()
+    s.strain_seed_k.clear()
+    s.strain_viol.clear()
+    s.strain_changed
+}
+
+
+priv fn sbs_prepare_pressure_step(mut s: Scratch) -> bool fails { ba_cloth_gpu.Error } {
+    let nf = s.free.len()
+    let gn_min = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let gn_max = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let has_gn = false
+    let any_moving = false
+    let fvi = 0u64
+    while fvi < nf {
+        let fv = s.free[fvi]
+        let idx = fv.idx.to_u64()
+        let reg = fv.r#region.to_u64()
+        let gi = [s.grad[idx][0u64], s.grad[idx][1u64], s.grad[idx][2u64]]
+        let gi_len2 = ba_cloth_gpu.v3_len2(gi)
+        if !ba_cloth_gpu.v3_is_finite(gi) || !std.f32.is_finite(gi_len2) {
+            fail ba_cloth_gpu.err("nonfinite surface flux")
+        }
+        let length = std.f32.sqrt(gi_len2)
+        if !std.f32.is_finite(length) {
+            fail ba_cloth_gpu.err("nonfinite surface flux")
+        }
+        // Normalize in f64 directly from the promoted gradient so oblique
+        // plane-tangent projection matches the pressure denominator with no
+        // f32-rounding tangent leak.
+        let gd = sbs_d3p(gi)
+        let gl2_64 = ba_cloth_gpu.d3_len2(gd)
+        let gl64 = std.f64.sqrt(gl2_64)
+        let sdir_v = if gl64 > 0.0f64 && std.f64.is_finite(gl64) {
+            ba_cloth_gpu.d3_scale(gd, 1.0f64 / gl64)
+        } else {
+            [0.0f64, 0.0f64, 0.0f64]
+        }
+        let tdir = if length > 0.0f32 {
+            [sdir_v[0u64], sdir_v[1u64], sdir_v[2u64]]
+        } else {
+            [0.0f64, 0.0f64, 0.0f64]
+        }
+        s.sdir[fvi] = [sdir_v[0u64], sdir_v[1u64], sdir_v[2u64]]
+        if ba_cloth_gpu.d3_len2(sdir_v) > 0.0f64 {
+            has_gn = true
+            let ga = 0u64
+            while ga < 3u64 {
+                if sdir_v[ga] < gn_min[ga] {
+                    gn_min[ga] = sdir_v[ga]
+                }
+                if sdir_v[ga] > gn_max[ga] {
+                    gn_max[ga] = sdir_v[ga]
+                }
+                ga = ga + 1u64
+            }
+        }
+        let plane_n = [fv.plane_n[0u64], fv.plane_n[1u64], fv.plane_n[2u64]]
+        let plane_w = fv.plane_w
+        let plane_len2 = fv.plane_len2
+        let tdir2 = [tdir[0u64], tdir[1u64], tdir[2u64]]
+        if length > 0.0f32 && gl64 > 0.0f64 && std.f64.is_finite(gl64)
+            && plane_len2 > 0.0f32 && std.f32.is_finite(plane_len2)
+        {
+            let pn = sbs_d3p(plane_n)
+            let dot64 = ba_cloth_gpu.d3_dot(gd, pn)
+            let raw_r = s.raw_res[reg]
+            let sgn = if raw_r == 0.0f64 { 0.0f64 } else { std.f64.signum(raw_r) }
+            let mpt = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
+            if dot64 * sgn > 0.0f64
+                && sbs_plane_active(plane_n, plane_w, plane_len2, mpt)
+            {
+                let pl2 = ba_cloth_gpu.d3_len2(pn)
+                if pl2 > 0.0f64 && std.f64.is_finite(pl2) {
+                    let cr = ba_cloth_gpu.d3_cross(gd, pn)
+                    let cr2 = ba_cloth_gpu.d3_len2(cr)
+                    if cr2 <= 64.0f64 * std.f64.EPSILON * std.f64.EPSILON * gl2_64 * pl2 {
+                        tdir2[0u64] = 0.0f64
+                        tdir2[1u64] = 0.0f64
+                        tdir2[2u64] = 0.0f64
+                    } else {
+                        let gt = ba_cloth_gpu.d3_cross(pn, cr)
+                        let pr = ba_cloth_gpu.d3_scale(gt, 1.0f64 / (pl2 * gl64))
+                        tdir2[0u64] = pr[0u64]
+                        tdir2[1u64] = pr[1u64]
+                        tdir2[2u64] = pr[2u64]
+                    }
+                }
+            }
+        }
+        s.tdir[fvi] = [tdir2[0u64], tdir2[1u64], tdir2[2u64]]
+        let mob = fv.mobility.to_f64()
+        let p = s.p_r[reg]
+        s.step[fvi] = ba_cloth_gpu.d3_scale(tdir2, -p * mob)
+        if ba_cloth_gpu.d3_len2(s.step[fvi]) > 0.0f64 {
+            any_moving = true
+        }
+        fvi = fvi + 1u64
+    }
+    let min_self_dot = 0.0f64
+    if has_gn {
+        let ga = 0u64
+        while ga < 3u64 {
+            let lo = gn_min[ga]
+            let hi = gn_max[ga]
+            let v0 = lo * lo
+            let v1 = lo * hi
+            let v2 = hi * hi
+            let mn = std.f64.min(v0, std.f64.min(v1, v2))
+            min_self_dot = min_self_dot + mn
+            ga = ga + 1u64
+        }
+    }
+    let may_oppose = has_gn && any_moving && min_self_dot < sbs_OPP_COS
+    sbs_ensure_bent_pairs(mut s)
+    s.bvh_ready = false
+    let lim = sbs_eval_step_limits(mut s)
+    if lim || s.had_limited || may_oppose {
+        sbs_bvh_build(mut s)
+        let opp_lim = sbs_eval_opp_limits(mut s, true)
+        if opp_lim {
+            lim = true
+        }
+    }
+    if lim {
+        s.had_limited = true
+    }
+    lim
+}
+
+priv fn sbs_limited_apply(mut s: Scratch, num_groups: u64) -> bool fails { ba_cloth_gpu.Error } {
+    let nf = s.free.len()
+    let i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let idx = fv.idx.to_u64()
+        let reg = fv.r#region.to_u64()
+        let w = 1.0f64 - s.v_limit[i]
+        s.smooth_w[i] = std.f64.clamp(w, 0.0f64, 1.0f64)
+        let seed = [s.tdir[i][0u64], s.tdir[i][1u64], s.tdir[i][2u64]]
+        if s.opp_cnt[i] > 0u64 {
+            let inv_cnt = 1.0f64 / s.opp_cnt[i].to_f64()
+            let avg_opp = ba_cloth_gpu.d3_scale(s.opp_sum[i], inv_cnt)
+            let comb = ba_cloth_gpu.d3_add(s.tdir[i], avg_opp)
+            let cl = ba_cloth_gpu.d3_len(comb)
+            if cl > 1.0e-3f64 && std.f64.is_finite(cl) {
+                let cu = ba_cloth_gpu.d3_scale(comb, 1.0f64 / cl)
+                if ba_cloth_gpu.d3_dot(cu, s.tdir[i]) > 0.0f64 {
+                    seed[0u64] = cu[0u64]
+                    seed[1u64] = cu[1u64]
+                    seed[2u64] = cu[2u64]
+                    if sbs_plane_active(
+                        fv.plane_n,
+                        fv.plane_w,
+                        fv.plane_len2,
+                        [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]],
+                    ) {
+                        let pn = sbs_d3p(fv.plane_n)
+                        let pl2 = ba_cloth_gpu.d3_len2(pn)
+                        if pl2 > 0.0f64 && std.f64.is_finite(pl2) {
+                            let raw_r = s.raw_res[reg]
+                            let sgn = if raw_r == 0.0f64 {
+                                0.0f64
+                            } else {
+                                std.f64.signum(raw_r)
+                            }
+                            let sn = ba_cloth_gpu.d3_dot(seed, pn)
+                            if sn * sgn > 0.0f64 {
+                                let cr = ba_cloth_gpu.d3_cross(seed, pn)
+                                let cr2 = ba_cloth_gpu.d3_len2(cr)
+                                if cr2 <= 64.0f64 * std.f64.EPSILON * std.f64.EPSILON
+                                    * ba_cloth_gpu.d3_len2(seed) * pl2
+                                {
+                                    seed = [0.0f64, 0.0f64, 0.0f64]
+                                } else {
+                                    let pr = ba_cloth_gpu.d3_scale(
+                                        ba_cloth_gpu.d3_cross(pn, cr),
+                                        1.0f64 / pl2,
+                                    )
+                                    seed = [pr[0u64], pr[1u64], pr[2u64]]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.seed_dir[i] = [seed[0u64], seed[1u64], seed[2u64]]
+        s.dir[i] = [seed[0u64], seed[1u64], seed[2u64]]
+        i = i + 1u64
+    }
+    // Strictly local crowding-weight diffusion (two rings inside the region).
+    let wp = 0u64
+    while wp < 2u64 {
+        i = 0u64
+        while i < nf {
+            let fv = s.free[i]
+            let idx = fv.idx.to_u64()
+            let reg = fv.r#region
+            let wcur = s.smooth_w[i]
+            let wmax = wcur
+            let k = s.v_off[idx]
+            let ke = s.v_off[idx + 1u64]
+            while k < ke {
+                let fi = s.v_faces[k]
+                let af = s.active[fi]
+                let cs = [af.i.to_u64(), af.j.to_u64(), af.k.to_u64()]
+                let j = 0u64
+                while j < 3u64 {
+                    let fu = s.free_of[cs[j]]
+                    if fu != std.u32.MAX {
+                        let fui = fu.to_u64()
+                        if s.free[fui].r#region == reg {
+                            let wu = s.smooth_w[fui]
+                            if wu > wmax {
+                                wmax = wu
+                            }
+                        }
+                    }
+                    j = j + 1u64
+                }
+                k = k + 1u64
+            }
+            let nw = std.f64.max(wcur, 0.5f64 * wmax)
+            s.admit[i] = nw
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < nf {
+            s.smooth_w[i] = s.admit[i]
+            i = i + 1u64
+        }
+        wp = wp + 1u64
+    }
+    // Fixed four Jacobi passes anchored to each vertex's seed direction.
+    let pass = 0u64
+    let dmax = 1.0f64
+    while pass < 4u64 && dmax > 1.0e-4f64 {
+        i = 0u64
+        while i < nf {
+            let d = s.dir[i]
+            s.next_dir[i] = [d[0u64], d[1u64], d[2u64]]
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < nf {
+            let w = s.smooth_w[i]
+            if w > 0.0f64 {
+                let fv = s.free[i]
+                let idx = fv.idx.to_u64()
+                let reg = fv.r#region
+                let avg = [0.0f64, 0.0f64, 0.0f64]
+                let k = s.v_off[idx]
+                let ke = s.v_off[idx + 1u64]
+                while k < ke {
+                    let fi = s.v_faces[k]
+                    let invn = s.face_inv[fi]
+                    if invn > 0.0f64 && std.f64.is_finite(invn) {
+                        let area = 1.0f64 / std.f64.sqrt(invn)
+                        let af = s.active[fi]
+                        let cs = [af.i.to_u64(), af.j.to_u64(), af.k.to_u64()]
+                        let j = 0u64
+                        while j < 3u64 {
+                            let fu = s.free_of[cs[j]]
+                            if fu != std.u32.MAX {
+                                let fui = fu.to_u64()
+                                if s.free[fui].r#region == reg {
+                                    let du = s.dir[fui]
+                                    avg[0u64] = avg[0u64] + area * du[0u64]
+                                    avg[1u64] = avg[1u64] + area * du[1u64]
+                                    avg[2u64] = avg[2u64] + area * du[2u64]
+                                }
+                            }
+                            j = j + 1u64
+                        }
+                    }
+                    k = k + 1u64
+                }
+                let alen = ba_cloth_gpu.d3_len(avg)
+                if alen > 0.0f64 && std.f64.is_finite(alen) {
+                    let avgu = ba_cloth_gpu.d3_scale(avg, 1.0f64 / alen)
+                    let cand_l = ba_cloth_gpu.d3_lerp(s.seed_dir[i], avgu, 0.5f64 * w)
+                    let clen = ba_cloth_gpu.d3_len(cand_l)
+                    let cand = if clen > 0.0f64 && std.f64.is_finite(clen) {
+                        ba_cloth_gpu.d3_scale(cand_l, 1.0f64 / clen)
+                    } else {
+                        [cand_l[0u64], cand_l[1u64], cand_l[2u64]]
+                    }
+                    let cand2 = [cand[0u64], cand[1u64], cand[2u64]]
+                    if sbs_plane_active(
+                        fv.plane_n,
+                        fv.plane_w,
+                        fv.plane_len2,
+                        [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]],
+                    ) {
+                        let pn = sbs_d3p(fv.plane_n)
+                        let pl2 = ba_cloth_gpu.d3_len2(pn)
+                        if pl2 > 0.0f64 && std.f64.is_finite(pl2) {
+                            let raw_r = s.raw_res[reg.to_u64()]
+                            let sgn = if raw_r == 0.0f64 {
+                                0.0f64
+                            } else {
+                                std.f64.signum(raw_r)
+                            }
+                            let cn = ba_cloth_gpu.d3_dot(cand2, pn)
+                            if cn * sgn > 0.0f64 {
+                                let cr = ba_cloth_gpu.d3_cross(cand2, pn)
+                                let cr2 = ba_cloth_gpu.d3_len2(cr)
+                                if cr2 <= 64.0f64 * std.f64.EPSILON * std.f64.EPSILON
+                                    * ba_cloth_gpu.d3_len2(cand2) * pl2
+                                {
+                                    cand2 = [0.0f64, 0.0f64, 0.0f64]
+                                } else {
+                                    let pr = ba_cloth_gpu.d3_scale(
+                                        ba_cloth_gpu.d3_cross(pn, cr),
+                                        1.0f64 / pl2,
+                                    )
+                                    cand2 = [pr[0u64], pr[1u64], pr[2u64]]
+                                }
+                            }
+                        }
+                    }
+                    if ba_cloth_gpu.d3_dot(cand2, s.tdir[i]) < 0.0f64 {
+                        let sd = s.seed_dir[i]
+                        cand2[0u64] = sd[0u64]
+                        cand2[1u64] = sd[1u64]
+                        cand2[2u64] = sd[2u64]
+                    }
+                    s.next_dir[i] = [cand2[0u64], cand2[1u64], cand2[2u64]]
+                }
+            }
+            i = i + 1u64
+        }
+        dmax = 0.0f64
+        i = 0u64
+        while i < nf {
+            let old = s.dir[i]
+            let d = s.next_dir[i]
+            let c0 = std.f64.abs(d[0u64] - old[0u64])
+            let c1 = std.f64.abs(d[1u64] - old[1u64])
+            let c2 = std.f64.abs(d[2u64] - old[2u64])
+            if c0 > dmax {
+                dmax = c0
+            }
+            if c1 > dmax {
+                dmax = c1
+            }
+            if c2 > dmax {
+                dmax = c2
+            }
+            s.dir[i] = [d[0u64], d[1u64], d[2u64]]
+            i = i + 1u64
+        }
+        pass = pass + 1u64
+    }
+
+    let r = 0u64
+    while r < num_groups {
+        s.denom[r] = 0.0f64
+        r = r + 1u64
+    }
+    i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let reg = fv.r#region.to_u64()
+        let idx = fv.idx.to_u64()
+        let g = sbs_d3p(s.grad[idx])
+        let d = s.dir[i]
+        s.denom[reg] = s.denom[reg] + fv.mobility.to_f64() * ba_cloth_gpu.d3_dot(g, d)
+        i = i + 1u64
+    }
+    r = 0u64
+    while r < num_groups {
+        s.reg_bad[r] = false
+        r = r + 1u64
+    }
+    r = 0u64
+    while r < num_groups {
+        let raw = s.raw_res[r]
+        let den = s.denom[r]
+        let ok = false
+        if den > 0.0f64 {
+            let cand = raw / den
+            if std.f64.is_finite(cand) && std.f32.is_finite(cand.to_f32()) {
+                s.p_use[r] = cand
+                ok = true
+            }
+        }
+        if !ok {
+            s.p_use[r] = s.p_r[r]
+            s.reg_bad[r] = true
+        }
+        r = r + 1u64
+    }
+    i = 0u64
+    while i < nf {
+        let reg = s.free[i].r#region.to_u64()
+        if s.reg_bad[reg] {
+            let td = s.tdir[i]
+            s.dir[i] = [td[0u64], td[1u64], td[2u64]]
+        }
+        i = i + 1u64
+    }
+
+    i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let reg = fv.r#region.to_u64()
+        s.admit[i] = 1.0f64
+        s.step[i] = ba_cloth_gpu.d3_scale(s.dir[i], -s.p_use[reg] * fv.mobility.to_f64())
+        i = i + 1u64
+    }
+    let _lim1 = sbs_eval_step_limits(mut s)
+    let _opp1 = sbs_eval_opp_limits(mut s, false)
+    i = 0u64
+    while i < nf {
+        s.admit[i] = s.admit[i] * s.v_limit[i]
+        i = i + 1u64
+    }
+
+    r = 0u64
+    while r < num_groups {
+        s.denom2[r] = 0.0f64
+        r = r + 1u64
+    }
+    i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let reg = fv.r#region.to_u64()
+        let idx = fv.idx.to_u64()
+        let g = sbs_d3p(s.grad[idx])
+        let d = s.dir[i]
+        s.denom2[reg] = s.denom2[reg] + fv.mobility.to_f64() * s.admit[i] * ba_cloth_gpu.d3_dot(g, d)
+        i = i + 1u64
+    }
+    r = 0u64
+    while r < num_groups {
+        let raw = s.raw_res[r]
+        let den = s.denom2[r]
+        if den > 0.0f64 {
+            let cand = raw / den
+            if std.f64.is_finite(cand) && std.f32.is_finite(cand.to_f32()) {
+                s.p_use[r] = cand
+            } else {
+                s.p_use[r] = s.p_r[r]
+            }
+        } else {
+            s.p_use[r] = 0.0f64
+        }
+        r = r + 1u64
+    }
+
+    let rfpass = 0u64
+    let best_gap = std.f64.INFINITY
+    while true {
+        i = 0u64
+        while i < nf {
+            let fv = s.free[i]
+            let reg = fv.r#region.to_u64()
+            s.step[i] = ba_cloth_gpu.d3_scale(s.dir[i], -s.p_use[reg] * fv.mobility.to_f64() * s.admit[i])
+            i = i + 1u64
+        }
+        let lim = sbs_eval_step_limits(mut s)
+        let opp_lim = sbs_eval_opp_limits(mut s, false)
+        if !lim && !opp_lim {
+            break
+        }
+        let min_t = 1.0f64
+        let max_drop = 0.0f64
+        i = 0u64
+        while i < nf {
+            let old_a = s.admit[i]
+            let vl = s.v_limit[i]
+            let new_a = old_a * vl
+            s.admit[i] = new_a
+            if old_a > 0.0f64 && vl < min_t {
+                min_t = vl
+            }
+            let drop = old_a - new_a
+            if drop > max_drop {
+                max_drop = drop
+            }
+            i = i + 1u64
+        }
+        if min_t >= 1.0f64 - 1.0e-4f64 || max_drop <= 1.0e-6f64 {
+            break
+        }
+        rfpass = rfpass + 1u64
+        if rfpass % 8u64 == 0u64 {
+            let gap = 1.0f64 - min_t
+            if gap < 0.90f64 * best_gap {
+                best_gap = gap
+            } else {
+                break
+            }
+        }
+    }
+
+    i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let reg = fv.r#region.to_u64()
+        s.step[i] = ba_cloth_gpu.d3_scale(s.dir[i], -s.p_use[reg] * fv.mobility.to_f64() * s.admit[i])
+        i = i + 1u64
+    }
+    r = 0u64
+    while r < num_groups {
+        s.reg_bad[r] = false
+        r = r + 1u64
+    }
+    i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let reg = fv.r#region.to_u64()
+        if s.p_use[reg] != s.p_r[reg] {
+            let stf = sbs_f32p(s.step[i])
+            let idx = fv.idx.to_u64()
+            let p = ba_cloth_gpu.v3_add(
+                [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]],
+                stf,
+            )
+            if !ba_cloth_gpu.v3_is_finite(stf) || !ba_cloth_gpu.v3_is_finite(p) {
+                s.reg_bad[reg] = true
+            }
+        }
+        i = i + 1u64
+    }
+    r = 0u64
+    while r < num_groups {
+        if s.reg_bad[r] {
+            s.p_use[r] = s.p_r[r]
+        }
+        r = r + 1u64
+    }
+    i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let reg = fv.r#region.to_u64()
+        if s.reg_bad[reg] {
+            s.step[i] = ba_cloth_gpu.d3_scale(
+                s.dir[i],
+                -s.p_r[reg] * fv.mobility.to_f64() * s.admit[i],
+            )
+        }
+        i = i + 1u64
+    }
+
+    let any_nonzero = false
+    i = 0u64
+    while i < nf {
+        let fv = s.free[i]
+        let idx = fv.idx.to_u64()
+        let stf = sbs_f32p(s.step[i])
+        let cur = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
+        let p = ba_cloth_gpu.v3_add(cur, stf)
+        if !ba_cloth_gpu.v3_is_finite(stf) || !ba_cloth_gpu.v3_is_finite(p) {
+            fail ba_cloth_gpu.err("nonfinite surface flux")
+        }
+        s.last_step[i] = [stf[0u64], stf[1u64], stf[2u64]]
+        if stf[0u64] != 0.0f32 || stf[1u64] != 0.0f32 || stf[2u64] != 0.0f32 {
+            any_nonzero = true
+        }
+        let m = sbs_apply_contact_feasible(s, i, p)?
+        s.moved[idx] = [m[0u64], m[1u64], m[2u64]]
+        s.disp[idx] = ba_cloth_gpu.v3_sub(m, s.rest[idx])
+        i = i + 1u64
+    }
+    let _ = sbs_limit_strain(mut s, false)?
+    any_nonzero
+}

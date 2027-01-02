@@ -1429,416 +1429,6 @@ pub fn impl_ba_soft_layer_raw(
     garment_cloth_soft_layer_inner(cells, count, loads, samples, force_cpu, out)?
 }
 
-// ---- In-place soft skin projection (pure CPU port of softbody/skin.rs) ----
-
-@derive(Copy)
-priv struct garment_cloth_soft_cap {
-    priv a: Vec3
-    priv ab: Vec3
-    priv min: Vec3
-    priv max: Vec3
-    priv ab_len2: f32
-    priv r2: f32
-    priv radius: f32
-    priv reg: u32
-}
-
-@derive(Copy)
-priv struct garment_cloth_soft_face {
-    priv x: Vec3
-    priv y: Vec3
-    priv xy: Vec3
-    priv i: u32
-    priv j: u32
-    priv k: u32
-    priv reg: u32
-}
-
-@derive(Copy)
-priv struct garment_cloth_soft_free {
-    priv n: Vec3
-    priv w: f32
-    priv len2: f32
-    priv mobility: f32
-    priv idx: u32
-    priv reg: u32
-}
-
-priv fn garment_cloth_soft_ortho(v: Vec3) -> Vec3 {
-    let sign = if v.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
-    let a = -1.0f32 / (sign + v.z)
-    let b = v.x * v.y * a
-    Vec3 {
-        x: 1.0f32 + sign * v.x * v.x * a,
-        y: sign * b,
-        z: -sign * v.y,
-    }
-}
-
-priv fn garment_cloth_soft_prepare_plane(plane_n: Vec3, plane_w: f32) -> (Vec3, f32, f32) {
-    let len2 = plane_n.len_sq()
-    if len2 > 0.0f32 && std.f32.is_finite(len2) {
-        return (plane_n, plane_w, len2)
-    }
-    if !plane_n.is_finite() || (plane_n.x == 0.0f32 && plane_n.y == 0.0f32 && plane_n.z == 0.0f32) {
-        return (plane_n, plane_w, len2)
-    }
-    let nx = plane_n.x.to_f64()
-    let ny = plane_n.y.to_f64()
-    let nz = plane_n.z.to_f64()
-    let l2 = nx * nx + ny * ny + nz * nz
-    if !(l2 > 0.0f64 && std.f64.is_finite(l2)) {
-        return (plane_n, plane_w, len2)
-    }
-    let l = std.f64.sqrt(l2)
-    let u = Vec3 { x: (nx / l).to_f32(), y: (ny / l).to_f32(), z: (nz / l).to_f32() }
-    let w = (plane_w.to_f64() / l).to_f32()
-    if u.is_finite() && !(u.x == 0.0f32 && u.y == 0.0f32 && u.z == 0.0f32) && std.f32.is_finite(w) {
-        (u, w, u.len_sq())
-    } else {
-        (plane_n, plane_w, len2)
-    }
-}
-
-priv fn garment_cloth_soft_contact(
-    p_in: Vec3,
-    plane_n: Vec3,
-    plane_w: f32,
-    plane_len2: f32,
-    caps: [garment_cloth_soft_cap],
-    reg: u64,
-) -> Vec3 fails { FfiError } {
-    let p = p_in
-    if !p.is_finite() {
-        fail err_invalid("nonfinite embedded skin")
-    }
-    if plane_len2 > 0.0f32 && std.f32.is_finite(plane_len2) {
-        let pen = plane_w - plane_n.dot(p)
-        if pen > 0.0f32 {
-            let corr = pen / plane_len2
-            let q = p.add(plane_n.scale(corr))
-            if std.f32.is_finite(corr) && q.is_finite() {
-                p = q
-            } else {
-                let nx = plane_n.x.to_f64()
-                let ny = plane_n.y.to_f64()
-                let nz = plane_n.z.to_f64()
-                let px = p.x.to_f64()
-                let py = p.y.to_f64()
-                let pz = p.z.to_f64()
-                let len2 = nx * nx + ny * ny + nz * nz
-                let gap = plane_w.to_f64() - (nx * px + ny * py + nz * pz)
-                if !(len2 > 0.0f64 && std.f64.is_finite(len2) && gap > 0.0f64 && std.f64.is_finite(gap)) {
-                    fail err_invalid("nonfinite skin contact")
-                }
-                let scale = gap / len2
-                let q2 = Vec3 {
-                    x: (px + nx * scale).to_f32(),
-                    y: (py + ny * scale).to_f32(),
-                    z: (pz + nz * scale).to_f32(),
-                }
-                if !q2.is_finite() {
-                    fail err_invalid("nonfinite skin contact")
-                }
-                p = q2
-            }
-        }
-    }
-    for ci in 0u64..caps.len() {
-        let cap = caps[ci]
-        if cap.reg != 0u32 && cap.reg.to_u64() != reg { continue }
-        if p.x < cap.min.x || p.y < cap.min.y || p.z < cap.min.z
-            || p.x > cap.max.x || p.y > cap.max.y || p.z > cap.max.z {
-            continue
-        }
-        let t = if cap.ab_len2 > 0.0f32 {
-            let tv = p.sub(cap.a).dot(cap.ab) / cap.ab_len2
-            if std.f32.is_finite(tv) { std.f32.clamp(tv, 0.0f32, 1.0f32) } else { 0.0f32 }
-        } else {
-            0.0f32
-        }
-        let origin = cap.a.add(cap.ab.scale(t))
-        if !origin.is_finite() {
-            fail err_invalid("nonfinite skin contact")
-        }
-        let d = p.sub(origin)
-        if !d.is_finite() {
-            fail err_invalid("nonfinite skin contact")
-        }
-        if d.len_sq() < cap.r2 {
-            let dir = match d.try_normalize() {
-                .Some(u) => u,
-                .None => match cap.ab.try_normalize() {
-                    .Some(u) => garment_cloth_soft_ortho(u),
-                    .None => Vec3.unit_x(),
-                },
-            }
-            if !dir.is_finite() {
-                fail err_invalid("nonfinite skin contact")
-            }
-            let q = origin.add(dir.scale(cap.radius))
-            if !q.is_finite() {
-                fail err_invalid("nonfinite skin contact")
-            }
-            p = q
-        }
-    }
-    p
-}
-
-priv fn garment_cloth_soft_skin_run(
-    points_flat: Vec<f32>,
-    faces: Vec<[u32; 3]>,
-    constraints: Vec<BaSoftConstraint>,
-    capsules: Vec<BaSoftCapsule>,
-) -> Vec<f32> fails { FfiError } {
-    let count = constraints.len()
-    if count >= std.u32.MAX.to_u64() || capsules.len() > std.u32.MAX.to_u64() {
-        fail err_invalid("invalid embedded skin")
-    }
-    if points_flat.len() != count * 3u64 {
-        fail err_invalid("invalid embedded skin")
-    }
-    let caps = Vec.with_capacity<garment_cloth_soft_cap>(capsules.len())
-    for ci in 0u64..capsules.len() {
-        let c = capsules[ci]
-        let a = Vec3.from_arr(c.a)
-        let b = Vec3.from_arr(c.b)
-        let radius = c.radius
-        if !(a.is_finite() && b.is_finite() && std.f32.is_finite(radius) && radius >= 0.0f32) {
-            fail err_invalid("invalid embedded skin")
-        }
-        let ab = b.sub(a)
-        let ab_len2 = ab.len_sq()
-        let r2 = radius * radius
-        let padv = radius * (1.0f32 + 8.0f32 * std.f32.EPSILON) + 1e-6f32
-        let pad = Vec3.new(padv, padv, padv)
-        let min = a.min(b).sub(pad)
-        let max = a.max(b).add(pad)
-        if !(ab.is_finite() && std.f32.is_finite(ab_len2) && std.f32.is_finite(r2)
-            && std.f32.is_finite(padv) && min.is_finite() && max.is_finite()) {
-            fail err_invalid("invalid embedded skin")
-        }
-        caps.push(garment_cloth_soft_cap {
-            a: a,
-            ab: ab,
-            min: min,
-            max: max,
-            ab_len2: ab_len2,
-            r2: r2,
-            radius: radius,
-            reg: c.r#region,
-        })
-    }
-    let rest = Vec.with_capacity<Vec3>(count)
-    let moved = Vec.with_capacity<Vec3>(count)
-    let disp = Vec.filled<Vec3>(count, Vec3.zero())
-    let grad = Vec.filled<Vec3>(count, Vec3.zero())
-    let regions = Vec.with_capacity<u32>(count)
-    let free = Vec.new<garment_cloth_soft_free>()
-    let max_region: u64 = 0u64
-    for i in 0u64..count {
-        let base = i * 3u64
-        let pt = Vec3.new(points_flat[base], points_flat[base + 1u64], points_flat[base + 2u64])
-        let c = constraints[i]
-        if !(pt.is_finite()
-            && std.f32.is_finite(c.delta[0u64]) && std.f32.is_finite(c.delta[1u64]) && std.f32.is_finite(c.delta[2u64])
-            && c.delta[3u64] >= 0.0f32 && c.delta[3u64] <= 1.0f32
-            && std.f32.is_finite(c.plane[0u64]) && std.f32.is_finite(c.plane[1u64])
-            && std.f32.is_finite(c.plane[2u64]) && std.f32.is_finite(c.plane[3u64])
-            && c.r#region.to_u64() <= count) {
-            fail err_invalid("invalid embedded skin")
-        }
-        rest.push(pt)
-        moved.push(pt)
-        regions.push(c.r#region)
-        let reg = c.r#region.to_u64()
-        if reg > max_region { max_region = reg }
-        if c.r#region != 0u32 && c.delta[3u64] > 0.0f32 {
-            let (pn, pw, pl) = garment_cloth_soft_prepare_plane(
-                Vec3.new(c.plane[0u64], c.plane[1u64], c.plane[2u64]),
-                c.plane[3u64],
-            )
-            free.push(garment_cloth_soft_free {
-                n: pn,
-                w: pw,
-                len2: pl,
-                mobility: c.delta[3u64],
-                idx: i.to_u32(),
-                reg: c.r#region,
-            })
-        }
-    }
-    let active = Vec.with_capacity<garment_cloth_soft_face>(faces.len())
-    for fi in 0u64..faces.len() {
-        let tri = faces[fi]
-        let iu = tri[0u64].to_u64()
-        let ju = tri[1u64].to_u64()
-        let ku = tri[2u64].to_u64()
-        if iu >= count || ju >= count || ku >= count {
-            fail err_invalid("skin face index")
-        }
-        let mi = constraints[iu].r#region != 0u32 && constraints[iu].delta[3u64] > 0.0f32
-        let mj = constraints[ju].r#region != 0u32 && constraints[ju].delta[3u64] > 0.0f32
-        let mk = constraints[ku].r#region != 0u32 && constraints[ku].delta[3u64] > 0.0f32
-        if mi || mj || mk {
-            let a0 = rest[iu]
-            let x = rest[ju].sub(a0)
-            let y = rest[ku].sub(a0)
-            let xy = x.cross(y)
-            if !(x.is_finite() && y.is_finite() && xy.is_finite()) {
-                fail err_invalid("invalid embedded skin")
-            }
-            let ri = regions[iu]
-            let reg = if ri == regions[ju] && ri == regions[ku] { ri } else { 0xFFFFFFFFu32 }
-            active.push(garment_cloth_soft_face {
-                x: x,
-                y: y,
-                xy: xy,
-                i: tri[0u64],
-                j: tri[1u64],
-                k: tri[2u64],
-                reg: reg,
-            })
-        }
-    }
-    for fi in 0u64..free.len() {
-        let fv = free[fi]
-        let i = fv.idx.to_u64()
-        let c = constraints[i]
-        let p = rest[i].add(Vec3.new(c.delta[0u64], c.delta[1u64], c.delta[2u64]))
-        if !p.is_finite() {
-            fail err_invalid("nonfinite embedded skin")
-        }
-        let m = garment_cloth_soft_contact(p, fv.n, fv.w, fv.len2, caps.view_of(), fv.reg.to_u64())?
-        moved[i] = m
-        disp[i] = m.sub(rest[i])
-    }
-    let num_groups = max_region + 1u64
-    let group_a = Vec.filled<f64>(num_groups, 0.0f64)
-    let group_b = Vec.filled<f64>(num_groups, 0.0f64)
-    let best = Vec.with_capacity<Vec3>(free.len())
-    let previous = std.f64.INFINITY
-    let iterations = 0u64
-    loop {
-        for r in 0u64..num_groups {
-            group_a[r] = 0.0f64
-            group_b[r] = 0.0f64
-        }
-        for fi in 0u64..active.len() {
-            let f = active[fi]
-            let i = f.i.to_u64()
-            let j = f.j.to_u64()
-            let k = f.k.to_u64()
-            let b0 = moved[i]
-            let u = moved[j].sub(b0)
-            let v = moved[k].sub(b0)
-            let uv = u.cross(v)
-            let area = f.xy.add(f.x.add(u).cross(f.y.add(v))).add(uv).scale(1.0f32 / 36.0f32)
-            let normal = uv.scale(1.0f32 / 6.0f32)
-            if !(u.is_finite() && v.is_finite() && uv.is_finite() && area.is_finite() && normal.is_finite()) {
-                fail err_invalid("nonfinite surface flux")
-            }
-            if f.reg != 0xFFFFFFFFu32 {
-                let sum = disp[i].add(disp[j]).add(disp[k])
-                group_a[f.reg.to_u64()] += area.dot(sum).to_f64()
-            } else {
-                group_a[regions[i].to_u64()] += area.dot(disp[i]).to_f64()
-                group_a[regions[j].to_u64()] += area.dot(disp[j]).to_f64()
-                group_a[regions[k].to_u64()] += area.dot(disp[k]).to_f64()
-            }
-            grad[i] = grad[i].add(normal)
-            grad[j] = grad[j].add(normal)
-            grad[k] = grad[k].add(normal)
-        }
-        let residual = 0.0f64
-        for r in 0u64..num_groups {
-            residual += std.f64.abs(group_a[r])
-        }
-        if !std.f64.is_finite(residual) {
-            fail err_invalid("nonfinite surface flux")
-        }
-        if residual >= previous {
-            for fi in 0u64..free.len() {
-                if fi < best.len() {
-                    moved[free[fi].idx.to_u64()] = best[fi]
-                }
-            }
-            break
-        }
-        if residual == 0.0f64 { break }
-        if iterations >= 256u64 { break }
-        previous = residual
-        iterations += 1u64
-        for fi in 0u64..free.len() {
-            let fv = free[fi]
-            let i = fv.idx.to_u64()
-            let r = fv.reg.to_u64()
-            let g0 = group_a[r]
-            let gi = grad[i]
-            if !gi.is_finite() || !std.f32.is_finite(gi.len_sq()) {
-                fail err_invalid("nonfinite surface flux")
-            }
-            let length = gi.length()
-            if !std.f32.is_finite(length) {
-                fail err_invalid("nonfinite surface flux")
-            }
-            let area = length
-            if length > 0.0f32 && fv.len2 > 0.0f32 {
-                let dot = gi.dot(fv.n)
-                let sgn = if g0 >= 0.0f64 { 1.0f64 } else { -1.0f64 }
-                if dot.to_f64() * sgn > 0.0f64 && fv.n.dot(moved[i]) <= fv.w + std.f32.EPSILON {
-                    let tangent = dot * dot / (fv.len2 * length)
-                    area = if std.f32.is_finite(tangent) {
-                        std.f32.max(length - tangent, 0.0f32)
-                    } else {
-                        0.0f32
-                    }
-                }
-            }
-            group_b[r] += (fv.mobility * area).to_f64()
-        }
-        let largest = 0.0f64
-        for r in 0u64..num_groups {
-            group_a[r] = if group_b[r] > 0.0f64 { group_a[r] / group_b[r] } else { 0.0f64 }
-            if !group_a[r].to_f32().is_finite() {
-                fail err_invalid("nonfinite surface flux")
-            }
-            largest = std.f64.max(largest, std.f64.abs(group_a[r]))
-        }
-        if largest == 0.0f64 || (largest <= 1e-5f64 && residual < 1e-6f64) {
-            break
-        }
-        best.clear()
-        for fi in 0u64..free.len() {
-            let fv = free[fi]
-            let i = fv.idx.to_u64()
-            let cur = moved[i]
-            best.push(cur)
-            let r = fv.reg.to_u64()
-            let offset = fv.mobility * group_a[r].to_f32()
-            let gi = grad[i]
-            let dir = gi.try_normalize() ?? Vec3.zero()
-            let p = cur.sub(dir.scale(offset))
-            if !std.f32.is_finite(offset) || !p.is_finite() {
-                fail err_invalid("nonfinite surface flux")
-            }
-            let m = garment_cloth_soft_contact(p, fv.n, fv.w, fv.len2, caps.view_of(), r)?
-            moved[i] = m
-            disp[i] = m.sub(rest[i])
-            grad[i] = Vec3.zero()
-        }
-    }
-    let result = Vec.with_capacity<f32>(count * 3u64)
-    for i in 0u64..count {
-        let v = moved[i]
-        result.push(v.x)
-        result.push(v.y)
-        result.push(v.z)
-    }
-    result
-}
-
 pub fn impl_ba_soft_skin_raw(
     points: u64,
     count: u64,
@@ -1867,13 +1457,51 @@ pub fn impl_ba_soft_skin_raw(
         let idx_count = garment_cloth_soft_checked_mul(triangles, 3u64, "slice size overflow")?
         read_u32_slice(faces, idx_count)?
     }
+    let pts = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let base = i * 3u64
+        pts.push([points_flat[base], points_flat[base + 1u64], points_flat[base + 2u64]])
+    }
     let face_vec = Vec.with_capacity<[u32; 3]>(triangles)
     for i in 0u64..triangles {
         let base = i * 3u64
         face_vec.push([faces_flat[base], faces_flat[base + 1u64], faces_flat[base + 2u64]])
     }
-    let result = garment_cloth_soft_skin_run(points_flat, face_vec, constraints_vec, capsules_vec)?
+    let cons = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(count)
+    for i in 0u64..count {
+        let c = constraints_vec[i]
+        cons.push(ba_cloth_gpu.softbody.skin.Constraint {
+            delta: c.delta,
+            plane: c.plane,
+            r#region: c.r#region,
+        })
+    }
+    let caps = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(obstacles)
+    for i in 0u64..obstacles {
+        let c = capsules_vec[i]
+        caps.push(ba_cloth_gpu.softbody.skin.Capsule {
+            a: c.a,
+            radius: c.radius,
+            b: c.b,
+            r#region: c.r#region,
+        })
+    }
+    ba_cloth_gpu.softbody.skin.project_in_place(
+        mut pts.view_of_mut(),
+        face_vec.view_of(),
+        cons.view_of(),
+        caps.view_of(),
+    ) catch {
+        e => fail err_invalid(e.message)
+    }
     if count > 0u64 {
+        let result = Vec.with_capacity<f32>(count * 3u64)
+        for i in 0u64..count {
+            let p = pts[i]
+            result.push(p[0u64])
+            result.push(p[1u64])
+            result.push(p[2u64])
+        }
         write_f32_slice(points, result.view_of())?
     }
 }
