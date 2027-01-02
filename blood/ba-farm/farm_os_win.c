@@ -111,7 +111,13 @@ static void win_invalid_parameter_noop(const wchar_t *expression, const wchar_t 
                                        const wchar_t *file, unsigned int line, uintptr_t reserved) {
     (void)expression; (void)function; (void)file; (void)line; (void)reserved;
 }
+#define BA_WIN_SOCK_FD_BASE 0x40000000
+int32_t ba_farmos_win_sock_alloc(SOCKET s); SOCKET ba_farmos_win_sock_get(int32_t fd); SOCKET ba_farmos_win_sock_take(int32_t fd);
+int ba_farmos_win_peer_same_user(SOCKET s, uint32_t *out_pid);
+BOOL ba_farmos_win_mkdir_mode(const wchar_t *path, uint32_t mode, DWORD *out_err);
+HANDLE ba_farmos_win_create_file(const wchar_t *path, DWORD access, DWORD disp, uint32_t flags, uint32_t mode, DWORD *out_err);
 static HANDLE win_fd_handle(int32_t fd) {
+    if (fd >= BA_WIN_SOCK_FD_BASE) { SOCKET s = ba_farmos_win_sock_get(fd); return s == INVALID_SOCKET ? INVALID_HANDLE_VALUE : (HANDLE)(uintptr_t)s; }
     if (fd < 0) return INVALID_HANDLE_VALUE; _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(win_invalid_parameter_noop);
     intptr_t raw = _get_osfhandle(fd); (void)_set_thread_local_invalid_parameter_handler(prev); if (raw == -1 || raw == 0) return INVALID_HANDLE_VALUE;
     HANDLE h = (HANDLE)raw; return (h == INVALID_HANDLE_VALUE || h == NULL) ? INVALID_HANDLE_VALUE : h;
@@ -121,6 +127,7 @@ static int win_fd_from_handle(HANDLE h) { if (h == INVALID_HANDLE_VALUE || h == 
     (void)_setmode(fd, _O_BINARY); return fd;
 }
 static int win_is_socket_fd(int32_t fd) {
+    if (fd >= BA_WIN_SOCK_FD_BASE) return ba_farmos_win_sock_get(fd) != INVALID_SOCKET;
     HANDLE h = win_fd_handle(fd); if (h == INVALID_HANDLE_VALUE) return 0; SOCKET s = (SOCKET)(uintptr_t)h; int type = 0; int len = (int)sizeof(type);
     return getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&type, &len) == 0;
 }
@@ -208,9 +215,8 @@ static int win_open_w(const wchar_t *w, uint32_t flags, uint32_t mode) {
     else if ((flags & 4u) && (flags & 16u)) disp = CREATE_ALWAYS;
     else if (flags & 4u) disp = OPEN_ALWAYS;
     else if (flags & 16u) disp = TRUNCATE_EXISTING;
-    else disp = OPEN_EXISTING; HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disp,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) { int e = (int)GetLastError(); if (e == ERROR_CANT_ACCESS_FILE || e == ERROR_TOO_MANY_LINKS) { g_err = ELOOP; return -6; }
+    else disp = OPEN_EXISTING; DWORD cfe = 0u; HANDLE h = ba_farmos_win_create_file(w, access, disp, flags, mode, &cfe);
+    if (h == INVALID_HANDLE_VALUE) { int e = (int)cfe; if (e == ERROR_CANT_ACCESS_FILE || e == ERROR_TOO_MANY_LINKS) { g_err = ELOOP; return -6; }
         return err_ret((e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? ENOENT : e);
     }
     BY_HANDLE_FILE_INFORMATION fi; if (GetFileInformationByHandle(h, &fi) && (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -225,7 +231,7 @@ uint32_t ba_farmos_getpid(void) { return (uint32_t)_getpid(); }
 int32_t ba_farmos_is_pipe_fd(int32_t fd) {
     HANDLE h = win_fd_handle(fd); if (h == INVALID_HANDLE_VALUE) return inv_ret(); return win_is_socket_fd(fd) ? 1 : (GetFileType(h) == FILE_TYPE_PIPE ? 1 : 0);
 }
-int32_t ba_farmos_is_tty_fd(int32_t fd) { return fd < 0 ? inv_ret() : (_isatty(fd) ? 1 : 0); }
+int32_t ba_farmos_is_tty_fd(int32_t fd) { return fd < 0 ? inv_ret() : (fd >= BA_WIN_SOCK_FD_BASE ? 0 : (_isatty(fd) ? 1 : 0)); }
 int32_t ba_farmos_current_exe(uint8_t *out, size_t out_len, uint64_t *need_out) {
     if (!need_out) return inv_ret(); DWORD cap = 260u; wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t)); if (!buf) return err_ret(ENOMEM); for (;;) {
         DWORD n = GetModuleFileNameW(NULL, buf, cap); if (n == 0) { int e = (int)GetLastError(); free(buf); return err_ret(e); }
@@ -278,9 +284,9 @@ int32_t ba_farmos_fd_shutdown(int32_t fd, int32_t how) {
     int h = how == 0 ? SD_RECEIVE : (how == 1 ? SD_SEND : SD_BOTH); return shutdown(s, h) == SOCKET_ERROR ? err_ret(WSAGetLastError()) : 0;
 }
 int32_t ba_farmos_fd_close(int32_t fd) {
-    if (fd < 0) return inv_ret(); if (win_is_socket_fd(fd)) {
-        SOCKET s = (SOCKET)(uintptr_t)win_fd_handle(fd); return closesocket(s) == SOCKET_ERROR ? err_ret(WSAGetLastError()) : 0;
-    }
+    if (fd < 0) return inv_ret(); if (fd >= BA_WIN_SOCK_FD_BASE) { SOCKET s = ba_farmos_win_sock_take(fd);
+        if (s == INVALID_SOCKET) { g_err = EBADF; return -1; } return closesocket(s) == SOCKET_ERROR ? err_ret(WSAGetLastError()) : 0; }
+    if (win_is_socket_fd(fd)) { SOCKET s = (SOCKET)(uintptr_t)win_fd_handle(fd); return closesocket(s) == SOCKET_ERROR ? err_ret(WSAGetLastError()) : 0; }
     if (win_fd_handle(fd) == INVALID_HANDLE_VALUE) { g_err = EBADF; return -1; }
     return _close(fd) != 0 ? err_ret(errno) : 0;
 }
@@ -296,12 +302,12 @@ int32_t ba_farmos_unix_listen(const uint8_t *path, size_t n, uint32_t mode, int3
     socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1u);
     if (bind(s, (struct sockaddr *)&sun, alen) == SOCKET_ERROR) { int e = WSAGetLastError(); closesocket(s); return err_ret(e); }
     if (listen(s, backlog) == SOCKET_ERROR) { int e = WSAGetLastError(); closesocket(s); return err_ret(e); }
-    return win_fd_from_handle((HANDLE)(uintptr_t)s);
+    int sfd = ba_farmos_win_sock_alloc(s); return sfd < 0 ? err_ret(ENOMEM) : sfd;
 }
 int32_t ba_farmos_unix_accept(int32_t listen_fd, int32_t timeout_ms) {
     if (listen_fd < 0 || !win_is_socket_fd(listen_fd)) return inv_ret(); int pr = win_poll_fd(listen_fd, 1, timeout_ms); if (pr == 0) return -2; if (pr < 0) return -1;
     SOCKET s = (SOCKET)(uintptr_t)win_fd_handle(listen_fd); SOCKET a = accept(s, NULL, NULL); if (a == INVALID_SOCKET) return err_ret(WSAGetLastError());
-    return win_fd_from_handle((HANDLE)(uintptr_t)a);
+    int afd = ba_farmos_win_sock_alloc(a); return afd < 0 ? err_ret(ENOMEM) : afd;
 }
 int32_t ba_farmos_unix_connect(const uint8_t *path, size_t n, int32_t timeout_ms) {
     if (!path || n == 0 || n >= sizeof(((struct sockaddr_un *)0)->sun_path) || memchr(path, 0, n) != NULL) return inv_ret(); if (win_sock_ready() != 0) return -1;
@@ -310,7 +316,7 @@ int32_t ba_farmos_unix_connect(const uint8_t *path, size_t n, int32_t timeout_ms
     socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1u); u_long nb = 1; (void)ioctlsocket(s, FIONBIO, &nb);
     int rc = connect(s, (struct sockaddr *)&sun, alen); if (rc == SOCKET_ERROR) {
         int e = WSAGetLastError(); if (e != WSAEWOULDBLOCK && e != WSAEINPROGRESS) { closesocket(s); return err_ret(e); }
-        int fd = win_fd_from_handle((HANDLE)(uintptr_t)s); if (fd < 0) return fd; int pr = win_poll_fd(fd, 4, timeout_ms);
+        int fd = ba_farmos_win_sock_alloc(s); if (fd < 0) return err_ret(ENOMEM); int pr = win_poll_fd(fd, 4, timeout_ms);
         if (pr <= 0) { (void)ba_farmos_fd_close(fd); return pr == 0 ? -2 : -1; }
         int soerr = 0, sl = (int)sizeof(soerr); if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) == SOCKET_ERROR) {
             int se = WSAGetLastError(); (void)ba_farmos_fd_close(fd); return err_ret(se);
@@ -318,11 +324,11 @@ int32_t ba_farmos_unix_connect(const uint8_t *path, size_t n, int32_t timeout_ms
         if (soerr != 0) { (void)ba_farmos_fd_close(fd); return err_ret(soerr); }
         nb = 0; (void)ioctlsocket(s, FIONBIO, &nb); return fd;
     }
-    nb = 0; (void)ioctlsocket(s, FIONBIO, &nb); return win_fd_from_handle((HANDLE)(uintptr_t)s);
+    nb = 0; (void)ioctlsocket(s, FIONBIO, &nb); int cfd = ba_farmos_win_sock_alloc(s); return cfd < 0 ? err_ret(ENOMEM) : cfd;
 }
-int32_t ba_farmos_unix_peer(int32_t fd, uint32_t *out_uid, uint32_t *out_pid) { if (fd < 0 || !out_uid || !out_pid) return inv_ret();
-    *out_uid = 0u; *out_pid = 0u; return 0;
-}
+int32_t ba_farmos_unix_peer(int32_t fd, uint32_t *out_uid, uint32_t *out_pid) { if (fd < 0 || !out_uid || !out_pid || !win_is_socket_fd(fd)) return inv_ret();
+    uint32_t pid = 0u; if (!ba_farmos_win_peer_same_user((SOCKET)(uintptr_t)win_fd_handle(fd), &pid)) return err_ret(EACCES);
+    *out_uid = 0u; *out_pid = pid; return 0; }
 int32_t ba_farmos_abstract_guard(const uint8_t *name, size_t n) { (void)name; (void)n; g_err = ENOTSUP; return -7;
 }
 int32_t ba_farmos_disk_free(const uint8_t *path, size_t n, uint64_t *out_free, uint64_t *out_total) {
@@ -356,7 +362,7 @@ int32_t ba_farmos_open_dir_anchored(const uint8_t *abs_path, size_t n, int32_t c
         }
         wmemcpy(cur + clen, p, plen); clen += plen; cur[clen] = 0; DWORD attrs = GetFileAttributesW(cur); if (attrs == INVALID_FILE_ATTRIBUTES) {
             DWORD e = GetLastError(); if (last && create_last && (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)) {
-                if (!CreateDirectoryW(cur, NULL)) { DWORD ce = GetLastError(); if (ce != ERROR_ALREADY_EXISTS) { free(cur); free(w); return err_ret((int)ce); } }
+                DWORD ce = 0u; if (!ba_farmos_win_mkdir_mode(cur, mode, &ce) && ce != ERROR_ALREADY_EXISTS) { free(cur); free(w); return err_ret((int)ce); }
                 attrs = GetFileAttributesW(cur);
             } else { free(cur); free(w); return err_ret((e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? ENOENT : (int)e); }
         }
@@ -377,8 +383,8 @@ int32_t ba_farmos_openat_nofollow(int32_t dirfd, const uint8_t *name, size_t n, 
     wchar_t *full = NULL; int prc = win_dir_join(dirfd, name, n, &full); if (prc != 0) return prc; int fd = win_open_w(full, flags, mode); free(full); return fd;
 }
 int32_t ba_farmos_mkdirat(int32_t dirfd, const uint8_t *name, size_t n, uint32_t mode) {
-    (void)mode; wchar_t *full = NULL; int prc = win_dir_join(dirfd, name, n, &full); if (prc != 0) return prc; if (CreateDirectoryW(full, NULL)) { free(full); return 0; }
-    DWORD e = GetLastError(); if (e == ERROR_ALREADY_EXISTS) { DWORD attrs = GetFileAttributesW(full); free(full);
+    wchar_t *full = NULL; int prc = win_dir_join(dirfd, name, n, &full); if (prc != 0) return prc;
+    DWORD e = 0u; if (ba_farmos_win_mkdir_mode(full, mode, &e)) { free(full); return 0; } if (e == ERROR_ALREADY_EXISTS) { DWORD attrs = GetFileAttributesW(full); free(full);
         return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) ? 1 : err_ret(EEXIST);
     }
     free(full); return err_ret((int)e);
@@ -543,6 +549,7 @@ int32_t ba_farmos_spawn(const uint8_t *argv_bsl, size_t argv_len, const uint8_t 
     HANDLE si_in = child_in != INVALID_HANDLE_VALUE ? child_in : GetStdHandle(STD_INPUT_HANDLE);
     HANDLE si_out = child_out != INVALID_HANDLE_VALUE ? child_out : GetStdHandle(STD_OUTPUT_HANDLE);
     HANDLE si_err = child_err != INVALID_HANDLE_VALUE ? child_err : GetStdHandle(STD_ERROR_HANDLE); DWORD creation = 0; if (envw) creation |= CREATE_UNICODE_ENVIRONMENT;
+    int use_job = ((flags & 2u) && !(flags & 4u)) ? 1 : 0; if (use_job) creation |= CREATE_SUSPENDED;
     if (flags & 2u) creation |= CREATE_NO_WINDOW; if (flags & 4u) creation |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP; BOOL ok = FALSE; int spawn_err = 0;
     if (flags & 1024u) {
         HANDLE cand[3] = { si_in, si_out, si_err }; HANDLE inherit_list[3]; DWORD n_inherit = 0; for (int i = 0; i < 3; i++) {
@@ -583,6 +590,7 @@ int32_t ba_farmos_spawn(const uint8_t *argv_bsl, size_t argv_len, const uint8_t 
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli; memset(&jeli, 0, sizeof(jeli)); jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, (DWORD)sizeof(jeli))) { fail_err = (int)GetLastError(); goto wcleanup; }
         if (!AssignProcessToJobObject(job, pi.hProcess)) { fail_err = (int)GetLastError(); goto wcleanup; }
+        if (ResumeThread(pi.hThread) == (DWORD)-1) { fail_err = (int)GetLastError(); goto wcleanup; }
     }
     if (par_in != INVALID_HANDLE_VALUE) { fd_in = win_fd_from_handle(par_in); par_in = INVALID_HANDLE_VALUE; if (fd_in < 0) { fail_err = EINVAL; goto wcleanup; } }
     if (par_out != INVALID_HANDLE_VALUE) { fd_out = win_fd_from_handle(par_out); par_out = INVALID_HANDLE_VALUE; if (fd_out < 0) { fail_err = EINVAL; goto wcleanup; } }

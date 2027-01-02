@@ -322,9 +322,11 @@ priv fn sw_recv_chunk_reply(net: NetHandle, sid: u64, digest: [u8; 32], expected
         match msg {
             BlobMsg.ChunkData { digest: d, offset, raw_len: rl, compressed: comp, is_last, data } => {
                 if !ct_eq_32(d, digest) { return .Err(sw_err(.Protocol, "swarm chunk digest mismatch")) }
+                if rl != expected_len { return .Err(sw_err(.Corrupt, "swarm chunk declared length mismatch")) }
                 if !have { have = true; raw_len = rl; compressed = comp }
                 else if raw_len != rl || compressed != comp { return .Err(sw_err(.Protocol, "swarm chunk metadata changed mid-transfer")) }
-                if offset != acc.len() { return .Err(sw_err(.Protocol, "swarm chunk slice offset mismatch")) }
+                if offset != acc.len() || data.len() > expected_len - acc.len() { return .Err(sw_err(.Protocol, "swarm chunk slice bounds mismatch")) }
+                if compressed && acc.len() + data.len() >= expected_len { return .Err(sw_err(.Protocol, "swarm compressed chunk exceeds raw length")) }
                 acc.push_bytes(data.view_of())
                 if is_last {
                     let raw = swarm_decompress_chunk(acc.view_of(), compressed, raw_len)?
@@ -425,7 +427,7 @@ priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route
             BlobMsg.ManifestData { digest, total_len: tl, offset, is_last, data } => {
                 if !ct_eq_32(digest, req.manifest_digest) { net.stream_reset(sid); return .Ok(.None) }
                 if !have_total { have_total = true; total_len = tl } else if total_len != tl { net.stream_reset(sid); return .Ok(.None) }
-                if offset != acc.len() { net.stream_reset(sid); return .Ok(.None) }
+                if offset != acc.len() || data.len() > total_len - acc.len() { net.stream_reset(sid); return .Ok(.None) }
                 acc.push_bytes(data.view_of())
                 if is_last {
                     if acc.len() != total_len { net.stream_reset(sid); return .Ok(.None) }
@@ -634,13 +636,16 @@ pub fn swarm_recv_push_once(net: NetHandle, sid: u64, peer: [u8; 32],
         let .Some(msg) = msg_opt else { return .Err(sw_err(.Closed, "swarm push stream ended before PutChunk")) }
         match msg {
             BlobMsg.PutChunk { digest: d, offset, raw_len: rl, compressed: comp, is_last, data } => {
-                if !have { have = true; digest = d; raw_len = rl; compressed = comp }
+                if !have {
+                    let over_budget = std.sync.Shared.with_mutex(cas, { c => match c.max_bytes() { .Some(mb) => rl > mb, .None => false } })
+                    if over_budget { let _ = sw_send_put_ack(net, sid, d, false, stop); net.stream_reset(sid); return .Err(sw_err(.Invalid, "swarm upload exceeds CAS budget")) }
+                    have = true; digest = d; raw_len = rl; compressed = comp }
                 else if !ct_eq_32(digest, d) || raw_len != rl || compressed != comp {
                     let _ = sw_send_put_ack(net, sid, digest, false, stop); net.stream_reset(sid)
                     return .Err(sw_err(.Protocol, "swarm PutChunk metadata changed mid-upload")) }
-                if offset != acc.len() {
+                if offset != acc.len() || data.len() > raw_len - acc.len() || (compressed && acc.len() + data.len() >= raw_len) {
                     let _ = sw_send_put_ack(net, sid, digest, false, stop); net.stream_reset(sid)
-                    return .Err(sw_err(.Protocol, "swarm PutChunk offset mismatch")) }
+                    return .Err(sw_err(.Protocol, "swarm PutChunk bounds mismatch")) }
                 acc.push_bytes(data.view_of()); if is_last { break } },
             _ => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "unexpected swarm upload message")) }, } }
     if !have { return .Err(sw_err(.Closed, "swarm upload carried no chunks")) }

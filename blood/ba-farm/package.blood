@@ -44,7 +44,7 @@ Package {
             ]
         }
         windows: Link {
-            c_sources: ["farm_os_win.c"]
+            c_sources: ["farm_os_win.c", "farm_os_win_sec.c"]
             libs: ["advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
         }
     }

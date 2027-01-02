@@ -175,18 +175,25 @@ pub fn trust_has_any_active_peer_or_grant(t: TrustStore) -> bool {
     }
     if raw.invites.len() > 0u64 { return true }; raw.role == .Worker && raw.pending_home is .Some
 }
+pub fn trust_has_pending_lan_invite(t: TrustStore, peer: Hash32) -> bool needs { std.sys.Clock } {
+    if t.role != .Home || hash32_is_zero(peer) { return false }
+    let .Some(raw) = tr_store_opt(t) else { return false }
+    let now_s = now_unix_s(); let now_m = now_mono_ms()
+    for inv in raw.invites { if hash32_eq(inv.worker, peer) && tr_invite_live(inv, now_s, now_m) { return true } }
+    false
+}
 pub fn trust_may_bind_cloud(t: TrustStore, peer: Hash32) -> bool needs { std.sys.Clock } {
     if t.role != .Home || hash32_eq(peer, t.id) || hash32_is_zero(peer) { return false }
     let .Some(raw) = tr_store_opt(t) else { return false }
     for p in raw.peers { if hash32_eq(p.id, peer) { return false } }
-    let now_s = now_unix_s(); let now_m = now_unix_ms()
+    let now_s = now_unix_s(); let now_m = now_mono_ms()
     for inv in raw.invites {
         if !hash32_is_zero(inv.worker) && hash32_eq(inv.worker, peer) && tr_invite_live(inv, now_s, now_m) { return false }
     }
     true
 }
 pub fn trust_inspect_invite(t: TrustStore, id: Id16) -> str needs { std.sys.Clock } {
-    let .Some(raw) = tr_store_opt(t) else { return "gone" }; let now_s = now_unix_s(); let now_m = now_unix_ms()
+    let .Some(raw) = tr_store_opt(t) else { return "gone" }; let now_s = now_unix_s(); let now_m = now_mono_ms()
     for inv in raw.invites { if id16_eq(inv.id, id) { if tr_invite_live(inv, now_s, now_m) { return "pending" }; return "gone" } }
     for r in t.redeemed {
         if id16_eq(r.0, id) {
@@ -219,7 +226,7 @@ pub fn trust_add_invite(mut t: TrustStore, id: Id16, worker: Hash32, grant: Id16
     if t.role != .Home { fail farm_err(.Invalid, "only a home installation hosts workers; this is a ${t.role.as_str()}") }
     if hash32_eq(worker, t.id) { fail farm_err(.Invalid, "a home cannot host its own endpoint identity") }
     if hash32_is_zero(worker) { fail farm_err(.Invalid, "a LAN invitation must name a worker endpoint identity") }
-    let raw = tr_store_raw(t)?; let now_sec = now_unix_s(); let now_ms = now_unix_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
+    let raw = tr_store_raw(t)?; let now_sec = now_unix_s(); let now_ms = now_mono_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
     for inv in raw.invites { if id16_eq(inv.id, id) { fail farm_err(.Conflict, "an invitation with that id already exists") } }
     let kept = Vec.new<TrInvite>(); for inv in raw.invites { if !hash32_eq(inv.worker, worker) { kept.push(inv.clone()) } }
     let deadline = tr_deadline(exp, now_sec, now_ms)
@@ -233,7 +240,7 @@ pub fn trust_redeem_invite(mut t: TrustStore, worker: Hash32, invite_id: Id16, t
     if idx < 0i64 { fail farm_err(.NotFound, "no pending invitation ${hex_16(invite_id.raw)}") }
     let ii = idx.to_u64(); let rec = raw.invites[ii].clone()
     if !hash32_eq(rec.worker, worker) { fail farm_err(.Auth, "this invitation admits a different worker identity") }
-    let now_sec = now_unix_s(); let now_ms = now_unix_ms()
+    let now_sec = now_unix_s(); let now_ms = now_mono_ms()
     if !tr_invite_live(rec, now_sec, now_ms) { fail farm_err(.Timeout, "the invitation has expired") }
     let digest = tr_digest_lan(invite_id, token)
     if !ct_eq_32(rec.token_digest.raw, digest.raw) { fail farm_err(.Auth, "the invitation token does not match") }
@@ -259,7 +266,7 @@ pub fn trust_add_cloud_invite(mut t: TrustStore, session: str, id: Id16, nonce: 
     for i in 0..bindings.len() { if bindings[i].session == session { idx = i.to_i64(); break } }
     let nonce_id = if idx >= 0i64 { bindings[idx.to_u64()].nonce } else { tr_rand_id16() }
     let grant = trust_names_grant_id(n.scope, nonce_id, session); let raw = tr_store_raw(t)?
-    let now_sec = now_unix_s(); let now_ms = now_unix_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
+    let now_sec = now_unix_s(); let now_ms = now_mono_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
     for inv in raw.invites { if id16_eq(inv.id, id) { fail farm_err(.Conflict, "an invitation with that id already exists") } }
     if idx < 0i64 {
         bindings.push(TiBinding { session: session.clone(), nonce: nonce_id, documents: Vec.new<(Hash32, Id16)>() }); ti_names_write(n, bindings)?
@@ -277,7 +284,7 @@ pub fn trust_redeem_cloud_invite(mut t: TrustStore, worker: Hash32, id: Id16, no
     if idx < 0i64 { fail farm_err(.NotFound, "no pending invitation ${hex_16(id.raw)}") }
     let ii = idx.to_u64(); let rec = raw.invites[ii].clone()
     if !hash32_is_zero(rec.worker) { fail farm_err(.Auth, "this invitation admits a different worker identity") }
-    let now_sec = now_unix_s(); let now_ms = now_unix_ms()
+    let now_sec = now_unix_s(); let now_ms = now_mono_ms()
     if !tr_invite_live(rec, now_sec, now_ms) { fail farm_err(.Timeout, "the invitation has expired") }
     let digest = tr_digest_cloud(id, nonce)
     if !ct_eq_32(rec.token_digest.raw, digest.raw) { fail farm_err(.Auth, "the invitation token does not match") }
@@ -289,19 +296,8 @@ pub fn trust_redeem_cloud_invite(mut t: TrustStore, worker: Hash32, id: Id16, no
     }
     let generation = rec.grant; let new_inv = Vec.new<TrInvite>()
     for i in 0..raw.invites.len() { if i != ii { new_inv.push(raw.invites[i].clone()) } }; raw.invites = new_inv
-    let n_opt = t.names
-    if n_opt is .Some(n) {
-        let bindings = ti_names_read(n)?; let nb = Vec.new<TiBinding>()
-        for b in bindings {
-            let g = trust_names_grant_id(n.scope, b.nonce, b.session)
-            if id16_eq(g, generation) {
-                nb.push(TiBinding { session: b.session.clone(), nonce: b.nonce, documents: tr_docs_put(b.documents.clone(), worker, generation) })
-            } else { nb.push(b.clone()) }
-        }
-        ti_names_write(n, nb)?
-    }
-    let grants = Vec.new<Id16>(); grants.push(generation)
-    raw.peers.push(TrPeer { id: worker, role: .Worker, grants: grants, paired_at: .Some(now_sec), routes: Vec.new<Route>(), revoked_at: .None })
+    // Ephemeral cloud grants live strictly in BrokerState.grants and must never
+    // be persisted into raw.peers (otherwise a cloud key could outlive a Home restart).
     tr_apply_and_save(mut t, mut raw)?; t.redeemed.push((id, worker, generation)); generation
 }
 priv fn tr_docs_put(docs: Vec<(Hash32, Id16)>, peer: Hash32, document: Id16) -> Vec<(Hash32, Id16)> {
@@ -333,7 +329,7 @@ pub fn trust_host_session(mut t: TrustStore, worker: Hash32, session: str, addr:
         let pi = paired_idx.to_u64(); let has = false; for g in raw.peers[pi].grants { if id16_eq(g, grant) { has = true } }
         if !has { raw.peers[pi].grants.push(grant); tr_apply_and_save(mut t, mut raw)? }; return .None
     }
-    let now_sec = now_unix_s(); let now_ms = now_unix_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
+    let now_sec = now_unix_s(); let now_ms = now_mono_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
     let id = tr_rand_id16(); let token = tr_rand_hash32(); let deadline = tr_deadline(exp, now_sec, now_ms)
     ti_names_write(n, tr_bindings_put(bindings, session, item))?
     let kept = Vec.new<TrInvite>(); for inv in raw.invites { if !hash32_eq(inv.worker, worker) { kept.push(inv.clone()) } }

@@ -602,7 +602,6 @@ priv fn dm_ephemeral_body(env: FarmEnv) -> Result<i32,FarmError> needs {
     policy.relay_only = !policy.loopback && policy.relay_only
     dm_validate_policy(policy.clone())?
     let tmp_base = dm_ephemeral_tmp_base(env.clone(), paths.clone())
-    defer dm_cleanup_tmp_ephemeral(tmp_base.clone())
     let tag = hex_16(rand_bytes_16())
     let temp_dir = farm_path_join(tmp_base.clone(), "ba-ephemeral-${FarmOs.getpid()}-${tag}")
     let tfd = try { trust_open_private_dir(temp_dir.clone(), true)? } catch { e => return .Err(dm_perm(e)) }

@@ -91,7 +91,6 @@ pub fn uds_listen_private(sock_path: str, cap_path: str) -> Result<(i32, [u8; 32
     .Ok((fd, cap))
 }
 pub fn uds_check_peer_same_user(fd: i32) -> bool needs { FarmOs } {
-    if farm_is_windows() { return true }
     let uid: u32 = 0u32; let pid: u32 = 0u32; let rc = FarmOs.unix_peer(fd, mut uid, mut pid)
     rc == 0i32 && uid == FarmOs.geteuid()
 }

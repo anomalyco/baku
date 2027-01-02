@@ -68,6 +68,7 @@ priv fn cs_chunk_path_hex(cas: CasStore, hex: str) -> str { let b = hex[0u64..2u
 priv fn cs_manifest_path_hex(cas: CasStore, hex: str) -> str { "${cas.root}/manifests/${hex}.bkmf" }
 pub fn CasStore.chunk_path(cas: CasStore, digest: [u8; 32]) -> str { cs_chunk_path_hex(cas, std.enc.hex_32(digest)) }
 pub fn CasStore.has_chunk(cas: CasStore, digest: [u8; 32]) -> bool { std.Map.contains_str(cas.entries, std.enc.hex_32(digest)) }
+pub fn CasStore.max_bytes(cas: CasStore) -> Option<u64> { cas.max_bytes }
 priv fn cs_group_has(m: Map<str, Set<str>>, group: str, item: str) -> bool { match std.Map.get_view_str(m, group) { .Some(s) => s.contains_str(item), .None => false } }
 priv fn cs_group_add(mut m: Map<str, Set<str>>, group: str, item: str) {
     if std.Map.index_of_str_opt(m, group) is .Some(idx) {
@@ -484,7 +485,12 @@ pub fn CasStore.revoke_manifest_for_peer(mut cas: CasStore, peer: [u8; 32], mani
         let items = s.items_view()
         for i in 0u64..items.len() { keys.push(items[i].clone()) }
     }
-    for i in 0u64..keys.len() { let _ = cs_group_remove(mut cas.allowed, peer_hex, keys[i]) }
+    let other_ms = Vec.new<str>()
+    if std.Map.get_view_str(cas.allowed, peer_hex) is .Some(ps) {
+        for it in ps.items_view() { if it.len() == 66u64 && std.text.starts_with(it, "m:") { other_ms.push(it[2u64..66u64].clone()) } } }
+    for i in 0u64..keys.len() {
+        let keep = false; for j in 0u64..other_ms.len() { if cs_group_has(cas.manifest_chunks, other_ms[j], keys[i]) { keep = true; break } }
+        if !keep { let _ = cs_group_remove(mut cas.allowed, peer_hex, keys[i]) } }
 }
 pub fn CasStore.read_chunk_authorized(mut cas: CasStore, peer: [u8; 32], digest: [u8; 32], mut out: std.bytes.Bytes) -> Result<u64, CasError> needs { std.sys.Fs } {
     if !cs_group_has(cas.allowed, std.enc.hex_32(peer), std.enc.hex_32(digest)) {

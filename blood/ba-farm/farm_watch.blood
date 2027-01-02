@@ -374,7 +374,10 @@ priv fn wt_policy_hex_match(peer: [u8; 32], list: Vec<str>) -> bool {
 priv fn wt_peer_farm_role(v: wt_Viewer, peer: [u8; 32]) -> str {
     for i in 0..v.cfg.policy.farm_peers.len() { match hex_decode_32(v.cfg.policy.farm_peers[i].0.clone()) {
         .Ok(a) => if ct_eq_32(a, peer) { return v.cfg.policy.farm_peers[i].1.clone() }, .Err(_) => {} } }; "".clone() }
+priv fn wt_peer_revoked(v: wt_Viewer, peer: [u8; 32]) -> bool {
+    match v.home { .Some(hb) => std.sync.Shared.with_mutex(hb, { st => st.revoked_peers.contains(peer) }), .None => false } }
 priv fn wt_peer_known(v: wt_Viewer, peer: [u8; 32]) -> bool {
+    if wt_peer_revoked(v, peer) { return false }
     if wt_peer_farm_role(v, peer).len() > 0u64 { return true }; wt_policy_hex_match(peer, v.cfg.policy.control_peers.clone()) }
 priv fn wt_peer_watch(v: wt_Viewer, peer: [u8; 32]) -> bool {
     let role = wt_peer_farm_role(v, peer); if role == "watch" || role == "farm-admin" { return true }
@@ -428,7 +431,7 @@ priv fn wt_remote_serve(net: NetHandle, v: wt_Viewer, sid: u64, peer: [u8; 32]) 
             net.stream_close(sid); return
         }
         let seq = 0u64
-        while !wt_stop_set(v.stop) {
+        while !wt_stop_set(v.stop) && !wt_peer_revoked(v, peer) {
             let upd = wt_viewer_update(v, seq)
             if upd.len() == 0u64 { break }
             if !wt_stream_write(net, sid, wt_frame(0xb0u8, id, upd.view_of()).view_of(), v.stop) { break }

@@ -356,6 +356,8 @@ priv fn ec_remote_spawn(req: view ExecRemoteReq, workspace: str, project_root: s
     ov.push(("BA_REMOTE_RUN_DEVICE".clone(), Device.to_str(device)))
     ov.push(("BA_REMOTE_RUN_RUNTIME".clone(), runtime_root.clone()))
     ov.push(("BAKU_FARM_ASSET_ROOT".clone(), project_root.clone()))
+    let sc_tmp = farm_path_join(workspace.clone(), "scratch")
+    ov.push(("TMPDIR".clone(), sc_tmp.clone())); ov.push(("TMP".clone(), sc_tmp.clone())); ov.push(("TEMP".clone(), sc_tmp))
     ov.push(("BA_CYCLES_PRIVATE_SLOTS".clone(), "1".clone()))
     for pair in shader_cache_env(req.cache_root.clone(), device) { ov.push(pair.clone()) }
     let ext_value = ec_ext_value(req.env_base.clone(), req.ext_dirs.clone())
@@ -446,15 +448,15 @@ pub fn exec_remote_run(req: ExecRemoteReq, cas: view std.sync.Shared<std.sync.Mu
     let farm_state = ec_farm_state_dir(req.state_dir.clone())
     let runtime_root = farm_path_join(farm_state.clone(), "remote-run-runtime")
     let out_dir = farm_path_join(farm_state.clone(), "remote-run-out")
-    let key = ec_remote_key(req.spec.session_id.clone()); let tmp_base = ec_temp_base(req.env_base.clone())
-    let pid = FarmOs.getpid().to_u64(); let base = farm_path_join(tmp_base, "ba-remote-run-${pid}")
+    let key = ec_remote_key(req.spec.session_id.clone())
+    let base = farm_path_join(farm_state.clone(), "remote-run")
     let workspace = farm_path_join(base.clone(), key.clone())
     let project_root = farm_path_join(workspace.clone(), "project")
     let scratch_root = farm_path_join(workspace.clone(), "scratch")
-    std.sys.Fs.make_dir_all(project_root.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run project dir: ${e.kind.message()}")) }
-    std.sys.Fs.make_dir_all(scratch_root.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run scratch dir: ${e.kind.message()}")) }
-    std.sys.Fs.make_dir_all(runtime_root.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run runtime dir: ${e.kind.message()}")) }
-    std.sys.Fs.make_dir_all(out_dir.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run output dir: ${e.kind.message()}")) }
+    for pd in [farm_state.clone(), base.clone(), workspace.clone(), project_root.clone(), scratch_root.clone(), runtime_root.clone(), out_dir.clone()] {
+        let dfd = try { trust_open_private_dir(pd.clone(), true)? } catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "prepare remote-run dir: ${e.message}")) }
+        let _ = FarmOs.fd_close(dfd)
+    }
     let ns = std.sys.Clock.now(); let out_scene = farm_path_join(out_dir, "${key}-${ns}.scene")
     let device = ec_remote_device(req.env_base.clone())
     let child = match ec_remote_spawn(req, workspace.clone(), project_root, runtime_root, device) {
