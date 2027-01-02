@@ -64,7 +64,7 @@ priv fn wk_request_close(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>, sp
 priv fn wk_assign_drop(move opt: Option<wk_Assign>) { match move opt {
         .Some(a) => { let wk_Assign { job_id: _, task_id: _, lease_token: _, frame: _, kind_tag: _, payload: _p, cancel, progress } = move a
             std.sync.Shared.release_atomic(move cancel); std.sync.Shared.release_mutex(move progress) }, .None => () } }
-priv fn wk_slot_drop(move s: wk_Slot) { let wk_Slot { assignment, posts: _posts, flush_req: _, close_spool_req: _, close_pool_req: _, outbox_frames: _, fatal: _ } = move s
+priv fn wk_slot_drop(move s: wk_Slot) { let wk_Slot { assignment, posts: _posts, flush_req: _, close_spool_req: _, close_pool_req: _, outbox_frames: _, fatal: _, stale: _ } = move s
     wk_assign_drop(move assignment) }
 priv fn wk_spool_close(move opt: Option<SpoolFile>) needs { std.sys.Fs } { match move opt { .Some(s) => SpoolFile.close(move s), .None => () } }
 priv fn wk_os_label() -> str {

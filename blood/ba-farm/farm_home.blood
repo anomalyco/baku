@@ -387,9 +387,9 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                         let brev = std.sync.Shared.with_mutex(broker, { st => st.revoked_peers.contains(peer) }); if brev {
                             let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: "revoked".clone() })
                             sleep_ms(20u64); hm_revoke_full(net, peer, "revoked".clone(), broker, cas, auth, now); hm_sess_remove(mut sessions, peer); dirty = true } },
-                    .PeerDisconnected { peer, conn_gen, reason: _ } => {
+                    .PeerDisconnected { peer, conn_gen, reason } => {
                         let sidx_opt = hm_sess_index(sessions, peer); match sidx_opt { .Some(sidx) => if sessions[sidx].conn_gen == conn_gen {
-                            hm_sess_remove(mut sessions, peer); let now = hm_now_ms(); let lost = Vec.new<u64>(); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+                            hm_sess_remove(mut sessions, peer); if reason == "connection replaced by peer" { continue }; let now = hm_now_ms(); let lost = Vec.new<u64>(); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
                                 for i in 0..st.runs.len() {
                                     match st.runs[i].swarm_producer {
                                         .Some(p) => if ct_eq_32(p, peer) && st.runs[i].job_id != 0u64 && !lost.contains(st.runs[i].job_id) { lost.push(st.runs[i].job_id) },
@@ -591,6 +591,15 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                     for i in 0..dropped.len() {
                         let dp = dropped[i]; let _ = std.sync.Shared.with_mutex(broker, { mut st => { let _ = broker_peer_disconnect(mut st, dp, now); true } })
                         net.disconnect_peer(dp); dirty = true } }
+                let authed_ps = Vec.new<[u8; 32]>()
+                for i in 0..sessions.len() { if sessions[i].authed { authed_ps.push(sessions[i].peer) } }
+                let orphan_n = std.sync.Shared.with_mutex(broker, { mut st =>
+                    let sp = Vec.new<[u8; 32]>()
+                    for i in 0..st.peers.len() { let p = st.peers[i].clone()
+                        if p.connected && !authed_ps.contains(p.id) && now >= sat_add_u64(p.last_rx_ms, silence) { sp.push(p.id) } }
+                    for i in 0..sp.len() { let _ = broker_peer_disconnect(mut st, sp[i], now) }
+                    sp.len() })
+                if orphan_n > 0u64 { dirty = true }
                 for i in 0..sessions.len() {
                     if sessions[i].authed && now >= sessions[i].last_ping_ms + hbms && now >= sessions[i].last_rx_ms + hbms {
                         sessions[i].ping_nonce += 1u64; let nonce = sessions[i].ping_nonce
