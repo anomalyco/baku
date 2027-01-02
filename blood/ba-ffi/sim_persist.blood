@@ -1618,10 +1618,17 @@ pub fn decode_liquid_cache_frame(bytes: [u8], expected_frame: u32) -> CachedJetS
 
 pub const SIM_SPECS_PROP: str = "__ba_ffi_sim_specs_live"
 priv const sim_specs_MAGIC: str = "BASIMSPEC1"
+priv const sim_specs_MAGIC_V2: str = "BASIMSPEC2"
 
 priv fn sim_specs_read_f32_3(mut r: BinReader, data: [u8], what: str) -> [f32; 3] fails { FfiError } {
     let out: [f32; 3] = [0.0f32; 3]
     for i in 0u64..3u64 { out[i] = r.read_f32(data, what)? }
+    out
+}
+
+priv fn sim_specs_read_f32_4(mut r: BinReader, data: [u8], what: str) -> [f32; 4] fails { FfiError } {
+    let out: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 { out[i] = r.read_f32(data, what)? }
     out
 }
 
@@ -1831,6 +1838,251 @@ priv fn sim_specs_read_liquid_spec(mut r: BinReader, data: [u8], what: str) -> L
         window_keys: Vec.new<BaWindowKey>()
         nested_parent_dir: .None
         nested_export_dir: .None
+        coupling: .None
+    }
+}
+
+priv fn sim_specs_push_liquid_options_v2(mut b: std.bytes.Bytes, v: BaLiquidOptionsV2) {
+    b.push_u32_le(v.base.abi_size)
+    b.push_u32_le(v.base.version)
+    b.push_u32_le(v.base.flags)
+    b.push_u32_le(v.base.boundary_closed_mask)
+    bin_push_f32_3(mut b, v.base.origin)
+    bin_push_f32_4(mut b, v.base.rotation_xyzw)
+    b.push_u32_le(v.base.sparse_ghost_bricks)
+    b.push_u32_le(v.base.sparse_sleep_frames)
+    bin_push_f32(mut b, v.base.sparse_sleep_speed)
+    bin_push_f32_3(mut b, v.base.window_anchor_offset)
+    b.push_u32_le(v.base.window_sponge_cells)
+    bin_push_f32(mut b, v.base.window_sponge_strength)
+    b.push_u32_le(v.base.nested_band_cells)
+    bin_push_f32(mut b, v.base.nested_relax_rate)
+    b.push_u32_le(v.base.nested_ppc)
+    b.push_u32_le(v.base.reserved)
+    b.push_u32_le(v.flags_v2)
+    bin_push_f32_3(mut b, v.gravity)
+    bin_push_f32(mut b, v.flip_ratio)
+    b.push_u32_le(v.pressure_iters)
+    b.push_u32_le(v.max_substeps)
+    b.push_u32_le(v.narrow_band)
+    b.push_u32_le(v.preroll)
+    b.push_u32_le(v.mesh_flags)
+    b.push_u32_le(v.mesh_surface_scale)
+    bin_push_f32(mut b, v.mesh_anisotropic_kr)
+    bin_push_f32(mut b, v.mesh_particle_radius_voxels)
+    bin_push_f32(mut b, v.mesh_iso_level)
+    b.push_u32_le(v.mesh_sdf_smoothing_iters)
+    b.push_u32_le(v.mesh_closing_iters)
+    b.push_u32_le(v.mesh_taubin_iters)
+    bin_push_f32(mut b, v.mesh_simplify_error_voxels)
+    b.push_u32_le(v.mesh_max_vertices)
+    b.push_u32_le(v.mesh_max_triangles)
+    b.push_u32_le(v.foam_enabled)
+    bin_push_f32_3(mut b, v.foam_tint)
+    bin_push_f32(mut b, v.foam_trapped_air_rate)
+    bin_push_f32(mut b, v.foam_nucleation_rate)
+    bin_push_f32(mut b, v.foam_crest_threshold)
+    bin_push_f32(mut b, v.foam_edge_affinity)
+    bin_push_f32(mut b, v.foam_edge_shear_threshold)
+    bin_push_f32(mut b, v.foam_vorticity_threshold)
+    bin_push_f32(mut b, v.foam_clumping)
+    bin_push_f32(mut b, v.foam_dissolve_rate_s)
+    bin_push_f32(mut b, v.foam_bubble_radius_mm)
+}
+
+priv fn sim_specs_read_liquid_options_v2(mut r: BinReader, data: [u8], what: str) -> BaLiquidOptionsV2 fails { FfiError } {
+    let base = BaLiquidOptions {
+        abi_size: r.read_u32(data, what)?,
+        version: r.read_u32(data, what)?,
+        flags: r.read_u32(data, what)?,
+        boundary_closed_mask: r.read_u32(data, what)?,
+        origin: sim_specs_read_f32_3(mut r, data, what)?,
+        rotation_xyzw: sim_specs_read_f32_4(mut r, data, what)?,
+        sparse_ghost_bricks: r.read_u32(data, what)?,
+        sparse_sleep_frames: r.read_u32(data, what)?,
+        sparse_sleep_speed: r.read_f32(data, what)?,
+        window_anchor_offset: sim_specs_read_f32_3(mut r, data, what)?,
+        window_sponge_cells: r.read_u32(data, what)?,
+        window_sponge_strength: r.read_f32(data, what)?,
+        nested_band_cells: r.read_u32(data, what)?,
+        nested_relax_rate: r.read_f32(data, what)?,
+        nested_ppc: r.read_u32(data, what)?,
+        reserved: r.read_u32(data, what)?,
+    }
+    BaLiquidOptionsV2 {
+        base: base,
+        flags_v2: r.read_u32(data, what)?,
+        gravity: sim_specs_read_f32_3(mut r, data, what)?,
+        flip_ratio: r.read_f32(data, what)?,
+        pressure_iters: r.read_u32(data, what)?,
+        max_substeps: r.read_u32(data, what)?,
+        narrow_band: r.read_u32(data, what)?,
+        preroll: r.read_u32(data, what)?,
+        mesh_flags: r.read_u32(data, what)?,
+        mesh_surface_scale: r.read_u32(data, what)?,
+        mesh_anisotropic_kr: r.read_f32(data, what)?,
+        mesh_particle_radius_voxels: r.read_f32(data, what)?,
+        mesh_iso_level: r.read_f32(data, what)?,
+        mesh_sdf_smoothing_iters: r.read_u32(data, what)?,
+        mesh_closing_iters: r.read_u32(data, what)?,
+        mesh_taubin_iters: r.read_u32(data, what)?,
+        mesh_simplify_error_voxels: r.read_f32(data, what)?,
+        mesh_max_vertices: r.read_u32(data, what)?,
+        mesh_max_triangles: r.read_u32(data, what)?,
+        foam_enabled: r.read_u32(data, what)?,
+        foam_tint: sim_specs_read_f32_3(mut r, data, what)?,
+        foam_trapped_air_rate: r.read_f32(data, what)?,
+        foam_nucleation_rate: r.read_f32(data, what)?,
+        foam_crest_threshold: r.read_f32(data, what)?,
+        foam_edge_affinity: r.read_f32(data, what)?,
+        foam_edge_shear_threshold: r.read_f32(data, what)?,
+        foam_vorticity_threshold: r.read_f32(data, what)?,
+        foam_clumping: r.read_f32(data, what)?,
+        foam_dissolve_rate_s: r.read_f32(data, what)?,
+        foam_bubble_radius_mm: r.read_f32(data, what)?,
+    }
+}
+
+priv fn sim_specs_push_liquid_spec_v2(mut b: std.bytes.Bytes, sp: LiquidSpec) fails { FfiError } {
+    match sp.domain {
+        .Some(d) => {
+            sim_specs_push_opt_u8(mut b, true)
+            sim_specs_push_domain(mut b, d)
+        },
+        .None => sim_specs_push_opt_u8(mut b, false),
+    }
+    sim_persist_push_u32_checked(mut b, sp.emitters.len(), "spec emitters")?
+    for i in 0u64..sp.emitters.len() {
+        let e = sp.emitters[i]
+        b.push_u32_le(e.kind)
+        b.push_u32_le(e.continuous)
+        b.push_u32_le(e.start_frame)
+        b.push_u32_le(e.end_frame)
+        b.push_u32_le(e.particles_per_cell)
+        bin_push_f32_3(mut b, e.p0)
+        bin_push_f32_3(mut b, e.p1)
+        bin_push_f32_3(mut b, e.velocity)
+        bin_push_f32(mut b, e.r0)
+        bin_push_f32(mut b, e.r1)
+        bin_push_f32(mut b, e.spread)
+        bin_push_f32(mut b, e.turbulence)
+        bin_push_f32(mut b, e.jitter)
+    }
+    sim_persist_push_u32_checked(mut b, sp.obstacles.len(), "spec obstacles")?
+    for i in 0u64..sp.obstacles.len() {
+        let o = sp.obstacles[i]
+        b.push_u64_le(o.scene)
+        b.push_u32_le(o.id)
+        b.push_u32_le(o.sticky)
+        bin_push_f32_3(mut b, o.center)
+        bin_push_f32_3(mut b, o.half_extents)
+        bin_push_f32(mut b, o.adhesion)
+        bin_push_f32(mut b, o.friction)
+    }
+    sim_persist_push_u32_checked(mut b, sp.window_keys.len(), "spec window keys")?
+    for i in 0u64..sp.window_keys.len() {
+        let k = sp.window_keys[i]
+        bin_push_i32(mut b, k.frame)
+        bin_push_f32_3(mut b, k.center)
+    }
+    match sp.nested_parent_dir {
+        .Some(s) => {
+            sim_specs_push_opt_u8(mut b, true)
+            bin_push_lp_str(mut b, s)?
+        },
+        .None => sim_specs_push_opt_u8(mut b, false),
+    }
+    match sp.nested_export_dir {
+        .Some(s) => {
+            sim_specs_push_opt_u8(mut b, true)
+            bin_push_lp_str(mut b, s)?
+        },
+        .None => sim_specs_push_opt_u8(mut b, false),
+    }
+}
+
+priv fn sim_specs_read_liquid_spec_v2(mut r: BinReader, data: [u8], what: str) -> LiquidSpec fails { FfiError } {
+    let domain: Option<BaLiquidDomain> = .None
+    if r.read_u8(data, what)? != 0u8 {
+        domain = .Some(sim_specs_read_domain(mut r, data, what)?)
+    }
+    let ne = r.read_u32(data, what)?.to_u64()
+    if ne > r.remaining(data) / 60u64 { fail err_invalid("truncated ${what} emitters") }
+    let emitters = Vec.with_capacity<BaEmitter>(ne)
+    for i in 0u64..ne {
+        let e = BaEmitter {
+            scene: 0u64
+            kind: r.read_u32(data, what)?
+            id: i.to_u32()
+            continuous: r.read_u32(data, what)?
+            start_frame: r.read_u32(data, what)?
+            end_frame: r.read_u32(data, what)?
+            particles_per_cell: r.read_u32(data, what)?
+            p0: [0.0f32; 3]
+            p1: [0.0f32; 3]
+            velocity: [0.0f32; 3]
+            r0: 0.0f32
+            r1: 0.0f32
+            spread: 0.0f32
+            turbulence: 0.0f32
+            jitter: 0.0f32
+        }
+        e.p0 = sim_specs_read_f32_3(mut r, data, what)?
+        e.p1 = sim_specs_read_f32_3(mut r, data, what)?
+        e.velocity = sim_specs_read_f32_3(mut r, data, what)?
+        e.r0 = r.read_f32(data, what)?
+        e.r1 = r.read_f32(data, what)?
+        e.spread = r.read_f32(data, what)?
+        e.turbulence = r.read_f32(data, what)?
+        e.jitter = r.read_f32(data, what)?
+        emitters.push(e)
+    }
+    let no = r.read_u32(data, what)?.to_u64()
+    if no > r.remaining(data) / 48u64 { fail err_invalid("truncated ${what} obstacles") }
+    let obstacles = Vec.with_capacity<BaObstacle>(no)
+    for i in 0u64..no {
+        let o = BaObstacle {
+            scene: r.read_u64(data, what)?
+            id: r.read_u32(data, what)?
+            sticky: r.read_u32(data, what)?
+            center: [0.0f32; 3]
+            half_extents: [0.0f32; 3]
+            adhesion: 0.0f32
+            friction: 0.0f32
+        }
+        o.center = sim_specs_read_f32_3(mut r, data, what)?
+        o.half_extents = sim_specs_read_f32_3(mut r, data, what)?
+        o.adhesion = r.read_f32(data, what)?
+        o.friction = r.read_f32(data, what)?
+        obstacles.push(o)
+    }
+    let nk = r.read_u32(data, what)?.to_u64()
+    if nk > r.remaining(data) / 16u64 { fail err_invalid("truncated ${what} window keys") }
+    let window_keys = Vec.with_capacity<BaWindowKey>(nk)
+    for _ in 0u64..nk {
+        let frame = r.read_i32(data, what)?
+        let center = sim_specs_read_f32_3(mut r, data, what)?
+        window_keys.push(BaWindowKey { frame: frame, center: center })
+    }
+    let parent: Option<str> = .None
+    if r.read_u8(data, what)? != 0u8 {
+        parent = .Some(r.read_lp_str(data, what)?)
+    }
+    let export: Option<str> = .None
+    if r.read_u8(data, what)? != 0u8 {
+        export = .Some(r.read_lp_str(data, what)?)
+    }
+    LiquidSpec {
+        domain: domain
+        jet: .None
+        rain: .None
+        weather: .None
+        look: .None
+        emitters: emitters
+        obstacles: obstacles
+        window_keys: window_keys
+        nested_parent_dir: parent
+        nested_export_dir: export
         coupling: .None
     }
 }
@@ -2138,13 +2390,20 @@ priv fn sim_specs_read_snow_spec(mut r: BinReader, data: [u8], what: str) -> Sno
 
 priv fn sim_specs_encode_scene_fail(s: SceneState) -> Vec<u8> fails { FfiError } {
     let b = std.bytes.Bytes.new()
-    b.push_str(sim_specs_MAGIC)
+    b.push_str(sim_specs_MAGIC_V2)
     sim_persist_push_u32_checked(mut b, s.liquids.len(), "spec liquids")?
     for i in 0u64..s.liquids.len() {
         match s.liquids[i].spec {
             .Some(sp) => {
                 sim_specs_push_opt_u8(mut b, true)
-                sim_specs_push_liquid_spec(mut b, sp)?
+                sim_specs_push_liquid_spec_v2(mut b, sp)?
+            },
+            .None => sim_specs_push_opt_u8(mut b, false),
+        }
+        match s.liquids[i].options_v2.clone() {
+            .Some(v2) => {
+                sim_specs_push_opt_u8(mut b, true)
+                sim_specs_push_liquid_options_v2(mut b, v2)
             },
             .None => sim_specs_push_opt_u8(mut b, false),
         }
@@ -2166,6 +2425,7 @@ pub fn sim_specs_encode_scene(s: SceneState) -> Option<Vec<u8>> {
     let any = false
     for i in 0u64..s.liquids.len() {
         if s.liquids[i].spec is .Some(_) { any = true }
+        if s.liquids[i].options_v2 is .Some(_) { any = true }
     }
     for i in 0u64..s.snows.len() {
         if s.snows[i].spec is .Some(_) { any = true }
@@ -2179,17 +2439,36 @@ pub fn sim_specs_encode_scene(s: SceneState) -> Option<Vec<u8>> {
 }
 
 priv fn sim_specs_apply_scene_fail(mut s: SceneState, bytes: [u8]) -> () fails { FfiError } {
-    if !has_magic(bytes, sim_specs_MAGIC) { fail err_invalid("bad simulation spec magic") }
+    let is_v2 = has_magic(bytes, sim_specs_MAGIC_V2)
+    if !is_v2 && !has_magic(bytes, sim_specs_MAGIC) { fail err_invalid("bad simulation spec magic") }
     let body = bytes
     let r = BinReader.new()
     r.pos = 10u64
+    let pending_liq = Vec.new<(u64, LiquidSpec)>()
+    let pending_v2 = Vec.new<(u64, BaLiquidOptionsV2)>()
+    let pending_snow = Vec.new<(u64, SnowSpec)>()
     let nl = r.read_u32(body, "spec liquids")?.to_u64()
     for i in 0u64..nl {
         let has = r.read_u8(body, "spec liquid flag")?
         if has != 0u8 {
-            let sp = sim_specs_read_liquid_spec(mut r, body, "spec liquid")?
+            let sp: LiquidSpec = if is_v2 {
+                sim_specs_read_liquid_spec_v2(mut r, body, "spec liquid")?
+            } else {
+                sim_specs_read_liquid_spec(mut r, body, "spec liquid")?
+            }
             if i < s.liquids.len() {
-                s.liquids[i].spec = .Some(sp)
+                pending_liq.push((i, sp))
+            }
+        }
+        if is_v2 {
+            let has_v2 = r.read_u8(body, "spec liquid options v2 flag")?
+            if has_v2 != 0u8 {
+                if r.remaining(body) < 224u64 { fail err_invalid("truncated spec liquid options v2") }
+                let v2 = sim_specs_read_liquid_options_v2(mut r, body, "spec liquid options v2")?
+                v2.validate()?
+                if i < s.liquids.len() {
+                    pending_v2.push((i, v2))
+                }
             }
         }
     }
@@ -2199,12 +2478,27 @@ priv fn sim_specs_apply_scene_fail(mut s: SceneState, bytes: [u8]) -> () fails {
         if has != 0u8 {
             let sp = sim_specs_read_snow_spec(mut r, body, "spec snow")?
             if i < s.snows.len() {
-                s.snows[i].spec = .Some(sp)
+                pending_snow.push((i, sp))
             }
         }
     }
     if r.pos != body.len() {
         fail err_invalid("trailing bytes in simulation spec")
+    }
+    for pair in pending_liq {
+        let idx = pair.0
+        let sp = pair.1.clone()
+        s.liquids[idx].spec = .Some(sp)
+    }
+    for pair in pending_v2 {
+        let idx = pair.0
+        let v2 = pair.1.clone()
+        s.liquids[idx].options_v2 = .Some(v2)
+    }
+    for pair in pending_snow {
+        let idx = pair.0
+        let sp = pair.1.clone()
+        s.snows[idx].spec = .Some(sp)
     }
 }
 

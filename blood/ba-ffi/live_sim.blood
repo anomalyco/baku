@@ -1033,7 +1033,32 @@ priv fn ls_mesh_surface(inst: SimMeshInstance, holds: bool) -> ba_snow_gpu.Surfa
     ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: holds }
 }
 
-priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { FfiError } {
+pub fn ls_build_liquid_collider(index: u64, ob: BaObstacle) -> ba_fluid_gpu.collider.Collider fails { FfiError } {
+    let kind = ob.sticky & BA_OBSTACLE_KIND_MASK
+    let shape: ba_fluid_gpu.collider.ColliderShape = if kind == BA_OBSTACLE_STATIC {
+        .Box { center: ob.center, half_extents: ob.half_extents }
+    } else if kind == BA_OBSTACLE_SPHERE {
+        .Sphere { center: ob.center, radius: ob.half_extents[0u64] }
+    } else if kind == BA_OBSTACLE_CAPSULE {
+        .Capsule { a: ob.center, b: ob.half_extents, radius: std.f32.from_bits(ob.id) }
+    } else {
+        fail err_invalid("unsupported fluid collider kind for live backend")
+    }
+    ba_fluid_gpu.collider.Collider {
+        id: "Collider.${index}",
+        shape: shape,
+        linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+        keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+        pivot: .None,
+        sticky: (ob.sticky & BA_OBSTACLE_STICKY) != 0u32 || ob.adhesion > 0.0f32,
+        friction_override: if ob.friction >= 0.0f32 { .Some(ob.friction) } else { .None },
+        adhesion_override: if ob.adhesion >= 0.0f32 { .Some(ob.adhesion) } else { .None },
+        enabled: true,
+    }
+}
+
+pub fn ls_build_liquid_domain(source: LiquidSource) -> (ba_fluid_gpu.config.DomainConfig, u32) fails { FfiError } {
     let spec_opt = source.spec.clone()
     let domain_cfg = BaLiquidDomain {
         min: [-1.0f32, -1.0f32, 0.0f32],
@@ -1087,6 +1112,194 @@ priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> n
     if cfg.max_whitewater > 0u32 { d.liquid.whitewater.max_particles = cfg.max_whitewater }
     if cfg.viscosity >= 0.0f32 { d.liquid.viscosity = cfg.viscosity }
     if cfg.surface_tension >= 0.0f32 { d.liquid.surface_tension = cfg.surface_tension }
+    if cfg.custom_adhesion != 0u32 {
+        d.liquid.adhesion.enabled = cfg.adhesion_strength > 0.0f32
+        d.liquid.adhesion.strength = cfg.adhesion_strength
+        d.liquid.adhesion.contact_angle_deg = cfg.contact_angle_deg
+        d.liquid.adhesion.wall_friction = cfg.wall_friction
+        d.liquid.adhesion.yield_stress = cfg.yield_stress
+        d.liquid.adhesion.detach_velocity = cfg.detach_velocity
+        d.liquid.adhesion.band_voxels = cfg.band_voxels
+        d.liquid.adhesion.pin_noise = cfg.pin_noise
+    }
+    if cfg.custom_splash != 0u32 {
+        d.liquid.whitewater.enabled = cfg.splash_enabled != 0u32
+        d.liquid.whitewater.velocity_threshold = cfg.velocity_threshold
+        d.liquid.whitewater.crest_threshold = cfg.crest_threshold
+        d.liquid.whitewater.radius_min_m = cfg.radius_min_m
+        d.liquid.whitewater.radius_max_m = cfg.radius_max_m
+        d.liquid.whitewater.lifetime_s = cfg.lifetime_s
+        d.liquid.whitewater.air_drag = cfg.air_drag
+    }
+    if cfg.rate != 0.0f32 {
+        let shear = ba_fluid_gpu.config.AirShearConfig {
+            rate: cfg.rate,
+            weber: cfg.weber,
+            eject: cfg.eject,
+        }
+        d.liquid.whitewater.air_shear = .Some(shear)
+        d.liquid.whitewater.enabled = true
+    }
+    let o = source.options
+    if (o.flags & BA_LIQUID_HAS_TRANSFORM) != 0u32 {
+        let xf = ba_fluid_gpu.transform.DomainTransform.from_origin_quat_xyzw(o.origin, o.rotation_xyzw) catch {
+            e => fail ls_fluid_err(e)
+        }
+        d.transform = xf
+    }
+    if (o.flags & BA_LIQUID_HAS_BOUNDARIES) != 0u32 {
+        let bm = o.boundary_closed_mask
+        d.boundaries.x_min_closed = (bm & 1u32) != 0u32
+        d.boundaries.x_max_closed = (bm & 2u32) != 0u32
+        d.boundaries.y_min_closed = (bm & 4u32) != 0u32
+        d.boundaries.y_max_closed = (bm & 8u32) != 0u32
+        d.boundaries.z_min_closed = (bm & 16u32) != 0u32
+        d.boundaries.z_max_closed = (bm & 32u32) != 0u32
+    }
+    if (o.flags & BA_LIQUID_SPARSE_ENABLED) != 0u32 {
+        d.liquid.sparse.enabled = true
+        d.liquid.sparse.ghost_bricks = o.sparse_ghost_bricks
+        d.liquid.sparse.sleep_frames = o.sparse_sleep_frames
+        d.liquid.sparse.sleep_speed_mps = o.sparse_sleep_speed
+        d.liquid.sparse.host_paging = (o.flags & BA_LIQUID_SPARSE_HOST_PAGING) != 0u32
+    }
+    if (o.flags & BA_LIQUID_WINDOW_ENABLED) != 0u32 {
+        d.window.enabled = true
+        d.window.anchor_offset = o.window_anchor_offset
+        d.window.sponge_cells = if o.window_sponge_cells == 0u32 { 4u32 } else { o.window_sponge_cells }
+        d.window.sponge_strength = if o.window_sponge_strength == 0.0f32 { 0.35f32 } else { o.window_sponge_strength }
+        d.window.outflow_only = (o.flags & BA_LIQUID_WINDOW_OUTFLOW_ONLY) != 0u32
+        match spec_opt {
+            .Some(sp) => {
+                for k in sp.window_keys {
+                    d.window.keyframes.push(ba_fluid_gpu.config.WindowKeyframe {
+                        frame: k.frame,
+                        center: k.center,
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    let nested_dirs = match spec_opt {
+        .Some(sp) => sp.nested_parent_dir is .Some(_) || sp.nested_export_dir is .Some(_),
+        .None => false,
+    }
+    if (o.flags & BA_LIQUID_NESTED_ENABLED) != 0u32 || nested_dirs {
+        d.nested.enabled = true
+        d.nested.band_cells = if o.nested_band_cells == 0u32 { 4u32 } else { o.nested_band_cells }
+        d.nested.relax_rate = if o.nested_relax_rate <= 0.0f32 { 0.65f32 } else { o.nested_relax_rate }
+        d.nested.particles_per_cell = if o.nested_ppc == 0u32 { 8u32 } else { o.nested_ppc }
+        match spec_opt {
+            .Some(sp) => {
+                d.nested.parent_dir = sp.nested_parent_dir.clone()
+                d.nested.export_dir = sp.nested_export_dir.clone()
+            },
+            .None => {},
+        }
+    }
+    let preroll = 0u32
+    match source.options_v2.clone() {
+        .Some(v2) => {
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_GRAVITY) != 0u32 {
+                d.gravity = v2.gravity
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_FLIP_RATIO) != 0u32 {
+                d.liquid.flip_ratio = v2.flip_ratio
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_PRESSURE_ITERS) != 0u32 {
+                d.liquid.pressure_iters = v2.pressure_iters
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_MAX_SUBSTEPS) != 0u32 {
+                d.max_substeps = v2.max_substeps
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_NARROW_BAND) != 0u32 {
+                d.liquid.narrow_band = .Some(v2.narrow_band != 0u32)
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_PREROLL) != 0u32 {
+                preroll = v2.preroll
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_MESHING) != 0u32 {
+                d.meshing.enabled = (v2.mesh_flags & BA_LIQUID_MESH_ENABLED) != 0u32
+                d.meshing.anisotropic = (v2.mesh_flags & BA_LIQUID_MESH_ANISOTROPIC) != 0u32
+                d.meshing.cull_interior_cavities = (v2.mesh_flags & BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES) != 0u32
+                d.meshing.smooth_normals = (v2.mesh_flags & BA_LIQUID_MESH_SMOOTH_NORMALS) != 0u32
+                d.meshing.fragment_droplets = (v2.mesh_flags & BA_LIQUID_MESH_FRAGMENT_DROPLETS) != 0u32
+                d.meshing.surface_scale = v2.mesh_surface_scale
+                d.meshing.anisotropic_kr = v2.mesh_anisotropic_kr
+                d.meshing.particle_radius_voxels = v2.mesh_particle_radius_voxels
+                d.meshing.iso_level = v2.mesh_iso_level
+                d.meshing.sdf_smoothing_iters = v2.mesh_sdf_smoothing_iters
+                d.meshing.closing_iters = v2.mesh_closing_iters
+                d.meshing.taubin_iters = v2.mesh_taubin_iters
+                d.meshing.simplify_error_voxels = v2.mesh_simplify_error_voxels
+                d.meshing.max_vertices = v2.mesh_max_vertices
+                d.meshing.max_triangles = v2.mesh_max_triangles
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 {
+                d.liquid.foam.enabled = v2.foam_enabled != 0u32
+                d.liquid.foam.tint = v2.foam_tint
+                d.liquid.foam.trapped_air_rate = v2.foam_trapped_air_rate
+                d.liquid.foam.nucleation_rate = v2.foam_nucleation_rate
+                d.liquid.foam.crest_threshold = v2.foam_crest_threshold
+                d.liquid.foam.edge_affinity = v2.foam_edge_affinity
+                d.liquid.foam.edge_shear_threshold = v2.foam_edge_shear_threshold
+                d.liquid.foam.vorticity_threshold = v2.foam_vorticity_threshold
+                d.liquid.foam.clumping = v2.foam_clumping
+                d.liquid.foam.dissolve_rate_s = v2.foam_dissolve_rate_s
+                d.liquid.foam.bubble_radius_mm = v2.foam_bubble_radius_mm
+            }
+        },
+        .None => {},
+    }
+    match source.closing_iters {
+        .Some(c) => { d.meshing.closing_iters = c },
+        .None => {},
+    }
+    if source.cull_interior_cavities {
+        d.meshing.cull_interior_cavities = true
+    }
+    (d, preroll)
+}
+
+priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu, std.sys.Fs } fails { FfiError } {
+    let spec_opt = source.spec.clone()
+    let domain_cfg = BaLiquidDomain {
+        min: [-1.0f32, -1.0f32, 0.0f32],
+        max: [1.0f32, 1.0f32, 2.0f32],
+        grid: [64u32, 64u32, 64u32],
+        fps: 24.0f32,
+        particles_per_cell: 8u32,
+        jitter: 0.5f32,
+        rate: 0.0f32,
+        weber: 40.0f32,
+        eject: 0.12f32,
+        custom_adhesion: 0u32,
+        adhesion_strength: 0.0f32,
+        contact_angle_deg: 30.0f32,
+        wall_friction: 0.5f32,
+        yield_stress: 0.0f32,
+        detach_velocity: 1.0f32,
+        band_voxels: 2.0f32,
+        pin_noise: 0.2f32,
+        custom_splash: 0u32,
+        splash_enabled: 1u32,
+        velocity_threshold: 2.5f32,
+        crest_threshold: 0.35f32,
+        radius_min_m: 0.0002f32,
+        radius_max_m: 0.002f32,
+        lifetime_s: 1.5f32,
+        air_drag: 0.45f32,
+        max_particles: 0u32,
+        max_whitewater: 0u32,
+        viscosity: -1.0f32,
+        surface_tension: -1.0f32,
+    }
+    let cfg = match spec_opt {
+        .Some(sp) => match sp.domain { .Some(d) => d.clone(), .None => domain_cfg.clone() },
+        .None => domain_cfg.clone(),
+    }
+    let (d, preroll) = ls_build_liquid_domain(source.clone())?
     let ctx = ba_fluid_gpu.GpuContext.new() catch {
         e => fail ls_fluid_err(e)
     }
@@ -1158,36 +1371,30 @@ priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> n
         }
         let obstacles = sp.obstacles.clone()
         for i in 0u64..obstacles.len() {
-            let ob = obstacles[i]
-            let shape = ba_fluid_gpu.collider.ColliderShape.Box {
-                center: ob.center,
-                half_extents: ob.half_extents,
-            }
-            let col = ba_fluid_gpu.collider.Collider {
-                id: "Collider.${i}",
-                shape: shape,
-                linear_velocity: [0.0f32, 0.0f32, 0.0f32],
-                angular_velocity: [0.0f32, 0.0f32, 0.0f32],
-                keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
-                pivot: .None,
-                sticky: (ob.sticky & BA_OBSTACLE_STICKY) != 0u32 || ob.adhesion > 0.0f32,
-                friction_override: if ob.friction >= 0.0f32 { .Some(ob.friction) } else { .None },
-                adhesion_override: if ob.adhesion >= 0.0f32 { .Some(ob.adhesion) } else { .None },
-                enabled: true,
-            }
+            let col = ls_build_liquid_collider(i, obstacles[i])?
             session.add_obstacle(col) catch {
                 e => fail ls_fluid_err(e)
             }
         }
     }
-    while session.current_frame() < frame {
-        let _tel = session.step_frame(mut ctx) catch {
-            e => fail ls_fluid_err(e)
+    let target_frame = std.u32.checked_add(frame, preroll) catch {
+        _ => fail err_invalid("liquid frame + preroll overflows u32")
+    }
+    while session.current_frame() < target_frame {
+        if d.nested.enabled {
+            let _tel = session.step_frame_fs(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+        } else {
+            let _tel = session.step_frame(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
         }
     }
     let parts = session.read_particles(mut ctx) catch {
         e => fail ls_fluid_err(e)
     }
+    session.destroy(mut ctx)
     let out = Vec.new<[f32; 3]>()
     for p in parts {
         out.push([p.pos_mass[0u64], p.pos_mass[1u64], p.pos_mass[2u64]])
@@ -1345,14 +1552,14 @@ priv fn ls_lazy_resolve(root: str, frame: u32) -> GarmentSolveResult needs { gra
     GarmentSolveResult { stats: stats, frames: frames }
 }
 
-pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJetSurface needs { graphics.gpu.Gpu, std.sys.Env } fails { FfiError } {
+pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJetSurface needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env } fails { FfiError } {
     if source.frames.lookup(frame) is .Some(cached) {
         return cached.clone()
     }
     if !ba_host.gpu_available() {
         fail err_engine("liquid simulation requires a hardware GPU")
     }
-    let spec_opt = source.spec
+    let spec_opt = source.spec.clone()
     let domain_cfg = BaLiquidDomain {
         min: [-1.0f32, -1.0f32, 0.0f32],
         max: [1.0f32, 1.0f32, 2.0f32],
@@ -1388,51 +1595,7 @@ pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJet
         .Some(sp) => match sp.domain { .Some(d) => d.clone(), .None => domain_cfg.clone() },
         .None => domain_cfg.clone(),
     }
-    let preset = match ba_fluid_gpu.config.LiquidPreset.from_name(source.preset.clone()) {
-        .Some(p) => p,
-        .None => ba_fluid_gpu.config.LiquidPreset.Water,
-    }
-    let d = ba_fluid_gpu.config.DomainConfig.default()
-    d.mode = ba_fluid_gpu.config.SolverMode.Liquid
-    d.resolution = [cfg.grid[0u64], cfg.grid[1u64], cfg.grid[2u64]]
-    d.domain_min = [cfg.min[0u64], cfg.min[1u64], cfg.min[2u64]]
-    d.domain_max = [cfg.max[0u64], cfg.max[1u64], cfg.max[2u64]]
-    d.fps = cfg.fps
-    let recipe = ba_fluid_gpu.recipe.LiquidRecipe.from_preset(preset)
-    ba_fluid_gpu.recipe.LiquidRecipe.apply_to_domain(recipe, mut d)
-    d.liquid.v6 = true
-    if cfg.max_particles > 0u32 { d.liquid.max_particles = cfg.max_particles }
-    if cfg.max_whitewater > 0u32 { d.liquid.whitewater.max_particles = cfg.max_whitewater }
-    if cfg.viscosity >= 0.0f32 { d.liquid.viscosity = cfg.viscosity }
-    if cfg.surface_tension >= 0.0f32 { d.liquid.surface_tension = cfg.surface_tension }
-    if cfg.custom_adhesion != 0u32 {
-        d.liquid.adhesion.enabled = cfg.adhesion_strength > 0.0f32
-        d.liquid.adhesion.strength = cfg.adhesion_strength
-        d.liquid.adhesion.contact_angle_deg = cfg.contact_angle_deg
-        d.liquid.adhesion.wall_friction = cfg.wall_friction
-        d.liquid.adhesion.yield_stress = cfg.yield_stress
-        d.liquid.adhesion.detach_velocity = cfg.detach_velocity
-        d.liquid.adhesion.band_voxels = cfg.band_voxels
-        d.liquid.adhesion.pin_noise = cfg.pin_noise
-    }
-    if cfg.custom_splash != 0u32 {
-        d.liquid.whitewater.enabled = cfg.splash_enabled != 0u32
-        d.liquid.whitewater.velocity_threshold = cfg.velocity_threshold
-        d.liquid.whitewater.crest_threshold = cfg.crest_threshold
-        d.liquid.whitewater.radius_min_m = cfg.radius_min_m
-        d.liquid.whitewater.radius_max_m = cfg.radius_max_m
-        d.liquid.whitewater.lifetime_s = cfg.lifetime_s
-        d.liquid.whitewater.air_drag = cfg.air_drag
-    }
-    if cfg.rate != 0.0f32 {
-        let shear = ba_fluid_gpu.config.AirShearConfig {
-            rate: cfg.rate,
-            weber: cfg.weber,
-            eject: cfg.eject,
-        }
-        d.liquid.whitewater.air_shear = .Some(shear)
-        d.liquid.whitewater.enabled = true
-    }
+    let (d, preroll) = ls_build_liquid_domain(source.clone())?
     let ctx = ba_fluid_gpu.GpuContext.new() catch {
         e => fail ls_fluid_err(e)
     }
@@ -1508,54 +1671,95 @@ pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJet
         }
         let obstacles = sp.obstacles.clone()
         for i in 0u64..obstacles.len() {
-            let ob = obstacles[i]
-            let shape = ba_fluid_gpu.collider.ColliderShape.Box {
-                center: ob.center,
-                half_extents: ob.half_extents,
-            }
-            let col = ba_fluid_gpu.collider.Collider {
-                id: "Collider.${i}",
-                shape: shape,
-                linear_velocity: [0.0f32, 0.0f32, 0.0f32],
-                angular_velocity: [0.0f32, 0.0f32, 0.0f32],
-                keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
-                pivot: .None,
-                sticky: (ob.sticky & BA_OBSTACLE_STICKY) != 0u32 || ob.adhesion > 0.0f32,
-                friction_override: if ob.friction >= 0.0f32 { .Some(ob.friction) } else { .None },
-                adhesion_override: if ob.adhesion >= 0.0f32 { .Some(ob.adhesion) } else { .None },
-                enabled: true,
-            }
+            let col = ls_build_liquid_collider(i, obstacles[i])?
             session.add_obstacle(col) catch {
                 e => fail ls_fluid_err(e)
             }
         }
     }
-    while session.current_frame() < frame {
-        let _tel = session.step_frame(mut ctx) catch {
-            e => fail ls_fluid_err(e)
+    let target_frame = std.u32.checked_add(frame, preroll) catch {
+        _ => fail err_invalid("liquid frame + preroll overflows u32")
+    }
+    while session.current_frame() < target_frame {
+        if d.nested.enabled {
+            let _tel = session.step_frame_fs(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+        } else {
+            let _tel = session.step_frame(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
         }
     }
-    let parts = session.extract_ordered_mesh_parts(mut ctx, false) catch {
-        e => fail ls_fluid_err(e)
+    let liquid = FluidMesh.empty()
+    let spheres = Vec.new<BallisticSphere>()
+    if d.meshing.enabled {
+        let parts = session.extract_ordered_mesh_parts(mut ctx, false) catch {
+            e => fail ls_fluid_err(e)
+        }
+        let m = parts.mesh
+        if m.vertex_overflow || m.triangle_overflow {
+            session.destroy(mut ctx)
+            fail err_invalid("MC_OUTPUT_TRUNCATED F${frame}: increase meshing.max_vertices and meshing.max_triangles (or set 0 for unbounded)")
+        }
+        if !parts.spheres.is_empty() {
+            ba_fluid_gpu.mesh_ops.append_ballistic_spheres(
+                mut m,
+                parts.spheres.view_of(),
+                ba_fluid_gpu.transform.DomainTransform.identity(),
+            ) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        if !parts.droplets.is_empty() {
+            let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+            ba_fluid_gpu.bainst.expand_droplets_to_mesh(
+                mut m,
+                parts.droplets.view_of(),
+                0u8,
+                mut bank,
+            ) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        liquid = FluidMesh {
+            positions: m.positions.clone(),
+            normals: m.normals.clone(),
+            velocities: m.velocities.clone(),
+            indices: m.indices.clone(),
+        }
     }
-    let m = parts.mesh
-    let liquid = FluidMesh {
-        positions: m.positions.clone(),
-        normals: m.normals.clone(),
-        velocities: m.velocities.clone(),
-        indices: m.indices.clone(),
+    let spray_out: Option<FluidMesh> = Option<FluidMesh>.None
+    if d.liquid.uses_whitewater() {
+        let ww_gpu = if d.liquid.uses_foam() && !d.liquid.sparse.enabled
+            && session.current_frame() > 0u32 && session.has_gpu_state()
+        {
+            let (drops, _fields) = session.optical_drops(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+            drops
+        } else {
+            session.read_whitewater(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        let ww = Vec.with_capacity<GpuWhitewater>(ww_gpu.len())
+        for w in ww_gpu {
+            ww.push(GpuWhitewater {
+                pos_life: w.pos_life,
+                vel_kind: w.vel_kind,
+                meta: w.meta,
+            })
+        }
+        let sm = smooth_droplets(ww.view_of(), d.fps, !d.liquid.uses_foam())?
+        if !sm.indices.is_empty() {
+            spray_out = Option<FluidMesh>.Some(sm)
+        }
     }
-    let spheres = Vec.with_capacity<BallisticSphere>(parts.spheres.len())
-    for s in parts.spheres {
-        spheres.push(BallisticSphere {
-            centre: s.centre,
-            radius: s.radius,
-            velocity: s.velocity,
-        })
-    }
+    session.destroy(mut ctx)
     CachedJetSurface {
         liquid: liquid,
-        spray: .None,
+        spray: spray_out,
         wetting_mesh: .None,
         wetting_mask: Vec.new<f32>(),
         spheres: spheres,

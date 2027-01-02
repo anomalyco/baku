@@ -509,8 +509,8 @@ priv fn default_meshing() -> ba_fluid_gpu.config.MeshingConfig {
         fragment_cv_tol: 0.05f32,
         taubin_iters: 2u32,
         simplify_error_voxels: 0.0f32,
-        max_vertices: 3000000u32,
-        max_triangles: 6000000u32,
+        max_vertices: 0u32,
+        max_triangles: 0u32,
         smooth_normals: true,
     }
 }

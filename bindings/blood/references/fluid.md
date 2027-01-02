@@ -16,6 +16,8 @@
 
 ## Pressure and contact
 
+Full solver controls live on `Fluid`: `gravity`, `flip_ratio: .Some(0.98)`, `pressure_iters`, `max_substeps`, `narrow_band`, `preroll`, `meshing: .Some(baku.FluidMeshing { max_vertices: 0, max_triangles: 0, ... })` (`0` = unbounded auto-growing output) and `foam: .Some(baku.FluidFoam { ... })`. Analytic colliders: `FluidCollider.sphere(center, radius, sticky)` and `FluidCollider.capsule(a, b, radius, sticky)`; both support `.with_sticky`, `.with_adhesion` and `.with_friction`.
+
 ```blood
 let jet = baku.Fluid {
     look: baku.liquid(.ArterialBlood)

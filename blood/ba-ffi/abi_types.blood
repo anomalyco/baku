@@ -54,6 +54,22 @@ pub const BA_LIQUID_WINDOW_OUTFLOW_ONLY: u32 = 32u32
 pub const BA_LIQUID_NESTED_ENABLED: u32 = 64u32
 pub const BA_LIQUID_HAS_CLOSING_ITERS: u32 = 128u32
 pub const BA_LIQUID_CULL_INTERIOR_CAVITIES: u32 = 256u32
+pub const BA_LIQUID_OPTIONS_V2_SIZE: u32 = 224u32
+pub const BA_LIQUID_V2_HAS_GRAVITY: u32 = 1u32
+pub const BA_LIQUID_V2_HAS_FLIP_RATIO: u32 = 2u32
+pub const BA_LIQUID_V2_HAS_PRESSURE_ITERS: u32 = 4u32
+pub const BA_LIQUID_V2_HAS_MAX_SUBSTEPS: u32 = 8u32
+pub const BA_LIQUID_V2_HAS_NARROW_BAND: u32 = 16u32
+pub const BA_LIQUID_V2_HAS_PREROLL: u32 = 32u32
+pub const BA_LIQUID_V2_HAS_MESHING: u32 = 64u32
+pub const BA_LIQUID_V2_HAS_FOAM: u32 = 128u32
+pub const BA_LIQUID_V2_KNOWN_FLAGS: u32 = 255u32
+pub const BA_LIQUID_MESH_ENABLED: u32 = 1u32
+pub const BA_LIQUID_MESH_ANISOTROPIC: u32 = 2u32
+pub const BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES: u32 = 4u32
+pub const BA_LIQUID_MESH_SMOOTH_NORMALS: u32 = 8u32
+pub const BA_LIQUID_MESH_FRAGMENT_DROPLETS: u32 = 16u32
+pub const BA_LIQUID_MESH_KNOWN_FLAGS: u32 = 31u32
 pub const BA_HAIR_RAW_FORCE_CPU: u32 = 1u32
 pub const BA_HAIR_RAW_REST_ONLY: u32 = 2u32
 pub const BA_HAIR_RAW_SKIN_COLLIDE: u32 = 4u32
@@ -142,6 +158,8 @@ pub const BA_OBSTACLE_KIND_MASK: u32 = 65280u32
 pub const BA_OBSTACLE_STATIC: u32 = 0u32
 pub const BA_OBSTACLE_DEFORMING_MESH: u32 = 256u32
 pub const BA_OBSTACLE_ACTOR: u32 = 512u32
+pub const BA_OBSTACLE_SPHERE: u32 = 768u32
+pub const BA_OBSTACLE_CAPSULE: u32 = 1024u32
 pub const BA_SEQ_PNG: u32 = 0u32
 pub const BA_SEQ_EXR: u32 = 1u32
 pub const BA_VIDEO_PREVIEW: u32 = 0u32
@@ -1208,6 +1226,44 @@ pub struct BaLiquidOptions {
     pub reserved: u32
 }
 
+/// Mirrors `BaLiquidOptionsV2` in `baku.h` (224 bytes, align 4).
+/// `base` sits at offset 0 so `&opts.base` is accepted by `ba_scene_liquid_ex`
+/// (C11 6.7.2.1p15 initial-member layout compatibility); base.abi_size must be
+/// 224 and base.version must be 2.
+@repr(C)
+pub struct BaLiquidOptionsV2 {
+    pub base: BaLiquidOptions
+    pub flags_v2: u32
+    pub gravity: [f32; 3]
+    pub flip_ratio: f32
+    pub pressure_iters: u32
+    pub max_substeps: u32
+    pub narrow_band: u32
+    pub preroll: u32
+    pub mesh_flags: u32
+    pub mesh_surface_scale: u32
+    pub mesh_anisotropic_kr: f32
+    pub mesh_particle_radius_voxels: f32
+    pub mesh_iso_level: f32
+    pub mesh_sdf_smoothing_iters: u32
+    pub mesh_closing_iters: u32
+    pub mesh_taubin_iters: u32
+    pub mesh_simplify_error_voxels: f32
+    pub mesh_max_vertices: u32
+    pub mesh_max_triangles: u32
+    pub foam_enabled: u32
+    pub foam_tint: [f32; 3]
+    pub foam_trapped_air_rate: f32
+    pub foam_nucleation_rate: f32
+    pub foam_crest_threshold: f32
+    pub foam_edge_affinity: f32
+    pub foam_edge_shear_threshold: f32
+    pub foam_vorticity_threshold: f32
+    pub foam_clumping: f32
+    pub foam_dissolve_rate_s: f32
+    pub foam_bubble_radius_mm: f32
+}
+
 /// Mirrors `BaMeshInfo` in `baku.h` (120 bytes, align 8).
 @repr(C)
 pub struct BaMeshInfo {
@@ -2150,6 +2206,44 @@ pub fn BaLiquidOptions.standard() -> BaLiquidOptions {
         nested_relax_rate: 0.65f32,
         nested_ppc: 8u32,
         reserved: 0u32,
+    }
+}
+
+pub fn BaLiquidOptionsV2.standard() -> BaLiquidOptionsV2 {
+    let base = BaLiquidOptions.standard()
+    base.abi_size = BA_LIQUID_OPTIONS_V2_SIZE
+    base.version = 2u32
+    BaLiquidOptionsV2 {
+        base: base,
+        flags_v2: 0u32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        flip_ratio: 0.0f32,
+        pressure_iters: 24u32,
+        max_substeps: 32u32,
+        narrow_band: 0u32,
+        preroll: 0u32,
+        mesh_flags: BA_LIQUID_MESH_ENABLED | BA_LIQUID_MESH_ANISOTROPIC | BA_LIQUID_MESH_SMOOTH_NORMALS | BA_LIQUID_MESH_FRAGMENT_DROPLETS,
+        mesh_surface_scale: 2u32,
+        mesh_anisotropic_kr: 3.0f32,
+        mesh_particle_radius_voxels: 1.65f32,
+        mesh_iso_level: 0.48f32,
+        mesh_sdf_smoothing_iters: 3u32,
+        mesh_closing_iters: 0u32,
+        mesh_taubin_iters: 2u32,
+        mesh_simplify_error_voxels: 0.0f32,
+        mesh_max_vertices: 0u32,
+        mesh_max_triangles: 0u32,
+        foam_enabled: 1u32,
+        foam_tint: [0.93f32, 0.96f32, 0.98f32],
+        foam_trapped_air_rate: 18.0f32,
+        foam_nucleation_rate: 0.0f32,
+        foam_crest_threshold: 0.3f32,
+        foam_edge_affinity: 1.5f32,
+        foam_edge_shear_threshold: 0.4f32,
+        foam_vorticity_threshold: 30.0f32,
+        foam_clumping: 0.55f32,
+        foam_dissolve_rate_s: 0.8f32,
+        foam_bubble_radius_mm: 0.6f32,
     }
 }
 

@@ -517,6 +517,145 @@ test "cpu parity config: H6 sparse VRAM estimate, v6 scratch, surface scale, M8 
     }
 }
 
+test "cpu parity config: unbounded meshing budgets, recipe round-trip and plan_mesh_growth" {
+    let m = ba_fluid_gpu.config.MeshingConfig.default()
+    assert m.max_vertices == 0u32
+    assert m.max_triangles == 0u32
+    m.validate()?
+    assert ba_fluid_gpu.config.INITIAL_MESH_VERTICES == 524288u64
+    assert ba_fluid_gpu.config.INITIAL_MESH_TRIANGLES == 1048576u64
+    assert m.initial_vertices() == 524288u64
+    assert m.initial_triangles() == 1048576u64
+    assert m.planned_vertices() == 524288u64
+    assert m.planned_triangles() == 1048576u64
+
+    let explicit = ba_fluid_gpu.config.MeshingConfig.default()
+    explicit.max_vertices = 10000000u32
+    explicit.max_triangles = 20000000u32
+    explicit.validate()?
+    assert explicit.initial_vertices() == 524288u64
+    assert explicit.initial_triangles() == 1048576u64
+    assert explicit.planned_vertices() == 10000000u64
+    assert explicit.planned_triangles() == 20000000u64
+    let tiny = ba_fluid_gpu.config.MeshingConfig.default()
+    tiny.max_vertices = 32u32
+    tiny.max_triangles = 64u32
+    tiny.validate()?
+    assert tiny.initial_vertices() == 32u64
+    assert tiny.initial_triangles() == 64u64
+    assert tiny.planned_vertices() == 32u64
+    assert tiny.planned_triangles() == 64u64
+
+    let water = ba_fluid_gpu.recipe.LiquidRecipe.from_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+    assert water.meshing.max_vertices == 0u32
+    assert water.meshing.max_triangles == 0u32
+    let water_back = ba_fluid_gpu.recipe.LiquidRecipe.from_json_str(water.to_json_str())?
+    assert water_back.meshing.max_vertices == 0u32
+    assert water_back.meshing.max_triangles == 0u32
+    water_back.validate()?
+    let big = ba_fluid_gpu.recipe.LiquidRecipe.from_json_str("{\"preset\":\"water\",\"meshing\":{\"max_vertices\":10000000,\"max_triangles\":20000000}}")?
+    assert big.meshing.max_vertices == 10000000u32
+    assert big.meshing.max_triangles == 20000000u32
+    let big_back = ba_fluid_gpu.recipe.LiquidRecipe.from_json_str(big.to_json_str())?
+    assert big_back.meshing.max_vertices == 10000000u32
+    assert big_back.meshing.max_triangles == 20000000u32
+    big_back.validate()?
+
+    let dom = ba_fluid_gpu.config.DomainConfig.default()
+    dom.liquid.sparse.enabled = true
+    dom.resolution = [128u32, 128u32, 128u32]
+    dom.liquid.max_particles = 65536u32
+    dom.liquid.whitewater.enabled = false
+    dom.liquid.enable_morton_sort = false
+    dom.liquid.narrow_band = .Some(false)
+    dom.meshing.enabled = false
+    let base_est = dom.estimate_vram_bytes()
+    dom.meshing.enabled = true
+    let default_est = dom.estimate_vram_bytes()
+    assert default_est > base_est
+    assert default_est < 10000000000u64
+    dom.meshing.max_vertices = 10000000u32
+    dom.meshing.max_triangles = 20000000u32
+    let big_est = dom.estimate_vram_bytes()
+    assert big_est > default_est
+    dom.meshing.max_vertices = std.u32.MAX
+    dom.meshing.max_triangles = std.u32.MAX
+    let huge_est = dom.estimate_vram_bytes()
+    assert huge_est > big_est
+    dom.liquid.v6 = true
+    let huge_v6 = dom.estimate_vram_bytes()
+    assert huge_v6 > 0u64
+    let default_dom = ba_fluid_gpu.config.DomainConfig.default()
+    let dd_est = default_dom.estimate_vram_bytes()
+    assert dd_est > 0u64
+    assert dd_est < 10000000000u64
+
+    let hw_v = std.u32.MAX.to_u64() / 8u64
+    let hw_t = std.u32.MAX.to_u64() / 3u64
+    let g1 = ba_fluid_gpu.mesher.plan_mesh_growth("verts", 524288u64, 7740000u64, true, 0u64, hw_v, 32u64)?
+    assert g1 == 9675000u64
+    let g2 = ba_fluid_gpu.mesher.plan_mesh_growth("tris", 1048576u64, 15100000u64, true, 0u64, hw_t, 12u64)?
+    assert g2 == 18875000u64
+    let g3 = ba_fluid_gpu.mesher.plan_mesh_growth("verts", 524288u64, 6500000u64, true, 0u64, hw_v, 32u64)?
+    assert g3 == 8125000u64
+    let g4 = ba_fluid_gpu.mesher.plan_mesh_growth("tris", 1048576u64, 12640000u64, true, 0u64, hw_t, 12u64)?
+    assert g4 == 15800000u64
+    let same = ba_fluid_gpu.mesher.plan_mesh_growth("verts", 524288u64, 9000000u64, false, 0u64, hw_v, 32u64)?
+    assert same == 524288u64
+    let capped = ba_fluid_gpu.mesher.plan_mesh_growth("verts", 524288u64, 900000u64, true, 10000000u64, hw_v, 32u64)?
+    assert capped == 1125000u64
+    let at_cap = ba_fluid_gpu.mesher.plan_mesh_growth("verts", 10000000u64, 12000000u64, true, 10000000u64, hw_v, 32u64)?
+    assert at_cap == 10000000u64
+    let eff_jump = ba_fluid_gpu.mesher.plan_mesh_growth("verts", 2000000u64, 1500000u64, true, 10000000u64, hw_v, 32u64)?
+    assert eff_jump == 10000000u64
+    let clamped = ba_fluid_gpu.mesher.plan_mesh_growth("verts", 524288u64, 7740000u64, true, 0u64, 8000000u64, 32u64)?
+    assert clamped == 8000000u64
+    let over_hw = try {
+        ba_fluid_gpu.mesher.plan_mesh_growth("verts", 524288u64, 9000000u64, true, 0u64, 8000000u64, 32u64)?
+        false
+    } catch {
+        ba_fluid_gpu.FluidError.BufferOverflow { .. } => true
+        _ => ?
+    }
+    assert over_hw
+    let wrap = try {
+        ba_fluid_gpu.mesher.plan_mesh_growth("verts", 524288u64, 500000u64, true, 0u64, hw_v, 32u64)?
+        false
+    } catch {
+        ba_fluid_gpu.FluidError.BufferOverflow { .. } => true
+        _ => ?
+    }
+    assert wrap
+
+    let dbl_delta = ba_fluid_gpu.mesher.plan_mesh_reserved_delta(
+        16777216u64,
+        12582912u64,
+        524288u64,
+        1048576u64,
+        33554432u64,
+        25165824u64,
+    )
+    assert dbl_delta == 58720256u64
+    let planned_zero = ba_fluid_gpu.mesher.plan_mesh_reserved_delta(
+        16777216u64,
+        12582912u64,
+        1000000u64,
+        2000000u64,
+        20000000u64,
+        20000000u64,
+    )
+    assert planned_zero == 0u64
+
+    // Droplet replay scratch + peak readback (2 * scratch_bytes) budget sizing.
+    assert ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 0u64, 0u64, true)? == 131040u64
+    let shrunk = ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 1000000u64, 1131072u64, false)?
+    assert shrunk == 65520u64
+    assert shrunk * 2u64 <= 131072u64
+    let min_ok = ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 1000u64, 1072u64, false)?
+    assert min_ok == 36u64
+    assert (try ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 1000u64, 1071u64, false)).is_err()
+}
+
 test "cpu parity recipe: aliases, flat and nested overlays, meshing flags and JSON round-trip" {
     let blood_alias = ba_fluid_gpu.recipe.LiquidRecipe.from_json_str("{\"preset\":\"blood\"}")?
     let blood_canon = ba_fluid_gpu.recipe.LiquidRecipe.from_json_str("{\"preset\":\"arterial_blood\"}")?

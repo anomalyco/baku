@@ -732,6 +732,7 @@ pub struct LiquidSource {
     pub mixed: bool
     pub has_foam: bool
     pub spec: Option<LiquidSpec> = .None
+    pub options_v2: Option<BaLiquidOptionsV2> = .None
 }
 
 pub struct LiquidSpec {

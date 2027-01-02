@@ -223,6 +223,128 @@ pub fn BaLiquidOptions.hash_into(o: BaLiquidOptions, mut h: std.hash.Blake3) {
     hash_u32(mut h, o.reserved)
 }
 
+pub fn BaLiquidOptionsV2.validate(o: BaLiquidOptionsV2) fails { FfiError } {
+    if o.base.abi_size != BA_LIQUID_OPTIONS_V2_SIZE {
+        fail err_invalid("BaLiquidOptionsV2.abi_size must be 224")
+    }
+    if o.base.version != 2u32 {
+        fail err_invalid("BaLiquidOptionsV2.version must be 2")
+    }
+    if (o.base.flags & BA_LIQUID_KNOWN_FLAGS) != o.base.flags {
+        fail err_invalid("BaLiquidOptions.flags has unknown bits")
+    }
+    let _ = liquid_options_transform_quat(o.base)?
+    if (o.flags_v2 & BA_LIQUID_V2_KNOWN_FLAGS) != o.flags_v2 {
+        fail err_invalid("BaLiquidOptionsV2.flags_v2 has unknown bits")
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_GRAVITY) != 0u32 {
+        for a in 0u64..3u64 {
+            liquid_check_range("gravity", o.gravity[a], -10000.0f32, 10000.0f32)?
+        }
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_FLIP_RATIO) != 0u32 {
+        liquid_check_range("flip_ratio", o.flip_ratio, 0.0f32, 1.0f32)?
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_PRESSURE_ITERS) != 0u32 {
+        if o.pressure_iters < 1u32 {
+            fail err_invalid("pressure_iters must be >= 1")
+        }
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_MAX_SUBSTEPS) != 0u32 {
+        if o.max_substeps < 1u32 {
+            fail err_invalid("max_substeps must be >= 1")
+        }
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_NARROW_BAND) != 0u32 {
+        if o.narrow_band > 1u32 {
+            fail err_invalid("narrow_band must be 0 or 1")
+        }
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_MESHING) != 0u32 {
+        if (o.mesh_flags & BA_LIQUID_MESH_KNOWN_FLAGS) != o.mesh_flags {
+            fail err_invalid("mesh_flags has unknown bits")
+        }
+        if !(o.mesh_surface_scale == 1u32 || o.mesh_surface_scale == 2u32) {
+            fail err_invalid("mesh_surface_scale must be 1 or 2")
+        }
+        liquid_check_range("mesh_anisotropic_kr", o.mesh_anisotropic_kr, 1.0f32, 16.0f32)?
+        liquid_check_range("mesh_particle_radius_voxels", o.mesh_particle_radius_voxels, 0.3f32, 6.0f32)?
+        liquid_check_range("mesh_iso_level", o.mesh_iso_level, 0.01f32, 10.0f32)?
+        if !std.f32.is_finite(o.mesh_simplify_error_voxels) || o.mesh_simplify_error_voxels < 0.0f32 {
+            fail err_invalid("mesh_simplify_error_voxels must be finite and >= 0")
+        }
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 {
+        if o.foam_enabled > 1u32 {
+            fail err_invalid("foam_enabled must be 0 or 1")
+        }
+        for a in 0u64..3u64 {
+            liquid_check_range("foam_tint", o.foam_tint[a], 0.0f32, 1.0f32)?
+        }
+        liquid_check_range("foam_nucleation_rate", o.foam_nucleation_rate, 0.0f32, 1000.0f32)?
+        liquid_check_range("foam_trapped_air_rate", o.foam_trapped_air_rate, 0.0f32, 10000.0f32)?
+        liquid_check_range("foam_crest_threshold", o.foam_crest_threshold, 0.0f32, 100.0f32)?
+        liquid_check_range("foam_edge_affinity", o.foam_edge_affinity, 0.0f32, 1000.0f32)?
+        liquid_check_range("foam_edge_shear_threshold", o.foam_edge_shear_threshold, 0.0f32, 10000.0f32)?
+        liquid_check_range("foam_vorticity_threshold", o.foam_vorticity_threshold, 0.0f32, 100000.0f32)?
+        liquid_check_range("foam_clumping", o.foam_clumping, 0.0f32, 1.0f32)?
+        liquid_check_range("foam_dissolve_rate_s", o.foam_dissolve_rate_s, 0.00001f32, 100000.0f32)?
+        liquid_check_range("foam_bubble_radius_mm", o.foam_bubble_radius_mm, 0.0001f32, 1000.0f32)?
+    }
+}
+
+pub fn BaLiquidOptionsV2.hash_ext_into(o: BaLiquidOptionsV2, mut h: std.hash.Blake3) {
+    hash_u32(mut h, o.flags_v2)
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_GRAVITY) != 0u32 {
+        hash_f32(mut h, o.gravity[0u64])
+        hash_f32(mut h, o.gravity[1u64])
+        hash_f32(mut h, o.gravity[2u64])
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_FLIP_RATIO) != 0u32 {
+        hash_f32(mut h, o.flip_ratio)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_PRESSURE_ITERS) != 0u32 {
+        hash_u32(mut h, o.pressure_iters)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_MAX_SUBSTEPS) != 0u32 {
+        hash_u32(mut h, o.max_substeps)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_NARROW_BAND) != 0u32 {
+        hash_u32(mut h, o.narrow_band)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_PREROLL) != 0u32 {
+        hash_u32(mut h, o.preroll)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_MESHING) != 0u32 {
+        hash_u32(mut h, o.mesh_flags)
+        hash_u32(mut h, o.mesh_surface_scale)
+        hash_f32(mut h, o.mesh_anisotropic_kr)
+        hash_f32(mut h, o.mesh_particle_radius_voxels)
+        hash_f32(mut h, o.mesh_iso_level)
+        hash_u32(mut h, o.mesh_sdf_smoothing_iters)
+        hash_u32(mut h, o.mesh_closing_iters)
+        hash_u32(mut h, o.mesh_taubin_iters)
+        hash_f32(mut h, o.mesh_simplify_error_voxels)
+        hash_u32(mut h, o.mesh_max_vertices)
+        hash_u32(mut h, o.mesh_max_triangles)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 {
+        hash_u32(mut h, o.foam_enabled)
+        hash_f32(mut h, o.foam_tint[0u64])
+        hash_f32(mut h, o.foam_tint[1u64])
+        hash_f32(mut h, o.foam_tint[2u64])
+        hash_f32(mut h, o.foam_trapped_air_rate)
+        hash_f32(mut h, o.foam_nucleation_rate)
+        hash_f32(mut h, o.foam_crest_threshold)
+        hash_f32(mut h, o.foam_edge_affinity)
+        hash_f32(mut h, o.foam_edge_shear_threshold)
+        hash_f32(mut h, o.foam_vorticity_threshold)
+        hash_f32(mut h, o.foam_clumping)
+        hash_f32(mut h, o.foam_dissolve_rate_s)
+        hash_f32(mut h, o.foam_bubble_radius_mm)
+    }
+}
+
 pub fn apply_liquid_options(o: BaLiquidOptions, mut src: LiquidSource) fails { FfiError } {
     o.validate()?
     let norm = liquid_options_normalize_transform(o)?
@@ -2730,6 +2852,7 @@ priv fn liquid_push_liquid_source(
     emitters: [BaEmitter],
     obstacles: [BaObstacle],
     options: BaLiquidOptions,
+    options_v2: Option<BaLiquidOptionsV2>,
     keys: [BaWindowKey],
     nested_parent: Option<str>,
     nested_export: Option<str>,
@@ -2738,9 +2861,26 @@ priv fn liquid_push_liquid_source(
     weather: Option<BaWeather>,
 ) needs { FfiOs, std.sys.Env } fails { FfiError } {
     options.validate()?
+    match options_v2 {
+        .Some(v2) => v2.validate()?,
+        .None => {},
+    }
     let norm_options = liquid_options_normalize_transform(options)?
     liquid_look_validate(look)?
     let sparse_enabled = (norm_options.flags & BA_LIQUID_SPARSE_ENABLED) != 0u32
+    if sparse_enabled {
+        if cfg.custom_splash != 0u32 && cfg.splash_enabled != 0u32 {
+            fail err_invalid("sparse liquid solver does not support whitewater splash; disable sparse or set splash.enabled = false")
+        }
+        match options_v2.clone() {
+            .Some(v2) => {
+                if (v2.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 && v2.foam_enabled != 0u32 {
+                    fail err_invalid("sparse liquid solver does not support foam; disable sparse or set foam.enabled = false")
+                }
+            },
+            .None => {},
+        }
+    }
     let nested_requested = (norm_options.flags & BA_LIQUID_NESTED_ENABLED) != 0u32 || nested_parent is .Some(_) || nested_export is .Some(_)
     liquid_validate_options_context(norm_options, keys, nested_requested)?
     liquid_domain_validate(cfg, sparse_enabled)?
@@ -2764,10 +2904,40 @@ priv fn liquid_push_liquid_source(
     }
     for ob in obstacles {
         let kind = ob.sticky & BA_OBSTACLE_KIND_MASK
-        if kind != BA_OBSTACLE_STATIC && kind != BA_OBSTACLE_DEFORMING_MESH && kind != BA_OBSTACLE_ACTOR {
+        let known_kind = kind == BA_OBSTACLE_STATIC || kind == BA_OBSTACLE_DEFORMING_MESH || kind == BA_OBSTACLE_ACTOR || kind == BA_OBSTACLE_SPHERE || kind == BA_OBSTACLE_CAPSULE
+        if !known_kind {
             fail err_invalid("unknown fluid collider kind")
         }
-        if ob.scene != 0u64 {
+        if kind == BA_OBSTACLE_SPHERE {
+            if ob.scene != 0u64 {
+                fail err_invalid("sphere fluid collider requires scene = 0")
+            }
+            for a in 0u64..3u64 {
+                if !std.f32.is_finite(ob.center[a]) || std.f32.abs(ob.center[a]) > 1.0e7f32 {
+                    fail err_invalid("sphere collider center must be finite and within |c| <= 1e7")
+                }
+            }
+            let r = ob.half_extents[0u64]
+            if !std.f32.is_finite(r) || r < 1.0e-6f32 || r > 1.0e7f32 {
+                fail err_invalid("sphere collider radius must be finite and within [1e-6, 1e7]")
+            }
+        } else if kind == BA_OBSTACLE_CAPSULE {
+            if ob.scene != 0u64 {
+                fail err_invalid("capsule fluid collider requires scene = 0")
+            }
+            for a in 0u64..3u64 {
+                if !std.f32.is_finite(ob.center[a]) || std.f32.abs(ob.center[a]) > 1.0e7f32 {
+                    fail err_invalid("capsule collider endpoint a must be finite and within |x| <= 1e7")
+                }
+                if !std.f32.is_finite(ob.half_extents[a]) || std.f32.abs(ob.half_extents[a]) > 1.0e7f32 {
+                    fail err_invalid("capsule collider endpoint b must be finite and within |x| <= 1e7")
+                }
+            }
+            let r = std.f32.from_bits(ob.id)
+            if !std.f32.is_finite(r) || r < 1.0e-6f32 || r > 1.0e7f32 {
+                fail err_invalid("capsule collider radius bits must decode to a finite radius in [1e-6, 1e7]")
+            }
+        } else if ob.scene != 0u64 {
             if ob.scene != scene {
                 fail err_handle()
             }
@@ -2854,6 +3024,15 @@ priv fn liquid_push_liquid_source(
         hash_f32(mut h, ob.adhesion)
         hash_f32(mut h, ob.friction)
     }
+    match options_v2 {
+        .Some(v2) => {
+            if v2.flags_v2 != 0u32 {
+                h.update(std.bytes.of_str("ba_liquid_options_v2"))
+                v2.hash_ext_into(mut h)
+            }
+        },
+        .None => {},
+    }
     if non_default {
         h.update(std.bytes.of_str("ba_liquid_options_v1"))
         norm_options.hash_into(mut h)
@@ -2890,6 +3069,22 @@ priv fn liquid_push_liquid_source(
     let resolved_mat = install_liquid_materials(mut st, liquid_preset_optics(preset), Option<BaLiquidLook>.Some(look.clone()), material)?
     let body_mat = resolved_mat.0
     let spray_mat = resolved_mat.1
+    if material == BA_NATIVE_OPTICS {
+        match options_v2.clone() {
+            .Some(v2) => {
+                if (v2.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 && v2.foam_enabled != 0u32 {
+                    apply_liquid_foam_tint(
+                        mut st,
+                        spray_mat,
+                        liquid_preset_optics(preset),
+                        Option<BaLiquidLook>.Some(look.clone()),
+                        v2.foam_tint,
+                    )?
+                }
+            },
+            .None => {},
+        }
+    }
     let id = st.alloc_id()?
     let spec_emitters = Vec.with_capacity<BaEmitter>(emitters.len())
     for em in emitters {
@@ -2934,6 +3129,23 @@ priv fn liquid_push_liquid_source(
         has_foam: false,
         spec: Option<LiquidSpec>.Some(spec),
     }
+    match options_v2 {
+        .Some(v2) => {
+            let vn = v2.clone()
+            if (v2.base.flags & BA_LIQUID_HAS_TRANSFORM) != 0u32 {
+                vn.base.rotation_xyzw = norm_options.rotation_xyzw
+            }
+            src.options_v2 = Option<BaLiquidOptionsV2>.Some(vn)
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_MESHING) != 0u32 {
+                src.closing_iters = Option<u32>.Some(v2.mesh_closing_iters)
+                src.cull_interior_cavities = (v2.mesh_flags & BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES) != 0u32
+            }
+            if (v2.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 {
+                src.has_foam = v2.foam_enabled != 0u32
+            }
+        },
+        .None => {},
+    }
     apply_liquid_options(norm_options, mut src)?
     st.liquids.push(src)
     st.edited = true
@@ -2963,7 +3175,33 @@ priv fn liquid_do_liquid_ex(
     }
     let look_raw = read_BaLiquidLook(look)?
     liquid_look_validate(look_raw)?
-    let raw_options = if options == 0u64 { BaLiquidOptions.standard() } else { read_BaLiquidOptions(options)? }
+    let raw_v2: Option<BaLiquidOptionsV2> = Option<BaLiquidOptionsV2>.None
+    let raw_options = if options == 0u64 {
+        BaLiquidOptions.standard()
+    } else {
+        check_ptr(options, 4u64)?
+        let hdr_size = raw_read_u32(options)
+        let hdr_ver = raw_read_u32(options + 4u64)
+        if hdr_ver == 1u32 {
+            if hdr_size != 92u32 {
+                fail err_invalid("BaLiquidOptions.abi_size must be 92")
+            }
+            read_BaLiquidOptions(options)?
+        } else if hdr_ver == 2u32 {
+            if hdr_size != BA_LIQUID_OPTIONS_V2_SIZE {
+                fail err_invalid("BaLiquidOptionsV2.abi_size must be 224")
+            }
+            let v2 = read_BaLiquidOptionsV2(options)?
+            v2.validate()?
+            let base_v1 = v2.base.clone()
+            base_v1.abi_size = 92u32
+            base_v1.version = 1u32
+            raw_v2 = Option<BaLiquidOptionsV2>.Some(v2)
+            base_v1
+        } else {
+            fail err_invalid("BaLiquidOptions.version must be 1 or 2")
+        }
+    }
     let keys = read_BaWindowKey_slice(window_keys, window_key_count)?
     let nested_parent = if nested_parent_dir == 0u64 { Option<str>.None } else { Option<str>.Some(read_path_text(nested_parent_dir)?) }
     let nested_export = if nested_export_dir == 0u64 { Option<str>.None } else { Option<str>.Some(read_path_text(nested_export_dir)?) }
@@ -2989,6 +3227,7 @@ priv fn liquid_do_liquid_ex(
         emit_list,
         obstacle_list,
         raw_options,
+        raw_v2,
         keys,
         nested_parent,
         nested_export,
@@ -3126,6 +3365,7 @@ pub fn impl_ba_scene_jet(
         emit_list.view_of(),
         obs.view_of(),
         BaLiquidOptions.standard(),
+        Option<BaLiquidOptionsV2>.None,
         Vec.new<BaWindowKey>().view_of(),
         Option<str>.None,
         Option<str>.None,
@@ -3222,6 +3462,7 @@ pub fn impl_ba_scene_fluid(
         emit_list.view_of(),
         obs.view_of(),
         BaLiquidOptions.standard(),
+        Option<BaLiquidOptionsV2>.None,
         Vec.new<BaWindowKey>().view_of(),
         Option<str>.None,
         Option<str>.None,

@@ -226,6 +226,26 @@ priv fn parse_requested_device(params: std.json.Value) -> Result<str, ba_protoco
     }
 }
 
+/// Resolve the effective device for a pinned remote scene from `params.device`.
+///
+/// `AUTO` (or an omitted device) falls back to the pin's sealed device. `GPU`
+/// keeps the pinned scene's own GPU backend (or the pin's device when it is CPU),
+/// matching pinned frame rendering. Explicit `CPU`, `OPTIX`, and `METAL`
+/// overrides are honored as requested so they are never silently reported as CPU.
+pub fn resolve_pinned_device(params: std.json.Value, fallback: ba_farm.Device) -> Result<ba_farm.Device, ba_protocol.CommandError> {
+    let requested: str = parse_requested_device(params)?
+    if requested == "AUTO" || requested == "GPU" {
+        return .Ok(fallback)
+    }
+    match ba_commands.farm_abi.device_from_backend(requested) {
+        .Some(d) => .Ok(d),
+        .None => .Err(ba_commands.jv.err_val_hint(
+            "Unknown device '${requested}'",
+            "Use AUTO (the scene's device), CPU, GPU, OPTIX, or METAL.",
+        )),
+    }
+}
+
 priv fn bin_engine(tag: u8) -> Result<(str, bool), ba_protocol.CommandError> {
     match tag {
         0u8 => .Ok(("CYCLES", false)),
@@ -1468,12 +1488,9 @@ priv fn preflight_remote_sequence(mut ctx: ba_commands.state.CommandContext, par
     let dims: (u32, u32) = ba_commands.render.core.scale_dims(width_raw, height_raw, pct_raw)?
     let overwrite: bool = ba_commands.jv.flag(params, "overwrite", true)?
     let pending: u64 = pending_frame_count(out_dir, frames, fmt, overwrite)?
-    let dev_str: str = ba_commands.farm_abi.device_backend(pin.meta.device)
-    let local_dev: ba_farm.Device = match ba_commands.farm_abi.device_from_backend(dev_str) {
-        .Some(d) => d,
-        .None => ba_farm.Device.Cpu,
-    }
-    let est_s: f64 = estimate_local_render_seconds(pending, dims.0, dims.1, recipe_samples.to_u32(), local_dev)
+    let resolved_dev: ba_farm.Device = resolve_pinned_device(params, pin.meta.device)?
+    let dev_str: str = ba_commands.farm_abi.device_backend(resolved_dev)
+    let est_s: f64 = estimate_local_render_seconds(pending, dims.0, dims.1, recipe_samples.to_u32(), resolved_dev)
     let est_rounded: f64 = ba_commands.jv.round3(est_s)
     let warnings: Vec<str> = pin.meta.warnings.clone()
     let wv = warnings.view_of()
@@ -1557,10 +1574,11 @@ pub fn render_sequence_remote(mut ctx: ba_commands.state.CommandContext, pin: ba
     let height_raw: i32 = if height_param != 0i32 { height_param } else { pin.meta.height.to_i32() }
     let pct_raw: i32 = if percentage_param != 0i32 { percentage_param } else { pin.meta.percentage.to_i32() }
     let engine_name: str = pin.meta.engine.clone()
-    let dev_str: str = ba_commands.farm_abi.device_backend(pin.meta.device)
+    let resolved_dev: ba_farm.Device = resolve_pinned_device(params, pin.meta.device)?
+    let dev_str: str = ba_commands.farm_abi.device_backend(resolved_dev)
     let started: u64 = std.sys.Clock.now()
     let eff_samples: u32 = if samples_param > 0i32 { samples_param.to_u32() } else if pin.meta.samples > 0u32 { pin.meta.samples } else { 1u32 }
-    let spec: ba_farm.RunSpec = build_run_spec(mut ctx, params, pin.meta.device, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), eff_samples, frames.view_of(), auto_chunk_size(frames.len(), width_raw.to_u32(), height_raw.to_u32(), eff_samples))?
+    let spec: ba_farm.RunSpec = build_run_spec(mut ctx, params, resolved_dev, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), eff_samples, frames.view_of(), auto_chunk_size(frames.len(), width_raw.to_u32(), height_raw.to_u32(), eff_samples))?
     let res: std.json.Value = ba_commands.render.farm.run_remote_pinned(mut ctx, pin, spec, out_dir, fmt)?
     if !ba_commands.jv.has(res, "out_dir") {
         ba_commands.jv.set(mut res, "out_dir", ba_commands.jv.str_v(out_dir))

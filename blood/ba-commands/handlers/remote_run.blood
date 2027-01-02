@@ -117,7 +117,17 @@ pub fn execute_remote_run_local(
     let work_cwd: str = if spec.rel_cwd.len() == 0u64 {
         work_dir.clone()
     } else {
-        ba_commands.path.join(work_dir, spec.rel_cwd)
+        let confined: Result<str, ba_protocol.CommandError> = ba_commands.path.confine_to_root(work_dir, spec.rel_cwd)
+        let resolved_wd: str = match confined {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(resolved_wd)
+        match mk {
+            .Ok(_) => {},
+            .Err(e) => return .Err(ba_commands.jv.err_internal("cannot create remote-run working directory '${resolved_wd}': ${std.sys.IoKind.message(e.kind)}")),
+        }
+        resolved_wd
     }
     let params: std.json.Value = ba_commands.jv.obj()
     let entry_path: str = if spec.entry.len() == 0u64 {

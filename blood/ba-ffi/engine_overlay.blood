@@ -954,6 +954,7 @@ priv fn engine_overlay_materialize_liquid_mesh(
     material_id: u32,
     mesh: FluidMesh,
     wet_mask: Option<Vec<f32>>,
+    smooth: bool = true,
 ) fails { FfiError } {
     let face_count = mesh.indices.len() / 3u64
     if face_count == 0u64 || mesh.positions.is_empty() || mesh.indices.len() % 3u64 != 0u64 {
@@ -1039,10 +1040,10 @@ priv fn engine_overlay_materialize_liquid_mesh(
     m2.indices = mesh.indices.clone()
     m2.edges = Vec.new<[i32; 2]>()
     m2.material_indices = Vec.filled<u32>(face_count, 0u32)
-    m2.sharp_faces = Vec.filled<bool>(face_count, false)
+    m2.sharp_faces = Vec.filled<bool>(face_count, !smooth)
     m2.sharp_edges = Vec.new<bool>()
     m2.attrs = Vec.new<MeshAttr>()
-    if mesh.normals.len() == mesh.positions.len() && !mesh.normals.is_empty() {
+    if smooth && mesh.normals.len() == mesh.positions.len() && !mesh.normals.is_empty() {
         let flat_normals = Vec.new<f32>()
         for i in 0u64..mesh.normals.len() {
             if !engine_overlay_vec3_finite(mesh.normals[i]) {
@@ -1216,7 +1217,15 @@ pub fn engine_materialize_overlay(mut s: SceneState, frame: u32) -> bool fails {
             .Some(surface) => {
                 if !surface.liquid.indices.is_empty() {
                     let name = "Fluid.$li.Liquid"
-                    engine_overlay_materialize_liquid_mesh(mut s, name, src.material, surface.liquid, .None)?
+                    let smooth = match src.options_v2.clone() {
+                        .Some(v2) => if (v2.flags_v2 & BA_LIQUID_V2_HAS_MESHING) != 0u32 {
+                            (v2.mesh_flags & BA_LIQUID_MESH_SMOOTH_NORMALS) != 0u32
+                        } else {
+                            true
+                        },
+                        .None => true,
+                    }
+                    engine_overlay_materialize_liquid_mesh(mut s, name, src.material, surface.liquid, .None, smooth)?
                     wanted.push(name.clone())
                     let .Some(mi) = s.find_material_idx(src.material) else { fail err_invalid("missing fluid material") }
                     let slot_names = Vec.new<str>()

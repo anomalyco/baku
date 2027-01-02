@@ -458,6 +458,122 @@ priv fn rr_stream_one_file(mut s: BundleIn, fd_in: std.os.Fd, tmp: str, file_len
     .Ok(())
 }
 
+/// Clear `dest_root` in place for a `--reset` remote-run unpack.
+///
+/// The remote-run child process is already running with `cwd = dest_root`, so
+/// removing `dest_root` itself would unlink the child's working directory
+/// (breaking `getcwd()`, relative paths, and output). Instead, remove every
+/// entry inside an existing directory while preserving the directory inode. A
+/// symlink or file standing at `dest_root` is unlinked without following it so
+/// `make_dir_all` can replace it with a real directory.
+priv fn rr_clear_workspace_root(dest_root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dest_root)
+    let st = match st_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            return .Err(rr_io_msg("cannot inspect workspace root", dest_root, e))
+        },
+    }
+    if !(st.kind is .Dir) {
+        let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(dest_root)
+        match rm {
+            .Ok(_) => {},
+            .Err(e) => if !(e.kind is .NotFound) {
+                return .Err(rr_io_msg("cannot clear workspace root", dest_root, e))
+            },
+        }
+        return .Ok(())
+    }
+    let ls_res: Result<std.os.DirListing, std.sys.IoError> = try std.sys.Fs.list_lossless(dest_root)
+    let listing = match ls_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot list workspace root", dest_root, e)),
+    }
+    let ei: u64 = 0u64
+    while ei < listing.entries.len() {
+        let name: str = listing.entries[ei].name.clone()
+        let reported_kind: std.sys.FileKind = listing.entries[ei].kind
+        if name == "." || name == ".." {
+            ei = ei + 1u64
+            continue
+        }
+        let child: str = ba_commands.path.join(dest_root, name)
+        let kind: std.sys.FileKind = if reported_kind is .Other {
+            let cst_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(child.clone())
+            match cst_res {
+                .Ok(cst) => cst.kind,
+                .Err(e) => {
+                    if e.kind is .NotFound {
+                        ei = ei + 1u64
+                        continue
+                    }
+                    return .Err(rr_io_msg("cannot inspect workspace entry", child, e))
+                },
+            }
+        } else {
+            reported_kind
+        }
+        if kind is .Dir {
+            let rt: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(child.clone())
+            match rt {
+                .Ok(_) => {},
+                .Err(e) => if !(e.kind is .NotFound) {
+                    return .Err(rr_io_msg("cannot clear workspace entry", child, e))
+                },
+            }
+        } else {
+            let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(child.clone())
+            match rm {
+                .Ok(_) => {},
+                .Err(e) => if !(e.kind is .NotFound) {
+                    return .Err(rr_io_msg("cannot clear workspace entry", child, e))
+                },
+            }
+        }
+        ei = ei + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < listing.invalid.len() {
+        let raw_opt: Option<Vec<u8>> = listing.invalid.get_cloned(ii)
+        let raw = match raw_opt {
+            .Some(v) => v,
+            .None => {
+                ii = ii + 1u64
+                continue
+            },
+        }
+        let child_probe = std.path.OsPath.join(std.path.OsPath.from_str(dest_root), raw.view_of())
+        let safe: str = child_probe.display_safe()
+        let st_os: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_os(std.path.OsPath.join(std.path.OsPath.from_str(dest_root), raw.view_of()))
+        match st_os {
+            .Ok(cst) => {
+                let rm_os: Result<(), std.sys.IoError> = try std.sys.Fs.remove_os(std.path.OsPath.join(std.path.OsPath.from_str(dest_root), raw.view_of()))
+                match rm_os {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        if !(e.kind is .NotFound) {
+                            if cst.kind is .Dir {
+                                return .Err(rr_io_msg("cannot clear non-UTF8 workspace directory entry", safe, e))
+                            }
+                            return .Err(rr_io_msg("cannot clear workspace entry", safe, e))
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    return .Err(rr_io_msg("cannot inspect workspace entry", safe, e))
+                }
+            },
+        }
+        ii = ii + 1u64
+    }
+    .Ok(())
+}
+
 pub fn unpack_input_bundle(bundle_path: str, dest_root: str) -> Result<ba_farm.RemoteRunSpec, str> needs { std.sys.Fs } {
     let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(bundle_path, .Read)
     let fd = match opened {
@@ -478,18 +594,7 @@ pub fn unpack_input_bundle(bundle_path: str, dest_root: str) -> Result<ba_farm.R
     let spec_raw = rr_stream_read_vec(mut st, fd, spec_len)?
     let spec = decode_spec_le(spec_raw.view_of())?
     if spec.reset {
-        let exr: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(dest_root)
-        let ex = match exr {
-            .Ok(v) => v,
-            .Err(_) => false,
-        }
-        if ex {
-            let rt: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dest_root)
-            match rt {
-                .Ok(_) => {},
-                .Err(e) => return .Err(rr_io_msg("cannot clear workspace root", dest_root, e)),
-            }
-        }
+        rr_clear_workspace_root(dest_root)?
     }
     let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dest_root)
     match mk {

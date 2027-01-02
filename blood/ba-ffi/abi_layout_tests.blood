@@ -761,6 +761,38 @@ test "abi layout structs batch 2" {
     assert std.mem.offset_of<BaLiquidOptions>("nested_relax_rate") == 80u64
     assert std.mem.offset_of<BaLiquidOptions>("nested_ppc") == 84u64
     assert std.mem.offset_of<BaLiquidOptions>("reserved") == 88u64
+    assert std.mem.size_of<BaLiquidOptionsV2>() == 224u64
+    assert std.mem.align_of<BaLiquidOptionsV2>() == 4u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("base") == 0u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("flags_v2") == 92u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("gravity") == 96u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("flip_ratio") == 108u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("pressure_iters") == 112u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("max_substeps") == 116u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("narrow_band") == 120u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("preroll") == 124u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_flags") == 128u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_surface_scale") == 132u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_anisotropic_kr") == 136u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_particle_radius_voxels") == 140u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_iso_level") == 144u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_sdf_smoothing_iters") == 148u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_closing_iters") == 152u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_taubin_iters") == 156u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_simplify_error_voxels") == 160u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_max_vertices") == 164u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_max_triangles") == 168u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_enabled") == 172u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_tint") == 176u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_trapped_air_rate") == 188u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_nucleation_rate") == 192u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_crest_threshold") == 196u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_edge_affinity") == 200u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_edge_shear_threshold") == 204u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_vorticity_threshold") == 208u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_clumping") == 212u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_dissolve_rate_s") == 216u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_bubble_radius_mm") == 220u64
     assert std.mem.size_of<BaMeshInfo>() == 120u64
     assert std.mem.align_of<BaMeshInfo>() == 8u64
     assert std.mem.offset_of<BaMeshInfo>("struct_size") == 0u64
@@ -1226,6 +1258,25 @@ test "abi layout BaHostApi all 346 slots" {
     assert std.mem.size_of<BaLiquidOptions>() == 92u64
     assert BA_LIQUID_HAS_CLOSING_ITERS == 128u32
     assert BA_LIQUID_CULL_INTERIOR_CAVITIES == 256u32
+    assert BA_LIQUID_KNOWN_FLAGS == 511u32
+    assert BA_LIQUID_OPTIONS_V2_SIZE == 224u32
+    assert BA_LIQUID_V2_HAS_GRAVITY == 1u32
+    assert BA_LIQUID_V2_HAS_FLIP_RATIO == 2u32
+    assert BA_LIQUID_V2_HAS_PRESSURE_ITERS == 4u32
+    assert BA_LIQUID_V2_HAS_MAX_SUBSTEPS == 8u32
+    assert BA_LIQUID_V2_HAS_NARROW_BAND == 16u32
+    assert BA_LIQUID_V2_HAS_PREROLL == 32u32
+    assert BA_LIQUID_V2_HAS_MESHING == 64u32
+    assert BA_LIQUID_V2_HAS_FOAM == 128u32
+    assert BA_LIQUID_V2_KNOWN_FLAGS == 255u32
+    assert BA_LIQUID_MESH_ENABLED == 1u32
+    assert BA_LIQUID_MESH_ANISOTROPIC == 2u32
+    assert BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES == 4u32
+    assert BA_LIQUID_MESH_SMOOTH_NORMALS == 8u32
+    assert BA_LIQUID_MESH_FRAGMENT_DROPLETS == 16u32
+    assert BA_LIQUID_MESH_KNOWN_FLAGS == 31u32
+    assert BA_OBSTACLE_SPHERE == 768u32
+    assert BA_OBSTACLE_CAPSULE == 1024u32
     assert std.mem.offset_of<BaHostApi>("abi_version") == 0u64
     assert std.mem.offset_of<BaHostApi>("struct_size") == 4u64
     assert std.mem.offset_of<BaHostApi>("last_error") == 8u64
