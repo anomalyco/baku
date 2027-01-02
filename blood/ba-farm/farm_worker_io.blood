@@ -41,6 +41,33 @@ priv fn wk_cf_handle(fd: i32, cap: [u8; 32], rpc: view std.sync.Shared<std.sync.
         .None => { let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(sub_id); true } }); let _ = admin_server_write_err(fd, req.1, farm_err(.Closed, "cloud forward stopped")) },
     }
 }
+priv fn wk_admin_cloud_providers(fd: i32, rpc: view std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>,
+    snap: view std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<Vec<u8>, FarmError> needs { FarmOs, std.sys.Clock } {
+    if std.sync.Shared.with_mutex(snap, { sn => sn.state == "reconnecting" }) {
+        return .Err(dm_reject("disconnected from Home"))
+    }
+    let rid = std.sync.Shared.with_mutex(rpc, { mut r => r.submit(1u8, Vec.new<u8>().view_of()) })
+    while !dm_stop_get(stop) {
+        let got = std.sync.Shared.with_mutex(rpc, { mut r => r.poll_reply(rid) })
+        if got is .Some(b) {
+            let parts = decode_bsl(b.view_of())
+            if parts.len() >= 2u64 && parts[0u64] == "error" { return .Err(dm_reject(parts[1u64].clone())) }
+            return .Ok(b)
+        }
+        if FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) != 0i32 {
+            let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(rid); true } })
+            return .Err(dm_reject("client disconnected"))
+        }
+        if std.sync.Shared.with_mutex(snap, { sn => sn.state == "reconnecting" }) {
+            let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(rid); true } })
+            return .Err(dm_reject("disconnected from Home"))
+        }
+        sleep_ms(20u64)
+    }
+    let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(rid); true } })
+    .Err(dm_reject("cloud forward stopped"))
+}
 priv fn wk_cf_entry(move a: wk_CfArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } {
     let wk_CfArg { listen_fd: lfd, cap, sock_path, cap_path, rpc, stop } = move a
     while !wk_flag(stop) {

@@ -226,14 +226,18 @@ pub fn home_publish_status_now(broker: view std.sync.Shared<std.sync.Mutex<Broke
 pub fn home_broadcast_revoke(net: NetHandle, peer: [u8; 32], reason: str, events: [SchedEvent], revoked_jobs: [u64],
     broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) needs { std.sys.Clock } {
-    let now_ms = hm_now_ms(); let jobs = Vec.new<u64>(); for i in 0..revoked_jobs.len() { if !jobs.contains(revoked_jobs[i]) { jobs.push(revoked_jobs[i]) } }
-    let (more_evs, more_jobs) = std.sync.Shared.with_mutex(broker, { mut st => broker_peer_revoke(mut st, peer, now_ms) })
-    for i in 0..more_jobs.len() { if !jobs.contains(more_jobs[i]) { jobs.push(more_jobs[i]) } }
+    let now_ms = hm_now_ms(); let owner = hm_upload_owner(peer)
+    let jobs = std.sync.Shared.with_mutex(broker, { mut st =>
+        let js = Vec.new<u64>(); for i in 0..revoked_jobs.len() { if !js.contains(revoked_jobs[i]) { js.push(revoked_jobs[i]) } }
+        let (more_evs, more_jobs) = broker_peer_revoke(mut st, peer, now_ms)
+        for i in 0..more_jobs.len() { if !js.contains(more_jobs[i]) { js.push(more_jobs[i]) } }
+        let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
+        let _ = std.sync.Shared.with_mutex(auth, { mut a => a.revoke_peer(peer); true })
+        home_dispatch_sched_events(net, events); home_dispatch_sched_events(net, more_evs.view_of())
+        for i in 0..js.len() { let _ = broker_revoke_swarm_in_lock(st, net, auth, js[i]) }
+        js })
     let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: reason.clone() }); sleep_ms(20u64); net.disconnect_peer(peer)
-    home_dispatch_sched_events(net, events); home_dispatch_sched_events(net, more_evs.view_of()); let owner = hm_upload_owner(peer)
-    let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
-    let _ = std.sync.Shared.with_mutex(auth, { mut a => a.revoke_peer(peer); true })
-    for i in 0..jobs.len() { hm_revoke_swarm_job(net, broker, auth, jobs[i]) }; broker_reissue_swarm_grants(net, broker, auth, jobs.view_of()) }
+    broker_reissue_swarm_grants(net, broker, auth, jobs.view_of()) }
 priv fn hm_complete_fail(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     paths: FarmPaths, pid: u32, peer: [u8; 32], task_id: u64, lease_token: u64, outputs: Vec<WireBlob>,
@@ -471,22 +475,15 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                                 broker_cas_allow_if_authorized(broker, cas, job_id, peer, pl.manifest_digest, pl.extra.view_of())
                                                 if pl.swarm_grant.len() > 0u64 {
                                                     broker_send_claim_grant(net, broker, cas, auth, job_id, peer, pl.manifest_digest, pl.extra.view_of(), pl.swarm_grant.view_of()) }
-                                                let fhints = broker_filter_peer_hints(peer_hints, pl.peer_routes.view_of())
                                                 let kp = hm_kind_tag(kind); let blobs = Vec.new<WireBlob>()
                                                 for i in 0..inputs.len() { blobs.push(WireBlob { digest: inputs[i].digest, size: inputs[i].size }) }
-                                                let pl_bytes = task_payload_encode(pl); let pl_len = pl_bytes.len()
-                                                let _ = std.sync.Shared.with_mutex(broker, { mut st => { broker_add_desc_bytes(mut st, job_id, pl_len); true } })
-                                                let assigned = wire_encode_control(ControlMsg.TaskAssigned { req_id, job_id, task_id, kind_tag: kp.0, frame: kp.1,
-                                                    lease_token, attempt, is_hedge, inputs: blobs, peer_hints: fhints, payload: pl_bytes })
-                                                let src = broker_send_assigned_if_live(net, broker, job_id, peer, move assigned)
-                                                if src == 2u8 { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 }); dirty = true }
-                                                else if src == 1u8 {
-                                                    let (fo2, evs2) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id,
-                                                        lease_token, .PrepLost, "send_failed".clone(), "failed to send task assignment".clone(), now_ms) })
-                                                    let _ = fo2; hm_after_events(net, broker, cas, auth, evs2, now_ms)
+                                                let (src, evs2) = broker_send_assigned_if_live(net, broker, auth, req_id, job_id, task_id,
+                                                    kp.0, kp.1, lease_token, attempt, is_hedge, blobs, peer_hints, pl, peer, now_ms)
+                                                if src != 0u8 {
+                                                    if evs2.len() > 0u64 { hm_after_events(net, broker, cas, auth, evs2, now_ms) }
                                                     let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 })
-                                                    let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid); dirty = true
-                                                } else { dirty = true }
+                                                    if src == 1u8 { let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid) }
+                                                }; dirty = true
                                             }, .None => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 }) }, } },
                                     .Wait { reason } => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_wait_tag(reason) }) },
                                     .Drain => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_WAIT_DRAIN }) },

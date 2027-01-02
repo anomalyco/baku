@@ -183,15 +183,16 @@ priv fn bk_fail_run(mut st: BrokerState, ri: u64, c: str, m: str, now_ms: u64) -
   let r = st.runs[ri].clone(); if r.job_id == 0u64 || r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { return }
   let _ = st.sched.cancel_job(r.job_id, now_ms); st.runs[ri].stage = "failed".clone(); st.runs[ri].error_code = c.clone()
   st.runs[ri].error_msg = m.clone(); st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].pending_events.push_back(BrokerRunEvent.Failed { code: c.clone(), message: m.clone() }) }
-priv fn bk_fail_lost_runs(mut st: BrokerState, now_ms: u64) -> () {
+priv fn bk_fail_lost_runs(mut st: BrokerState, now_ms: u64) -> Vec<u64> {
+  let failed = Vec.new<u64>()
   for i in 0..st.runs.len() { let r = st.runs[i].clone()
     if r.job_id == 0u64 || r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" || !r.skip_home { continue }
     let all_dead = true
     for k in 0..r.allowed_peers.len() { if !bk_peer_dead(st, r.allowed_peers[k], now_ms) { all_dead = false } }
     match r.pinned_peer {
-      .Some(pp) => if bk_peer_dead(st, pp, now_ms) || !r.allowed_peers.contains(pp) { bk_fail_run(mut st, i, "worker_unavailable".clone(), "requested worker is offline or revoked".clone(), now_ms) },
+      .Some(pp) => if bk_peer_dead(st, pp, now_ms) || !r.allowed_peers.contains(pp) { bk_fail_run(mut st, i, "worker_unavailable".clone(), "requested worker is offline or revoked".clone(), now_ms); failed.push(r.job_id) },
       .None => if all_dead { let code = if r.cloud_only { "worker_unavailable".clone() } else { "worker_offline".clone() }
-        bk_fail_run(mut st, i, code, "all eligible workers are unavailable (offline or revoked)".clone(), now_ms) }, } } }
+        bk_fail_run(mut st, i, code, "all eligible workers are unavailable (offline or revoked)".clone(), now_ms); failed.push(r.job_id) }, } }; failed }
 pub fn broker_peer_revoke(mut st: BrokerState, peer_id: [u8; 32], now_ms: u64) -> (Vec<SchedEvent>, Vec<u64>) {
     let events = st.sched.revoke_worker(peer_id, now_ms)
     let jobs = Vec.new<u64>()
@@ -217,7 +218,7 @@ pub fn broker_peer_revoke(mut st: BrokerState, peer_id: [u8; 32], now_ms: u64) -
             if !found { ok = false; break } }; if ok { kept_permits.push(p) } }
     st.permits = kept_permits; let kept_waiters = Vec.new<BrokerWaiter>()
     for i in 0..st.waiters.len() { if st.waiters[i].target_peer != peer_id { kept_waiters.push(st.waiters[i].clone()) } }
-    st.waiters = kept_waiters; bk_fail_lost_runs(mut st, now_ms); st.changed_seq = st.changed_seq + 1u64; (events, jobs)
+    st.waiters = kept_waiters; for fj in bk_fail_lost_runs(mut st, now_ms) { if !jobs.contains(fj) { jobs.push(fj) } }; st.changed_seq = st.changed_seq + 1u64; (events, jobs)
 }
 pub fn broker_peer_set_conn_info(mut st: BrokerState, peer_id: [u8; 32], ci: ConnInfo) -> bool {
     let .Some(pi) = bk_peer_index(st, peer_id) else { return false }; st.peers[pi].conn_info = ci.clone(); true }
@@ -639,7 +640,7 @@ pub fn broker_tick(mut st: BrokerState, now_ms: u64, now_s: u64) -> BrokerTickOu
         }
     }
     let revoked = broker_expire_cloud_grants(mut st, now_s); for i in 0..revoked.len() { out.revoked_peers.push(revoked[i]) }
-    bk_fail_lost_runs(mut st, now_ms)
+    for fj in bk_fail_lost_runs(mut st, now_ms) { out.jobs_failed.push((fj, 0u64)) }
     for i in 0..st.runs.len() {
         let r = st.runs[i].clone()
         if r.job_id == 0u64 { continue }; if r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { broker_prune_finished_run(mut st, i); continue }
@@ -655,7 +656,7 @@ pub fn broker_tick(mut st: BrokerState, now_ms: u64, now_s: u64) -> BrokerTickOu
             st.runs[i].pending_events.push_back(BrokerRunEvent.Failed { code, message: msg }); out.jobs_failed.push((r.job_id, 0u64))
         } else if ji.state == .Cancelled {
             st.runs[i].stage = "cancelled".clone(); st.runs[i].error_code = "cancelled".clone(); st.runs[i].finished_ms = .Some(now_ms)
-            st.runs[i].pending_events.push_back(BrokerRunEvent.Cancelled)
+            st.runs[i].pending_events.push_back(BrokerRunEvent.Cancelled); out.swarm_revoke.push(r.job_id)
         }
     }
     st.changed_seq = st.changed_seq + 1u64; out

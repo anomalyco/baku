@@ -108,7 +108,7 @@ priv fn bka_inspect_invite(st: BrokerState, id: Id16, now_s: u64, now_ms: u64) -
     let g = st.grants[gi].clone()
     if g.revoked || g.health_status == "terminated" { return "gone".clone() }
     if g.draining {
-        match g.bound_peer { .Some(ph) => if bka_peer_active(st, ph) { return "busy".clone() } else { return "idle".clone() }, .None => return "idle".clone() }
+        match g.bound_peer { .Some(ph) => if bka_peer_active(st, ph) { return "busy".clone() } else { return "gone".clone() }, .None => return "gone".clone() }
     }
     if !bka_grant_live(g, now_s) { return "gone".clone() }
     let .Some(ph) = g.bound_peer else { return "pending".clone() }
@@ -643,9 +643,11 @@ pub fn broker_unhost_session_peer(mut st: BrokerState, session: str, peer: [u8; 
             if !jobs.contains(r.job_id) { jobs.push(r.job_id) }
             let ms = bka_run_manifests(r)
             for mi in 0..ms.len() { if !cands.contains(ms[mi]) { cands.push(ms[mi]) } }
+        } else if r.swarm_producer is .Some(pr) && pr == peer {
+            st.runs[i].swarm_producer = .None; if !jobs.contains(r.job_id) { jobs.push(r.job_id) }
         }
     }
-    if jobs.len() > 0u64 { bk_fail_lost_runs(mut st, now_ms); st.changed_seq = st.changed_seq + 1u64 }
+    if jobs.len() > 0u64 { for fj in bk_fail_lost_runs(mut st, now_ms) { if !jobs.contains(fj) { jobs.push(fj) } }; st.changed_seq = st.changed_seq + 1u64 }
     let drops = Vec.new<[u8; 32]>(); let z = Id16 { raw: [0u8; 16] }
     for mi in 0..cands.len() { if !bka_peer_still_needs_manifest(st, peer, cands[mi], z) { drops.push(cands[mi]) } }
     (jobs, drops, evs)

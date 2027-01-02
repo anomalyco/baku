@@ -387,7 +387,7 @@ priv fn dm_home_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> nee
     if actual != 0u16 && actual != port { dm_home_port_write(paths.home_port_path(), actual)? }
     let nh = FarmNet.handle(net)
     let now_ms = now_mono_ms()
-    let broker0 = BrokerState.new(home_id, seed, epoch, policy.clone(), paths.clone(), bsg1.clone(), devices, gpu_arch.clone(), now_ms)
+    let broker0 = BrokerState.new(home_id, seed, epoch, policy.clone(), paths.clone(), bsg1.clone(), devices, gpu_arch.clone(), now_ms); broker0.last_unix_s = now_unix_s()
     let broker = std.sync.Shared.new_mutex(broker0)
     let trust_sh = std.sync.Shared.new_mutex(trust)
     let cas_sh = std.sync.Shared.new_mutex(cas0)

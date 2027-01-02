@@ -120,8 +120,9 @@ pub fn broker_cas_allow_if_authorized(broker: view std.sync.Shared<std.sync.Mute
         hm_cas_allow(cas, peer, manifest, extra); true })
 }
 
-pub fn broker_resolve_start_peers(st: BrokerState, trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>,
+pub fn broker_resolve_start_peers(mut st: BrokerState, trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>,
     session: str, permit_id: Option<Id16>, gen: Option<Id16>, now_s: u64) -> Vec<[u8; 32]> {
+    if now_s > st.last_unix_s { st.last_unix_s = now_s }
     let peers = Vec.new<[u8; 32]>()
     if permit_id is .Some(pid) {
         if broker_validate_permit(st.clone(), session.clone(), pid, now_s) is .Some(p) {
@@ -335,14 +336,26 @@ pub fn broker_send_claim_grant(net: NetHandle, broker: view std.sync.Shared<std.
     job_id: u64, peer: [u8; 32], pl_manifest: [u8; 32], pl_extra: [u8], raw_grant: [u8]) needs { std.sys.Fs } {
     let _ = std.sync.Shared.with_mutex(broker, { st =>
         let .Some(ri) = bk_run_by_job(st, job_id) else { return false }
-        if broker_run_is_terminal(st.runs[ri].stage) || st.revoked_peers.contains(peer) { return false }
+        if broker_run_is_terminal(st.runs[ri].stage) || st.revoked_peers.contains(peer)
+            || !st.runs[ri].allowed_peers.contains(peer) { return false }
+        let .Ok(pre) = swarm_grant_verify(raw_grant, st.home_id) else { return false }
+        if pre.issued != st.runs[ri].swarm_last_issued { return false }
+        for i in 0..pre.roster.len() {
+            let rp = pre.roster[i].peer_id
+            if st.revoked_peers.contains(rp) || !st.runs[ri].allowed_peers.contains(rp) { return false }
+        }
+        if pre.seed_chunks.len() > 0u64 {
+            let .Some(sp) = st.runs[ri].swarm_producer else { return false }
+            if st.revoked_peers.contains(sp) { return false }
+        }
         let applied = std.sync.Shared.with_mutex(auth, { mut a => a.apply_grant(raw_grant) })
         let .Ok(body) = applied else { return false }
         let frame = wire_encode_control(ControlMsg.SwarmGrant { job_id, issued: body.issued,
             manifest: body.manifest, body: raw_grant.to_vec() })
+        let peer_in_roster = false
         for i in 0..body.roster.len() {
             let rp = body.roster[i].peer_id
-            if st.revoked_peers.contains(rp) || !st.runs[ri].allowed_peers.contains(rp) { continue }
+            if ct_eq_32(rp, peer) { peer_in_roster = true }
             hm_cas_allow(cas, rp, pl_manifest, pl_extra)
             if !ct_eq_32(rp, peer) { let _ = net.send_control(rp, frame.clone()) }
         }
@@ -352,18 +365,66 @@ pub fn broker_send_claim_grant(net: NetHandle, broker: view std.sync.Shared<std.
                 let _ = net.send_control(sp, frame.clone())
             }
         }
-        if st.runs[ri].allowed_peers.contains(peer) { let _ = net.send_control(peer, frame) }
+        if peer_in_roster { let _ = net.send_control(peer, frame) }
         true
     })
 }
 
 pub fn broker_send_assigned_if_live(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-    job_id: u64, peer: [u8; 32], move frame: Vec<u8>) -> u8 {
-    // Returns 0 = sent, 1 = send failed (still live), 2 = run already terminal/revoked (not sent).
-    std.sync.Shared.with_mutex(broker, { st =>
-        let .Some(ri) = bk_run_by_job(st, job_id) else { return 2u8 }
-        if broker_run_is_terminal(st.runs[ri].stage) || st.revoked_peers.contains(peer) { return 2u8 }
-        if net.send_control(peer, move frame) { 0u8 } else { 1u8 }
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, req_id: u64, job_id: u64, task_id: u64,
+    kind_tag: u8, frame_no: i32, lease_token: u64, attempt: u64, is_hedge: bool,
+    blobs: Vec<WireBlob>, peer_hints: Vec<[u8; 32]>, pl_in: TaskPayload, peer: [u8; 32], now_ms: u64) -> (u8, Vec<SchedEvent>) {
+    // Returns (0 = sent, 1 = send failed, 2 = run terminal/unauthorized/lease reclaimed, events).
+    std.sync.Shared.with_mutex(broker, { mut st =>
+        let .Some(ri) = bk_run_by_job(st, job_id) else { return (2u8, Vec.new<SchedEvent>()) }
+        let lease_ok = false
+        let ls = st.sched.worker_active_leases(peer)
+        for i in 0..ls.len() { if ls[i].1 == task_id && ls[i].2 == lease_token { lease_ok = true; break } }
+        if broker_run_is_terminal(st.runs[ri].stage) || st.revoked_peers.contains(peer)
+            || !st.runs[ri].allowed_peers.contains(peer) || !lease_ok {
+            let evs = if lease_ok {
+                broker_fail_task(mut st, peer, task_id, lease_token, .PrepLost,
+                    "unhosted".clone(), "worker no longer authorized for run".clone(), now_ms).1
+            } else { Vec.new<SchedEvent>() }
+            return (2u8, evs)
+        }
+        let pl = pl_in.clone()
+        pl.is_gateway = match st.runs[ri].swarm_producer { .Some(pr) => pr == peer, .None => true }
+        pl.peer_routes = broker_ordered_routes(st, st.runs[ri].clone(), peer_hints.clone())
+        let fhints = broker_filter_peer_hints(peer_hints, pl.peer_routes.view_of())
+        let cur_grant = match std.sync.Shared.with_mutex(auth, { a => a.grant_bytes(job_id) }) {
+            .Some(pair) => match swarm_grant_verify(pair.1.view_of(), st.home_id) {
+                .Ok(gb) => {
+                    let ok = false
+                    for e in gb.roster.view_of() { if ct_eq_32(e.peer_id, peer) { ok = true; break } }
+                    if ok { pair.1 } else { Vec.new<u8>() }
+                },
+                .Err(_) => Vec.new<u8>(),
+            },
+            .None => Vec.new<u8>(),
+        }
+        pl.swarm_grant = cur_grant
+        let pl_bytes = task_payload_encode(pl); let pl_len = pl_bytes.len()
+        let frame = wire_encode_control(ControlMsg.TaskAssigned { req_id, job_id, task_id, kind_tag, frame: frame_no,
+            lease_token, attempt, is_hedge, inputs: blobs.clone(), peer_hints: fhints, payload: pl_bytes })
+        if net.send_control(peer, move frame) {
+            broker_add_desc_bytes(mut st, job_id, pl_len)
+            (0u8, Vec.new<SchedEvent>())
+        } else {
+            let evs = broker_fail_task(mut st, peer, task_id, lease_token, .PrepLost,
+                "send_failed".clone(), "failed to send task assignment".clone(), now_ms).1
+            (1u8, evs)
+        }
+    })
+}
+
+pub fn broker_revoke_run_swarm(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, run_id: Id16) {
+    let _ = std.sync.Shared.with_mutex(broker, { st =>
+        let jid = 0u64
+        for i in 0..st.runs.len() { if id16_eq(st.runs[i].run_id, run_id) { jid = st.runs[i].job_id; break } }
+        if jid != 0u64 { let _ = broker_revoke_swarm_in_lock(st, net, auth, jid) }
+        true
     })
 }
 
@@ -414,16 +475,61 @@ pub fn broker_send_active_grants_locked(net: NetHandle, broker: view std.sync.Sh
 
 pub fn broker_issue_permit_live(mut st: BrokerState, permit_id: Id16, session_id: str,
     invite_ids: Vec<Id16>, expires_s: u64, cloud_only: bool, now_s: u64, now_ms: u64) -> bool {
+    if now_s > st.last_unix_s { st.last_unix_s = now_s }
+    let usable = Vec.new<Id16>()
     for i in 0..invite_ids.len() {
         let iid = invite_ids[i]
-        let .Some(gi) = bka_find_grant(st, iid) else { return false }
+        for j in 0..i { if id16_eq(invite_ids[j], iid) { return false } }
+        let .Some(gi) = bka_find_grant(st, iid) else { continue }
         let g = st.grants[gi]
-        if !bka_grant_live(g, now_s) { return false }
+        if g.session_id != session_id { return false }
+        if !bka_grant_live(g, now_s) { continue }
         let stt = bka_inspect_invite(st, iid, now_s, now_ms)
-        if stt != "idle" && stt != "busy" { return false }
-        let .Some(ph) = g.bound_peer else { return false }
-        let .Some(pi) = bka_find_peer(st, ph) else { return false }
-        if !st.peers[pi].connected && !broker_peer_reconnecting(st.peers[pi].clone(), now_ms) { return false }
+        if stt != "idle" && stt != "busy" { continue }
+        let .Some(ph) = g.bound_peer else { continue }
+        let .Some(pi) = bka_find_peer(st, ph) else { continue }
+        if !st.peers[pi].connected && !broker_peer_reconnecting(st.peers[pi].clone(), now_ms) { continue }
+        usable.push(iid)
     }
-    broker_issue_permit(mut st, permit_id, session_id, invite_ids, expires_s, cloud_only)
+    if usable.len() == 0u64 { return false }
+    broker_issue_permit(mut st, permit_id, session_id, usable, expires_s, cloud_only)
+}
+
+pub fn sw_recv_blob_checked(net: NetHandle, sid: u64, mut rx_buf: std.bytes.Bytes,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, idle_ms: Option<u64>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, check_rev: bool,
+    job_id: u64, issued: u64, remote_only: bool) -> Result<Option<BlobMsg>, FarmError> needs { std.sys.Clock } {
+    if !check_rev { return swarm_recv_blob(net, sid, mut rx_buf, cancel, idle_ms) }
+    let idle_ns = match idle_ms { .Some(ms) => if ms > std.u64.MAX / 1000000u64 { std.u64.MAX } else { ms * 1000000u64 }, .None => 0u64 }
+    let has_idle = idle_ms is .Some(_); let deadline = if has_idle { sw_sat_add(std.sys.Clock.now(), idle_ns) } else { 0u64 }
+    loop {
+        if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
+        if sw_revoked(auth, job_id, issued) {
+            net.stream_reset(sid)
+            return .Err(if remote_only { sw_cancelled() } else { sw_err(.Closed, "swarm grant revoked") })
+        }
+        if has_idle && std.sys.Clock.now() >= deadline {
+            net.stream_reset(sid); return .Err(sw_err(.Timeout, "swarm peer stopped sending data"))
+        }
+        match wire_try_decode_frame(rx_buf.view_of()) {
+            .Ok(.Some(frame)) => {
+                let consumed = frame.consumed; let kind = frame.header.stream_kind
+                if kind != .BlobPull && kind != .BlobPush {
+                    net.stream_reset(sid); return .Err(sw_err(.Protocol, "swarm frame has wrong stream kind"))
+                }
+                match wire_decode_blob(frame) {
+                    .Ok(msg) => { rx_buf.consume(consumed); return .Ok(.Some(msg)) },
+                    .Err(_) => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "invalid swarm blob frame")) },
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "invalid swarm frame header")) },
+        }
+        match net.stream_recv(sid, 100u64) {
+            .Data(bytes) => { rx_buf.push_bytes(bytes.view_of()); if has_idle { deadline = sw_sat_add(std.sys.Clock.now(), idle_ns) } },
+            .Eof => { if rx_buf.is_empty() { return .Ok(.None) }; return .Err(sw_err(.Corrupt, "truncated swarm frame at eof")) },
+            .Reset => { return .Err(sw_err(.Closed, "swarm stream reset")) },
+            .Timeout => (),
+        }
+    }
 }

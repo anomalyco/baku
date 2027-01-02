@@ -313,11 +313,12 @@ priv fn sw_hint_routes(peers: Vec<PeerRouteHint>, peer_id: [u8; 32]) -> Vec<Rout
     for h in peers { if ct_eq_32(h.peer_id, peer_id) { return h.routes.clone() } }; Vec.new<Route>() }
 priv fn sw_idle_opt(ms: u64) -> Option<u64> { if ms > 0u64 { .Some(ms) } else { .None } }
 priv fn sw_recv_chunk_reply(net: NetHandle, sid: u64, digest: [u8; 32], expected_len: u64,
-    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, idle: Option<u64>) -> Result<sw_ChunkReply, FarmError> needs { std.sys.Clock } {
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, idle: Option<u64>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, check_rev: bool, req: SwarmFetchReq) -> Result<sw_ChunkReply, FarmError> needs { std.sys.Clock } {
     let rxbuf = std.bytes.Bytes.new(); let acc = std.bytes.Bytes.new()
     let raw_len = 0u64; let compressed = false; let have = false
     loop {
-        let msg_opt = swarm_recv_blob(net, sid, mut rxbuf, cancel, idle)?
+        let msg_opt = sw_recv_blob_checked(net, sid, mut rxbuf, cancel, idle, auth, check_rev, req.job_id, req.grant_issued, req.is_remote_only)?
         let .Some(msg) = msg_opt else { return .Err(sw_err(.Closed, "swarm stream closed before chunk data")) }
         match msg {
             BlobMsg.ChunkData { digest: d, offset, raw_len: rl, compressed: comp, is_last, data } => {
@@ -339,17 +340,17 @@ priv fn sw_recv_chunk_reply(net: NetHandle, sid: u64, digest: [u8; 32], expected
             _ => { return .Err(sw_err(.Protocol, "unexpected swarm chunk reply")) }, } } }
 priv fn sw_request_chunk(net: NetHandle, sid: u64, digest: [u8; 32], expected_len: u64,
     req: SwarmFetchReq, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
-    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) -> Result<sw_ChunkReply, FarmError> needs { std.sys.Clock } {
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, check_rev: bool) -> Result<sw_ChunkReply, FarmError> needs { std.sys.Clock } {
     let wait_ms = req.peer_idle_ms; let has_deadline = wait_ms > 0u64
     let deadline = if has_deadline { sw_deadline_ms(wait_ms) } else { 0u64 }; let idle = sw_idle_opt(wait_ms)
     let miss_rounds = 0u64
     loop {
         if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
-        if req.grant_issued > 0u64 && req.peer_idle_ms > 0u64 && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); return .Err(if req.is_remote_only { sw_cancelled() } else { sw_err(.Closed, "swarm grant revoked") }) }
+        if check_rev && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); return .Err(if req.is_remote_only { sw_cancelled() } else { sw_err(.Closed, "swarm grant revoked") }) }
         let gmsg = BlobMsg.GetChunk { digest: digest, offset: 0u64, len: expected_len }
         match swarm_send_blob(net, sid, .BlobPull, gmsg, false, cancel) {
             .Ok(_) => (), .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, }
-        match sw_recv_chunk_reply(net, sid, digest, expected_len, cancel, idle) {
+        match sw_recv_chunk_reply(net, sid, digest, expected_len, cancel, idle, auth, check_rev, req) {
             .Ok(.Data(raw)) => return .Ok(sw_ChunkReply.Data(raw)),
             .Ok(.Missing) => {
                 if has_deadline && sw_now_ms() < deadline { sleep_ms(50u64); continue }
@@ -383,7 +384,7 @@ priv fn sw_pull_chunks_from_source(net: NetHandle, cas: view std.sync.Shared<std
         if has { let _ = sw_remove_digest(mut remaining, d); continue }
         let expected_len = match sw_chunk_len(m, d) {
             .Some(v) => v, .None => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "chunk missing from swarm manifest")) } }
-        let reply = match sw_request_chunk(net, sid, d, expected_len, req, cancel, auth) {
+        let reply = match sw_request_chunk(net, sid, d, expected_len, req, cancel, auth, !home_source) {
             .Ok(r) => r,
             .Err(e) => {
                 if e.kind == .Cancelled { return .Err(e) }
@@ -421,7 +422,7 @@ priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route
     loop {
         if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
         if use_auth && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); if req.is_remote_only { return .Err(sw_cancelled()) }; return .Ok(.None) }
-        let msg_opt = match swarm_recv_blob(net, sid, mut rxbuf, cancel, idle) {
+        let msg_opt = match sw_recv_blob_checked(net, sid, mut rxbuf, cancel, idle, auth, use_auth, req.job_id, req.grant_issued, req.is_remote_only) {
             .Ok(v) => v, .Err(e) => { if e.kind == .Cancelled || (is_home_src && (e.kind == .Closed || e.kind == .Timeout)) { return .Err(e) }; if e.kind == .Corrupt || e.kind == .Protocol { net.stream_reset(sid) }; return .Ok(.None) } }
         let .Some(msg) = msg_opt else { if is_home_src { return .Err(sw_err(.Closed, "home manifest stream closed")) }; return .Ok(.None) }
         match msg {

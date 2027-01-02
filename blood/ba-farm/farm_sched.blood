@@ -248,7 +248,7 @@ priv fn sc_pick_pass2(s: Scheduler, wi: u64, now_ms: u64) -> Option<u64> {
                     if l.last_progress.phase == .Staging { any_stg = true }
                     if l.started_ms < oldest { oldest = l.started_ms }
                     let h_on = if sc_find_worker(s, l.peer) is .Some(hwi) { s.workers[hwi].online && !s.workers[hwi].reconnecting } else { false }
-                    let hb_fresh = l.last_hb_ms > l.started_ms && (if s.cfg.lease_window_ms is .Some(lw) { now_ms >= l.last_hb_ms && now_ms - l.last_hb_ms <= lw / 3u64 } else { true })
+                    let hb_fresh = l.last_hb_ms > l.started_ms && (if s.cfg.lease_window_ms is .Some(lw) { now_ms >= l.last_hb_ms && now_ms - l.last_hb_ms <= lw / 5u64 && l.last_hb_ms - l.started_ms >= s.cfg.hedge_min_age_ms / 2u64 } else { true })
                     if !h_on || !hb_fresh { alive_ok = false }
                     let hw = if sc_find_worker(s, l.peer) is .Some(hwi) { sc_warm_bytes_for(s.tasks[ti].inputs, s.workers[hwi].warm_blobs) } else { 0u64 }
                     if hw < min_warm { min_warm = hw }

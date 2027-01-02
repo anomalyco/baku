@@ -2022,5 +2022,32 @@ test "ack_run_rpc_cancel_grant_and_permit_guards" {
         assert broker_inspect_invite(st.clone(), inv, 250u64, 250_000u64) == "gone"
         assert !broker_issue_permit_live(mut st, nt_id16(92u8), "s1".clone(), pinv.clone(), 0u64, true, 250u64, 250_000u64)
         assert !broker_issue_permit(mut st, nt_id16(93u8), "s1".clone(), pinv, 0u64, true)
+
+        // 4. Draining invite alongside a valid idle invite is dropped (not poisoning the permit);
+        //    cross-session invite is still rejected; idle draining invite inspects as "gone".
+        assert broker_peer_rx_touch(mut st, p_seed, 251_000u64)
+        assert broker_peer_rx_touch(mut st, p_evil, 251_000u64)
+        let inv_d = nt_id16(94u8); let inv_ok = nt_id16(95u8); let inv_other = nt_id16(96u8)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv_d, nt_hash32(nt_seed(94u8)), nt_hash32(nt_seed(95u8)), 250u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv_d, p_seed, 250u64)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv_ok, nt_hash32(nt_seed(96u8)), nt_hash32(nt_seed(97u8)), 251u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv_ok, p_evil, 251u64)
+        assert broker_add_cloud_invite(mut st, "s2".clone(), inv_other, nt_hash32(nt_seed(98u8)), nt_hash32(nt_seed(99u8)), 251u64, 500u64, 500u64)
+        let .Some(dgi) = bka_find_grant(st, inv_d) else { assert false; return }
+        st.grants[dgi].draining = true
+        assert broker_inspect_invite(st.clone(), inv_d, 251u64, 251_000u64) == "gone"
+        let mix = Vec.new<Id16>(); mix.push(inv_d); mix.push(inv_ok)
+        let pmix = nt_id16(97u8)
+        assert broker_issue_permit_live(mut st, pmix, "s1".clone(), mix, 0u64, true, 251u64, 251_000u64)
+        assert st.last_unix_s == 251u64
+        let .Some(vp) = broker_validate_permit(st.clone(), "s1".clone(), pmix, 251u64) else { assert false; return }
+        assert vp.invite_ids.len() == 1u64 && id16_eq(vp.invite_ids[0], inv_ok)
+        let bad_mix = Vec.new<Id16>(); bad_mix.push(inv_ok); bad_mix.push(inv_other)
+        assert !broker_issue_permit_live(mut st, nt_id16(98u8), "s1".clone(), bad_mix, 0u64, true, 251u64, 251_000u64)
+        // 5. fail_inflight also drains pending requests so callers never hang across disconnect.
+        let id4 = rpc.submit(1u8, [6u8])
+        rpc.fail_inflight("disconnected from Home")
+        assert rpc.poll_reply(id4) is .Some(_)
+        assert rpc.take_pending().len() == 0u64
     }
 }

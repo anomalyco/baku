@@ -23,9 +23,11 @@ pub fn WorkerCloudRpc.fail_one(mut r: WorkerCloudRpc, req_id: u64, msg: str) {
     let had = false; for e in r.inflight.view_of() { if e.0 == req_id { had = true } }
     if had { r.inflight.retain { e => e.0 != req_id }; let v = Vec.new<str>(); v.push("error".clone()); v.push(msg.clone()); r.replies.push((req_id, encode_bsl(v))) } }
 pub fn WorkerCloudRpc.fail_inflight(mut r: WorkerCloudRpc, msg: str) {
+    if r.inflight.len() == 0u64 && r.pending.len() == 0u64 { return }
     let old = std.mem.replace<Vec<(u64, u8, Vec<u8>)>>(mut r.inflight, Vec.new<(u64, u8, Vec<u8>)>())
+    let pend = std.mem.replace<Vec<(u64, u8, Vec<u8>)>>(mut r.pending, Vec.new<(u64, u8, Vec<u8>)>())
     let v = Vec.new<str>(); v.push("error".clone()); v.push(msg.clone()); let enc = encode_bsl(v)
-    for e in old { r.replies.push((e.0, enc.clone())) } }
+    for e in old { r.replies.push((e.0, enc.clone())) }; for e in pend { r.replies.push((e.0, enc.clone())) } }
 pub fn WorkerCloudRpc.complete(mut r: WorkerCloudRpc, req_id: u64, body: [u8]) {
     let had = false; for e in r.inflight.view_of() { if e.0 == req_id { had = true } }
     if had { r.inflight.retain { e => e.0 != req_id }; r.replies.push((req_id, body.to_vec())) } }
@@ -592,7 +594,8 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             for i in 0..pend.len() { let p = pend[i].clone()
                 if !net.send_control(home_id, wire_encode_control(ControlMsg.CloudRpc { req_id: p.0, op: p.1, is_reply: false, body: p.2.clone() })) {
                     let _ = std.sync.Shared.with_mutex(cloud_rpc, { mut r => { r.fail_one(p.0, "disconnected from Home"); true } }) } }
-        }
+        } else if ever_accepted {
+            let _ = std.sync.Shared.with_mutex(cloud_rpc, { mut r => { r.fail_inflight("disconnected from Home"); true } }) }
         if now >= next_lp_ms {
             next_lp_ms = now + 250u64; let y = gpu_local_priority_active(cfg.paths.clone()); let ob = std.sync.Shared.with_mutex(slot, { s => s.outbox_frames })
             if y != yielded || ob != last_ob { yielded = y; last_ob = ob; next_pub_ms = 0u64; if authed { wk_send_status(cfg, cas, net, slot, home_id, yielded) } } }
