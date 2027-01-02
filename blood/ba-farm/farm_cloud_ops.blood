@@ -221,26 +221,28 @@ pub fn pool_reap(env: FarmEnv, provider: str) -> i32
         let lock_opt = match cdv_lock_open(cdir.clone(), "${provider}.lock", true, false) { .Ok(v) => v, .Err(_) => return 0i32 }
         let .Some(lfd) = lock_opt else { sleep_ms(100u64); continue }; let now_ms = now_unix_ms(); r.now_ms = now_ms; r.now_s = now_ms / 1000u64
         let st = match ledger_load(sd.clone(), provider.clone(), r.cfg.clone(), key) { .Ok(v) => v, .Err(_) => { cdv_lock_release(lfd); return 1i32 } }
-        if st.is_zero_pods() { cdv_lock_release(lfd); return 0i32 }; st.on_crash_recovery(now_ms); let sigs = Vec.new<WorkerSignal>(); let zp: [u8; 32] = [0u8; 32]
-        let kw_expired = Vec.new<str>()
+        if st.is_zero_pods() { cdv_lock_release(lfd); return 0i32 }; let before = cdo_control_json(r.clone(), st.clone()); st.on_crash_recovery(now_ms); let sigs = Vec.new<WorkerSignal>(); let zp: [u8; 32] = [0u8; 32]
+        let kw_expired = Vec.new<str>(); let kw_reset = false
         for p in st.pods() {
             if p.state == .Terminated { continue }
             let stt = if p.invite.len() == 32u64 { match cdv_admin_inspect(r.clone(), p.invite.clone()) { .Ok(v) => v, .Err(_) => "reconnecting".clone() } } else { "gone".clone() }
             let life_ms = st.max_lifetime_ms(); let expired_life = life_ms > 0u64 && now_ms >= p.started_at_ms && now_ms - p.started_at_ms >= life_ms
             let use_free = cdv_use_free(cdir.clone(), p.tag.clone())
             let alive = stt != "gone" && !expired_life; let busy = !expired_life && (stt == "busy" || (alive && !use_free))
+            let last_s = p.last_busy_ms / 1000u64
+            let base_s = if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }
+            if busy && p.keep_warm_until_s > 0u64 && p.keep_warm_until_s != sat_add_u64(base_s, p.keep_warm_s) { kw_reset = true }
             if p.provider_pod_id.len() > 0u64 && p.keep_warm_s > 0u64 {
-                let last_s = p.last_busy_ms / 1000u64
-                let base_s = if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }
                 let until = if p.keep_warm_until_s > 0u64 { p.keep_warm_until_s } else { sat_add_u64(base_s, p.keep_warm_s) }
                 if r.now_s >= until && !busy && use_free { kw_expired.push(p.tag.clone()) }
             }
             sigs.push(WorkerSignal { tag: p.tag.clone(), peer_id: zp, busy: busy, alive: alive })
-        }; st.on_worker_signals(sigs, now_ms); let acts = st.reconcile(0u64, .Active, now_ms); let _ = cdv_pump(mut r, mut st, mut acts)
+        }; st.on_worker_signals(sigs, now_ms); let acts = st.reconcile(0u64, .Active, now_ms); let had_work = acts.len() > 0u64 || kw_expired.len() > 0u64; let _ = cdv_pump(mut r, mut st, mut acts)
         for tag in kw_expired.clone() {
             if cdv_find_pod(st.clone(), tag.clone()) is .Some(p) { if p.state != .Terminated { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } }
         }
-        let _ = cdv_save(r.clone(), st.clone()); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
+        if had_work || kw_reset || st.summary().draining_pods > 0u64 || cdo_control_json(r.clone(), st.clone()) != before { let _ = cdv_save(r.clone(), st.clone()) }
+        let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
         let empty = st.is_zero_pods(); cdv_lock_release(lfd); if empty { return 0i32 }; sleep_ms(500u64)
     }; 0i32
 }

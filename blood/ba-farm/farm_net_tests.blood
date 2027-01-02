@@ -2138,3 +2138,87 @@ test "ack_run_rpc_cancel_grant_and_permit_guards" {
         assert ham2d.cas_max_bytes is .None
     }
 }
+priv struct nt_LedgerArg {
+    state_dir: str,
+    key: [u8; 32],
+    pid: str,
+    done: std.sync.Shared<std.sync.Atomic<bool>>,
+    failed: std.sync.Shared<std.sync.Atomic<bool>>,
+    iters: u64,
+}
+priv fn nt_ledger_writer(move a: nt_LedgerArg) needs { FarmOs, std.sys.Fs } {
+    let nt_LedgerArg { state_dir, key, pid, done, failed, iters } = move a
+    for i in 1u64..iters + 1u64 {
+        let spent = i * 1000u64
+        let cc = nt_cloud_cfg(pid.clone())
+        match CloudState.from_parts(move cc, spent, spent, i, Vec.new<PodRecord>(), 1u64) {
+            .Ok(st) => match ledger_save(state_dir.clone(), "lab".clone(), st, key, 100u64 + i) {
+                .Ok(_) => (),
+                .Err(_) => { std.sync.Shared.with(failed, { f => std.sync.Atomic.store(f, true, std.sync.Ordering.Release) }); break },
+            },
+            .Err(_) => { std.sync.Shared.with(failed, { f => std.sync.Atomic.store(f, true, std.sync.Ordering.Release) }); break },
+        }
+    }
+    std.sync.Shared.with(done, { d => std.sync.Atomic.store(d, true, std.sync.Ordering.Release) })
+    std.sync.Shared.release_atomic(move done)
+    std.sync.Shared.release_atomic(move failed)
+}
+
+test "cloud_ledger_concurrent_save_and_load" {
+    provide { std.sys.Host, std.sys.Threads.Live, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("nt-ledger-race-")?
+        let state_dir = farm_path_join(td.path().clone(), "state")
+        defer std.test.TempDir.close_quiet(move td)
+        let key = ledger_key_for(state_dir.clone())
+        let pid = ledger_provider_id_for("lab".clone())
+        let cfg = provider_builtin_config("runpod".clone())?
+        let done = std.sync.Shared.new_atomic<bool>(false)
+        let failed = std.sync.Shared.new_atomic<bool>(false)
+        let iters = 150u64
+        let arg = nt_LedgerArg {
+            state_dir: state_dir.clone(), key, pid,
+            done: std.sync.Shared.share(done), failed: std.sync.Shared.share(failed), iters,
+        }
+        let th_res = std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("nt-ledger-wr".clone()) },
+            { move b => nt_ledger_writer(move b) })
+        let max_seen = 0u64; let reads = 0u64; let read_err = false
+        match move th_res {
+            .Ok(th) => {
+                while !std.sync.Shared.with(done, { d => std.sync.Atomic.load(d, std.sync.Ordering.Acquire) }) {
+                    match ledger_load(state_dir.clone(), "lab".clone(), cfg.clone(), key) {
+                        .Ok(st) => {
+                            let s = st.summary().spent_ceiling_micro
+                            if s < max_seen { read_err = true; break }
+                            max_seen = s; reads = reads + 1u64
+                        },
+                        .Err(_) => { read_err = true; break },
+                    }
+                    match ledger_load_summary_readonly(state_dir.clone(), "lab".clone(), key) {
+                        .Ok(.Some(sm)) => {
+                            if sm.spent_ceiling_micro < max_seen { read_err = true; break }
+                            max_seen = sm.spent_ceiling_micro
+                        },
+                        .Ok(.None) => if max_seen > 0u64 { read_err = true; break },
+                        .Err(_) => { read_err = true; break },
+                    }
+                }
+                let _ = std.sys.Thread.join(move th)
+            },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: b, .. } = move e
+                let nt_LedgerArg { state_dir: _, key: _, pid: _, done: d2, failed: f2, iters: _ } = move b
+                std.sync.Shared.release_atomic(move d2)
+                std.sync.Shared.release_atomic(move f2)
+                read_err = true
+            },
+        }
+        let wr_failed = std.sync.Shared.with(failed, { f => std.sync.Atomic.load(f, std.sync.Ordering.Acquire) })
+        std.sync.Shared.release_atomic(move done)
+        std.sync.Shared.release_atomic(move failed)
+        assert !wr_failed
+        assert !read_err
+        assert reads > 0u64
+        let fin = ledger_load(state_dir, "lab".clone(), cfg, key)?
+        assert fin.summary().spent_ceiling_micro == iters * 1000u64
+    }
+}

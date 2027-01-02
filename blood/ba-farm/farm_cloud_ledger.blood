@@ -75,18 +75,26 @@ priv fn cl_ensure_dir(state_dir: str) -> Result<(i32, str), FarmError> needs { F
     let _ = FarmOs.fchmod(dfd, FOS_MODE_PRIVATE_DIR); .Ok((dfd, cloud))
 }
 priv fn cl_read_at_impl(dirfd: i32, name: str, strict_mode: bool) -> Result<Option<Vec<u8>>, FarmError> needs { FarmOs } {
-    let fd = FarmOs.openat_nofollow(dirfd, std.bytes.of_str(name.clone()), 0u32, 0u32)
-    if fd < 0i32 {
-        if fd == -6i32 { return .Err(cl_corrupt()) }
-        let e = FarmOs.last_errno()
-        if e == 2i32 { return .Ok(.None) }
-        return .Err(cl_corrupt())
+    let fd: i32 = -1i32; let size_hint = 0u64
+    loop {
+        let cur = FarmOs.openat_nofollow(dirfd, std.bytes.of_str(name.clone()), 0u32, 0u32)
+        if cur < 0i32 {
+            if cur == -6i32 { return .Err(cl_corrupt()) }
+            let e = FarmOs.last_errno()
+            if e == 2i32 { return .Ok(.None) }
+            return .Err(cl_corrupt())
+        }
+        let raw = Vec.filled(48u64, 0u8)
+        if FarmOs.fstat(cur, mut raw) != 0i32 { let _ = FarmOs.fd_close(cur); return .Err(cl_corrupt()) }
+        let st = FosStat.from_bytes(raw)
+        let priv_ok = st.kind == 1u32 && st.uid == FarmOs.geteuid() && (!strict_mode || (st.mode & 63u32) == 0u32)
+        // A concurrent atomic renameat/unlinkat between openat and fstat drops the old inode's
+        // nlink to 0; reopen so we observe the replacement (or ENOENT if deleted).
+        if priv_ok && st.nlink == 0u32 { let _ = FarmOs.fd_close(cur); continue }
+        if !priv_ok || st.nlink != 1u32 { let _ = FarmOs.fd_close(cur); return .Err(cl_corrupt()) }
+        fd = cur; size_hint = st.size; break
     }
-    let raw = Vec.filled(48u64, 0u8)
-    if FarmOs.fstat(fd, mut raw) != 0i32 { let _ = FarmOs.fd_close(fd); return .Err(cl_corrupt()) }
-    let st = FosStat.from_bytes(raw); let ok = st.kind == 1u32 && st.nlink == 1u32 && st.uid == FarmOs.geteuid() && (!strict_mode || (st.mode & 63u32) == 0u32)
-    if !ok { let _ = FarmOs.fd_close(fd); return .Err(cl_corrupt()) }
-    let out = Vec.with_capacity<u8>(if st.size > 0u64 && st.size < 1048576u64 { st.size } else { 4096u64 })
+    let out = Vec.with_capacity<u8>(if size_hint > 0u64 && size_hint < 1048576u64 { size_hint } else { 4096u64 })
     let buf = Vec.filled(65536u64, 0u8)
     while true {
         let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut buf, -1i32, mut n)
@@ -233,14 +241,19 @@ priv fn cl_validate(pid: str, spent: u64, upd: u64, rows: Vec<cl_Row>) -> Result
     .Ok(())
 }
 priv fn cl_load_checked(dirfd: i32, provider: str) -> Result<Option<(str, u64, u64, u64, Vec<cl_Row>)>, FarmError> needs { FarmOs } {
+    // Read anchor before ledger (reverse of ledger_save's ledger-then-anchor rename order)
+    // so unlocked readers never pair a newer anchor with an older or not-yet-created ledger.
+    let anchor = cl_anchor_read(dirfd, provider.clone())?
     let opt = cl_read_at(dirfd, "ledger-${provider}.bin")?
-    let .Some(data) = opt else { return .Ok(.None) }
+    let .Some(data) = opt else {
+        if anchor is .Some(_) { return .Err(cl_deleted_err(provider)) }
+        return .Ok(.None)
+    }
     if data.len() < 32u64 { return .Err(cl_corrupt()) }
     let plen = data.len() - 32u64; let payload = data[0u64..plen].to_vec(); let stored = data[plen..data.len()].to_vec()
     let digest = cl_ledger_mac(provider.clone(), payload.view_of())
     if !ct_eq_bytes(digest, stored) { return .Err(cl_corrupt()) }
     let parsed = cl_parse_ledger(payload.view_of(), provider.clone())?; let (pid, spent, actual, upd, rows) = parsed; cl_validate(pid.clone(), spent, upd, rows.clone())?
-    let anchor = cl_anchor_read(dirfd, provider.clone())?
     if anchor is .Some(av) {
         if av.0 != pid && (av.1 > 0u64 || spent > 0u64) { return .Err(cl_corrupt()) }
         if spent < av.1 { return .Err(cl_corrupt()) }
@@ -332,8 +345,6 @@ pub fn ledger_load(state_dir: str, provider_name: str, cfg: ProviderConfig, key:
     defer { let _ = FarmOs.fd_close(dfd) }
     let loaded = cl_load_checked(dfd, provider_name.clone())?
     if loaded is .None {
-        let anch = cl_anchor_read(dfd, provider_name.clone())?
-        if anch is .Some(_) { return .Err(cl_deleted_err(provider_name.clone())) }
         let pid = ledger_provider_id_for(provider_name.clone()); let cc = cl_cloud_config(cfg, pid)?
         return match CloudState.new(cc, 0u64) { .Ok(st) => .Ok(st), .Err(_) => .Err(cl_corrupt()) }
     }
@@ -377,7 +388,7 @@ pub fn ledger_load_summary_readonly(state_dir: str, provider_name: str, key: [u8
     let dir_opt = cl_open_dir_ro(cl_cloud_dir(state_dir))?; if dir_opt is .None { return .Ok(.None) }
     let dfd = dir_opt ?? return .Err(cl_corrupt()); defer { let _ = FarmOs.fd_close(dfd) }
     let loaded = cl_load_checked(dfd, provider_name.clone())?
-    if loaded is .None { let anch = cl_anchor_read(dfd, provider_name.clone())?; if anch is .Some(_) { return .Err(cl_deleted_err(provider_name.clone())) }; return .Ok(.None) }
+    if loaded is .None { return .Ok(.None) }
     let (pid, spent, actual, _upd, rows) = loaded ?? return .Err(cl_corrupt()); let _ = pid
     let live = rows.len(); let term = 0u64; let pend = 0u64; let reserved = 0u64; let hc = 0u64; let ha = 0u64
     for r in rows {
