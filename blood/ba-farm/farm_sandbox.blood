@@ -155,9 +155,11 @@ pub fn sandbox_prepare_dir(path: str) -> Result<(), FarmError> needs { std.sys.F
     defer { let _ = FarmOs.fd_close(fd) }
     let st = fos_fstat(fd) catch { e => return .Err(sb_fos_err("inspect private directory ${path}", e)) }
     if st.kind != FOS_KIND_DIR { return .Err(sb_invalid("${path} is not a directory")) }
-    if !farm_is_windows() && st.uid != FarmOs.geteuid() { return .Err(sb_invalid("${path} belongs to another user")) }
-    let mrc = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR)
-    if mrc != 0i32 && mrc != FOS_UNSUPPORTED { return .Err(sb_fos_rc("restrict private directory ${path}", mrc)) }
+    if st.uid != FarmOs.geteuid() { return .Err(sb_invalid("${path} belongs to another user")) }
+    if (st.mode & 511u32) != FOS_MODE_PRIVATE_DIR {
+        let mrc = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR)
+        if mrc != 0i32 && mrc != FOS_UNSUPPORTED { return .Err(sb_fos_rc("restrict private directory ${path}", mrc)) }
+    }
     .Ok(())
 }
 priv fn sb_output_name_ok(name: str) -> bool {

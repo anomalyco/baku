@@ -12,7 +12,7 @@ pub struct BrokerPeer {
     pub health_status: str, pub ineligibility: Option<str>, pub reason: Option<str>, pub disconnected_at_ms: Option<u64>,
     pub grace_ms: u64, pub invite_id: Option<Id16>, pub expires_at_s: u64, pub ext_caps: ExtCaps,
     pub max_scene_bytes: Option<u64>, pub read_only: bool, pub connected: bool, pub last_rx_ms: u64, pub conn_gen: u64,
-    pub cached_digests_count: u64, pub bytes_uploaded: u64, pub hb_staging: bool, pub hello_ok: bool = true, pub cached_digests: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
+    pub cached_digests_count: u64, pub bytes_uploaded: u64, pub hb_staging: bool, pub hello_ok: bool = true, pub cached_digests: Vec<[u8; 32]> = Vec.new<[u8; 32]>(), pub granted_digests: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
 }
 pub struct BrokerLane {
     pub peer_id: [u8; 32], pub verified: u64, pub retries: u64, pub stale: u64, pub home_bytes: u64, pub peer_bytes: u64,

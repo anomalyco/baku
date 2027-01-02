@@ -86,6 +86,7 @@ pub fn SwarmAuthState.revoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) {
 pub fn SwarmAuthState.unrevoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) { st.revoked_peers.retain { p => !ct_eq_32(p, peer) } }
 pub fn SwarmAuthState.clear_active(mut st: SwarmAuthState) -> Vec<u64> { let ks = std.Map.keys(st.active); st.active = Map.new<u64, sw_ActiveGrant>(); ks }
 pub fn SwarmAuthState.reset_for_home_gen(mut st: SwarmAuthState) -> Vec<u64> { st.revoked_issued = Map.new<u64, u64>(); st.clear_active() }
+pub fn SwarmAuthState.home_id(st: SwarmAuthState) -> [u8; 32] { st.home_id }
 pub fn SwarmAuthState.has_seed_chunks(st: SwarmAuthState, job_id: u64) -> bool { match std.Map.get_view(st.active, job_id) { .Some(a) => a.body.seed_chunks.len() > 0u64, .None => false } }
 pub fn SwarmAuthState.allows_seed_chunk(st: SwarmAuthState, job_id: u64, d: [u8; 32]) -> bool { match std.Map.get_view(st.active, job_id) { .Some(a) => sw_digest_in(a.body.seed_chunks, d), .None => false } }
 pub fn SwarmAuthState.is_job_revoked(st: SwarmAuthState, job_id: u64, issued: u64) -> bool {
@@ -198,19 +199,15 @@ pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
             .Ok(v) => v, .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; break } }
         let .Some(msg) = msg_opt else { break }
         match msg {
-            BlobMsg.SwarmAuth { job_id, issued, epoch, token } => {
+            BlobMsg.SwarmAuth { job_id, issued: _, epoch, token } => {
                 if first_done { net.stream_reset(sid); break }; first_done = true
-                if need_auth {
-                    let md = std.sync.Shared.with_mutex(auth, { st => st.authorize_pull(peer, job_id, epoch, token.view_of()) })
-                    match md {
-                        .Some(_) => { authed = true; auth_job = job_id; auth_issued = issued; auth_epoch = epoch; auth_token = token.clone() },
-                        .None => { authed = false } } } },
+                if need_auth { match sw_auth_init_atomic(auth, peer, job_id, epoch, token.view_of()) {
+                    .Some(viss) => { authed = true; auth_job = job_id; auth_issued = viss; auth_epoch = epoch; auth_token = token.clone() },
+                    .None => { authed = false } } } },
             BlobMsg.GetManifest { digest } => {
                 first_done = true
-                let allowed = if need_auth {
-                    match sw_reauthorize(auth, peer, authed, auth_job, auth_epoch, auth_token) { .Some(m) => ct_eq_32(m, digest), .None => false }
-                } else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, digest) }) } else { true }
-                if need_auth && sw_grant_has_seed_chunks(auth, auth_job) { allowed = false }
+                let allowed = if need_auth { sw_auth_chunk_atomic(auth, peer, authed, auth_job, auth_epoch, auth_token.view_of(), digest, false).0 }
+                    else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, digest) }) } else { true }
                 if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest }, false, stop); continue }
                 let bres = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_serve_manifest(c, digest) })
                 let bytes = match bres {
@@ -226,10 +223,8 @@ pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
                     if last { break }; off = end } },
             BlobMsg.GetChunk { digest, offset, len } => {
                 let _ = offset; let _ = len; first_done = true; let member: Option<[u8; 32]> = .None; let allowed = true
-                if need_auth {
-                    match sw_reauthorize(auth, peer, authed, auth_job, auth_epoch, auth_token) {
-                        .Some(m) => if sw_grant_has_seed_chunks(auth, auth_job) { allowed = sw_grant_allows_chunk(auth, auth_job, digest) } else { member = .Some(m) },
-                        .None => { allowed = false } } }
+                if need_auth { let ar = sw_auth_chunk_atomic(auth, peer, authed, auth_job, auth_epoch, auth_token.view_of(), digest, true)
+                    allowed = ar.0; member = ar.1; if ar.0 { auth_issued = ar.2 } }
                 if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest }, false, stop); continue }
                 let rres = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_serve_chunk(mut c, use_allow, peer, digest, member) })
                 let raw = match rres {
@@ -249,10 +244,8 @@ pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
                     if last { break }; off = end } },
             BlobMsg.HaveBits { manifest, chunk_count, bits } => {
                 let _ = chunk_count; let _ = bits; first_done = true
-                let allowed = if need_auth {
-                    match sw_reauthorize(auth, peer, authed, auth_job, auth_epoch, auth_token) { .Some(m) => ct_eq_32(m, manifest), .None => false }
-                } else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, manifest) }) } else { true }
-                if need_auth && sw_grant_has_seed_chunks(auth, auth_job) { allowed = false }
+                let allowed = if need_auth { sw_auth_chunk_atomic(auth, peer, authed, auth_job, auth_epoch, auth_token.view_of(), manifest, false).0 }
+                    else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, manifest) }) } else { true }
                 if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest: manifest }, false, stop); continue }
                 let hb = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_have_bits(c, manifest) })
                 match hb {
@@ -419,18 +412,18 @@ priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route
         match swarm_send_blob(net, sid, .BlobPull, amsg, false, cancel) {
             .Ok(_) => (),
             .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled { return .Err(e) }; return .Ok(.None) } } }
-    let gmsg = BlobMsg.GetManifest { digest: req.manifest_digest }
+    let is_home_src = !use_auth && ct_eq_32(peer_id, req.home_id); let gmsg = BlobMsg.GetManifest { digest: req.manifest_digest }
     match swarm_send_blob(net, sid, .BlobPull, gmsg, false, cancel) {
         .Ok(_) => (),
-        .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled { return .Err(e) }; return .Ok(.None) } }
+        .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled || (is_home_src && (e.kind == .Closed || e.kind == .Timeout)) { return .Err(e) }; return .Ok(.None) } }
     let rxbuf = std.bytes.Bytes.new(); let acc = std.bytes.Bytes.new()
     let total_len = 0u64; let have_total = false; let hdr_ok = false; let idle = sw_idle_opt(req.peer_idle_ms)
     loop {
         if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
         if use_auth && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); if req.is_remote_only { return .Err(sw_cancelled()) }; return .Ok(.None) }
         let msg_opt = match swarm_recv_blob(net, sid, mut rxbuf, cancel, idle) {
-            .Ok(v) => v, .Err(e) => { if e.kind == .Cancelled { return .Err(e) }; if e.kind == .Corrupt || e.kind == .Protocol { net.stream_reset(sid) }; return .Ok(.None) } }
-        let .Some(msg) = msg_opt else { return .Ok(.None) }
+            .Ok(v) => v, .Err(e) => { if e.kind == .Cancelled || (is_home_src && (e.kind == .Closed || e.kind == .Timeout)) { return .Err(e) }; if e.kind == .Corrupt || e.kind == .Protocol { net.stream_reset(sid) }; return .Ok(.None) } }
+        let .Some(msg) = msg_opt else { if is_home_src { return .Err(sw_err(.Closed, "home manifest stream closed")) }; return .Ok(.None) }
         match msg {
             BlobMsg.ManifestData { digest, total_len: tl, offset, is_last, data } => {
                 if !ct_eq_32(digest, req.manifest_digest) { net.stream_reset(sid); return .Ok(.None) }

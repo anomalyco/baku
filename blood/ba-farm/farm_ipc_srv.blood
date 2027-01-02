@@ -152,8 +152,8 @@ priv fn ips_cancel_cleanup(broker: view std.sync.Shared<std.sync.Mutex<BrokerSta
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, net: NetHandle, run_id: Id16, owner: str) -> () needs { std.sys.Clock, std.sys.Fs } {
     let now = now_mono_ms(); let res = std.sync.Shared.with_mutex(broker, { mut st => {
         let res1 = broker_cancel_run(mut st, run_id, now); let jid = 0u64; let iss = 0u64; let peers = Vec.new<[u8; 32]>()
-        for i in 0..st.runs.len() { if id16_eq(st.runs[i].run_id, run_id) {
-            jid = st.runs[i].job_id; iss = st.runs[i].swarm_last_issued; for j in 0..st.runs[i].allowed_peers.len() { peers.push(st.runs[i].allowed_peers[j]) } } }
+        for i in 0..st.runs.len() { if id16_eq(st.runs[i].run_id, run_id) { jid = st.runs[i].job_id; iss = st.runs[i].swarm_last_issued } }
+        for i in 0..st.peers.len() { let p = st.peers[i]; if p.connected && !st.revoked_peers.contains(p.id) { peers.push(p.id) } }
         (res1.0, res1.1, jid, iss, peers) } })
     let _ = res.0; let evs = res.1; for i in 0..evs.len() { match evs[i] {
         .DropLease { peer, job_id: _, task_id, lease_token, reason } => {
@@ -427,7 +427,7 @@ priv fn ips_h_start(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mutex<Br
     let mlen = sat_add_u64(report.chunk_count * 40u64, 64u64); let start = std.sync.Shared.with_mutex(broker, { mut st => {
         let fp = broker_resolve_start_peers(st, trust, req.session.clone(), permit_id, req.generation, now_unix_s())
         let sr = broker_start_render(mut st, run_id, req.spec.clone(), report.manifest_digest, report.total_bytes, "auto".clone(), ext_extra.clone(), fp, skip_home, cloud_only, permit_id, false, waiter_id.clone(), now_mono_ms())
-        if sr is .Ok(j) { for i in 0..st.runs.len() { if st.runs[i].job_id == j { st.runs[i].sample_bytes = sample_bytes; st.runs[i].manifest_len = mlen } }; ips_allow_manifests(cas, broker_run_allowed_peers(st, j), report.manifest_digest, staged.clone()) }; sr } })
+        if sr is .Ok(j) { for i in 0..st.runs.len() { if st.runs[i].job_id == j { st.runs[i].sample_bytes = sample_bytes; st.runs[i].manifest_len = mlen } }; let ap = broker_run_allowed_peers(st, j); broker_record_granted_chunks(mut st, cas, ap.view_of(), report.manifest_digest); ips_allow_manifests(cas, ap, report.manifest_digest, staged.clone()) }; sr } })
     let job_id = match start { .Ok(j) => j, .Err(r) => { ips_unpin(cas, owner.clone()); ips_refuse_broker(fd, id, r)?; return .Ok(()) } }
     match waiter_id.clone() { .Some(w) => { let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_release_waiter(mut st, w) }); () }, .None => () }
     home_publish_status_now(broker, ips_paths(broker), FarmOs.getpid()); ips_push_grant(broker, auth, net, job_id); ips_drive_bfc1(broker, cas, auth, net, stop, fd, id, run_id, owner, req.spec.recipe, skip_home) }
@@ -502,7 +502,7 @@ priv fn ips_h_remote_run(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mut
     let mlen = sat_add_u64(report.chunk_count * 40u64, 64u64); let start = std.sync.Shared.with_mutex(broker, { mut st => {
         let fp = broker_resolve_start_peers(st, trust, req.session.clone(), permit_id, req.generation, now_unix_s())
         let sr = broker_start_remote_run(mut st, run_id, run_spec.clone(), rspec.clone(), report.manifest_digest, report.total_bytes, file_format.clone(), fp, cloud_only, permit_id, req.worker.clone(), false, now_mono_ms())
-        if sr is .Ok(t) { for i in 0..st.runs.len() { if st.runs[i].job_id == t.0 { st.runs[i].ext_extra = ext_extra.clone(); st.runs[i].manifest_len = mlen } }; broker_choose_input_seeder(mut st, cas, t.0, t.1, report.manifest_digest); ips_allow_manifests(cas, broker_run_allowed_peers(st, t.0), report.manifest_digest, staged.clone()) }; sr } })
+        if sr is .Ok(t) { for i in 0..st.runs.len() { if st.runs[i].job_id == t.0 { st.runs[i].ext_extra = ext_extra.clone(); st.runs[i].manifest_len = mlen } }; broker_choose_input_seeder(mut st, cas, t.0, t.1, report.manifest_digest); let ap = broker_run_allowed_peers(st, t.0); broker_record_granted_chunks(mut st, cas, ap.view_of(), report.manifest_digest); ips_allow_manifests(cas, ap, report.manifest_digest, staged.clone()) }; sr } })
     let job_id = match start { .Ok(t) => t.0, .Err(r) => { ips_unpin(cas, owner.clone()); return ips_bfi_refused(fd, r.reason, r.detail, r.hint) } }
     ips_push_grant(broker, auth, net, job_id); let res = ips_drive_bfi_remote_core(broker, stop, fd, run_id); ips_drive_bfi_finish(broker, cas, auth, net, run_id, owner, res) }
 priv fn ips_drive_bfi_pinned_core(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,

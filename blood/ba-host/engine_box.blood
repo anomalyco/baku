@@ -1830,6 +1830,7 @@ priv fn eb_minimal_pin(worker_hex: str, manifest_hex: str) -> ba_farm.RemoteScen
 }
 
 priv fn eb_bku1_remote_call(mut eb: eb_Box, call: ba_ui_rpc.Call, id: u32) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    let _ = eb_refresh_config(mut eb)
     match call {
         .RemoteRun { permit, worker, bundle_path, result_path, .. } => {
             if !eb.config.farm {

@@ -539,7 +539,8 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
                         for fd in up2.hold_fds.clone() { hold_fds.push(fd) }
                     },
                     .Err(e) => {
-                        cf_write_err("warning: cloud scale-out failed for ${extra_n} extra worker(s) (${e.message}); continuing render on ${up1.invites.len()} ready worker(s)\n")
+                        cf_write_err("warning: partial cloud scale-out for provider '${sel.provider}' (0/${extra_n}): ${e.message}\n")
+                        cf_write_err("warning: cloud scale-out added 0/${extra_n} extra worker(s); continuing render on ${up1.invites.len()} ready worker(s)\n")
                     },
                 }
             }

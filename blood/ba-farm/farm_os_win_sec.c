@@ -271,18 +271,45 @@ int ba_farmos_win_set_private_dacl(HANDLE h, DWORD *out_err) {
         if (out_err) *out_err = ERROR_ACCESS_DENIED;
         return 0;
     }
-    HANDLE wh = ReOpenFile(h, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    if (wh == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError();
-        ba_farmos_win_free_sd(sd);
-        if (out_err) *out_err = e;
-        return 0;
-    }
-    DWORD rc = SetSecurityInfo(wh, SE_FILE_OBJECT,
+    /* Try SetSecurityInfo on h first; if opened without WRITE_DAC, reopen by
+     * final path with FILE_FLAG_OPEN_REPARSE_POINT and verify same file ID
+     * (ReOpenFile refuses to add WRITE_DAC on Windows directory handles). */
+    DWORD rc = SetSecurityInfo(h, SE_FILE_OBJECT,
                                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                                NULL, NULL, dacl, NULL);
-    CloseHandle(wh);
+    if (rc == ERROR_ACCESS_DENIED) {
+        DWORD need = GetFinalPathNameByHandleW(h, NULL, 0u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (need > 0u && (size_t)need + 2u <= SIZE_MAX / sizeof(wchar_t)) {
+            wchar_t *fp = (wchar_t *)malloc(((size_t)need + 2u) * sizeof(wchar_t));
+            if (fp) {
+                DWORD got = GetFinalPathNameByHandleW(h, fp, need + 1u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+                if (got > 0u && got <= need) {
+                    HANDLE wh = CreateFileW(fp, WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            NULL, OPEN_EXISTING,
+                                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+                    if (wh != INVALID_HANDLE_VALUE) {
+                        BY_HANDLE_FILE_INFORMATION fi2;
+                        if (GetFileInformationByHandle(wh, &fi2) &&
+                            !(fi2.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                            fi2.dwVolumeSerialNumber == fi.dwVolumeSerialNumber &&
+                            fi2.nFileIndexHigh == fi.nFileIndexHigh &&
+                            fi2.nFileIndexLow == fi.nFileIndexLow) {
+                            rc = SetSecurityInfo(wh, SE_FILE_OBJECT,
+                                                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                                 NULL, NULL, dacl, NULL);
+                        } else {
+                            rc = ERROR_ACCESS_DENIED;
+                        }
+                        CloseHandle(wh);
+                    } else {
+                        rc = GetLastError();
+                    }
+                }
+                free(fp);
+            }
+        }
+    }
     ba_farmos_win_free_sd(sd);
     if (out_err) *out_err = rc;
     return rc == ERROR_SUCCESS ? 1 : 0;

@@ -32,7 +32,7 @@ priv fn wk_cf_handle(fd: i32, cap: [u8; 32], rpc: view std.sync.Shared<std.sync.
     let reply: Option<Vec<u8>> = .None
     while !wk_flag(stop) {
         let got = std.sync.Shared.with_mutex(rpc, { mut r => r.poll_reply(sub_id) })
-        match got { .Some(b) => { reply = .Some(b); break }, .None => sleep_ms(20u64) }
+        match got { .Some(b) => { reply = .Some(b); break }, .None => { if FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) > 0i32 { return }; sleep_ms(20u64) } }
     }
     match reply {
         .Some(b) => { let _ = admin_server_write_ok(fd, req.1, b.view_of()) },

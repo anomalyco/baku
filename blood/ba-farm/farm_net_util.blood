@@ -106,7 +106,7 @@ pub fn net_maybe_relay_reprobe(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.Conn
     if relay_since_ns == 0u64 { return now_ns }
     // blood-p2p v0.7.0 only arms NeedIceRestart after had_failover or IceFailed (~63.5s STUN backoff).
     // Reprobe on the initiator with the same 15s..300s backoff while still relayed.
-    let shift = if ice_restarts > 4u32 { 4u32 } else { ice_restarts }
+    let shift = if ice_restarts > 5u32 { 5u32 } else { ice_restarts }
     let wait_s = 15u64 << shift
     let wait_ns = (if wait_s > 300u64 { 300u64 } else { wait_s }) * 1_000_000_000u64
     if now_ns >= relay_since_ns && now_ns - relay_since_ns >= wait_ns {

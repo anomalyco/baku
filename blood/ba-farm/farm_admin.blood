@@ -649,7 +649,7 @@ priv fn ad_cli_dispatch(env: FarmEnv, paths: FarmPaths, args: Vec<str>) -> ()
             let resp_opt: Option<(u8, Vec<u8>)> = match ad_exchange_optional(p.0, ADMIN_OP_REVOKE, body.view_of(), -1i32) { .Ok(v) => v, .Err(_) => Option.None }
             if resp_opt is .Some(pair) {
                 let (tag, resp) = pair
-                if tag == ad_TAG_OK && resp.len() == 0u64 { revoked_any = true; ad_maybe_disable(paths.clone(), role)? }
+                if tag == ad_TAG_OK && resp.len() == 0u64 { revoked_any = true; if role == .Worker { ad_maybe_disable(paths.clone(), role)? } }
                 else { if tag == ad_TAG_REJECTED { let e = ad_reject_err(resp.view_of()); last_err = e.message } else { last_err = "revocation failed".clone() }; has_last = true }
             } else {
                 let removed = try { ad_local_revoke(paths.clone(), role, id_text.clone())?; true } catch {
