@@ -499,64 +499,90 @@ priv fn ex_build_beveled(
     bevel_segments: u64,
     total_n: u64,
 ) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let _ = ex_caps(rings.view_of())?
     let miters_all = Vec.with_capacity<Vec<math.DVec2>>(rings.len())
     for ri in 0u64..rings.len() {
         miters_all.push(ex_ring_miters(rings[ri].view_of(), "profile")?)
     }
     let bevel_f = bevel.to_f64()
-    let inset = Vec.with_capacity<Vec<[f32; 2]>>(rings.len())
-    for ri in 0u64..rings.len() {
-        let ring = rings[ri].view_of()
-        let miters = miters_all[ri].view_of()
-        let n = ring.len()
-        let qpts = Vec.with_capacity<math.DVec2>(n)
-        let ins = Vec.with_capacity<[f32; 2]>(n)
-        for i in 0u64..n {
-            let p = ring[i]
-            let m = miters[i]
-            let qx = p[0].to_f64() + m.x * bevel_f
-            let qy = p[1].to_f64() + m.y * bevel_f
-            if !(std.f64.is_finite(qx) && std.f64.is_finite(qy)) {
-                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
-            }
-            let xf = qx.to_f32()
-            let yf = qy.to_f32()
-            if !(std.f32.is_finite(xf) && std.f32.is_finite(yf)) {
-                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
-            }
-            qpts.push(math.DVec2.new(qx, qy))
-            ins.push([xf, yf])
-        }
-        for i in 0u64..n {
-            let qa = qpts[i]
-            let qb = qpts[(i + 1u64) % n]
-            let dx = qb.x - qa.x
-            let dy = qb.y - qa.y
-            let qlen = std.f64.sqrt(dx * dx + dy * dy)
-            if !(std.f64.is_finite(qlen) && qlen > 0.0f64) {
-                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
-            }
-            let p = ring[i]
-            let pn = ring[(i + 1u64) % n]
-            let edx = pn[0].to_f64() - p[0].to_f64()
-            let edy = pn[1].to_f64() - p[1].to_f64()
-            if !(dx * edx + dy * edy > 0.0f64) {
-                fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
-            }
-        }
-        inset.push(ins)
-    }
-    let inset_res = try ex_caps(inset.view_of())
-    let cap_tris = match inset_res {
-        .Ok(v) => v,
-        .Err(e) => fail ba_shape.err("the bevel is too large for the profile or its holes: ${ba_shape.ShapeError.message(e)} | fix: use a smaller bevel"),
-    }
     let seg_plus = std.u64.checked_add(bevel_segments, 1u64) ?? fail ba_shape.err("bevel layer count overflow | fix: lower the segment count")
     let layers = std.u64.checked_mul(2u64, seg_plus) ?? fail ba_shape.err("bevel layer count overflow | fix: lower the segment count")
     let verts = std.u64.checked_mul(layers, total_n) ?? fail ba_shape.err("bevel vertex count overflow | fix: lower the point count")
     let transitions = std.u64.checked_sub(layers, 1u64) ?? fail ba_shape.err("bevel layer count overflow | fix: lower the segment count")
     let edges_steps = std.u64.checked_mul(total_n, transitions) ?? fail ba_shape.err("bevel triangle count overflow | fix: lower the point count")
     let side_tris = std.u64.checked_mul(edges_steps, 2u64) ?? fail ba_shape.err("bevel triangle count overflow | fix: lower the point count")
+    ba_shape.shape.check_size(verts, side_tris)?
+    let segs_f = bevel_segments.to_f64()
+    let ring_sets = Vec.with_capacity<Vec<Vec<[f32; 2]>>>(seg_plus)
+    for s in 0u64..seg_plus {
+        let d = if s == 0u64 {
+            bevel_f
+        } else if s == bevel_segments {
+            0.0f64
+        } else {
+            let theta = (s.to_f64() / segs_f) * (std.f64.PI / 2.0f64)
+            let sin_t = std.f64.sin(theta)
+            bevel_f * (1.0f64 - sin_t)
+        }
+        let layer = Vec.with_capacity<Vec<[f32; 2]>>(rings.len())
+        for ri in 0u64..rings.len() {
+            let ring = rings[ri].view_of()
+            let miters = miters_all[ri].view_of()
+            let n = ring.len()
+            let qpts = Vec.with_capacity<math.DVec2>(n)
+            let rounded = Vec.with_capacity<[f32; 2]>(n)
+            for i in 0u64..n {
+                let p = ring[i]
+                let m = miters[i]
+                let qx = p[0].to_f64() + m.x * d
+                let qy = p[1].to_f64() + m.y * d
+                if !(std.f64.is_finite(qx) && std.f64.is_finite(qy)) {
+                    fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+                }
+                let xf = qx.to_f32()
+                let yf = qy.to_f32()
+                if !(std.f32.is_finite(xf) && std.f32.is_finite(yf)) {
+                    fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+                }
+                if s == 0u64 && xf == p[0] && yf == p[1] {
+                    fail ba_shape.err("the bevel is too small for the profile's float32 precision | fix: use a larger bevel or 0")
+                }
+                qpts.push(math.DVec2.new(qx, qy))
+                rounded.push([xf, yf])
+            }
+            for i in 0u64..n {
+                let qa = qpts[i]
+                let qb = qpts[(i + 1u64) % n]
+                let dx = qb.x - qa.x
+                let dy = qb.y - qa.y
+                let qlen = std.f64.sqrt(dx * dx + dy * dy)
+                if !(std.f64.is_finite(qlen) && qlen > 0.0f64) {
+                    fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+                }
+                let p = ring[i]
+                let pn = ring[(i + 1u64) % n]
+                let edx = pn[0].to_f64() - p[0].to_f64()
+                let edy = pn[1].to_f64() - p[1].to_f64()
+                if !(dx * edx + dy * edy > 0.0f64) {
+                    fail ba_shape.err("the bevel is too large for the profile or its holes | fix: use a smaller bevel")
+                }
+            }
+            layer.push(rounded)
+        }
+        if s > 0u64 && s < bevel_segments {
+            let res = try ex_caps(layer.view_of())
+            match res {
+                .Ok(_) => {}
+                .Err(e) => fail ba_shape.err("the bevel is too large for the profile or its holes: ${ba_shape.ShapeError.message(e)} | fix: use a smaller bevel"),
+            }
+        }
+        ring_sets.push(layer)
+    }
+    let inset_res = try ex_caps(ring_sets[0u64].view_of())
+    let cap_tris = match inset_res {
+        .Ok(v) => v,
+        .Err(e) => fail ba_shape.err("the bevel is too large for the profile or its holes: ${ba_shape.ShapeError.message(e)} | fix: use a smaller bevel"),
+    }
     let cap_total = if caps {
         std.u64.checked_mul(2u64, cap_tris.len()) ?? fail ba_shape.err("bevel triangle count overflow | fix: lower the point count")
     } else {
@@ -566,37 +592,34 @@ priv fn ex_build_beveled(
     ba_shape.shape.check_size(verts, total_tris)?
     let z0d = z0.to_f64()
     let z1d = z1.to_f64()
-    let segs_f = bevel_segments.to_f64()
     let positions = Vec.with_capacity<[f32; 3]>(verts)
+    let prev_zf = 0.0f32
+    let have_prev_z = false
     for l in 0u64..layers {
-        let d = 0.0f64
         let z = 0.0f64
+        let ring_idx = 0u64
         if l <= bevel_segments {
             let s = l
+            ring_idx = s
             if s == 0u64 {
-                d = bevel_f
                 z = z0d
             } else if s == bevel_segments {
-                d = 0.0f64
                 z = z0d + bevel_f
             } else {
                 let theta = (s.to_f64() / segs_f) * (std.f64.PI / 2.0f64)
                 let sc = std.f64.sin_cos(theta)
-                d = bevel_f * (1.0f64 - sc.1)
-                z = z0d + bevel_f * (1.0f64 - sc.0)
+                z = z0d + bevel_f * (1.0f64 - sc.1)
             }
         } else {
             let s = l - (bevel_segments + 1u64)
+            ring_idx = bevel_segments - s
             if s == 0u64 {
-                d = 0.0f64
                 z = z1d - bevel_f
             } else if s == bevel_segments {
-                d = bevel_f
                 z = z1d
             } else {
                 let theta = (s.to_f64() / segs_f) * (std.f64.PI / 2.0f64)
                 let sc = std.f64.sin_cos(theta)
-                d = bevel_f * (1.0f64 - sc.1)
                 z = z1d - bevel_f + bevel_f * sc.0
             }
         }
@@ -604,20 +627,16 @@ priv fn ex_build_beveled(
         if !std.f32.is_finite(zf) {
             fail ba_shape.err("the bevel height is too large to store | fix: use a smaller bevel or depth")
         }
+        if have_prev_z && !(zf > prev_zf) {
+            fail ba_shape.err("the bevel height collapses at float32 precision | fix: use a larger bevel or fewer bevel_segments")
+        }
+        prev_zf = zf
+        have_prev_z = true
         for ri in 0u64..rings.len() {
-            let ring = rings[ri].view_of()
-            let miters = miters_all[ri].view_of()
+            let ring = ring_sets[ring_idx][ri].view_of()
             for i in 0u64..ring.len() {
                 let p = ring[i]
-                let m = miters[i]
-                let qx = p[0].to_f64() + m.x * d
-                let qy = p[1].to_f64() + m.y * d
-                let xf = qx.to_f32()
-                let yf = qy.to_f32()
-                if !(std.f32.is_finite(xf) && std.f32.is_finite(yf)) {
-                    fail ba_shape.err("the bevel outline is too large to store | fix: use smaller coordinates or a smaller bevel")
-                }
-                positions.push([xf, yf, zf])
+                positions.push([p[0], p[1], zf])
             }
         }
     }

@@ -25,16 +25,17 @@ int main(int argc, char **argv) {
   CHECK(ba_geonodes_eval(scene, id, matrix, 1));
   {
     const BaHostApi *api = ba_host_api();
-    assert(api && api->abi_version == BA_HOST_ABI_VERSION &&
-           api->struct_size == sizeof(BaHostApi));
-    assert(api->scene_loft && api->scene_loft == ba_scene_loft);
-    assert(api->scene_tube_path && api->scene_tube_path == ba_scene_tube_path);
-    assert(api->scene_sweep_with && api->scene_sweep_with == ba_scene_sweep_with);
-    assert(api->scene_extrude_2d && api->scene_extrude_2d == ba_scene_extrude_2d);
-    assert(api->material_set_extras_json &&
-           api->material_set_extras_json == ba_material_set_extras_json);
-    assert(api->material_get_extras_json &&
-           api->material_get_extras_json == ba_material_get_extras_json);
+    if (!api || api->abi_version != BA_HOST_ABI_VERSION ||
+        api->struct_size != sizeof(BaHostApi)) {
+      fprintf(stderr, "ba_host_api: incompatible table\n");
+      return 1;
+    }
+    if (!api->scene_loft || !api->scene_tube_path || !api->scene_sweep_with ||
+        !api->scene_extrude_2d || !api->material_set_extras_json ||
+        !api->material_get_extras_json) {
+      fprintf(stderr, "ba_host_api: missing entry points\n");
+      return 1;
+    }
 
     const float loft_pts[] = {
       -0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.5f, 0.5f, 0.0f, -0.5f, 0.5f, 0.0f,
@@ -63,18 +64,40 @@ int main(int argc, char **argv) {
                             0.0f, 0.0f, 0.0f, 1.0f};
     uint32_t mat_id = BA_INVALID_ID;
     CHECK(ba_scene_material(scene, "ExtrasMat", &mat, &mat_id));
-    CHECK(ba_material_set_extras_json(
-        scene, mat_id, "{\"overdriveTint\":[0.25,0.5,0.75]}", 1u));
     const char *want_extras = "{\"overdriveTint\":[0.25,0.5,0.75]}";
+    CHECK(ba_material_set_extras_json(scene, mat_id, want_extras, 1u));
+    CHECK(api->material_set_extras_json(scene, mat_id, want_extras, 1u));
     size_t elen = 0u;
-    assert(ba_material_get_extras_json(scene, mat_id, NULL, 0u, &elen) ==
-           BA_BUFFER_TOO_SMALL);
-    assert(elen == strlen(want_extras));
+    BaStatus probe = ba_material_get_extras_json(scene, mat_id, NULL, 0u, &elen);
+    if (probe != BA_BUFFER_TOO_SMALL || elen != strlen(want_extras)) {
+      fprintf(stderr, "ba_material_get_extras_json probe failed: %d %zu\n", probe, elen);
+      return 1;
+    }
     char *ebuf = malloc(elen);
-    assert(ebuf);
+    if (!ebuf) {
+      fprintf(stderr, "malloc failed\n");
+      return 1;
+    }
     CHECK(ba_material_get_extras_json(scene, mat_id, (uint8_t *)ebuf, elen, &elen));
-    assert(elen == strlen(want_extras));
-    assert(memcmp(ebuf, want_extras, elen) == 0);
+    if (elen != strlen(want_extras) || memcmp(ebuf, want_extras, elen) != 0) {
+      fprintf(stderr, "ba_material_get_extras_json returned wrong extras\n");
+      free(ebuf);
+      return 1;
+    }
+    size_t elen_api = 0u;
+    BaStatus probe_api = api->material_get_extras_json(scene, mat_id, NULL, 0u, &elen_api);
+    if (probe_api != BA_BUFFER_TOO_SMALL || elen_api != strlen(want_extras)) {
+      fprintf(stderr, "api->material_get_extras_json probe failed: %d %zu\n", probe_api, elen_api);
+      free(ebuf);
+      return 1;
+    }
+    memset(ebuf, 0, elen);
+    CHECK(api->material_get_extras_json(scene, mat_id, (uint8_t *)ebuf, elen, &elen_api));
+    if (elen_api != strlen(want_extras) || memcmp(ebuf, want_extras, elen_api) != 0) {
+      fprintf(stderr, "api->material_get_extras_json returned wrong extras\n");
+      free(ebuf);
+      return 1;
+    }
     free(ebuf);
   }
   CHECK(ba_scene_save_blend(scene, "smoke.blend"));
@@ -99,11 +122,21 @@ int main(int argc, char **argv) {
   CHECK(ba_fluid_create(&cfg, &sim));
   CHECK(ba_fluid_step_ns(sim, 250000000));
   for (uint32_t pass = BA_COVERAGE; pass <= BA_NORMAL; ++pass) {
-    size_t n;
-    assert(ba_fluid_read_mask(sim, pass, NULL, 0, &n) == BA_BUFFER_TOO_SMALL);
-    assert(n == 64 * 128 * (pass == BA_NORMAL ? 3 : 1));
+    size_t n = 0u;
+    BaStatus probe = ba_fluid_read_mask(sim, pass, NULL, 0, &n);
+    if (probe != BA_BUFFER_TOO_SMALL) {
+      fprintf(stderr, "ba_fluid_read_mask probe returned %d, want BA_BUFFER_TOO_SMALL\n", probe);
+      return 1;
+    }
+    if (n != 64 * 128 * (pass == BA_NORMAL ? 3 : 1)) {
+      fprintf(stderr, "ba_fluid_read_mask probe length %zu is wrong\n", n);
+      return 1;
+    }
     float *data = malloc(n * sizeof(float));
-    assert(data);
+    if (!data) {
+      fprintf(stderr, "malloc failed\n");
+      return 1;
+    }
     CHECK(ba_fluid_read_mask(sim, pass, data, n, &n));
     for (size_t i = 0; i < n; ++i) assert(isfinite(data[i]));
     free(data);

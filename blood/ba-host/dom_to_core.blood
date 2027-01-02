@@ -877,14 +877,9 @@ priv fn dtc_apply_idprops(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Hand
         let k = keys[i].clone()
         match idprops.get_cloned(k.clone()) {
             .Some(v) => {
-                let extras_key = k == "gltf2_extras"
                 match eng.idprop_set(h, k, move v) {
                     .Ok(_) => {}
-                    .Err(e) => {
-                        if extras_key {
-                            return .Err("${ba_core.dom.ShimError.format(e)} | fix: gltf2_extras must be a JSON string")
-                        }
-                    }
+                    .Err(_) => {}
                 }
             }
             .None => {}
@@ -1646,7 +1641,28 @@ priv fn dtc_make_materials(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.d
             dtc_e(eng.remove_node_tree(h))?
             dtc_try_raw_i32(mut eng, h, "use_nodes", 0i64)
         }
-        dtc_apply_idprops(mut eng, h, m.idprops, m.idprop_bytes)?
+        if m.idprop_bytes.get_cloned("gltf2_extras".clone()) is .Some(_) {
+            return .Err("material '${m.name}' gltf2_extras must be a UTF-8 JSON object string, not raw bytes | fix: store a JSON object string")
+        }
+        let mat_idprops = m.idprops.clone()
+        let extras_raw = mat_idprops.get_cloned(ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone())
+        if extras_raw is .Some(_) {
+            mat_idprops.remove(ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone())
+        }
+        dtc_apply_idprops(mut eng, h, mat_idprops, m.idprop_bytes.clone())?
+        match extras_raw {
+            .Some(v) => {
+                match ba_commands.assets.model.decode_extras_idprop(v) {
+                    .Ok(.Some(obj)) => {
+                        let encoded = ba_commands.jv.encode_sorted(obj)
+                        dtc_e(eng.idprop_set(h, ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v(encoded)))?
+                    }
+                    .Ok(.None) => {}
+                    .Err(msg) => return .Err("material '${m.name}': ${msg}"),
+                }
+            }
+            .None => {}
+        }
         dtc_apply_props(mut eng, h, m.props)
         i += 1u64
     }

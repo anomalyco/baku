@@ -950,7 +950,7 @@ test "loft tube_path sweep_with extrude_2d build validated solids" {
         ]
         let holed = s.extrude_2d("Holed", outline, holes, 1.0, ExtrudeOptions { bevel: 0.05, bevel_segments: 2u32 })?
         let hc = holed.mesh_counts()?
-        assert hc.verts > 8u64 && hc.tris > 12u64
+        assert hc.verts == 72u64 && hc.tris == 148u64
         let hb = holed.bounds()?
         assert hb.min[0u64] >= -1.001f32 && hb.max[0u64] <= 1.001f32
         assert hb.min[2u64] >= -0.001f32 && hb.max[2u64] <= 1.001f32
@@ -959,7 +959,7 @@ test "loft tube_path sweep_with extrude_2d build validated solids" {
         let bad_holes: [Vec<f32>; 1] = [empty_hole]
         let hole_err = try { s.extrude_2d("BadHole", outline, bad_holes, 1.0, ExtrudeOptions {})?; BA_OK } catch { BaError { status } => status }
         assert hole_err == BA_INVALID_ARGUMENT
-        let odd_outline: [f32; 6] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0]
+        let odd_outline: [f32; 5] = [-1.0, -1.0, 1.0, -1.0, 1.0]
         let odd_err = try { s.extrude_2d("OddOutline", odd_outline, no_holes.view_of(), 1.0, ExtrudeOptions {})?; BA_OK } catch { BaError { status } => status }
         assert odd_err == BA_INVALID_ARGUMENT
 
@@ -983,8 +983,9 @@ test "material glTF extras typed setters merge remove clear parse and hollow tub
         m.set_extra_str("s", "hi")?
         m.set_extra_vec3("v3", [1.0, 2.0, 3.0])?
         m.set_extra_vec4("v4", [1.0, 2.0, 3.0, 4.0])?
+        m.set_extra_vec3("vz", [-0.0, 1.0, -0.0])?
+        m.set_extra_vec4("vw", [-0.0, 0.0, 1.0, -0.0])?
         let raw = m.extras_json()?
-        assert !raw.contains("-0")
         let parsed = ft_parse_json(raw)
         assert parsed.is_some()
         match parsed {
@@ -994,11 +995,50 @@ test "material glTF extras typed setters merge remove clear parse and hollow tub
                 assert ft_bool_value(v.clone(), "c") == .Some(true)
                 assert ft_num_f64(v.clone(), "f") == .Some(0.25)
                 assert ft_num_f64(v.clone(), "zero") == .Some(0.0)
+                match ft_field(v.clone(), "zero") {
+                    .Some(.Number { value }) => {
+                        assert !value.text.starts_with("-")
+                        assert value.text == "0" || value.text == "0.0"
+                    }
+                    _ => assert false,
+                }
                 assert ft_num_f64(v.clone(), "n") == .Some(42.0)
                 assert ft_bool_value(v.clone(), "ok") == .Some(true)
                 assert ft_str_value(v.clone(), "s") == .Some("hi")
                 assert ft_list_len(v.clone(), "v3") == .Some(3)
                 assert ft_list_len(v.clone(), "v4") == .Some(4)
+                match ft_field(v.clone(), "vz") {
+                    .Some(.List { items }) => {
+                        assert items.len() == 3u64
+                        match items[0u64].clone() {
+                            .Number { value } => assert !value.text.starts_with("-"),
+                            _ => assert false,
+                        }
+                        match items[2u64].clone() {
+                            .Number { value } => assert !value.text.starts_with("-"),
+                            _ => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
+                match ft_field(v.clone(), "vw") {
+                    .Some(.List { items }) => {
+                        assert items.len() == 4u64
+                        match items[0u64].clone() {
+                            .Number { value } => assert !value.text.starts_with("-"),
+                            _ => assert false,
+                        }
+                        match items[1u64].clone() {
+                            .Number { value } => assert !value.text.starts_with("-"),
+                            _ => assert false,
+                        }
+                        match items[3u64].clone() {
+                            .Number { value } => assert !value.text.starts_with("-"),
+                            _ => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
             },
             .None => {},
         }

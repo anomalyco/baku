@@ -1640,9 +1640,15 @@ priv fn decode(bytes: [u8], external: [(str, Vec<u8>)], fps: f64) -> Result<ba_c
     for mi in 0..mats_json.len() {
         let mat_json = mats_json[mi].clone()
         let mname = nonempty_or(ba_commands.jv.str_at(mat_json, "name"), "Material_${mi}")
-        let mat = ba_commands.assets.model.Material.default_mat(mname)
-        if ba_commands.jv.has_non_null(mat_json.clone(), "extras") {
-            mat.extras = ba_commands.assets.model.non_empty_extras_object(ba_commands.jv.get_or_null(mat_json.clone(), "extras"))
+        let mat = ba_commands.assets.model.Material.default_mat(mname.clone())
+        if ba_commands.jv.has(mat_json.clone(), "extras") {
+            match ba_commands.assets.model.decode_extras_object(ba_commands.jv.get_or_null(mat_json.clone(), "extras")) {
+                .Ok(opt) => match opt {
+                    .Some(obj) => mat.extras = .Some(obj),
+                    .None => mat.extras = .None,
+                },
+                .Err(msg) => return .Err(ce("material '${mname}': ${msg}")),
+            }
         }
         let pbr = ba_commands.jv.get_or_null(mat_json, "pbrMetallicRoughness")
         mat.base_color = f32_4_opt(ba_commands.jv.opt_f64_list(pbr, "baseColorFactor")?, [1.0f32, 1.0f32, 1.0f32, 1.0f32])
@@ -3282,15 +3288,11 @@ pub fn write_model_gltf(model: ba_commands.assets.model.Model, y_up: bool, embed
             oset(mut m, "extensions", move mat_exts)
         }
         match mat.extras.clone() {
-            .Some(ex) => {
-                if ex.clone() is .Object { keys, values: _ } {
-                    if keys.len() > 0u64 {
-                        oset(mut m, "extras", move ex)
-                    }
-                } else {
-                    return .Err(ce("material '${mat.name}' extras must be a JSON object | fix: store a JSON object in gltf2_extras"))
-                }
-            }
+            .Some(ex) => match ba_commands.assets.model.decode_extras_object(ex) {
+                .Ok(.Some(obj)) => oset(mut m, "extras", move obj),
+                .Ok(.None) => {}
+                .Err(msg) => return .Err(ce("material '${mat.name}': ${msg}")),
+            },
             .None => {}
         }
         ba_commands.jv.push(mut mats_json, move m)

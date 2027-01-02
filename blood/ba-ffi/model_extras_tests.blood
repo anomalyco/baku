@@ -320,6 +320,40 @@ priv fn met_add_material(h: u64, id: u32, name: str) -> () needs { FfiOs } fails
     scene_put(s_idx, s_bid, move st)
 }
 
+priv fn met_get_extras_status(h: u64, mat_id: u32) -> BaStatus needs { std.Unsafe, FfiOs } {
+    let lenp = met_alloc_zero(8u64)
+    defer FfiOs.free(lenp)
+    let res = try impl_ba_material_get_extras_json(h, mat_id, 0u64, 0u64, lenp)
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn met_set_stored_extras(h: u64, mat_id: u32, v: IdProp) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(h)?
+    let .Some(mi) = st.find_material_idx(mat_id) else {
+        scene_put(s_idx, s_bid, move st)
+        fail err_invalid("material index")
+    }
+    st.materials[mi].idprops.insert("gltf2_extras".clone(), v.clone())
+    scene_put(s_idx, s_bid, move st)
+}
+
+priv fn met_json_num_f64(item: std.json.Value) -> Option<f64> {
+    match item {
+        .Number { value } => {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            parsed
+        }
+        _ => .None,
+    }
+}
+
 priv fn met_pbr_valid() -> BaPbr {
     BaPbr {
         base_color: [0.8f32, 0.8f32, 0.8f32],
@@ -440,6 +474,25 @@ test "tube_path uniform radii apex radii_xy up and validation" {
         assert met_bad_edges(xym) == 0u64
         assert met_normals_finite(xym)
         assert met_mesh_volume(xym) > 0.0f64
+
+        let needle_path: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        let needle_radii: [f32; 2] = [0.0001f32, 0.0f32]
+        let nrp = met_alloc_f32(needle_radii)
+        defer FfiOs.free(nrp)
+        let needle_id = met_tube(h, "NeedleTube", needle_path, 2u64, 0.1f32, nrp, 1u32, 4u32, 0u64, BA_SWEEP_CAPS)?
+        let nm = met_mesh_copy(h, needle_id)?
+        assert nm.normals.len() == nm.positions.len()
+        let saw_apex_n = false
+        for i in 0u64..nm.normals.len() {
+            let n = nm.normals[i]
+            let len = std.f32.sqrt(n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64])
+            assert std.f32.abs(len - 1.0f32) < 1e-5f32
+            if nm.positions[i][2u64] == 1.0f32 {
+                saw_apex_n = true
+                assert n[2u64] > 0.999f32
+            }
+        }
+        assert saw_apex_n
 
         let out = met_alloc_zero(4u64)
         defer FfiOs.free(out)
@@ -607,12 +660,60 @@ test "material extras merge replace clear buffer roundtrip and validation" {
         write_BaPbr(pbr_ptr, met_pbr_valid())?
         impl_ba_scene_set_pbr(h, 7u32, pbr_ptr)?
         let after_pbr = met_get_extras(h, 7u32)?
-        assert after_pbr.contains("\"overdriveTint\"")
-        let tint_ok = match met_json_field(after_pbr, "overdriveTint") {
-            .Some(.List { items }) => items.len() == 3u64,
-            _ => false,
+        match met_json_field(after_pbr, "overdriveTint") {
+            .Some(.List { items }) => {
+                assert items.len() == 3u64
+                assert met_json_num_f64(items[0u64].clone()) == .Some(0.25f64)
+                assert met_json_num_f64(items[1u64].clone()) == .Some(0.5f64)
+                assert met_json_num_f64(items[2u64].clone()) == .Some(0.75f64)
+            }
+            _ => assert false,
         }
-        assert tint_ok
+    }
+}
+
+test "material extras reject malformed stored values duplicates and recover" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        met_add_material(h, 7u32, "ExtrasMat")?
+        let malformed_texts: [str; 2] = ["[]", "not json"]
+        for i in 0u64..2u64 {
+            met_set_stored_extras(h, 7u32, IdProp.Text { value: malformed_texts[i].clone() })?
+            assert met_get_extras_status(h, 7u32) == BaStatus.InvalidArgument
+            assert met_set_extras(h, 7u32, "{\"a\":1}", 1u32) == BaStatus.InvalidArgument
+            assert met_set_extras(h, 7u32, "{\"a\":1}", 0u32) == BaStatus.Ok
+            assert met_get_extras(h, 7u32)? == "{\"a\":1}"
+            met_set_stored_extras(h, 7u32, IdProp.Text { value: malformed_texts[i].clone() })?
+            assert met_set_extras(h, 7u32, "{}", 0u32) == BaStatus.Ok
+            assert met_get_extras(h, 7u32)? == "{}"
+        }
+        met_set_stored_extras(h, 7u32, IdProp.Int { value: 42i64 })?
+        assert met_get_extras_status(h, 7u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "{\"a\":1}", 1u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "{\"a\":1}", 0u32) == BaStatus.Ok
+        assert met_get_extras(h, 7u32)? == "{\"a\":1}"
+        met_set_stored_extras(h, 7u32, IdProp.Int { value: 42i64 })?
+        assert met_set_extras(h, 7u32, "{}", 0u32) == BaStatus.Ok
+        assert met_get_extras(h, 7u32)? == "{}"
+        let dup_cases: [str; 3] = ["{\"x\":1,\"x\":2}", "{\"a\":{\"x\":1,\"x\":2}}", "{\"a\":[{\"x\":1,\"x\":2}]}"]
+        for i in 0u64..3u64 {
+            assert met_set_extras(h, 7u32, dup_cases[i].clone(), 1u32) == BaStatus.InvalidArgument
+            assert met_set_extras(h, 7u32, dup_cases[i].clone(), 0u32) == BaStatus.InvalidArgument
+        }
+    }
+}
+
+test "shape preflight rejects huge segment counts cleanly" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        let out = met_alloc_zero(4u64)
+        defer FfiOs.free(out)
+        let path3: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0]
+        assert met_tube_status(h, "HugeTube", path3, 3u64, 0.5f32, 0u64, 0u32, 400000000u32, 0u64, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+        let outline: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+        assert met_extrude_status(h, "HugeBevel", outline, 4u64, 0u64, 0u64, 0u64, 0u64, 0.0f32, 1.0f32, 0.1f32, 500000000u32, BA_EXTRUDE_CAPS, out) == BaStatus.InvalidArgument
     }
 }
 

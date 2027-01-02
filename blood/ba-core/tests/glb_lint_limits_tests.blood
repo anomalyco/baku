@@ -2881,8 +2881,30 @@ priv fn tgl_run_glb_material_extras() -> Result<(), ba_core.Error> needs { std.s
     }
     assert ba_core.j_eq(merged_fresh, ba_core.j_parse("{\"x\":null}")?)
     assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("{}")?)?.is_none()
-    assert ba_core.glb.merge_material_extras(Option<std.json.Value>.Some(ba_core.j_str("bad")), ba_core.j_parse("{}")?)?.is_none()
+    assert ba_core.glb.merge_material_extras(Option<std.json.Value>.Some(ba_core.j_str("bad")), ba_core.j_parse("{}")?).is_err()
     assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("[1]")?).is_err()
+    assert ba_core.glb.parse_material_extras("{\"x\":1,\"x\":2}").is_err()
+    assert ba_core.glb.parse_material_extras("{\"a\":{\"x\":1,\"x\":2}}").is_err()
+    assert ba_core.glb.parse_material_extras("{\"a\":[{\"x\":1,\"x\":2}]}").is_err()
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_str("{\"x\":1,\"x\":2}")).is_none()
+    assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("{\"x\":1,\"x\":2}")?).is_err()
+    assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("{\"a\":{\"x\":1,\"x\":2}}")?).is_err()
+    assert ba_core.glb.merge_material_extras(Option<std.json.Value>.Some(ba_core.j_parse("{\"x\":1,\"x\":2}")?), ba_core.j_parse("{}")?).is_err()
+    let dup_cases: [str; 2] = ["{\"x\":1,\"x\":2}", "{\"a\":{\"x\":1,\"x\":2}}"]
+    let di = 0u64
+    while di < 2u64 {
+        let dup_v = ba_core.j_parse(dup_cases[di])?
+        let path_dup = ba_core.path_join(dir.clone(), "bad_dup_${di}.glb")
+        let dup_notes = tgl_glb_notes_extras(dup_v)
+        let dup_entities = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.EntityNote>()
+        let dup_options = ba_core.glb.ExportOptions.default()
+        let dup_res = ba_core.glb.export_with(tgl_glb_scene(), path_dup, true, move dup_notes, move dup_entities, move dup_options)
+        match dup_res {
+            .Err(_) => {}
+            .Ok(_) => return .Err(ba_core.err("duplicate-key material extras must be rejected")),
+        }
+        di += 1u64
+    }
     tgl_fdrop(dir)
     .Ok(())
 }

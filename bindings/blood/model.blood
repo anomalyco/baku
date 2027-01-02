@@ -355,10 +355,12 @@ priv fn catmull_rom(pts: [f32], dim: u64, segments: u32, closed: bool) -> Vec<f3
         let raw = std.u64.checked_mul(n - 1u64, segments.to_u64()) ?? fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: too many output points | fix: lower the point or segment count" }
         std.u64.checked_add(raw, 1u64) ?? fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: too many output points | fix: lower the point or segment count" }
     }
-    if total > std.u32.MAX.to_u64() {
+    let floats = std.u64.checked_mul(total, dim) ?? fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: output float count overflow | fix: lower the point or segment count" }
+    let bytes = std.u64.checked_mul(floats, 4u64) ?? fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: output byte count overflow | fix: lower the point or segment count" }
+    if bytes > std.i64.MAX.to_u64() {
         fail BaError { status: BA_INVALID_ARGUMENT, said: "spline: output point count overflow | fix: lower the point or segment count" }
     }
-    let out = Vec.with_capacity<f32>(total * dim)
+    let out = Vec.with_capacity<f32>(floats)
     if closed {
         for i in 0u64..n {
             let p0 = fpts[(i + n - 1u64) % n]

@@ -131,27 +131,93 @@ pub fn Material.default_mat(name: str) -> Material {
     }
 }
 
+/// Recursively validate a material extras JSON value: finite numbers, matching
+/// object key/value lengths and no duplicate keys in any JSON object.
+pub fn validate_extras_value(v: std.json.Value) -> Result<(), str> {
+    match v {
+        .Number { value } => {
+            let parsed_opt: Option<f64> = try {
+                .Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match parsed_opt {
+                .Some(x) => if !std.f64.is_finite(x) {
+                    return .Err("material extras contains a non-finite JSON number | fix: pass finite JSON numbers")
+                },
+                .None => return .Err("material extras contains an invalid JSON number | fix: pass valid JSON"),
+            }
+            .Ok(())
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                validate_extras_value(items[i].clone())?
+            }
+            .Ok(())
+        }
+        .Object { keys, values } => {
+            if keys.len() != values.len() {
+                return .Err("material extras JSON object is malformed | fix: pass a valid JSON object")
+            }
+            let seen = std.BTreeMap.new<str, bool>()
+            for i in 0u64..keys.len() {
+                let k = keys[i].clone()
+                if seen.contains(k.clone()) {
+                    return .Err("material extras contains duplicate JSON key '${k}' | fix: keep each key once per JSON object")
+                }
+                seen.insert(k.clone(), true)
+                validate_extras_value(values[i].clone())?
+            }
+            .Ok(())
+        }
+        .Null => .Ok(())
+        .Bool { value: _ } => .Ok(())
+        .Str { value: _ } => .Ok(())
+    }
+}
+
+/// Decode a canonical material extras value, requiring a validated JSON object.
+/// Returns .None for an empty object.
+pub fn decode_extras_object(v: std.json.Value) -> Result<Option<std.json.Value>, str> {
+    let keys_len = match v.clone() {
+        .Object { keys, values: _ } => keys.len(),
+        _ => return .Err("material extras must be a JSON object | fix: pass a JSON object such as {\"key\":1}"),
+    }
+    validate_extras_value(v.clone())?
+    if keys_len == 0u64 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(v.clone()))
+}
+
+/// Decode a gltf2_extras IDProperty value (JSON object string or JSON object).
+/// Returns .None for an empty object.
+pub fn decode_extras_idprop(v: std.json.Value) -> Result<Option<std.json.Value>, str> {
+    match v.clone() {
+        .Str { value: s } => {
+            match ba_commands.jv.parse(s) {
+                .Ok(parsed) => return decode_extras_object(parsed),
+                .Err(_) => return .Err("material gltf2_extras is not valid JSON | fix: store a JSON object string"),
+            }
+        }
+        .Object { keys: _, values: _ } => return decode_extras_object(v),
+        _ => return .Err("material gltf2_extras must be a JSON object string | fix: store a JSON object string"),
+    }
+}
+
 /// Keep only a non-empty JSON object as glTF material extras.
 pub fn non_empty_extras_object(v: std.json.Value) -> Option<std.json.Value> {
-    if v.clone() is .Object { keys, values: _ } {
-        if keys.len() > 0u64 {
-            return .Some(v.clone())
-        }
+    match decode_extras_object(v) {
+        .Ok(obj) => obj,
+        .Err(_) => .None,
     }
-    .None
 }
 
 /// Parse the gltf2_extras IDProperty (JSON string or object) into a non-empty object.
 pub fn parse_extras_idprop(v: std.json.Value) -> Option<std.json.Value> {
-    match v.clone() {
-        .Str { value: s } => {
-            match ba_commands.jv.parse(s) {
-                .Ok(parsed) => return non_empty_extras_object(parsed)
-                .Err(_) => return .None
-            }
-        }
-        .Object { keys: _, values: _ } => return non_empty_extras_object(v)
-        _ => return .None
+    match decode_extras_idprop(v) {
+        .Ok(obj) => obj,
+        .Err(_) => .None,
     }
 }
 

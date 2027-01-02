@@ -2652,10 +2652,11 @@ BaStatus ba_scene_liquid_ex(BaScene scene, const char *preset, uint32_t material
                             const char *nested_export_dir);
 /* Loft rings: points holds total_points XYZ triples; ring_lengths holds the
  * vertex count of each of ring_count consecutive rings and must sum to
- * total_points. Each ring has 1 vertex (shared apex) or 3 or more. Every
- * point must be finite. flags is a bitwise OR of BA_LOFT_CAP_START,
- * BA_LOFT_CAP_END and BA_LOFT_CLOSED. name is a non-empty unique UTF-8 mesh
- * name; out_id is required. */
+ * total_points. Each ring has 1 vertex (shared apex) or 3 or more; a 1-point
+ * ring, or an all-coincident end ring on an open loft, collapses to a shared
+ * apex. Every point must be finite. flags is a bitwise OR of
+ * BA_LOFT_CAP_START, BA_LOFT_CAP_END and BA_LOFT_CLOSED. name is a non-empty
+ * unique UTF-8 mesh name; out_id is required. */
 BaStatus ba_scene_loft(BaScene scene, const char *name,
                        const float *points, size_t total_points,
                        const uint32_t *ring_lengths, size_t ring_count,
@@ -2664,9 +2665,9 @@ BaStatus ba_scene_loft(BaScene scene, const char *name,
  * 0 uses constant radius (radii is ignored and may be NULL); stride 1 reads
  * path_count radii (0 at an open end gives a shared apex tip); stride 2 reads
  * 2 * path_count X/Y radii (both 0 at an open end gives a shared apex tip).
- * Other strides are invalid. segments >= 3. up is NULL or 3 finite non-zero
- * floats. flags is BA_SWEEP_CAPS | BA_SWEEP_CLOSED. name, out_id and finite
- * path contract as for ba_scene_loft. */
+ * Other strides are invalid. segments >= 3. up is NULL or a finite, non-zero
+ * three-component vector. flags is BA_SWEEP_CAPS | BA_SWEEP_CLOSED. name,
+ * out_id and finite path contract as for ba_scene_loft. */
 BaStatus ba_scene_tube_path(BaScene scene, const char *name,
                             const float *path, size_t path_count,
                             float radius, const float *radii, uint32_t radius_stride,
@@ -2678,8 +2679,8 @@ BaStatus ba_scene_tube_path(BaScene scene, const char *name,
  * (0 at an open end gives a shared apex tip). twist_deg is a total twist in
  * degrees distributed along the path; twists_deg is NULL or path_count finite
  * per-point twist angles (do not combine non-zero twist_deg with non-NULL
- * twists_deg). up is NULL or 3 finite non-zero floats. flags is
- * BA_SWEEP_CAPS | BA_SWEEP_CLOSED. */
+ * twists_deg). up is NULL or a finite, non-zero three-component vector.
+ * flags is BA_SWEEP_CAPS | BA_SWEEP_CLOSED. */
 BaStatus ba_scene_sweep_with(BaScene scene, const char *name,
                              const float *profile, size_t profile_count,
                              const float *path, size_t path_count,

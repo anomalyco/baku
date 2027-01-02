@@ -369,6 +369,8 @@ pub fn Mat.remove_extra(m: Mat, key: str) -> Mat needs { Baku } fails { BaError 
                 std.json.ObjectBuilder.push(mut out, keys[i].clone(), values[i].clone())
             }
         }
+    } else {
+        fail rejected(BA_INVALID_ARGUMENT, "material extras must be a JSON object | fix: rewrite it with replace_extras_json")
     }
     let updated = std.json.ObjectBuilder.finish(move out)
     m.replace_extras_json(std.json.encode(updated))?

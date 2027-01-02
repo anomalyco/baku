@@ -93,7 +93,7 @@ test "material gltf2_extras persists through blend encode and reload" {
             }
         }
         assert got_text.len() > 4096u64
-        assert got_text == rich_text
+        assert got_text == ba_commands.jv.encode_sorted(rich.clone())
         let parsed = match ba_commands.jv.parse(got_text) {
             .Ok(v) => v
             .Err(_) => {
@@ -119,5 +119,155 @@ test "material gltf2_extras persists through blend encode and reload" {
             }
         }
         assert ba_commands.jv.eq_val(part_got, ba_commands.jv.str_v("Body"))
+    }
+}
+
+priv fn host_encode_is_err(eng: ba_commands.dom.NativeEngine) -> bool needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
+    match encode_cmd_engine_blend_rooted(eng, false, .None) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "non-material gltf2_extras array does not abort blend encode" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs } {
+        let eng = match ba_commands.dom.NativeEngine.new() {
+            .Ok(e) => e,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let obj = match eng.create(ba_commands.dom.Kind.Object, "ExtrasObject") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let arr = match ba_commands.jv.parse("[\"tag\"]") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert eng.idprop_set(obj, "gltf2_extras", arr).is_ok()
+        match encode_cmd_engine_blend_rooted(eng, false, .None) {
+            .Ok(bytes) => assert bytes.len() > 12u64,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "material gltf2_extras malformed values are rejected on encode" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs } {
+        let bad_values = Vec.new<std.json.Value>()
+        bad_values.push(ba_commands.jv.str_v("not json"))
+        bad_values.push(ba_commands.jv.str_v("[]"))
+        bad_values.push(ba_commands.jv.i64_v(42i64))
+        bad_values.push(ba_commands.jv.str_v("{\"x\":1,\"x\":2}"))
+        for i in 0u64..bad_values.len() {
+            let eng = match ba_commands.dom.NativeEngine.new() {
+                .Ok(e) => e,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let mat = match eng.create(ba_commands.dom.Kind.Material, "BadMat") {
+                .Ok(h) => h,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert eng.idprop_set(mat, "gltf2_extras", bad_values[i].clone()).is_ok()
+            assert host_encode_is_err(eng)
+        }
+        let eng_bytes = match ba_commands.dom.NativeEngine.new() {
+            .Ok(e) => e,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat_bytes = match eng_bytes.create(ba_commands.dom.Kind.Material, "RawMat") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let raw: [u8] = [123u8, 125u8]
+        assert eng_bytes.idprop_set_bytes(mat_bytes, "gltf2_extras", raw).is_ok()
+        assert host_encode_is_err(eng_bytes)
+    }
+}
+
+test "object-valued gltf2_extras canonicalizes to JSON string and round-trips" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs } {
+        let eng = match ba_commands.dom.NativeEngine.new() {
+            .Ok(e) => e,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat = match eng.create(ba_commands.dom.Kind.Material, "MatObjExtras") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let obj_val = match ba_commands.jv.parse("{\"a\": 1}") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert eng.idprop_set(mat, "gltf2_extras", obj_val.clone()).is_ok()
+        let bytes = match encode_cmd_engine_blend_rooted(eng, false, .None) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert bytes.len() > 12u64
+        assert std.bytes.starts_with(bytes.view_of(), b"BLENDER")
+        let reopened = match cmd_engine_from_blend_bytes(bytes.view_of(), "", false) {
+            .Ok(e) => e,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mats = reopened.doc.materials
+        let got = match host_material_prop(mats.view_of(), "MatObjExtras", ba_commands.assets.model.GLTF_EXTRAS_IDPROP) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                ba_commands.jv.null_v()
+            }
+        }
+        let got_text = match got {
+            .Str { value } => value.clone(),
+            _ => {
+                assert false
+                "".clone()
+            }
+        }
+        assert got_text == ba_commands.jv.encode_sorted(obj_val.clone())
+        let parsed = match ba_commands.jv.parse(got_text) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                ba_commands.jv.null_v()
+            }
+        }
+        assert ba_commands.jv.eq_val(parsed, obj_val)
     }
 }
