@@ -562,7 +562,7 @@ pub fn pool_estimate(env: FarmEnv, opts: PoolUpOpts) -> Result<str, FarmError> n
     w.field_u64("new", new_count); w.field_u64("reusable_if_ready", reusable)
     w.key("reservation"); w.begin_obj(); w.field_u64("unit_micro", pre.plan.unit_micro); w.field_u64("additional_micro", pre.plan.additional_micro)
     w.field_u64("hourly_micro", pre.plan.hourly_micro); w.field_u64("total_micro", pre.plan.total_micro); w.field_u64("reserve_s", pre.plan.reserve_s); w.end_obj()
-    w.field_u64("max_lifetime_s", cfg.limits.max_lifetime_s); if rgn.len() > 0u64 { w.field_str("region", rgn) }
+    let eff_rgn = if rgn.len() > 0u64 { rgn } else { win.region_name.clone() }; w.field_u64("max_lifetime_s", cfg.limits.max_lifetime_s); if eff_rgn.len() > 0u64 { w.field_str("region", eff_rgn) }
     if v_id.len() > 0u64 { w.field_str("volume_id", v_id); w.field_str("volume_mount", v_mnt) }; if opts.image.len() > 0u64 { w.field_str("image", opts.image) }
     w.end_obj(); .Ok(JsonWriter.finish(move w))
 }

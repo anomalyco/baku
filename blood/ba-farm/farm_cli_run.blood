@@ -311,7 +311,7 @@ priv fn cfr_call_permit(g: cf_Globals, globals_bsl: [u8], req_id: str, cmd: str,
             return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "cannot watch render signals", "", .None, pretty))) } }
     let result: Result<str, (i32, str)> = .Ok("".clone()); let done = false
     while !done {
-        let pr = FarmOs.fd_poll(fd.to_i32(), FOS_POLL_IN, 50i32)
+        let pr = ba_supervisor.sos_sock_poll_read(fd, 50u64)
         if pr == 0i32 {
             let sig_opt: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
             if sig_opt is .Some(_) { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "render interrupted", "", .None, pretty))); break }
@@ -373,7 +373,7 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
     if has_manual && manual_dry { return cf_farm_fail(farm_err(.Invalid, "--dry-run requires --provider NAME; see ba farm --help"), pretty) }
     if !has_manual && sel.dry_run {
         let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
-        return match pool_estimate(env.clone(), opts) { .Ok(js) => { cf_print_json(js, pretty); 0 }, .Err(e) => cf_farm_fail(e, pretty) }
+        return match cf_estimate_or_forward(env.clone(), g.clone(), opts) { .Ok(js) => { cf_print_json(js, pretty); 0 }, .Err(e) => cf_farm_fail(e, pretty) }
     }; let params_s = match FarmCli.coerce_params(cmd.clone(), tokens.clone(), true) { .Ok(v) => v, .Err(t) => return cfr_err_tuple(t, pretty) }
     let params_v = try { std.json.decode_value_bytes(std.bytes.of_str(params_s.clone()), 64u64)? } catch {
         std.json.Bad { .. } => return cf_farm_fail(farm_err(.Protocol, "invalid coerced parameters"), pretty) }
@@ -468,7 +468,7 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
         return cf_print_error("VALIDATION_ERROR", "cannot combine --worker with cloud --provider/--invite; cloud runs select a pod automatically", "", 0i32, pretty)
     }; let dry = if has_cloud { if has_manual { false } else { sel.dry_run } } else { false }; if dry {
         let po = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
-        return match pool_estimate(env.clone(), po) { .Ok(js) => { cf_print_json(js, pretty); 0 }, .Err(e) => cf_farm_fail(e, pretty) }
+        return match cf_estimate_or_forward(env.clone(), g.clone(), po) { .Ok(js) => { cf_print_json(js, pretty); 0 }, .Err(e) => cf_farm_fail(e, pretty) }
     }; let explicit_session = g.has_session || match FarmEnv.get(env.clone(), "BAKU_SESSION") { .Some(s) => s.len() > 0u64, .None => false }
     let guard = ""; let scoped_bsl = globals_bsl.clone(); if !explicit_session {
         guard = "run-${ba_supervisor.sos_getpid()}-${ba_supervisor.sos_random_hex(4u64)}"; scoped_bsl = cfr_bsl_session(globals_bsl.clone(), guard.clone())
@@ -486,7 +486,8 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
             match rr { .Ok(n) => if n == 0u64 { break }, .Err(e) => return cf_farm_fail(farm_err(.Io, "reading stdin: ${std.sys.IoKind.message(e.kind)}"), pretty) }
         }; let txt_res: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(move b)
         match txt_res { .Ok(t) => inline_code = .Some(t), .Err(_) => return cf_farm_fail(farm_err(.Io, "reading stdin: stream did not contain valid UTF-8"), pretty) }
-    }; let ext = match cfr_req_ext(opts.ext_sources.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    }; let ext0 = match cfr_req_ext(opts.ext_sources.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+    let ext = match ext_prefetch_urls_to_cache(env.clone(), ext0.view_of()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     let work_cwd = match opts.root.clone() { .Some(r) => cf_abs(r, cwd.clone()), .None => cwd.clone() }; let asset_root: Option<str> = match opts.root.clone() {
         .Some(r) => .Some(cf_abs(r, cwd.clone())),
         .None => match FarmEnv.get(env.clone(), "BAKU_FARM_ASSET_ROOT") { .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None }, .None => .None },

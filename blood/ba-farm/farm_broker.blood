@@ -12,7 +12,7 @@ pub struct BrokerPeer {
     pub health_status: str, pub ineligibility: Option<str>, pub reason: Option<str>, pub disconnected_at_ms: Option<u64>,
     pub grace_ms: u64, pub invite_id: Option<Id16>, pub expires_at_s: u64, pub ext_caps: ExtCaps,
     pub max_scene_bytes: Option<u64>, pub read_only: bool, pub connected: bool, pub last_rx_ms: u64, pub conn_gen: u64,
-    pub cached_digests_count: u64, pub bytes_uploaded: u64, pub hb_staging: bool, pub hello_ok: bool = true,
+    pub cached_digests_count: u64, pub bytes_uploaded: u64, pub hb_staging: bool, pub hello_ok: bool = true, pub cached_digests: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
 }
 pub struct BrokerLane {
     pub peer_id: [u8; 32], pub verified: u64, pub retries: u64, pub stale: u64, pub home_bytes: u64, pub peer_bytes: u64,
@@ -41,7 +41,7 @@ pub struct BrokerRun {
     pub started_ms: Option<u64>, pub finished_ms: Option<u64>, pub error_code: str, pub error_msg: str, pub stage: str,
     pub cancelled_predispatch: bool, pub home_bytes_total: u64, pub peer_bytes_total: u64, pub cache_hit_bytes_total: u64,
     pub p2p_succeeded_total: u64, pub p2p_fallbacks_total: u64, pub allowed_peers: Vec<[u8; 32]>,
-    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64, pub final_inspect: Option<JobInspect> = .None, pub final_winners: Vec<Option<[u8; 32]>> = Vec.new<Option<[u8; 32]>>(), pub manifest_len: u64 = 0u64,
+    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64, pub final_inspect: Option<JobInspect> = .None, pub final_winners: Vec<Option<[u8; 32]>> = Vec.new<Option<[u8; 32]>>(), pub manifest_len: u64 = 0u64, pub seed_chunks: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
 }
 pub struct BrokerState {
     pub home_id: [u8; 32], pub seed: [u8; 32], pub epoch: u64, pub policy: FarmPolicy, pub paths: FarmPaths,
@@ -229,7 +229,7 @@ pub fn broker_peer_set_status(mut st: BrokerState, peer_id: [u8; 32], yielded: b
 }
 pub fn broker_peer_set_cache(mut st: BrokerState, peer_id: [u8; 32], eviction_gen: u64, warm_blobs: Vec<[u8; 32]>) -> bool {
     let .Some(pi) = bk_peer_index(st, peer_id) else { return false }
-    st.peers[pi].cached_digests_count = warm_blobs.len(); st.sched.report_cache(peer_id, eviction_gen, warm_blobs.clone())
+    st.peers[pi].cached_digests_count = warm_blobs.len(); let ok = st.sched.report_cache(peer_id, eviction_gen, warm_blobs.clone()); if ok { st.peers[pi].cached_digests = warm_blobs.clone() }; ok
 }
 pub fn broker_set_reason(mut st: BrokerState, reason: Option<str>) -> () { st.reason = reason.clone() }
 pub fn broker_set_local_cache(mut st: BrokerState, used_bytes: u64, budget_bytes: u64, chunks: u64, evictions: u64, stale_rejections: u64) -> () {
@@ -473,23 +473,7 @@ pub fn broker_cancel_run(mut st: BrokerState, run_id: Id16, now_ms: u64) -> (Can
     }
     st.changed_seq = st.changed_seq + 1u64; (outcome, evs)
 }
-priv fn bk_build_grant(mut st: BrokerState, job_id: u64) -> Option<(u64, [u8; 32], Vec<u8>, Vec<[u8; 32]>)> {
-    let .Some(ri) = bk_run_by_job(st, job_id) else { return .None }
-    let producer = match st.runs[ri].swarm_producer { .Some(p) => p, .None => return .None }
-    let manifest = st.runs[ri].manifest_digest; let cloud_run = st.runs[ri].cloud_only; let allow = st.runs[ri].allowed_peers.clone()
-    let roster = Vec.new<SwarmRosterEntry>(); let peer_ids = Vec.new<[u8; 32]>()
-    for i in 0..st.peers.len() {
-        let p = st.peers[i].clone()
-        if p.id == st.home_id || !p.connected || p.ineligibility is .Some(_) || st.revoked_peers.contains(p.id) { continue }
-        if !allow.contains(p.id) { continue }
-        if cloud_run != p.role_cloud { continue }
-        roster.push(SwarmRosterEntry { peer_id: p.id, epoch: p.epoch, cluster_id: p.cluster_id.clone(), routes: p.routes.clone() }); peer_ids.push(p.id)
-    }
-    if roster.len() == 0u64 || !peer_ids.contains(producer) || st.runs[ri].swarm_last_issued == std.u64.MAX { return .None }
-    let issued = st.runs[ri].swarm_last_issued + 1u64; st.runs[ri].swarm_last_issued = issued
-    let signed = swarm_grant_sign(st.seed, st.home_id, job_id, issued, manifest, roster)
-    .Some((issued, manifest, signed, peer_ids))
-}
+priv fn bk_build_grant(mut st: BrokerState, job_id: u64) -> Option<(u64, [u8; 32], Vec<u8>, Vec<[u8; 32]>)> { broker_build_grant_for_run(mut st, job_id) }
 pub fn broker_build_swarm_grant(mut st: BrokerState, job_id: u64) -> Option<(u64, [u8; 32], Vec<u8>, Vec<[u8; 32]>)> { bk_build_grant(mut st, job_id) }
 priv fn bk_payload_for_task(mut st: BrokerState, job_id: u64, task_id: u64, peer: [u8; 32], peer_hints: Vec<[u8; 32]>, now_ms: u64) -> Option<TaskPayload> {
     let .Some(ri) = bk_run_by_job(st, job_id) else { return .None }

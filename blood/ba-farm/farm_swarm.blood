@@ -85,6 +85,9 @@ pub fn SwarmAuthState.revoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) {
         let kept = Vec.new<SwarmRosterEntry>(); for e in g.body.roster { if !ct_eq_32(e.peer_id, peer) { kept.push(e.clone()) } }; g.body.roster = kept }) }
 pub fn SwarmAuthState.unrevoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) { st.revoked_peers.retain { p => !ct_eq_32(p, peer) } }
 pub fn SwarmAuthState.clear_active(mut st: SwarmAuthState) -> Vec<u64> { let ks = std.Map.keys(st.active); st.active = Map.new<u64, sw_ActiveGrant>(); ks }
+pub fn SwarmAuthState.reset_for_home_gen(mut st: SwarmAuthState) -> Vec<u64> { st.revoked_issued = Map.new<u64, u64>(); st.clear_active() }
+pub fn SwarmAuthState.has_seed_chunks(st: SwarmAuthState, job_id: u64) -> bool { match std.Map.get_view(st.active, job_id) { .Some(a) => a.body.seed_chunks.len() > 0u64, .None => false } }
+pub fn SwarmAuthState.allows_seed_chunk(st: SwarmAuthState, job_id: u64, d: [u8; 32]) -> bool { match std.Map.get_view(st.active, job_id) { .Some(a) => sw_digest_in(a.body.seed_chunks, d), .None => false } }
 pub fn SwarmAuthState.is_job_revoked(st: SwarmAuthState, job_id: u64, issued: u64) -> bool {
     match std.Map.lookup(st.revoked_issued, job_id) { .Some(rev) => issued <= rev, .None => false } }
 pub fn SwarmAuthState.authorize_pull(st: SwarmAuthState, caller_peer: [u8; 32], job_id: u64,
@@ -207,6 +210,7 @@ pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
                 let allowed = if need_auth {
                     match sw_reauthorize(auth, peer, authed, auth_job, auth_epoch, auth_token) { .Some(m) => ct_eq_32(m, digest), .None => false }
                 } else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, digest) }) } else { true }
+                if need_auth && sw_grant_has_seed_chunks(auth, auth_job) { allowed = false }
                 if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest }, false, stop); continue }
                 let bres = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_serve_manifest(c, digest) })
                 let bytes = match bres {
@@ -224,7 +228,8 @@ pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
                 let _ = offset; let _ = len; first_done = true; let member: Option<[u8; 32]> = .None; let allowed = true
                 if need_auth {
                     match sw_reauthorize(auth, peer, authed, auth_job, auth_epoch, auth_token) {
-                        .Some(m) => { member = .Some(m) }, .None => { allowed = false } } }
+                        .Some(m) => if sw_grant_has_seed_chunks(auth, auth_job) { allowed = sw_grant_allows_chunk(auth, auth_job, digest) } else { member = .Some(m) },
+                        .None => { allowed = false } } }
                 if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest }, false, stop); continue }
                 let rres = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_serve_chunk(mut c, use_allow, peer, digest, member) })
                 let raw = match rres {
@@ -247,6 +252,7 @@ pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
                 let allowed = if need_auth {
                     match sw_reauthorize(auth, peer, authed, auth_job, auth_epoch, auth_token) { .Some(m) => ct_eq_32(m, manifest), .None => false }
                 } else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, manifest) }) } else { true }
+                if need_auth && sw_grant_has_seed_chunks(auth, auth_job) { allowed = false }
                 if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest: manifest }, false, stop); continue }
                 let hb = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_have_bits(c, manifest) })
                 match hb {
@@ -374,11 +380,12 @@ priv fn sw_pull_chunks_from_source(net: NetHandle, cas: view std.sync.Shared<std
         match swarm_send_blob(net, sid, .BlobPull, amsg, false, cancel) {
             .Ok(_) => (),
             .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled { return .Err(e) }; return .Ok(.Failed) } } }
-    let pending_list = remaining.clone()
+    let seed_only = !home_source && use_auth && sw_grant_has_seed_chunks(auth, req.job_id); let pending_list = remaining.clone()
     for ti in 0u64..pending_list.len() {
         let d = pending_list[ti]
         if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
         if !home_source && sw_revoked(auth, req.job_id, req.grant_issued) { net.stream_reset(sid); if req.is_remote_only { return .Err(sw_cancelled()) }; return .Ok(.Failed) }
+        if seed_only && !sw_grant_allows_chunk(auth, req.job_id, d) { continue }
         let has = std.sync.Shared.with_mutex(cas, { mut c => c.has_chunk(d) })
         if has { let _ = sw_remove_digest(mut remaining, d); continue }
         let expected_len = match sw_chunk_len(m, d) {
@@ -451,7 +458,7 @@ priv fn sw_fetch_manifest_remote(net: NetHandle, req: SwarmFetchReq, max_bytes: 
     cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) -> Result<Vec<u8>, FarmError> needs { std.sys.Clock } {
     let self_id = net.peer_id(); let ordered = sw_order_peers(req, self_id)
-    if !req.is_gateway || req.is_remote_only {
+    if (!req.is_gateway && !sw_grant_has_seed_chunks(auth, req.job_id)) || req.is_remote_only {
         for i in 0u64..ordered.len() {
             if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
             if sw_revoked(auth, req.job_id, req.grant_issued) { if req.is_remote_only { return .Err(sw_cancelled()) }; break }
@@ -486,6 +493,8 @@ priv fn sw_fetch_core(net: NetHandle, cas: view std.sync.Shared<std.sync.Mutex<C
             match put {
                 .Ok(v) => if ct_eq_32(v.digest, req.manifest_digest) { v } else { return .Err(sw_err(.Corrupt, "swarm manifest digest mismatch")) },
                 .Err(e) => return .Err(sw_cas_err(e)), } } }
+    let max_cs = std.sync.Shared.with_mutex(cas, { c => c.chunk_size() })
+    for i in 0u64..m.chunks.len() { if m.chunks[i].len == 0u64 || m.chunks[i].len > max_cs { return .Err(sw_err(.Corrupt, "swarm manifest chunk size invalid")) } }
     let stats = SwarmFetchStats { total_bytes: m.total_bytes, cache_hit_bytes: 0u64, shared_hit_bytes: 0u64,
         peer_bytes: 0u64, home_bytes: 0u64, p2p_succeeded: 0u64, p2p_fallbacks: 0u64, stage_ms: 0u64,
         eviction_gen_start: 0u64, eviction_gen_end: 0u64 }

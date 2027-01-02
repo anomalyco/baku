@@ -28,7 +28,7 @@ pub struct CompleteMeta {
 pub struct SwarmRosterEntry { pub peer_id: [u8; 32], pub epoch: u64, pub cluster_id: str, pub routes: Vec<Route> }
 pub struct SwarmGrantBody {
     pub home_id: [u8; 32], pub job_id: u64, pub issued: u64, pub manifest: [u8; 32],
-    pub roster: Vec<SwarmRosterEntry>, pub sig: [u8; 64],
+    pub roster: Vec<SwarmRosterEntry>, pub sig: [u8; 64], pub seed_chunks: Vec<[u8; 32]> = Vec.new<[u8; 32]>(),
 }
 
 priv fn wm_opt_u64_put(mut w: BinWriter, v: Option<u64>) { match v { .Some(x) => { w.u8(1u8); w.u64_le(x) }, .None => w.u8(0u8) } }
@@ -204,9 +204,14 @@ priv fn wm_grant_msg(body: [u8]) -> Vec<u8> {
 }
 pub fn swarm_grant_sign(seed: [u8; 32], home_id: [u8; 32], job_id: u64, issued: u64,
     manifest: [u8; 32], roster: Vec<SwarmRosterEntry>) -> Vec<u8> {
-    let w = BinWriter.with_capacity(256u64)
+    swarm_grant_sign_chunks(seed, home_id, job_id, issued, manifest, roster, Vec.new<[u8; 32]>())
+}
+pub fn swarm_grant_sign_chunks(seed: [u8; 32], home_id: [u8; 32], job_id: u64, issued: u64,
+    manifest: [u8; 32], roster: Vec<SwarmRosterEntry>, seed_chunks: Vec<[u8; 32]>) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64 + seed_chunks.len() * 32u64)
     w.bytes32(home_id); w.u64_le(job_id); w.u64_le(issued); w.bytes32(manifest); w.var_u64(roster.len())
     for i in 0..roster.len() { wm_roster_put(mut w, roster[i]) }
+    w.var_u64(seed_chunks.len()); for i in 0..seed_chunks.len() { w.bytes32(seed_chunks[i]) }
     let body = w.finish(); let msg = wm_grant_msg(body.view_of()); let sig = ed25519_sign(seed, msg.view_of())
     let out = BinWriter.with_capacity(body.len() + 64u64); out.raw(body.view_of()); out.bytes64(sig); out.finish()
 }
@@ -216,11 +221,14 @@ pub fn swarm_grant_verify(bytes: [u8], expected_home: [u8; 32]) -> Result<SwarmG
     if n > c.remaining() / 42u64 { return .Err("truncated swarm grant roster") }
     let roster = Vec.with_capacity<SwarmRosterEntry>(n)
     for _ in 0..n { roster.push(wm_roster_get(mut c)?) }
+    let cn = c.var_u64()?; if cn > c.remaining() / 32u64 { return .Err("truncated swarm grant seed chunks") }
+    let seed_chunks = Vec.with_capacity<[u8; 32]>(cn)
+    for _ in 0..cn { seed_chunks.push(c.bytes32()?) }
     let sig = c.bytes64()?
     c.finish()?
     if !ct_eq_32(home_id, expected_home) { return .Err("swarm grant home mismatch") }
     if bytes.len() < 64u64 { return .Err("truncated swarm grant signature") }
     let body_len = bytes.len() - 64u64; let msg = wm_grant_msg(bytes[0u64..body_len])
     if !ed25519_verify(expected_home, msg.view_of(), sig) { return .Err("invalid swarm grant signature") }
-    .Ok(SwarmGrantBody { home_id, job_id, issued, manifest, roster, sig })
+    .Ok(SwarmGrantBody { home_id, job_id, issued, manifest, roster, sig, seed_chunks })
 }

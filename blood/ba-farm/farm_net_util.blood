@@ -97,3 +97,21 @@ pub fn net_poll_wait(mut ep: p2p_endpoint.Endpoint, cap_ns: u64) needs { std.sys
         else if u6tok != 0u64 && ev.token.raw == u6tok && ev.writable { p2p_endpoint.me_udp_flush_ep(mut ep, true) }
     }
 }
+
+pub fn net_maybe_relay_reprobe(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId,
+    policy: FarmPolicy, is_init: bool, path: PathKind, ice_restarts: u32,
+    relay_since_ns: u64, now_ns: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    if !is_init || policy.relay_only || policy.loopback || path != .Relay { return 0u64 }
+    if relay_since_ns == 0u64 { return now_ns }
+    // blood-p2p v0.7.0 only arms NeedIceRestart after had_failover or IceFailed (~63.5s STUN backoff).
+    // Reprobe on the initiator with the same 15s..300s backoff while still relayed.
+    let shift = if ice_restarts > 4u32 { 4u32 } else { ice_restarts }
+    let wait_s = 15u64 << shift
+    let wait_ns = (if wait_s > 300u64 { 300u64 } else { wait_s }) * 1_000_000_000u64
+    if now_ns >= relay_since_ns && now_ns - relay_since_ns >= wait_ns {
+        let _ = p2p_endpoint.me_restart_ice(mut ep, cid)
+        return now_ns
+    }
+    relay_since_ns
+}

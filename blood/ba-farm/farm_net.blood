@@ -10,7 +10,7 @@ priv struct fn_StreamRt {
 priv struct fn_Peer {
     peer: [u8; 32], p2p_id: [u8; 32], pub_known: bool, ep_id: Option<p2p_core.ConnId>, connected: bool, conn_gen: u64, is_relay: bool, direct: Option<DirectPeer>, dial_routes: Vec<Route>, tx: TxScheduler
     registered: Set<u64>, pending_control: Option<Vec<u8>>, pending_slice: Option<(u64, Vec<u8>)>, ctrl_sid: Option<u16>, ctrl_hdr_sent: bool, streams: Vec<u64>
-    sid_to_stream: Map<u16, u64>, pending_hdr: Vec<(u16, u64)>, pending_opens: Vec<(u64, StreamKind)>, metrics_next_ns: u64
+    sid_to_stream: Map<u16, u64>, pending_hdr: Vec<(u16, u64)>, pending_opens: Vec<(u64, StreamKind)>, metrics_next_ns: u64, relay_init: bool = false, relay_since_ns: u64 = 0u64
 }
 priv linear struct fn_Rt {
     state: std.sync.Shared<std.sync.Mutex<NetShared>>, ep: p2p_endpoint.Endpoint, cfg: DirectCfg, de: DirectState, mdns: MdnsState, mdns_fd: Option<std.os.Fd>
@@ -282,7 +282,7 @@ priv fn fn_start_relay(mut rs: fn_Rt, pi: u64) -> bool needs { std.sys.Net, std.
     let pid = rs.peers[pi].p2p_id; let opts = p2p_endpoint.me_dial_options(); opts.protocol = FARM_NET_PROTOCOL; opts.expected_peer_key = .Key { key: pid }
     let res = p2p_endpoint.me_dial_start(mut rs.ep, pid, opts)
     match move res {
-        .Ok(c) => { rs.peers[pi].ep_id = .Some(c.id); rs.peers[pi].is_relay = true; rs.peers[pi].direct = .None; true }
+        .Ok(c) => { rs.peers[pi].ep_id = .Some(c.id); rs.peers[pi].is_relay = true; rs.peers[pi].relay_init = true; rs.peers[pi].relay_since_ns = 0u64; rs.peers[pi].direct = .None; true }
         .Err(_) => false
     } }
 
@@ -378,7 +378,7 @@ priv fn fn_direct_packet(mut rs: fn_Rt, remote: p2p_core.SocketAddr, raw: [u8], 
     let old = std.mem.take(mut rs.peers[pi].direct); let dpeer = match move old { .Some(x) => x, .None => nd_peer_new() }
     let events = nd_handle_packet(mut rs.ep, rs.cfg, mut rs.de, mut dpeer, peer, remote, move pkt, now_ns); rs.peers[pi].direct = .Some(move dpeer); let removed = false
     for item in mut events { let ev = std.mem.replace(mut item, DirectEvent.Failed { reason: "" }); match move ev {
-        .Started { old, new } => { let prev = rs.peers[pi].ep_id; rs.peers[pi].ep_id = .Some(new); rs.peers[pi].is_relay = false
+        .Started { old, new } => { let prev = rs.peers[pi].ep_id; rs.peers[pi].ep_id = .Some(new); rs.peers[pi].is_relay = false; rs.peers[pi].relay_init = false; rs.peers[pi].relay_since_ns = 0u64
             let prev_diff = match prev { .Some(pc) => pc != new, .None => false }; let old_diff = match old { .Some(oc) => oc != new, .None => false }
             if prev is .Some(pc) && pc != new && old is .None { p2p_endpoint.me_abort_conn(mut rs.ep, pc, .LocalClose, 0u64) }
             if prev_diff || old_diff { fn_replace_peer_conn(mut rs, pi) } },
@@ -410,7 +410,7 @@ priv fn fn_inbound_allowed(rs: fn_Rt, peer: [u8;
 priv fn fn_register_conn(mut rs: fn_Rt, peer: [u8;
     32], cid: p2p_core.ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     match fn_peer_idx_pid(rs, peer) {
-        .Some(pi) => { let oldc = rs.peers[pi].ep_id; rs.peers[pi].ep_id = .Some(cid); rs.peers[pi].is_relay = true; rs.peers[pi].direct = .None;
+        .Some(pi) => { let oldc = rs.peers[pi].ep_id; rs.peers[pi].ep_id = .Some(cid); rs.peers[pi].is_relay = true; rs.peers[pi].relay_init = false; rs.peers[pi].relay_since_ns = 0u64; rs.peers[pi].direct = .None;
             if oldc is .Some(oc) && oc != cid { fn_replace_peer_conn(mut rs, pi) } }
         .None => { let p = match net_pid_in(rs.cfg.allowed_peers.view_of(), peer) { .Some(pk) => fn_peer_new(pk), .None => { let q = fn_peer_new([0u8; 32]); q.p2p_id = peer; q.pub_known = false; q } };
             p.ep_id = .Some(cid); p.is_relay = true; rs.peers.push(p) } } }
@@ -537,6 +537,7 @@ priv fn fn_refresh_metrics(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.
     match p2p_endpoint.me_relay_limits(rs.ep) { .Some(l) => { info.relay_limits = Option.Some(RelayLimits { max_relay_data_bytes: l.max_relay_data_bytes,
         max_tx_buf_bytes: l.max_tx_buf_bytes, rate_per_sec: l.rate_per_sec.to_u64(), rate_burst: l.rate_burst.to_u64() }) }, .None => () }
     match p2p_endpoint.me_srflx(rs.ep) { .Some(sa) => if info.srflx.len() == 0u64 { info.srflx = p2p_endpoint.me_format_sockaddr(sa) }, .None => () }
+    rs.peers[pi].relay_since_ns = net_maybe_relay_reprobe(mut rs.ep, cid, rs.policy, rs.peers[pi].relay_init, info.path, info.ice_restarts, rs.peers[pi].relay_since_ns, now_ns)
     fn_shared_update_info(rs, rs.peers[pi].peer, info)
     match p2p_endpoint.me_relay_fatal_err(rs.ep) { .Some(fe) => { let _ = std.sync.Shared.with_mutex(rs.state,
         { mut g => g.relay_fatal = Option.Some("${fe.code}:${fe.message}"); true }) }, .None => () }

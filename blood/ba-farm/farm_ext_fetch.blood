@@ -472,3 +472,45 @@ priv fn ef_drain_wait(child: FosChild, cancel: view std.sync.Shared<std.sync.Ato
     }
     .Err(ef_err(.Io, "waiting for ${label}"))
 }
+pub fn ext_prefetch_urls_to_cache(env: FarmEnv, sources: [ExtSource]) -> Result<Vec<ExtSource>, FarmError>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let out = Vec.with_capacity<ExtSource>(sources.len())
+    let any_url = false
+    for s in sources { if ext_is_url(std.text.trim(s.source.clone())) { any_url = true } }
+    if !any_url { for s in sources { out.push(s.clone()) }; return .Ok(out) }
+    let paths = match cf_paths(env.clone()) { .Ok(p) => p, .Err(_) => { for s in sources { out.push(s.clone()) }; return .Ok(out) } }
+    let bdir = farm_path_join(paths.farm_state.clone(), "url-ext-cache")
+    let loop_ok = match FarmEnv.get(env.clone(), "BAKU_EXT_ALLOW_LOOPBACK".clone()) {
+        .Some(v) => { let t = std.text.trim(v); t == "1" || std.text.eq_ignore_ascii_case(t.clone(), "true") },
+        .None => false,
+    }
+    for s in sources {
+        let raw_src = std.text.trim(s.source.clone())
+        if !ext_is_url(raw_src.clone()) { out.push(s.clone()); continue }
+        let split = match ext_parse_url_integrity(raw_src.clone()) { .Ok(v) => v, .Err(e) => return .Err(ex_wrap_missing(s.id.clone(), e)) }
+        if split.1.blake3 is .None && split.1.sha256 is .None { out.push(s.clone()); continue }
+        ef_ensure_dir(bdir.clone())?
+        let key = hex_32(std.hash.blake3(std.bytes.of_str(raw_src.clone())))
+        let cpath = farm_path_join(bdir.clone(), "${key}.baext")
+        let hit = false
+        let ro: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(cpath.clone())?) } catch { _ => Option.None }
+        if ro is .Some(raw) {
+            let b_ok = match split.1.blake3 { .Some(p) => ct_eq_32(std.hash.blake3(raw.view_of()), p), .None => true }
+            let s_ok = match split.1.sha256 { .Some(p) => ct_eq_32(sha256_bytes(raw.view_of()), p), .None => true }
+            if b_ok && s_ok { hit = true } else { ef_remove_quiet(cpath.clone()) }
+        }
+        if !hit {
+            let tmp = ef_temp_file(bdir.clone(), ".bin".clone())?
+            let empty_i = ExtIntegrity { blake3: .None, sha256: .None }
+            match ext_fetch_url_to_file(raw_src.clone(), empty_i, tmp.clone(), loop_ok) {
+                .Ok(_) => {
+                    ef_remove_quiet(cpath.clone())
+                    std.sys.Fs.rename(tmp.clone(), cpath.clone()) catch { e => { ef_remove_quiet(tmp); return .Err(ef_io("cache extension archive", cpath, e)) } }
+                },
+                .Err(e) => { ef_remove_quiet(tmp); return .Err(ex_wrap_missing(s.id.clone(), e)) },
+            }
+        }
+        out.push(ExtSource { id: s.id.clone(), source: cpath, target: s.target.clone() })
+    }
+    .Ok(out)
+}

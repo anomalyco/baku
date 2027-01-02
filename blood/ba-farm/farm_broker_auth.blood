@@ -561,7 +561,8 @@ pub fn broker_ordered_routes(st: BrokerState, run: BrokerRun, peer_hints: Vec<[u
     let first = Vec.new<PeerRouteHint>(); let rest = Vec.new<PeerRouteHint>()
     for i in 0..st.peers.len() {
         let p = st.peers[i].clone(); if !p.connected || p.ineligibility is .Some(_) { continue }
-        if run.allowed_peers.contains(p.id) || peer_hints.contains(p.id) {
+        let is_seed = run.seed_chunks.len() > 0u64 && run.swarm_producer is .Some(sp) && sp == p.id
+        if run.allowed_peers.contains(p.id) || peer_hints.contains(p.id) || is_seed {
             let h = PeerRouteHint { peer_id: p.id, epoch: p.epoch, cluster_id: p.cluster_id.clone(), routes: p.routes.clone() }
             let is_prod = match run.swarm_producer { .Some(pr) => pr == p.id, .None => false }
             if is_prod { first.push(h) } else { rest.push(h) }

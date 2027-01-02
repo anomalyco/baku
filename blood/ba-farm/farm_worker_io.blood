@@ -117,9 +117,11 @@ priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
         if cur_gen != 0u64 && meta.home_gen != cur_gen {
             // Prior Home boot generation: Home rejects on home_gen without reading CAS, so skip
             // uploading pixels (prevents a smaller post-restart CAS budget from stalling drain).
-            wk_push_post(slot, wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token,
-                outputs: Vec.new<WireBlob>(), meta: meta, from_outbox: true })
-            wk_outbox_mark_sent(slot, e.task_id, e.lease_token)
+            let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                let dup = false; for q in s.sent_outbox.view_of() { if q.0 == e.task_id && q.1 == e.lease_token { dup = true } }
+                if s.home_boot_gen == cur_gen && !dup {
+                    s.posts.push_back(wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: Vec.new<WireBlob>(), meta: meta, from_outbox: true })
+                    s.sent_outbox.push((e.task_id, e.lease_token)) }; true } })
             continue
         }
         let path = Outbox.data_path(outbox, e.clone())
@@ -128,8 +130,11 @@ priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
         match swarm_push_bytes(net, home_id, data.view_of(), stop) {
             .Ok(digest) => {
                 let outputs = Vec.new<WireBlob>(); outputs.push(WireBlob { digest: digest, size: e.len })
-                wk_push_post(slot, wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: outputs, meta: meta, from_outbox: true })
-                wk_outbox_mark_sent(slot, e.task_id, e.lease_token)
+                let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                    let dup = false; for q in s.sent_outbox.view_of() { if q.0 == e.task_id && q.1 == e.lease_token { dup = true } }
+                    if s.home_boot_gen == cur_gen && !dup {
+                        s.posts.push_back(wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: outputs, meta: meta, from_outbox: true })
+                        s.sent_outbox.push((e.task_id, e.lease_token)) }; true } })
             },
             .Err(_) => { break },
         }

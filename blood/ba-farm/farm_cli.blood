@@ -394,28 +394,31 @@ priv fn cf_permit_ids(raw: str) -> Vec<Id16> {
         let p = std.text.trim(part); if is_lower_hex_exact(p.clone(), 32u64) {
             match hex_decode_16(p) { .Ok(r) => out.push(Id16 { raw: r }), .Err(_) => {} } } }
     out }
-priv fn cf_wait_invites_ready(sock: str, ids: Vec<Id16>) -> Result<(), FarmError> needs { FarmOs, std.sys.Clock } {
+priv fn cf_wait_invites_ready(sock: str, ids: Vec<Id16>) -> Result<Vec<Id16>, FarmError> needs { FarmOs, std.sys.Clock } {
     if ids.len() == 0u64 { return .Err(farm_err(.Invalid, "expected public invite ID(s)")) }
     while true {
-        let ready = 0u64; let pending = 0u64; let dead = Vec.new<str>()
+        let ready = Vec.new<Id16>(); let pending = 0u64; let dead = Vec.new<str>()
         for id in ids.clone() {
             let hex = hex_16(id.raw)
             let st = match admin_inspect(sock.clone(), hex.clone(), -1i32) { .Ok(v) => v, .Err(_) => "gone".clone() }
-            if st == "idle" || st == "busy" { ready = ready + 1u64 }
+            if st == "idle" || st == "busy" { ready.push(id) }
             else if st == "pending" || st == "reconnecting" || st == "warming" { pending = pending + 1u64 }
             else { dead.push("${hex} (state=${st})") }
-        }; if ready > 0u64 { return .Ok(()) }
+        }; if ready.len() > 0u64 && pending == 0u64 { return .Ok(ready) }
+        if ready.len() > 0u64 && dead.len() == 0u64 { return .Ok(ready) }
         if pending == 0u64 {
             let msg = if dead.len() > 0u64 { std.text.join(dead, ", ") } else { "unknown".clone() }
             return .Err(farm_err(.Unavailable, "all cloud workers disappeared or became unavailable: ${msg}"))
         }; sleep_ms(50u64) }
-    .Ok(()) }
+    .Ok(Vec.new<Id16>()) }
 priv fn cf_mint_permit(env: FarmEnv, g: cf_Globals, raw_ids: str, skip_home: bool, wait_ready: bool) -> Result<str, FarmError>
     needs { std.sys.Env, std.sys.Fs, FarmOs, std.sys.Clock, std.sys.Process } {
     let ids = cf_permit_ids(raw_ids.clone()); if ids.len() == 0u64 { return .Err(farm_err(.Invalid, "expected public invite ID(s)")) }
     let paths = cf_ensure_home_broker(env.clone(), g.clone())?
-    let sock = admin_resolve_role_paths(paths, .Home)?.0; if wait_ready { cf_wait_invites_ready(sock.clone(), ids.clone())? }
-    let permit = admin_permit(sock, g.session.clone(), ids, skip_home, -1i32)?
+    let sock = admin_resolve_role_paths(paths, .Home)?.0; let live = if wait_ready { cf_wait_invites_ready(sock.clone(), ids.clone())? } else {
+        let k = Vec.new<Id16>(); for id in ids.clone() { let st = match admin_inspect(sock.clone(), hex_16(id.raw), -1i32) { .Ok(v) => v, .Err(_) => "gone".clone() }; if st != "gone" { k.push(id) } }
+        if k.len() > 0u64 { k } else { ids } }
+    let permit = admin_permit(sock, g.session.clone(), live, skip_home, -1i32)?
     if !is_lower_hex_exact(permit.clone(), 32u64) { return .Err(farm_err(.Protocol, "invalid render permit")) }
     .Ok(permit) }
 priv fn cf_validate_cloud_ticket(s: str) -> bool {
@@ -624,7 +627,7 @@ priv fn cf_farm_up(env: FarmEnv, g: cf_Globals, args: Vec<str>) -> Result<str, F
     let raw_exts = f.ext.clone(); let sel = cf_selection_from_flags(mut f, "")?; cf_check_region_env(env.clone(), sel.clone())?
     let parsed_exts = Vec.new<ExtSource>()
     for spec in raw_exts { parsed_exts.push(cf_ext_parse_source(spec.clone())?) }
-    let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), sel.dry_run); if sel.dry_run { return pool_estimate(env, opts) }
+    let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), sel.dry_run); if sel.dry_run { return cf_estimate_or_forward(env, g, opts) }
     for es in parsed_exts { let _ = ext_reg_add(env.clone(), es.id, es.source, es.target)? }
     let res = pool_up(env, opts)?; .Ok(res.json) }
 priv fn cf_farm_control(env: FarmEnv, verb: str, args: Vec<str>) -> Result<str, FarmError>

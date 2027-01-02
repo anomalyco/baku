@@ -85,7 +85,7 @@ priv fn wk_fail(kind: FailureKind, code: str, detail: str) -> ExecFailure {
 priv fn wk_farm_fail(e: FarmError) -> ExecFailure {
     let code = if e.kind is .MissingExt { "missing_extension".clone() } else if e.kind is .Cancelled { "cancelled".clone() }
         else { "worker_stage_failed".clone() }
-    let kind: FailureKind = if e.kind is .Cancelled { .PrepLost } else { .Fatal }
+    let kind: FailureKind = if e.kind is .Cancelled { .PrepLost } else if e.kind is .Closed || e.kind is .Timeout || e.kind is .Unavailable { .Retryable } else { .Fatal }
     ExecFailure { kind: kind, code: code, detail: e.message.clone() }
 }
 priv fn wk_cache_post(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>,
@@ -104,7 +104,7 @@ priv fn wk_fetch_req(cfg: view WorkerCfg, job_id: u64, digest: [u8; 32], payload
     SwarmFetchReq { job_id: job_id, manifest_digest: digest, home_id: cfg.home_addr.id.raw, self_epoch: cfg.epoch,
         self_cluster: wk_cluster(cfg), is_gateway: payload.is_gateway, is_remote_only: payload.is_remote_only,
         pin_owner: pin_owner.clone(), shared_cas_dir: cfg.shared_cas_dir.clone(), peers: payload.peer_routes.clone(),
-        grant_bytes: raw, grant_issued: issued, peer_idle_ms: 2000u64 }
+        grant_bytes: raw, grant_issued: issued, peer_idle_ms: 15000u64 }
 }
 priv fn wk_status_snap(cfg: view WorkerCfg, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>, ci: ConnInfo, state: str, reason: Option<str>,
@@ -196,10 +196,10 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                                     .Some(t) => t == ht,
                                     .None => { let has_ex = false; for o in items.view_of() { if o.id == it.id && o.target is .Some(ot) && ot == ht { has_ex = true } }; !has_ex } }
                                 if it.in_cas && tgt_ok {
-                                    let req = wk_fetch_req(cfg, job_id, it.manifest_digest, payload, auth, "task-${task_id}"); req.manifest_len = it.manifest_len
+                                    let req = wk_fetch_req(cfg, job_id, it.manifest_digest, payload, auth, "task-${task_id}"); req.manifest_len = it.manifest_len; req.is_gateway = true; req.is_remote_only = false
                                     match swarm_fetch_manifest(net, cas, auth, req, cancel, progress) {
                                         .Err(e) => failure = .Some(wk_farm_fail(e)),
-                                        .Ok(ep) => { ext_up = sat_add_u64(ext_up, sat_add_u64(ep.1.home_bytes, ep.1.peer_bytes)); ext_hit = sat_add_u64(ext_hit, ep.1.cache_hit_bytes); match std.sync.Shared.with_mutex(cas, { mut c => c.spool_materialize(it.manifest_digest, ".baext") }) {
+                                        .Ok(ep) => { ext_up = sat_add_u64(ext_up, ep.1.home_bytes); ext_hit = sat_add_u64(ext_hit, sat_add_u64(ep.1.cache_hit_bytes, ep.1.peer_bytes)); match std.sync.Shared.with_mutex(cas, { mut c => c.spool_materialize(it.manifest_digest, ".baext") }) {
                                             .Err(e) => failure = .Some(wk_fail(.Fatal, "worker_ext_failed", "spool extension: ${wk_cas_msg(e)}")),
                                             .Ok(spf) => { staged.push((it.id.clone(), spf.path())); spools.push_linear(spf) },
                                         } },
@@ -319,7 +319,7 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                                         state_dir: cfg.paths.farm_state.clone(), cache_root: cfg.paths.cache_dir.clone(),
                                         pin_owner: "pin-${hex_16(payload.run_id.raw)}", env_base: cfg.env_base.clone(),
                                         runtime_dir: cfg.paths.runtime_root.clone(), seeder_id: cfg.self_id,
-                                        input_uploaded: sat_add_u64(st_home + st_peer, ext_up), input_cache_hit: sat_add_u64(st_cache, ext_hit), ext_bytes: sat_add_u64(ext_up, ext_hit) }
+                                        input_uploaded: sat_add_u64(st_home, ext_up), input_cache_hit: sat_add_u64(st_cache, ext_hit), ext_bytes: sat_add_u64(ext_up, ext_hit) }
                                     match exec_remote_run(req, cas, cancel, progress) {
                                         .Err(ef) => failure = .Some(ef),
                                         .Ok(ok) => if !wk_flag(cancel) {
@@ -433,7 +433,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                     else { unacked_disconnects = sat_add_u64(unacked_disconnects, 1u64)
                         if unacked_disconnects >= 2u64 { exit_kind = Option.Some(WorkerExit.AuthRejected { code: "unauthorized".clone(),
                             reason: "home disconnected before hello ack".clone() }) } } } },
-            .Some(NetCtrlEvent.ControlFrame { peer, conn_gen: _, frame }) => if ct_eq_32(peer, home_id) {
+            .Some(NetCtrlEvent.ControlFrame { peer, conn_gen, frame }) => if ct_eq_32(peer, home_id) && (home_gen == 0u64 || conn_gen == home_gen) {
                 last_ctrl_ms = now_mono_ms()
                 match wire_decode_control(frame) {
                     .Ok(msg) => match msg {
@@ -448,9 +448,15 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                                         next_claim_ms = 0u64; next_lp_ms = last_ctrl_ms; next_pub_ms = 0u64
                                         wk_send_cache(cas, net, home_id, cfg.cache_budget_bytes, Option.None)
                                         last_ob = std.sync.Shared.with_mutex(slot, { s => s.outbox_frames }); wk_send_status(cfg, cas, net, slot, home_id, yielded)
-                                        if home_boot_gen != 0u64 && hm.home_gen != home_boot_gen { wk_cancel_active(mut active, cancel) }
+                                        if home_boot_gen != 0u64 && hm.home_gen != home_boot_gen {
+                                            wk_set(cancel, true); wk_cancel_active(mut active, cancel)
+                                            let rjs = std.sync.Shared.with_mutex(auth, { mut a => a.reset_for_home_gen() })
+                                            if rjs.len() > 0u64 { let _ = std.sync.Shared.with_mutex(cas, { mut c => { for jid in rjs { let _ = c.unpin_owner("job-${jid}") }; true } }) } }
                                         home_boot_gen = hm.home_gen
-                                        let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.home_boot_gen = hm.home_gen; s.sent_outbox.clear(); s.flush_req = true; true } }) },
+                                        let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                                            let kept = std.VecDeque.new<wk_Post>()
+                                            while s.posts.pop_front() is .Some(pp) { match pp { wk_Post.Complete { from_outbox: true, .. } => (), other => kept.push_back(other) } }
+                                            s.posts = kept; s.home_boot_gen = hm.home_gen; s.sent_outbox.clear(); s.flush_req = true; true } }) },
                                     .Err(_) => { exit_kind = Option.Some(WorkerExit.AuthRejected {
                                         code: "protocol".clone(), reason: "invalid hello ack metadata".clone() }) }, }
                             } else if !accepted {
@@ -513,8 +519,9 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                             match std.sync.Shared.with_mutex(auth, { mut st => st.apply_grant(body.view_of()) }) {
                                 .Ok(g) => { for i in 0..g.roster.len() {
                                         let e = g.roster[i].clone(); net.add_peer_routes(e.peer_id, e.routes.clone())
-                                        let _ = std.sync.Shared.with_mutex(cas, { mut c => c.allow_manifest(e.peer_id, g.manifest) }) }
-                                    let _ = std.sync.Shared.with_mutex(cas, { mut c => c.pin_manifest(g.manifest, "job-${job_id}") }) },
+                                        if g.seed_chunks.len() == 0u64 { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.allow_manifest(e.peer_id, g.manifest) }) } }
+                                    if g.seed_chunks.len() == 0u64 { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.pin_manifest(g.manifest, "job-${job_id}") }) }
+                                    else { let _ = std.sync.Shared.with_mutex(cas, { mut c => { for sc in g.seed_chunks.view_of() { let _ = c.pin_chunk(sc, "job-${job_id}") }; true } }) } },
                                 .Err(_) => (), }
                             next_claim_ms = 0u64 },
                         ControlMsg.SwarmRevoke { job_id, issued } => {

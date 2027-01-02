@@ -69,6 +69,7 @@ priv fn cs_manifest_path_hex(cas: CasStore, hex: str) -> str { "${cas.root}/mani
 pub fn CasStore.chunk_path(cas: CasStore, digest: [u8; 32]) -> str { cs_chunk_path_hex(cas, std.enc.hex_32(digest)) }
 pub fn CasStore.has_chunk(cas: CasStore, digest: [u8; 32]) -> bool { std.Map.contains_str(cas.entries, std.enc.hex_32(digest)) }
 pub fn CasStore.max_bytes(cas: CasStore) -> Option<u64> { cas.max_bytes }
+pub fn CasStore.chunk_size(cas: CasStore) -> u64 { cas.chunk_size }
 priv fn cs_group_has(m: Map<str, Set<str>>, group: str, item: str) -> bool { match std.Map.get_view_str(m, group) { .Some(s) => s.contains_str(item), .None => false } }
 priv fn cs_group_add(mut m: Map<str, Set<str>>, group: str, item: str) {
     if std.Map.index_of_str_opt(m, group) is .Some(idx) {
@@ -385,7 +386,7 @@ pub fn CasStore.get_manifest(cas: CasStore, digest: [u8; 32]) -> Result<CasManif
     .Ok(m)
 }
 pub fn CasStore.put_manifest_bytes(mut cas: CasStore, bytes: [u8]) -> Result<CasManifest, CasError> needs { std.sys.Fs } {
-    let m = cas_decode_manifest(bytes)?
+    let m = cas_decode_manifest(bytes)?; for i in 0u64..m.chunks.len() { if m.chunks[i].len == 0u64 || m.chunks[i].len > cas.chunk_size { return .Err(.BadManifest) } }
     let path = cs_manifest_path_hex(cas, std.enc.hex_32(m.digest))
     let exists = std.sys.Fs.exists(path) catch { e => return .Err(cs_io_err(move e)) }
     if exists {
@@ -414,7 +415,7 @@ pub fn CasStore.missing_chunks(mut cas: CasStore, m: CasManifest) -> Vec<[u8; 32
         if seen.insert(hex.clone()) && !cs_disk_chunk_ok(cas, c.digest, c.len) {
             out.push(c.digest)
             match std.Map.lookup_str(cas.entries, hex.clone()) {
-                .Some(meta) => { cs_remove_quiet(cs_chunk_path_hex(cas, hex.clone())); cs_purge_entry(mut cas, hex, meta); cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64 },
+                .Some(meta) => if !cs_disk_chunk_ok(cas, c.digest, meta.size) { cs_remove_quiet(cs_chunk_path_hex(cas, hex.clone())); cs_purge_entry(mut cas, hex, meta); cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64 },
                 .None => {}, } } }
     out
 }

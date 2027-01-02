@@ -58,3 +58,23 @@ priv fn cdv_check_obs(obs: Vec<ObservedPod>, secrets: [str]) -> Result<Vec<Obser
     for i in 0..obs.len() { let _ = cdv_check_obs_one(obs[i].clone(), secrets)? }
     .Ok(obs.clone())
 }
+priv fn cf_estimate_or_forward(env: FarmEnv, g: cf_Globals, opts: PoolUpOpts) -> Result<str, FarmError>
+    needs { FarmOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let has_local = match reg_load(env.clone(), opts.provider.clone()) { .Ok(.Some(_)) => true, _ => false }
+    if has_local || !cf_is_worker_role(env.clone()) { return pool_estimate(env, opts) }
+    let paths = cf_paths_for_runtime(env.clone(), g.runtime_root.clone())
+    let args = Vec.with_capacity<str>(12u64)
+    args.push(opts.provider.clone()); args.push(opts.preset.clone()); args.push("${opts.count}")
+    args.push(opts.image.clone()); args.push("${opts.keep_warm_s}")
+    args.push(match opts.max_usd_micro { .Some(c) => "${c}", .None => "-".clone() })
+    args.push(opts.session_id.clone()); args.push(opts.cloud_region.clone())
+    args.push(opts.volume_id.clone()); args.push(opts.volume_mount.clone())
+    args.push(if opts.staged { "1".clone() } else { "0".clone() })
+    args.push(if opts.force_cloud { "1".clone() } else { "0".clone() })
+    let body = encode_bsl(args)
+    let resp = admin_call(paths.cloud_forward_path(), 2u8, body.view_of(), -1i32)?
+    let parts = decode_bsl(resp.view_of())
+    if parts.len() >= 2u64 && parts[0u64] == "ok" { return .Ok(parts[1u64].clone()) }
+    if parts.len() >= 2u64 && parts[0u64] == "error" { return .Err(farm_err(.Invalid, parts[1u64].clone())) }
+    .Err(farm_err(.Protocol, "invalid forwarded cloud estimate reply"))
+}

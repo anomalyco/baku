@@ -145,7 +145,83 @@ pub fn broker_home_persist_set(broker: view std.sync.Shared<std.sync.Mutex<Broke
 pub fn broker_pin_manifest_len(pin: RemoteScenePin) -> Option<u64> {
     if pin.manifest_descriptor.len() < 64u64 { return .None }
     match cas_decode_manifest(pin.manifest_descriptor.view_of()) {
-        .Ok(m) => if ct_eq_32(m.digest, pin.manifest_sha256.raw) { .Some(pin.manifest_descriptor.len()) } else { .None },
+        .Ok(m) => {
+            if !ct_eq_32(m.digest, pin.manifest_sha256.raw) { return .None }
+            for i in 0u64..m.chunks.len() {
+                if m.chunks[i].len == 0u64 || m.chunks[i].len > CAS_DEFAULT_CHUNK_SIZE { return .None }
+            }
+            .Some(pin.manifest_descriptor.len())
+        },
         .Err(_) => .None,
     }
+}
+
+pub fn broker_choose_input_seeder(mut st: BrokerState, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    job_id: u64, target: [u8; 32], manifest_digest: [u8; 32]) needs { std.sys.Fs } {
+    let .Some(ri) = bk_run_by_job(st, job_id) else { return }
+    let .Some(ti) = bk_peer_index(st, target) else { return }
+    let m_opt: Option<CasManifest> = std.sync.Shared.with_mutex(cas, { c => match c.get_manifest(manifest_digest) { .Ok(m) => .Some(m), .Err(_) => .None } })
+    let .Some(m) = m_opt else { return }
+    let target_has = st.peers[ti].cached_digests.clone(); let target_cluster = st.peers[ti].cluster_id.clone()
+    let target_cloud = st.peers[ti].role_cloud
+    let missing = Vec.new<[u8; 32]>()
+    for i in 0u64..m.chunks.len() {
+        let d = m.chunks[i].digest
+        if !target_has.contains(d) && !missing.contains(d) { missing.push(d) }
+    }
+    if missing.len() == 0u64 { return }
+    let best: Option<[u8; 32]> = .None; let best_chunks = Vec.new<[u8; 32]>()
+    let best_same = false; let best_count = 0u64
+    for i in 0..st.peers.len() {
+        let p = st.peers[i].clone()
+        if p.id == target || p.id == st.home_id || !p.connected || !p.hello_ok { continue }
+        if p.ineligibility is .Some(_) || st.revoked_peers.contains(p.id) || p.role_cloud != target_cloud { continue }
+        if p.cached_digests.len() == 0u64 { continue }
+        let matched = Vec.new<[u8; 32]>()
+        for d in missing.view_of() { if p.cached_digests.contains(d) { matched.push(d) } }
+        if matched.len() == 0u64 { continue }
+        let same = target_cluster.len() > 0u64 && p.cluster_id == target_cluster
+        let better = match best {
+            .None => true,
+            .Some(_) => if same != best_same { same } else { matched.len() > best_count },
+        }
+        if better { best = .Some(p.id); best_same = same; best_count = matched.len(); best_chunks = matched }
+    }
+    if best is .Some(sid) {
+        st.runs[ri].swarm_producer = .Some(sid)
+        st.runs[ri].seed_chunks = best_chunks
+    }
+}
+
+pub fn broker_build_grant_for_run(mut st: BrokerState, job_id: u64) -> Option<(u64, [u8; 32], Vec<u8>, Vec<[u8; 32]>)> {
+    let .Some(ri) = bk_run_by_job(st, job_id) else { return .None }
+    let producer = match st.runs[ri].swarm_producer { .Some(p) => p, .None => return .None }
+    let manifest = st.runs[ri].manifest_digest; let cloud_run = st.runs[ri].cloud_only
+    let allow = st.runs[ri].allowed_peers.clone(); let seed_chunks = st.runs[ri].seed_chunks.clone()
+    let roster = Vec.new<SwarmRosterEntry>(); let peer_ids = Vec.new<[u8; 32]>()
+    for i in 0..st.peers.len() {
+        let p = st.peers[i].clone()
+        if p.id == st.home_id || !p.connected || p.ineligibility is .Some(_) || st.revoked_peers.contains(p.id) { continue }
+        let is_seed_only = seed_chunks.len() > 0u64 && p.id == producer
+        if !allow.contains(p.id) && !is_seed_only { continue }
+        if cloud_run != p.role_cloud { continue }
+        if !is_seed_only {
+            roster.push(SwarmRosterEntry { peer_id: p.id, epoch: p.epoch, cluster_id: p.cluster_id.clone(), routes: p.routes.clone() })
+        }
+        peer_ids.push(p.id)
+    }
+    if roster.len() == 0u64 || !peer_ids.contains(producer) || st.runs[ri].swarm_last_issued == std.u64.MAX { return .None }
+    let issued = st.runs[ri].swarm_last_issued + 1u64; st.runs[ri].swarm_last_issued = issued
+    let signed = swarm_grant_sign_chunks(st.seed, st.home_id, job_id, issued, manifest, roster, seed_chunks)
+    .Some((issued, manifest, signed, peer_ids))
+}
+
+pub fn sw_grant_allows_chunk(auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    job_id: u64, digest: [u8; 32]) -> bool {
+    std.sync.Shared.with_mutex(auth, { st => st.allows_seed_chunk(job_id, digest) })
+}
+
+pub fn sw_grant_has_seed_chunks(auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    job_id: u64) -> bool {
+    std.sync.Shared.with_mutex(auth, { st => st.has_seed_chunks(job_id) })
 }

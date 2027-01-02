@@ -309,7 +309,11 @@ priv fn cdo_rpc_dispatch(env: FarmEnv, op: u8, args: Vec<str>) -> Result<Vec<str
             let rec = cdv_require_provider(env.clone(), nm.clone())?; let ready = reg_resolve_api_key(env.clone(), rec.config.clone()) is .Ok(_)
             out.push(provider_catalog_json(nm, rec.config.clone(), rec.project.clone(), home.clone(), ready))
         }; return .Ok(out)
-    }; if op == 2u8 { let opts = cdo_rpc_opts(args, true)?; out.push(pool_estimate(env.clone(), opts)?); return .Ok(out) }
+    }; if op == 2u8 { let opts = cdo_rpc_opts(args, true)?; let rec = cdv_require_provider(env.clone(), opts.provider.clone())?; let js = pool_estimate(env.clone(), opts.clone())?
+        let img = if opts.image.len() > 0u64 { opts.image.clone() } else { rec.config.image.clone() }
+        let v = try { std.json.decode_value_bytes(std.bytes.of_str(js.clone()), 64u64)? } catch { std.json.Bad { .. } => return .Ok({ out.push(js); out }) }
+        ba_protocol.json_obj_set(mut v, "source", .Str { value: "home".clone() }); ba_protocol.json_obj_set(mut v, "image", .Str { value: img })
+        out.push(ba_protocol.json_encode_sorted(v)); return .Ok(out) }
     if op == 3u8 { let opts = cdo_rpc_opts(args, false)?; let res = pool_up(env.clone(), opts)?; out.push(res.json.clone()); return .Ok(out) }; if op == 4u8 || op == 5u8 {
         if args.len() < 1u64 { return .Err(farm_err(.Invalid, "invalid cloud rpc selection")) }
         let js = if op == 4u8 { pool_status(env.clone(), .Some(args[0u64].clone()))? } else { pool_down(env.clone(), .Some(args[0u64].clone()))? }; out.push(js); return .Ok(out)
