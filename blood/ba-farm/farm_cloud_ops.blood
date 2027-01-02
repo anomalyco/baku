@@ -97,8 +97,6 @@ priv fn cdo_reconcile_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provi
             fails.push("cloud termination still pending for ${p.tag}: provider list failed: ${msg}; run ba farm reconcile") } }
         let _ = cdv_save(r.clone(), st.clone()); return .Err(farm_err(.Conflict, cdv_redact(std.text.join(fails, "; "), r.secrets.clone())))
     }
-    for tag in gone.clone() { if !blocked.contains(tag.clone()) { if cdv_find_pod(st.clone(), tag.clone()) is .Some(pod) {
-        if pod.state != .Terminated { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } } } }
     let obs = match obs_res { .Ok(v) => v, .Err(_) => Vec.new<ObservedPod>() }; let acts = st.on_list_observed(obs, now_ms)
     let q = Vec.new<CloudAction>(); cdv_append(mut q, acts); cdv_pump(mut r, mut st, mut q)?; let rs = Vec.new<str>(); for p in st.pods() {
         if p.state == .Terminated { continue }; let t = p.tag.clone(); let term = p.state == .Terminating || p.recovered_orphan || (p.state == .PendingCreate && p.ambiguous_create)
@@ -180,7 +178,8 @@ pub fn pool_reap(env: FarmEnv, provider: str) -> i32
         for p in st.pods() {
             if p.state == .Terminated { continue }
             let stt = if p.invite.len() == 32u64 { match cdv_admin_inspect(r.clone(), p.invite.clone()) { .Ok(v) => v, .Err(_) => "reconnecting".clone() } } else { "gone".clone() }
-            let alive = stt != "gone"; let busy = stt == "busy" || (alive && !cdv_use_free(cdir.clone(), p.tag.clone()))
+            let life_ms = st.max_lifetime_ms(); let expired_life = life_ms > 0u64 && now_ms >= p.started_at_ms && now_ms - p.started_at_ms >= life_ms
+            let alive = stt != "gone" && !expired_life; let busy = !expired_life && (stt == "busy" || (alive && !cdv_use_free(cdir.clone(), p.tag.clone())))
             sigs.push(WorkerSignal { tag: p.tag.clone(), peer_id: zp, busy: busy, alive: alive })
         }; st.on_worker_signals(sigs, now_ms); let acts = st.reconcile(0u64, .Active, now_ms); let _ = cdv_pump(mut r, mut st, mut acts)
         let _ = cdv_save(r.clone(), st.clone()); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)

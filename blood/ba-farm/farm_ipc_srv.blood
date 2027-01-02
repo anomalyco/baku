@@ -329,11 +329,12 @@ priv fn ips_h_preflight(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mute
 priv fn ips_h_roster(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>,
     fd: i32, id: u32, body: [u8]) -> Result<(), FarmError> needs { FarmOs, std.sys.Fs } {
     let c = BinCur.new(body); let sraw = ip_b32(mut c)?; let session = ip_str(mut c)?
-    let _waiter = match ip_r_opt_id(mut c) { .Ok(v) => v, .Err(m) => return .Err(ip_proto(m)) }; ip_fin(mut c)?
+    let waiter_opt = match ip_r_opt_id(mut c) { .Ok(v) => v, .Err(m) => return .Err(ip_proto(m)) }; ip_fin(mut c)?
     let names = ips_names(broker); let sraw2 = Hash32 { raw: sraw }; let reason = "broker_unavailable".clone()
     if hash32_eq(sraw2, trust_names_scope(names)) { match ips_lookup(names, session.clone())? {
         .Some(gen) => { let peers = ips_trust_peers(trust, gen)
-            let raw = std.sync.Shared.with_mutex(broker, { st => broker_roster(st.clone(), session.clone(), peers.clone()) })
+            let wid_s: Option<str> = match waiter_opt { .Some(w) => .Some(hex_16(w.raw)), .None => .None }
+            let raw = std.sync.Shared.with_mutex(broker, { st => broker_roster_for_waiter(st.clone(), session.clone(), peers.clone(), wid_s.clone()) })
             let workers = Vec.new<WorkerSummary>(); let offline = Vec.new<OfflineWorker>()
             for i in 0..raw.offline.len() { offline.push(raw.offline[i].clone()) }
             for i in 0..raw.workers.len() { let wk = raw.workers[i].clone()

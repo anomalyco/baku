@@ -561,7 +561,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                         ControlMsg.HeartbeatAck { lease_token, keep, drop_reason } => if !keep {
                             wk_request_close(slot, false, true)
                             match active { .Some(a) => if a.lease_token == lease_token {
-                                if drop_reason == 2u8 || drop_reason == 4u8 || drop_reason == 6u8 { wk_drop_active(mut active) } else { wk_cancel_active(mut active, cancel) } }, .None => () } },
+                                if drop_reason == 2u8 || drop_reason == 4u8 || drop_reason == 6u8 { wk_drop_active(mut active); let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.stale = sat_add_u64(s.stale, 1u64); true } }); next_pub_ms = 0u64 } else { wk_cancel_active(mut active, cancel) } }, .None => () } },
                         ControlMsg.DropLease { task_id, lease_token, reason_tag } => {
                             wk_request_close(slot, false, true)
                             match active { .Some(a) => if a.task_id == task_id && a.lease_token == lease_token {

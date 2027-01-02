@@ -463,7 +463,7 @@ priv fn dm_worker_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> n
         dm_eprintln("ba-daemon: farm worker trust has no paired home; stopping")
         return .Ok(0)
     }
-    let self_id = trust_id(trust0).raw; let seed = trust_seed(trust0).raw; let epoch = trust_epoch(trust0.clone())
+    let self_id = trust_id(trust0).raw; let seed = trust_seed(trust0).raw; let epoch = std.sys.Clock.now()
     let home_opt = dm_paired_home(trust0.clone())
     let guard_fd = dm_identity_guard(self_id)?
     let keep_guard = true; defer { if keep_guard && guard_fd >= 0i32 { let _ = FarmOs.fd_close(guard_fd) } }

@@ -645,7 +645,7 @@ priv fn cdv_up_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: c
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let st = cdv_core(env.clone(), opts, rec, mut r, .None)?; let now_ms = r.now_ms; let sigs = Vec.new<WorkerSignal>(); let zero_peer: [u8; 32] = [0u8; 32]
     for tag in r.lease_tags.clone() { sigs.push(WorkerSignal { tag: tag.clone(), peer_id: zero_peer, busy: false, alive: true }) }
-    st.on_worker_signals(sigs, now_ms); let _ = cdv_save(r.clone(), st.clone()); cdv_release_use_fds(mut r); if r.keep_warm_s > 0u64 { cdv_spawn_reaper(r.clone()) }
+    st.on_worker_signals(sigs, now_ms); let _ = cdv_save(r.clone(), st.clone()); cdv_release_use_fds(mut r); if r.keep_warm_s > 0u64 || r.cfg.limits.max_lifetime_s > 0u64 { cdv_spawn_reaper(r.clone()) }
     let sum = st.summary(); let preset_used = std.text.join(r.out_presets.clone(), ",")
     let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider", r.name.clone()); w.field_u64("created", r.created); w.field_u64("reused", r.reused)
     w.key("invites"); w.begin_arr(); for x in r.lease_invites.clone() { w.str(x) }; w.end_arr()

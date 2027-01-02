@@ -42,6 +42,7 @@ priv fn bka_grant_live(g: CloudGrant, now_s: u64) -> bool {
     match g.bound_peer { .Some(_) => true, .None => !(g.redeem_by_s > 0u64 && now_s >= g.redeem_by_s) }
 }
 priv fn bka_peer_active(st: BrokerState, peer: [u8; 32]) -> bool {
+    if bka_find_peer(st, peer) is .Some(pi) && !st.peers[pi].connected { return false }
     let ins = st.sched.inspect_worker(peer)
     ins.state == .Busy || ins.active_leases > 0u64
 }
@@ -184,6 +185,7 @@ pub fn broker_expire_cloud_grants(mut st: BrokerState, now_s: u64) -> Vec<[u8; 3
         if bka_grant_live(g, now_s) { kept.push(g); continue }
         let active = match g.bound_peer { .Some(ph) => bka_peer_active(st, ph), .None => false }
         if active {
+            if g.bound_peer is .Some(ph) { st.sched.set_worker_draining(ph, true) }
             let g2 = g.clone(); g2.draining = true; kept.push(g2)
         } else {
             match g.bound_peer {
@@ -538,4 +540,30 @@ pub fn broker_refresh_cloud_summary(broker: view std.sync.Shared<std.sync.Mutex<
 }
 pub fn broker_add_desc_bytes(mut st: BrokerState, job_id: u64, n: u64) {
     for i in 0..st.runs.len() { if st.runs[i].job_id == job_id { st.runs[i].desc_bytes_total = sat_add_u64(st.runs[i].desc_bytes_total, n); break } }
+}
+pub fn broker_roster_for_waiter(st: BrokerState, session_id: str, authorized_peers: Vec<[u8; 32]>, waiter_id: Option<str>) -> Roster {
+    let r = broker_roster(st, session_id.clone(), authorized_peers)
+    for i in 0..r.workers.len() {
+        if r.workers[i].state == "idle" {
+            if hex_decode_32(r.workers[i].id.clone()) is .Ok(wid) {
+                if broker_peer_has_active_pinned(st, wid) || !broker_waiter_ready(st, wid, session_id.clone(), waiter_id.clone()) {
+                    r.workers[i].state = "reserved".clone()
+                }
+            }
+        }
+    }
+    r
+}
+pub fn broker_ordered_routes(st: BrokerState, run: BrokerRun, peer_hints: Vec<[u8; 32]>) -> Vec<PeerRouteHint> {
+    let first = Vec.new<PeerRouteHint>(); let rest = Vec.new<PeerRouteHint>()
+    for i in 0..st.peers.len() {
+        let p = st.peers[i].clone(); if !p.connected || p.ineligibility is .Some(_) { continue }
+        if run.allowed_peers.len() == 0u64 || run.allowed_peers.contains(p.id) || peer_hints.contains(p.id) {
+            let h = PeerRouteHint { peer_id: p.id, epoch: p.epoch, cluster_id: p.cluster_id.clone(), routes: p.routes.clone() }
+            let is_prod = match run.swarm_producer { .Some(pr) => pr == p.id, .None => false }
+            if is_prod { first.push(h) } else { rest.push(h) }
+        }
+    }
+    for i in 0..rest.len() { first.push(rest[i].clone()) }
+    first
 }

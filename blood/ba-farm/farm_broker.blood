@@ -148,6 +148,7 @@ pub fn broker_peer_register(mut st: BrokerState, peer: BrokerPeer, now_ms: u64) 
     let caps = bk_worker_caps(peer)
     match bk_peer_index(st, peer.id) {
         .Some(pi) => {
+            if st.peers[pi].epoch != peer.epoch { let _ = st.sched.worker_crashed(peer.id, now_ms) }
             let old_gen = st.peers[pi].conn_gen; let old_name = st.peers[pi].name.clone(); let old_host = st.peers[pi].hostname.clone()
             let old_health = st.peers[pi].health_status.clone(); st.peers[pi] = peer.clone(); st.peers[pi].connected = true
             st.peers[pi].disconnected_at_ms = .None; st.peers[pi].grace_ms = DEFAULT_GRACE_MS; st.peers[pi].last_rx_ms = now_ms
@@ -251,7 +252,8 @@ priv fn bk_select_gateways(st: BrokerState, eligible: Vec<[u8; 32]>) -> (std.Map
     for i in 0..eligible.len() {
         let id = eligible[i]; if id == st.home_id { continue }
         let .Some(pi) = bk_peer_index(st, id) else { continue }; let p = st.peers[pi].clone()
-        let key = bk_cluster_key(p.cluster_id.clone()); let warm = st.sched.inspect_worker(p.id).warm_blob_count
+        let ins = st.sched.inspect_worker(p.id); if ins.yielded || ins.draining { continue }
+        let key = bk_cluster_key(p.cluster_id.clone()); let warm = ins.warm_blob_count
         let replace = match std.Map.lookup_str(map, key.clone()) {
             .Some(old) => { let ow = st.sched.inspect_worker(old).warm_blob_count; warm > ow || (warm == ow && bk_peer_lt(p.id, old)) },
             .None => true }
@@ -301,7 +303,7 @@ pub fn broker_start_render(mut st: BrokerState, run_id: Id16, spec: RunSpec, man
                 if !broker_waiter_ready(st, wid, spec.session.clone(), waiter_id.clone()) {
                     return .Err(bk_refuse_worker("worker_busy", "pinned worker is reserved for an earlier queued caller", "Wait for the earlier queued render and retry.", wid)) }
                 let ins = st.sched.inspect_worker(wid)
-                if ins.state == .Busy || ins.active_leases > 0u64 || ins.state == .Draining || ins.state == .Yielded || ins.yielded {
+                if broker_peer_has_active_pinned(st, wid) || ins.state == .Busy || ins.active_leases > 0u64 || ins.state == .Draining || ins.state == .Yielded || ins.yielded {
                     let reason = if ins.state == .Yielded || ins.yielded { "local_priority".clone() } else { "worker_busy".clone() }
                     return .Err(bk_refuse_worker(reason, "pinned worker is busy or yielded", "Wait for the worker to become idle and retry.", wid))
                 }
@@ -499,13 +501,7 @@ priv fn bk_payload_for_task(mut st: BrokerState, job_id: u64, task_id: u64, peer
     let frame = if ordinal.to_u64() < run.spec.frames.len() { run.spec.frames[ordinal.to_u64()] } else { 0i32 }
     let is_gateway = match run.swarm_producer { .Some(pr) => pr == peer, .None => true }
     let _ = run.gateway_by_cluster.len()
-    let routes = Vec.new<PeerRouteHint>()
-    for i in 0..st.peers.len() {
-        let p = st.peers[i].clone(); if !p.connected || p.ineligibility is .Some(_) { continue }
-        if run.allowed_peers.len() == 0u64 || run.allowed_peers.contains(p.id) || peer_hints.contains(p.id) {
-            routes.push(PeerRouteHint { peer_id: p.id, epoch: p.epoch, cluster_id: p.cluster_id.clone(), routes: p.routes.clone() })
-        }
-    }
+    let routes = broker_ordered_routes(st, run.clone(), peer_hints)
     let unit = Unit { ordinal, frame, recipe_index: 0u32 }
     .Some(TaskPayload { run_id: run.run_id, session_id: run.session_id.clone(), ordinal, recipe: run.spec.recipe, unit,
         ext_spec: run.spec.extensions.clone(), remote_spec: run.remote_spec.clone(), manifest_digest: run.manifest_digest,

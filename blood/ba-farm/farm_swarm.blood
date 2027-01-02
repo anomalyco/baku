@@ -45,8 +45,7 @@ priv fn sw_flag_set(flag: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) }) }
 priv fn sw_now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000u64 }
 priv fn sw_sat_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
-priv fn sw_deadline_ms(ms: u64) -> u64 needs { std.sys.Clock } {
-    sw_sat_add(std.sys.Clock.now(), if ms > std.u64.MAX / 1000000u64 { std.u64.MAX } else { ms * 1000000u64 }) }
+priv fn sw_deadline_ms(ms: u64) -> u64 needs { std.sys.Clock } { sw_sat_add(sw_now_ms(), ms) }
 priv fn sw_revoked(auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, job_id: u64, issued: u64) -> bool {
     std.sync.Shared.with_mutex(auth, { st => st.is_job_revoked(job_id, issued) }) }
 priv fn sw_peers_has(list: Vec<[u8; 32]>, peer: [u8; 32]) -> bool {
