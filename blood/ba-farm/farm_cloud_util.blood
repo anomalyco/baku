@@ -122,11 +122,45 @@ priv fn cf_fmt_dec1(v: f64) -> str {
     let s = ""; std.text.push_f64(mut s, v, 1u8); s
 }
 
-priv struct cf_EtaGuard { pub warn: str, pub err_json: str, pub reuse_only: bool }
-priv fn cf_eta_none() -> cf_EtaGuard { cf_EtaGuard { warn: "".clone(), err_json: "".clone(), reuse_only: false } }
+priv struct cf_EtaGuard { pub warn: str, pub err_json: str, pub guard: bool, pub warned: bool }
+priv fn cf_eta_none() -> cf_EtaGuard { cf_EtaGuard { warn: "".clone(), err_json: "".clone(), guard: false, warned: false } }
 priv fn cf_eta_exit_code() -> i32 {
     let rc = ba_protocol.exit_code_for_str("INVALID_STATE")
     if rc != 0i32 { rc } else { 1i32 }
+}
+
+priv fn cdv_eta_select_presets(presets: [ProviderPreset], first_idx: u64,
+    guard: bool, has_opt_vol: bool) -> (Vec<ProviderPreset>, bool, bool) {
+    let sp = Vec.new<ProviderPreset>()
+    if !guard || has_opt_vol {
+        for i in first_idx..presets.len() { sp.push(presets[i].clone()) }
+        return (sp, false, false)
+    }
+    if first_idx >= presets.len() || presets[first_idx].volume_id.len() == 0u64 {
+        for i in first_idx..presets.len() { sp.push(presets[i].clone()) }
+        return (sp, true, true)
+    }
+    let dropped = false
+    for i in first_idx..presets.len() {
+        if presets[i].volume_id.len() > 0u64 { sp.push(presets[i].clone()) }
+        else { dropped = true }
+    }
+    (sp, false, dropped)
+}
+
+priv fn cdv_leases_shared_vol(cfg: ProviderConfig, st: CloudState, tags: [str], opt_vol: str) -> bool {
+    if opt_vol.len() > 0u64 { return true }
+    if tags.len() == 0u64 { return false }
+    let pods = st.pods()
+    for tag in tags {
+        let pname = "".clone()
+        for p in pods.view_of() { if p.tag == tag { pname = p.preset.clone(); break } }
+        if pname.len() == 0u64 { return false }
+        let has_vol = false
+        for pr in cfg.presets.view_of() { if pr.name == pname && pr.volume_id.len() > 0u64 { has_vol = true; break } }
+        if !has_vol { return false }
+    }
+    true
 }
 
 priv fn cf_eta_err_json(msg: str, scene_bytes: u64, upload_s: f64, local_s: f64,
@@ -164,23 +198,20 @@ priv fn cf_check_upload_eta(env: FarmEnv, g: cf_Globals, sel: cf_Selection,
     let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
     let est_s = match pool_estimate(env, opts) {
         .Ok(s) => s,
-        .Err(_) => {
-            if sel.force_cloud { return .Ok(cf_eta_none()) }
-            return .Ok(cf_EtaGuard { warn: "".clone(), err_json, reuse_only: true })
-        },
+        .Err(_) => return .Ok(cf_EtaGuard { warn: msg, err_json, guard: !sel.force_cloud, warned: false }),
     }
     let ev = cfr_parse_json_val(est_s)
-    if ev.get_view("volume_id") is .Some(vn) && (vn.as_str() ?? "").len() > 0u64 { return .Ok(cf_eta_none()) }
+    let has_vol = ev.get_view("volume_id") is .Some(vn) && (vn.as_str() ?? "").len() > 0u64
     let new_pods = match ev.get_view("new") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
-    if new_pods > 0u64 && !sel.force_cloud {
+    if !has_vol && new_pods > 0u64 && !sel.force_cloud {
         cf_write_err("${err_json}\n")
         return .Err(cf_eta_exit_code())
     }
-    if sel.force_cloud {
+    if !has_vol && sel.force_cloud {
         cf_write_err("warning: ${msg}\n")
-        return .Ok(cf_EtaGuard { warn: msg, err_json: "".clone(), reuse_only: false })
+        return .Ok(cf_EtaGuard { warn: msg, err_json: "".clone(), guard: false, warned: true })
     }
-    .Ok(cf_EtaGuard { warn: msg, err_json, reuse_only: true })
+    .Ok(cf_EtaGuard { warn: msg, err_json, guard: !sel.force_cloud, warned: false })
 }
 
 priv fn cf_attach_eta_warning(text: str, eta_warning: str) -> str {

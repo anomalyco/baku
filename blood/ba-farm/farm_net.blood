@@ -631,8 +631,9 @@ priv fn fn_flush_peer(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, 
 priv fn fn_poll_peers(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let i: u64 = 0u64
     while i < rs.peers.len() {
-        let peer = rs.peers[i].peer; let old_d = std.mem.take(mut rs.peers[i].direct); match move old_d { .Some(d) => { let _ = nd_tick(mut rs.ep, rs.cfg, mut d, now_ns);
-            rs.peers[i].direct = .Some(move d) }, .None => () }
+        let peer = rs.peers[i].peer; let ep_on0 = match rs.peers[i].ep_id { .Some(c) => p2p_endpoint.me_conn_is_connected(rs.ep, c), .None => false }
+        let old_d = std.mem.take(mut rs.peers[i].direct); let stale = false; match move old_d { .Some(d) => { let _ = nd_tick(mut rs.ep, rs.cfg, mut d, now_ns); stale = !rs.peers[i].connected && !ep_on0 && nd_answered_stale(d, now_ns); rs.peers[i].direct = .Some(move d) }, .None => () }
+        if stale { fn_disconnect_peer(mut rs, peer, "handshake_stale", .LocalClose); continue }
         if rs.peers[i].ep_id is .Some(cid) {
             let ep_on = p2p_endpoint.me_conn_is_connected(rs.ep, cid)
             if !rs.peers[i].connected && ep_on { fn_mark_connected(mut rs, i, now_ns) }

@@ -388,7 +388,7 @@ priv fn dma_home_maint(s: view dm_HomeSrv) needs { FarmOs, std.sys.Fs, std.sys.C
                 let ins = st.sched.inspect_worker(p.id)
                 if ins.state != .Busy && ins.active_leases == 0u64 && !broker_peer_has_active_pinned(st, p.id) {
                     st.peers[i].grace_ms = 0u64; changed = true
-                    let _ = std.sync.Shared.with_mutex(s.cas, { mut c => c.unpin_owner(hm_upload_owner(p.id)) }) }
+                    hm_upload_pin_clear(mut st, s.cas, p.id) }
             }
             i = i + 1u64
         }

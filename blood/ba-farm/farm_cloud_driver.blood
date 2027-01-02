@@ -9,7 +9,7 @@ pub struct PoolUpResult {
     pub provider: str, pub provider_id: str, pub invites: Vec<str>, pub tags: Vec<str>,
     pub reused: u64, pub created: u64, pub preset_used: str, pub reserved_micro: u64,
     pub spent_micro: u64, pub spent_actual_micro: u64, pub warnings: Vec<str>, pub json: str,
-    pub reserved_new_micro: u64 = 0u64, pub hold_fds: Vec<i32> = Vec.new<i32>(),
+    pub reserved_new_micro: u64 = 0u64, pub hold_fds: Vec<i32> = Vec.new<i32>(), pub shared_volume: bool = false,
 }
 pub struct PoolAggSummary {
     pub active_pods: u64, pub hourly_micro: u64, pub spent_micro: u64, pub spent_actual_micro: u64,
@@ -602,8 +602,8 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
         if stt == "idle" || stt == "busy" || stt == "pending" || stt == "reconnecting" || stt == "warming" { cands.push(p.clone()) }
     }; let reuse_n = if opts.count < cands.len() { opts.count } else { cands.len() }
     let pre = cdv_preflight(cfg.clone(), st0, opts.count - reuse_n, presets.clone(), opts.max_usd_micro, kw, mut r)?
-    let first_idx = pre.first_idx; let ro = opts.reuse_only && opts.volume_id.len() == 0u64 && presets[first_idx].volume_id.len() == 0u64; if ro && reuse_n < opts.count { return .Err(farm_err_at(.Conflict, "upload_slower_than_local", "eta_guard", "")) }; let scfg = cfg.clone(); let sp = Vec.new<ProviderPreset>()
-    for i in first_idx..presets.len() { sp.push(presets[i].clone()) }; scfg.presets = sp
+    let first_idx = pre.first_idx; let (sp, ro, dropped_unvol) = cdv_eta_select_presets(presets.view_of(), first_idx, opts.reuse_only, opts.volume_id.len() > 0u64)
+    if ro && reuse_n < opts.count { return .Err(farm_err_at(.Conflict, "upload_slower_than_local", "eta_guard", "")) }; let scfg = cfg.clone(); scfg.presets = sp
     let st = ledger_load(sd.clone(), r.name.clone(), scfg, key)?; st.on_crash_recovery(now_ms); if dead.len() > 0u64 { let _ = cdv_cleanup_tags(mut r, mut st, dead) }
     r.cur_preset = presets[first_idx].name.clone(); let claimed = 0u64; for c in cands.view_of() {
         if claimed >= opts.count { break }; let opt: Option<i32> = match cdv_use_claim(cdir.clone(), c.tag.clone()) { .Ok(v) => v, .Err(_) => Option.None }
@@ -611,7 +611,7 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
         st.set_pod_meta(c.tag.clone(), opts.session_id.clone(), c.invite.clone(), kw); claimed = claimed + 1u64
     }; if ro && claimed < opts.count { cdv_release_use_fds(mut r); return .Err(farm_err_at(.Conflict, "upload_slower_than_local", "eta_guard", "")) }; if claimed > 0u64 { cdv_save(r.clone(), st.clone())? }
     let others = st.pods().filter { p => (p.state == .Ready || p.state == .PendingCreate || p.state == .Booting) && !r.lease_tags.contains(p.tag.clone()) }.len()
-    let desired_total = others + opts.count; while !ro {
+    let desired_total = others + opts.count; while !ro && r.lease_tags.len() < opts.count {
         let actions = st.reconcile(desired_total, .Active, r.now_ms); if actions.len() == 0u64 { break }; cdv_pump(mut r, mut st, mut actions)?
         if r.halted_reason.len() > 0u64 || r.ambiguous_tag.len() > 0u64 || r.budget_blocked { break }
         if r.lease_tags.len() >= opts.count || st.summary().presets_exhausted { break }
@@ -627,7 +627,7 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
                 }
             }
         }; return cdv_core_fail(mut r, mut st, farm_err(.Invalid, "create unconfirmed; reserved for reconciliation: ${r.ambiguous_reason}"))
-    }; let exhausted = r.budget_blocked || st.summary().presets_exhausted || r.lease_tags.len() < opts.count; if exhausted && r.lease_tags.len() == 0u64 {
+    }; let exhausted = r.budget_blocked || st.summary().presets_exhausted || r.lease_tags.len() < opts.count; if exhausted && r.lease_tags.len() == 0u64 { if dropped_unvol && !r.budget_blocked { return cdv_core_fail(mut r, mut st, farm_err_at(.Conflict, "upload_slower_than_local", "eta_guard", "")) }
         let parts = Vec.new<str>(); for t in r.tried.view_of() { parts.push("${t.0}: ${t.1}") }; let sep = "; ".clone(); let summary = std.text.join(parts, sep)
         let msg = if presets.len() > 1u64 { "all requested presets exhausted for provider '${r.name}': ${summary}" }
         else if summary.len() > 0u64 { summary } else { "all requested presets exhausted for provider '${r.name}'" }; return cdv_core_fail(mut r, mut st, farm_err(.Invalid, msg))
@@ -662,7 +662,7 @@ priv fn cdv_up_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: c
     .Ok(PoolUpResult { provider: r.name.clone(), provider_id: provider_id, invites: r.lease_invites.clone(), tags: r.lease_tags.clone(),
         reused: r.reused, created: r.created, preset_used: preset_used, reserved_micro: sum.reserved_micro,
         spent_micro: sum.spent_ceiling_micro, spent_actual_micro: sum.spent_actual_micro, warnings: r.warnings.clone(), json: js,
-        reserved_new_micro: r.req_reserved_micro, hold_fds: held })
+        reserved_new_micro: r.req_reserved_micro, hold_fds: held, shared_volume: cdv_leases_shared_vol(r.cfg.clone(), st, r.lease_tags.view_of(), r.volume_id.clone()) })
 }
 pub fn pool_up(env: FarmEnv, opts: PoolUpOpts) -> Result<PoolUpResult, FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {

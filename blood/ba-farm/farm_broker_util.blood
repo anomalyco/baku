@@ -543,7 +543,7 @@ pub fn broker_revoke_peer_in_lock(mut st: BrokerState, net: NetHandle,
     for i in 0..revoked_jobs.len() { if !js.contains(revoked_jobs[i]) { js.push(revoked_jobs[i]) } }
     let (more_evs, more_jobs) = broker_peer_revoke(mut st, peer, now_ms)
     for i in 0..more_jobs.len() { if !js.contains(more_jobs[i]) { js.push(more_jobs[i]) } }
-    let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
+    st.upload_pins.retain { e => !ct_eq_32(e.0, peer) }; let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
     let _ = std.sync.Shared.with_mutex(auth, { mut a => a.revoke_peer(peer); true })
     home_dispatch_sched_events(net, events)
     home_dispatch_sched_events(net, more_evs.view_of())
@@ -659,11 +659,12 @@ pub fn broker_recv_push_once(net: NetHandle, sid: u64, peer: [u8; 32], sgen: u64
     let raw = match swarm_decompress_chunk(acc.view_of(), compressed, raw_len) {
         .Ok(v) => v, .Err(e) => { let _ = sw_send_put_ack(net, sid, digest, false, stop); return .Err(e) }, }
     let owner = pin_owner.clone()
-    let stored: Result<(), CasError> = std.sync.Shared.with_mutex(broker, { st =>
+    let stored: Result<(), CasError> = std.sync.Shared.with_mutex(broker, { mut st =>
         if !broker_peer_push_ok(st, peer, sgen) { return Result<(), CasError>.Err(CasError.Denied) }
-        std.sync.Shared.with_mutex(cas, { mut c =>
+        let r = std.sync.Shared.with_mutex(cas, { mut c =>
             match c.put_chunk_verified(digest, raw.view_of(), Option.Some(owner.clone())) {
-                .Ok(_) => Result<(), CasError>.Ok(()), .Err(e) => Result<(), CasError>.Err(e) } }) })
+                .Ok(_) => Result<(), CasError>.Ok(()), .Err(e) => Result<(), CasError>.Err(e) } })
+        if r is .Ok(_) { hm_upload_pin_add(mut st, peer, sgen, digest) }; r })
     match stored {
         .Ok(_) => {
             let ack = sw_send_put_ack(net, sid, digest, true, stop)

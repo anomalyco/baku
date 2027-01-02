@@ -2076,5 +2076,38 @@ test "ack_run_rpc_cancel_grant_and_permit_guards" {
         let w2 = cf_attach_eta_warning("{\"ok\":true}".clone(), "eta".clone())
         let w2v = cfr_parse_json_val(w2)
         assert match w2v.get_view("warnings") { .Some(a) => (a.at_view(0u64) is .Some(x) && (x.as_str() ?? "") == "eta"), .None => false }
+        // 8. Duplicate upload refcount + completion pin transfer + reconnect isolation.
+        let cas_dir = farm_path_join(td.path().clone(), "cas-up")
+        let cas0 = match CasStore.open(cas_dir, CasConfig { chunk_size: CAS_DEFAULT_CHUNK_SIZE, max_bytes: .None }) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let cas_sh = std.sync.Shared.new_mutex(cas0)
+        let st_sh = std.sync.Shared.new_mutex(st.clone())
+        let up_peer = p_seed; let up_own = hm_upload_owner(up_peer)
+        let _ = std.sync.Shared.with_mutex(st_sh, { mut s =>
+            if bk_peer_index(s, up_peer) is .Some(pi) { s.peers[pi].conn_gen = 1u64; s.peers[pi].connected = true; s.peers[pi].hello_ok = true }
+            true })
+        let up_bytes = [5u8, 6u8, 7u8, 8u8]; let up_dig = std.hash.blake3(up_bytes)
+        let _ = std.sync.Shared.with_mutex(st_sh, { mut s =>
+            let _ = std.sync.Shared.with_mutex(cas_sh, { mut c => c.put_chunk_verified(up_dig, up_bytes, .Some(up_own.clone())) })
+            hm_upload_pin_add(mut s, up_peer, 1u64, up_dig)
+            let _ = std.sync.Shared.with_mutex(cas_sh, { mut c => c.put_chunk_verified(up_dig, up_bytes, .Some(up_own.clone())) })
+            hm_upload_pin_add(mut s, up_peer, 1u64, up_dig)
+            true })
+        assert !hm_upload_ack_keep(st_sh, cas_sh, up_peer, 1u64, up_dig, up_own.clone(), false)
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 1u64
+        assert hm_upload_ack_keep(st_sh, cas_sh, up_peer, 1u64, up_dig, up_own.clone(), true)
+        let wb = Vec.new<WireBlob>(); wb.push(WireBlob { digest: up_dig, size: 4u64 })
+        hm_upload_pin_transfer(st_sh, cas_sh, up_peer, 1u64, wb.view_of(), "comp:1".clone())
+        // Reconnect clears upload:<peer>, leaving comp:1 pinned until completion finishes.
+        let _ = std.sync.Shared.with_mutex(st_sh, { mut s => { hm_upload_pin_clear(mut s, cas_sh, up_peer); true } })
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 1u64
+        let _ = std.sync.Shared.with_mutex(cas_sh, { mut c => c.unpin_owner("comp:1".clone()) })
+        assert std.sync.Shared.with_mutex(cas_sh, { c => c.stats().pinned_chunks }) == 0u64
+        std.sync.Shared.release_mutex(move st_sh); std.sync.Shared.release_mutex(move cas_sh)
+        // 9. nd_answered_stale only expires answered, unconnected initiator dials after 5s.
+        let dp = nd_peer_new(); dp.state = 2u8; dp.is_initiator = true; dp.answered = true; dp.answered_at_ns = 1_000u64
+        assert !nd_answered_stale(dp, 4_999_999_999u64)
+        assert nd_answered_stale(dp, 5_000_001_000u64)
+        dp.answered = false; assert !nd_answered_stale(dp, 9_000_000_000u64)
+        dp.answered = true; dp.state = 3u8; assert !nd_answered_stale(dp, 9_000_000_000u64)
     }
 }
