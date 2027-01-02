@@ -500,7 +500,9 @@ priv fn i2_round_body(
     }
     let receipt = bg.wait_json()?
     let hashes = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
-    env.wait_workers_idle(ids.clone(), 60000u64)?
+    // Exceeds ba-farm swarm_FETCH_MS (90s) so superseded staging siblings can
+    // drain an in-flight alternate-peer read and reconnect before returning idle.
+    env.wait_workers_idle(ids.clone(), 120000u64)?
     env.pause(1400u64)?
     let stats = relay.stats()
     let hs = i_home_status(mut env)?
@@ -1231,8 +1233,8 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
         "--max-instances", "4",
         "--max-usd-per-hour", "7.5",
         "--max-total-usd", "6.0",
-        "--idle-shutdown-s", "30",
-        "--max-lifetime-s", "30",
+        "--idle-shutdown-s", "45",
+        "--max-lifetime-s", "45",
     ] {
         add_args.push(a.clone())
     }
@@ -1265,7 +1267,7 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
 
 
     let pre_args = Vec.new<str>()
-    for a in ["farm", "up", "--provider", "mockcloud", "--preset", "render", "--count", "1", "--keep-warm", "30s", "--max-usd", "6.0"] {
+    for a in ["farm", "up", "--provider", "mockcloud", "--preset", "render", "--count", "1", "--keep-warm", "45s", "--max-usd", "6.0"] {
         pre_args.push(a.clone())
     }
     let pre_started_ms = now_mono_ms()
@@ -1283,7 +1285,7 @@ pub fn scen_i_cloud_mock(mut h: Harness) -> std.json.Value needs { ChaosOs, std.
         ensure_ok(now_mono_ms() < pre_deadline, "I5 prewarm Pod 1 did not become live")?
         env.pause(100u64)?
     }
-    while now_mono_ms().saturating_sub(pre_started_ms) < 18000u64 {
+    while now_mono_ms().saturating_sub(pre_started_ms) < 33000u64 {
         env.check()?
         env.pause(200u64)?
     }
