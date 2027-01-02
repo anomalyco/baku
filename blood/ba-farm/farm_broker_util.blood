@@ -665,7 +665,12 @@ pub fn broker_recv_push_once(net: NetHandle, sid: u64, peer: [u8; 32], sgen: u64
             match c.put_chunk_verified(digest, raw.view_of(), Option.Some(owner.clone())) {
                 .Ok(_) => Result<(), CasError>.Ok(()), .Err(e) => Result<(), CasError>.Err(e) } }) })
     match stored {
-        .Ok(_) => { sw_send_put_ack(net, sid, digest, true, stop)?; net.stream_close(sid); .Ok((digest, raw_len)) },
+        .Ok(_) => {
+            let ack = sw_send_put_ack(net, sid, digest, true, stop)
+            let keep = hm_upload_ack_keep(broker, cas, peer, sgen, digest, owner, ack is .Ok(_))
+            if ack is .Err(e) { return .Err(e) }
+            if !keep { net.stream_reset(sid); return .Err(sw_err(.Closed, "peer disconnected during upload ack")) }
+            net.stream_close(sid); .Ok((digest, raw_len)) },
         .Err(CasError.Denied) => { net.stream_reset(sid); .Err(sw_err(.Auth, "peer revoked before upload commit")) },
         .Err(e) => { let _ = sw_send_put_ack(net, sid, digest, false, stop); .Err(sw_cas_err(e)) }, }
 }

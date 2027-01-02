@@ -328,6 +328,19 @@ priv fn hm_cloud_entry(move a: hm_CloudArg) -> ()
         let reply = cloud_rpc_handle(env, op, body.view_of()); let _ = hm_send(net, peer, ControlMsg.CloudRpc { req_id, op, is_reply: true, body: reply })
         NetHandle.close(move net); std.sync.Shared.release_atomic(move stop)
     } }
+priv fn hm_upload_ack_keep(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], sgen: u64,
+    digest: [u8; 32], owner: str, ack_ok: bool) -> bool {
+    std.sync.Shared.with_mutex(broker, { st =>
+        if ack_ok && broker_peer_push_ok(st, peer, sgen) { return true }
+        let newer = match bk_peer_index(st, peer) {
+            .Some(pi) => st.peers[pi].connected && st.peers[pi].hello_ok && st.peers[pi].conn_gen != sgen,
+            .None => false,
+        }
+        if !newer { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_chunk(digest, owner.clone()) }) }
+        false
+    })
+}
 priv fn hm_push_stream_entry(move a: hm_PushStreamArg) -> () needs { std.sys.Fs, std.sys.Clock } {
     let hm_PushStreamArg { net, broker, cas, stop, sid, peer } = move a; let sgen = net.stream_conn_gen(sid); let owner = hm_upload_owner(peer)
     let _ = broker_recv_push_once(net, sid, peer, sgen, broker, cas, owner, stop)
@@ -416,9 +429,11 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                     bp.invite_id = aout.invite_id; bp.expires_at_s = aout.expires_at_s; bp.connected = true
                                     bp.last_rx_ms = now_ms; bp.conn_gen = conn_gen
                                     let reg = std.sync.Shared.with_mutex(broker, { mut st =>
+                                        let prev_gen = match bk_peer_index(st, peer) { .Some(pi) => st.peers[pi].conn_gen, .None => 0u64 }
                                         let ok = broker_peer_register(mut st, bp.clone(), now_ms); if ok { for i in 0..st.peers.len() { if ct_eq_32(st.peers[i].id, peer) {
                                             st.peers[i].conn_gen = conn_gen; st.peers[i].expires_at_s = aout.expires_at_s
-                                            match aout.invite_id { .Some(iid) => st.peers[i].invite_id = .Some(iid), .None => {} } } } }
+                                            match aout.invite_id { .Some(iid) => st.peers[i].invite_id = .Some(iid), .None => {} } } }
+                                            if prev_gen != 0u64 && prev_gen != conn_gen { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner(hm_upload_owner(peer)) }) } }
                                         ok })
                                     if !reg { hm_send_reject(net, cfg.home_id, cfg.epoch, peer, "unauthorized".clone(), "worker registration refused".clone())
                                         net.disconnect_peer(peer); continue }
@@ -567,6 +582,9 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
             for i in 0..tick.jobs_done.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_done[i]) }
             for i in 0..tick.jobs_failed.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_failed[i].0) }; for i in 0..tick.revoked_peers.len() {
                 let rp = tick.revoked_peers[i]; hm_sess_remove(mut sessions, rp); hm_revoke_full(net, rp, "cloud_grant_expired".clone(), broker, cas, auth, now); dirty = true }
+            for i in 0..tick.offline_peers.len() { let op = tick.offline_peers[i]; let _ = std.sync.Shared.with_mutex(broker, { st =>
+                let live = match bk_peer_index(st, op) { .Some(pi) => st.peers[pi].connected, .None => false }
+                if !live { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner(hm_upload_owner(op)) }) }; true }) }
             if tick.revoked_peers.len() > 0u64 || tick.offline_peers.len() > 0u64 { dirty = true }; let hbms = cfg.heartbeat_ms
             if hbms > 0u64 {
                 let silence = hbms * 3u64; let alive = Vec.new<hm_Sess>(); let dropped = Vec.new<[u8; 32]>()

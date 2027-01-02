@@ -390,7 +390,8 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
     let pf_text = match FarmCli.session_call(globals_bsl.clone(), "render.farm_preflight".clone(), ba_protocol.json_encode_sorted(pf_v), 1u8) {
         .Ok(s) => s, .Err(t) => return cfr_err_tuple(t, pretty),
     }
-    let eta_warn = if !has_manual && !cloud_only { match cf_check_upload_eta(env.clone(), g.clone(), sel.clone(), pf_text, pretty) { .Ok(w) => w, .Err(rc) => return rc } } else { "".clone() }
+    let eta = if !has_manual && !cloud_only { match cf_check_upload_eta(env.clone(), g.clone(), sel.clone(), pf_text, pretty) { .Ok(v) => v, .Err(rc) => return rc } } else { cf_eta_none() }
+    let eta_warn = if eta.reuse_only { "".clone() } else { eta.warn.clone() }
     let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
     let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
     defer { if lease_provider.len() > 0u64 {
@@ -401,8 +402,11 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
         if cf_permit_ids(ids_raw.clone()).len() == 0u64 { return cf_farm_fail(farm_err(.Invalid, "expected public invite ID(s)"), pretty) }
         permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     } else {
-        let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), false); opts.hold_use = true
-        let up = match pool_up(env.clone(), opts) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }; lease_provider = sel.provider.clone()
+        let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), false); opts.hold_use = true; opts.reuse_only = eta.reuse_only
+        let up = match pool_up(env.clone(), opts) { .Ok(v) => v, .Err(e) => {
+            if eta.reuse_only && e.where_at == "eta_guard" { cf_write_err("${eta.err_json}\n"); return cf_eta_exit_code() }
+            return cf_farm_fail(e, pretty) } }; lease_provider = sel.provider.clone()
+        if eta.reuse_only && up.created == 0u64 && eta.warn.len() > 0u64 { cf_write_err("warning: ${eta.warn}\n"); eta_warn = eta.warn.clone() }
         lease_tags = up.tags.clone(); hold_fds = up.hold_fds.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
         ids_raw = std.text.join(up.invites.clone(), ",")
         permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }

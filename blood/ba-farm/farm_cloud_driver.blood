@@ -3,7 +3,7 @@ namespace ba_farm
 pub struct PoolUpOpts {
     pub provider: str, pub preset: str, pub count: u64, pub image: str, pub keep_warm_s: u64,
     pub max_usd_micro: Option<u64>, pub dry_run: bool, pub session_id: str, pub cloud_region: str,
-    pub volume_id: str, pub volume_mount: str, pub staged: bool, pub force_cloud: bool, pub hold_use: bool = false,
+    pub volume_id: str, pub volume_mount: str, pub staged: bool, pub force_cloud: bool, pub hold_use: bool = false, pub reuse_only: bool = false,
 }
 pub struct PoolUpResult {
     pub provider: str, pub provider_id: str, pub invites: Vec<str>, pub tags: Vec<str>,
@@ -602,16 +602,16 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
         if stt == "idle" || stt == "busy" || stt == "pending" || stt == "reconnecting" || stt == "warming" { cands.push(p.clone()) }
     }; let reuse_n = if opts.count < cands.len() { opts.count } else { cands.len() }
     let pre = cdv_preflight(cfg.clone(), st0, opts.count - reuse_n, presets.clone(), opts.max_usd_micro, kw, mut r)?
-    let first_idx = pre.first_idx; let scfg = cfg.clone(); let sp = Vec.new<ProviderPreset>()
+    let first_idx = pre.first_idx; let ro = opts.reuse_only && opts.volume_id.len() == 0u64 && presets[first_idx].volume_id.len() == 0u64; if ro && reuse_n < opts.count { return .Err(farm_err_at(.Conflict, "upload_slower_than_local", "eta_guard", "")) }; let scfg = cfg.clone(); let sp = Vec.new<ProviderPreset>()
     for i in first_idx..presets.len() { sp.push(presets[i].clone()) }; scfg.presets = sp
     let st = ledger_load(sd.clone(), r.name.clone(), scfg, key)?; st.on_crash_recovery(now_ms); if dead.len() > 0u64 { let _ = cdv_cleanup_tags(mut r, mut st, dead) }
     r.cur_preset = presets[first_idx].name.clone(); let claimed = 0u64; for c in cands.view_of() {
         if claimed >= opts.count { break }; let opt: Option<i32> = match cdv_use_claim(cdir.clone(), c.tag.clone()) { .Ok(v) => v, .Err(_) => Option.None }
         let .Some(fd) = opt else { continue }; r.use_fds.push(fd); r.lease_tags.push(c.tag.clone()); r.lease_invites.push(c.invite.clone()); r.reused = r.reused + 1u64
         st.set_pod_meta(c.tag.clone(), opts.session_id.clone(), c.invite.clone(), kw); claimed = claimed + 1u64
-    }; if claimed > 0u64 { cdv_save(r.clone(), st.clone())? }
+    }; if ro && claimed < opts.count { cdv_release_use_fds(mut r); return .Err(farm_err_at(.Conflict, "upload_slower_than_local", "eta_guard", "")) }; if claimed > 0u64 { cdv_save(r.clone(), st.clone())? }
     let others = st.pods().filter { p => (p.state == .Ready || p.state == .PendingCreate || p.state == .Booting) && !r.lease_tags.contains(p.tag.clone()) }.len()
-    let desired_total = others + opts.count; while true {
+    let desired_total = others + opts.count; while !ro {
         let actions = st.reconcile(desired_total, .Active, r.now_ms); if actions.len() == 0u64 { break }; cdv_pump(mut r, mut st, mut actions)?
         if r.halted_reason.len() > 0u64 || r.ambiguous_tag.len() > 0u64 || r.budget_blocked { break }
         if r.lease_tags.len() >= opts.count || st.summary().presets_exhausted { break }
