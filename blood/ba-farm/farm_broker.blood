@@ -41,7 +41,7 @@ pub struct BrokerRun {
     pub started_ms: Option<u64>, pub finished_ms: Option<u64>, pub error_code: str, pub error_msg: str, pub stage: str,
     pub cancelled_predispatch: bool, pub home_bytes_total: u64, pub peer_bytes_total: u64, pub cache_hit_bytes_total: u64,
     pub p2p_succeeded_total: u64, pub p2p_fallbacks_total: u64, pub allowed_peers: Vec<[u8; 32]>,
-    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64,
+    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64,
 }
 pub struct BrokerState {
     pub home_id: [u8; 32], pub seed: [u8; 32], pub epoch: u64, pub policy: FarmPolicy, pub paths: FarmPaths,
@@ -190,7 +190,7 @@ priv fn bk_fail_lost_runs(mut st: BrokerState, now_ms: u64) -> () {
     match r.pinned_peer {
       .Some(pp) => if bk_peer_dead(st, pp, now_ms) { bk_fail_run(mut st, i, "worker_unavailable".clone(), "requested worker is offline or revoked".clone(), now_ms) },
       .None => if all_dead { let code = if r.cloud_only { "worker_unavailable".clone() } else { "worker_offline".clone() }
-        bk_fail_run(mut st, i, code, "all eligible workers are offline or revoked".clone(), now_ms) }, } } }
+        bk_fail_run(mut st, i, code, "all eligible workers are unavailable (offline or revoked)".clone(), now_ms) }, } } }
 pub fn broker_peer_revoke(mut st: BrokerState, peer_id: [u8; 32], now_ms: u64) -> (Vec<SchedEvent>, Vec<u64>) {
     let events = st.sched.revoke_worker(peer_id, now_ms)
     let jobs = Vec.new<u64>()
@@ -247,7 +247,7 @@ priv fn bk_resolve_permit(st: BrokerState, session_id: str, cloud_only_in: bool,
     }
 }
 priv fn bk_select_gateways(st: BrokerState, eligible: Vec<[u8; 32]>) -> (std.Map<str, [u8; 32]>, Option<[u8; 32]>) {
-    let map = std.Map.new<str, [u8; 32]>(); let producer: Option<[u8; 32]> = .None
+    let map = std.Map.new<str, [u8; 32]>(); let producer: Option<[u8; 32]> = .None; let prod_key = "".clone()
     for i in 0..eligible.len() {
         let id = eligible[i]; if id == st.home_id { continue }
         let .Some(pi) = bk_peer_index(st, id) else { continue }; let p = st.peers[pi].clone()
@@ -256,10 +256,10 @@ priv fn bk_select_gateways(st: BrokerState, eligible: Vec<[u8; 32]>) -> (std.Map
             .Some(old) => { let ow = st.sched.inspect_worker(old).warm_blob_count; warm > ow || (warm == ow && bk_peer_lt(p.id, old)) },
             .None => true }
         if replace {
-            std.Map.insert(mut map, key, p.id)
-            match producer { .None => producer = .Some(p.id), .Some(cur) => {
+            std.Map.insert(mut map, key.clone(), p.id)
+            match producer { .None => { producer = .Some(p.id); prod_key = key }, .Some(cur) => {
                 let cw = st.sched.inspect_worker(cur).warm_blob_count
-                if warm > cw || (warm == cw && bk_peer_lt(p.id, cur)) { producer = .Some(p.id) } } }
+                if warm > cw || (warm == cw && (key < prod_key || (key == prod_key && bk_peer_lt(p.id, cur)))) { producer = .Some(p.id); prod_key = key } } }
         }
     }
     (map, producer)
@@ -497,9 +497,8 @@ priv fn bk_payload_for_task(mut st: BrokerState, job_id: u64, task_id: u64, peer
     let .Some(ri2) = bk_run_by_job(st, job_id) else { return .None }
     let run = st.runs[ri2].clone(); let ordinal = match std.Map.get_cloned(run.task_to_ordinal, task_id) { .Some(v) => v, .None => 0u32 }
     let frame = if ordinal.to_u64() < run.spec.frames.len() { run.spec.frames[ordinal.to_u64()] } else { 0i32 }
-    let is_gateway = false
-    let key = match bk_peer_index(st, peer) { .Some(pi) => bk_cluster_key(st.peers[pi].cluster_id.clone()), .None => "lan".clone() }
-    match std.Map.lookup_str(run.gateway_by_cluster, key) { .Some(gw) => if gw == peer { is_gateway = true }, .None => {} }
+    let is_gateway = match run.swarm_producer { .Some(pr) => pr == peer, .None => true }
+    let _ = run.gateway_by_cluster.len()
     let routes = Vec.new<PeerRouteHint>()
     for i in 0..st.peers.len() {
         let p = st.peers[i].clone(); if !p.connected || p.ineligibility is .Some(_) { continue }

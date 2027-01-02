@@ -204,7 +204,7 @@ priv fn dma_broadcast_revoke(s: view dm_HomeSrv, peer: [u8; 32]) needs { std.sys
     if s.net.is_connected(peer) {
         let msg = ControlMsg.Revoke { peer_id: peer, reason: "revoked".clone() }
         let _ = s.net.send_control(peer, wire_encode_control(msg))
-        while s.net.is_connected(peer) && !dm_stop_get(s.stop) { sleep_ms(5u64) }
+        let dl = sat_add_u64(now_mono_ms(), 150u64); while s.net.is_connected(peer) && !dm_stop_get(s.stop) && now_mono_ms() < dl { sleep_ms(5u64) }
     }
     let evs = Vec.new<SchedEvent>(); let jobs = Vec.new<u64>()
     home_broadcast_revoke(s.net, peer, "revoked".clone(), evs.view_of(), jobs.view_of(), s.broker, s.cas, s.auth)
@@ -267,6 +267,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         if !is_lower_hex_exact(id_hex.clone(), 32u64) { return .Err(dm_reject("invalid invitation ID")) }
         let id = match ad_parse_id16(id_hex) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let st_s = std.sync.Shared.with_mutex(s.broker, { st => broker_inspect_invite(st.clone(), id, now_unix_s(), now_mono_ms()) })
+        if st_s == "idle" { broker_refresh_cloud_summary(s.broker, s.env.clone()); home_publish_status_now(s.broker, s.paths.clone(), s.pid) }
         return .Ok(dma_tag(dm_TAG_STATE, dma_lp(st_s)))
     }
     if op == ADMIN_OP_HEALTH {
@@ -421,7 +422,7 @@ priv fn dma_home_maint(s: view dm_HomeSrv) needs { FarmOs, std.sys.Fs, std.sys.C
             let p = st.peers[i].clone()
             if !p.connected && p.grace_ms > 0u64 {
                 let ins = st.sched.inspect_worker(p.id)
-                if ins.state != .Busy && ins.active_leases == 0u64 { st.peers[i].grace_ms = 0u64; changed = true }
+                if ins.state != .Busy && ins.active_leases == 0u64 && !broker_peer_has_active_pinned(st, p.id) { st.peers[i].grace_ms = 0u64; changed = true }
             }
             i = i + 1u64
         }

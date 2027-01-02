@@ -494,13 +494,11 @@ pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)]
                         let bdir = farm_path_join(cache_dir.clone(), "url-blobs")
                         let _ = ef_ensure_dir(bdir.clone())
                         let exp = ex_prov_integrity(req.clone())
-                        let pin_key = match ext_parse_url_integrity(src.source.clone()) {
-                            .Ok(sp) => match sp.1.blake3 { .Some(b) => hex_32(b), .None => match sp.1.sha256 { .Some(s) => hex_32(s), .None => "".clone() } },
-                            .Err(_) => "".clone(),
+                        let has_pin = match ext_parse_url_integrity(src.source.clone()) {
+                            .Ok(sp) => sp.1.blake3 is .Some(_) || sp.1.sha256 is .Some(_) || exp.blake3 is .Some(_) || exp.sha256 is .Some(_),
+                            .Err(_) => false,
                         }
-                        if pin_key.len() == 0u64 {
-                            pin_key = match exp.blake3 { .Some(b) => hex_32(b), .None => match exp.sha256 { .Some(s) => hex_32(s), .None => "".clone() } }
-                        }
+                        let pin_key = if has_pin { hex_32(std.hash.blake3(std.bytes.of_str(src.source.clone()))) } else { "".clone() }
                         if pin_key.len() == 64u64 {
                             let cpath = farm_path_join(bdir.clone(), "${pin_key}.baext")
                             let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(cpath.clone())?) } catch { _ => Option.None }

@@ -161,6 +161,7 @@ priv fn hm_auth_hello(cfg: HomeCfg, trust: view std.sync.Shared<std.sync.Mutex<T
     let cloud = std.sync.Shared.with_mutex(broker, { st => hm_cloud_bound_info(st, peer, now_ms, now_s) })
     match cloud { .Some(pair) => { out.ok = true; out.is_cloud = true; out.invite_id = .Some(pair.0); out.expires_at_s = pair.1
         out.code = "".clone(); out.reason = "".clone(); return out }, .None => {} }
+    if hm.ephemeral || hm.role_cloud || msg_is_cloud { out.revoked = true; out.code = "revoked".clone(); out.reason = "cloud session is no longer active".clone(); return out }
     if tstate == 1u8 {
         let bad = std.sync.Shared.with_mutex(broker, { st => hm_peer_expired_cloud(st, peer) })
         if bad { out.revoked = true; out.code = "revoked".clone(); out.reason = "cloud grant expired".clone(); return out }
@@ -445,7 +446,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                         let active_sess = std.sync.Shared.with_mutex(broker, { st =>
                                             let ss = Vec.new<str>(); for i in 0..st.runs.len() {
                                                 let sn = st.runs[i].session_id.clone(); if !ss.contains(sn) { ss.push(sn) } }; ss })
-                                        let names = trust_names_open(cfg.paths.state_root.clone(), cfg.paths.runtime_root.clone(), cfg.paths.config_dir.clone(), cfg.paths.config_file.clone())
+                                        let names = trust_names_open(cfg.paths.farm_state.clone(), cfg.paths.runtime_root.clone(), cfg.paths.trust_dir.clone(), cfg.paths.config_file.clone())
                                         let ok_sess = Vec.new<str>()
                                         for si in 0..active_sess.len() {
                                             let sn = active_sess[si].clone()
@@ -466,6 +467,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                         expires_at_s: aout.expires_at_s, grant_ids: grants }
                                     let _ = hm_send(net, peer, ControlMsg.HelloAck { accepted: true, home_id: cfg.home_id, epoch: cfg.epoch,
                                         code: "".clone(), reason: "".clone(), meta: hello_ack_meta_encode(ackm) })
+                                    if aout.is_cloud { broker_refresh_cloud_summary(broker, cfg.env.clone()) }
                                     hm_send_active_grants(net, broker, auth, peer); let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid); dirty = false },
                                 .Ping { nonce } => { let _ = hm_send(net, peer, ControlMsg.Pong { nonce }) },
                                 _ => { net.disconnect_peer(peer) },
@@ -492,8 +494,10 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                                     }, .Err(_) => {}, } }
                                                 let kp = hm_kind_tag(kind); let blobs = Vec.new<WireBlob>()
                                                 for i in 0..inputs.len() { blobs.push(WireBlob { digest: inputs[i].digest, size: inputs[i].size }) }
+                                                let pl_bytes = task_payload_encode(pl); let pl_len = pl_bytes.len()
+                                                let _ = std.sync.Shared.with_mutex(broker, { mut st => { broker_add_desc_bytes(mut st, job_id, pl_len); true } })
                                                 let assigned = ControlMsg.TaskAssigned { req_id, job_id, task_id, kind_tag: kp.0, frame: kp.1,
-                                                    lease_token, attempt, is_hedge, inputs: blobs, peer_hints, payload: task_payload_encode(pl) }
+                                                    lease_token, attempt, is_hedge, inputs: blobs, peer_hints, payload: pl_bytes }
                                                 let _ = hm_send(net, peer, assigned); dirty = true
                                             }, .None => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 }) }, } },
                                     .Wait { reason } => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_wait_tag(reason) }) },
@@ -592,7 +596,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                         sessions[i].ping_nonce += 1u64; let nonce = sessions[i].ping_nonce
                         sessions[i].last_ping_ms = now; let p = sessions[i].peer
                         let _ = hm_send(net, p, ControlMsg.Ping { nonce }) } } }
-            if last_cloud == 0u64 || now >= last_cloud + 1000u64 {
+            if last_cloud == 0u64 || now >= last_cloud + 200u64 {
                 last_cloud = now; let agg = pool_summary_readonly(cfg.env.clone()); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
                     let pj = st.cloud_summary.providers_json.clone()
                     broker_set_cloud_summary(mut st, CloudStatusSummary { active_pods: agg.active_pods, hourly_micro: agg.hourly_micro,

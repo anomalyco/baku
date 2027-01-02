@@ -240,13 +240,15 @@ priv fn sc_pick_pass2(s: Scheduler, wi: u64, now_ms: u64) -> Option<u64> {
             !sc_worker_holds_task(s.tasks[ti], s.workers[wi].peer) && sc_worker_eligible(s, wi, ti) {
             let allowed = if s.cfg.max_hedges_per_task is .Some(m) { s.tasks[ti].leases.len() - 1u64 < m } else { true }
             if allowed && sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) && s.jobs[ji].state == .Running {
-                let any_stg: bool = false
-                let min_warm: u64 = std.u64.MAX
-                let oldest: u64 = std.u64.MAX
+                let any_stg: bool = false; let alive_ok: bool = true
+                let min_warm: u64 = std.u64.MAX; let oldest: u64 = std.u64.MAX
                 for k in 0..s.tasks[ti].leases.len() {
                     let l = s.tasks[ti].leases[k].clone()
                     if l.last_progress.phase == .Staging { any_stg = true }
                     if l.started_ms < oldest { oldest = l.started_ms }
+                    let h_on = if sc_find_worker(s, l.peer) is .Some(hwi) { s.workers[hwi].online && !s.workers[hwi].reconnecting } else { false }
+                    let hb_fresh = l.last_hb_ms > l.started_ms && (if s.cfg.lease_window_ms is .Some(lw) { now_ms >= l.last_hb_ms && now_ms - l.last_hb_ms <= lw / 3u64 } else { true })
+                    if !h_on || !hb_fresh { alive_ok = false }
                     let hw = if sc_find_worker(s, l.peer) is .Some(hwi) { sc_warm_bytes_for(s.tasks[ti].inputs, s.workers[hwi].warm_blobs) } else { 0u64 }
                     if hw < min_warm { min_warm = hw }
                 }
@@ -254,7 +256,7 @@ priv fn sc_pick_pass2(s: Scheduler, wi: u64, now_ms: u64) -> Option<u64> {
                 let my_warm = sc_warm_bytes_for(s.tasks[ti].inputs, s.workers[wi].warm_blobs)
                 let total = sc_total_input_bytes(s.tasks[ti].inputs)
                 let warm_ok = my_warm == total || (my_warm >= min_warm && any_stg) || my_warm > min_warm || total == 0u64
-                if age >= s.cfg.hedge_min_age_ms && (!s.cfg.hedge_require_warm_or_staging || warm_ok) {
+                if alive_ok && age >= s.cfg.hedge_min_age_ms && (!s.cfg.hedge_require_warm_or_staging || warm_ok) {
                     let c = sc_Cand2 { p: s.jobs[ji].priority, f: s.jobs[ji].fifo_seq, stg: any_stg, warm: my_warm, age: age, al: s.tasks[ti].leases.len(),
                         tid: s.tasks[ti].task_id, ti: ti }
                     if (if best is .Some(b) { sc_cand_better2(c, b) } else { true }) { best = .Some(c) }

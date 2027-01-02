@@ -16,7 +16,7 @@ pub struct RenderPool {
 pub struct ExecRemoteReq {
     pub bundle_path: str, pub spec: RemoteRunSpec, pub ext_dirs: Vec<str>, pub state_dir: str,
     pub cache_root: str, pub pin_owner: str, pub env_base: Vec<str>, pub runtime_dir: str,
-    pub seeder_id: [u8; 32] = [0u8; 32], pub input_uploaded: u64 = 0u64, pub input_cache_hit: u64 = 0u64, }
+    pub seeder_id: [u8; 32] = [0u8; 32], pub input_uploaded: u64 = 0u64, pub input_cache_hit: u64 = 0u64, pub ext_bytes: u64 = 0u64, }
 pub struct ExecRemoteOk { pub result_bytes: Vec<u8>, pub out_manifest: Option<[u8; 32]>, pub out_scene_bytes: u64, pub render_ms: u64 }
 priv fn ec_fail(kind: FailureKind, code: str, detail: str) -> ExecFailure { ExecFailure { kind: kind, code: code.clone(), detail: detail.clone() } }
 priv fn ec_remove_tree_quiet(path: str) needs { std.sys.Fs } { if path.len() > 0u64 { std.sys.Fs.remove_tree(path) catch { _ => {} } } }
@@ -421,7 +421,7 @@ priv fn ec_wrap_brrr(body: [u8], req: ExecRemoteReq, mraw: [u8; 32], mdesc: Vec<
         .Ok(WireChildResp.Done { meta, stdout, artifact_hash, cache_hit, compile_ms, exec_ms, pack_ms, qa_summary }) => {
             let pin = RemoteScenePin {
                 manifest_descriptor: mdesc.clone(), manifest_sha256: Hash32 { raw: mraw },
-                logical_bytes: scene_bytes, seeder_id: Hash32 { raw: req.seeder_id },
+                logical_bytes: sat_add_u64(scene_bytes, req.ext_bytes), seeder_id: Hash32 { raw: req.seeder_id },
                 shared_volume: false, volume_id: req.spec.volume_id.clone(),
                 provider: req.spec.provider.clone(), preset: req.spec.preset.clone(),
                 meta: meta, input_bytes_uploaded: req.input_uploaded,

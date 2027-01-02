@@ -464,7 +464,7 @@ pub fn broker_set_invite_health(mut st: BrokerState, id: Id16, status: str) -> b
 }
 pub fn broker_run_failure_refusal(st: BrokerState, run_id: Id16, code: str, message: str) -> BrokerRefusal {
     let raw_code = if code.len() > 0u64 { code.clone() } else { "worker_render_failed".clone() }
-    let reason = if raw_code == "cycles_render_failed" || raw_code == "worker_ext_failed" { "worker_render_failed".clone() } else { raw_code.clone() }
+    let reason = if raw_code == "cycles_render_failed" || raw_code == "worker_ext_failed" || raw_code == "frame_assets_failed" { "worker_render_failed".clone() } else { raw_code.clone() }
     let r = broker_refusal(reason, message.clone(), "Check the farm worker log and retry.")
     r.error_code = raw_code
     for i in 0..st.runs.len() {
@@ -519,4 +519,23 @@ pub fn broker_fail_eff_kind(mut st: BrokerState, peer: [u8; 32], task_id: u64, k
         st.changed_seq = st.changed_seq + 1u64
     }
     kind
+}
+pub fn broker_peer_has_active_pinned(st: BrokerState, peer: [u8; 32]) -> bool {
+    for i in 0..st.runs.len() {
+        let r = st.runs[i].clone()
+        if r.job_id == 0u64 || r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { continue }
+        if r.pinned_peer is .Some(pp) && pp == peer { return true }
+    }
+    false
+}
+pub fn broker_refresh_cloud_summary(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, env: FarmEnv) needs { FarmOs, std.sys.Fs } {
+    let agg = pool_summary_readonly(env)
+    let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+        let pj = st.cloud_summary.providers_json.clone()
+        broker_set_cloud_summary(mut st, CloudStatusSummary { active_pods: agg.active_pods, hourly_micro: agg.hourly_micro,
+            spent_micro: agg.spent_micro, spent_actual_micro: agg.spent_actual_micro, reserved_micro: agg.reserved_micro,
+            headroom_micro: agg.headroom_micro, providers_json: pj }); true })
+}
+pub fn broker_add_desc_bytes(mut st: BrokerState, job_id: u64, n: u64) {
+    for i in 0..st.runs.len() { if st.runs[i].job_id == job_id { st.runs[i].desc_bytes_total = sat_add_u64(st.runs[i].desc_bytes_total, n); break } }
 }
