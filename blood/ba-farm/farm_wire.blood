@@ -134,7 +134,7 @@ pub enum ControlMsg {
     }
     HeartbeatAck { lease_token: u64, keep: bool, drop_reason: u8 }
     CompleteTask { task_id: u64, lease_token: u64, outputs: Vec<WireBlob>, meta: Vec<u8> }
-    CompleteAck { task_id: u64, lease_token: u64, outcome_tag: u8 }
+    CompleteAck { task_id: u64, lease_token: u64, outcome_tag: u8, run_id: [u8; 16], home_gen: u64 }
     FailTask {
         task_id: u64, lease_token: u64, failure_tag: u8, code: str, detail: str
     }
@@ -262,11 +262,13 @@ pub fn wire_encode_control(msg: ControlMsg) -> Vec<u8> {
             fw_put_blobs(mut out, outputs.view_of())
             fw_put_bytes(mut out, meta.view_of())
         }
-        ControlMsg.CompleteAck { task_id, lease_token, outcome_tag } => {
+        ControlMsg.CompleteAck { task_id, lease_token, outcome_tag, run_id, home_gen } => {
             tag = 9u8
             out.push_u64_le(task_id)
             out.push_u64_le(lease_token)
             out.push_byte(outcome_tag)
+            out.push_bytes(run_id)
+            out.push_u64_le(home_gen)
         }
         ControlMsg.FailTask { task_id, lease_token, failure_tag, code, detail } => {
             tag = 10u8
@@ -432,6 +434,10 @@ priv fn fw_rd_bool(mut r: std.bytes.Reader) -> Result<bool, WireError> {
     else if b == 1u8 { .Ok(true) }
     else { .Err(.BadBool { got: b }) }
 }
+priv fn fw_rd_id16(mut r: std.bytes.Reader) -> Result<[u8; 16], WireError> {
+    let .Some(sl) = r.take(16u64) else { return .Err(.Truncated) }
+    let out: [u8; 16] = [0u8; 16]; let _ = std.slice.copy_bytes(mut out, sl); .Ok(out)
+}
 priv fn fw_rd_digest(mut r: std.bytes.Reader) -> Result<[u8; 32], WireError> {
     let .Some(sl) = r.take(32u64) else { return .Err(.Truncated) }
     let out: [u8; 32] = [0u8; 32]
@@ -524,6 +530,7 @@ pub fn wire_decode_control(frame: RawFrame) -> Result<ControlMsg, WireError> {
         }
         9u8 => ControlMsg.CompleteAck {
             task_id: fw_rd_u64(mut r)?, lease_token: fw_rd_u64(mut r)?, outcome_tag: fw_rd_u8(mut r)?,
+            run_id: fw_rd_id16(mut r)?, home_gen: fw_rd_u64(mut r)?,
         }
         10u8 => ControlMsg.FailTask {
             task_id: fw_rd_u64(mut r)?, lease_token: fw_rd_u64(mut r)?, failure_tag: fw_rd_u8(mut r)?,

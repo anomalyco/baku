@@ -373,7 +373,7 @@ priv fn sw_pull_chunks_from_source(net: NetHandle, cas: view std.sync.Shared<std
         match swarm_send_blob(net, sid, .BlobPull, amsg, false, cancel) {
             .Ok(_) => (),
             .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; if e.kind == .Cancelled { return .Err(e) }; return .Ok(.Failed) } } }
-    let seed_only = !home_source && use_auth && sw_grant_has_seed_chunks(auth, req.job_id); let pending_list = remaining.clone()
+    let seed_only = !home_source && use_auth && sw_req_seed_only(auth, req); let pending_list = remaining.clone()
     for ti in 0u64..pending_list.len() {
         let d = pending_list[ti]
         if sw_flag_set(cancel) { net.stream_reset(sid); return .Err(sw_cancelled()) }
@@ -451,7 +451,7 @@ priv fn sw_fetch_manifest_remote(net: NetHandle, req: SwarmFetchReq, max_bytes: 
     cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) -> Result<Vec<u8>, FarmError> needs { std.sys.Clock } {
     let self_id = net.peer_id(); let ordered = sw_order_peers(req, self_id)
-    if (!req.is_gateway && !sw_grant_has_seed_chunks(auth, req.job_id)) || req.is_remote_only {
+    if (!req.is_gateway && !sw_req_seed_only(auth, req)) || req.is_remote_only {
         for i in 0u64..ordered.len() {
             if sw_flag_set(cancel) { return .Err(sw_cancelled()) }
             if sw_revoked(auth, req.job_id, req.grant_issued) { if req.is_remote_only { return .Err(sw_cancelled()) }; break }

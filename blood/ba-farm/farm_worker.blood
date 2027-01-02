@@ -17,8 +17,11 @@ pub fn WorkerCloudRpc.submit(mut r: WorkerCloudRpc, op: u8, body: [u8]) -> u64 {
 pub fn WorkerCloudRpc.take_pending(mut r: WorkerCloudRpc) -> Vec<(u64, u8, Vec<u8>)> {
     let out = std.mem.replace<Vec<(u64, u8, Vec<u8>)>>(mut r.pending, Vec.new<(u64, u8, Vec<u8>)>())
     for e in out.view_of() { r.inflight.push(e.clone()) }; out }
+pub fn WorkerCloudRpc.cancel(mut r: WorkerCloudRpc, req_id: u64) {
+    r.pending.retain { e => e.0 != req_id }; r.inflight.retain { e => e.0 != req_id }; r.replies.retain { e => e.0 != req_id } }
 pub fn WorkerCloudRpc.fail_one(mut r: WorkerCloudRpc, req_id: u64, msg: str) {
-    r.inflight.retain { e => e.0 != req_id }; let v = Vec.new<str>(); v.push("error".clone()); v.push(msg.clone()); r.replies.push((req_id, encode_bsl(v))) }
+    let had = false; for e in r.inflight.view_of() { if e.0 == req_id { had = true } }
+    if had { r.inflight.retain { e => e.0 != req_id }; let v = Vec.new<str>(); v.push("error".clone()); v.push(msg.clone()); r.replies.push((req_id, encode_bsl(v))) } }
 pub fn WorkerCloudRpc.fail_inflight(mut r: WorkerCloudRpc, msg: str) {
     let old = std.mem.replace<Vec<(u64, u8, Vec<u8>)>>(mut r.inflight, Vec.new<(u64, u8, Vec<u8>)>())
     let v = Vec.new<str>(); v.push("error".clone()); v.push(msg.clone()); let enc = encode_bsl(v)
@@ -43,7 +46,7 @@ priv enum wk_Post { Complete { task_id: u64, lease_token: u64, outputs: Vec<Wire
 }
 priv struct wk_Slot { priv assignment: Option<wk_Assign>, priv posts: std.VecDeque<wk_Post>, priv flush_req: bool,
     priv close_spool_req: bool, priv close_pool_req: bool, priv outbox_frames: u64, priv fatal: Option<str>, priv stale: u64 = 0u64,
-    priv acked: Vec<(u64, u64)>, priv sent_outbox: Vec<(u64, u64)>, priv outbox_ready: bool = false,
+    priv acked: Vec<(u64, u64, Id16, u64)>, priv sent_outbox: Vec<(u64, u64)>, priv outbox_ready: bool = false,
     priv home_boot_gen: u64 = 0u64, priv old_ob_count: u64 = 0u64, priv old_ob_checked_gen: u64 = 0u64 }
 priv struct wk_ExecArg { priv cfg: WorkerCfg, priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>, priv net: NetHandle,
     priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -171,15 +174,13 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
             let spool: Option<SpoolFile> = .None; let spool_digest: [u8; 32] = [0u8; 32]; let spool_job: u64 = 0u64
             loop {
                 if wk_flag(stop) { break }
-                let acked = std.sync.Shared.with_mutex(slot, { mut s => std.mem.replace<Vec<(u64, u64)>>(mut s.acked, Vec.new<(u64, u64)>()) })
+                let acked = std.sync.Shared.with_mutex(slot, { mut s => std.mem.replace<Vec<(u64, u64, Id16, u64)>>(mut s.acked, Vec.new<(u64, u64, Id16, u64)>()) })
                 for ai in 0..acked.len() {
                     let ap = acked[ai]
-                    let removed = match Outbox.remove_by_ack(mut outbox, ap.0, ap.1) { .Ok(n) => n, .Err(_) => 0u64 }
-                    if removed > 0u64 { wk_slot_outbox(slot, outbox.count()) }
-                    let _ = std.sync.Shared.with_mutex(slot, { mut s => {
-                        let old = std.mem.replace<Vec<(u64, u64)>>(mut s.sent_outbox, Vec.new<(u64, u64)>())
-                        for si in 0..old.len() { let q = old[si]; if !(q.0 == ap.0 && q.1 == ap.1) { s.sent_outbox.push(q) } }
-                        true } })
+                    let removed = match Outbox.remove_by_ack_run(mut outbox, ap.0, ap.1, ap.2, ap.3) { .Ok(n) => n, .Err(_) => 0u64 }
+                    if removed > 0u64 { wk_slot_outbox(slot, outbox.count())
+                        let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                            s.sent_outbox.retain { q => !(q.0 == ap.0 && q.1 == ap.1) }; true } }) }
                 }
                 wk_sync_outbox_gen(outbox, slot)
                 let do_flush = std.sync.Shared.with_mutex(slot, { mut s => { let v = s.flush_req; s.flush_req = false; v } })
@@ -305,7 +306,7 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                                             wk_slot_outbox(slot, outbox.count())
                                             match swarm_push_bytes(net, home_id, ok.bytes.view_of(), cancel) {
                                                 .Ok(d) => { wk_outbox_mark_sent(slot, task_id, lease_token); pushed = .Some(d) },
-                                                .Err(_e) => if wk_flag(cancel) { let _ = Outbox.remove_by_ack(mut outbox, task_id, lease_token); wk_slot_outbox(slot, outbox.count()) },
+                                                .Err(_e) => if wk_flag(cancel) { let _ = Outbox.remove_by_ack_run(mut outbox, task_id, lease_token, payload.run_id, payload.home_gen); wk_slot_outbox(slot, outbox.count()) },
                                             }
                                         },
                                     }
@@ -360,7 +361,7 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                 }
                 let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner("task-${task_id}") })
                 if wk_flag(cancel) {
-                    if Outbox.remove_by_ack(mut outbox, task_id, lease_token) is .Ok(rn) && rn > 0u64 { wk_slot_outbox(slot, outbox.count()) }
+                    if Outbox.remove_by_ack_run(mut outbox, task_id, lease_token, payload.run_id, payload.home_gen) is .Ok(rn) && rn > 0u64 { wk_slot_outbox(slot, outbox.count()) }
                     let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.sent_outbox.retain { q => !(q.0 == task_id && q.1 == lease_token) }; true } })
                     wk_push_post(slot, wk_Post.Finished { task_id: task_id, lease_token: lease_token }) }
                 else {
@@ -398,7 +399,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
     let home_id = cfg.home_addr.id.raw; let auth = std.sync.Shared.new_mutex(SwarmAuthState.new(home_id, false))
     let slot = std.sync.Shared.new_mutex(wk_Slot { assignment: Option.None, posts: std.VecDeque.new<wk_Post>(),
         flush_req: false, close_spool_req: false, close_pool_req: false, outbox_frames: 0u64, fatal: Option.None,
-        acked: Vec.new<(u64, u64)>(), sent_outbox: Vec.new<(u64, u64)>() })
+        acked: Vec.new<(u64, u64, Id16, u64)>(), sent_outbox: Vec.new<(u64, u64)>() })
     let cancel = std.sync.Shared.new_atomic<bool>(false)
     let progress = std.sync.Shared.new_mutex(TaskProgress { phase: .Staging, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 0u64 })
     let ext_caps = ext_caps_scan(cfg.paths.cache_dir.clone(), Option.None)
@@ -424,7 +425,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
     let authed = false; let ever_accepted = false; let helloSent = false; let home_gen = 0u64; let home_boot_gen = 0u64; let invite_token = cfg.invite_token.clone()
     let heartbeat_ms = DEFAULT_HEARTBEAT_MS; let lease_window_ms = DEFAULT_LEASE_MS; let expires_at_s = cfg.expires_at_s
     let backoff_ms = 250u64; let next_dial_ms = 0u64; let next_hb_ms = 0u64; let next_lp_ms = 0u64
-    let next_pub_ms = 0u64; let next_claim_ms = 0u64; let last_ctrl_ms = now_mono_ms()
+    let next_pub_ms = 0u64; let next_claim_ms = 0u64; let last_ctrl_ms = now_mono_ms(); let last_rx_bytes = 0u64; let last_hb_stage = 0u64
     let claim_inflight = false; let claim_req = 0u64; let next_req_id = 1u64; let yielded = false; let last_ob = 0u64; let unacked_disconnects = 0u64
     let abi_reason: Option<str> = Option.None; let active: Option<wk_Active> = Option.None; let exit_kind: Option<WorkerExit> = Option.None
     while exit_kind is .None {
@@ -432,10 +433,10 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
         let now_ns = std.sys.Clock.now(); let now = now_ns / 1000000u64; let now_s = now_unix_s()
         match net.recv_control(20u64) {
             .Some(NetCtrlEvent.PeerConnected { peer, conn_gen }) => if ct_eq_32(peer, home_id) {
-                home_gen = conn_gen; last_ctrl_ms = now_mono_ms(); backoff_ms = 250u64; helloSent = false },
+                home_gen = conn_gen; last_ctrl_ms = now_mono_ms(); last_rx_bytes = 0u64; backoff_ms = 250u64; helloSent = false },
             .Some(NetCtrlEvent.PeerDisconnected { peer, conn_gen, reason }) => if ct_eq_32(peer, home_id) && (home_gen == 0u64 || conn_gen == home_gen) {
                 let hello_pending = helloSent; let replaced = reason == "connection replaced by peer"
-                home_gen = 0u64; authed = false; helloSent = false; claim_inflight = false; next_dial_ms = if replaced { now } else { now + backoff_ms }
+                home_gen = 0u64; authed = false; helloSent = false; claim_inflight = false; last_rx_bytes = 0u64; next_dial_ms = if replaced { now } else { now + backoff_ms }
                 let _ = std.sync.Shared.with_mutex(cloud_rpc, { mut r => { r.fail_inflight("disconnected from Home"); true } })
                 let cjs = std.sync.Shared.with_mutex(auth, { mut a => a.clear_active() })
                 if cjs.len() > 0u64 { let _ = std.sync.Shared.with_mutex(cas, { mut c => { for jid in cjs { let _ = c.unpin_owner("job-${jid}") }; true } }) }
@@ -459,6 +460,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                                         if hm.heartbeat_ms > 0u64 { heartbeat_ms = hm.heartbeat_ms }
                                         if hm.expires_at_s > 0u64 { expires_at_s = hm.expires_at_s }
                                         net.add_peer_routes(home_id, hm.routes.clone()); last_ctrl_ms = now_mono_ms(); next_hb_ms = last_ctrl_ms
+                                        last_rx_bytes = match net.conn_info(home_id) { .Some(ci) => sat_add_u64(ci.bytes_rx_direct, ci.bytes_rx_relay), .None => 0u64 }
                                         next_claim_ms = 0u64; next_lp_ms = last_ctrl_ms; next_pub_ms = 0u64
                                         wk_send_cache(cas, net, home_id, cfg.cache_budget_bytes, Option.None)
                                         last_ob = std.sync.Shared.with_mutex(slot, { s => s.outbox_frames }); wk_send_status(cfg, cas, net, slot, home_id, yielded)
@@ -503,10 +505,12 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                                     .Ok(pl) => {
                                         if pl.swarm_grant.len() > 0u64 {
                                             let _ = std.sync.Shared.with_mutex(auth, { mut st => st.apply_grant(pl.swarm_grant.view_of()) }) }
+                                        let seed_only_pl = sw_token_seed_only(pl.swarm_grant.view_of(), home_id) || sw_grant_has_seed_chunks(auth, job_id)
                                         for i in 0..pl.peer_routes.len() {
                                             let h = pl.peer_routes[i].clone(); net.add_peer_routes(h.peer_id, h.routes.clone())
-                                            if !ct_eq_32(pl.manifest_digest, ZERO_HASH32.raw) {
+                                            if !seed_only_pl && !ct_eq_32(pl.manifest_digest, ZERO_HASH32.raw) {
                                                 let _ = std.sync.Shared.with_mutex(cas, { mut c => c.allow_manifest(h.peer_id, pl.manifest_digest) }) } }
+                                        wk_prog_init(progress); last_hb_stage = 0u64
                                         active = Option.Some(wk_Active { job_id: job_id, task_id: task_id,
                                             lease_token: lease_token, frame: frame, kind_tag: kind_tag, dropped: false, home_gen: pl.home_gen, run_id: pl.run_id })
                                         let old_cancel = cancel; cancel = std.sync.Shared.new_atomic<bool>(false)
@@ -554,8 +558,8 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                         ControlMsg.Ping { nonce } => { let _ = net.send_control(home_id, wire_encode_control(ControlMsg.Pong { nonce: nonce })) },
                         ControlMsg.CloudRpc { req_id, op: _, is_reply, body } => if is_reply {
                             std.sync.Shared.with_mutex(cloud_rpc, { mut r => { r.complete(req_id, body.view_of()); true } }) },
-                        ControlMsg.CompleteAck { task_id, lease_token, outcome_tag } => {
-                            let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.acked.push((task_id, lease_token))
+                        ControlMsg.CompleteAck { task_id, lease_token, outcome_tag, run_id, home_gen: ack_gen } => {
+                            let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.acked.push((task_id, lease_token, Id16 { raw: run_id }, ack_gen))
                                 if outcome_tag == 2u8 { s.stale = sat_add_u64(s.stale, 1u64) }; true } }); next_pub_ms = 0u64 },
                         ControlMsg.WorkerStatus { yielded: _, outbox_frames: _, health: _, routes: _, extra: _ } => (),
                         ControlMsg.Hello { .. } => (), ControlMsg.ClaimTask { .. } => (), ControlMsg.Heartbeat { .. } => (),
@@ -600,15 +604,22 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
         if home_gen != 0u64 && net.is_connected(home_id) && !helloSent {
             if wk_send_hello(cfg, cas, net, home_id, invite_token, ext_caps.clone()) { helloSent = true; last_ctrl_ms = now_mono_ms() } }
         if (authed || helloSent) && net.is_connected(home_id) && lease_window_ms > 0u64 {
+            if authed { if net.conn_info(home_id) is .Some(ci) {
+                let rxb = sat_add_u64(ci.bytes_rx_direct, ci.bytes_rx_relay)
+                if rxb > last_rx_bytes { last_rx_bytes = rxb; last_ctrl_ms = now } else if rxb < last_rx_bytes { last_rx_bytes = rxb } } }
             let sil_lease = if lease_window_ms > std.u64.MAX / 2u64 { std.u64.MAX } else { lease_window_ms * 2u64 }
             let sil_hb = if heartbeat_ms > std.u64.MAX / 3u64 { std.u64.MAX } else { heartbeat_ms * 3u64 }
             let sil = if sil_hb > 0u64 && sil_hb < sil_lease { sil_hb } else { sil_lease }
             if now > sat_add_u64(last_ctrl_ms, sil) {
-                net.disconnect_peer(home_id); home_gen = 0u64; authed = false; helloSent = false; claim_inflight = false; next_dial_ms = now + backoff_ms
+                net.disconnect_peer(home_id); home_gen = 0u64; authed = false; helloSent = false; claim_inflight = false; last_rx_bytes = 0u64; next_dial_ms = now + backoff_ms
                 let _ = std.sync.Shared.with_mutex(cloud_rpc, { mut r => { r.fail_inflight("disconnected from Home"); true } })
                 let cjs = std.sync.Shared.with_mutex(auth, { mut a => a.clear_active() })
                 if cjs.len() > 0u64 { let _ = std.sync.Shared.with_mutex(cas, { mut c => { for jid in cjs { let _ = c.unpin_owner("job-${jid}") }; true } }) }
                 wk_request_close(slot, true, true) } }
+        if authed && net.is_connected(home_id) { if active is .Some(a) && !a.dropped && a.kind_tag == 1u8 {
+            let pr = wk_prog_get(progress); if pr.units_done != last_hb_stage { last_hb_stage = pr.units_done
+                let _ = net.send_control(home_id, wire_encode_control(ControlMsg.Heartbeat { task_id: a.task_id, lease_token: a.lease_token,
+                    phase_tag: wk_phase_tag(pr.phase), bytes_done: pr.bytes_done, bytes_total: pr.bytes_total, units_done: pr.units_done, units_total: pr.units_total })) } } }
         if now >= next_hb_ms {
             next_hb_ms = now + heartbeat_ms
             if authed && net.is_connected(home_id) { let nonce = next_req_id; next_req_id = sat_add_u64(next_req_id, 1u64)

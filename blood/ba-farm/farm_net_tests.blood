@@ -1928,3 +1928,99 @@ test "net_loopback_control_large_frame_segmented" {
         }
     }
 }
+
+test "ack_run_rpc_cancel_grant_and_permit_guards" {
+    provide { std.sys.Host } {
+        // 1. Outbox.remove_by_ack_run rejects mismatched run_id and home_gen with reused (task_id, lease_token).
+        let td = std.r#test.TempDir.with_prefix("nt-d6-ob-")?
+        let dir = farm_path_join(td.path().clone(), "outbox")
+        defer std.test.TempDir.close_quiet(move td)
+        let ob = Outbox.open(dir.clone())?
+        let r_old = nt_id16(11u8); let r_new = nt_id16(12u8)
+        let data = [1u8, 2u8, 3u8, 4u8]
+        let ent = OutboxEntry { job_id: 1u64, task_id: 1u64, lease_token: 1u64, run_id: r_new,
+            ordinal: 0u32, frame: 1i32, sha256: sha256_bytes(data), len: 4u64, meta_bytes: 0u64, created_ms: 1u64 }
+        let cm = CompleteMeta { sha256: sha256_bytes(data), output_len: 4u64, render_ms: 1u64, stage_ms: 1u64,
+            home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64, p2p_fallbacks: 0u64,
+            device_used: .Cpu, width: 1u32, height: 1u32, format: "png".clone(), warnings: Vec.new<str>(),
+            remote_result: Vec.new<u8>(), out_manifest: .None, out_scene_bytes: 0u64, run_id: r_new, home_gen: 2u64 }
+        let cm_raw = complete_meta_encode(cm)
+        assert Outbox.push_with_meta(mut ob, ent, data, cm_raw.view_of()) is .Ok(_)
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_old, 1u64) { .Ok(n) => n == 0u64, .Err(_) => false }
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_new, 1u64) { .Ok(n) => n == 0u64, .Err(_) => false }
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_old, 2u64) { .Ok(n) => n == 0u64, .Err(_) => false }
+        assert ob.count() == 1u64
+        assert match Outbox.remove_by_ack_run(mut ob, 1u64, 1u64, r_new, 2u64) { .Ok(n) => n == 1u64, .Err(_) => false }
+        assert ob.count() == 0u64
+
+        // 2. WorkerCloudRpc.cancel prevents orphaned replies from late complete() and fail_one().
+        let rpc = WorkerCloudRpc.new()
+        let id1 = rpc.submit(1u8, [9u8])
+        let id2 = rpc.submit(1u8, [8u8])
+        let taken = rpc.take_pending()
+        assert taken.len() == 2u64
+        rpc.cancel(id1)
+        rpc.cancel(id2)
+        rpc.complete(id1, [42u8])
+        rpc.fail_one(id2, "disconnected")
+        assert rpc.poll_reply(id1) is .None
+        assert rpc.poll_reply(id2) is .None
+        let id3 = rpc.submit(1u8, [7u8])
+        rpc.cancel(id3)
+        assert rpc.take_pending().len() == 0u64
+
+        // 3. broker_ordered_routes excludes unauthorized peer_hints; seed-only grant zeroes manifest;
+        //    terminal stages refuse grant build; broker_issue_permit_live rejects offline/gone invites;
+        //    remote_run heartbeat stage maps to worker state and clears on disconnect.
+        let home_seed = nt_seed(81u8); let home_id = ed25519_pubkey(home_seed)
+        let paths = FarmPaths.new("/nonexistent/d6/rt".clone(), "/nonexistent/d6/st".clone(), "/nonexistent/d6/cfg".clone())
+        let bsg1 = Bsg1Profile { bsg1_schema_hash: Hash32 { raw: [0u8; 32] }, cycles_worker_version: 1u32,
+            ocio_hash: Hash32 { raw: [0u8; 32] }, gpu: "CPU".clone() }
+        let st = BrokerState.new(home_id, home_seed, 1u64, FarmPolicy.default(), paths, bsg1, Vec.new<Device>(), "CPU".clone(), 100_000u64)
+        let p_tgt = ed25519_pubkey(nt_seed(82u8)); let p_seed = ed25519_pubkey(nt_seed(83u8)); let p_evil = ed25519_pubkey(nt_seed(84u8))
+        for pid in [p_tgt, p_seed, p_evil] {
+            let bp = BrokerPeer.new(pid, 1u64, 150_000u64)
+            bp.role_cloud = true; bp.cluster_id = "C1".clone(); bp.devices.push(.Cpu)
+            assert broker_peer_register(mut st, bp, 150_000u64)
+        }
+        let inv = nt_id16(85u8)
+        assert broker_add_cloud_invite(mut st, "s1".clone(), inv, nt_hash32(nt_seed(86u8)), nt_hash32(nt_seed(87u8)), 100u64, 500u64, 500u64)
+        assert broker_bind_cloud_invite(mut st, inv, p_tgt, 150u64)
+        let pinv = Vec.new<Id16>(); pinv.push(inv)
+        let perm = nt_id16(88u8)
+        assert broker_issue_permit_live(mut st, perm, "s1".clone(), pinv.clone(), 0u64, true, 150u64, 150_000u64)
+        let real_man = nt_seed(89u8); let shared_chunk = nt_seed(90u8)
+        let rres = broker_start_remote_run(mut st, nt_id16(91u8), nt_run_spec(.Cpu, "s1".clone(), "rr".clone()),
+            nt_remote_spec("s1".clone()), real_man, 4096u64, "png".clone(), Vec.new<[u8; 32]>(), true, .Some(perm),
+            .Some(hex_32(p_tgt)), false, 150_000u64)
+        let jid = match rres { .Ok(t) => t.0, .Err(_) => { assert false; 0u64 } }
+        let .Some(ri) = bk_run_by_job(st, jid) else { assert false; return }
+        st.runs[ri].swarm_producer = .Some(p_seed)
+        st.runs[ri].seed_chunks.push(shared_chunk)
+        let hints = Vec.new<[u8; 32]>(); hints.push(p_evil); hints.push(p_seed)
+        let rts = broker_ordered_routes(st, st.runs[ri].clone(), hints.clone())
+        for rh in rts.view_of() { assert !ct_eq_32(rh.peer_id, p_evil) }
+        let fh = broker_filter_peer_hints(hints, rts.view_of())
+        assert fh.len() == 1u64 && ct_eq_32(fh[0], p_seed)
+        let .Some(gr) = broker_build_grant_for_run(mut st, jid) else { assert false; return }
+        assert ct_eq_32(gr.1, ZERO_HASH32.raw)
+        let .Ok(gb) = swarm_grant_verify(gr.2.view_of(), home_id) else { assert false; return }
+        assert ct_eq_32(gb.manifest, ZERO_HASH32.raw) && gb.seed_chunks.len() == 1u64
+        let (co, _pl) = broker_claim_for_peer(mut st, p_tgt, 150_010u64)
+        let (tid, ltok) = match co { .Assigned { task_id, lease_token, .. } => (task_id, lease_token), _ => { assert false; (0u64, 0u64) } }
+        let (hbo, chg) = broker_heartbeat_with_stage(mut st, p_tgt, tid, ltok,
+            TaskProgress { phase: .Executing, bytes_done: 0u64, bytes_total: 0u64, units_done: 3u64, units_total: 0u64 }, 150_020u64)
+        assert hbo == .Ok && chg
+        let .Some(tpi) = bk_peer_index(st, p_tgt) else { assert false; return }
+        assert broker_peer_state(st.peers[tpi].clone(), st.sched.inspect_worker(p_tgt), 150_020u64) == "executing"
+        for sg in ["publishing", "complete", "failed", "cancelled"] {
+            st.runs[ri].stage = sg.clone()
+            assert broker_build_grant_for_run(mut st, jid) is .None
+        }
+        assert broker_peer_disconnect(mut st, p_tgt, 160_000u64)
+        let _ = broker_tick(mut st, 250_000u64, 250u64)
+        assert broker_inspect_invite(st.clone(), inv, 250u64, 250_000u64) == "gone"
+        assert !broker_issue_permit_live(mut st, nt_id16(92u8), "s1".clone(), pinv.clone(), 0u64, true, 250u64, 250_000u64)
+        assert !broker_issue_permit(mut st, nt_id16(93u8), "s1".clone(), pinv, 0u64, true)
+    }
+}

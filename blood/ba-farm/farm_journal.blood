@@ -460,6 +460,22 @@ pub fn Outbox.remove_by_ack(mut o: Outbox, task_id: u64, lease_token: u64) -> Re
     o.entries = keep
     .Ok(removed)
 }
+pub fn Outbox.remove_by_ack_run(mut o: Outbox, task_id: u64, lease_token: u64, run_id: Id16, home_gen: u64) -> Result<u64, FarmError> needs { std.sys.Fs } {
+    let keep = Vec.new<OutboxEntry>(); let removed = 0u64
+    for i in 0u64..o.entries.len() {
+        let e = o.entries[i].clone()
+        let hit = e.task_id == task_id && e.lease_token == lease_token && id16_eq(e.run_id, run_id)
+        if hit {
+            let eg = match Outbox.meta_bytes(o, e.clone()) {
+                .Some(raw) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m.home_gen, .Err(_) => 0u64 },
+                .None => 0u64,
+            }
+            if eg == home_gen { jn_remove_pair(o.dir.clone(), e)?; removed = removed + 1u64 } else { keep.push(e) }
+        } else { keep.push(e) }
+    }
+    o.entries = keep
+    .Ok(removed)
+}
 pub fn Outbox.remove(mut o: Outbox, job_id: u64, task_id: u64, lease_token: u64) -> Result<(), FarmError> needs { std.sys.Fs } {
     match jn_outbox_find(o, job_id, task_id, lease_token) {
         .Some(idx) => { let e = o.entries[idx].clone(); jn_remove_pair(o.dir.clone(), e)?; let _ = o.entries.try_remove(idx) },

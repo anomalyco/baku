@@ -282,7 +282,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv, fd: i32) -> Resul
         let skip_home = match c.bool() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid permit request")) }
         match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid permit request")) }
         let permit_id = Id16 { raw: rand_bytes_16() }
-        let ok = std.sync.Shared.with_mutex(s.broker, { mut st => broker_issue_permit(mut st, permit_id, session.clone(), ids.clone(), 0u64, skip_home) })
+        let ok = std.sync.Shared.with_mutex(s.broker, { mut st => broker_issue_permit_live(mut st, permit_id, session.clone(), ids.clone(), 0u64, skip_home, now_unix_s(), now_mono_ms()) })
         if ok { return .Ok(dma_tag(dm_TAG_PERMIT, dma_lp(hex_16(permit_id.raw)))) }
         let dead = ""
         let di: u64 = 0u64
@@ -558,7 +558,7 @@ priv fn dma_worker_op(op: u8, payload: [u8], s: view dm_WorkerSrv) -> Result<dm_
             let got = std.sync.Shared.with_mutex(s.cloud_rpc, { mut r => r.poll_reply(rid) })
             match got { .Some(b) => { reply = .Some(b); break }, .None => sleep_ms(20u64) }
         }
-        match reply { .Some(b) => return .Ok(dma_tag(dm_TAG_CLOUD_PROVIDERS, b)), .None => return .Err(dm_reject("cloud forward stopped")) }
+        match reply { .Some(b) => return .Ok(dma_tag(dm_TAG_CLOUD_PROVIDERS, b)), .None => { let _ = std.sync.Shared.with_mutex(s.cloud_rpc, { mut r => { r.cancel(rid); true } }); return .Err(dm_reject("cloud forward stopped")) } }
     }
     if op == ADMIN_OP_CLOUD_FORWARD_PREPARE {
         let paired = std.sync.Shared.with_mutex(s.trust, { t => trust_peers(t.clone()).len() > 0u64 })

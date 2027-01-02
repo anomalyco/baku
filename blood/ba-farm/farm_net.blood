@@ -230,7 +230,7 @@ priv fn fn_reactor_body(move init: fn_Init) -> () needs { std.sys.Net, std.sys.P
         ecfg.bind_v4 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: oct }, port: ncfg.bind_port }; ecfg.ipv6 = .Some(false)
     let co = p2p_endpoint.me_conn_options(); co.max_tx_bytes = 8388608u64; co.max_rx_bytes = 16777216u64; co.max_stream_tx_bytes = 4194304u64;
         co.max_stream_rx_bytes = 4194304u64; co.max_streams = 1024u64; co.drain_timeout_ms = 1500u64; co.idle_timeout_ms = 60000u64; co.manual_rx_credit = true;
-            co.path.probe_interval_ms = 1000u64; co.path.failover_misses = 3u32; co.path.clock_jump_threshold_ms = 15000u64
+            let ro = policy.relay && !policy.loopback; co.path.probe_interval_ms = if ro { 1000u64 } else { 3000u64 }; co.path.failover_misses = if ro { 3u32 } else { 4u32 }; co.path.clock_jump_threshold_ms = 15000u64
     ecfg.conn = co; ecfg.rx_high_water_bytes = 4194304u64; ecfg.raw_datachannel = false; ecfg.accept_pool = .None; ecfg.authorize = .None; ecfg.manual_authorize = true;
         ecfg.tls_roots_pem = .None
     let ep_opt = p2p_endpoint.me_bind(ecfg) catch { _ => { fn_init_fail(state, "endpoint bind failed"); net_release_state(move state); return } }; let ep = ep_opt

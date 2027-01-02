@@ -1489,11 +1489,12 @@ test "wire_codec_roundtrip_and_adversarial" {
         _ => assert false,
     }
 
-    let b9 = wire_encode_control(ControlMsg.CompleteAck { task_id: 19u64, lease_token: 20u64, outcome_tag: 1u8 })
+    let rid9: [u8; 16] = [9u8; 16]
+    let b9 = wire_encode_control(ControlMsg.CompleteAck { task_id: 19u64, lease_token: 20u64, outcome_tag: 1u8, run_id: rid9, home_gen: 77u64 })
     let m9 = wire_decode_control_bytes(b9.view_of())?
     assert b9 == wire_encode_control(m9)
     match wire_decode_control_bytes(b9.view_of())? {
-        ControlMsg.CompleteAck { task_id, lease_token, outcome_tag } => { assert task_id == 19u64; assert lease_token == 20u64; assert outcome_tag == 1u8 },
+        ControlMsg.CompleteAck { task_id, lease_token, outcome_tag, run_id, home_gen } => { assert task_id == 19u64; assert lease_token == 20u64; assert outcome_tag == 1u8; assert run_id == rid9; assert home_gen == 77u64 },
         _ => assert false,
     }
 

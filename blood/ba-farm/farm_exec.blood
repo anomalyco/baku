@@ -446,6 +446,7 @@ pub fn exec_remote_run(req: ExecRemoteReq, cas: view std.sync.Shared<std.sync.Mu
     -> Result<ExecRemoteOk, ExecFailure> needs { FarmOs, std.sys.Fs, std.sys.Clock } {
     let _ = req.runtime_dir; let start_ns = std.sys.Clock.now()
     if ec_cancelled(cancel) { return .Err(ec_fail(.PrepLost, "cancelled", "remote run cancelled".clone())) }
+    let _ = std.sync.Shared.with_mutex(progress, { mut p => p.phase = .Executing; p.units_done = 1u64; true })
     let farm_state = ec_farm_state_dir(req.state_dir.clone())
     let runtime_root = farm_path_join(farm_state.clone(), "remote-run-runtime")
     let out_dir = farm_path_join(farm_state.clone(), "remote-run-out")
@@ -470,6 +471,7 @@ pub fn exec_remote_run(req: ExecRemoteReq, cas: view std.sync.Shared<std.sync.Mu
             let cas_new = 0u64; let cas_reused = 0u64; let mdesc = Vec.new<u8>()
             let exists = std.sys.Fs.exists(out_scene.clone()) catch { _ => false }
             if exists {
+                let _ = std.sync.Shared.with_mutex(progress, { mut p => p.phase = .Uploading; p.units_done = 5u64; true })
                 let ing: Result<(Option<[u8; 32]>, u64, u64, u64, Vec<u8>), str> = std.sync.Shared.with_mutex(cas, { mut c =>
                     match man_ingest_scene_file(mut c, out_scene.clone(), .Some(req.pin_owner.clone())) {
                         .Ok(r) => {

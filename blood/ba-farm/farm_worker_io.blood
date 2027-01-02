@@ -32,11 +32,13 @@ priv fn wk_cf_handle(fd: i32, cap: [u8; 32], rpc: view std.sync.Shared<std.sync.
     let reply: Option<Vec<u8>> = .None
     while !wk_flag(stop) {
         let got = std.sync.Shared.with_mutex(rpc, { mut r => r.poll_reply(sub_id) })
-        match got { .Some(b) => { reply = .Some(b); break }, .None => { if FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) > 0i32 { return }; sleep_ms(20u64) } }
+        match got { .Some(b) => { reply = .Some(b); break }, .None => {
+            if FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) != 0i32 { let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(sub_id); true } }); return }
+            sleep_ms(20u64) } }
     }
     match reply {
         .Some(b) => { let _ = admin_server_write_ok(fd, req.1, b.view_of()) },
-        .None => { let _ = admin_server_write_err(fd, req.1, farm_err(.Closed, "cloud forward stopped")) },
+        .None => { let _ = std.sync.Shared.with_mutex(rpc, { mut r => { r.cancel(sub_id); true } }); let _ = admin_server_write_err(fd, req.1, farm_err(.Closed, "cloud forward stopped")) },
     }
 }
 priv fn wk_cf_entry(move a: wk_CfArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } {

@@ -142,27 +142,20 @@ priv fn ips_stage_exts(env: FarmEnv, cas: view std.sync.Shared<std.sync.Mutex<Ca
     if spec.required.len() == 0u64 { return .Ok(Vec.new<ExtStaged>()) }
     let resolved = ext_resolve_sources_for(env, spec, .None, targets)?; std.sync.Shared.with_mutex(cas, { mut c => ext_stage_local_to_cas(mut c, resolved.view_of(), owner.clone()) }) }
 priv fn ips_push_grant(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, net: NetHandle, job_id: u64) {
-    let g = std.sync.Shared.with_mutex(broker, { mut st => broker_build_swarm_grant(mut st, job_id) })
-    match g { .Some(t) => { let issued = t.0; let manifest = t.1; let body = t.2; let peers = t.3; let _ = std.sync.Shared.with_mutex(auth, { mut a => a.apply_grant(body.view_of()) })
-        for i in 0..peers.len() { let frame = wire_encode_control(ControlMsg.SwarmGrant { job_id: job_id, issued: issued, manifest: manifest, body: body.clone() })
-            let _ = net.send_control(peers[i], frame) } }, .None => {} } }
+    broker_push_swarm_grant(net, broker, auth, job_id) }
 priv fn ips_drop_tag(r: DropReason) -> u8 { match r { .Superseded => 0u8, .Cancelled => 1u8, .Expired => 2u8, .Revoked => 3u8, .Crashed => 4u8, .FatalFailure => 5u8 } }
 priv fn ips_unpin(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, owner: str) { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner(owner.clone()) }) }
 priv fn ips_cancel_cleanup(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, net: NetHandle, run_id: Id16, owner: str) -> () needs { std.sys.Clock, std.sys.Fs } {
-    let now = now_mono_ms(); let res = std.sync.Shared.with_mutex(broker, { mut st => {
-        let res1 = broker_cancel_run(mut st, run_id, now); let jid = 0u64; let iss = 0u64; let peers = Vec.new<[u8; 32]>()
-        for i in 0..st.runs.len() { if id16_eq(st.runs[i].run_id, run_id) { jid = st.runs[i].job_id; iss = st.runs[i].swarm_last_issued } }
-        for i in 0..st.peers.len() { let p = st.peers[i]; if p.connected && !st.revoked_peers.contains(p.id) { peers.push(p.id) } }
-        (res1.0, res1.1, jid, iss, peers) } })
-    let _ = res.0; let evs = res.1; for i in 0..evs.len() { match evs[i] {
+    let now = now_mono_ms(); let evs = std.sync.Shared.with_mutex(broker, { mut st => {
+        let res1 = broker_cancel_run(mut st, run_id, now); let jid = 0u64
+        for i in 0..st.runs.len() { if id16_eq(st.runs[i].run_id, run_id) { jid = st.runs[i].job_id } }
+        if jid != 0u64 { let _ = broker_revoke_swarm_in_lock(st, net, auth, jid) }
+        res1.1 } })
+    for i in 0..evs.len() { match evs[i] {
         .DropLease { peer, job_id: _, task_id, lease_token, reason } => {
             let frame = wire_encode_control(ControlMsg.DropLease { task_id: task_id, lease_token: lease_token, reason_tag: ips_drop_tag(reason) })
             let _ = net.send_control(peer, frame) }, _ => {} } }
-    let jid = res.2; let iss = res.3; let peers = res.4; if jid != 0u64 {
-        let _ = std.sync.Shared.with_mutex(auth, { mut a => { a.revoke_job(jid, iss); true } })
-        for i in 0..peers.len() { let frame = wire_encode_control(ControlMsg.SwarmRevoke { job_id: jid, issued: iss })
-            let _ = net.send_control(peers[i], frame) } }
     broker_revoke_run_cas(broker, cas, run_id); journal_remove_run_dir(ips_paths(broker).runs_dir, run_id); ips_unpin(cas, owner) }
 priv fn ips_journal_blob(root: str, idh: str, hex: str, sha: [u8; 32], len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let path = farm_path_join(farm_path_join(farm_path_join(root, "run-${idh}"), "blobs"), hex); let data = std.sys.Fs.read(path) catch { e => return .None }
