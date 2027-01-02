@@ -94,7 +94,9 @@ float3 triple(Reader &r)
 bool external(const SocketType &s)
 {
   const std::string_view name(s.name.c_str());
-  return !(s.flags & SocketType::INTERNAL) && !name.starts_with("sample_") && name != "animated" &&
+  // SVM_INTERNAL marks sockets Blender never exposes (closure mix weights). OSL_INTERNAL alone
+  // marks user-facing inputs OSL computes itself (Fresnel and Layer Weight Normal): SVM links them.
+  return !(s.flags & SocketType::SVM_INTERNAL) && !name.starts_with("sample_") && name != "animated" &&
          name != "tiles";
 }
 
