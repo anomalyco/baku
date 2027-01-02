@@ -1409,7 +1409,24 @@ priv fn passes_render_exr_inner(
         }
     }
     let target = if cfg.samples < 1u32 { 1u32 } else { cfg.samples }
-    let request_id = RenderBackend.warm_submit(wid, desc.view_of(), arena.view_of(), cfg.width, cfg.height, target, (flags & 1u32) != 0u32)?
+    let submit_res: Result<u64, FfiError> = try RenderBackend.warm_submit(wid, desc.view_of(), arena.view_of(), cfg.width, cfg.height, target, (flags & 1u32) != 0u32)
+    let request_id = match submit_res {
+        .Ok(id) => id,
+        .Err(e) => {
+            let prev = warm_worker_replace(scene_handle, WarmWorkerEntry {
+                worker_id: 0u64,
+                binary: "",
+                device: "",
+            })
+            if prev != 0u64 {
+                RenderBackend.warm_close(prev)
+            }
+            if wid != 0u64 && wid != prev {
+                RenderBackend.warm_close(wid)
+            }
+            fail e.clone()
+        },
+    }
     let rf_final = loop {
         let recv_res: Result<RenderedFrame, FfiError> = try RenderBackend.warm_recv_request(wid, request_id)
         match recv_res {

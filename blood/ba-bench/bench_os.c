@@ -746,7 +746,7 @@ uint64_t ba_bos_proc_list_pids(uint32_t *out, size_t cap) {
     if (total_i <= 0) return 0u;
     size_t total = (size_t)total_i;
     if (!out || cap == 0u) return (uint64_t)total;
-    size_t want = total < cap ? total : cap;
+    size_t want = cap;
     if (want > (size_t)INT_MAX / sizeof(pid_t)) {
         want = (size_t)INT_MAX / sizeof(pid_t);
     }
