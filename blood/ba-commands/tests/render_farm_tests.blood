@@ -589,6 +589,425 @@ test "render_remote_bundle_roundtrip" {
     }
 }
 
+priv fn write_reset_probe_bundle(dir: str, content: str) -> Result<str, str> needs { std.sys.Fs } {
+    let src = ba_commands.path.join(dir, "main.blood")
+    match ba_commands.path.write_text(src.clone(), content) {
+        .Ok(_) => {},
+        .Err(_) => return .Err("failed to write reset probe source"),
+    }
+    let spec = ba_commands.farm_abi.remote_run.default_remote_spec()
+    spec.entry = "src/main.blood"
+    spec.rel_cwd = "src"
+    spec.reset = true
+    let files = Vec.new<ba_commands.farm_abi.remote_run.BundleFile>()
+    files.push(ba_commands.farm_abi.remote_run.BundleFile { rel: "src/main.blood", src_path: src })
+    let bundle = ba_commands.path.join(dir, "run.brrb")
+    match ba_commands.farm_abi.remote_run.write_input_bundle(bundle.clone(), spec, files.view_of()) {
+        .Ok(_) => .Ok(bundle),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn make_test_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn write_test_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.write_text(path, text) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn run_reset_live_child_probe(bundle: str, dest: str, want: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    let script = "printf 'READY\\n'; IFS= read -r _go || exit 9; printf 'PWD='; pwd -P; printf 'REL='; cat src/main.blood; printf 'ABS='; cat \"$$BAKU_FARM_ASSET_ROOT/src/main.blood\"; if [ -e stale.txt ] || [ -e .hidden ] || [ -e old ] || [ -e ext_link ]; then printf 'STALE=1\\n'; else printf 'STALE=0\\n'; fi"
+    std.sys.arg(mut cmd, script)
+    let envs = Vec.new<str>()
+    envs.push("BAKU_FARM_ASSET_ROOT=${dest}")
+    envs.push("PATH=/usr/bin:/bin")
+    cmd.env = .Some(envs)
+    cmd.cwd = dest.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let child = match child_res {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    let head = std.bytes.Bytes.new()
+    let ready = false
+    while !ready {
+        let rd_res: Result<u64, std.sys.IoError> = try child.read_stdout_some(mut head)
+        let n = match rd_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                child.abort()
+                return false
+            },
+        }
+        if n == 0u64 { break }
+        let hv = head.view_of()
+        let hi: u64 = 0u64
+        while hi < hv.len() {
+            if hv[hi] == 10u8 {
+                ready = true
+            }
+            hi = hi + 1u64
+        }
+    }
+    if !ready {
+        child.abort()
+        return false
+    }
+    let un = ba_commands.farm_abi.remote_run.unpack_input_bundle(bundle, dest)
+    match un {
+        .Ok(_) => {},
+        .Err(_) => {
+            child.abort()
+            return false
+        },
+    }
+    let go_bytes = std.bytes.of_str("go\n")
+    let wr_res: Result<(), std.sys.IoError> = try child.write_all(go_bytes.view_of())
+    match wr_res {
+        .Ok(_) => {},
+        .Err(_) => {
+            child.abort()
+            return false
+        },
+    }
+    let cl_res: Result<std.sys.Output, std.sys.IoError> = try child.close()
+    let out = match cl_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match out.status {
+        .Code { code } => if code != 0u8 { return false },
+        _ => return false,
+    }
+    let head_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(head.view_of())
+    let head_str = match head_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let all_out = "${head_str}${out.stdout}"
+    let resolved_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(dest)
+    let resolved = match resolved_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let expected = "READY\nPWD=${resolved}\nREL=${want}ABS=${want}STALE=0\n"
+    all_out == expected
+}
+
+test "render_remote_reset_preserves_workspace_root_and_clears_entries" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("brrb-reset")
+        defer ba_commands.path.remove_tree_quiet(dir.clone())
+        let dest = ba_commands.path.join(dir, "project")
+        let ext = ba_commands.path.join(dir, "ext")
+        let old_sub = ba_commands.path.join(dest.clone(), "old/sub")
+        assert make_test_dir(dest.clone())
+        assert make_test_dir(ext.clone())
+        assert make_test_dir(old_sub.clone())
+        assert write_test_file(ba_commands.path.join(dest.clone(), "stale.txt"), "stale\n")
+        assert write_test_file(ba_commands.path.join(dest.clone(), ".hidden"), "hidden\n")
+        assert write_test_file(ba_commands.path.join(old_sub.clone(), "deep.txt"), "deep\n")
+        assert write_test_file(ba_commands.path.join(ext.clone(), "keep.txt"), "keep-me\n")
+        if !std.os.windows() {
+            let sl: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(ext.clone(), ba_commands.path.join(dest.clone(), "ext_link"))
+            match sl {
+                .Ok(_) => {},
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+        }
+        let before_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dest.clone())
+        let before = match before_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let bundle = match write_reset_probe_bundle(dir.clone(), "fresh-main\n") {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        if !std.os.windows() {
+            assert run_reset_live_child_probe(bundle, dest, "fresh-main\n")
+        } else {
+            match ba_commands.farm_abi.remote_run.unpack_input_bundle(bundle, dest) {
+                .Ok(_) => {},
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+        }
+        let after_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dest.clone())
+        let after = match after_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let before_id = before.file_id()
+        let after_id = after.file_id()
+        match before_id {
+            .Some(b) => match after_id {
+                .Some(a) => assert a == b,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        assert !ba_commands.path.exists(ba_commands.path.join(dest.clone(), "stale.txt"))
+        assert !ba_commands.path.exists(ba_commands.path.join(dest.clone(), ".hidden"))
+        assert !ba_commands.path.exists(ba_commands.path.join(dest.clone(), "old"))
+        assert !ba_commands.path.exists(ba_commands.path.join(dest.clone(), "ext_link"))
+        let keep_got = match ba_commands.path.read_bytes(ba_commands.path.join(ext.clone(), "keep.txt")) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let keep_want = std.bytes.of_str("keep-me\n")
+        assert std.bytes.eq(keep_got.view_of(), keep_want.view_of())
+        let main_got = match ba_commands.path.read_bytes(ba_commands.path.join(dest.clone(), "src/main.blood")) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let main_want = std.bytes.of_str("fresh-main\n")
+        assert std.bytes.eq(main_got.view_of(), main_want.view_of())
+    }
+}
+
+test "render_remote_reset_creates_missing_root" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("brrb-reset-new")
+        defer ba_commands.path.remove_tree_quiet(dir.clone())
+        let dest = ba_commands.path.join(dir, "nested/project")
+        let bundle = match write_reset_probe_bundle(dir.clone(), "created-fresh\n") {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let un = ba_commands.farm_abi.remote_run.unpack_input_bundle(bundle, dest)
+        let unpacked = match un {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert unpacked.reset
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dest.clone())
+        match st_res {
+            .Ok(st) => assert st.kind is .Dir,
+            .Err(_) => assert false,
+        }
+        let got = match ba_commands.path.read_bytes(ba_commands.path.join(dest.clone(), "src/main.blood")) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let want = std.bytes.of_str("created-fresh\n")
+        assert std.bytes.eq(got.view_of(), want.view_of())
+    }
+}
+
+test "render_remote_reset_replaces_symlink_root_without_following" {
+    if std.os.windows() { return }
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("brrb-reset-link")
+        defer ba_commands.path.remove_tree_quiet(dir.clone())
+        let victim = ba_commands.path.join(dir, "victim")
+        let link_root = ba_commands.path.join(dir, "project-link")
+        assert make_test_dir(victim.clone())
+        assert write_test_file(ba_commands.path.join(victim.clone(), "keep.txt"), "victim-keep\n")
+        let sl: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(victim.clone(), link_root.clone())
+        match sl {
+            .Ok(_) => {},
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let bundle = match write_reset_probe_bundle(dir.clone(), "symlink-fresh\n") {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let un = ba_commands.farm_abi.remote_run.unpack_input_bundle(bundle, link_root.clone())
+        let unpacked = match un {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert unpacked.reset
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(link_root.clone())
+        match st_res {
+            .Ok(st) => assert st.kind is .Dir,
+            .Err(_) => assert false,
+        }
+        let keep_got = match ba_commands.path.read_bytes(ba_commands.path.join(victim.clone(), "keep.txt")) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let keep_want = std.bytes.of_str("victim-keep\n")
+        assert std.bytes.eq(keep_got.view_of(), keep_want.view_of())
+        assert !ba_commands.path.exists(ba_commands.path.join(victim.clone(), "src/main.blood"))
+        let got = match ba_commands.path.read_bytes(ba_commands.path.join(link_root.clone(), "src/main.blood")) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let want = std.bytes.of_str("symlink-fresh\n")
+        assert std.bytes.eq(got.view_of(), want.view_of())
+    }
+}
+
+priv fn test_pin_cpu_frames() -> ba_farm.RemoteScenePin {
+    let meta = ba_commands.farm_abi.remote_run.default_scene_meta()
+    meta.width = 64u32
+    meta.height = 64u32
+    meta.percentage = 100u32
+    meta.samples = 1u32
+    meta.device = ba_farm.Device.Cpu
+    meta.frame_start = 1i32
+    meta.frame_end = 3i32
+    meta.engine = "CYCLES"
+    ba_farm.RemoteScenePin {
+        manifest_descriptor: Vec.new<u8>(),
+        manifest_sha256: ba_farm.Hash32 { raw: [1u8; 32] },
+        logical_bytes: 0u64,
+        seeder_id: ba_farm.Hash32 { raw: [2u8; 32] },
+        shared_volume: false,
+        volume_id: "",
+        provider: "",
+        preset: "",
+        meta: meta,
+        input_bytes_uploaded: 0u64,
+        input_cache_hit_bytes: 0u64,
+        cas_new_bytes: 0u64,
+        cas_reused_bytes: 0u64,
+        sim_slices: .None,
+    }
+}
+
+priv fn resolve_pinned_dev_with(device_opt: Option<str>, fallback: ba_farm.Device) -> Result<ba_farm.Device, ba_protocol.CommandError> {
+    let params = ba_commands.jv.obj()
+    match device_opt {
+        .Some(d) => ba_commands.jv.set(mut params, "device", ba_commands.jv.str_v(d)),
+        .None => (),
+    }
+    ba_commands.render.sequence.resolve_pinned_device(params, fallback)
+}
+
+test "render_sequence_pinned_device_resolution" {
+    let r_optix = resolve_pinned_dev_with(.Some("OPTIX"), ba_farm.Device.Cpu)
+    match r_optix { .Ok(d) => assert d == ba_farm.Device.Optix, .Err(_) => assert false }
+    let r_metal = resolve_pinned_dev_with(.Some("METAL"), ba_farm.Device.Cpu)
+    match r_metal { .Ok(d) => assert d == ba_farm.Device.Metal, .Err(_) => assert false }
+    let r_lower = resolve_pinned_dev_with(.Some("optix"), ba_farm.Device.Cpu)
+    match r_lower { .Ok(d) => assert d == ba_farm.Device.Optix, .Err(_) => assert false }
+    let r_cpu = resolve_pinned_dev_with(.Some("CPU"), ba_farm.Device.Optix)
+    match r_cpu { .Ok(d) => assert d == ba_farm.Device.Cpu, .Err(_) => assert false }
+    let r_auto = resolve_pinned_dev_with(.Some("AUTO"), ba_farm.Device.Optix)
+    match r_auto { .Ok(d) => assert d == ba_farm.Device.Optix, .Err(_) => assert false }
+    let r_none = resolve_pinned_dev_with(.None, ba_farm.Device.Cpu)
+    match r_none { .Ok(d) => assert d == ba_farm.Device.Cpu, .Err(_) => assert false }
+    let r_gpu_pin = resolve_pinned_dev_with(.Some("GPU"), ba_farm.Device.Optix)
+    match r_gpu_pin { .Ok(d) => assert d == ba_farm.Device.Optix, .Err(_) => assert false }
+    let r_gpu_cpu = resolve_pinned_dev_with(.Some("GPU"), ba_farm.Device.Cpu)
+    match r_gpu_cpu { .Ok(d) => assert d == ba_farm.Device.Cpu, .Err(_) => assert false }
+    let r_bad = resolve_pinned_dev_with(.Some("BOGUS"), ba_farm.Device.Cpu)
+    match r_bad { .Ok(_) => assert false, .Err(e) => assert e.code == ba_protocol.ErrorCode.ValidationError }
+}
+
+test "render_sequence_remote_preflight_honors_requested_device" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("seq-pin-dev")
+        defer ba_commands.path.remove_tree_quiet(dir.clone())
+        let .Ok(ctx) = ba_commands.make_context("test", dir.clone(), false) else { assert false; return }
+        let pin = test_pin_cpu_frames()
+        ctx.state.set_remote_scene(ctx.engine, pin)
+        let out_dir = ba_commands.path.join(dir.clone(), "out")
+        let p_metal = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_metal, "out_dir", ba_commands.jv.str_v(out_dir.clone()))
+        ba_commands.jv.set(mut p_metal, "device", ba_commands.jv.str_v("METAL"))
+        let r_metal = ba_commands.render.sequence.preflight_farm_sequence(mut ctx, p_metal)
+        let v_metal = match r_metal {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert ba_commands.jv.str_or(v_metal, "local_device", "") == "METAL"
+        let p_optix = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_optix, "out_dir", ba_commands.jv.str_v(out_dir.clone()))
+        ba_commands.jv.set(mut p_optix, "device", ba_commands.jv.str_v("optix"))
+        let r_optix = ba_commands.render.sequence.preflight_farm_sequence(mut ctx, p_optix)
+        let v_optix = match r_optix {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert ba_commands.jv.str_or(v_optix, "local_device", "") == "OPTIX"
+        let p_auto = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_auto, "out_dir", ba_commands.jv.str_v(out_dir.clone()))
+        let r_auto = ba_commands.render.sequence.preflight_farm_sequence(mut ctx, p_auto)
+        let v_auto = match r_auto {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert ba_commands.jv.str_or(v_auto, "local_device", "") == "CPU"
+        let p_bad = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_bad, "out_dir", ba_commands.jv.str_v(out_dir.clone()))
+        ba_commands.jv.set(mut p_bad, "device", ba_commands.jv.str_v("BOGUS"))
+        let r_bad = ba_commands.render.sequence.preflight_farm_sequence(mut ctx, p_bad)
+        match r_bad {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == ba_protocol.ErrorCode.ValidationError,
+        }
+    }
+}
+
 test "render_export_basim_pack_and_bind" {
     provide { ba_commands.svc.host.CmdEnv } {
         let dir = mk_tmp("basim")

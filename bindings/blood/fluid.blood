@@ -49,8 +49,9 @@ pub struct BaCollider {
     pub center: [f32; 3] = [0.0,0.0,0.0]
     pub half_extents: [f32; 3] = [0.0,0.0,0.0]
 }
-/// Fluid collider (box or frozen world-space mesh) with optional per-collider
-/// adhesion and friction overrides (negative inherits the domain default).
+/// Fluid collider (box, frozen world-space mesh, analytic sphere or capsule) with
+/// optional per-collider adhesion and friction overrides (negative inherits the
+/// domain default).
 @derive(Copy) @repr(C)
 pub struct FluidCollider {
     pub scene: u64 = 0
@@ -64,9 +65,26 @@ pub struct FluidCollider {
 pub const BA_OBSTACLE_STICKY: u32 = 1u32
 pub const BA_OBSTACLE_DEFORMING_MESH: u32 = 256u32
 pub const BA_OBSTACLE_ACTOR: u32 = 512u32
+pub const BA_OBSTACLE_SPHERE: u32 = 768u32
+pub const BA_OBSTACLE_CAPSULE: u32 = 1024u32
 
 pub fn FluidCollider.box(center: [f32; 3], half_extents: [f32; 3], sticky: bool) -> FluidCollider {
     FluidCollider { center, half_extents, sticky: if sticky { 1 } else { 0 } }
+}
+pub fn FluidCollider.sphere(center: [f32; 3], radius: f32, sticky: bool) -> FluidCollider {
+    FluidCollider {
+        sticky: BA_OBSTACLE_SPHERE | (if sticky { 1 } else { 0 }),
+        center,
+        half_extents: [radius, 0.0, 0.0],
+    }
+}
+pub fn FluidCollider.capsule(a: [f32; 3], b: [f32; 3], radius: f32, sticky: bool) -> FluidCollider {
+    FluidCollider {
+        id: std.f32.to_bits(radius),
+        sticky: BA_OBSTACLE_CAPSULE | (if sticky { 1 } else { 0 }),
+        center: a,
+        half_extents: b,
+    }
 }
 pub fn FluidCollider.mesh(o: Obj, sticky: bool) -> FluidCollider {
     FluidCollider { scene: o.scene.handle, id: o.id, sticky: if sticky { 1 } else { 0 } }
@@ -185,6 +203,43 @@ pub fn FluidEmitter.with_jitter(e: FluidEmitter, jitter: f32) -> FluidEmitter {
     pub lifetime: f32 = 2.0
     pub air_drag: f32 = 0.25
 }
+/// GPU surface meshing controls (mirrors ba_fluid_gpu.config.MeshingConfig defaults).
+/// max_vertices/max_triangles: 0 = unbounded auto-growing output buffers.
+@derive(Copy) pub struct FluidMeshing {
+    pub enabled: bool = true
+    pub anisotropic: bool = true
+    pub cull_interior_cavities: bool = false
+    pub smooth_normals: bool = true
+    pub fragment_droplets: bool = true
+    pub surface_scale: u32 = 2
+    pub anisotropic_kr: f32 = 3.0
+    pub particle_radius_voxels: f32 = 1.65
+    pub iso_level: f32 = 0.48
+    pub sdf_smoothing_iters: u32 = 3
+    pub closing_iters: u32 = 0
+    pub taubin_iters: u32 = 2
+    pub simplify_error_voxels: f32 = 0.0
+    pub max_vertices: u32 = 0
+    pub max_triangles: u32 = 0
+}
+/// Foam/whitewater bubble tuning (Water FoamConfig defaults). Spray/whitewater
+/// velocity thresholds, lifetime and air_drag live on FluidSplash. Bubble
+/// buoyancy/rise velocity is physically derived from gravity, rest_density,
+/// viscosity and bubble_radius_mm (Archimedes + Stokes/inertial drag); there is
+/// no separate buoyancy field.
+@derive(Copy) pub struct FluidFoam {
+    pub enabled: bool = true
+    pub tint: [f32; 3] = [0.93, 0.96, 0.98]
+    pub trapped_air_rate: f32 = 18.0
+    pub nucleation_rate: f32 = 0.0
+    pub crest_threshold: f32 = 0.3
+    pub edge_affinity: f32 = 1.5
+    pub edge_shear_threshold: f32 = 0.4
+    pub vorticity_threshold: f32 = 30.0
+    pub clumping: f32 = 0.55
+    pub dissolve_rate_s: f32 = 0.8
+    pub bubble_radius_mm: f32 = 0.6
+}
 @derive(Copy) pub struct AirShear {
     pub rate: f32 = 0.0
     pub weber: f32 = 3.0
@@ -266,6 +321,57 @@ pub struct BaLiquidOptions {
     pub nested_ppc: u32 = 8u32
     pub reserved: u32 = 0u32
 }
+/// BaLiquidOptionsV2.flags_v2 bits.
+pub const BA_LIQUID_OPTIONS_V2_SIZE: u32 = 224u32
+pub const BA_LIQUID_V2_HAS_GRAVITY: u32 = 1u32
+pub const BA_LIQUID_V2_HAS_FLIP_RATIO: u32 = 2u32
+pub const BA_LIQUID_V2_HAS_PRESSURE_ITERS: u32 = 4u32
+pub const BA_LIQUID_V2_HAS_MAX_SUBSTEPS: u32 = 8u32
+pub const BA_LIQUID_V2_HAS_NARROW_BAND: u32 = 16u32
+pub const BA_LIQUID_V2_HAS_PREROLL: u32 = 32u32
+pub const BA_LIQUID_V2_HAS_MESHING: u32 = 64u32
+pub const BA_LIQUID_V2_HAS_FOAM: u32 = 128u32
+pub const BA_LIQUID_V2_KNOWN_FLAGS: u32 = 255u32
+pub const BA_LIQUID_MESH_ENABLED: u32 = 1u32
+pub const BA_LIQUID_MESH_ANISOTROPIC: u32 = 2u32
+pub const BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES: u32 = 4u32
+pub const BA_LIQUID_MESH_SMOOTH_NORMALS: u32 = 8u32
+pub const BA_LIQUID_MESH_FRAGMENT_DROPLETS: u32 = 16u32
+pub const BA_LIQUID_MESH_KNOWN_FLAGS: u32 = 31u32
+/// Mirrors BaLiquidOptionsV2 in baku.h (224 bytes, align 4; base at offset 0).
+@repr(C)
+pub struct BaLiquidOptionsV2 {
+    pub base: BaLiquidOptions = BaLiquidOptions { abi_size: 224u32, version: 2u32 }
+    pub flags_v2: u32 = 0u32
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub flip_ratio: f32 = 0.0
+    pub pressure_iters: u32 = 24u32
+    pub max_substeps: u32 = 32u32
+    pub narrow_band: u32 = 0u32
+    pub preroll: u32 = 0u32
+    pub mesh_flags: u32 = 27u32
+    pub mesh_surface_scale: u32 = 2u32
+    pub mesh_anisotropic_kr: f32 = 3.0
+    pub mesh_particle_radius_voxels: f32 = 1.65
+    pub mesh_iso_level: f32 = 0.48
+    pub mesh_sdf_smoothing_iters: u32 = 3u32
+    pub mesh_closing_iters: u32 = 0u32
+    pub mesh_taubin_iters: u32 = 2u32
+    pub mesh_simplify_error_voxels: f32 = 0.0
+    pub mesh_max_vertices: u32 = 0u32
+    pub mesh_max_triangles: u32 = 0u32
+    pub foam_enabled: u32 = 1u32
+    pub foam_tint: [f32; 3] = [0.93, 0.96, 0.98]
+    pub foam_trapped_air_rate: f32 = 18.0
+    pub foam_nucleation_rate: f32 = 0.0
+    pub foam_crest_threshold: f32 = 0.3
+    pub foam_edge_affinity: f32 = 1.5
+    pub foam_edge_shear_threshold: f32 = 0.4
+    pub foam_vorticity_threshold: f32 = 30.0
+    pub foam_clumping: f32 = 0.55
+    pub foam_dissolve_rate_s: f32 = 0.8
+    pub foam_bubble_radius_mm: f32 = 0.6
+}
 pub struct Fluid {
     pub look: LiquidLook = LiquidLook {}
     pub material: Option<Mat> = .None
@@ -303,6 +409,14 @@ pub struct Fluid {
     pub nested: Option<FluidNested> = .None
     pub closing_iters: Option<u32> = .None
     pub cull_interior_cavities: bool = false
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub flip_ratio: Option<f32> = .None
+    pub pressure_iters: Option<u32> = .None
+    pub max_substeps: Option<u32> = .None
+    pub narrow_band: Option<bool> = .None
+    pub preroll: u32 = 0u32
+    pub meshing: Option<FluidMeshing> = .None
+    pub foam: Option<FluidFoam> = .None
 }
 @repr(C) pub struct BaJet {
     pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
@@ -387,6 +501,30 @@ pub fn Fluid.with_nested(j: Fluid, n: FluidNested) -> Fluid {
 pub fn Fluid.with_boundaries(j: Fluid, closed_mask: u32) -> Fluid {
     Fluid { boundaries: .Some { value: closed_mask }, ..j.clone() }
 }
+pub fn Fluid.with_gravity(j: Fluid, g: [f32; 3]) -> Fluid {
+    Fluid { gravity: g, ..j.clone() }
+}
+pub fn Fluid.with_flip_ratio(j: Fluid, r: f32) -> Fluid {
+    Fluid { flip_ratio: .Some { value: r }, ..j.clone() }
+}
+pub fn Fluid.with_pressure_iters(j: Fluid, n: u32) -> Fluid {
+    Fluid { pressure_iters: .Some { value: n }, ..j.clone() }
+}
+pub fn Fluid.with_max_substeps(j: Fluid, n: u32) -> Fluid {
+    Fluid { max_substeps: .Some { value: n }, ..j.clone() }
+}
+pub fn Fluid.with_narrow_band(j: Fluid, enabled: bool) -> Fluid {
+    Fluid { narrow_band: .Some { value: enabled }, ..j.clone() }
+}
+pub fn Fluid.with_preroll(j: Fluid, frames: u32) -> Fluid {
+    Fluid { preroll: frames, ..j.clone() }
+}
+pub fn Fluid.with_meshing(j: Fluid, m: FluidMeshing) -> Fluid {
+    Fluid { meshing: .Some { value: m }, ..j.clone() }
+}
+pub fn Fluid.with_foam(j: Fluid, f: FluidFoam) -> Fluid {
+    Fluid { foam: .Some { value: f }, ..j.clone() }
+}
 priv fn liquid_flags(j: Fluid) -> u32 {
     let flags = 0u32
     if j.domain_origin[0] != 0.0 || j.domain_origin[1] != 0.0 || j.domain_origin[2] != 0.0
@@ -464,6 +602,66 @@ priv fn pack_liquid_options(j: Fluid) -> BaLiquidOptions {
         reserved: closing,
     }
 }
+priv fn liquid_flags_v2(j: Fluid) -> u32 {
+    let flags = 0u32
+    if j.gravity[0] != 0.0f32 || j.gravity[1] != 0.0f32 || j.gravity[2] != -9.81f32 {
+        flags = flags | BA_LIQUID_V2_HAS_GRAVITY
+    }
+    if j.flip_ratio.is_some() { flags = flags | BA_LIQUID_V2_HAS_FLIP_RATIO }
+    if j.pressure_iters.is_some() { flags = flags | BA_LIQUID_V2_HAS_PRESSURE_ITERS }
+    if j.max_substeps.is_some() { flags = flags | BA_LIQUID_V2_HAS_MAX_SUBSTEPS }
+    if j.narrow_band.is_some() { flags = flags | BA_LIQUID_V2_HAS_NARROW_BAND }
+    if j.preroll > 0u32 { flags = flags | BA_LIQUID_V2_HAS_PREROLL }
+    if j.meshing.is_some() { flags = flags | BA_LIQUID_V2_HAS_MESHING }
+    if j.foam.is_some() { flags = flags | BA_LIQUID_V2_HAS_FOAM }
+    flags
+}
+priv fn pack_liquid_options_v2(j: Fluid) -> BaLiquidOptionsV2 {
+    let base = pack_liquid_options(j.clone())
+    base.abi_size = BA_LIQUID_OPTIONS_V2_SIZE
+    base.version = 2u32
+    let flags_v2 = liquid_flags_v2(j.clone())
+    let m = match j.meshing { .Some { value: v } => v, .None => FluidMeshing {} }
+    let f = match j.foam { .Some { value: v } => v, .None => FluidFoam {} }
+    let mesh_flags = 0u32
+    if m.enabled { mesh_flags = mesh_flags | BA_LIQUID_MESH_ENABLED }
+    if m.anisotropic { mesh_flags = mesh_flags | BA_LIQUID_MESH_ANISOTROPIC }
+    if m.cull_interior_cavities { mesh_flags = mesh_flags | BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES }
+    if m.smooth_normals { mesh_flags = mesh_flags | BA_LIQUID_MESH_SMOOTH_NORMALS }
+    if m.fragment_droplets { mesh_flags = mesh_flags | BA_LIQUID_MESH_FRAGMENT_DROPLETS }
+    BaLiquidOptionsV2 {
+        base: base,
+        flags_v2: flags_v2,
+        gravity: j.gravity,
+        flip_ratio: j.flip_ratio ?? 0.0,
+        pressure_iters: j.pressure_iters ?? 24u32,
+        max_substeps: j.max_substeps ?? 32u32,
+        narrow_band: match j.narrow_band { .Some { value: b } => if b { 1u32 } else { 0u32 }, .None => 0u32 },
+        preroll: j.preroll,
+        mesh_flags: mesh_flags,
+        mesh_surface_scale: m.surface_scale,
+        mesh_anisotropic_kr: m.anisotropic_kr,
+        mesh_particle_radius_voxels: m.particle_radius_voxels,
+        mesh_iso_level: m.iso_level,
+        mesh_sdf_smoothing_iters: m.sdf_smoothing_iters,
+        mesh_closing_iters: m.closing_iters,
+        mesh_taubin_iters: m.taubin_iters,
+        mesh_simplify_error_voxels: m.simplify_error_voxels,
+        mesh_max_vertices: m.max_vertices,
+        mesh_max_triangles: m.max_triangles,
+        foam_enabled: if f.enabled { 1u32 } else { 0u32 },
+        foam_tint: f.tint,
+        foam_trapped_air_rate: f.trapped_air_rate,
+        foam_nucleation_rate: f.nucleation_rate,
+        foam_crest_threshold: f.crest_threshold,
+        foam_edge_affinity: f.edge_affinity,
+        foam_edge_shear_threshold: f.edge_shear_threshold,
+        foam_vorticity_threshold: f.vorticity_threshold,
+        foam_clumping: f.clumping,
+        foam_dissolve_rate_s: f.dissolve_rate_s,
+        foam_bubble_radius_mm: f.bubble_radius_mm,
+    }
+}
 pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
     let nested_parent_set = match j.nested.clone() {
         .Some { value: n } => n.parent_dir.is_some(),
@@ -509,13 +707,13 @@ pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
         || j.rotation.is_some() || j.rotation_quat.is_some() || j.boundaries.is_some()
         || j.sparse.is_some() || j.window.is_some() || j.nested.is_some()
         || j.closing_iters.is_some() || j.cull_interior_cavities
+    let use_v2 = liquid_flags_v2(j.clone()) != 0u32
     provide { std.mem.Arena } {
         let preset = cstr(j.look.preset)?
         let mat = material_id(s, j.material)?
-        if !use_ex {
+        if !use_ex && !use_v2 {
             expect_ok(Baku.liquid(s.handle, preset, mat, domain, look, all_emitters, j.colliders))?
         } else {
-            let opts_arr: [BaLiquidOptions; 1] = [pack_liquid_options(j.clone())]
             let window_keys: Vec<FluidWindowKey> = []
             match j.window.clone() {
                 .Some { value: w } => {
@@ -539,7 +737,13 @@ pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
                 },
                 .None => .None,
             }
-            expect_ok(Baku.liquid_ex(s.handle, preset, mat, domain, look, all_emitters, j.colliders, opts_arr, window_keys, nested_parent, nested_export))?
+            if use_v2 {
+                let opts_v2: [BaLiquidOptionsV2; 1] = [pack_liquid_options_v2(j.clone())]
+                expect_ok(Baku.liquid_ex_v2(s.handle, preset, mat, domain, look, all_emitters, j.colliders, opts_v2, window_keys, nested_parent, nested_export))?
+            } else {
+                let opts_arr: [BaLiquidOptions; 1] = [pack_liquid_options(j.clone())]
+                expect_ok(Baku.liquid_ex(s.handle, preset, mat, domain, look, all_emitters, j.colliders, opts_arr, window_keys, nested_parent, nested_export))?
+            }
         }
     }
     if !j.couple_snow {
@@ -699,5 +903,142 @@ pub fn Smoke.save_vdb(v: Smoke, path: str, frame: u32) needs { Baku } fails { Ba
 
 test "fluid ABI layouts match baku.h" {
     assert std.mem.size_of<BaLiquidOptions>() == 92u64
+    assert std.mem.size_of<BaLiquidOptionsV2>() == 224u64
+    assert std.mem.align_of<BaLiquidOptionsV2>() == 4u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("base") == 0u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("flags_v2") == 92u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("gravity") == 96u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("flip_ratio") == 108u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("pressure_iters") == 112u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("max_substeps") == 116u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("narrow_band") == 120u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("preroll") == 124u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_flags") == 128u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_surface_scale") == 132u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_anisotropic_kr") == 136u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_particle_radius_voxels") == 140u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_iso_level") == 144u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_sdf_smoothing_iters") == 148u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_closing_iters") == 152u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_taubin_iters") == 156u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_simplify_error_voxels") == 160u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_max_vertices") == 164u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_max_triangles") == 168u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_enabled") == 172u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_tint") == 176u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_trapped_air_rate") == 188u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_bubble_radius_mm") == 220u64
     assert std.mem.size_of<FluidWindowKey>() == 16u64
+    assert BA_OBSTACLE_SPHERE == 768u32
+    assert BA_OBSTACLE_CAPSULE == 1024u32
+}
+
+test "fluid collider sphere capsule and v2 option packing" {
+    let sph = FluidCollider.sphere([1.5, -2.0, 0.25], 0.75, true)
+    assert (sph.sticky & 0xff00u32) == BA_OBSTACLE_SPHERE
+    assert (sph.sticky & BA_OBSTACLE_STICKY) != 0u32
+    assert sph.scene == 0u64 && sph.id == 0u32
+    assert sph.center[0u64] == 1.5f32 && sph.center[1u64] == -2.0f32 && sph.center[2u64] == 0.25f32
+    assert sph.half_extents[0u64] == 0.75f32 && sph.half_extents[1u64] == 0.0f32 && sph.half_extents[2u64] == 0.0f32
+    let sph2 = sph.with_sticky(false).with_adhesion(12.0).with_friction(0.4)
+    assert (sph2.sticky & 0xff00u32) == BA_OBSTACLE_SPHERE
+    assert (sph2.sticky & BA_OBSTACLE_STICKY) != 0u32
+    assert sph2.adhesion == 12.0f32 && sph2.friction == 0.4f32
+    let cap = FluidCollider.capsule([0.0, 0.0, 0.5], [1.0, 0.5, 0.5], 0.125, false)
+    assert (cap.sticky & 0xff00u32) == BA_OBSTACLE_CAPSULE
+    assert (cap.sticky & BA_OBSTACLE_STICKY) == 0u32
+    assert std.f32.from_bits(cap.id) == 0.125f32
+    assert cap.center[0u64] == 0.0f32 && cap.center[2u64] == 0.5f32
+    assert cap.half_extents[0u64] == 1.0f32 && cap.half_extents[1u64] == 0.5f32 && cap.half_extents[2u64] == 0.5f32
+    let cap2 = cap.with_friction(0.9).with_adhesion(6.0)
+    assert (cap2.sticky & 0xff00u32) == BA_OBSTACLE_CAPSULE
+    assert (cap2.sticky & BA_OBSTACLE_STICKY) != 0u32
+    assert std.f32.from_bits(cap2.id) == 0.125f32
+
+    let d = Fluid {}
+    assert liquid_flags_v2(d) == 0u32
+    let g = d.with_gravity([0.0, 0.0, -2.0])
+    assert liquid_flags_v2(g) == BA_LIQUID_V2_HAS_GRAVITY
+    let nan_g = d.with_gravity([std.f32.from_bits(0x7FC00000u32), 0.0, -9.81])
+    assert (liquid_flags_v2(nan_g) & BA_LIQUID_V2_HAS_GRAVITY) != 0u32
+    assert liquid_flags_v2(d.with_flip_ratio(0.98)) == BA_LIQUID_V2_HAS_FLIP_RATIO
+    assert liquid_flags_v2(d.with_pressure_iters(12)) == BA_LIQUID_V2_HAS_PRESSURE_ITERS
+    assert liquid_flags_v2(d.with_max_substeps(8)) == BA_LIQUID_V2_HAS_MAX_SUBSTEPS
+    assert liquid_flags_v2(d.with_narrow_band(false)) == BA_LIQUID_V2_HAS_NARROW_BAND
+    assert liquid_flags_v2(d.with_preroll(4)) == BA_LIQUID_V2_HAS_PREROLL
+    assert liquid_flags_v2(d.with_meshing(FluidMeshing {})) == BA_LIQUID_V2_HAS_MESHING
+    assert liquid_flags_v2(d.with_foam(FluidFoam {})) == BA_LIQUID_V2_HAS_FOAM
+
+    let packed = pack_liquid_options_v2(Fluid {})
+    assert packed.base.abi_size == 224u32
+    assert packed.base.version == 2u32
+    assert packed.flags_v2 == 0u32
+    assert packed.gravity[0u64] == 0.0f32 && packed.gravity[1u64] == 0.0f32 && packed.gravity[2u64] == -9.81f32
+    assert packed.pressure_iters == 24u32 && packed.max_substeps == 32u32 && packed.preroll == 0u32
+    assert packed.narrow_band == 0u32 && packed.flip_ratio == 0.0f32
+    assert packed.mesh_flags == 27u32
+    assert packed.mesh_surface_scale == 2u32 && packed.mesh_anisotropic_kr == 3.0f32
+    assert packed.mesh_particle_radius_voxels == 1.65f32 && packed.mesh_iso_level == 0.48f32
+    assert packed.mesh_sdf_smoothing_iters == 3u32 && packed.mesh_closing_iters == 0u32 && packed.mesh_taubin_iters == 2u32
+    assert packed.mesh_simplify_error_voxels == 0.0f32
+    assert packed.mesh_max_vertices == 0u32 && packed.mesh_max_triangles == 0u32
+    assert packed.foam_enabled == 1u32
+    assert packed.foam_tint[0u64] == 0.93f32 && packed.foam_tint[1u64] == 0.96f32 && packed.foam_tint[2u64] == 0.98f32
+    assert packed.foam_trapped_air_rate == 18.0f32 && packed.foam_crest_threshold == 0.3f32
+    assert packed.foam_edge_affinity == 1.5f32 && packed.foam_edge_shear_threshold == 0.4f32
+    assert packed.foam_vorticity_threshold == 30.0f32 && packed.foam_clumping == 0.55f32
+    assert packed.foam_dissolve_rate_s == 0.8f32 && packed.foam_bubble_radius_mm == 0.6f32
+
+    let custom = Fluid {}
+        .with_gravity([0.0, 0.0, -4.0])
+        .with_flip_ratio(0.98)
+        .with_pressure_iters(31)
+        .with_max_substeps(12)
+        .with_narrow_band(true)
+        .with_preroll(7)
+        .with_meshing(FluidMeshing {
+            enabled: true,
+            anisotropic: false,
+            cull_interior_cavities: true,
+            smooth_normals: true,
+            fragment_droplets: false,
+            surface_scale: 1,
+            anisotropic_kr: 4.5,
+            particle_radius_voxels: 1.2,
+            iso_level: 0.6,
+            sdf_smoothing_iters: 4,
+            closing_iters: 2,
+            taubin_iters: 3,
+            simplify_error_voxels: 0.25,
+            max_vertices: 0,
+            max_triangles: 0,
+        })
+        .with_foam(FluidFoam {
+            enabled: false,
+            tint: [0.1, 0.2, 0.3],
+            trapped_air_rate: 5.0,
+            nucleation_rate: 7.0,
+            crest_threshold: 0.4,
+            edge_affinity: 2.0,
+            edge_shear_threshold: 0.5,
+            vorticity_threshold: 33.0,
+            clumping: 0.7,
+            dissolve_rate_s: 1.1,
+            bubble_radius_mm: 0.9,
+        })
+    let cp = pack_liquid_options_v2(custom)
+    assert cp.flags_v2 == 255u32
+    assert cp.gravity[2u64] == -4.0f32 && cp.flip_ratio == 0.98f32
+    assert cp.pressure_iters == 31u32 && cp.max_substeps == 12u32 && cp.narrow_band == 1u32 && cp.preroll == 7u32
+    assert cp.mesh_flags == (BA_LIQUID_MESH_ENABLED | BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES | BA_LIQUID_MESH_SMOOTH_NORMALS)
+    assert cp.mesh_surface_scale == 1u32 && cp.mesh_anisotropic_kr == 4.5f32
+    assert cp.mesh_particle_radius_voxels == 1.2f32 && cp.mesh_iso_level == 0.6f32
+    assert cp.mesh_sdf_smoothing_iters == 4u32 && cp.mesh_closing_iters == 2u32 && cp.mesh_taubin_iters == 3u32
+    assert cp.mesh_simplify_error_voxels == 0.25f32
+    assert cp.mesh_max_vertices == 0u32 && cp.mesh_max_triangles == 0u32
+    assert cp.foam_enabled == 0u32 && cp.foam_tint[2u64] == 0.3f32
+    assert cp.foam_trapped_air_rate == 5.0f32 && cp.foam_nucleation_rate == 7.0f32
+    assert cp.foam_crest_threshold == 0.4f32 && cp.foam_edge_affinity == 2.0f32
+    assert cp.foam_edge_shear_threshold == 0.5f32 && cp.foam_vorticity_threshold == 33.0f32
+    assert cp.foam_clumping == 0.7f32 && cp.foam_dissolve_rate_s == 1.1f32 && cp.foam_bubble_radius_mm == 0.9f32
 }

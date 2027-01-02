@@ -3208,6 +3208,88 @@ pub fn write_BaLiquidOptions(addr: u64, v: BaLiquidOptions) needs { std.Unsafe }
     write_BaLiquidOptions_unchecked(addr, v)
 }
 
+pub fn read_BaLiquidOptionsV2_unchecked(addr: u64) -> BaLiquidOptionsV2 needs { std.Unsafe } {
+    BaLiquidOptionsV2 {
+        base: read_BaLiquidOptions_unchecked(addr),
+        flags_v2: raw_read_u32(addr + 92u64),
+        gravity: [raw_read_f32(addr + 96u64), raw_read_f32(addr + 100u64), raw_read_f32(addr + 104u64)],
+        flip_ratio: raw_read_f32(addr + 108u64),
+        pressure_iters: raw_read_u32(addr + 112u64),
+        max_substeps: raw_read_u32(addr + 116u64),
+        narrow_band: raw_read_u32(addr + 120u64),
+        preroll: raw_read_u32(addr + 124u64),
+        mesh_flags: raw_read_u32(addr + 128u64),
+        mesh_surface_scale: raw_read_u32(addr + 132u64),
+        mesh_anisotropic_kr: raw_read_f32(addr + 136u64),
+        mesh_particle_radius_voxels: raw_read_f32(addr + 140u64),
+        mesh_iso_level: raw_read_f32(addr + 144u64),
+        mesh_sdf_smoothing_iters: raw_read_u32(addr + 148u64),
+        mesh_closing_iters: raw_read_u32(addr + 152u64),
+        mesh_taubin_iters: raw_read_u32(addr + 156u64),
+        mesh_simplify_error_voxels: raw_read_f32(addr + 160u64),
+        mesh_max_vertices: raw_read_u32(addr + 164u64),
+        mesh_max_triangles: raw_read_u32(addr + 168u64),
+        foam_enabled: raw_read_u32(addr + 172u64),
+        foam_tint: [raw_read_f32(addr + 176u64), raw_read_f32(addr + 180u64), raw_read_f32(addr + 184u64)],
+        foam_trapped_air_rate: raw_read_f32(addr + 188u64),
+        foam_nucleation_rate: raw_read_f32(addr + 192u64),
+        foam_crest_threshold: raw_read_f32(addr + 196u64),
+        foam_edge_affinity: raw_read_f32(addr + 200u64),
+        foam_edge_shear_threshold: raw_read_f32(addr + 204u64),
+        foam_vorticity_threshold: raw_read_f32(addr + 208u64),
+        foam_clumping: raw_read_f32(addr + 212u64),
+        foam_dissolve_rate_s: raw_read_f32(addr + 216u64),
+        foam_bubble_radius_mm: raw_read_f32(addr + 220u64),
+    }
+}
+
+pub fn read_BaLiquidOptionsV2(addr: u64) -> BaLiquidOptionsV2 needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 4u64)?
+    read_BaLiquidOptionsV2_unchecked(addr)
+}
+
+pub fn write_BaLiquidOptionsV2_unchecked(addr: u64, v: BaLiquidOptionsV2) needs { std.Unsafe } {
+    write_BaLiquidOptions_unchecked(addr, v.base)
+    raw_write_u32(addr + 92u64, v.flags_v2)
+    raw_write_f32(addr + 96u64, v.gravity[0u64])
+    raw_write_f32(addr + 100u64, v.gravity[1u64])
+    raw_write_f32(addr + 104u64, v.gravity[2u64])
+    raw_write_f32(addr + 108u64, v.flip_ratio)
+    raw_write_u32(addr + 112u64, v.pressure_iters)
+    raw_write_u32(addr + 116u64, v.max_substeps)
+    raw_write_u32(addr + 120u64, v.narrow_band)
+    raw_write_u32(addr + 124u64, v.preroll)
+    raw_write_u32(addr + 128u64, v.mesh_flags)
+    raw_write_u32(addr + 132u64, v.mesh_surface_scale)
+    raw_write_f32(addr + 136u64, v.mesh_anisotropic_kr)
+    raw_write_f32(addr + 140u64, v.mesh_particle_radius_voxels)
+    raw_write_f32(addr + 144u64, v.mesh_iso_level)
+    raw_write_u32(addr + 148u64, v.mesh_sdf_smoothing_iters)
+    raw_write_u32(addr + 152u64, v.mesh_closing_iters)
+    raw_write_u32(addr + 156u64, v.mesh_taubin_iters)
+    raw_write_f32(addr + 160u64, v.mesh_simplify_error_voxels)
+    raw_write_u32(addr + 164u64, v.mesh_max_vertices)
+    raw_write_u32(addr + 168u64, v.mesh_max_triangles)
+    raw_write_u32(addr + 172u64, v.foam_enabled)
+    raw_write_f32(addr + 176u64, v.foam_tint[0u64])
+    raw_write_f32(addr + 180u64, v.foam_tint[1u64])
+    raw_write_f32(addr + 184u64, v.foam_tint[2u64])
+    raw_write_f32(addr + 188u64, v.foam_trapped_air_rate)
+    raw_write_f32(addr + 192u64, v.foam_nucleation_rate)
+    raw_write_f32(addr + 196u64, v.foam_crest_threshold)
+    raw_write_f32(addr + 200u64, v.foam_edge_affinity)
+    raw_write_f32(addr + 204u64, v.foam_edge_shear_threshold)
+    raw_write_f32(addr + 208u64, v.foam_vorticity_threshold)
+    raw_write_f32(addr + 212u64, v.foam_clumping)
+    raw_write_f32(addr + 216u64, v.foam_dissolve_rate_s)
+    raw_write_f32(addr + 220u64, v.foam_bubble_radius_mm)
+}
+
+pub fn write_BaLiquidOptionsV2(addr: u64, v: BaLiquidOptionsV2) needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 4u64)?
+    write_BaLiquidOptionsV2_unchecked(addr, v)
+}
+
 pub fn read_BaMeshInfo_unchecked(addr: u64) -> BaMeshInfo needs { std.Unsafe } {
     BaMeshInfo {
         struct_size: raw_read_u32(addr + 0u64),

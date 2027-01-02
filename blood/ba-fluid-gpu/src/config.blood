@@ -24,6 +24,11 @@ pub const WHITEWATER_STRIDE: u64 = ba_fluid_gpu.WHITEWATER_STRIDE
 /// Default capacity, independent of the number emitted or actually resident.
 pub const DEFAULT_PARTICLES: u32 = 4000000u32
 
+/// Initial GPU mesh vertex capacity allocated before the first extraction.
+pub const INITIAL_MESH_VERTICES: u64 = 524288u64
+/// Initial GPU mesh triangle capacity allocated before the first extraction.
+pub const INITIAL_MESH_TRIANGLES: u64 = 1048576u64
+
 /// Sentinel max_vram_bytes value requesting automatic sizing from the GPU
 /// adapter's actual device-local VRAM (no arbitrary cap). 0 is also auto.
 pub const AUTO_VRAM_BYTES: u64 = std.u64.MAX
@@ -1277,10 +1282,14 @@ pub struct MeshingConfig {
     /// Optional error-bounded QEM mesh simplification threshold in surface
     /// voxels (0.0 disables simplification).
     pub simplify_error_voxels: f32 = 0.0f32
-    /// Maximum output vertices allocated on GPU.
-    pub max_vertices: u32 = 3000000u32
-    /// Maximum output triangles allocated on GPU.
-    pub max_triangles: u32 = 6000000u32
+    /// Output vertex budget allocated on GPU. 0 = unbounded: buffers auto-grow
+    /// dynamically to fit the extracted surface, bounded only by real GPU
+    /// buffer/binding limits, u32 shader word indexing, and optional
+    /// memory_budget; > 0 = explicit caller-configured budget.
+    pub max_vertices: u32 = 0u32
+    /// Output triangle budget allocated on GPU. 0 = unbounded (same rules as
+    /// max_vertices); > 0 = explicit caller-configured budget.
+    pub max_triangles: u32 = 0u32
     /// Compute smooth vertex normals from SDF gradient.
     pub smooth_normals: bool = true
 }
@@ -1303,8 +1312,8 @@ pub fn MeshingConfig.default() -> MeshingConfig {
         fragment_cv_tol: 0.05f32,
         taubin_iters: 2u32,
         simplify_error_voxels: 0.0f32,
-        max_vertices: 3000000u32,
-        max_triangles: 6000000u32,
+        max_vertices: 0u32,
+        max_triangles: 0u32,
         smooth_normals: true,
     }
 }
@@ -1313,6 +1322,48 @@ pub fn MeshingConfig.default() -> MeshingConfig {
 /// smoothing and matching erode passes after). Explicit opt-in only.
 pub fn MeshingConfig.effective_closing_iters(m: MeshingConfig) -> u32 {
     m.closing_iters
+}
+
+/// Upfront allocation size in vertices: unbounded (0) starts at
+/// INITIAL_MESH_VERTICES; explicit budgets clamp the start to that size.
+pub fn MeshingConfig.initial_vertices(m: MeshingConfig) -> u64 {
+    if m.max_vertices == 0u32 {
+        INITIAL_MESH_VERTICES
+    } else {
+        ba_fluid_gpu.min_u64(m.max_vertices.to_u64(), INITIAL_MESH_VERTICES)
+    }
+}
+
+/// Upfront allocation size in triangles: unbounded (0) starts at
+/// INITIAL_MESH_TRIANGLES; explicit budgets clamp the start to that size.
+pub fn MeshingConfig.initial_triangles(m: MeshingConfig) -> u64 {
+    if m.max_triangles == 0u32 {
+        INITIAL_MESH_TRIANGLES
+    } else {
+        ba_fluid_gpu.min_u64(m.max_triangles.to_u64(), INITIAL_MESH_TRIANGLES)
+    }
+}
+
+/// Planned vertex capacity for VRAM estimates and upfront limit checks:
+/// unbounded (0) plans for INITIAL_MESH_VERTICES; explicit budgets use their
+/// configured cap.
+pub fn MeshingConfig.planned_vertices(m: MeshingConfig) -> u64 {
+    if m.max_vertices == 0u32 {
+        INITIAL_MESH_VERTICES
+    } else {
+        m.max_vertices.to_u64()
+    }
+}
+
+/// Planned triangle capacity for VRAM estimates and upfront limit checks:
+/// unbounded (0) plans for INITIAL_MESH_TRIANGLES; explicit budgets use their
+/// configured cap.
+pub fn MeshingConfig.planned_triangles(m: MeshingConfig) -> u64 {
+    if m.max_triangles == 0u32 {
+        INITIAL_MESH_TRIANGLES
+    } else {
+        m.max_triangles.to_u64()
+    }
 }
 
 pub fn MeshingConfig.validate(m: MeshingConfig) fails { ba_fluid_gpu.FluidError } {
@@ -1324,12 +1375,6 @@ pub fn MeshingConfig.validate(m: MeshingConfig) fails { ba_fluid_gpu.FluidError 
     check_finite_range("meshing.iso_level", m.iso_level, 0.01f32, 10.0f32)?
     if !std.f32.is_finite(m.simplify_error_voxels) || m.simplify_error_voxels < 0.0f32 {
         fail ba_fluid_gpu.err_config("meshing.simplify_error_voxels must be finite and >= 0.0")
-    }
-    if m.max_vertices == 0u32 {
-        fail ba_fluid_gpu.err_config("meshing.max_vertices must be >= 1")
-    }
-    if m.max_triangles == 0u32 {
-        fail ba_fluid_gpu.err_config("meshing.max_triangles must be >= 1")
     }
     if !std.f32.is_finite(m.fragment_shape_n) || m.fragment_shape_n <= 0.0f32 {
         fail ba_fluid_gpu.err_config("meshing.fragment_shape_n must be finite and > 0.0")
@@ -1869,8 +1914,8 @@ priv fn v6_surface_fixed_bytes(d: DomainConfig) -> u64 {
         + 2u64 * V6_GPU_SURFACE_PARAMS_BYTES
         + V6_SUMMARY_BYTES
         + 2u64 * (
-            ba_fluid_gpu.max_u64(d.meshing.max_vertices.to_u64(), V6_DROP_WINDOW) * V6_VERTEX_STRIDE
-                + d.meshing.max_triangles.to_u64() * 3u64 * V6_INDEX_STRIDE
+            ba_fluid_gpu.max_u64(d.meshing.planned_vertices(), V6_DROP_WINDOW).saturating_mul(V6_VERTEX_STRIDE)
+                .saturating_add(d.meshing.planned_triangles().saturating_mul(3u64).saturating_mul(V6_INDEX_STRIDE))
         )
     common.saturating_add(v6_virtual_pages(d).saturating_add(1u64).saturating_mul(4u64))
 }
@@ -1970,8 +2015,8 @@ pub fn DomainConfig.bytes_at(d: DomainConfig, scale: u32) -> u64 {
         return other.saturating_add(d.v6_surface_bytes(other))
     }
     let mesh_bytes = if d.meshing.enabled && mode_is_liquid_or_coupled(d.mode) {
-        let v = d.meshing.max_vertices.to_u64().saturating_mul(32u64)
-        let t = d.meshing.max_triangles.to_u64().saturating_mul(12u64)
+        let v = d.meshing.planned_vertices().saturating_mul(32u64)
+        let t = d.meshing.planned_triangles().saturating_mul(12u64)
         let samples = if scale == 2u32 {
             d.surface_pages().saturating_add(1u64).saturating_mul(512u64)
         } else {

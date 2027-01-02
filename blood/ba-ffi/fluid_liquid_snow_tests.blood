@@ -3116,3 +3116,829 @@ test "sim persist engine persist for save relocates records and clears" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// liquid V2 options, analytic colliders and live domain builder
+// ---------------------------------------------------------------------------
+
+priv fn fluid_liquid_snow_tests_v2_invalid(o: BaLiquidOptionsV2) -> bool {
+    try {
+        o.validate()?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+}
+
+priv fn fluid_liquid_snow_tests_run_scene_liquid_ex(
+    scene: u64,
+    domain: u64,
+    look: u64,
+    emitters: u64,
+    obstacles: u64,
+    obstacle_count: u64,
+    options: u64,
+) -> LiquidSource needs { FfiOs, std.Unsafe, std.sys.Env } fails { FfiError } {
+    let preset = fluid_liquid_snow_tests_alloc_cstr("water")
+    defer FfiOs.free(preset)
+    impl_ba_scene_liquid_ex(scene, preset, BA_NATIVE_OPTICS, domain, look, emitters, 1u64, obstacles, obstacle_count, options, 0u64, 0u64, 0u64, 0u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let src = st.liquids[st.liquids.len() - 1u64].clone()
+    scene_put(s_idx, s_bid, move st)
+    move src
+}
+
+priv fn fluid_liquid_snow_tests_liquid_ex_invalid(
+    scene: u64,
+    domain: u64,
+    look: u64,
+    emitters: u64,
+    options: u64,
+) -> bool needs { FfiOs, std.Unsafe, std.sys.Env } {
+    try {
+        let _ = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, options)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+}
+
+priv fn fluid_liquid_snow_tests_liquid_obs_invalid(
+    scene: u64,
+    preset: u64,
+    domain: u64,
+    look: u64,
+    emitters: u64,
+    obstacles: u64,
+) -> bool needs { FfiOs, std.Unsafe, std.sys.Env } {
+    try {
+        impl_ba_scene_liquid(scene, preset, BA_NATIVE_OPTICS, domain, look, emitters, 1u64, obstacles, 1u64)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+}
+
+test "liquid BaLiquidOptionsV2 layout standard and validation" {
+    assert std.mem.size_of<BaLiquidOptionsV2>() == 224u64
+    assert std.mem.align_of<BaLiquidOptionsV2>() == 4u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("base") == 0u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("flags_v2") == 92u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("gravity") == 96u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("flip_ratio") == 108u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_flags") == 128u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_max_vertices") == 164u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("mesh_max_triangles") == 168u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_enabled") == 172u64
+    assert std.mem.offset_of<BaLiquidOptionsV2>("foam_bubble_radius_mm") == 220u64
+
+    let v = BaLiquidOptionsV2.standard()
+    assert v.base.abi_size == 224u32 && v.base.version == 2u32
+    assert v.flags_v2 == 0u32
+    assert v.gravity[0u64] == 0.0f32 && v.gravity[1u64] == 0.0f32 && v.gravity[2u64] == -9.81f32
+    assert v.flip_ratio == 0.0f32
+    assert v.pressure_iters == 24u32 && v.max_substeps == 32u32
+    assert v.narrow_band == 0u32 && v.preroll == 0u32
+    assert v.mesh_flags == 27u32
+    assert v.mesh_surface_scale == 2u32 && v.mesh_anisotropic_kr == 3.0f32
+    assert v.mesh_particle_radius_voxels == 1.65f32 && v.mesh_iso_level == 0.48f32
+    assert v.mesh_sdf_smoothing_iters == 3u32 && v.mesh_closing_iters == 0u32 && v.mesh_taubin_iters == 2u32
+    assert v.mesh_simplify_error_voxels == 0.0f32
+    assert v.mesh_max_vertices == 0u32 && v.mesh_max_triangles == 0u32
+    assert v.foam_enabled == 1u32
+    assert v.foam_tint[0u64] == 0.93f32 && v.foam_tint[1u64] == 0.96f32 && v.foam_tint[2u64] == 0.98f32
+    assert v.foam_trapped_air_rate == 18.0f32 && v.foam_nucleation_rate == 0.0f32
+    assert v.foam_crest_threshold == 0.3f32 && v.foam_edge_affinity == 1.5f32
+    assert v.foam_edge_shear_threshold == 0.4f32 && v.foam_vorticity_threshold == 30.0f32
+    assert v.foam_clumping == 0.55f32 && v.foam_dissolve_rate_s == 0.8f32 && v.foam_bubble_radius_mm == 0.6f32
+    v.validate()?
+
+    let bad_size = BaLiquidOptionsV2.standard()
+    bad_size.base.abi_size = 92u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_size)
+    let bad_ver = BaLiquidOptionsV2.standard()
+    bad_ver.base.version = 1u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_ver)
+    let bad_base_flags = BaLiquidOptionsV2.standard()
+    bad_base_flags.base.flags = 512u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_base_flags)
+    let bad_flags = BaLiquidOptionsV2.standard()
+    bad_flags.flags_v2 = 256u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_flags)
+
+    let bad_gravity = BaLiquidOptionsV2.standard()
+    bad_gravity.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY
+    bad_gravity.gravity[2u64] = std.f32.from_bits(0x7FC00000u32)
+    assert fluid_liquid_snow_tests_v2_invalid(bad_gravity)
+    let big_gravity = BaLiquidOptionsV2.standard()
+    big_gravity.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY
+    big_gravity.gravity[0u64] = 10001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(big_gravity)
+
+    let flip_lo = BaLiquidOptionsV2.standard()
+    flip_lo.flags_v2 = BA_LIQUID_V2_HAS_FLIP_RATIO
+    flip_lo.flip_ratio = -0.1f32
+    assert fluid_liquid_snow_tests_v2_invalid(flip_lo)
+    let flip_hi = BaLiquidOptionsV2.standard()
+    flip_hi.flags_v2 = BA_LIQUID_V2_HAS_FLIP_RATIO
+    flip_hi.flip_ratio = 1.1f32
+    assert fluid_liquid_snow_tests_v2_invalid(flip_hi)
+    let flip_nan = BaLiquidOptionsV2.standard()
+    flip_nan.flags_v2 = BA_LIQUID_V2_HAS_FLIP_RATIO
+    flip_nan.flip_ratio = std.f32.from_bits(0x7FC00000u32)
+    assert fluid_liquid_snow_tests_v2_invalid(flip_nan)
+
+    let zero_pi = BaLiquidOptionsV2.standard()
+    zero_pi.flags_v2 = BA_LIQUID_V2_HAS_PRESSURE_ITERS
+    zero_pi.pressure_iters = 0u32
+    assert fluid_liquid_snow_tests_v2_invalid(zero_pi)
+    let zero_sub = BaLiquidOptionsV2.standard()
+    zero_sub.flags_v2 = BA_LIQUID_V2_HAS_MAX_SUBSTEPS
+    zero_sub.max_substeps = 0u32
+    assert fluid_liquid_snow_tests_v2_invalid(zero_sub)
+    let bad_nb = BaLiquidOptionsV2.standard()
+    bad_nb.flags_v2 = BA_LIQUID_V2_HAS_NARROW_BAND
+    bad_nb.narrow_band = 2u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_nb)
+    let ok_preroll = BaLiquidOptionsV2.standard()
+    ok_preroll.flags_v2 = BA_LIQUID_V2_HAS_PREROLL
+    ok_preroll.preroll = std.u32.MAX
+    ok_preroll.validate()?
+
+    let bad_mesh_flags = BaLiquidOptionsV2.standard()
+    bad_mesh_flags.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_mesh_flags.mesh_flags = 32u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_mesh_flags)
+    let bad_scale = BaLiquidOptionsV2.standard()
+    bad_scale.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_scale.mesh_surface_scale = 3u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_scale)
+    let bad_kr = BaLiquidOptionsV2.standard()
+    bad_kr.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_kr.mesh_anisotropic_kr = 0.5f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_kr)
+    let bad_kr2 = BaLiquidOptionsV2.standard()
+    bad_kr2.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_kr2.mesh_anisotropic_kr = 17.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_kr2)
+    let bad_kr3 = BaLiquidOptionsV2.standard()
+    bad_kr3.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_kr3.mesh_anisotropic_kr = std.f32.from_bits(0x7FC00000u32)
+    assert fluid_liquid_snow_tests_v2_invalid(bad_kr3)
+    let bad_pr = BaLiquidOptionsV2.standard()
+    bad_pr.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_pr.mesh_particle_radius_voxels = 0.1f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_pr)
+    let bad_pr2 = BaLiquidOptionsV2.standard()
+    bad_pr2.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_pr2.mesh_particle_radius_voxels = 7.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_pr2)
+    let bad_iso = BaLiquidOptionsV2.standard()
+    bad_iso.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_iso.mesh_iso_level = 0.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_iso)
+    let bad_iso2 = BaLiquidOptionsV2.standard()
+    bad_iso2.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_iso2.mesh_iso_level = 11.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_iso2)
+    let bad_simp = BaLiquidOptionsV2.standard()
+    bad_simp.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_simp.mesh_simplify_error_voxels = -1.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_simp)
+    let bad_simp2 = BaLiquidOptionsV2.standard()
+    bad_simp2.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    bad_simp2.mesh_simplify_error_voxels = std.f32.from_bits(0x7FC00000u32)
+    assert fluid_liquid_snow_tests_v2_invalid(bad_simp2)
+    let ok_mesh_budget = BaLiquidOptionsV2.standard()
+    ok_mesh_budget.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    ok_mesh_budget.mesh_max_vertices = std.u32.MAX
+    ok_mesh_budget.mesh_max_triangles = std.u32.MAX
+    ok_mesh_budget.validate()?
+
+    let bad_fe = BaLiquidOptionsV2.standard()
+    bad_fe.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_fe.foam_enabled = 2u32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_fe)
+    let bad_tint = BaLiquidOptionsV2.standard()
+    bad_tint.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_tint.foam_tint[1u64] = 1.1f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_tint)
+    let bad_tint2 = BaLiquidOptionsV2.standard()
+    bad_tint2.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_tint2.foam_tint[0u64] = -0.1f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_tint2)
+    let bad_nuc = BaLiquidOptionsV2.standard()
+    bad_nuc.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_nuc.foam_nucleation_rate = 1001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_nuc)
+    let bad_trap = BaLiquidOptionsV2.standard()
+    bad_trap.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_trap.foam_trapped_air_rate = 10001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_trap)
+    let bad_crest = BaLiquidOptionsV2.standard()
+    bad_crest.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_crest.foam_crest_threshold = 101.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_crest)
+    let bad_ea = BaLiquidOptionsV2.standard()
+    bad_ea.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_ea.foam_edge_affinity = 1001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_ea)
+    let bad_es = BaLiquidOptionsV2.standard()
+    bad_es.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_es.foam_edge_shear_threshold = 10001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_es)
+    let bad_vort = BaLiquidOptionsV2.standard()
+    bad_vort.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_vort.foam_vorticity_threshold = 100001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_vort)
+    let bad_clump = BaLiquidOptionsV2.standard()
+    bad_clump.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_clump.foam_clumping = 1.1f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_clump)
+    let bad_diss = BaLiquidOptionsV2.standard()
+    bad_diss.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_diss.foam_dissolve_rate_s = 0.000001f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_diss)
+    let bad_diss2 = BaLiquidOptionsV2.standard()
+    bad_diss2.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_diss2.foam_dissolve_rate_s = 100001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_diss2)
+    let bad_bub = BaLiquidOptionsV2.standard()
+    bad_bub.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_bub.foam_bubble_radius_mm = 0.00001f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_bub)
+    let bad_bub2 = BaLiquidOptionsV2.standard()
+    bad_bub2.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+    bad_bub2.foam_bubble_radius_mm = 1001.0f32
+    assert fluid_liquid_snow_tests_v2_invalid(bad_bub2)
+
+    // Unset HAS_* fields are ignored by validation.
+    let unset = BaLiquidOptionsV2.standard()
+    unset.flags_v2 = 0u32
+    unset.gravity[0u64] = std.f32.from_bits(0x7FC00000u32)
+    unset.flip_ratio = std.f32.from_bits(0x7FC00000u32)
+    unset.pressure_iters = 0u32
+    unset.max_substeps = 0u32
+    unset.narrow_band = 2u32
+    unset.mesh_flags = 255u32
+    unset.mesh_surface_scale = 9u32
+    unset.mesh_anisotropic_kr = -5.0f32
+    unset.foam_enabled = 7u32
+    unset.foam_dissolve_rate_s = -1.0f32
+    unset.validate()?
+}
+
+test "liquid BaLiquidOptionsV2 dispatch validation and config hash" {
+    let env = std.sys.EnvMap.empty()
+    provide { std.Unsafe, FfiOs, std.sys.Env.Fixed(move env) } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let domain = FfiOs.alloc(140u64)
+        defer FfiOs.free(domain)
+        write_BaLiquidDomain(domain, fluid_liquid_snow_tests_liquid_domain())?
+        let look = FfiOs.alloc(76u64)
+        defer FfiOs.free(look)
+        write_BaLiquidLook(look, fluid_liquid_snow_tests_liquid_look())?
+        let emitters = FfiOs.alloc(88u64)
+        defer FfiOs.free(emitters)
+        write_BaEmitter(emitters, fluid_liquid_snow_tests_liquid_emitter())?
+        let opts = FfiOs.alloc(224u64)
+        defer FfiOs.free(opts)
+        let v1 = FfiOs.alloc(92u64)
+        defer FfiOs.free(v1)
+        let hdr = FfiOs.alloc(8u64)
+        defer FfiOs.free(hdr)
+
+        write_BaLiquidOptions(v1, BaLiquidOptions.standard())?
+        let src_v1 = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, v1)?
+        assert src_v1.options_v2 is .None
+
+        let std_v2 = BaLiquidOptionsV2.standard()
+        write_BaLiquidOptionsV2(opts, std_v2)?
+        let src_zero = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert src_zero.options_v2 is .Some(_)
+        assert bytes_eq(src_v1.config_hash, src_zero.config_hash)
+        let hbase = src_zero.config_hash
+
+        raw_write_u32(hdr, 92u32)
+        raw_write_u32(hdr + 4u64, 2u32)
+        assert fluid_liquid_snow_tests_liquid_ex_invalid(scene, domain, look, emitters, hdr)
+        raw_write_u32(hdr, 8u32)
+        raw_write_u32(hdr + 4u64, 1u32)
+        assert fluid_liquid_snow_tests_liquid_ex_invalid(scene, domain, look, emitters, hdr)
+        raw_write_u32(hdr, 224u32)
+        raw_write_u32(hdr + 4u64, 1u32)
+        assert fluid_liquid_snow_tests_liquid_ex_invalid(scene, domain, look, emitters, hdr)
+        raw_write_u32(hdr, 224u32)
+        raw_write_u32(hdr + 4u64, 3u32)
+        assert fluid_liquid_snow_tests_liquid_ex_invalid(scene, domain, look, emitters, hdr)
+
+        let hg = BaLiquidOptionsV2.standard()
+        hg.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY
+        hg.gravity = [0.0f32, 0.0f32, -1.5f32]
+        write_BaLiquidOptionsV2(opts, hg)?
+        let shg = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shg.config_hash)
+
+        let hf = BaLiquidOptionsV2.standard()
+        hf.flags_v2 = BA_LIQUID_V2_HAS_FLIP_RATIO
+        hf.flip_ratio = 0.5f32
+        write_BaLiquidOptionsV2(opts, hf)?
+        let shf = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shf.config_hash)
+        assert !bytes_eq(shg.config_hash, shf.config_hash)
+
+        let hp = BaLiquidOptionsV2.standard()
+        hp.flags_v2 = BA_LIQUID_V2_HAS_PRESSURE_ITERS
+        hp.pressure_iters = 12u32
+        write_BaLiquidOptionsV2(opts, hp)?
+        let shp = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shp.config_hash)
+
+        let hs = BaLiquidOptionsV2.standard()
+        hs.flags_v2 = BA_LIQUID_V2_HAS_MAX_SUBSTEPS
+        hs.max_substeps = 8u32
+        write_BaLiquidOptionsV2(opts, hs)?
+        let shs = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shs.config_hash)
+
+        let hnb = BaLiquidOptionsV2.standard()
+        hnb.flags_v2 = BA_LIQUID_V2_HAS_NARROW_BAND
+        hnb.narrow_band = 1u32
+        write_BaLiquidOptionsV2(opts, hnb)?
+        let shnb = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shnb.config_hash)
+
+        let hpre = BaLiquidOptionsV2.standard()
+        hpre.flags_v2 = BA_LIQUID_V2_HAS_PREROLL
+        hpre.preroll = 3u32
+        write_BaLiquidOptionsV2(opts, hpre)?
+        let shpre = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shpre.config_hash)
+
+        let hm = BaLiquidOptionsV2.standard()
+        hm.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+        hm.mesh_surface_scale = 1u32
+        write_BaLiquidOptionsV2(opts, hm)?
+        let shm = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shm.config_hash)
+
+        let hfo = BaLiquidOptionsV2.standard()
+        hfo.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+        hfo.foam_enabled = 0u32
+        write_BaLiquidOptionsV2(opts, hfo)?
+        let shfo = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert !bytes_eq(hbase, shfo.config_hash)
+        assert !bytes_eq(shm.config_hash, shfo.config_hash)
+
+        let tr = BaLiquidOptionsV2.standard()
+        tr.base.flags = BA_LIQUID_HAS_TRANSFORM
+        tr.base.origin = [0.5f32, 0.0f32, 0.0f32]
+        tr.base.rotation_xyzw = [0.0f32, 0.0f32, 0.6f32, 0.8f32]
+        tr.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY | BA_LIQUID_V2_HAS_FOAM
+        tr.gravity = [0.0f32, 0.0f32, -3.0f32]
+        tr.foam_enabled = 1u32
+        write_BaLiquidOptionsV2(opts, tr)?
+        let str = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert str.options.abi_size == 92u32 && str.options.version == 1u32
+        assert str.options.rotation_xyzw[2u64] == 0.6f32 && str.options.rotation_xyzw[3u64] == 0.8f32
+        assert str.has_foam == true
+        if str.options_v2 is .Some(vo) {
+            assert vo.base.abi_size == 224u32 && vo.base.version == 2u32
+            assert vo.base.rotation_xyzw[3u64] == 0.8f32
+            assert vo.gravity[2u64] == -3.0f32
+        } else {
+            assert false
+        }
+
+        let mf = BaLiquidOptionsV2.standard()
+        mf.flags_v2 = BA_LIQUID_V2_HAS_MESHING | BA_LIQUID_V2_HAS_FOAM
+        mf.mesh_flags = BA_LIQUID_MESH_ENABLED | BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES
+        mf.mesh_closing_iters = 4u32
+        mf.foam_enabled = 0u32
+        write_BaLiquidOptionsV2(opts, mf)?
+        let smf = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert smf.closing_iters is .Some(4u32)
+        assert smf.cull_interior_cavities
+        assert smf.has_foam == false
+
+        let mf2 = BaLiquidOptionsV2.standard()
+        mf2.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+        mf2.mesh_flags = BA_LIQUID_MESH_ENABLED
+        mf2.mesh_closing_iters = 9u32
+        mf2.base.flags = BA_LIQUID_HAS_CLOSING_ITERS | BA_LIQUID_CULL_INTERIOR_CAVITIES
+        mf2.base.reserved = 2u32
+        write_BaLiquidOptionsV2(opts, mf2)?
+        let smf2 = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert smf2.closing_iters is .Some(2u32)
+        assert smf2.cull_interior_cavities
+    }
+}
+
+test "liquid ls_build_liquid_domain applies v1 and v2 options" {
+    let base_src = fluid_liquid_snow_tests_base_liquid()
+    let (d0, pre0) = ls_build_liquid_domain(base_src)?
+    assert pre0 == 0u32
+    assert d0.liquid.v6 == true
+    assert d0.liquid.flip_ratio == 0.12f32
+    assert d0.meshing.max_vertices == 0u32 && d0.meshing.max_triangles == 0u32
+    let d0_ok = try {
+        d0.validate()?
+        true
+    } catch {
+        e => fail err_engine(e.message())
+    }
+    assert d0_ok
+
+    let src = fluid_liquid_snow_tests_base_liquid()
+    let o = BaLiquidOptions.standard()
+    o.flags = BA_LIQUID_HAS_TRANSFORM | BA_LIQUID_HAS_BOUNDARIES | BA_LIQUID_HAS_CLOSING_ITERS | BA_LIQUID_CULL_INTERIOR_CAVITIES
+    o.origin = [0.25f32, -1.0f32, 2.5f32]
+    o.rotation_xyzw = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    o.boundary_closed_mask = 1u32 | 8u32 | 16u32
+    o.reserved = 5u32
+    apply_liquid_options(o, mut src)?
+    let v2 = BaLiquidOptionsV2.standard()
+    v2.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY | BA_LIQUID_V2_HAS_FLIP_RATIO
+        | BA_LIQUID_V2_HAS_PRESSURE_ITERS | BA_LIQUID_V2_HAS_MAX_SUBSTEPS
+        | BA_LIQUID_V2_HAS_NARROW_BAND | BA_LIQUID_V2_HAS_PREROLL
+        | BA_LIQUID_V2_HAS_MESHING | BA_LIQUID_V2_HAS_FOAM
+    v2.gravity = [1.0f32, -2.0f32, -3.5f32]
+    v2.flip_ratio = 0.98f32
+    v2.pressure_iters = 31u32
+    v2.max_substeps = 12u32
+    v2.narrow_band = 1u32
+    v2.preroll = 9u32
+    v2.mesh_flags = BA_LIQUID_MESH_ENABLED | BA_LIQUID_MESH_SMOOTH_NORMALS | BA_LIQUID_MESH_FRAGMENT_DROPLETS
+    v2.mesh_surface_scale = 1u32
+    v2.mesh_anisotropic_kr = 4.5f32
+    v2.mesh_particle_radius_voxels = 1.2f32
+    v2.mesh_iso_level = 0.6f32
+    v2.mesh_sdf_smoothing_iters = 4u32
+    v2.mesh_closing_iters = 7u32
+    v2.mesh_taubin_iters = 3u32
+    v2.mesh_simplify_error_voxels = 0.125f32
+    v2.mesh_max_vertices = 10000000u32
+    v2.mesh_max_triangles = 20000000u32
+    v2.foam_enabled = 1u32
+    v2.foam_tint = [0.1f32, 0.2f32, 0.3f32]
+    v2.foam_trapped_air_rate = 5.0f32
+    v2.foam_nucleation_rate = 7.0f32
+    v2.foam_crest_threshold = 0.4f32
+    v2.foam_edge_affinity = 2.0f32
+    v2.foam_edge_shear_threshold = 0.5f32
+    v2.foam_vorticity_threshold = 33.0f32
+    v2.foam_clumping = 0.7f32
+    v2.foam_dissolve_rate_s = 1.1f32
+    v2.foam_bubble_radius_mm = 0.9f32
+    v2.validate()?
+    src.options_v2 = Option<BaLiquidOptionsV2>.Some(v2)
+    let (d, pre) = ls_build_liquid_domain(src)?
+    assert pre == 9u32
+    assert d.gravity[0u64] == 1.0f32 && d.gravity[1u64] == -2.0f32 && d.gravity[2u64] == -3.5f32
+    assert d.liquid.flip_ratio == 0.98f32
+    assert d.liquid.pressure_iters == 31u32
+    assert d.max_substeps == 12u32
+    assert d.liquid.narrow_band is .Some(true)
+    assert d.transform.origin[0u64] == 0.25f32 && d.transform.origin[1u64] == -1.0f32 && d.transform.origin[2u64] == 2.5f32
+    assert d.transform.rotation[3u64] == 1.0f32
+    assert d.boundaries.x_min_closed == true
+    assert d.boundaries.x_max_closed == false
+    assert d.boundaries.y_max_closed == true
+    assert d.boundaries.y_min_closed == false
+    assert d.boundaries.z_min_closed == true
+    assert d.boundaries.z_max_closed == false
+    assert d.meshing.enabled == true
+    assert d.meshing.anisotropic == false
+    assert d.meshing.smooth_normals == true
+    assert d.meshing.fragment_droplets == true
+    assert d.meshing.cull_interior_cavities == true
+    assert d.meshing.surface_scale == 1u32
+    assert d.meshing.anisotropic_kr == 4.5f32
+    assert d.meshing.particle_radius_voxels == 1.2f32
+    assert d.meshing.iso_level == 0.6f32
+    assert d.meshing.sdf_smoothing_iters == 4u32
+    assert d.meshing.closing_iters == 5u32
+    assert d.meshing.taubin_iters == 3u32
+    assert d.meshing.simplify_error_voxels == 0.125f32
+    assert d.meshing.max_vertices == 10000000u32
+    assert d.meshing.max_triangles == 20000000u32
+    assert d.liquid.foam.enabled == true
+    assert d.liquid.foam.tint[0u64] == 0.1f32 && d.liquid.foam.tint[1u64] == 0.2f32 && d.liquid.foam.tint[2u64] == 0.3f32
+    assert d.liquid.foam.trapped_air_rate == 5.0f32
+    assert d.liquid.foam.nucleation_rate == 7.0f32
+    assert d.liquid.foam.crest_threshold == 0.4f32
+    assert d.liquid.foam.edge_affinity == 2.0f32
+    assert d.liquid.foam.edge_shear_threshold == 0.5f32
+    assert d.liquid.foam.vorticity_threshold == 33.0f32
+    assert d.liquid.foam.clumping == 0.7f32
+    assert d.liquid.foam.dissolve_rate_s == 1.1f32
+    assert d.liquid.foam.bubble_radius_mm == 0.9f32
+    let d_ok = try {
+        d.validate()?
+        true
+    } catch {
+        e => fail err_engine(e.message())
+    }
+    assert d_ok
+
+    let src_false = fluid_liquid_snow_tests_base_liquid()
+    let v2_false = BaLiquidOptionsV2.standard()
+    v2_false.flags_v2 = BA_LIQUID_V2_HAS_NARROW_BAND
+    v2_false.narrow_band = 0u32
+    src_false.options_v2 = Option<BaLiquidOptionsV2>.Some(v2_false)
+    let (d_false, pre_false) = ls_build_liquid_domain(src_false)?
+    assert pre_false == 0u32
+    assert d_false.liquid.narrow_band is .Some(false)
+
+    let src_v1 = fluid_liquid_snow_tests_base_liquid()
+    let o3 = BaLiquidOptions.standard()
+    o3.flags = BA_LIQUID_SPARSE_ENABLED | BA_LIQUID_SPARSE_HOST_PAGING | BA_LIQUID_WINDOW_ENABLED | BA_LIQUID_WINDOW_OUTFLOW_ONLY | BA_LIQUID_NESTED_ENABLED
+    o3.sparse_ghost_bricks = 2u32
+    o3.sparse_sleep_frames = 3u32
+    o3.sparse_sleep_speed = 0.05f32
+    o3.window_anchor_offset = [0.1f32, 0.2f32, 0.3f32]
+    o3.window_sponge_cells = 0u32
+    o3.window_sponge_strength = 0.0f32
+    o3.nested_band_cells = 0u32
+    o3.nested_relax_rate = 0.0f32
+    o3.nested_ppc = 0u32
+    apply_liquid_options(o3, mut src_v1)?
+    let keys = Vec.with_capacity<BaWindowKey>(2u64)
+    keys.push(BaWindowKey { frame: 0i32, center: [0.0f32, 0.0f32, 0.0f32] })
+    keys.push(BaWindowKey { frame: 10i32, center: [1.0f32, 0.0f32, 0.0f32] })
+    let spec = LiquidSpec {
+        domain: Option<BaLiquidDomain>.None,
+        jet: Option<BaJet>.None,
+        rain: Option<BaRain>.None,
+        weather: Option<BaWeather>.None,
+        look: Option<BaLiquidLook>.None,
+        emitters: Vec.new<BaEmitter>(),
+        obstacles: Vec.new<BaObstacle>(),
+        window_keys: keys,
+        nested_parent_dir: Option<str>.Some("parent"),
+        nested_export_dir: Option<str>.None,
+        coupling: Option<BaSnowLiquidCoupling>.None,
+    }
+    src_v1.spec = Option<LiquidSpec>.Some(spec)
+    let (d3, pre3) = ls_build_liquid_domain(src_v1)?
+    assert pre3 == 0u32
+    assert d3.liquid.sparse.enabled == true
+    assert d3.liquid.sparse.ghost_bricks == 2u32
+    assert d3.liquid.sparse.sleep_frames == 3u32
+    assert d3.liquid.sparse.sleep_speed_mps == 0.05f32
+    assert d3.liquid.sparse.host_paging == true
+    assert d3.window.enabled == true
+    assert d3.window.anchor_offset[2u64] == 0.3f32
+    assert d3.window.sponge_cells == 4u32
+    assert d3.window.sponge_strength == 0.35f32
+    assert d3.window.outflow_only == true
+    assert d3.window.keyframes.len() == 2u64
+    assert d3.window.keyframes[1u64].frame == 10i32
+    assert d3.window.keyframes[1u64].center[0u64] == 1.0f32
+    assert d3.nested.enabled == true
+    assert d3.nested.band_cells == 4u32
+    assert d3.nested.relax_rate == 0.65f32
+    assert d3.nested.particles_per_cell == 8u32
+    assert d3.nested.parent_dir is .Some(_)
+    assert d3.nested.export_dir is .None
+}
+
+test "liquid ls_build_liquid_collider sphere capsule and obstacle validation" {
+    let ob = BaObstacle {
+        scene: 0u64,
+        id: 0u32,
+        sticky: BA_OBSTACLE_SPHERE | BA_OBSTACLE_STICKY,
+        center: [1.0f32, 2.0f32, 3.0f32],
+        half_extents: [0.5f32, 0.0f32, 0.0f32],
+        adhesion: 0.7f32,
+        friction: 0.3f32,
+    }
+    let sphere_col = ls_build_liquid_collider(4u64, ob)?
+    assert sphere_col.id == "Collider.4"
+    let sph_ok = match sphere_col.shape {
+        .Sphere { center, radius } => center[0u64] == 1.0f32 && center[1u64] == 2.0f32 && center[2u64] == 3.0f32 && radius == 0.5f32,
+        _ => false,
+    }
+    assert sph_ok
+    assert sphere_col.sticky == true
+    if sphere_col.adhesion_override is .Some(ad) {
+        assert ad == 0.7f32
+    } else {
+        assert false
+    }
+    if sphere_col.friction_override is .Some(fr) {
+        assert fr == 0.3f32
+    } else {
+        assert false
+    }
+    let sph_shape_ok = try {
+        sphere_col.shape.validate()?
+        true
+    } catch {
+        e => fail err_engine(e.message())
+    }
+    assert sph_shape_ok
+
+    let cap_ob = BaObstacle {
+        scene: 0u64,
+        id: std.f32.to_bits(0.25f32),
+        sticky: BA_OBSTACLE_CAPSULE,
+        center: [0.0f32, 0.0f32, 0.5f32],
+        half_extents: [1.0f32, 0.5f32, 0.5f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let cap_col = ls_build_liquid_collider(0u64, cap_ob)?
+    let cap_ok = match cap_col.shape {
+        .Capsule { a, b, radius } => a[0u64] == 0.0f32 && a[2u64] == 0.5f32 && b[0u64] == 1.0f32 && b[1u64] == 0.5f32 && b[2u64] == 0.5f32 && radius == 0.25f32,
+        _ => false,
+    }
+    assert cap_ok
+    assert cap_col.sticky == false
+    assert cap_col.adhesion_override is .None
+    assert cap_col.friction_override is .None
+    let cap_shape_ok = try {
+        cap_col.shape.validate()?
+        true
+    } catch {
+        e => fail err_engine(e.message())
+    }
+    assert cap_shape_ok
+
+    let box_ob = BaObstacle {
+        scene: 0u64,
+        id: 0u32,
+        sticky: BA_OBSTACLE_STATIC | BA_OBSTACLE_STICKY,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [1.0f32, 2.0f32, 0.5f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let box_col = ls_build_liquid_collider(2u64, box_ob)?
+    let box_ok = match box_col.shape {
+        .Box { center, half_extents } => center[0u64] == 0.0f32 && half_extents[1u64] == 2.0f32,
+        _ => false,
+    }
+    assert box_ok
+    let deform_ob = BaObstacle {
+        scene: 0u64,
+        id: 0u32,
+        sticky: BA_OBSTACLE_DEFORMING_MESH,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [1.0f32, 1.0f32, 1.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let deform_rejected = try {
+        let _ = ls_build_liquid_collider(0u64, deform_ob)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert deform_rejected
+
+    let env = std.sys.EnvMap.empty()
+    provide { std.Unsafe, FfiOs, std.sys.Env.Fixed(move env) } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let domain = FfiOs.alloc(140u64)
+        defer FfiOs.free(domain)
+        write_BaLiquidDomain(domain, fluid_liquid_snow_tests_liquid_domain())?
+        let look = FfiOs.alloc(76u64)
+        defer FfiOs.free(look)
+        write_BaLiquidLook(look, fluid_liquid_snow_tests_liquid_look())?
+        let emitters = FfiOs.alloc(88u64)
+        defer FfiOs.free(emitters)
+        write_BaEmitter(emitters, fluid_liquid_snow_tests_liquid_emitter())?
+        let obs = FfiOs.alloc(48u64)
+        defer FfiOs.free(obs)
+        let opts_v1 = FfiOs.alloc(92u64)
+        defer FfiOs.free(opts_v1)
+        write_BaLiquidOptions(opts_v1, BaLiquidOptions.standard())?
+        let opts_v2 = FfiOs.alloc(224u64)
+        defer FfiOs.free(opts_v2)
+        write_BaLiquidOptionsV2(opts_v2, BaLiquidOptionsV2.standard())?
+        let preset = fluid_liquid_snow_tests_alloc_cstr("water")
+        defer FfiOs.free(preset)
+
+        let sphere_ob = BaObstacle {
+            scene: 0u64,
+            id: 0u32,
+            sticky: BA_OBSTACLE_SPHERE | BA_OBSTACLE_STICKY,
+            center: [0.2f32, 0.3f32, 0.4f32],
+            half_extents: [0.15f32, 0.0f32, 0.0f32],
+            adhesion: 2.0f32,
+            friction: 0.25f32,
+        }
+        write_BaObstacle(obs, sphere_ob)?
+        impl_ba_scene_liquid(scene, preset, BA_NATIVE_OPTICS, domain, look, emitters, 1u64, obs, 1u64)?
+        let _ = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, obs, 1u64, opts_v1)?
+        let _ = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, obs, 1u64, opts_v2)?
+
+        let cap_ob = BaObstacle {
+            scene: 0u64,
+            id: std.f32.to_bits(0.2f32),
+            sticky: BA_OBSTACLE_CAPSULE,
+            center: [0.0f32, 0.0f32, 0.5f32],
+            half_extents: [0.2f32, 0.2f32, 0.5f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        }
+        write_BaObstacle(obs, cap_ob)?
+        impl_ba_scene_liquid(scene, preset, BA_NATIVE_OPTICS, domain, look, emitters, 1u64, obs, 1u64)?
+        let cap_src1 = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, obs, 1u64, opts_v1)?
+        let cap_ob2 = BaObstacle {
+            scene: 0u64,
+            id: std.f32.to_bits(0.5f32),
+            sticky: BA_OBSTACLE_CAPSULE,
+            center: [0.0f32, 0.0f32, 0.5f32],
+            half_extents: [0.2f32, 0.2f32, 0.5f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        }
+        write_BaObstacle(obs, cap_ob2)?
+        let cap_src2 = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, obs, 1u64, opts_v1)?
+        assert !bytes_eq(cap_src1.config_hash, cap_src2.config_hash)
+        let cap_ob3 = BaObstacle {
+            scene: 0u64,
+            id: std.f32.to_bits(0.2f32),
+            sticky: BA_OBSTACLE_CAPSULE,
+            center: [0.0f32, 0.0f32, 0.5f32],
+            half_extents: [0.4f32, 0.2f32, 0.5f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        }
+        write_BaObstacle(obs, cap_ob3)?
+        let cap_src3 = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, obs, 1u64, opts_v1)?
+        assert !bytes_eq(cap_src1.config_hash, cap_src3.config_hash)
+
+        let bad_scene = BaObstacle {
+            scene: scene,
+            id: 0u32,
+            sticky: BA_OBSTACLE_SPHERE,
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.2f32, 0.0f32, 0.0f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        }
+        write_BaObstacle(obs, bad_scene)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+
+        let bad_r = BaObstacle {
+            scene: 0u64,
+            id: 0u32,
+            sticky: BA_OBSTACLE_SPHERE,
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.0f32, 0.0f32, 0.0f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        }
+        write_BaObstacle(obs, bad_r)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+
+        let bad_r_nan = bad_r
+        bad_r_nan.half_extents = [std.f32.from_bits(0x7FC00000u32), 0.0f32, 0.0f32]
+        write_BaObstacle(obs, bad_r_nan)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+
+        let bad_r_inf = bad_r
+        bad_r_inf.half_extents = [std.f32.from_bits(0x7F800000u32), 0.0f32, 0.0f32]
+        write_BaObstacle(obs, bad_r_inf)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+
+        let bad_center = bad_r
+        bad_center.half_extents = [0.2f32, 0.0f32, 0.0f32]
+        bad_center.center = [std.f32.from_bits(0x7FC00000u32), 0.0f32, 0.0f32]
+        write_BaObstacle(obs, bad_center)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+
+        let bad_cap_r = BaObstacle {
+            scene: 0u64,
+            id: 0u32,
+            sticky: BA_OBSTACLE_CAPSULE,
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.2f32, 0.2f32, 0.5f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        }
+        write_BaObstacle(obs, bad_cap_r)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+        let bad_cap_nan = bad_cap_r
+        bad_cap_nan.id = 0x7FC00000u32
+        write_BaObstacle(obs, bad_cap_nan)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+        let bad_cap_b = BaObstacle {
+            scene: 0u64,
+            id: std.f32.to_bits(0.2f32),
+            sticky: BA_OBSTACLE_CAPSULE,
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.2f32, std.f32.from_bits(0x7FC00000u32), 0.5f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        }
+        write_BaObstacle(obs, bad_cap_b)?
+        assert fluid_liquid_snow_tests_liquid_obs_invalid(scene, preset, domain, look, emitters, obs)
+    }
+}
+

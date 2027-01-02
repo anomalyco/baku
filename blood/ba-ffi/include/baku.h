@@ -286,12 +286,19 @@ enum {
   BA_OBSTACLE_KIND_MASK = 0xff << 8,
   BA_OBSTACLE_STATIC = 0,
   BA_OBSTACLE_DEFORMING_MESH = 1 << 8,
-  BA_OBSTACLE_ACTOR = 2 << 8
+  BA_OBSTACLE_ACTOR = 2 << 8,
+  /* BA_OBSTACLE_SPHERE: scene = 0, id = 0, center = center[3],
+   * half_extents = { radius, 0, 0 }. */
+  BA_OBSTACLE_SPHERE = 3 << 8,
+  /* BA_OBSTACLE_CAPSULE: scene = 0, center = a[3], half_extents = b[3],
+   * id = IEEE-754 binary32 bits of radius, e.g.
+   * memcpy(&ob.id, &radius, sizeof(radius)); */
+  BA_OBSTACLE_CAPSULE = 4 << 8
 };
 typedef struct {
   BaScene scene;
   uint32_t id, sticky; /* bit 0: sticky; bits 8..15: BA_OBSTACLE_* kind */
-  float center[3], half_extents[3];
+  float center[3], half_extents[3]; /* sphere: center + radius in [0]; capsule: a + b */
   float adhesion, friction; /* negative inherits domain default */
 } BaObstacle;
 /* Emitter kinds: 0=Jet, 1=Box, 2=Sphere, 3=Cylinder, 4=MeshVolume, 5=MeshSurface, 6=CrownRing, 7=WallSplat. */
@@ -1203,6 +1210,65 @@ typedef struct {
   uint32_t nested_ppc;
   uint32_t reserved; /* closing_iters when BA_LIQUID_HAS_CLOSING_ITERS is set, else 0 */
 } BaLiquidOptions;
+
+/* Version-2 extended liquid options (224 bytes, align 4, zero implicit padding).
+ * Pass &opts.base to ba_scene_liquid_ex: base.abi_size must be 224 and
+ * base.version must be 2. Only fields whose BA_LIQUID_V2_HAS_* bit is set in
+ * flags_v2 are validated and applied; unset fields preserve solver/preset
+ * defaults. ba_scene_liquid_ex also accepts v1 BaLiquidOptions (92 bytes,
+ * version 1) unchanged. */
+#define BA_LIQUID_OPTIONS_V2_SIZE 224u
+#define BA_LIQUID_V2_HAS_GRAVITY (1u << 0)
+#define BA_LIQUID_V2_HAS_FLIP_RATIO (1u << 1)
+#define BA_LIQUID_V2_HAS_PRESSURE_ITERS (1u << 2)
+#define BA_LIQUID_V2_HAS_MAX_SUBSTEPS (1u << 3)
+#define BA_LIQUID_V2_HAS_NARROW_BAND (1u << 4)
+#define BA_LIQUID_V2_HAS_PREROLL (1u << 5)
+#define BA_LIQUID_V2_HAS_MESHING (1u << 6)
+#define BA_LIQUID_V2_HAS_FOAM (1u << 7)
+#define BA_LIQUID_V2_KNOWN_FLAGS 255u
+#define BA_LIQUID_MESH_ENABLED (1u << 0)
+#define BA_LIQUID_MESH_ANISOTROPIC (1u << 1)
+#define BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES (1u << 2)
+#define BA_LIQUID_MESH_SMOOTH_NORMALS (1u << 3)
+#define BA_LIQUID_MESH_FRAGMENT_DROPLETS (1u << 4)
+#define BA_LIQUID_MESH_KNOWN_FLAGS 31u
+
+typedef struct {
+  BaLiquidOptions base; /* abi_size = 224, version = 2; base first at offset 0 */
+  uint32_t flags_v2;    /* BA_LIQUID_V2_HAS_* mask */
+  float gravity[3];     /* default { 0, 0, -9.81 } */
+  float flip_ratio;     /* [0, 1]; applied only when BA_LIQUID_V2_HAS_FLIP_RATIO is set */
+  uint32_t pressure_iters;
+  uint32_t max_substeps;
+  uint32_t narrow_band; /* 0 or 1 */
+  uint32_t preroll;     /* frames pre-stepped before frame 0 */
+  uint32_t mesh_flags;  /* BA_LIQUID_MESH_* mask */
+  uint32_t mesh_surface_scale; /* 1 or 2 */
+  float mesh_anisotropic_kr;
+  float mesh_particle_radius_voxels;
+  float mesh_iso_level;
+  uint32_t mesh_sdf_smoothing_iters;
+  uint32_t mesh_closing_iters;
+  uint32_t mesh_taubin_iters;
+  float mesh_simplify_error_voxels;
+  uint32_t mesh_max_vertices;  /* 0 = unbounded */
+  uint32_t mesh_max_triangles; /* 0 = unbounded */
+  uint32_t foam_enabled;       /* 0 or 1 */
+  float foam_tint[3];
+  float foam_trapped_air_rate;
+  float foam_nucleation_rate;
+  float foam_crest_threshold;
+  float foam_edge_affinity;
+  float foam_edge_shear_threshold;
+  float foam_vorticity_threshold;
+  float foam_clumping;
+  float foam_dissolve_rate_s;
+  float foam_bubble_radius_mm;
+  /* Bubble buoyancy/rise velocity is physically derived by the whitewater
+   * solver from gravity, rest_density, viscosity and bubble_radius_mm
+   * (Archimedes + Stokes/inertial drag); there is no separate buoyancy field. */
+} BaLiquidOptionsV2;
 
 /* Bake a map for target_id using Cycles, optionally from source_ids in selected-to-active mode.
  * opts_json is a UTF-8 JSON object (nullable or empty for defaults); it selects pass type,

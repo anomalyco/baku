@@ -3268,6 +3268,77 @@ priv fn gp_run_review_regressions() needs { graphics.gpu.Gpu, std.sys.Stdio } {
     }
 }
 
+priv fn gp_run_unbounded_mesher_growth() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let particles = gp_make_fib_particles(200u64, [0.5f32, 0.5f32, 0.5f32], 0.24f32, 1.0f32 / 16.0f32)
+        let open_cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [16u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: gp_water_cfg(512u32),
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                anisotropic: false,
+                sdf_smoothing_iters: 1u32,
+                taubin_iters: 1u32,
+                fragment_droplets: false,
+                max_vertices: 0u32,
+                max_triangles: 0u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let tiny_cfg = open_cfg.clone()
+        tiny_cfg.meshing.max_vertices = 32u32
+        tiny_cfg.meshing.max_triangles = 64u32
+        let mesher = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, open_cfg)?
+        assert mesher.config.meshing.max_vertices == 0u32
+        assert mesher.config.meshing.max_triangles == 0u32
+        let ref_mesh = mesher.extract_from_particles(mut ctx, particles.view_of())?
+        assert !ref_mesh.is_empty()
+        assert !ref_mesh.vertex_overflow && !ref_mesh.triangle_overflow
+        assert gp_mesh_finite(ref_mesh)
+        let ref_v = ref_mesh.vertex_count()
+        let ref_t = ref_mesh.triangle_count()
+        assert ref_v > 32u64 && ref_t > 64u64
+
+        mesher.max_vertices = 32u64
+        mesher.max_triangles = 64u64
+        let grown_mesh = mesher.extract_from_particles(mut ctx, particles.view_of())?
+        assert mesher.max_vertices >= ref_v
+        assert mesher.max_triangles >= ref_t
+        assert !grown_mesh.vertex_overflow && !grown_mesh.triangle_overflow
+        assert grown_mesh.vertex_count() == ref_v
+        assert grown_mesh.triangle_count() == ref_t
+        assert gp_mesh_finite(grown_mesh)
+        assert mesher.reserved_bytes() >= mesher.vram_bytes()
+        mesher.destroy(mut ctx)
+
+        let tiny_mesher = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, tiny_cfg)?
+        let tiny_mesh = tiny_mesher.extract_from_particles(mut ctx, particles.view_of())?
+        assert tiny_mesh.vertex_overflow || tiny_mesh.triangle_overflow
+        assert tiny_mesh.vertex_count() <= 32u64
+        assert tiny_mesh.triangle_count() <= 64u64
+        tiny_mesher.destroy(mut ctx)
+        let grown_v = grown_mesh.vertex_count()
+        let grown_t = grown_mesh.triangle_count()
+        let tiny_v = tiny_mesh.vertex_count()
+        let tiny_t = tiny_mesh.triangle_count()
+        std.sys.Stdio.eprintln("PARITY unbounded_mesher ref_v=$ref_v ref_t=$ref_t grown_v=$grown_v grown_t=$grown_t tiny_v=$tiny_v tiny_t=$tiny_t")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL unbounded_mesher_growth: ${e.message()}")
+            assert false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GPU test wrappers: 13 shared bodies on Linux Vulkan and macOS Metal
 // ---------------------------------------------------------------------------
@@ -3685,5 +3756,37 @@ test "gpu metal: review regressions" {
     }
     provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
         gp_run_review_regressions()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity unbounded mesher growth" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_unbounded_mesher_growth()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity unbounded mesher growth" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_unbounded_mesher_growth()
     }
 }

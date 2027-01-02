@@ -4282,7 +4282,7 @@ pub fn Sequence.write_liquid(
         fail ba_fluid_gpu.err_config("standard BFLD v2 ballistic sphere rows are read-only; write canonical 48-byte BallisticDroplet rows")
     }
     if mesh_in.vertex_overflow || mesh_in.triangle_overflow {
-        fail ba_fluid_gpu.err_config("MC_OUTPUT_TRUNCATED F${frame}: increase meshing.max_vertices and meshing.max_triangles before publishing")
+        fail ba_fluid_gpu.err_config("MC_OUTPUT_TRUNCATED F${frame}: increase meshing.max_vertices and meshing.max_triangles (or set 0 for unbounded) before publishing")
     }
     if seq.output.no_mesh {
         if !droplets_in.is_empty() {

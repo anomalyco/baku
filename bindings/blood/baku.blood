@@ -750,6 +750,7 @@ pub extern service Baku {
     fn object_attributes(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_attributes";
     fn object_set_instance_ids(scene: u64, object: u32, @ptr ids: [u32], count: std.ffi.CSize) -> i32 = "ba_object_set_instance_ids";
     fn liquid_ex(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr domain: [BaLiquidDomain], @ptr look: [BeerLambert], emitters: [FluidEmitter], obstacles: [FluidCollider], @ptr options: [BaLiquidOptions], window_keys: [FluidWindowKey], nested_parent: Option<std.ffi.CStr>, nested_export: Option<std.ffi.CStr>) -> i32 = "ba_scene_liquid_ex";
+    fn liquid_ex_v2(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr domain: [BaLiquidDomain], @ptr look: [BeerLambert], emitters: [FluidEmitter], obstacles: [FluidCollider], @ptr options: [BaLiquidOptionsV2], window_keys: [FluidWindowKey], nested_parent: Option<std.ffi.CStr>, nested_export: Option<std.ffi.CStr>) -> i32 = "ba_scene_liquid_ex";
     fn mesh_join(scene: u64, target_id: u32, other_ids: [u32]) -> i32 = "ba_mesh_join";
     fn mesh_set_modifier_param(scene: u64, id: u32, mod_name: std.ffi.CStr, param_name: std.ffi.CStr, value: f32) -> i32 = "ba_mesh_set_modifier_param";
     fn mesh_remove_modifier(scene: u64, id: u32, mod_name: std.ffi.CStr) -> i32 = "ba_mesh_remove_modifier";

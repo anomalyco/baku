@@ -11,6 +11,13 @@
 _Static_assert(BA_HOST_ABI_VERSION == 3u, "BaHostApi ABI version must be 3");
 _Static_assert(sizeof(BaHostApi) == 8u + 346u * sizeof(void *), "BaHostApi must be 8 + 346 pointers");
 _Static_assert(sizeof(BaLiquidOptions) == 92u, "BaLiquidOptions must be 92 bytes");
+_Static_assert(sizeof(BaLiquidOptionsV2) == 224u, "BaLiquidOptionsV2 must be 224 bytes");
+_Static_assert(offsetof(BaLiquidOptionsV2, base) == 0u, "BaLiquidOptionsV2.base offset");
+_Static_assert(offsetof(BaLiquidOptionsV2, flags_v2) == 92u, "BaLiquidOptionsV2.flags_v2 offset");
+_Static_assert(offsetof(BaLiquidOptionsV2, mesh_flags) == 128u, "BaLiquidOptionsV2.mesh_flags offset");
+_Static_assert(offsetof(BaLiquidOptionsV2, foam_enabled) == 172u, "BaLiquidOptionsV2.foam_enabled offset");
+_Static_assert(offsetof(BaLiquidOptionsV2, foam_bubble_radius_mm) == 220u, "BaLiquidOptionsV2.foam_bubble_radius_mm offset");
+_Static_assert(sizeof(BaObstacle) == 48u, "BaObstacle must be 48 bytes");
 _Static_assert(offsetof(BaHostApi, abi_version) == 0u, "abi_version offset");
 _Static_assert(offsetof(BaHostApi, struct_size) == 4u, "struct_size offset");
 _Static_assert(offsetof(BaHostApi, last_error) == 8u, "last_error offset");
