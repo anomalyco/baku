@@ -911,14 +911,14 @@ priv fn cc_kernel_aim(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_aim: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_AIM_ZST } else { ba_cloth_gpu.SPV_CC_AIM_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_aim(),
         ba_cloth_gpu.garment.PW_CC_AIM,
-        ba_cloth_gpu.MSL_CC_AIM,
-        ba_cloth_gpu.SPV_CC_AIM_B64,
+        zst_cc_aim,
     )?
 }
 
@@ -930,14 +930,14 @@ priv fn cc_kernel_check_stray(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_check_stray: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_CHECK_STRAY_ZST } else { ba_cloth_gpu.SPV_CC_CHECK_STRAY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_check_stray(),
         ba_cloth_gpu.garment.PW_CC_CHECK_STRAY,
-        ba_cloth_gpu.MSL_CC_CHECK_STRAY,
-        ba_cloth_gpu.SPV_CC_CHECK_STRAY_B64,
+        zst_cc_check_stray,
     )?
 }
 
@@ -949,14 +949,14 @@ priv fn cc_kernel_keep(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_keep: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_KEEP_ZST } else { ba_cloth_gpu.SPV_CC_KEEP_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_keep(),
         ba_cloth_gpu.garment.PW_CC_KEEP,
-        ba_cloth_gpu.MSL_CC_KEEP,
-        ba_cloth_gpu.SPV_CC_KEEP_B64,
+        zst_cc_keep,
     )?
 }
 
@@ -968,14 +968,14 @@ priv fn cc_kernel_find(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_find: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_FIND_ZST } else { ba_cloth_gpu.SPV_CC_FIND_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_find(),
         ba_cloth_gpu.garment.PW_CC_FIND,
-        ba_cloth_gpu.MSL_CC_FIND,
-        ba_cloth_gpu.SPV_CC_FIND_B64,
+        zst_cc_find,
     )?
 }
 
@@ -987,14 +987,14 @@ priv fn cc_kernel_compare(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_compare: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_COMPARE_ZST } else { ba_cloth_gpu.SPV_CC_COMPARE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_compare(),
         ba_cloth_gpu.garment.PW_CC_COMPARE,
-        ba_cloth_gpu.MSL_CC_COMPARE,
-        ba_cloth_gpu.SPV_CC_COMPARE_B64,
+        zst_cc_compare,
     )?
 }
 
@@ -1006,14 +1006,14 @@ priv fn cc_kernel_compare_late(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_compare_late: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_COMPARE_LATE_ZST } else { ba_cloth_gpu.SPV_CC_COMPARE_LATE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_compare_late(),
         ba_cloth_gpu.garment.PW_CC_COMPARE_LATE,
-        ba_cloth_gpu.MSL_CC_COMPARE_LATE,
-        ba_cloth_gpu.SPV_CC_COMPARE_LATE_B64,
+        zst_cc_compare_late,
     )?
 }
 
@@ -1025,14 +1025,14 @@ priv fn cc_kernel_check_late_stray(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_check_late_stray: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_CHECK_LATE_STRAY_ZST } else { ba_cloth_gpu.SPV_CC_CHECK_LATE_STRAY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_check_late_stray(),
         ba_cloth_gpu.garment.PW_CC_CHECK_LATE_STRAY,
-        ba_cloth_gpu.MSL_CC_CHECK_LATE_STRAY,
-        ba_cloth_gpu.SPV_CC_CHECK_LATE_STRAY_B64,
+        zst_cc_check_late_stray,
     )?
 }
 
@@ -1044,14 +1044,14 @@ priv fn cc_kernel_touch(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_touch: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_TOUCH_ZST } else { ba_cloth_gpu.SPV_CC_TOUCH_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_touch(),
         ba_cloth_gpu.garment.PW_CC_TOUCH,
-        ba_cloth_gpu.MSL_CC_TOUCH,
-        ba_cloth_gpu.SPV_CC_TOUCH_B64,
+        zst_cc_touch,
     )?
 }
 
@@ -1063,14 +1063,14 @@ priv fn cc_kernel_solve(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_solve: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_SOLVE_ZST } else { ba_cloth_gpu.SPV_CC_SOLVE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_solve(),
         ba_cloth_gpu.garment.PW_CC_SOLVE,
-        ba_cloth_gpu.MSL_CC_SOLVE,
-        ba_cloth_gpu.SPV_CC_SOLVE_B64,
+        zst_cc_solve,
     )?
 }
 
@@ -1082,14 +1082,14 @@ priv fn cc_kernel_settle(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_settle: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_SETTLE_ZST } else { ba_cloth_gpu.SPV_CC_SETTLE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_settle(),
         ba_cloth_gpu.garment.PW_CC_SETTLE,
-        ba_cloth_gpu.MSL_CC_SETTLE,
-        ba_cloth_gpu.SPV_CC_SETTLE_B64,
+        zst_cc_settle,
     )?
 }
 
@@ -1101,14 +1101,14 @@ priv fn cc_kernel_apply(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_apply: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_APPLY_ZST } else { ba_cloth_gpu.SPV_CC_APPLY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_apply(),
         ba_cloth_gpu.garment.PW_CC_APPLY,
-        ba_cloth_gpu.MSL_CC_APPLY,
-        ba_cloth_gpu.SPV_CC_APPLY_B64,
+        zst_cc_apply,
     )?
 }
 
@@ -1120,14 +1120,14 @@ priv fn cc_kernel_apply_last(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_cc_apply_last: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CC_APPLY_LAST_ZST } else { ba_cloth_gpu.SPV_CC_APPLY_LAST_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_cc_apply_last(),
         ba_cloth_gpu.garment.PW_CC_APPLY_LAST,
-        ba_cloth_gpu.MSL_CC_APPLY_LAST,
-        ba_cloth_gpu.SPV_CC_APPLY_LAST_B64,
+        zst_cc_apply_last,
     )?
 }
 
@@ -1139,14 +1139,14 @@ priv fn cc_kernel_plan(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_ccplan_plan: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_ccplan_plan(),
         ba_cloth_gpu.garment.PW_CCPLAN_PLAN,
-        ba_cloth_gpu.MSL_CCPLAN_PLAN,
-        ba_cloth_gpu.SPV_CCPLAN_PLAN_B64,
+        zst_ccplan_plan,
     )?
 }
 
@@ -1158,14 +1158,14 @@ priv fn cc_kernel_plan_search(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_ccplan_plan_search: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_SEARCH_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_SEARCH_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_ccplan_plan_search(),
         ba_cloth_gpu.garment.PW_CCPLAN_PLAN_SEARCH,
-        ba_cloth_gpu.MSL_CCPLAN_PLAN_SEARCH,
-        ba_cloth_gpu.SPV_CCPLAN_PLAN_SEARCH_B64,
+        zst_ccplan_plan_search,
     )?
 }
 
@@ -1177,14 +1177,14 @@ priv fn cc_kernel_plan_stray(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_ccplan_plan_stray: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_STRAY_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_STRAY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_ccplan_plan_stray(),
         ba_cloth_gpu.garment.PW_CCPLAN_PLAN_STRAY,
-        ba_cloth_gpu.MSL_CCPLAN_PLAN_STRAY,
-        ba_cloth_gpu.SPV_CCPLAN_PLAN_STRAY_B64,
+        zst_ccplan_plan_stray,
     )?
 }
 
@@ -1196,14 +1196,14 @@ priv fn cc_kernel_plan_late(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_ccplan_plan_late: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_LATE_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_LATE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_ccplan_plan_late(),
         ba_cloth_gpu.garment.PW_CCPLAN_PLAN_LATE,
-        ba_cloth_gpu.MSL_CCPLAN_PLAN_LATE,
-        ba_cloth_gpu.SPV_CCPLAN_PLAN_LATE_B64,
+        zst_ccplan_plan_late,
     )?
 }
 
@@ -1215,14 +1215,14 @@ priv fn cc_kernel_plan_compare(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_ccplan_plan_compare: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_COMPARE_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_COMPARE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_ccplan_plan_compare(),
         ba_cloth_gpu.garment.PW_CCPLAN_PLAN_COMPARE,
-        ba_cloth_gpu.MSL_CCPLAN_PLAN_COMPARE,
-        ba_cloth_gpu.SPV_CCPLAN_PLAN_COMPARE_B64,
+        zst_ccplan_plan_compare,
     )?
 }
 
@@ -1234,14 +1234,14 @@ priv fn cc_kernel_tangle_release(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_tangle_release: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_TANGLE_RELEASE_ZST } else { ba_cloth_gpu.SPV_TANGLE_RELEASE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_tangle_release(),
         ba_cloth_gpu.garment.PW_TANGLE_RELEASE,
-        ba_cloth_gpu.MSL_TANGLE_RELEASE,
-        ba_cloth_gpu.SPV_TANGLE_RELEASE_B64,
+        zst_tangle_release,
     )?
 }
 
@@ -1253,14 +1253,14 @@ priv fn cc_kernel_tangle_cross_faces(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_tangle_cross_faces: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_TANGLE_CROSS_FACES_ZST } else { ba_cloth_gpu.SPV_TANGLE_CROSS_FACES_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_tangle_cross_faces(),
         ba_cloth_gpu.garment.PW_TANGLE_CROSS_FACES,
-        ba_cloth_gpu.MSL_TANGLE_CROSS_FACES,
-        ba_cloth_gpu.SPV_TANGLE_CROSS_FACES_B64,
+        zst_tangle_cross_faces,
     )?
 }
 
@@ -1272,14 +1272,14 @@ priv fn cc_kernel_tangle_pull(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_tangle_pull: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_TANGLE_PULL_ZST } else { ba_cloth_gpu.SPV_TANGLE_PULL_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_tangle_pull(),
         ba_cloth_gpu.garment.PW_TANGLE_PULL,
-        ba_cloth_gpu.MSL_TANGLE_PULL,
-        ba_cloth_gpu.SPV_TANGLE_PULL_B64,
+        zst_tangle_pull,
     )?
 }
 
@@ -1291,14 +1291,14 @@ priv fn cc_kernel_tangle_come_out(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_tangle_come_out: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_TANGLE_COME_OUT_ZST } else { ba_cloth_gpu.SPV_TANGLE_COME_OUT_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_tangle_come_out(),
         ba_cloth_gpu.garment.PW_TANGLE_COME_OUT,
-        ba_cloth_gpu.MSL_TANGLE_COME_OUT,
-        ba_cloth_gpu.SPV_TANGLE_COME_OUT_B64,
+        zst_tangle_come_out,
     )?
 }
 
@@ -1310,14 +1310,14 @@ priv fn cc_kernel_plan_pull(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_ccplan_plan_pull: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_PULL_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_PULL_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_ccplan_plan_pull(),
         ba_cloth_gpu.garment.PW_CCPLAN_PLAN_PULL,
-        ba_cloth_gpu.MSL_CCPLAN_PLAN_PULL,
-        ba_cloth_gpu.SPV_CCPLAN_PLAN_PULL_B64,
+        zst_ccplan_plan_pull,
     )?
 }
 

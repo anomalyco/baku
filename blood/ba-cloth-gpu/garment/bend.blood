@@ -1112,14 +1112,14 @@ priv fn bnd_ensure_measure(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bend_measure: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BEND_MEASURE_ZST } else { ba_cloth_gpu.SPV_BEND_MEASURE_ZST }
     let sig = g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bend_measure(),
         ba_cloth_gpu.garment.PW_BEND_MEASURE,
-        ba_cloth_gpu.MSL_BEND_MEASURE,
-        ba_cloth_gpu.SPV_BEND_MEASURE_B64,
+        zst_bend_measure,
     )?
     sig
 }
@@ -1132,14 +1132,14 @@ priv fn bnd_ensure_gather(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bend_gather: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BEND_GATHER_ZST } else { ba_cloth_gpu.SPV_BEND_GATHER_ZST }
     let sig = g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bend_gather(),
         ba_cloth_gpu.garment.PW_BEND_GATHER,
-        ba_cloth_gpu.MSL_BEND_GATHER,
-        ba_cloth_gpu.SPV_BEND_GATHER_B64,
+        zst_bend_gather,
     )?
     sig
 }
@@ -1152,14 +1152,14 @@ priv fn bnd_ensure_reangle(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bend_reangle: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BEND_REANGLE_ZST } else { ba_cloth_gpu.SPV_BEND_REANGLE_ZST }
     let sig = g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bend_reangle(),
         ba_cloth_gpu.garment.PW_BEND_REANGLE,
-        ba_cloth_gpu.MSL_BEND_REANGLE,
-        ba_cloth_gpu.SPV_BEND_REANGLE_B64,
+        zst_bend_reangle,
     )?
     sig
 }
@@ -1172,14 +1172,14 @@ priv fn bnd_ensure_follow(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bend_follow: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BEND_FOLLOW_ZST } else { ba_cloth_gpu.SPV_BEND_FOLLOW_ZST }
     let sig = g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bend_follow(),
         ba_cloth_gpu.garment.PW_BEND_FOLLOW,
-        ba_cloth_gpu.MSL_BEND_FOLLOW,
-        ba_cloth_gpu.SPV_BEND_FOLLOW_B64,
+        zst_bend_follow,
     )?
     sig
 }
@@ -1192,14 +1192,14 @@ priv fn bnd_ensure_torque(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bend_torque: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BEND_TORQUE_ZST } else { ba_cloth_gpu.SPV_BEND_TORQUE_ZST }
     let sig = g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bend_torque(),
         ba_cloth_gpu.garment.PW_BEND_TORQUE,
-        ba_cloth_gpu.MSL_BEND_TORQUE,
-        ba_cloth_gpu.SPV_BEND_TORQUE_B64,
+        zst_bend_torque,
     )?
     sig
 }
@@ -1212,14 +1212,14 @@ priv fn bnd_ensure_push(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bend_push: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BEND_PUSH_ZST } else { ba_cloth_gpu.SPV_BEND_PUSH_ZST }
     let sig = g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bend_push(),
         ba_cloth_gpu.garment.PW_BEND_PUSH,
-        ba_cloth_gpu.MSL_BEND_PUSH,
-        ba_cloth_gpu.SPV_BEND_PUSH_B64,
+        zst_bend_push,
     )?
     sig
 }

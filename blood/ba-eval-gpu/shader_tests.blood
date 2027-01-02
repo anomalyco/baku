@@ -54,3 +54,120 @@ test "shader_sources freshness and emitter for ba_eval_gpu" {
         esh_run_shader_sources()
     }
 }
+
+priv fn esh_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn esh_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn esh_msl_is_valid(msl: [u8]) -> bool {
+    if msl.is_empty() { return false }
+    let res: Result<str, std.Malformed> = try std.text.from_utf8(msl.to_vec())
+    match res {
+        .Ok(text) => text.starts_with("#include <metal_stdlib>") && text.contains("cs_main")
+        .Err(_) => false
+    }
+}
+
+priv fn esh_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn esh_check_zstd_pair(msl_zst: [u8], spv_zst: [u8]) {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    assert esh_msl_is_valid(msl_bytes.view_of())
+    let msl_re = esh_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert esh_sha256_hex(msl_re.view_of()) == esh_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        assert false
+        return
+    }
+    assert esh_sha256_hex(msl_dec.view_of()) == esh_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        assert false
+        return
+    }
+    assert !spv_bytes.is_empty()
+    assert esh_spv_is_valid(spv_bytes.view_of())
+    let spv_re = esh_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert esh_sha256_hex(spv_re.view_of()) == esh_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        assert false
+        return
+    }
+    assert esh_sha256_hex(spv_dec.view_of()) == esh_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn esh_check_kernel_zstd(k: KernelKind) {
+    match k {
+        .Armature => esh_check_zstd_pair(MSL_ARMATURE_ZST, SPV_ARMATURE_ZST)
+        .Normals => esh_check_zstd_pair(MSL_NORMALS_ZST, SPV_NORMALS_ZST)
+        .Shrink => esh_check_zstd_pair(MSL_SHRINK_ZST, SPV_SHRINK_ZST)
+        .ShrinkStream => esh_check_zstd_pair(MSL_SHRINK_STREAM_ZST, SPV_SHRINK_STREAM_ZST)
+        .Smooth => esh_check_zstd_pair(MSL_SMOOTH_ZST, SPV_SMOOTH_ZST)
+        .SmoothCorrective => esh_check_zstd_pair(MSL_SMOOTH_CORRECTIVE_ZST, SPV_SMOOTH_CORRECTIVE_ZST)
+        .SmoothReconstruct => esh_check_zstd_pair(MSL_SMOOTH_RECONSTRUCT_ZST, SPV_SMOOTH_RECONSTRUCT_ZST)
+        .Subdiv => esh_check_zstd_pair(MSL_SUBDIV_ZST, SPV_SUBDIV_ZST)
+        .DisplaceAxis => esh_check_zstd_pair(MSL_DISPLACE_AXIS_ZST, SPV_DISPLACE_AXIS_ZST)
+        .Overlap => esh_check_zstd_pair(MSL_OVERLAP_ZST, SPV_OVERLAP_ZST)
+    }
+}
+
+test "embedded shader zstd sha256 roundtrip for ba_eval_gpu kernels" {
+    provide { std.sys.Host } {
+        let all = KernelKind.all()
+        assert all.len() == 10u64
+        for k in all {
+            esh_check_kernel_zstd(k)
+        }
+        if std.os.target() is .MacOs {
+            let bad_mac: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Armature, false)
+            match bad_mac {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.len() > 0u64
+            }
+            let good_mac: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Armature, true)
+            match good_mac {
+                .Ok(module) => assert module.bytes.len() > 0u64
+                .Err(e) => {
+                    assert e.message.len() > 0u64
+                    assert false
+                }
+            }
+        } else {
+            let bad_native: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Armature, true)
+            match bad_native {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.len() > 0u64
+            }
+            let good_native: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Armature, false)
+            match good_native {
+                .Ok(module) => assert module.bytes.len() > 0u64
+                .Err(e) => {
+                    assert e.message.len() > 0u64
+                    assert false
+                }
+            }
+        }
+    }
+}

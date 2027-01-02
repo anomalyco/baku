@@ -54,29 +54,42 @@ pub fn make_manifest(prog: graphics.shaders.ComputeProgram, param_words: u32) ->
 
 pub fn make_kernel_module(
     backend: graphics.gpu.BackendKind,
-    msl: str,
-    spv_b64: str,
+    shader_zst: [u8],
 ) -> graphics.dispatch.gpu.KernelModule fails { Error } {
-    match backend {
-        .Metal => graphics.dispatch.gpu.KernelModule {
-            format: .Msl
-            entry: "cs_main"
-            bytes: std.bytes.of_str(msl)
-            params: .Some(graphics.dispatch.gpu.ParamsMode.None)
-        }
-        .Vulkan => {
-            let encoded = std.bytes.of_str(spv_b64)
-            let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-                std.Malformed { .. } => fail err_gpu("vulkan shader SPIR-V base64 is invalid")
+    if std.os.target() is .MacOs {
+        match backend {
+            .Metal => {
+                let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(shader_zst, std.u64.MAX)
+                let bytes = match res {
+                    .Ok(b) => move b
+                    .Err(_) => fail err_gpu("metal shader MSL zstd payload is invalid")
+                }
+                graphics.dispatch.gpu.KernelModule {
+                    format: .Msl
+                    entry: "cs_main"
+                    bytes: move bytes
+                    params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+                }
             }
-            graphics.dispatch.gpu.KernelModule {
-                format: .Spirv
-                entry: "main"
-                bytes: move decoded
-                params: .Some(graphics.dispatch.gpu.ParamsMode.None)
-            }
+            _ => fail err_invalid("unsupported shader backend: ${backend}")
         }
-        _ => fail err_invalid("unsupported shader backend: ${backend}")
+    } else {
+        match backend {
+            .Vulkan => {
+                let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(shader_zst, std.u64.MAX)
+                let bytes = match res {
+                    .Ok(b) => move b
+                    .Err(_) => fail err_gpu("vulkan shader SPIR-V zstd payload is invalid")
+                }
+                graphics.dispatch.gpu.KernelModule {
+                    format: .Spirv
+                    entry: "main"
+                    bytes: move bytes
+                    params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+                }
+            }
+            _ => fail err_invalid("unsupported shader backend: ${backend}")
+        }
     }
 }
 

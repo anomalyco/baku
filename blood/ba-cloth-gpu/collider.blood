@@ -177,13 +177,13 @@ priv fn cld_submit(
     world: [f32; 16],
     visible: bool,
 ) needs { graphics.gpu.Gpu } fails { Error } {
-    let sig = cache.ensure_prog(
+    let zst_collider_world_motion: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_COLLIDER_WORLD_MOTION_ZST } else { ba_cloth_gpu.SPV_COLLIDER_WORLD_MOTION_ZST }
+    let sig = cache.ensure_prog_zst(
         mut runner,
         "cloth.collider.world_motion",
         ba_cloth_gpu.prog_collider_world_motion(),
         ba_cloth_gpu.PW_COLLIDER_WORLD_MOTION,
-        ba_cloth_gpu.MSL_COLLIDER_WORLD_MOTION,
-        ba_cloth_gpu.SPV_COLLIDER_WORLD_MOTION_B64,
+        zst_collider_world_motion,
     )?
     let params = cld_motion_params(world, c.count, visible)
     let list = graphics.dispatch.List {}
@@ -219,13 +219,13 @@ priv fn cld_verify(
     if need > budget {
         fail err("collider parity check exceeds VRAM budget")
     }
-    let sig = cache.ensure_prog(
+    let zst_parity_verify: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_PARITY_VERIFY_ZST } else { ba_cloth_gpu.SPV_PARITY_VERIFY_ZST }
+    let sig = cache.ensure_prog_zst(
         mut runner,
         "cloth.collider.parity_verify",
         ba_cloth_gpu.prog_parity_verify(),
         ba_cloth_gpu.PW_PARITY_VERIFY,
-        ba_cloth_gpu.MSL_PARITY_VERIFY,
-        ba_cloth_gpu.SPV_PARITY_VERIFY_B64,
+        zst_parity_verify,
     )?
     let packed: Vec<u32> = Vec.with_capacity<u32>(c.count * 4u64)
     let i = 0u64

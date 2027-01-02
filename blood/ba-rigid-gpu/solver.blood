@@ -480,12 +480,18 @@ priv fn rigid_check_plan_limits(p: RigidPlan, caps: graphics.gpu.DeviceCapabilit
     }
 }
 
-priv fn rigid_module(metal: bool, msl: str, spv_b64: str) -> graphics.dispatch.gpu.KernelModule fails { Error } {
-    if metal {
+priv fn rigid_module(metal: bool, label: str, zst: [u8]) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    if std.os.target() is .MacOs {
+        if !metal {
+            fail err("${label} SPIR-V is not embedded on macOS")
+        }
+        let decoded = std.compress.zstd.decompress(zst, std.u64.MAX) catch {
+            _ => fail err("${label} MSL zstd payload is invalid")
+        }
         graphics.dispatch.gpu.KernelModule {
             format: .Msl
             entry: "cs_main"
-            bytes: std.bytes.of_str(msl)
+            bytes: move decoded
             params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
                 group: 0u32
                 binding: 0u32
@@ -494,9 +500,11 @@ priv fn rigid_module(metal: bool, msl: str, spv_b64: str) -> graphics.dispatch.g
             })
         }
     } else {
-        let encoded = std.bytes.of_str(spv_b64)
-        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-            _ => fail err("rigid kernel SPIR-V base64 is invalid")
+        if metal {
+            fail err("${label} MSL is not embedded on this target")
+        }
+        let decoded = std.compress.zstd.decompress(zst, std.u64.MAX) catch {
+            _ => fail err("${label} SPIR-V zstd payload is invalid")
         }
         graphics.dispatch.gpu.KernelModule {
             format: .Spirv
@@ -520,7 +528,8 @@ priv fn rigid_ensure_kernels(
 ) needs { graphics.gpu.Gpu } fails { Error } {
     let metal = caps.backend is .Metal
     if cache.clear_sig is .None {
-        let module = rigid_module(metal, MSL_CLEAR, SPV_CLEAR_B64)?
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_CLEAR_ZST } else { SPV_CLEAR_ZST }
+        let module = rigid_module(metal, "rigid.clear", zst)?
         let sig = try {
             runner.set_kernel("rigid.clear", prog_clear(), module)?
         } catch {
@@ -529,7 +538,8 @@ priv fn rigid_ensure_kernels(
         cache.clear_sig = .Some(move sig)
     }
     if cache.predict_sig is .None {
-        let module = rigid_module(metal, MSL_PREDICT, SPV_PREDICT_B64)?
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_PREDICT_ZST } else { SPV_PREDICT_ZST }
+        let module = rigid_module(metal, "rigid.predict", zst)?
         let sig = try {
             runner.set_kernel("rigid.predict", prog_predict(), module)?
         } catch {
@@ -539,7 +549,8 @@ priv fn rigid_ensure_kernels(
     }
     if has_poly {
         if cache.gather_full_sig is .None {
-            let module = rigid_module(metal, MSL_GATHER_FULL, SPV_GATHER_FULL_B64)?
+            let zst: [u8] = if std.os.target() is .MacOs { MSL_GATHER_FULL_ZST } else { SPV_GATHER_FULL_ZST }
+            let module = rigid_module(metal, "rigid.gather_full", zst)?
             let sig = try {
                 runner.set_kernel("rigid.gather_full", prog_gather_full(), module)?
             } catch {
@@ -549,7 +560,8 @@ priv fn rigid_ensure_kernels(
         }
     } else {
         if cache.gather_prim_sig is .None {
-            let module = rigid_module(metal, MSL_GATHER_PRIM, SPV_GATHER_PRIM_B64)?
+            let zst: [u8] = if std.os.target() is .MacOs { MSL_GATHER_PRIM_ZST } else { SPV_GATHER_PRIM_ZST }
+            let module = rigid_module(metal, "rigid.gather_prim", zst)?
             let sig = try {
                 runner.set_kernel("rigid.gather_prim", prog_gather_prim(), module)?
             } catch {
@@ -559,7 +571,8 @@ priv fn rigid_ensure_kernels(
         }
     }
     if cache.project_sig is .None {
-        let module = rigid_module(metal, MSL_PROJECT, SPV_PROJECT_B64)?
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_PROJECT_ZST } else { SPV_PROJECT_ZST }
+        let module = rigid_module(metal, "rigid.project", zst)?
         let sig = try {
             runner.set_kernel("rigid.project", prog_project(), module)?
         } catch {
@@ -568,7 +581,8 @@ priv fn rigid_ensure_kernels(
         cache.project_sig = .Some(move sig)
     }
     if cache.record_sig is .None {
-        let module = rigid_module(metal, MSL_RECORD, SPV_RECORD_B64)?
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_RECORD_ZST } else { SPV_RECORD_ZST }
+        let module = rigid_module(metal, "rigid.record", zst)?
         let sig = try {
             runner.set_kernel("rigid.record", prog_record(), module)?
         } catch {

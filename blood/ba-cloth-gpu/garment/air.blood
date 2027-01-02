@@ -208,14 +208,14 @@ priv fn air_ensure_press(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_air_press: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_AIR_PRESS_ZST } else { ba_cloth_gpu.SPV_AIR_PRESS_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_air_press(),
         ba_cloth_gpu.garment.PW_AIR_PRESS,
-        ba_cloth_gpu.MSL_AIR_PRESS,
-        ba_cloth_gpu.SPV_AIR_PRESS_B64,
+        zst_air_press,
     )?
 }
 
@@ -227,14 +227,14 @@ priv fn air_ensure_push(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_air_push: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_AIR_PUSH_ZST } else { ba_cloth_gpu.SPV_AIR_PUSH_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_air_push(),
         ba_cloth_gpu.garment.PW_AIR_PUSH,
-        ba_cloth_gpu.MSL_AIR_PUSH,
-        ba_cloth_gpu.SPV_AIR_PUSH_B64,
+        zst_air_push,
     )?
 }
 
@@ -246,14 +246,14 @@ priv fn air_ensure_lee_hide(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_lee_hide: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_LEE_HIDE_ZST } else { ba_cloth_gpu.SPV_LEE_HIDE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_lee_hide(),
         ba_cloth_gpu.garment.PW_LEE_HIDE,
-        ba_cloth_gpu.MSL_LEE_HIDE,
-        ba_cloth_gpu.SPV_LEE_HIDE_B64,
+        zst_lee_hide,
     )?
 }
 
@@ -265,14 +265,14 @@ priv fn air_ensure_bvh_cloth(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bvh_refit_cloth: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_CLOTH_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_CLOTH_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bvh_refit_cloth(),
         ba_cloth_gpu.garment.PW_BVH_REFIT_CLOTH,
-        ba_cloth_gpu.MSL_BVH_REFIT_CLOTH,
-        ba_cloth_gpu.SPV_BVH_REFIT_CLOTH_B64,
+        zst_bvh_refit_cloth,
     )?
 }
 
@@ -284,14 +284,14 @@ priv fn air_ensure_bvh_frame(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_bvh_refit_frame: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_FRAME_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_FRAME_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_bvh_refit_frame(),
         ba_cloth_gpu.garment.PW_BVH_REFIT_FRAME,
-        ba_cloth_gpu.MSL_BVH_REFIT_FRAME,
-        ba_cloth_gpu.SPV_BVH_REFIT_FRAME_B64,
+        zst_bvh_refit_frame,
     )?
 }
 

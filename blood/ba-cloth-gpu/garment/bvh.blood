@@ -351,14 +351,14 @@ priv fn bvh_ensure_refit(
         .Own { .. } => {
             match keep {
                 .All => {
+                    let zst_bvh_refit_own: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_OWN_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_OWN_ZST }
                     g_ensure(
                         mut cache,
                         mut runner,
                         "garment.bvh_refit.own",
                         ba_cloth_gpu.garment.prog_bvh_refit_own(),
                         ba_cloth_gpu.garment.PW_BVH_REFIT_OWN,
-                        ba_cloth_gpu.MSL_BVH_REFIT_OWN,
-                        ba_cloth_gpu.SPV_BVH_REFIT_OWN_B64,
+                        zst_bvh_refit_own,
                     )?
                 }
                 .Ridges { .. } => {
@@ -369,25 +369,25 @@ priv fn bvh_ensure_refit(
         .Way { .. } => {
             match keep {
                 .All => {
+                    let zst_bvh_refit_way: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_WAY_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_WAY_ZST }
                     g_ensure(
                         mut cache,
                         mut runner,
                         "garment.bvh_refit.way",
                         ba_cloth_gpu.garment.prog_bvh_refit_way(),
                         ba_cloth_gpu.garment.PW_BVH_REFIT_WAY,
-                        ba_cloth_gpu.MSL_BVH_REFIT_WAY,
-                        ba_cloth_gpu.SPV_BVH_REFIT_WAY_B64,
+                        zst_bvh_refit_way,
                     )?
                 }
                 .Ridges { .. } => {
+                    let zst_bvh_refit_way_ridge: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_WAY_RIDGE_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_WAY_RIDGE_ZST }
                     g_ensure(
                         mut cache,
                         mut runner,
                         "garment.bvh_refit.way_ridge",
                         ba_cloth_gpu.garment.prog_bvh_refit_way_ridge(),
                         ba_cloth_gpu.garment.PW_BVH_REFIT_WAY_RIDGE,
-                        ba_cloth_gpu.MSL_BVH_REFIT_WAY_RIDGE,
-                        ba_cloth_gpu.SPV_BVH_REFIT_WAY_RIDGE_B64,
+                        zst_bvh_refit_way_ridge,
                     )?
                 }
             }
@@ -395,14 +395,14 @@ priv fn bvh_ensure_refit(
         .Cloth => {
             match keep {
                 .All => {
+                    let zst_bvh_refit_cloth: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_CLOTH_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_CLOTH_ZST }
                     g_ensure(
                         mut cache,
                         mut runner,
                         "garment.bvh_refit.cloth",
                         ba_cloth_gpu.garment.prog_bvh_refit_cloth(),
                         ba_cloth_gpu.garment.PW_BVH_REFIT_CLOTH,
-                        ba_cloth_gpu.MSL_BVH_REFIT_CLOTH,
-                        ba_cloth_gpu.SPV_BVH_REFIT_CLOTH_B64,
+                        zst_bvh_refit_cloth,
                     )?
                 }
                 .Ridges { .. } => {
@@ -413,25 +413,25 @@ priv fn bvh_ensure_refit(
         .Frame { .. } => {
             match keep {
                 .All => {
+                    let zst_bvh_refit_frame: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_FRAME_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_FRAME_ZST }
                     g_ensure(
                         mut cache,
                         mut runner,
                         "garment.bvh_refit.frame",
                         ba_cloth_gpu.garment.prog_bvh_refit_frame(),
                         ba_cloth_gpu.garment.PW_BVH_REFIT_FRAME,
-                        ba_cloth_gpu.MSL_BVH_REFIT_FRAME,
-                        ba_cloth_gpu.SPV_BVH_REFIT_FRAME_B64,
+                        zst_bvh_refit_frame,
                     )?
                 }
                 .Ridges { .. } => {
+                    let zst_bvh_refit_frame_ridge: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BVH_REFIT_FRAME_RIDGE_ZST } else { ba_cloth_gpu.SPV_BVH_REFIT_FRAME_RIDGE_ZST }
                     g_ensure(
                         mut cache,
                         mut runner,
                         "garment.bvh_refit.frame_ridge",
                         ba_cloth_gpu.garment.prog_bvh_refit_frame_ridge(),
                         ba_cloth_gpu.garment.PW_BVH_REFIT_FRAME_RIDGE,
-                        ba_cloth_gpu.MSL_BVH_REFIT_FRAME_RIDGE,
-                        ba_cloth_gpu.SPV_BVH_REFIT_FRAME_RIDGE_B64,
+                        zst_bvh_refit_frame_ridge,
                     )?
                 }
             }

@@ -54,3 +54,138 @@ test "shader_sources freshness and emitter for ba_geonodes_gpu" {
         gsh_run_shader_sources()
     }
 }
+
+priv fn gsh_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn gsh_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn gsh_msl_is_valid(msl: [u8]) -> bool {
+    if msl.is_empty() { return false }
+    let res: Result<str, std.Malformed> = try std.text.from_utf8(msl.to_vec())
+    match res {
+        .Ok(text) => text.starts_with("#include <metal_stdlib>") && text.contains("cs_main")
+        .Err(_) => false
+    }
+}
+
+priv fn gsh_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn gsh_check_zstd_pair(msl_zst: [u8], spv_zst: [u8]) {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    assert gsh_msl_is_valid(msl_bytes.view_of())
+    let msl_re = gsh_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert gsh_sha256_hex(msl_re.view_of()) == gsh_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        assert false
+        return
+    }
+    assert gsh_sha256_hex(msl_dec.view_of()) == gsh_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        assert false
+        return
+    }
+    assert !spv_bytes.is_empty()
+    assert gsh_spv_is_valid(spv_bytes.view_of())
+    let spv_re = gsh_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert gsh_sha256_hex(spv_re.view_of()) == gsh_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        assert false
+        return
+    }
+    assert gsh_sha256_hex(spv_dec.view_of()) == gsh_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn gsh_check_kernel_zstd(k: KernelId) {
+    match k {
+        .Fill => gsh_check_zstd_pair(MSL_FILL_ZST, SPV_FILL_ZST)
+        .Gather => gsh_check_zstd_pair(MSL_GATHER_ZST, SPV_GATHER_ZST)
+        .FaceNormals => gsh_check_zstd_pair(MSL_FACE_NORMALS_ZST, SPV_FACE_NORMALS_ZST)
+        .VertexNormals => gsh_check_zstd_pair(MSL_VERTEX_NORMALS_ZST, SPV_VERTEX_NORMALS_ZST)
+        .Transform => gsh_check_zstd_pair(MSL_TRANSFORM_ZST, SPV_TRANSFORM_ZST)
+        .FieldSetPosition => gsh_check_zstd_pair(MSL_FIELD_SET_POSITION_ZST, SPV_FIELD_SET_POSITION_ZST)
+        .DensityCounts => gsh_check_zstd_pair(MSL_DENSITY_COUNTS_ZST, SPV_DENSITY_COUNTS_ZST)
+        .DensitySamples => gsh_check_zstd_pair(MSL_DENSITY_SAMPLES_ZST, SPV_DENSITY_SAMPLES_ZST)
+        .ScatterCdf => gsh_check_zstd_pair(MSL_SCATTER_CDF_ZST, SPV_SCATTER_CDF_ZST)
+        .ScatterSample => gsh_check_zstd_pair(MSL_SCATTER_SAMPLE_ZST, SPV_SCATTER_SAMPLE_ZST)
+        .InstanceTransforms => gsh_check_zstd_pair(MSL_INSTANCE_TRANSFORMS_ZST, SPV_INSTANCE_TRANSFORMS_ZST)
+        .RealizeGeometry => gsh_check_zstd_pair(MSL_REALIZE_GEOMETRY_ZST, SPV_REALIZE_GEOMETRY_ZST)
+        .RealizeAttributes => gsh_check_zstd_pair(MSL_REALIZE_ATTRIBUTES_ZST, SPV_REALIZE_ATTRIBUTES_ZST)
+        .WeldInsert => gsh_check_zstd_pair(MSL_WELD_INSERT_ZST, SPV_WELD_INSERT_ZST)
+        .WeldNeighbor => gsh_check_zstd_pair(MSL_WELD_NEIGHBOR_ZST, SPV_WELD_NEIGHBOR_ZST)
+        .ArmatureSkin => gsh_check_zstd_pair(MSL_ARMATURE_SKIN_ZST, SPV_ARMATURE_SKIN_ZST)
+        .ArmatureDeform => gsh_check_zstd_pair(MSL_ARMATURE_DEFORM_ZST, SPV_ARMATURE_DEFORM_ZST)
+        .Displace => gsh_check_zstd_pair(MSL_DISPLACE_ZST, SPV_DISPLACE_ZST)
+        .ArrayBounds => gsh_check_zstd_pair(MSL_ARRAY_BOUNDS_ZST, SPV_ARRAY_BOUNDS_ZST)
+        .ArrayTransform => gsh_check_zstd_pair(MSL_ARRAY_TRANSFORM_ZST, SPV_ARRAY_TRANSFORM_ZST)
+        .BevelEdgePos => gsh_check_zstd_pair(MSL_BEVEL_EDGE_POS_ZST, SPV_BEVEL_EDGE_POS_ZST)
+        .BevelVertexPos => gsh_check_zstd_pair(MSL_BEVEL_VERTEX_POS_ZST, SPV_BEVEL_VERTEX_POS_ZST)
+        .BevelEdgeUv => gsh_check_zstd_pair(MSL_BEVEL_EDGE_UV_ZST, SPV_BEVEL_EDGE_UV_ZST)
+        .BevelVertexUv => gsh_check_zstd_pair(MSL_BEVEL_VERTEX_UV_ZST, SPV_BEVEL_VERTEX_UV_ZST)
+        .Mirror => gsh_check_zstd_pair(MSL_MIRROR_ZST, SPV_MIRROR_ZST)
+        .Solidify => gsh_check_zstd_pair(MSL_SOLIDIFY_ZST, SPV_SOLIDIFY_ZST)
+        .Extrude => gsh_check_zstd_pair(MSL_EXTRUDE_ZST, SPV_EXTRUDE_ZST)
+        .Subsurf => gsh_check_zstd_pair(MSL_SUBSURF_ZST, SPV_SUBSURF_ZST)
+    }
+}
+
+test "embedded shader zstd sha256 roundtrip for ba_geonodes_gpu kernels" {
+    provide { std.sys.Host } {
+        let all = KernelId.all()
+        assert all.len() == 28u64
+        for k in all {
+            gsh_check_kernel_zstd(k)
+        }
+        if std.os.target() is .MacOs {
+            let bad_mac: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Fill, false)
+            match bad_mac {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.len() > 0u64
+            }
+            let good_mac: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Fill, true)
+            match good_mac {
+                .Ok(module) => assert module.bytes.len() > 0u64
+                .Err(e) => {
+                    assert e.message.len() > 0u64
+                    assert false
+                }
+            }
+        } else {
+            let bad_native: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Fill, true)
+            match bad_native {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.len() > 0u64
+            }
+            let good_native: Result<graphics.dispatch.gpu.KernelModule, Error> = try kernel_module(.Fill, false)
+            match good_native {
+                .Ok(module) => assert module.bytes.len() > 0u64
+                .Err(e) => {
+                    assert e.message.len() > 0u64
+                    assert false
+                }
+            }
+        }
+    }
+}

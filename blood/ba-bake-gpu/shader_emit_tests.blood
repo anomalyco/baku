@@ -54,3 +54,80 @@ test "shader_sources freshness and emitter for ba_bake_gpu" {
         bse_run_shader_sources()
     }
 }
+
+priv fn bse_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn bse_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn bse_msl_is_valid(msl: [u8]) -> bool {
+    if msl.is_empty() { return false }
+    let res: Result<str, std.Malformed> = try std.text.from_utf8(msl.to_vec())
+    match res {
+        .Ok(text) => text.starts_with("#include <metal_stdlib>") && text.contains("cs_main")
+        .Err(_) => false
+    }
+}
+
+priv fn bse_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn bse_check_zstd_pair(label: str, msl_zst: [u8], spv_zst: [u8]) {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    let msl_text_res: Result<str, std.Malformed> = try std.text.from_utf8(msl_bytes)
+    let .Ok(msl_text) = msl_text_res else {
+        assert false
+        return
+    }
+    assert msl_text.starts_with("#include <metal_stdlib>")
+    assert msl_text.contains("cs_main")
+    let msl_re = bse_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert bse_sha256_hex(msl_re.view_of()) == bse_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        assert false
+        return
+    }
+    assert bse_sha256_hex(msl_dec.view_of()) == bse_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        assert false
+        return
+    }
+    assert bse_spv_is_valid(spv_bytes.view_of())
+    let spv_re = bse_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert bse_sha256_hex(spv_re.view_of()) == bse_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        assert false
+        return
+    }
+    assert bse_sha256_hex(spv_dec.view_of()) == bse_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn bse_roundtrip_all_kernels() {
+    bse_check_zstd_pair("bake", MSL_BAKE_ZST, SPV_BAKE_ZST)
+    bse_check_zstd_pair("pad", MSL_PAD_ZST, SPV_PAD_ZST)
+}
+
+test "embedded shader zstd sha256 roundtrip for ba_bake_gpu" {
+    bse_roundtrip_all_kernels()
+}

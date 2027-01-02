@@ -123,3 +123,195 @@ test "shader_sources freshness and codegen emitter" {
         se_run()
     }
 }
+
+priv fn se_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn se_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn se_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn se_check_zst_pair(
+    msl_zst: [u8],
+    spv_zst: [u8],
+    mut scratch: std.compress.zstd.CompressScratch,
+) {
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    let msl_utf8_res: Result<str, std.Malformed> = try std.text.from_utf8(msl_bytes)
+    let .Ok(msl_text) = msl_utf8_res else {
+        assert false
+        return
+    }
+    assert msl_text.starts_with("#include <metal_stdlib>")
+    assert msl_text.contains("cs_main")
+    let msl_re = se_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert se_sha256_hex(msl_re.view_of()) == se_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        assert false
+        return
+    }
+    assert se_sha256_hex(msl_dec.view_of()) == se_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        assert false
+        return
+    }
+    assert se_spv_is_valid(spv_bytes.view_of())
+    let spv_re = se_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert se_sha256_hex(spv_re.view_of()) == se_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        assert false
+        return
+    }
+    assert se_sha256_hex(spv_dec.view_of()) == se_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn se_roundtrip_all_zst() {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    se_check_zst_pair(MSL_BODY_RENEW_ZST, SPV_BODY_RENEW_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_RESET_EDGES_ZST, SPV_BODY_RESET_EDGES_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_MEASURE_ZST, SPV_BODY_MEASURE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_SEEK_ZST, SPV_BODY_SEEK_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_ADOPT_ZST, SPV_BODY_ADOPT_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_BRINK_ZST, SPV_BODY_BRINK_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_PRESS_ZST, SPV_BODY_PRESS_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_BRACE_ZST, SPV_BODY_BRACE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_ALLOC_PLANES_ZST, SPV_BODY_ALLOC_PLANES_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_SCATTER_PLANES_ZST, SPV_BODY_SCATTER_PLANES_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_STOP_ZST, SPV_BODY_STOP_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_STOP_HEAVY_ZST, SPV_BODY_STOP_HEAVY_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_SETTLE_ZST, SPV_BODY_SETTLE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_PLAN_CHECK_ZST, SPV_BODY_PLAN_CHECK_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_PLAN_PLAN_ZST, SPV_BODY_PLAN_PLAN_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_PLAN_PLAN_HEAVY_ZST, SPV_BODY_PLAN_PLAN_HEAVY_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_SHARP_SHARPEN_ZST, SPV_BODY_SHARP_SHARPEN_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_SHARP_SHARPEN_CORNERS_ZST, SPV_BODY_SHARP_SHARPEN_CORNERS_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_FENCE_FENCE_ZST, SPV_BODY_FENCE_FENCE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_FENCE_FENCE_HEAVY_ZST, SPV_BODY_FENCE_FENCE_HEAVY_ZST, mut scratch)
+    se_check_zst_pair(MSL_BODY_FENCE_RELEASE_ZST, SPV_BODY_FENCE_RELEASE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_AIM_ZST, SPV_CC_AIM_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_CHECK_STRAY_ZST, SPV_CC_CHECK_STRAY_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_KEEP_ZST, SPV_CC_KEEP_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_FIND_ZST, SPV_CC_FIND_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_COMPARE_ZST, SPV_CC_COMPARE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_COMPARE_LATE_ZST, SPV_CC_COMPARE_LATE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_CHECK_LATE_STRAY_ZST, SPV_CC_CHECK_LATE_STRAY_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_TOUCH_ZST, SPV_CC_TOUCH_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_SOLVE_ZST, SPV_CC_SOLVE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_SETTLE_ZST, SPV_CC_SETTLE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_APPLY_ZST, SPV_CC_APPLY_ZST, mut scratch)
+    se_check_zst_pair(MSL_CC_APPLY_LAST_ZST, SPV_CC_APPLY_LAST_ZST, mut scratch)
+    se_check_zst_pair(MSL_TANGLE_RELEASE_ZST, SPV_TANGLE_RELEASE_ZST, mut scratch)
+    se_check_zst_pair(MSL_TANGLE_CROSS_FACES_ZST, SPV_TANGLE_CROSS_FACES_ZST, mut scratch)
+    se_check_zst_pair(MSL_TANGLE_PULL_ZST, SPV_TANGLE_PULL_ZST, mut scratch)
+    se_check_zst_pair(MSL_TANGLE_COME_OUT_ZST, SPV_TANGLE_COME_OUT_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_SEARCH_ZST, SPV_CCPLAN_PLAN_SEARCH_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_STRAY_ZST, SPV_CCPLAN_PLAN_STRAY_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_LATE_ZST, SPV_CCPLAN_PLAN_LATE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_COMPARE_ZST, SPV_CCPLAN_PLAN_COMPARE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_ZST, SPV_CCPLAN_PLAN_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_CHECK_ZST, SPV_CCPLAN_PLAN_CHECK_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_ZONES_ZST, SPV_CCPLAN_PLAN_ZONES_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_PULL_ZST, SPV_CCPLAN_PLAN_PULL_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_WATCH_ZST, SPV_CCPLAN_PLAN_WATCH_ZST, mut scratch)
+    se_check_zst_pair(MSL_CCPLAN_PLAN_FINISH_ZST, SPV_CCPLAN_PLAN_FINISH_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_KEEP_IN_PATH_ZST, SPV_GUARD_KEEP_IN_PATH_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_CHECK_ZST, SPV_GUARD_CHECK_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_CUT_ZST, SPV_GUARD_CUT_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_CUT_HELD_ZST, SPV_GUARD_CUT_HELD_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_YIELD_HELD_ZST, SPV_GUARD_YIELD_HELD_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_YIELD_WAY_ZST, SPV_GUARD_YIELD_WAY_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_UNTIE_ZST, SPV_GUARD_UNTIE_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_TIE_ZST, SPV_GUARD_TIE_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_SHORTEN_ZST, SPV_GUARD_SHORTEN_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_GATHER_ZST, SPV_GUARD_GATHER_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_CARRY_ZST, SPV_GUARD_CARRY_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_CLEAR_TOTALS_ZST, SPV_GUARD_CLEAR_TOTALS_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_WATCH_ZST, SPV_GUARD_WATCH_ZST, mut scratch)
+    se_check_zst_pair(MSL_GUARD_FINISH_ZST, SPV_GUARD_FINISH_ZST, mut scratch)
+    se_check_zst_pair(MSL_FABRIC_DISTANCE_RULE_ZST, SPV_FABRIC_DISTANCE_RULE_ZST, mut scratch)
+    se_check_zst_pair(MSL_FABRIC_HINGE_ZST, SPV_FABRIC_HINGE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CLOTH_PREDICT_ZST, SPV_CLOTH_PREDICT_ZST, mut scratch)
+    se_check_zst_pair(MSL_FABRIC_CURVATURE_ZST, SPV_FABRIC_CURVATURE_ZST, mut scratch)
+    se_check_zst_pair(MSL_FABRIC_STRAIN_ZST, SPV_FABRIC_STRAIN_ZST, mut scratch)
+    se_check_zst_pair(MSL_CLOTH_SCATTER_ZST, SPV_CLOTH_SCATTER_ZST, mut scratch)
+    se_check_zst_pair(MSL_FABRIC_POLISH_ZST, SPV_FABRIC_POLISH_ZST, mut scratch)
+    se_check_zst_pair(MSL_FABRIC_RESIDUAL_ZST, SPV_FABRIC_RESIDUAL_ZST, mut scratch)
+    se_check_zst_pair(MSL_FABRIC_RECOVER_ZST, SPV_FABRIC_RECOVER_ZST, mut scratch)
+    se_check_zst_pair(MSL_CLOTH_RESOLVE_ZST, SPV_CLOTH_RESOLVE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CLOTH_FINISH_ZST, SPV_CLOTH_FINISH_ZST, mut scratch)
+    se_check_zst_pair(MSL_CLOTH_FREEZE_ZST, SPV_CLOTH_FREEZE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CLOTH_REFRESH_ZST, SPV_CLOTH_REFRESH_ZST, mut scratch)
+    se_check_zst_pair(MSL_CLOTH_ACCELERATE_ZST, SPV_CLOTH_ACCELERATE_ZST, mut scratch)
+    se_check_zst_pair(MSL_TET_TETRA_ZST, SPV_TET_TETRA_ZST, mut scratch)
+    se_check_zst_pair(MSL_TET_EMBED_ZST, SPV_TET_EMBED_ZST, mut scratch)
+    se_check_zst_pair(MSL_STEP_PREDICT_ZST, SPV_STEP_PREDICT_ZST, mut scratch)
+    se_check_zst_pair(MSL_STEP_FINISH_ZST, SPV_STEP_FINISH_ZST, mut scratch)
+    se_check_zst_pair(MSL_STEP_FENCE_ZST, SPV_STEP_FENCE_ZST, mut scratch)
+    se_check_zst_pair(MSL_LAYER_SOLVE_ZST, SPV_LAYER_SOLVE_ZST, mut scratch)
+    se_check_zst_pair(MSL_COLLIDER_WORLD_MOTION_ZST, SPV_COLLIDER_WORLD_MOTION_ZST, mut scratch)
+    se_check_zst_pair(MSL_PARITY_VERIFY_ZST, SPV_PARITY_VERIFY_ZST, mut scratch)
+    se_check_zst_pair(MSL_SKIN_DEFORM_ZST, SPV_SKIN_DEFORM_ZST, mut scratch)
+    se_check_zst_pair(MSL_SKIN_MEASURE_ZST, SPV_SKIN_MEASURE_ZST, mut scratch)
+    se_check_zst_pair(MSL_SKIN_UPDATE_STEPS_ZST, SPV_SKIN_UPDATE_STEPS_ZST, mut scratch)
+    se_check_zst_pair(MSL_STREAM_MAIN_ZST, SPV_STREAM_MAIN_ZST, mut scratch)
+    se_check_zst_pair(MSL_ATTACH_SOLVE_ATTACH_ZST, SPV_ATTACH_SOLVE_ATTACH_ZST, mut scratch)
+    se_check_zst_pair(MSL_ATTACH_SOLVE_TIES_ZST, SPV_ATTACH_SOLVE_TIES_ZST, mut scratch)
+    se_check_zst_pair(MSL_SEAM_CLOSE_ZST, SPV_SEAM_CLOSE_ZST, mut scratch)
+    se_check_zst_pair(MSL_SEAM_CARRY_ZST, SPV_SEAM_CARRY_ZST, mut scratch)
+    se_check_zst_pair(MSL_CHAMBER_MEASURE_ZST, SPV_CHAMBER_MEASURE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CHAMBER_GATHER_ZST, SPV_CHAMBER_GATHER_ZST, mut scratch)
+    se_check_zst_pair(MSL_CHAMBER_ADD_ZST, SPV_CHAMBER_ADD_ZST, mut scratch)
+    se_check_zst_pair(MSL_CHAMBER_BALANCE_ZST, SPV_CHAMBER_BALANCE_ZST, mut scratch)
+    se_check_zst_pair(MSL_CHAMBER_INFLATE_ZST, SPV_CHAMBER_INFLATE_ZST, mut scratch)
+    se_check_zst_pair(MSL_AIR_PRESS_ZST, SPV_AIR_PRESS_ZST, mut scratch)
+    se_check_zst_pair(MSL_AIR_PUSH_ZST, SPV_AIR_PUSH_ZST, mut scratch)
+    se_check_zst_pair(MSL_BEND_MEASURE_ZST, SPV_BEND_MEASURE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BEND_GATHER_ZST, SPV_BEND_GATHER_ZST, mut scratch)
+    se_check_zst_pair(MSL_BEND_REANGLE_ZST, SPV_BEND_REANGLE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BEND_FOLLOW_ZST, SPV_BEND_FOLLOW_ZST, mut scratch)
+    se_check_zst_pair(MSL_BEND_TORQUE_ZST, SPV_BEND_TORQUE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BEND_PUSH_ZST, SPV_BEND_PUSH_ZST, mut scratch)
+    se_check_zst_pair(MSL_LEE_HIDE_ZST, SPV_LEE_HIDE_ZST, mut scratch)
+    se_check_zst_pair(MSL_COARSE_MEASURE_ZST, SPV_COARSE_MEASURE_ZST, mut scratch)
+    se_check_zst_pair(MSL_COARSE_GATHER_ZST, SPV_COARSE_GATHER_ZST, mut scratch)
+    se_check_zst_pair(MSL_COARSE_EASE_ZST, SPV_COARSE_EASE_ZST, mut scratch)
+    se_check_zst_pair(MSL_COARSE_SOLVE_ALL_ZST, SPV_COARSE_SOLVE_ALL_ZST, mut scratch)
+    se_check_zst_pair(MSL_COARSE_FOLLOW_ZST, SPV_COARSE_FOLLOW_ZST, mut scratch)
+    se_check_zst_pair(MSL_COARSE_PULL_ZST, SPV_COARSE_PULL_ZST, mut scratch)
+    se_check_zst_pair(MSL_MEMBRANE_SOLVE_ZST, SPV_MEMBRANE_SOLVE_ZST, mut scratch)
+    se_check_zst_pair(MSL_MEMBRANE_MERGE_ZST, SPV_MEMBRANE_MERGE_ZST, mut scratch)
+    se_check_zst_pair(MSL_MEMBRANE_BORDER_ZST, SPV_MEMBRANE_BORDER_ZST, mut scratch)
+    se_check_zst_pair(MSL_MEMBRANE_SETTLE_ZST, SPV_MEMBRANE_SETTLE_ZST, mut scratch)
+    se_check_zst_pair(MSL_MEMBRANE_SETTLE_DIRECT_ZST, SPV_MEMBRANE_SETTLE_DIRECT_ZST, mut scratch)
+    se_check_zst_pair(MSL_BVH_REFIT_OWN_ZST, SPV_BVH_REFIT_OWN_ZST, mut scratch)
+    se_check_zst_pair(MSL_BVH_REFIT_WAY_ZST, SPV_BVH_REFIT_WAY_ZST, mut scratch)
+    se_check_zst_pair(MSL_BVH_REFIT_CLOTH_ZST, SPV_BVH_REFIT_CLOTH_ZST, mut scratch)
+    se_check_zst_pair(MSL_BVH_REFIT_FRAME_ZST, SPV_BVH_REFIT_FRAME_ZST, mut scratch)
+    se_check_zst_pair(MSL_BVH_REFIT_WAY_RIDGE_ZST, SPV_BVH_REFIT_WAY_RIDGE_ZST, mut scratch)
+    se_check_zst_pair(MSL_BVH_REFIT_FRAME_RIDGE_ZST, SPV_BVH_REFIT_FRAME_RIDGE_ZST, mut scratch)
+}
+
+test "embedded shader zstd sha256 roundtrip for ba_cloth_gpu" {
+    se_roundtrip_all_zst()
+}

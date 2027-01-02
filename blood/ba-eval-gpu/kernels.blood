@@ -323,33 +323,49 @@ pub fn kernel_program(k: KernelKind) -> graphics.shaders.ComputeProgram {
     }
 }
 
-priv fn keb_msl(k: KernelKind) -> str {
-    match k {
-        .Armature => MSL_ARMATURE
-        .Normals => MSL_NORMALS
-        .Shrink => MSL_SHRINK
-        .ShrinkStream => MSL_SHRINK_STREAM
-        .Smooth => MSL_SMOOTH
-        .SmoothCorrective => MSL_SMOOTH_CORRECTIVE
-        .SmoothReconstruct => MSL_SMOOTH_RECONSTRUCT
-        .Subdiv => MSL_SUBDIV
-        .DisplaceAxis => MSL_DISPLACE_AXIS
-        .Overlap => MSL_OVERLAP
+priv fn keb_decompress(zst: [u8], kind: str) -> Result<Vec<u8>, Error> {
+    let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
+    match res {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(_) => .Err(err("invalid embedded ${kind} zstd payload"))
     }
 }
 
-priv fn keb_spv_b64(k: KernelKind) -> str {
-    match k {
-        .Armature => SPV_ARMATURE_B64
-        .Normals => SPV_NORMALS_B64
-        .Shrink => SPV_SHRINK_B64
-        .ShrinkStream => SPV_SHRINK_STREAM_B64
-        .Smooth => SPV_SMOOTH_B64
-        .SmoothCorrective => SPV_SMOOTH_CORRECTIVE_B64
-        .SmoothReconstruct => SPV_SMOOTH_RECONSTRUCT_B64
-        .Subdiv => SPV_SUBDIV_B64
-        .DisplaceAxis => SPV_DISPLACE_AXIS_B64
-        .Overlap => SPV_OVERLAP_B64
+priv fn keb_msl_bytes(k: KernelKind) -> Vec<u8> fails { Error } {
+    let res: Result<Vec<u8>, Error> = match k {
+        .Armature => keb_decompress(MSL_ARMATURE_ZST, "MSL")
+        .Normals => keb_decompress(MSL_NORMALS_ZST, "MSL")
+        .Shrink => keb_decompress(MSL_SHRINK_ZST, "MSL")
+        .ShrinkStream => keb_decompress(MSL_SHRINK_STREAM_ZST, "MSL")
+        .Smooth => keb_decompress(MSL_SMOOTH_ZST, "MSL")
+        .SmoothCorrective => keb_decompress(MSL_SMOOTH_CORRECTIVE_ZST, "MSL")
+        .SmoothReconstruct => keb_decompress(MSL_SMOOTH_RECONSTRUCT_ZST, "MSL")
+        .Subdiv => keb_decompress(MSL_SUBDIV_ZST, "MSL")
+        .DisplaceAxis => keb_decompress(MSL_DISPLACE_AXIS_ZST, "MSL")
+        .Overlap => keb_decompress(MSL_OVERLAP_ZST, "MSL")
+    }
+    match res {
+        .Ok(bytes) => move bytes
+        .Err(e) => fail e
+    }
+}
+
+priv fn keb_spv_bytes(k: KernelKind) -> Vec<u8> fails { Error } {
+    let res: Result<Vec<u8>, Error> = match k {
+        .Armature => keb_decompress(SPV_ARMATURE_ZST, "SPIR-V")
+        .Normals => keb_decompress(SPV_NORMALS_ZST, "SPIR-V")
+        .Shrink => keb_decompress(SPV_SHRINK_ZST, "SPIR-V")
+        .ShrinkStream => keb_decompress(SPV_SHRINK_STREAM_ZST, "SPIR-V")
+        .Smooth => keb_decompress(SPV_SMOOTH_ZST, "SPIR-V")
+        .SmoothCorrective => keb_decompress(SPV_SMOOTH_CORRECTIVE_ZST, "SPIR-V")
+        .SmoothReconstruct => keb_decompress(SPV_SMOOTH_RECONSTRUCT_ZST, "SPIR-V")
+        .Subdiv => keb_decompress(SPV_SUBDIV_ZST, "SPIR-V")
+        .DisplaceAxis => keb_decompress(SPV_DISPLACE_AXIS_ZST, "SPIR-V")
+        .Overlap => keb_decompress(SPV_OVERLAP_ZST, "SPIR-V")
+    }
+    match res {
+        .Ok(bytes) => move bytes
+        .Err(e) => fail e
     }
 }
 
@@ -375,25 +391,28 @@ pub fn kernel_module(k: KernelKind, metal: bool) -> graphics.dispatch.gpu.Kernel
         metal_slot: 0u32
         bytes: 16u32
     }
-    if metal {
-        let text = keb_msl(k)
-        return graphics.dispatch.gpu.KernelModule {
+    if std.os.target() is .MacOs {
+        if !metal {
+            fail err("${KernelKind.name(k)} SPIR-V is not embedded on macOS")
+        }
+        let bytes = keb_msl_bytes(k)?
+        graphics.dispatch.gpu.KernelModule {
             format: .Msl
             entry: "cs_main"
-            bytes: std.bytes.of_str(text)
+            bytes: move bytes
             params: .Some(params)
         }
-    }
-    let text = keb_spv_b64(k)
-    let encoded = std.bytes.of_str(text)
-    let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-        _ => fail err("invalid embedded SPIR-V base64")
-    }
-    graphics.dispatch.gpu.KernelModule {
-        format: .Spirv
-        entry: "main"
-        bytes: move decoded
-        params: .Some(params)
+    } else {
+        if metal {
+            fail err("${KernelKind.name(k)} MSL is not embedded on this target")
+        }
+        let bytes = keb_spv_bytes(k)?
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move bytes
+            params: .Some(params)
+        }
     }
 }
 

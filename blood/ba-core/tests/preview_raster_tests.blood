@@ -892,6 +892,164 @@ test "shader_sources emit slang" {
     }
 }
 
+priv fn tpr_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn tpr_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn tpr_msl_is_valid(msl: [u8]) -> bool {
+    if msl.is_empty() { return false }
+    let res: Result<str, std.Malformed> = try std.text.from_utf8(msl.to_vec())
+    match res {
+        .Ok(text) => text.starts_with("#include <metal_stdlib>") && text.contains("cs_main")
+        .Err(_) => false
+    }
+}
+
+priv fn tpr_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn tpr_check_zstd_pair(msl_zst: [u8], spv_zst: [u8]) {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    assert tpr_msl_is_valid(msl_bytes.view_of())
+    let msl_re = tpr_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert tpr_sha256_hex(msl_re.view_of()) == tpr_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        assert false
+        return
+    }
+    assert tpr_sha256_hex(msl_dec.view_of()) == tpr_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        assert false
+        return
+    }
+    assert !spv_bytes.is_empty()
+    assert tpr_spv_is_valid(spv_bytes.view_of())
+    let spv_re = tpr_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert tpr_sha256_hex(spv_re.view_of()) == tpr_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        assert false
+        return
+    }
+    assert tpr_sha256_hex(spv_dec.view_of()) == tpr_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn tpr_check_kernel_zst(name: str) {
+    match name {
+        "instance_cull" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_INSTANCE_CULL_ZST, ba_core.preview_raster.SPV_INSTANCE_CULL_ZST)
+        "instance_scatter" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_INSTANCE_SCATTER_ZST, ba_core.preview_raster.SPV_INSTANCE_SCATTER_ZST)
+        "point_cull" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_POINT_CULL_ZST, ba_core.preview_raster.SPV_POINT_CULL_ZST)
+        "point_scatter" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_POINT_SCATTER_ZST, ba_core.preview_raster.SPV_POINT_SCATTER_ZST)
+        "clear" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_CLEAR_ZST, ba_core.preview_raster.SPV_CLEAR_ZST)
+        "clip_setup" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_CLIP_SETUP_ZST, ba_core.preview_raster.SPV_CLIP_SETUP_ZST)
+        "clip_setup_cloud" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_CLIP_SETUP_CLOUD_ZST, ba_core.preview_raster.SPV_CLIP_SETUP_CLOUD_ZST)
+        "bin_count" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_BIN_COUNT_ZST, ba_core.preview_raster.SPV_BIN_COUNT_ZST)
+        "tri_size_work" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_TRI_SIZE_WORK_ZST, ba_core.preview_raster.SPV_TRI_SIZE_WORK_ZST)
+        "raster_depth" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_RASTER_DEPTH_ZST, ba_core.preview_raster.SPV_RASTER_DEPTH_ZST)
+        "raster_id" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_RASTER_ID_ZST, ba_core.preview_raster.SPV_RASTER_ID_ZST)
+        "raster_shade" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_RASTER_SHADE_ZST, ba_core.preview_raster.SPV_RASTER_SHADE_ZST)
+        "point_prepare" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_POINT_PREPARE_ZST, ba_core.preview_raster.SPV_POINT_PREPARE_ZST)
+        "point_depth" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_POINT_DEPTH_ZST, ba_core.preview_raster.SPV_POINT_DEPTH_ZST)
+        "point_id" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_POINT_ID_ZST, ba_core.preview_raster.SPV_POINT_ID_ZST)
+        "point_shade" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_POINT_SHADE_ZST, ba_core.preview_raster.SPV_POINT_SHADE_ZST)
+        "point_soft" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_POINT_SOFT_ZST, ba_core.preview_raster.SPV_POINT_SOFT_ZST)
+        "resolve_1x" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_RESOLVE_1X_ZST, ba_core.preview_raster.SPV_RESOLVE_1X_ZST)
+        "resolve_ssaa2x2" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_RESOLVE_SSAA2X2_ZST, ba_core.preview_raster.SPV_RESOLVE_SSAA2X2_ZST)
+        "comp_blur_h" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_COMP_BLUR_H_ZST, ba_core.preview_raster.SPV_COMP_BLUR_H_ZST)
+        "comp_blur_v" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_COMP_BLUR_V_ZST, ba_core.preview_raster.SPV_COMP_BLUR_V_ZST)
+        "comp_alpha_over" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_COMP_ALPHA_OVER_ZST, ba_core.preview_raster.SPV_COMP_ALPHA_OVER_ZST)
+        "comp_exposure_gamma" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_COMP_EXPOSURE_GAMMA_ZST, ba_core.preview_raster.SPV_COMP_EXPOSURE_GAMMA_ZST)
+        "comp_mix" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_COMP_MIX_ZST, ba_core.preview_raster.SPV_COMP_MIX_ZST)
+        "comp_glare_threshold" => tpr_check_zstd_pair(ba_core.preview_raster.MSL_COMP_GLARE_THRESHOLD_ZST, ba_core.preview_raster.SPV_COMP_GLARE_THRESHOLD_ZST)
+        _ => assert false
+    }
+}
+
+priv fn tpr_check_kernel_bundle(name: str, hash: str) -> Result<(), ba_core.Error> {
+    assert ba_core.preview_raster.kernel_hash(name) == hash
+    let msl = ba_core.preview_raster.kernel_msl_bytes(name)?
+    assert !msl.is_empty()
+    assert tpr_msl_is_valid(msl.view_of())
+    let spv = ba_core.preview_raster.kernel_spv_bytes(name)?
+    assert !spv.is_empty()
+    assert tpr_spv_is_valid(spv.view_of())
+    tpr_check_kernel_zst(name)
+    .Ok(())
+}
+
+test "preview raster embedded shader zstd sha256 roundtrip" {
+    provide { std.sys.Host } {
+        let preview = ba_core.preview_raster.emit_all_slang()
+        let comp = ba_core.compositor.emit_comp_slang()
+        assert preview.len() == 19u64
+        assert comp.len() == 6u64
+        let i = 0u64
+        while i < preview.len() {
+            let (name, slang, hash) = preview[i]
+            assert slang.len() > 0u64
+            tpr_check_kernel_bundle(name, hash)?
+            i += 1u64
+        }
+        let j = 0u64
+        while j < comp.len() {
+            let (name, slang, hash) = comp[j]
+            assert slang.len() > 0u64
+            tpr_check_kernel_bundle(name, hash)?
+            j += 1u64
+        }
+        if std.os.target() is .MacOs {
+            let good_mac = ba_core.preview_raster.kernel_module("clear", false)
+            match good_mac {
+                .Ok(module) => assert module.bytes.len() > 0u64
+                .Err(e) => {
+                    assert e.message.len() > 0u64
+                    assert false
+                }
+            }
+            let bad_mac = ba_core.preview_raster.kernel_module("clear", true)
+            match bad_mac {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.len() > 0u64
+            }
+        } else {
+            let good_native = ba_core.preview_raster.kernel_module("clear", true)
+            match good_native {
+                .Ok(module) => assert module.bytes.len() > 0u64
+                .Err(e) => {
+                    assert e.message.len() > 0u64
+                    assert false
+                }
+            }
+            let bad_native = ba_core.preview_raster.kernel_module("clear", false)
+            match bad_native {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.len() > 0u64
+            }
+        }
+    }
+}
+
 test "cpu raster cube workbench clay flat smooth matcap" {
     let cam = tpr_persp_camera()
     let st_clay = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)

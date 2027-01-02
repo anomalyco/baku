@@ -160,14 +160,14 @@ priv fn mem_ensure_solve(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_membrane_solve: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_MEMBRANE_SOLVE_ZST } else { ba_cloth_gpu.SPV_MEMBRANE_SOLVE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_membrane_solve(),
         ba_cloth_gpu.garment.PW_MEMBRANE_SOLVE,
-        ba_cloth_gpu.MSL_MEMBRANE_SOLVE,
-        ba_cloth_gpu.SPV_MEMBRANE_SOLVE_B64,
+        zst_membrane_solve,
     )?
 }
 
@@ -179,14 +179,14 @@ priv fn mem_ensure_merge(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_membrane_merge: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_MEMBRANE_MERGE_ZST } else { ba_cloth_gpu.SPV_MEMBRANE_MERGE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_membrane_merge(),
         ba_cloth_gpu.garment.PW_MEMBRANE_MERGE,
-        ba_cloth_gpu.MSL_MEMBRANE_MERGE,
-        ba_cloth_gpu.SPV_MEMBRANE_MERGE_B64,
+        zst_membrane_merge,
     )?
 }
 
@@ -198,14 +198,14 @@ priv fn mem_ensure_border(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_membrane_border: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_MEMBRANE_BORDER_ZST } else { ba_cloth_gpu.SPV_MEMBRANE_BORDER_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_membrane_border(),
         ba_cloth_gpu.garment.PW_MEMBRANE_BORDER,
-        ba_cloth_gpu.MSL_MEMBRANE_BORDER,
-        ba_cloth_gpu.SPV_MEMBRANE_BORDER_B64,
+        zst_membrane_border,
     )?
 }
 
@@ -217,14 +217,14 @@ priv fn mem_ensure_settle(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_membrane_settle: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_MEMBRANE_SETTLE_ZST } else { ba_cloth_gpu.SPV_MEMBRANE_SETTLE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_membrane_settle(),
         ba_cloth_gpu.garment.PW_MEMBRANE_SETTLE,
-        ba_cloth_gpu.MSL_MEMBRANE_SETTLE,
-        ba_cloth_gpu.SPV_MEMBRANE_SETTLE_B64,
+        zst_membrane_settle,
     )?
 }
 
@@ -236,14 +236,14 @@ priv fn mem_ensure_settle_direct(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_membrane_settle_direct: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_MEMBRANE_SETTLE_DIRECT_ZST } else { ba_cloth_gpu.SPV_MEMBRANE_SETTLE_DIRECT_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_membrane_settle_direct(),
         ba_cloth_gpu.garment.PW_MEMBRANE_SETTLE_DIRECT,
-        ba_cloth_gpu.MSL_MEMBRANE_SETTLE_DIRECT,
-        ba_cloth_gpu.SPV_MEMBRANE_SETTLE_DIRECT_B64,
+        zst_membrane_settle_direct,
     )?
 }
 

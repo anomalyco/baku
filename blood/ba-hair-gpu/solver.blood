@@ -302,30 +302,38 @@ priv fn slv_pick_words(which: u32, n: u64) -> u32 {
     PW_RODS_SOLVE
 }
 
-priv fn slv_pick_msl(which: u32, n: u64) -> str {
+priv fn slv_make_msl_module(
+    backend: graphics.gpu.BackendKind,
+    which: u32,
+    n: u64,
+) -> graphics.dispatch.gpu.KernelModule fails { Error } {
     if which == 0u32 {
-        if n == 16u64 { return MSL_RODS_SCATTER_16.clone() }
-        if n == 64u64 { return MSL_RODS_SCATTER_64.clone() }
-        if n == 128u64 { return MSL_RODS_SCATTER_128.clone() }
-        return MSL_RODS_SCATTER.clone()
+        if n == 16u64 { return make_kernel_module(backend, MSL_RODS_SCATTER_16_ZST)? }
+        if n == 64u64 { return make_kernel_module(backend, MSL_RODS_SCATTER_64_ZST)? }
+        if n == 128u64 { return make_kernel_module(backend, MSL_RODS_SCATTER_128_ZST)? }
+        return make_kernel_module(backend, MSL_RODS_SCATTER_ZST)?
     }
-    if n == 16u64 { return MSL_RODS_SOLVE_16.clone() }
-    if n == 64u64 { return MSL_RODS_SOLVE_64.clone() }
-    if n == 128u64 { return MSL_RODS_SOLVE_128.clone() }
-    MSL_RODS_SOLVE.clone()
+    if n == 16u64 { return make_kernel_module(backend, MSL_RODS_SOLVE_16_ZST)? }
+    if n == 64u64 { return make_kernel_module(backend, MSL_RODS_SOLVE_64_ZST)? }
+    if n == 128u64 { return make_kernel_module(backend, MSL_RODS_SOLVE_128_ZST)? }
+    return make_kernel_module(backend, MSL_RODS_SOLVE_ZST)?
 }
 
-priv fn slv_pick_spv(which: u32, n: u64) -> str {
+priv fn slv_make_spv_module(
+    backend: graphics.gpu.BackendKind,
+    which: u32,
+    n: u64,
+) -> graphics.dispatch.gpu.KernelModule fails { Error } {
     if which == 0u32 {
-        if n == 16u64 { return SPV_RODS_SCATTER_16_B64.clone() }
-        if n == 64u64 { return SPV_RODS_SCATTER_64_B64.clone() }
-        if n == 128u64 { return SPV_RODS_SCATTER_128_B64.clone() }
-        return SPV_RODS_SCATTER_B64.clone()
+        if n == 16u64 { return make_kernel_module(backend, SPV_RODS_SCATTER_16_ZST)? }
+        if n == 64u64 { return make_kernel_module(backend, SPV_RODS_SCATTER_64_ZST)? }
+        if n == 128u64 { return make_kernel_module(backend, SPV_RODS_SCATTER_128_ZST)? }
+        return make_kernel_module(backend, SPV_RODS_SCATTER_ZST)?
     }
-    if n == 16u64 { return SPV_RODS_SOLVE_16_B64.clone() }
-    if n == 64u64 { return SPV_RODS_SOLVE_64_B64.clone() }
-    if n == 128u64 { return SPV_RODS_SOLVE_128_B64.clone() }
-    SPV_RODS_SOLVE_B64.clone()
+    if n == 16u64 { return make_kernel_module(backend, SPV_RODS_SOLVE_16_ZST)? }
+    if n == 64u64 { return make_kernel_module(backend, SPV_RODS_SOLVE_64_ZST)? }
+    if n == 128u64 { return make_kernel_module(backend, SPV_RODS_SOLVE_128_ZST)? }
+    return make_kernel_module(backend, SPV_RODS_SOLVE_ZST)?
 }
 
 priv fn slv_ensure(
@@ -346,11 +354,13 @@ priv fn slv_ensure(
     }
     let prog = slv_pick_prog(which, n)
     let pw = slv_pick_words(which, n)
-    let msl = slv_pick_msl(which, n)
-    let spv = slv_pick_spv(which, n)
     let manifest = make_manifest(prog, pw)?
     let backend = graphics.gpu.Gpu.capabilities().backend
-    let module = make_kernel_module(backend, msl, spv)?
+    let module = if std.os.target() is .MacOs {
+        slv_make_msl_module(backend, which, n)?
+    } else {
+        slv_make_spv_module(backend, which, n)?
+    }
     let sig = try {
         runner.set_compiled_kernel(name, manifest, module)?
     } catch {

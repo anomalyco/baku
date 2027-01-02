@@ -130,23 +130,36 @@ priv fn gpu_check_buffer_limit(name: str, bytes: u64, max_bytes: u64) fails { Er
     }
 }
 
-priv fn gpu_bake_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
-    if metal {
+priv fn gpu_zstd_module(
+    metal: bool,
+    label: str,
+    zst: [u8],
+    ubo_bytes: u32,
+) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    if std.os.target() is .MacOs {
+        if !metal {
+            fail err("${label} SPIR-V is not embedded on macOS")
+        }
+        let decoded = std.compress.zstd.decompress(zst, std.u64.MAX) catch {
+            _ => fail err("${label} MSL zstd payload is invalid")
+        }
         graphics.dispatch.gpu.KernelModule {
             format: .Msl
             entry: "cs_main"
-            bytes: std.bytes.of_str(MSL_BAKE)
+            bytes: move decoded
             params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
                 group: 0u32
                 binding: 0u32
                 metal_slot: 0u32
-                bytes: 112u32
+                bytes: ubo_bytes
             })
         }
     } else {
-        let encoded = std.bytes.of_str(SPV_BAKE_B64)
-        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-            _ => fail err("bake.main SPIR-V base64 is invalid")
+        if metal {
+            fail err("${label} MSL is not embedded on this target")
+        }
+        let decoded = std.compress.zstd.decompress(zst, std.u64.MAX) catch {
+            _ => fail err("${label} SPIR-V zstd payload is invalid")
         }
         graphics.dispatch.gpu.KernelModule {
             format: .Spirv
@@ -156,39 +169,7 @@ priv fn gpu_bake_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails
                 group: 0u32
                 binding: 0u32
                 metal_slot: 0u32
-                bytes: 112u32
-            })
-        }
-    }
-}
-
-priv fn gpu_pad_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
-    if metal {
-        graphics.dispatch.gpu.KernelModule {
-            format: .Msl
-            entry: "cs_main"
-            bytes: std.bytes.of_str(MSL_PAD)
-            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
-                group: 0u32
-                binding: 0u32
-                metal_slot: 0u32
-                bytes: 16u32
-            })
-        }
-    } else {
-        let encoded = std.bytes.of_str(SPV_PAD_B64)
-        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-            _ => fail err("bake.pad SPIR-V base64 is invalid")
-        }
-        graphics.dispatch.gpu.KernelModule {
-            format: .Spirv
-            entry: "main"
-            bytes: move decoded
-            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
-                group: 0u32
-                binding: 0u32
-                metal_slot: 0u32
-                bytes: 16u32
+                bytes: ubo_bytes
             })
         }
     }
@@ -201,7 +182,8 @@ priv fn gpu_ensure_kernels(
 ) needs { graphics.gpu.Gpu } fails { Error } {
     let metal = caps.backend is .Metal
     if cache.bake_sig is .None {
-        let module = gpu_bake_module(metal)?
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_BAKE_ZST } else { SPV_BAKE_ZST }
+        let module = gpu_zstd_module(metal, "bake.main", zst, 112u32)?
         let sig = try {
             runner.set_kernel("bake.main", prog_bake(), module)?
         } catch {
@@ -210,7 +192,8 @@ priv fn gpu_ensure_kernels(
         cache.bake_sig = .Some(move sig)
     }
     if cache.pad_sig is .None {
-        let module = gpu_pad_module(metal)?
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_PAD_ZST } else { SPV_PAD_ZST }
+        let module = gpu_zstd_module(metal, "bake.pad", zst, 16u32)?
         let sig = try {
             runner.set_kernel("bake.pad", prog_pad(), module)?
         } catch {
