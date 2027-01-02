@@ -189,6 +189,12 @@ pub struct WorkerLink {
     pub last_ping_ms: u64,
     pub drop_pending: Vec<WorkerMsg>,
     pub peeked: Option<WorkerMsg>,
+    pub rx_buf: Vec<u8>,
+    pub rx_last_ms: u64,
+    pub tx_buf: Vec<u8>,
+    pub tx_off: u64,
+    pub tx_since_ms: u64,
+    pub session_active: bool,
 }
 
 pub struct WorkerWork {
@@ -1251,32 +1257,6 @@ pub fn worker_tp_write_all(stream: u64, data: [u8], timeout_ms: i64) -> () needs
     }
 }
 
-pub fn worker_tp_try_read(stream: u64, n: u64, timeout_ms: i64) -> Option<Vec<u8>> needs { FarmTransport } fails { FarmError } {
-    let out = Vec.with_capacity<u8>(n)
-    let done: u64 = 0u64
-    while done < n {
-        let want = if n - done > 65536u64 { 65536u64 } else { n - done }
-        let buf = Vec.filled(want, 0u8)
-        let wait: i64 = if done == 0u64 { timeout_ms } else { READER_IDLE_MS.to_i64() }
-        let r = try { FarmTransport.read(stream, mut buf, wait)? } catch {
-            TransportError { kind, code, message } => {
-                match kind {
-                    .Timeout => if done == 0u64 { return .None } else { fail worker_tp_conv(kind, code, message) },
-                    .Again => if done == 0u64 { return .None } else { fail worker_tp_conv(kind, code, message) },
-                    _ => fail worker_tp_conv(kind, code, message),
-                }
-            }
-        }
-        if r == 0u64 {
-            if done == 0u64 { return .None }
-            fail farm_err(.Closed, "peer closed the stream mid-header")
-        }
-        out.push_bytes(buf[0u64..r])
-        done = done + r
-    }
-    .Some(out)
-}
-
 pub fn worker_fs_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
@@ -1438,7 +1418,13 @@ priv fn worker_connect_cleanup(stream: u64, conn: u64, w: WorkerState) needs { F
     }
 }
 
-pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs { FarmTransport } fails { FarmError } {
+priv fn worker_link_close_control(conn: u64) -> () needs { FarmTransport } {
+    if conn != 0u64 && !worker_conn_revoked(conn) && !worker_conn_closed(conn) {
+        worker_tp_close_conn_quiet(conn, 1u32, b"control")
+    }
+}
+
+priv fn worker_link_encode(link: WorkerLink, tag: u8, body: [u8]) -> Vec<u8> fails { FarmError } {
     let flen = 18u64 + body.len()
     if flen > worker_MAX_CONTROL {
         fail farm_err(.Protocol, "control frame of ${flen} bytes exceeds the 32 MiB limit")
@@ -1450,7 +1436,127 @@ pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs {
     w.put_u64_be(link.epoch)
     w.put_u64_be(link.send_seq)
     w.put_raw(body)
-    let bytes = BinWriter.into_vec(move w)
+    BinWriter.into_vec(move w)
+}
+
+// Flush any pending non-blocking heartbeat frame without waiting. Closes the
+// connection if the stream errors, returns 0, or makes no progress for
+// WRITER_TIMEOUT_MS.
+pub fn worker_link_flush_tx_nb(mut link: WorkerLink) -> bool needs { FarmTransport, std.sys.Clock } {
+    if link.conn == 0u64 || link.stream == 0u64 { return true }
+    while link.tx_off < link.tx_buf.len() {
+        let total = link.tx_buf.len()
+        let res: Result<Option<u64>, TransportError> = try {
+            .Ok(.Some(FarmTransport.write(link.stream, link.tx_buf[link.tx_off..total], 0i64)?))
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .Ok(.None)
+                } else {
+                    .Err(TransportError { kind: kind, code: code, message: message })
+                }
+            },
+        }
+        match move res {
+            .Ok(.Some(0u64)) => {
+                worker_link_close_control(link.conn)
+                return false
+            },
+            .Ok(.Some(n)) => {
+                link.tx_off = link.tx_off + n
+                link.tx_since_ms = worker_now_ms()
+            },
+            .Ok(.None) => {
+                let now = worker_now_ms()
+                if link.tx_since_ms > 0u64 && now.saturating_sub(link.tx_since_ms) > WRITER_TIMEOUT_MS {
+                    worker_link_close_control(link.conn)
+                    return false
+                }
+                return true
+            },
+            .Err(_) => {
+                worker_link_close_control(link.conn)
+                return false
+            },
+        }
+    }
+    if link.tx_buf.len() > 0u64 {
+        link.tx_buf = Vec.new<u8>()
+        link.tx_off = 0u64
+        link.tx_since_ms = 0u64
+    }
+    true
+}
+
+// Send a PING or PONG without blocking. At most one heartbeat frame is held in
+// link.tx_buf when the control stream is backpressured; send_seq advances as
+// soon as the frame is committed to tx_buf, and worker_link_send drains tx_buf
+// before writing any subsequent frame.
+priv fn worker_link_send_heartbeat_nb(mut link: WorkerLink, m: WorkerMsg) -> bool needs { FarmTransport, std.sys.Clock } {
+    if link.conn == 0u64 || link.stream == 0u64 { return true }
+    if !worker_link_flush_tx_nb(mut link) { return false }
+    if link.tx_off < link.tx_buf.len() {
+        // A prior heartbeat is already queued waiting for send-buffer room.
+        return true
+    }
+    let body = worker_msg_body(m)
+    let enc: Result<Vec<u8>, FarmError> = try {
+        .Ok(worker_link_encode(link, m.tag, body)?)
+    } catch {
+        FarmError { kind, message, where_at, fix } => .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix }),
+    }
+    let bytes = match move enc {
+        .Ok(b) => b,
+        .Err(_) => {
+            worker_link_close_control(link.conn)
+            return false
+        },
+    }
+    link.tx_buf = move bytes
+    link.tx_off = 0u64
+    link.tx_since_ms = worker_now_ms()
+    link.send_seq = link.send_seq + 1u64
+    worker_link_flush_tx_nb(mut link)
+}
+
+pub fn worker_link_send_ping_nb(mut link: WorkerLink) -> bool needs { FarmTransport, std.sys.Clock } {
+    let m = WorkerMsg.empty()
+    let ping = WorkerMsg { tag: 6u8, n1: worker_now_ms() ^ 11400714819323198485u64, ids: Vec.new<Id16>(), ..m }
+    if !worker_link_send_heartbeat_nb(mut link, ping) {
+        return false
+    }
+    if link.tx_off >= link.tx_buf.len() {
+        link.last_ping_ms = worker_now_ms()
+    }
+    true
+}
+
+priv fn worker_link_reply_ping_nb(mut link: WorkerLink, m: WorkerMsg) -> bool needs { FarmTransport, std.sys.Clock } {
+    let pong = WorkerMsg { tag: 7u8, n1: m.n1, ids: m.ids.clone(), ..m.clone() }
+    worker_link_send_heartbeat_nb(mut link, pong)
+}
+
+pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs { FarmTransport } fails { FarmError } {
+    while link.tx_off < link.tx_buf.len() {
+        let total = link.tx_buf.len()
+        let n = try { FarmTransport.write(link.stream, link.tx_buf[link.tx_off..total], WRITER_TIMEOUT_MS.to_i64())? } catch {
+            TransportError { kind, code, message } => {
+                worker_link_close_control(link.conn)
+                fail worker_tp_conv(kind, code, message)
+            },
+        }
+        if n == 0u64 {
+            worker_link_close_control(link.conn)
+            fail farm_err(.Closed, "peer stopped accepting stream bytes")
+        }
+        link.tx_off = link.tx_off + n
+    }
+    if link.tx_buf.len() > 0u64 {
+        link.tx_buf = Vec.new<u8>()
+        link.tx_off = 0u64
+        link.tx_since_ms = 0u64
+    }
+    let bytes = worker_link_encode(link, tag, body)?
     worker_tp_write_all(link.stream, bytes.view_of(), WRITER_TIMEOUT_MS.to_i64())?
     link.send_seq = link.send_seq + 1u64
 }
@@ -1460,22 +1566,7 @@ pub fn worker_link_send_msg(mut link: WorkerLink, m: WorkerMsg) -> () needs { Fa
     worker_link_send(mut link, m.tag, body)?
 }
 
-pub fn worker_link_recv(mut link: WorkerLink, timeout_ms: i64) -> Option<WorkerMsg> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
-    if link.peeked is .Some(_) {
-        let taken = std.mem.replace(mut link.peeked, Option<WorkerMsg>.None)
-        return taken
-    }
-    worker_link_recv_raw(mut link, timeout_ms)?
-}
-
-priv fn worker_link_recv_raw(mut link: WorkerLink, timeout_ms: i64) -> Option<WorkerMsg> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
-    let hdr = worker_tp_try_read(link.stream, 4u64, timeout_ms)?
-    let .Some(hbytes) = hdr else { return .None }
-    let flen = std.bytes.load_u32_be(hbytes.view_of(), 0u64).to_u64()
-    if flen < 18u64 || flen > worker_MAX_CONTROL {
-        fail farm_err(.Protocol, "control frame length ${flen} outside 18..=${worker_MAX_CONTROL}")
-    }
-    let rest = worker_tp_read_exact(link.stream, flen, READER_IDLE_MS.to_i64())?
+priv fn worker_link_decode_frame(mut link: WorkerLink, rest: [u8], flen: u64) -> WorkerMsg needs { std.sys.Clock } fails { FarmError } {
     if rest.len() < 18u64 {
         fail farm_err(.Protocol, "control frame shorter than its header")
     }
@@ -1484,8 +1575,8 @@ priv fn worker_link_recv_raw(mut link: WorkerLink, timeout_ms: i64) -> Option<Wo
         fail farm_err(.Protocol, "control frame version ${version} is not 1")
     }
     let tag = rest[1u64]
-    let epoch = std.bytes.load_u64_be(rest.view_of(), 2u64)
-    let seq = std.bytes.load_u64_be(rest.view_of(), 10u64)
+    let epoch = std.bytes.load_u64_be(rest, 2u64)
+    let seq = std.bytes.load_u64_be(rest, 10u64)
     if seq != link.recv_seq {
         fail farm_err(.Protocol, "control sequence ${seq}, expected ${link.recv_seq}")
     }
@@ -1502,8 +1593,145 @@ priv fn worker_link_recv_raw(mut link: WorkerLink, timeout_ms: i64) -> Option<Wo
     link.recv_seq = link.recv_seq + 1u64
     link.last_recv_ms = worker_now_ms()
     let body = rest[18u64..flen]
-    let msg = worker_msg_decode(tag, body)?
-    .Some(msg)
+    worker_msg_decode(tag, body)?
+}
+
+priv fn worker_link_rx_target(link: WorkerLink) -> u64 fails { FarmError } {
+    if link.rx_buf.len() < 4u64 {
+        return 4u64
+    }
+    let flen = std.bytes.load_u32_be(link.rx_buf.view_of(), 0u64).to_u64()
+    if flen < 18u64 || flen > worker_MAX_CONTROL {
+        fail farm_err(.Protocol, "control frame length ${flen} outside 18..=${worker_MAX_CONTROL}")
+    }
+    4u64 + flen
+}
+
+// Strictly non-blocking incremental frame reader. Partial headers and bodies
+// stay in link.rx_buf across calls; never reads past the end of one frame.
+priv fn worker_link_try_recv_nb(mut link: WorkerLink) -> Option<WorkerMsg> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    loop {
+        let target = worker_link_rx_target(link)?
+        if link.rx_buf.len() >= target {
+            let flen = target - 4u64
+            let raw = std.mem.replace(mut link.rx_buf, Vec.new<u8>())
+            link.rx_last_ms = 0u64
+            return .Some(worker_link_decode_frame(mut link, raw[4u64..target], flen)?)
+        }
+        let need = target - link.rx_buf.len()
+        let want = if need > 65536u64 { 65536u64 } else { need }
+        let buf = Vec.filled<u8>(want, 0u8)
+        let r_opt: Option<u64> = try {
+            .Some(FarmTransport.read(link.stream, mut buf, 0i64)?)
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .None
+                } else {
+                    fail worker_tp_conv(kind, code, message)
+                }
+            },
+        }
+        let .Some(r) = r_opt else {
+            if link.rx_buf.len() > 0u64 && link.rx_last_ms > 0u64 && worker_now_ms().saturating_sub(link.rx_last_ms) > READER_IDLE_MS {
+                fail farm_err(.Timeout, "timed out reading control frame from home")
+            }
+            return .None
+        }
+        if r == 0u64 {
+            if link.rx_buf.len() == 0u64 {
+                fail farm_err(.Closed, "home closed the control stream")
+            }
+            fail farm_err(.Closed, "peer closed the stream mid-frame")
+        }
+        link.rx_buf.push_bytes(buf[0u64..r])
+        let rx_now = worker_now_ms()
+        link.rx_last_ms = rx_now
+        link.last_recv_ms = rx_now
+    }
+}
+
+pub fn worker_link_recv(mut link: WorkerLink, timeout_ms: i64) -> Option<WorkerMsg> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    if link.tx_off < link.tx_buf.len() {
+        if !worker_link_flush_tx_nb(mut link) {
+            fail farm_err(.Closed, "home control stream write failed")
+        }
+    }
+    if link.peeked is .Some(_) {
+        let taken = std.mem.replace(mut link.peeked, Option<WorkerMsg>.None)
+        return taken
+    }
+    worker_link_recv_raw(mut link, timeout_ms)?
+}
+
+priv fn worker_link_recv_raw(mut link: WorkerLink, timeout_ms: i64) -> Option<WorkerMsg> needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    if timeout_ms <= 0i64 {
+        return worker_link_try_recv_nb(mut link)?
+    }
+    let first_deadline = worker_now_ms().saturating_add(timeout_ms.to_u64())
+    loop {
+        if worker_link_try_recv_nb(mut link)? is .Some(msg) {
+            return .Some(msg)
+        }
+        let now = worker_now_ms()
+        if link.session_active {
+            if !worker_link_flush_tx_nb(mut link) {
+                fail farm_err(.Closed, "home control stream write failed")
+            }
+            if now >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+                if !worker_link_send_ping_nb(mut link) {
+                    fail farm_err(.Closed, "home control stream write failed")
+                }
+            }
+        }
+        let mid_frame = link.rx_buf.len() > 0u64
+        let deadline = if mid_frame {
+            let base = if link.rx_last_ms > 0u64 { link.rx_last_ms } else { now }
+            base.saturating_add(READER_IDLE_MS)
+        } else {
+            first_deadline
+        }
+        if now >= deadline {
+            if mid_frame {
+                fail farm_err(.Timeout, "timed out reading control frame from home")
+            }
+            return .None
+        }
+        let rem = deadline - now
+        let cap = if link.tx_off < link.tx_buf.len() { 250u64 } else { HEARTBEAT_MS }
+        let wait_u = if rem < cap { rem } else { cap }
+        let wait_i: i64 = if wait_u == 0u64 { 1i64 } else { wait_u.to_i64() }
+        let target = worker_link_rx_target(link)?
+        let need = target - link.rx_buf.len()
+        let want = if need > 65536u64 { 65536u64 } else { need }
+        let buf = Vec.filled<u8>(want, 0u8)
+        let r_opt: Option<u64> = try {
+            .Some(FarmTransport.read(link.stream, mut buf, wait_i)?)
+        } catch {
+            TransportError { kind, code, message } => {
+                if kind == .Timeout || kind == .Again {
+                    .None
+                } else {
+                    fail worker_tp_conv(kind, code, message)
+                }
+            },
+        }
+        match r_opt {
+            .Some(0u64) => {
+                if link.rx_buf.len() == 0u64 {
+                    fail farm_err(.Closed, "home closed the control stream")
+                }
+                fail farm_err(.Closed, "peer closed the stream mid-frame")
+            },
+            .Some(r) => {
+                link.rx_buf.push_bytes(buf[0u64..r])
+                let rx_now = worker_now_ms()
+                link.rx_last_ms = rx_now
+                link.last_recv_ms = rx_now
+            },
+            .None => {},
+        }
+    }
 }
 
 pub fn worker_link_send_ping(mut link: WorkerLink, active: Vec<Id16>) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
@@ -1518,36 +1746,32 @@ pub fn worker_link_reply_ping(mut link: WorkerLink, m: WorkerMsg) -> () needs { 
 }
 
 // Drain queued non-actionable Home heartbeat/keepalive frames (PING, PONG,
-// PROGRESS, RENEW) without blocking, replying PONG to PING. Stops at the first
+// PROGRESS, RENEW) strictly without blocking (both reads and PONG writes use
+// timeout 0 with incremental rx_buf/tx_buf). Stops at the first complete
 // actionable frame and parks it in link.peeked so FIFO order and
 // `link.recv_seq - 1` stay exact for the caller's next worker_link_recv.
 // Returns 0 = no actionable frame, 1 = actionable frame parked, 2 = closed/error.
 pub fn worker_link_poll_actionable(mut link: WorkerLink) -> u8 needs { FarmTransport, std.sys.Clock } {
     if link.conn == 0u64 || link.stream == 0u64 { return 0u8 }
-    if link.peeked is .Some(_) { return 1u8 }
     if worker_conn_revoked(link.conn) || worker_conn_closed(link.conn) { return 2u8 }
+    if !worker_link_flush_tx_nb(mut link) { return 2u8 }
+    if link.peeked is .Some(_) { return 1u8 }
     loop {
         let res: Result<Option<WorkerMsg>, FarmError> = try {
-            .Ok(worker_link_recv_raw(mut link, 0i64)?)
+            .Ok(worker_link_try_recv_nb(mut link)?)
         } catch {
             FarmError { kind, message, where_at, fix } => .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix }),
         }
         let m_opt = match move res {
             .Ok(v) => v,
             .Err(_) => {
-                if !worker_conn_revoked(link.conn) && !worker_conn_closed(link.conn) {
-                    worker_tp_close_conn_quiet(link.conn, 1u32, b"control")
-                }
+                worker_link_close_control(link.conn)
                 return 2u8
             },
         }
         let .Some(m) = m_opt else { return 0u8 }
         if m.tag == 6u8 {
-            let ok = try { worker_link_reply_ping(mut link, m)?; true } catch { FarmError { .. } => false }
-            if !ok {
-                if !worker_conn_revoked(link.conn) && !worker_conn_closed(link.conn) {
-                    worker_tp_close_conn_quiet(link.conn, 1u32, b"control")
-                }
+            if !worker_link_reply_ping_nb(mut link, m) {
                 return 2u8
             }
             continue
@@ -2634,7 +2858,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             fail fe
         }
     }
-    let link = WorkerLink { conn: conn, stream: stream, epoch: 0u64, send_seq: 1u64, recv_seq: 1u64, alpn: alpn.clone(), metered: alpn == ALPN_RENDER_SWARM, native: w.native, last_recv_ms: worker_now_ms(), last_ping_ms: worker_now_ms(), drop_pending: Vec.new<WorkerMsg>(), peeked: .None }
+    let link = WorkerLink { conn: conn, stream: stream, epoch: 0u64, send_seq: 1u64, recv_seq: 1u64, alpn: alpn.clone(), metered: alpn == ALPN_RENDER_SWARM, native: w.native, last_recv_ms: worker_now_ms(), last_ping_ms: worker_now_ms(), drop_pending: Vec.new<WorkerMsg>(), peeked: .None, rx_buf: Vec.new<u8>(), rx_last_ms: 0u64, tx_buf: Vec.new<u8>(), tx_off: 0u64, tx_since_ms: 0u64, session_active: false }
     let sent = try { worker_link_send_msg(mut link, out_msg)?; true } catch {
         FarmError { kind, message, where_at, fix } => {
             let denied = worker_connect_denied(conn, pairing, message.clone())
@@ -3036,6 +3260,12 @@ pub fn worker_link_from_session(s: WorkerSession) -> WorkerLink needs { std.sys.
         last_ping_ms: worker_now_ms(),
         drop_pending: Vec.new<WorkerMsg>(),
         peeked: .None,
+        rx_buf: Vec.new<u8>(),
+        rx_last_ms: 0u64,
+        tx_buf: Vec.new<u8>(),
+        tx_off: 0u64,
+        tx_since_ms: 0u64,
+        session_active: true,
     }
 }
 
@@ -3316,7 +3546,6 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                     fail farm_err(.Cancelled, "worker stop requested during staging")
                 }
                 worker_pump_control(mut link, mut w, mut ss, 0i64)?
-                worker_accept_poll(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
                 if worker_conn_closed(link.conn) {
                     fail farm_err(.Closed, "home closed during staging")
                 }
