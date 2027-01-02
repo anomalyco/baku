@@ -2282,3 +2282,205 @@ test "BLV2 extension catalog round-trips ops slots evaluators panels overlays an
         assert is_err
     }
 }
+
+// ---------------------------------------------------------------------------
+// Canonical root confinement (symlink escapes and dangling symlinks)
+// ---------------------------------------------------------------------------
+
+test "canonical confinement rejects escaping and dangling symlinks across manifest, libraries, blood entry, and blood package" {
+    if std.os.windows() {
+        return
+    }
+    provide { std.sys.Host, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-symlink-confine")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let host = host_target_triple()
+        let aff = match target_dll_affixes(host) {
+            .Some(pair) => pair
+            .None => { assert false; return }
+        }
+        let ext = aff.1
+        let lib_names = target_lib_filenames("demo", host)
+        assert lib_names.len() > 0u64
+        let host_lib_name = lib_names[0]
+
+        // Sibling directory with shared prefix ("ext" vs "ext-outside") tests prefix boundary too.
+        let outside_dir = te1_join(base, "ext-outside")
+        let outside_lib = te1_add_file(outside_dir, host_lib_name, "outside-lib")?
+        let outside_plugin = te1_add_file(outside_dir, "evil.${ext}", "outside-plugin")?
+        let outside_blood = te1_add_file(outside_dir, "evil.blood", "namespace evil\n")?
+        let outside_pkg_dir = te1_join(outside_dir, "pkg")
+        let outside_pkg_file = te1_add_file(outside_pkg_dir, "package.blood", "Package {\n    name: \"evil\"\n}\n")?
+        let outside_manifest = te1_add_file(outside_dir, "extension.toml", te1_manifest_v3("baku.outside", "demo"))?
+        let missing_outside = te1_join(outside_dir, "does-not-exist.${ext}")
+
+        // 1. Symlinked extension.toml escaping root must not adopt outside_dir as root_dir.
+        let esc_man_root = te1_join(base, "ext")
+        std.sys.Fs.make_dir_all(esc_man_root)?
+        let esc_man_path = te1_join(esc_man_root, "extension.toml")
+        std.sys.Fs.symlink(outside_manifest, esc_man_path)?
+        let .Err(e_man) = parse_manifest_toml(esc_man_path) else { assert false; return }
+        assert NativeExtError.tag(e_man) == 3u8
+
+        // 2. Dangling extension.toml symlink fails with PathConfinement.
+        let dang_man_root = te1_join(base, "dang_man")
+        std.sys.Fs.make_dir_all(dang_man_root)?
+        let dang_man_path = te1_join(dang_man_root, "extension.toml")
+        std.sys.Fs.symlink(te1_join(outside_dir, "missing.toml"), dang_man_path)?
+        let .Err(e_dang_man) = parse_manifest_toml(dang_man_path) else { assert false; return }
+        assert NativeExtError.tag(e_dang_man) == 3u8
+
+        // 3. Internal extension.toml symlink stays confined and keeps declared parent as root_dir.
+        let int_man_root = te1_join(base, "int_man")
+        let _ = te1_add_file(int_man_root, "inner/extension.toml", te1_manifest_v3("baku.int_man", "demo"))?
+        let int_man_link = te1_join(int_man_root, "extension.toml")
+        std.sys.Fs.symlink(te1_join(int_man_root, "inner/extension.toml"), int_man_link)?
+        let .Ok(m_int) = parse_manifest_toml(int_man_link) else { assert false; return }
+        assert m_int.root_dir == te1_canon(int_man_root)
+
+        // 4. Symlinked extension directory itself remains allowed.
+        let real_ext_root = te1_join(base, "real_ext")
+        let _ = te1_add_file(real_ext_root, "extension.toml", te1_manifest_v3("baku.real_ext", "demo"))?
+        let real_ext_lib = te1_add_file(real_ext_root, te1_join(te1_join("lib", host), host_lib_name), "real-lib")?
+        let alias_ext_root = te1_join(base, "alias_ext")
+        std.sys.Fs.symlink(real_ext_root, alias_ext_root)?
+        let .Ok(m_alias) = parse_manifest_toml(te1_join(alias_ext_root, "extension.toml")) else { assert false; return }
+        assert m_alias.root_dir == te1_canon(real_ext_root)
+        assert m_alias.library_path is .Some(lp) && lp == te1_canon(real_ext_lib)
+
+        // 5. Explicit relative library symlink escape, external parent dir, and dangling symlink.
+        let rel_esc_root = te1_join(base, "rel_esc")
+        std.sys.Fs.make_dir_all(te1_join(rel_esc_root, "custom"))?
+        std.sys.Fs.symlink(outside_plugin, te1_join(rel_esc_root, "custom/plugin.${ext}"))?
+        let .Err(e_rel_esc) = resolve_library_path_for_target(rel_esc_root, "custom/plugin.${ext}", host, true) else { assert false; return }
+        assert NativeExtError.tag(e_rel_esc) == 3u8
+
+        let rel_parent_root = te1_join(base, "rel_parent_esc")
+        std.sys.Fs.make_dir_all(rel_parent_root)?
+        std.sys.Fs.symlink(outside_dir, te1_join(rel_parent_root, "custom"))?
+        let .Err(e_rel_par) = resolve_library_path_for_target(rel_parent_root, "custom/missing.${ext}", host, true) else { assert false; return }
+        assert NativeExtError.tag(e_rel_par) == 3u8
+
+        let rel_dang_root = te1_join(base, "rel_dang")
+        std.sys.Fs.make_dir_all(te1_join(rel_dang_root, "custom"))?
+        std.sys.Fs.symlink(missing_outside, te1_join(rel_dang_root, "custom/plugin.${ext}"))?
+        let .Err(e_rel_dang) = resolve_library_path_for_target(rel_dang_root, "custom/plugin.${ext}", host, true) else { assert false; return }
+        assert NativeExtError.tag(e_rel_dang) == 3u8
+
+        // 6. Bare library probe: symlink escape, external symlinked parent dir, dangling symlink, and valid internal symlink.
+        let bare_esc_root = te1_join(base, "bare_esc")
+        let bare_target_dir = te1_join(te1_join(bare_esc_root, "lib"), host)
+        std.sys.Fs.make_dir_all(bare_target_dir)?
+        std.sys.Fs.symlink(outside_lib, te1_join(bare_target_dir, host_lib_name))?
+        let .Err(e_bare_esc) = resolve_library_path_for_target(bare_esc_root, "demo", host, true) else { assert false; return }
+        assert NativeExtError.tag(e_bare_esc) == 3u8
+
+        let bare_par_root = te1_join(base, "bare_par_esc")
+        std.sys.Fs.make_dir_all(bare_par_root)?
+        std.sys.Fs.symlink(outside_dir, te1_join(bare_par_root, "lib"))?
+        let .Err(e_bare_par) = resolve_library_path_for_target(bare_par_root, "demo", host, true) else { assert false; return }
+        assert NativeExtError.tag(e_bare_par) == 3u8
+
+        let bare_dang_root = te1_join(base, "bare_dang")
+        let bare_dang_dir = te1_join(te1_join(bare_dang_root, "lib"), host)
+        std.sys.Fs.make_dir_all(bare_dang_dir)?
+        std.sys.Fs.symlink(missing_outside, te1_join(bare_dang_dir, host_lib_name))?
+        let .Err(e_bare_dang) = resolve_library_path_for_target(bare_dang_root, "demo", host, true) else { assert false; return }
+        assert NativeExtError.tag(e_bare_dang) == 3u8
+
+        let bare_int_root = te1_join(base, "bare_int")
+        let bare_int_target = te1_add_file(bare_int_root, te1_join("internal", host_lib_name), "in-root-lib")?
+        let bare_int_dir = te1_join(te1_join(bare_int_root, "lib"), host)
+        std.sys.Fs.make_dir_all(bare_int_dir)?
+        std.sys.Fs.symlink(bare_int_target, te1_join(bare_int_dir, host_lib_name))?
+        let .Ok(got_int) = resolve_library_path_for_target(bare_int_root, "demo", host, true) else { assert false; return }
+        assert got_int is .Some(p) && p == te1_canon(bare_int_target)
+
+        // 7. blood_entry_for_dir: explicit escaping entry returns None; default escaping candidate is skipped; internal symlink allowed.
+        let be_expl_root = te1_join(base, "be_expl")
+        let _ = te1_add_file(be_expl_root, "src/lib.blood", "namespace ok\n")?
+        std.sys.Fs.symlink(outside_blood, te1_join(be_expl_root, "src/escape.blood"))?
+        let be_expl_toml = "[extension]\nid = \"baku.be_expl\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"demo\"\nentry = \"src/escape.blood\"\n"
+        let be_expl_man_path = te1_add_file(be_expl_root, "extension.toml", be_expl_toml)?
+        let .Ok(be_expl_man) = parse_manifest_toml(be_expl_man_path) else { assert false; return }
+        assert blood_entry_for_dir(be_expl_root, be_expl_man) is .None
+
+        let be_def_root = te1_join(base, "be_def")
+        let be_def_valid = te1_add_file(be_def_root, "src/lib.blood", "namespace ok\n")?
+        std.sys.Fs.symlink(outside_blood, te1_join(be_def_root, "package.blood"))?
+        let be_def_man_path = te1_add_file(be_def_root, "extension.toml", te1_manifest_v3("baku.be_def", "demo"))?
+        let .Ok(be_def_man) = parse_manifest_toml(be_def_man_path) else { assert false; return }
+        let be_def_got = blood_entry_for_dir(be_def_root, be_def_man)
+        assert be_def_got is .Some(p) && p == te1_canon(be_def_valid)
+
+        let be_int_root = te1_join(base, "be_int")
+        let be_int_target = te1_add_file(be_int_root, "internal/real.blood", "namespace ok\n")?
+        std.sys.Fs.make_dir_all(te1_join(be_int_root, "src"))?
+        std.sys.Fs.symlink(be_int_target, te1_join(be_int_root, "src/entry.blood"))?
+        let be_int_toml = "[extension]\nid = \"baku.be_int\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"demo\"\nentry = \"src/entry.blood\"\n"
+        let be_int_man_path = te1_add_file(be_int_root, "extension.toml", be_int_toml)?
+        let .Ok(be_int_man) = parse_manifest_toml(be_int_man_path) else { assert false; return }
+        let be_int_got = blood_entry_for_dir(be_int_root, be_int_man)
+        assert be_int_got is .Some(p) && p == te1_canon(be_int_target)
+
+        // 8. [blood] package_dir / package.blood symlink escapes and valid internal symlink.
+        let bp_dir_root = te1_join(base, "bp_dir_esc")
+        std.sys.Fs.make_dir_all(bp_dir_root)?
+        std.sys.Fs.symlink(outside_pkg_dir, te1_join(bp_dir_root, "blood"))?
+        let bp_toml = "[extension]\nid = \"baku.bp\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"demo\"\n\n[blood]\npackage = \"demo_pkg\"\npath = \"blood\"\n"
+        let bp_dir_man = te1_add_file(bp_dir_root, "extension.toml", bp_toml)?
+        let .Err(e_bp_dir) = parse_manifest_toml(bp_dir_man) else { assert false; return }
+        assert NativeExtError.tag(e_bp_dir) == 3u8
+
+        let bp_file_root = te1_join(base, "bp_file_esc")
+        std.sys.Fs.make_dir_all(te1_join(bp_file_root, "blood"))?
+        std.sys.Fs.symlink(outside_pkg_file, te1_join(bp_file_root, "blood/package.blood"))?
+        let bp_file_man = te1_add_file(bp_file_root, "extension.toml", bp_toml)?
+        let .Err(e_bp_file) = parse_manifest_toml(bp_file_man) else { assert false; return }
+        assert NativeExtError.tag(e_bp_file) == 3u8
+
+        let bp_dang_root = te1_join(base, "bp_dang")
+        std.sys.Fs.make_dir_all(te1_join(bp_dang_root, "blood"))?
+        std.sys.Fs.symlink(te1_join(outside_dir, "missing.blood"), te1_join(bp_dang_root, "blood/package.blood"))?
+        let bp_dang_man = te1_add_file(bp_dang_root, "extension.toml", bp_toml)?
+        let .Err(e_bp_dang) = parse_manifest_toml(bp_dang_man) else { assert false; return }
+        assert NativeExtError.tag(e_bp_dang) == 3u8
+
+        let bp_int_root = te1_join(base, "bp_int")
+        let bp_real_dir = te1_join(bp_int_root, "real_blood")
+        let _ = te1_add_file(bp_real_dir, "package.blood", "Package {\n    name: \"demo_pkg\"\n}\n")?
+        std.sys.Fs.symlink(bp_real_dir, te1_join(bp_int_root, "blood"))?
+        let bp_int_man = te1_add_file(bp_int_root, "extension.toml", bp_toml)?
+        let .Ok(m_bp_int) = parse_manifest_toml(bp_int_man) else { assert false; return }
+        assert m_bp_int.blood_package is .Some(bp) && bp.package_dir == te1_canon(bp_real_dir)
+    }
+}
+
+test "canonical confinement handles bare relative manifest path without adopting symlink target parent" {
+    if std.os.windows() {
+        return
+    }
+    provide { std.sys.MemFs, ExtOs } {
+        std.sys.Fs.make_dir_all("inner")?
+        te1_write("inner/extension.toml", te1_manifest_v3("baku.bare_int", "demo"))?
+        std.sys.Fs.symlink("inner/extension.toml", "extension.toml")?
+        let .Ok(m) = parse_manifest_toml("extension.toml") else { assert false; return }
+        assert m.root_dir == te1_canon(".")
+        assert m.manifest_path == te1_canon("inner/extension.toml")
+
+        std.sys.Fs.make_dir_all("/outside")?
+        te1_write("/outside/evil.toml", te1_manifest_v3("baku.bare_esc", "demo"))?
+        std.sys.Fs.remove("extension.toml")?
+        std.sys.Fs.symlink("/outside/evil.toml", "extension.toml")?
+        let .Err(e_esc) = parse_manifest_toml("extension.toml") else { assert false; return }
+        assert NativeExtError.tag(e_esc) == 3u8
+
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.Fs.make_dir_all("outside")?
+        te1_write("outside/evil.toml", te1_manifest_v3("baku.sub_esc", "demo"))?
+        std.sys.Fs.symlink("../outside/evil.toml", "sub/extension.toml")?
+        let .Err(e_rel_esc) = parse_manifest_toml("sub/extension.toml") else { assert false; return }
+        assert NativeExtError.tag(e_rel_esc) == 3u8
+    }
+}

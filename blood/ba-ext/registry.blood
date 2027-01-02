@@ -238,26 +238,133 @@ priv fn exr_error_detail(bytes: [u8]) -> Option<str> {
     .Some(trimmed)
 }
 
-priv fn exr_resolve_assets_dir(package_root: Option<str>, canonical: str, root: str) -> str needs { std.sys.Fs } {
+priv struct ExrConfineCheck {
+    root: str
+    canonical_root: str
+    candidate: str
+    display: str
+}
+
+priv fn exr_path_within(path: str, root: str) -> bool {
+    if path == root { return true }
+    if root == "." {
+        let flavor = std.path.host_flavor()
+        if std.path.is_abs_in(flavor, path) { return false }
+        let bs = std.bytes.of_str(path)
+        let seg_start = 0u64
+        let i = 0u64
+        while i <= bs.len() {
+            if i == bs.len() || bs[i] == 47u8 || bs[i] == 92u8 {
+                let seglen = i - seg_start
+                if seglen == 2u64 && bs[seg_start] == 46u8 && bs[seg_start + 1u64] == 46u8 {
+                    return false
+                }
+                seg_start = i + 1u64
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    std.path.is_under_in(std.path.host_flavor(), path, root)
+}
+
+priv fn exr_parent(path: str) -> str {
     let flavor = std.path.host_flavor()
-    if package_root is .Some(r) {
-        let assets = std.path.join_in(flavor, r.clone(), "assets")
-        let chosen = if exr_is_dir(assets.clone()) { assets } else { r.clone() }
-        return exr_canonical(chosen)
+    match std.path.parent_view_in(flavor, path) {
+        .Some(p) => {
+            let owned = p.to_owned()
+            if owned.is_empty() { "." } else { owned }
+        }
+        .None => "."
     }
-    let lib_root = match std.path.parent_view_in(flavor, canonical.clone()) {
+}
+
+priv fn exr_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind is std.sys.FileKind.Symlink
+        .Err(_) => false
+    }
+}
+
+priv fn exr_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn exr_confine_existing(check: ExrConfineCheck) -> Result<Option<str>, NativeExtError> needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(check.candidate) {
+        .Ok(resolved) => {
+            let canon = ext_strip_verbatim(resolved)
+            if !exr_path_within(canon, check.canonical_root) {
+                return .Err(NativeExtError.PathConfinement { detail: "${check.display} escapes extension root" })
+            }
+            .Ok(.Some(canon))
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if exr_is_symlink(check.candidate) {
+                return .Err(NativeExtError.PathConfinement { detail: "${check.display} is an unresolvable symlink" })
+            }
+            let anc = exr_parent(check.candidate)
+            while anc != check.root && anc != check.canonical_root {
+                if exr_lstat_exists(anc) {
+                    match ext_canonicalize(anc) {
+                        .Ok(anc_canon) => {
+                            if !exr_path_within(anc_canon, check.canonical_root) {
+                                return .Err(NativeExtError.PathConfinement { detail: "${check.display} escapes extension root" })
+                            }
+                            break
+                        }
+                        .Err(_) => {
+                            return .Err(NativeExtError.PathConfinement { detail: "${check.display} traverses an unresolvable symlink" })
+                        }
+                    }
+                }
+                let next = exr_parent(anc)
+                if next == anc {
+                    break
+                }
+                anc = next
+            }
+            if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir {
+                return .Ok(.None)
+            }
+            .Err(NativeExtError.PathConfinement { detail: "${check.display} cannot be resolved within extension root: ${std.sys.IoKind.message(kind)}" })
+        }
+    }
+}
+
+priv fn exr_resolve_assets_dir(package_root: Option<str>, canonical: str, root: str) -> Result<str, NativeExtError> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if package_root is .Some(_) {
+        let assets = std.path.join_in(flavor, root, "assets")
+        let confined = exr_confine_existing(ExrConfineCheck {
+            root: root.clone()
+            canonical_root: root.clone()
+            candidate: assets
+            display: "assets directory 'assets'"
+        })?
+        if confined is .Some(canon_assets) {
+            if exr_is_dir(canon_assets) {
+                return .Ok(canon_assets)
+            }
+        }
+        return .Ok(root.clone())
+    }
+    let lib_root = match std.path.parent_view_in(flavor, canonical) {
         .Some(p) => p.to_owned()
-        .None => "/".clone()
+        .None => "/"
     }
-    let c1 = std.path.join_in(flavor, lib_root.clone(), "assets")
-    if exr_is_dir(c1.clone()) { return exr_canonical(c1) }
+    let c1 = std.path.join_in(flavor, lib_root, "assets")
+    if exr_is_dir(c1) { return .Ok(exr_canonical(c1)) }
     let up1 = std.path.join_in(flavor, lib_root, "..")
-    let c2 = std.path.join_in(flavor, up1.clone(), "assets")
-    if exr_is_dir(c2.clone()) { return exr_canonical(c2) }
+    let c2 = std.path.join_in(flavor, up1, "assets")
+    if exr_is_dir(c2) { return .Ok(exr_canonical(c2)) }
     let up2 = std.path.join_in(flavor, up1, "..")
     let c3 = std.path.join_in(flavor, up2, "assets")
-    if exr_is_dir(c3.clone()) { return exr_canonical(c3) }
-    root.clone()
+    if exr_is_dir(c3) { return .Ok(exr_canonical(c3)) }
+    .Ok(root.clone())
 }
 
 // =============================================================================
@@ -868,16 +975,36 @@ pub fn LoadedNativeExt.load_with_lookup_manifest(
     package_root: Option<str>,
     manifest: Option<NativeExtManifest>,
 ) -> Result<LoadedNativeExt, NativeExtError> needs { ExtOs, std.sys.Fs } {
-    let canonical = exr_canonical(lib_path)
     let flavor = std.path.host_flavor()
-    let root = match package_root {
-        .Some(r) => r.clone()
-        .None => match std.path.parent_view_in(flavor, canonical.clone()) {
-            .Some(p) => p.to_owned()
-            .None => "/".clone()
+    let canonical = ""
+    let root = ""
+    match package_root {
+        .Some(r) => {
+            let canon_root = match ext_canonicalize(r) {
+                .Ok(v) => v
+                .Err(msg) => return .Err(NativeExtError.PathConfinement { detail: "extension root '${r}' cannot be resolved: ${msg}" })
+            }
+            let confined_lib = exr_confine_existing(ExrConfineCheck {
+                root: r.clone()
+                canonical_root: canon_root.clone()
+                candidate: lib_path.clone()
+                display: "library path '${lib_path}'"
+            })?
+            canonical = match confined_lib {
+                .Some(v) => v
+                .None => lib_path.clone()
+            }
+            root = canon_root
+        }
+        .None => {
+            canonical = exr_canonical(lib_path)
+            root = match std.path.parent_view_in(flavor, canonical) {
+                .Some(p) => p.to_owned()
+                .None => "/"
+            }
         }
     }
-    let assets_dir = exr_resolve_assets_dir(package_root, canonical.clone(), root.clone())
+    let assets_dir = exr_resolve_assets_dir(package_root, canonical, root)?
     let lib_handle = exo_lib_open(canonical.clone())
     if lib_handle == 0u64 {
         return .Err(NativeExtError.LoadLibrary { path: canonical.clone(), message: exo_last_error() })
