@@ -595,15 +595,16 @@ priv fn sim_persist_liquid_keyed_dir(src: LiquidSource) -> Option<str> needs { s
     if src.cache_dir is .Some(root0) {
         let root = root0.clone()
         if root.is_empty() { return .None }
+        let key = sim_persist_liquid_key_hex(src)
+        let geo_keyed = src.spec is .Some(_) && !liquid_hash_is_zero(src.obstacle_geo_hash)
         if path_file_name(root.clone()) is .Some(nm) {
-            if sim_persist_name_is_hex16(nm) {
+            if sim_persist_name_is_hex16(nm) && (!geo_keyed || nm == key) {
                 return .Some(sim_persist_collapse_dup_key(root, nm))
             }
         }
-        if sim_persist_dir_has_frames(root.clone(), false) {
+        if !geo_keyed && sim_persist_dir_has_frames(root.clone(), false) {
             return .Some(root)
         }
-        let key = sim_persist_liquid_key_hex(src)
         return .Some(path_join(root, key))
     }
     .None
@@ -741,7 +742,7 @@ priv fn sim_persist_flush_snow_frames(mut s: SceneState, si: u64) -> bool needs 
 
 // ---- Auto cache dirs and persistence pipeline ----
 
-priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) -> bool fails { FfiError } {
+priv fn sim_persist_sync_liquid_geometries(mut s: SceneState) -> bool fails { FfiError } {
     let geom_changed = false
     for i in 0u64..s.liquids.len() {
         if s.liquids[i].kind != "jet" { continue }
@@ -752,6 +753,19 @@ priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) ->
     if geom_changed {
         s.edited = true
     }
+    geom_changed
+}
+
+/// Synchronize scene-backed liquid collider geometry digests and paired
+/// snow-liquid coupling keys before any simulation cache lookup.
+pub fn sim_persist_sync_sim_keys(mut s: SceneState) -> bool fails { FfiError } {
+    let geom_changed = sim_persist_sync_liquid_geometries(mut s)?
+    let coupled = sim_persist_sync_coupled_keys(mut s)
+    geom_changed || coupled
+}
+
+priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) -> bool fails { FfiError } {
+    let geom_changed = sim_persist_sync_liquid_geometries(mut s)?
     for i in 0u64..s.snows.len() {
         let need = match s.snows[i].cache_dir {
             .Some(d) => d.is_empty(),

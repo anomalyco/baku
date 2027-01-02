@@ -695,6 +695,12 @@ test "liquid scene geometry change invalidates collider cache and frames" {
             .None => { assert false; return }
         }
         assert surf2.liquid.positions[0u64][0u64] == 2.0f32
+        // A 16-hex cache root must still segregate a geometry-keyed liquid by its active key.
+        let hex_root = path_join(root.clone(), "0123456789abcdef")
+        let hex_src = st.liquids[0u64].clone()
+        hex_src.cache_dir = Option<str>.Some(hex_root.clone())
+        let .Some(hex_dir) = sim_persist_liquid_keyed_dir(hex_src) else { assert false; return }
+        assert hex_dir != hex_root
         let file2 = path_join(dir2, sim_persist_fluid_frame_name(1u32))
         let ex2: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(file2.clone())
         let ex2_ok = match ex2 { .Ok(v) => v, .Err(_) => false }

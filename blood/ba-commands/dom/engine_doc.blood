@@ -2533,6 +2533,7 @@ pub fn NativeEngine.checkpoint(e: NativeEngine) -> Checkpoint {
         file_generation: e.file_gen,
         doc_generation: e.doc_gen,
         authored_rev: e.authored_rev_val,
+        restore_epoch: e.restore_epoch,
         snapshot_rev: e.snap_rev,
         animated_writes: e.pending_animated_writes.clone(),
         gpu_stacks: e.gpu_stacks.clone(),
@@ -2546,7 +2547,9 @@ pub fn NativeEngine.checkpoint(e: NativeEngine) -> Checkpoint {
 }
 
 pub fn NativeEngine.restore(mut e: NativeEngine, cp: Checkpoint) -> Result<(), ShimError> {
-    let diverged = e.doc_gen != cp.doc_generation || e.authored_rev_val != cp.authored_rev
+    let diverged = e.doc_gen != cp.doc_generation
+        || e.authored_rev_val != cp.authored_rev
+        || e.restore_epoch != cp.restore_epoch
     if diverged {
         e.restore_epoch = std.u64.saturating_add(e.restore_epoch, 1u64)
     }

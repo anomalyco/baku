@@ -3185,6 +3185,7 @@ pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequ
 
 priv fn snow_ensure_frame(mut st: SceneState, index: u32, frame: u32) -> SnowCacheFrame needs { std.sys.Fs, SimBackend } fails { FfiError } {
     if index.to_u64() >= st.snows.len() { fail err_invalid("snow index out of range") }
+    let _ = sim_persist_sync_sim_keys(mut st)?
     let src = st.snows[index.to_u64()].clone()
     if frame > src.config.last_frame {
         fail err_engine("snow frame $frame exceeds last_frame ${src.config.last_frame}")

@@ -319,8 +319,23 @@ priv fn mg_has_call(stripped: str, name: str) -> bool {
         }
         if matched {
             let prev_ok = i == 0u64 || !mg_is_ident_byte(stripped.byte(i - 1u64))
+            let is_member = false
+            if i > 0u64 {
+                let p = i
+                while p > 0u64 {
+                    let pb = stripped.byte(p - 1u64)
+                    if pb == 32u8 || pb == 9u8 || pb == 10u8 || pb == 13u8 {
+                        p = p - 1u64
+                    } else {
+                        if pb == 46u8 || pb == 58u8 {
+                            is_member = true
+                        }
+                        break
+                    }
+                }
+            }
             let next_ok = stripped.byte(i + nlen) == 40u8
-            if prev_ok && next_ok {
+            if prev_ok && !is_member && next_ok {
                 return true
             }
         }
@@ -494,6 +509,7 @@ pub struct MgNodeInstance {
 pub struct MgDoc {
     pub meshes: Vec<MgMesh>
     pub reachable_nodes: Vec<MgNodeInstance>
+    pub reachable_non_hero: Vec<str>
     pub scene_idx: u64
     pub materials: Vec<std.json.Value>
     pub file_bytes: u64
@@ -857,6 +873,7 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
     }
     let node_names = Vec.new<str>()
     let node_mesh = Vec.new<Option<u64>>()
+    let node_payload = Vec.new<Option<str>>()
     let raw_children = Vec.new<Vec<u64>>()
     match j_get(root, "nodes") {
         .Some(nv) => {
@@ -878,8 +895,21 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
                     },
                     .None => .None,
                 }
+                let has_cam = j_get(ni, "camera") is .Some(_)
+                let has_light = match j_get(ni, "extensions") {
+                    .Some(ext) => j_get(ext, "KHR_lights_punctual") is .Some(_),
+                    .None => false,
+                }
+                let payload_opt: Option<str> = if has_cam {
+                    .Some("camera")
+                } else if has_light {
+                    .Some("light")
+                } else {
+                    .None
+                }
                 node_names.push(name)
                 node_mesh.push(mopt)
+                node_payload.push(payload_opt)
                 let children = Vec.new<u64>()
                 match j_get(ni, "children") {
                     .Some(cv) => {
@@ -963,6 +993,7 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
         .None => {}
     }
     let reachable_nodes = Vec.new<MgNodeInstance>()
+    let reachable_non_hero = Vec.new<str>()
     let colors = Vec.filled<u8>(node_names.len(), 0u8)
     let stack_node = Vec.new<u64>()
     let stack_cursor = Vec.new<u64>()
@@ -973,6 +1004,9 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
             fail berr("GLB ${path}: node ${root_node} is referenced more than once")
         }
         colors[root_node] = 1u8
+        if node_payload[root_node] is .Some(pk) {
+            reachable_non_hero.push("node ${root_node} ('${node_names[root_node]}') carries ${pk}")
+        }
         if node_mesh[root_node] is .Some(mi) {
             reachable_nodes.push(MgNodeInstance {
                 node_idx: root_node,
@@ -1004,6 +1038,9 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
                 fail berr("GLB ${path}: node ${child} is referenced more than once")
             }
             colors[child] = 1u8
+            if node_payload[child] is .Some(pk) {
+                reachable_non_hero.push("node ${child} ('${node_names[child]}') carries ${pk}")
+            }
             if node_mesh[child] is .Some(mi) {
                 reachable_nodes.push(MgNodeInstance {
                     node_idx: child,
@@ -1020,6 +1057,7 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
     MgDoc {
         meshes: meshes,
         reachable_nodes: reachable_nodes,
+        reachable_non_hero: reachable_non_hero,
         scene_idx: scene_idx,
         materials: materials,
         file_bytes: bytes.len(),
@@ -1052,6 +1090,9 @@ pub fn mgl_hero_set_violations(doc: MgDoc, props: [str]) -> Vec<str> {
     }
     if doc.reachable_nodes.len() != props.len() {
         out.push("scene ${doc.scene_idx} must reach exactly ${props.len()} mesh-bearing node(s), got ${doc.reachable_nodes.len()}")
+    }
+    for nh in doc.reachable_non_hero {
+        out.push("props.glb must exclude cameras and lights: ${nh}")
     }
     let seen_names = Vec.new<str>()
     let seen_meshes = Vec.new<u64>()

@@ -2855,7 +2855,14 @@ priv fn scene_sheet_go(
                 engine_opt.clone(),
                 simplify,
                 mode,
-                device_req,
+                {
+                    let du = ba_commands.jv.upper(device_req)
+                    if du == "" || du == "AUTO" {
+                        if ctx.engine.gpu_enabled() { "GPU" } else { "CPU" }
+                    } else {
+                        du
+                    }
+                },
             ))
         } else {
             .None

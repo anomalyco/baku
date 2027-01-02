@@ -2953,6 +2953,14 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
                     let frame_pid = frame.worker_pid
                     let frame_ms = frame.elapsed_ms
                     let frame_samples = frame.samples_done
+                    let frame_bin = frame.worker_binary
+                    let frame_dev = frame.resolved_device
+                    let notices = ba_core.shader_limits.Notices {
+                        closures: frame.shader_limit_closures,
+                        stack: frame.shader_limit_stack,
+                    }
+                    let obs_worker = if frame_bin.len() > 0u64 { frame_bin } else { cfg.worker.clone() }
+                    ba_core.shader_limits.Ledger.observe(mut ce.shader_limits, notices, obs_worker, snap.clone())
                     conv.width = frame.width
                     conv.height = frame.height
                     conv.rgba = frame.rgba8
@@ -2964,7 +2972,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
                     conv.render_ms = worker_ms
                     conv.elapsed_ms = wall_ms
                     conv.engine = "CYCLES".clone()
-                    conv.device = device.clone()
+                    conv.device = if frame_dev == "CPU" { "CPU".clone() } else { device.clone() }
                     conv.backend = "Cycles".clone()
                     conv.worker_pid = frame_pid
                     .Ok(conv)

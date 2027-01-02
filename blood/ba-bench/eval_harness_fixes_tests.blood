@@ -125,6 +125,7 @@ done
     assert oc_loops_over_frames(r##"for ((f=1; f<=N; f++)); do ba render.frame --frame $f --path f.png; done"##)
     assert oc_loops_over_frames(r##"for ((f=1; f<=6; f+=0)); do ba render.frame --frame $f --path f.png; done"##)
     assert oc_loops_over_frames(r##"for ((f=1; f<=6; f-=1)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f/2<=6; f+=4)); do ba render.frame --frame $f --path f.png; done"##)
     assert !oc_loops_over_frames(r##"while true; do ba render.frame --frame 1 --path f.png; sleep 1; done"##)
     assert !oc_loops_over_frames(r##"for f in 1 2 3 4; do ba describe render.frame --frame $f; done"##)
     assert !oc_loops_over_frames(r##"ba describe render.frame --frame 1"##)
@@ -268,6 +269,13 @@ test "process_needle_matching_requires_path_component_boundaries" {
         assert !ock_field_matches_dir("/tmp/ba-ev-1234-1.bak", dir1)
         assert !ock_field_matches_dir("/other/tmp/ba-ev-1234-1", dir1)
         assert !ock_field_matches_dir("/tmp/ba-ev-1234-10:/tmp/ba-ev-1234-11", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1 backup", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1,2", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1;other", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1:other", dir1)
+        assert !ock_field_matches_dir("OLDPWD=/tmp/ba-ev-1234-1", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1 backup", dir1)
+        assert !ock_field_matches_dir("--socket=/tmp/ba-ev-1234-1 backup/a.sock", dir1)
 
         // Empty and root needles never match anything.
         assert !ock_field_matches_dir("/tmp/ba-ev-1234-1", "")

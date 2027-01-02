@@ -801,7 +801,28 @@ test "snow coupling changes clear stale frames but preserve solid metadata senti
             .Some(b) => assert bytes_eq(b.view_of(), meta2.view_of()),
             .None => assert false,
         }
+        // Transitioning enabled -> disabled must re-key and clear coupled frames.
+        let liq_hash1 = st_c.liquids[0u64].config_hash
+        st_c.snows[0u64].frame_bytes.insert(3u32, [9u8, 8u8, 7u8])
+        st_c.snows[0u64].frame_meshes.insert(3u32, srf_liquid_surface().liquid.clone())
+        st_c.liquids[0u64].frames.insert(3u32, srf_liquid_surface())
         scene_put(si, bi, move st_c)
+        let cpl_off = snow_liquid_coupling_default()
+        cpl_off.enabled = 0u32
+        write_BaSnowLiquidCoupling(cfg, cpl_off)?
+        impl_ba_scene_couple_snow_liquid(scene, cfg)?
+        let (si2, bi2, st_off) = scene_take(scene)?
+        let snow_hash2 = match st_off.snows[0u64].spec.clone() {
+            .Some(sp) => sp.config_hash,
+            .None => [0u8; 32],
+        }
+        assert !bytes_eq(snow_hash2, snow_hash1)
+        assert !bytes_eq(st_off.liquids[0u64].config_hash, liq_hash1)
+        assert st_off.liquids[0u64].frames.is_empty()
+        assert st_off.snows[0u64].frame_meshes.is_empty()
+        assert st_off.snows[0u64].frame_bytes.lookup(3u32) is .None
+        assert st_off.snows[0u64].frame_bytes.lookup(4294967295u32) is .Some(_)
+        scene_put(si2, bi2, move st_off)
     }
 }
 

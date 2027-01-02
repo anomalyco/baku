@@ -1238,19 +1238,19 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
         denoise: bool,
         need_linear: bool,
     ) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
-        let raw_device = if device.is_empty() { "CPU".clone() } else { device.clone() }
-        let norm_res: Result<str, FfiError> = try normalize_device(raw_device)
-        let norm_device = match norm_res {
-            .Ok(d) => d,
-            .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
-        }
         let explicit: Option<str> = if worker.is_empty() { .None } else { .Some(worker.clone()) }
         let bin_res: Result<str, FfiError> = try resolve_worker(explicit)
         let binary = match bin_res {
             .Ok(b) => b,
             .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
         }
-        let wid = match lp_warm_ensure_worker(owner_key, binary, norm_device) {
+        let raw_device = if device.is_empty() { "CPU".clone() } else { device.clone() }
+        let norm_res: Result<str, FfiError> = try normalize_device_for_worker(raw_device, .Some(binary.clone()))
+        let norm_device = match norm_res {
+            .Ok(d) => d,
+            .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
+        }
+        let wid = match lp_warm_ensure_worker(owner_key, binary.clone(), norm_device.clone()) {
             .Ok(v) => v,
             .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
         }
@@ -1291,6 +1291,7 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
             },
         }
         let pid = lr_warm_pid(wid)
+        let notices = lr_warm_take_shader_limits(wid)
         let w = frame.width
         let h = frame.height
         let sd = frame.samples_done
@@ -1304,6 +1305,10 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
             rgba8: frame.rgba8,
             linear_rgba: frame.linear,
             worker_pid: pid,
+            worker_binary: binary,
+            resolved_device: norm_device,
+            shader_limit_closures: notices.closures,
+            shader_limit_stack: notices.stack,
         })
     }
     fn warm_worker_pid(owner_key: u64) -> Option<u32> {

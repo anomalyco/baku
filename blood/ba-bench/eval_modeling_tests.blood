@@ -1280,6 +1280,14 @@ test "prop_api_scan_only_follows_reachable_sibling_modules" {
         let c_mesh = check_prop_api_usage("api", dir)
         assert !c_mesh.passed && c_mesh.detail.contains(".mesh")
 
+        // A member call s.object(...) must not pull in an unused sibling defining fn object(...).
+        let member_dir = path_join(dir, "member_ws")
+        fs_mkdir_all(member_dir)?
+        emt_write_text(path_join(member_dir, "scene.blood"), "use baku\npub fn run(s: baku.Scene) {\n    let _ = s.object(\"Hero\")\n}\n")?
+        emt_write_text(path_join(member_dir, "decoy_obj.blood"), emt_api_helper_text("object"))?
+        let c_member = check_prop_api_usage("api", member_dir)
+        assert !c_member.passed
+
         // Missing scene.blood fails rather than scanning unrelated files.
         let empty_dir = path_join(dir, "empty_ws")
         fs_mkdir_all(empty_dir)?

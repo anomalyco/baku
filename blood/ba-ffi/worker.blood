@@ -86,8 +86,14 @@ pub fn resolve_worker(explicit: Option<str>) -> str needs { std.sys.Fs, std.sys.
     fail err_io("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path")
 }
 
-/// Normalize a device name, resolving GPU/AUTO by asking the worker.
+/// Normalize a device name, resolving GPU/AUTO by asking the default worker.
 pub fn normalize_device(device: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs } fails { FfiError } {
+    normalize_device_for_worker(device, .None)?
+}
+
+/// Normalize a device name, resolving GPU/AUTO by probing `explicit_worker`
+/// when provided (so discovery and probing always use the same executable).
+pub fn normalize_device_for_worker(device: str, explicit_worker: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs } fails { FfiError } {
     let up = ascii_upper(device.trim())
     match up {
         "CPU" => return "CPU",
@@ -105,7 +111,7 @@ pub fn normalize_device(device: str) -> str needs { std.sys.Fs, std.sys.Env, std
             return "CPU"
         }
     }
-    let binary_res: Result<str, FfiError> = try resolve_worker(.None)
+    let binary_res: Result<str, FfiError> = try resolve_worker(explicit_worker)
     let binary = match binary_res {
         .Ok(b) => b,
         .Err(_) => return worker_default_device(),

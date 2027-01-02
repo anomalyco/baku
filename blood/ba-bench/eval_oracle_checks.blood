@@ -39,54 +39,78 @@ priv fn ock_vec_has_str(xs: [str], needle: str) -> bool {
     false
 }
 
-priv fn ock_is_dir_start_delim(b: u8) -> bool {
-    b == 61u8 || b == 58u8 || b == 59u8 || b == 32u8 || b == 9u8
-        || b == 34u8 || b == 39u8 || b == 44u8 || b == 40u8 || b == 91u8
-        || b == 10u8 || b == 13u8 || b == 0u8
-}
-
-priv fn ock_is_dir_end_delim(b: u8) -> bool {
-    b == 47u8 || b == 92u8 || b == 58u8 || b == 59u8 || b == 32u8 || b == 9u8
-        || b == 34u8 || b == 39u8 || b == 44u8 || b == 41u8 || b == 93u8
-        || b == 10u8 || b == 13u8 || b == 0u8
-}
-
-/// True iff field contains dir as a whole path-component-bounded substring.
-/// Matches /tmp/ba-ev-1 but never /tmp/ba-ev-10, /tmp/ba-ev-1_foo or /foo/tmp/ba-ev-1.
-pub fn ock_field_matches_dir(field: str, dir: str) -> bool {
+priv fn ock_path_within_dir(val: str, dir: str) -> bool {
     let dlen = dir.len()
-    while dlen > 0u64 && (dir.byte(dlen - 1u64) == 47u8 || dir.byte(dlen - 1u64) == 92u8) {
+    while dlen > 0u64 && (dir.byte(dlen - 1u64) == 47u8 || (std.os.windows() && dir.byte(dlen - 1u64) == 92u8)) {
         dlen = dlen - 1u64
     }
-    if dlen == 0u64 {
+    if dlen == 0u64 || val.len() < dlen {
         return false
     }
-    let flen = field.len()
-    if dlen > flen {
-        return false
-    }
-    let pos: u64 = 0u64
-    while pos + dlen <= flen {
-        let matched = true
-        let k: u64 = 0u64
-        while k < dlen {
-            if field.byte(pos + k) != dir.byte(k) {
-                matched = false
-                break
-            }
-            k = k + 1u64
+    let k: u64 = 0u64
+    while k < dlen {
+        if val.byte(k) != dir.byte(k) {
+            return false
         }
-        if matched {
-            let start_ok = pos == 0u64 || ock_is_dir_start_delim(field.byte(pos - 1u64))
-            let end = pos + dlen
-            let end_ok = end == flen || ock_is_dir_end_delim(field.byte(end))
-            if start_ok && end_ok {
+        k = k + 1u64
+    }
+    if val.len() == dlen {
+        return true
+    }
+    let sep = val.byte(dlen)
+    sep == 47u8 || (std.os.windows() && sep == 92u8)
+}
+
+priv fn ock_is_path_list_var(key: str) -> bool {
+    key == "PATH"
+        || key == "LD_LIBRARY_PATH"
+        || key == "DYLD_LIBRARY_PATH"
+        || key == "DYLD_FALLBACK_LIBRARY_PATH"
+        || key == "LIBRARY_PATH"
+        || key == "XDG_DATA_DIRS"
+        || key == "XDG_CONFIG_DIRS"
+        || key == "BAKU_EXT_PATH"
+        || key == "BAKU_EXTENSION_DIRS"
+}
+
+/// True iff an argv or KEY=VALUE environment entry points at `dir` or a
+/// descendant of `dir` (strict equality or directory separator; spaces,
+/// commas, semicolons and other valid Unix filename bytes never terminate it).
+/// Known path-list variables (such as PATH) are split on the OS list separator.
+pub fn ock_field_matches_dir(field: str, dir: str) -> bool {
+    if ock_path_within_dir(field, dir) {
+        return true
+    }
+    let eq_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < field.len() {
+        if field.byte(i) == 61u8 {
+            eq_opt = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(eq) = eq_opt else {
+        return false
+    }
+    if eq == 0u64 {
+        return false
+    }
+    let key = field[0u64..eq]
+    if key == "OLDPWD" {
+        return false
+    }
+    let val = field[eq + 1u64..field.len()].clone()
+    if ock_is_path_list_var(key) {
+        let sep = if std.os.windows() { ";" } else { ":" }
+        for entry in val.split(sep) {
+            if ock_path_within_dir(entry, dir) {
                 return true
             }
         }
-        pos = pos + 1u64
+        return false
     }
-    false
+    ock_path_within_dir(val, dir)
 }
 
 priv fn ock_matches_any_dir(needles: [str], field: str) -> bool {

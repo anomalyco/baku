@@ -2188,7 +2188,7 @@ priv fn oc_c_for_parse(head: str) -> (str, bool) {
     let cmp = cond[ci..ci + cmp_len].clone()
     let lhs = std.text.trim(cond[0u64..ci].clone())
     let rhs = std.text.trim(cond[ci + cmp_len..cond.len()].clone())
-    if oc_first_ident(lhs) != var_name {
+    if lhs != var_name {
         return (var_name, true)
     }
     let bound_opt = parse_i64_opt(rhs)

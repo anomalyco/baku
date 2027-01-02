@@ -169,6 +169,16 @@ pub fn lr_warm_pid(worker_id: u64) -> Option<u32> needs { ba_host.HostOs } {
     }
 }
 
+pub fn lr_warm_take_shader_limits(worker_id: u64) -> ba_core.shader_limits.Notices needs { ba_host.HostOs } {
+    match lr_table_get(worker_id) {
+        .Some(renderer) => {
+            let r = renderer
+            ba_core.cycles_live.LiveRenderer.take_shader_limits(mut r)
+        },
+        .None => ba_core.shader_limits.Notices {},
+    }
+}
+
 pub fn lr_warm_close_all() needs { ba_host.HostOs, ba_core.CoreOs, std.sys.Fs } {
     if !ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
         return

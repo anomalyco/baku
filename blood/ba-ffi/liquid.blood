@@ -3388,7 +3388,14 @@ priv fn liquid_push_liquid_source(
     apply_liquid_options(norm_options, mut src)?
     st.liquids.push(src)
     let li = st.liquids.len() - 1u64
-    let _ = liquid_source_sync_obstacle_geometry(mut st, li)?
+    let sync_res: Result<bool, FfiError> = try liquid_source_sync_obstacle_geometry(mut st, li)
+    match sync_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = try st.liquids.pop()
+            fail e
+        },
+    }
     st.edited = true
 }
 
@@ -4681,10 +4688,53 @@ priv fn liquid_do_couple(mut st: SceneState, cfg: u64) needs { std.Unsafe } fail
         raw = parsed
         next.push(SnowLiquidCoupling { spec: parsed })
     }
+    let was_coupled = false
+    if !st.couplings.is_empty() {
+        if st.couplings[0u64].spec.enabled != 0u32 {
+            was_coupled = true
+        }
+    } else {
+        for i in 0u64..st.liquids.len() {
+            if st.liquids[i].spec is .Some(ls) {
+                if ls.coupling is .Some(c) {
+                    if c.enabled != 0u32 { was_coupled = true }
+                }
+            }
+        }
+        for i in 0u64..st.snows.len() {
+            if st.snows[i].spec is .Some(ss) {
+                if ss.coupling is .Some(c) {
+                    if c.enabled != 0u32 { was_coupled = true }
+                }
+            }
+        }
+        if !was_coupled && !st.snows.is_empty() && !st.liquids.is_empty() {
+            for si in 0u64..st.snows.len() {
+                let sh = snow_source_config_hash(st.snows[si])
+                for li in 0u64..st.liquids.len() {
+                    if st.liquids[li].kind == "jet" && sim_persist_same_coupled_key8(st.liquids[li].config_hash, sh) {
+                        was_coupled = true
+                    }
+                }
+            }
+        }
+        if !was_coupled && sim_persist_has_coupled_overlap(st) {
+            for si in 0u64..st.snows.len() {
+                if !st.snows[si].frame_meshes.is_empty() { was_coupled = true }
+                for e in st.snows[si].frame_bytes.clone().into_entries() {
+                    if e.0 != 4294967295u32 && !e.1.is_empty() { was_coupled = true }
+                }
+            }
+            for li in 0u64..st.liquids.len() {
+                if !st.liquids[li].frames.is_empty() { was_coupled = true }
+            }
+        }
+    }
     st.couplings = next
-    // A disabled coupling keeps persisted cache hashes untouched so existing
-    // uncoupled .bsnow/.bfluid frames keep resolving to their recorded dirs.
-    let mutate_hashes = !has_cfg || raw.enabled != 0u32
+    // An initial disabled coupling on an uncoupled scene keeps persisted cache
+    // hashes untouched; transitioning from enabled/coupled to disabled MUST
+    // derive a distinct uncoupled key and clear resident coupled frames.
+    let mutate_hashes = !has_cfg || raw.enabled != 0u32 || was_coupled
     for i in 0u64..st.liquids.len() {
         if mutate_hashes {
             let cur = st.liquids[i].clone()

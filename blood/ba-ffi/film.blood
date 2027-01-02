@@ -924,6 +924,7 @@ priv fn film_apply_shape_keys(mut st: SceneState, frame: u32) fails { FfiError }
             },
         }
         if basis.len() != mesh.positions.len() { continue }
+        let mode = film_mesh_shape_key_interp(st, mid)
         let out = basis.clone()
         for ki in 0u64..mesh.shape_keys.len() {
             let k = mesh.shape_keys[ki]
@@ -931,7 +932,7 @@ priv fn film_apply_shape_keys(mut st: SceneState, frame: u32) fails { FfiError }
             let w = if k.keys.is_empty() {
                 k.weight
             } else {
-                film_pairs1_eval(k.keys.view_of(), frame, BA_INTERP_LINEAR)
+                film_pairs1_eval(k.keys.view_of(), frame, mode)
             }
             st.meshes[mi].shape_keys[ki].weight = w
             if !std.f32.is_finite(w) || w == 0.0f32 { continue }
@@ -961,8 +962,18 @@ priv fn film_restore_shape_basis(mut st: SceneState) {
     }
 }
 
+priv fn film_mesh_shape_key_interp(st: SceneState, mesh_id: u32) -> u32 {
+    if film_prop_get_u32(st, "film.interp.${mesh_id}.4") is .Some(v) {
+        if v <= BA_INTERP_STEP { return v }
+    }
+    if film_prop_get_u32(st, "film.interp.${mesh_id}.0") is .Some(v) {
+        if v <= BA_INTERP_STEP { return v }
+    }
+    BA_INTERP_LINEAR
+}
+
 /// Evaluate just one mesh's shape-key deformation at a frame without cloning
-/// or mutating the scene. Mirrors film_apply_shape_keys exactly.
+/// or mutating the scene. Mirrors film_apply_shape_keys including channel-4 interpolation.
 pub fn film_shape_key_positions_at(st: SceneState, mesh: MeshData, frame: u32) -> Vec<[f32; 3]> fails { FfiError } {
     if mesh.shape_keys.is_empty() { return mesh.positions.clone() }
     let basis = match film_sk_basis_get(st, mesh.id) {
@@ -972,6 +983,7 @@ pub fn film_shape_key_positions_at(st: SceneState, mesh: MeshData, frame: u32) -
     if basis.len() != mesh.positions.len() {
         fail err_invalid("mesh shape key basis topology mismatch on mesh ${mesh.id}")
     }
+    let mode = film_mesh_shape_key_interp(st, mesh.id)
     let out = basis.clone()
     for ki in 0u64..mesh.shape_keys.len() {
         let k = mesh.shape_keys[ki]
@@ -981,7 +993,7 @@ pub fn film_shape_key_positions_at(st: SceneState, mesh: MeshData, frame: u32) -
         let w = if k.keys.is_empty() {
             k.weight
         } else {
-            film_pairs1_eval(k.keys.view_of(), frame, BA_INTERP_LINEAR)
+            film_pairs1_eval(k.keys.view_of(), frame, mode)
         }
         if !std.f32.is_finite(w) || w == 0.0f32 { continue }
         for v in 0u64..out.len() {

@@ -2441,6 +2441,7 @@ pub struct Checkpoint {
     pub file_generation: u64
     pub doc_generation: u64
     pub authored_rev: u64
+    pub restore_epoch: u64
     pub snapshot_rev: u64
     pub animated_writes: Vec<std.json.Value>
     pub gpu_stacks: std.BTreeMap<str, GpuStackSpec>
@@ -2459,6 +2460,7 @@ pub fn Checkpoint.empty() -> Checkpoint {
         file_generation: 0u64,
         doc_generation: 0u64,
         authored_rev: 0u64,
+        restore_epoch: 0u64,
         snapshot_rev: 0u64,
         animated_writes: Vec.new<std.json.Value>(),
         gpu_stacks: std.BTreeMap.new<str, GpuStackSpec>(),

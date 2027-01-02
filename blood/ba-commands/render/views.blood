@@ -73,6 +73,7 @@ pub struct DocSnapshot {
     pub doc: ba_commands.dom.MemDoc
     pub doc_gen: u64
     pub authored_rev: u64
+    pub restore_epoch: u64
     pub snap_rev: u64
     pub eval_dirty: bool
     pub pending_animated_writes: Vec<std.json.Value>
@@ -1907,6 +1908,7 @@ priv fn doc_snapshot(e: ba_commands.dom.NativeEngine) -> DocSnapshot {
         doc: e.doc.clone(),
         doc_gen: e.doc_gen,
         authored_rev: e.authored_rev_val,
+        restore_epoch: e.restore_epoch,
         snap_rev: e.snap_rev,
         eval_dirty: e.eval_dirty,
         pending_animated_writes: e.pending_animated_writes.clone(),
@@ -1918,7 +1920,9 @@ priv fn restore_doc_snapshot(
     mut eng: ba_commands.dom.NativeEngine,
     snap: DocSnapshot,
 ) {
-    let diverged = eng.doc_gen != snap.doc_gen || eng.authored_rev_val != snap.authored_rev
+    let diverged = eng.doc_gen != snap.doc_gen
+        || eng.authored_rev_val != snap.authored_rev
+        || eng.restore_epoch != snap.restore_epoch
     if diverged {
         eng.restore_epoch = std.u64.saturating_add(eng.restore_epoch, 1u64)
     }

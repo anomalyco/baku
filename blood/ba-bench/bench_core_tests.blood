@@ -798,6 +798,7 @@ test "render_cache_isolates_recreated_document_with_same_counters" {
             .Ok(_) => {}
             .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
         }
+        let cp_a = ctx.engine.checkpoint()
         let frame_a = match ba_commands.render.abi.native_render_one(mut ctx, ov, out) {
             .Ok(f) => f,
             .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
@@ -825,10 +826,21 @@ test "render_cache_isolates_recreated_document_with_same_counters" {
             .Ok(f) => f,
             .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
         }
+        // Cross-checkpoint ABA: cp_a has identical (doc_gen, authored_rev) to B,
+        // but originated in an earlier restore_epoch; restoring cp_a must re-sync.
+        match ctx.engine.restore(cp_a) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        let frame_a2 = match ba_commands.render.abi.native_render_one(mut ctx, ov, out) {
+            .Ok(f) => f,
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
         ba_host.core_slot_free(handle)
         assert frame_a.output.rgba.len() == frame_b.output.rgba.len()
         assert frame_a.output.rgba.len() > 0u64
         assert !ba_commands.jv.bytes_eq(frame_a.output.rgba.view_of(), frame_b.output.rgba.view_of())
+        assert ba_commands.jv.bytes_eq(frame_a.output.rgba.view_of(), frame_a2.output.rgba.view_of())
     }
 }
 
