@@ -740,7 +740,7 @@ priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) -> bool needs { std.
                             }
                         },
                         .None => {
-                            if st.snows[idx].spec is .None {
+                            if !direct_frames && st.snows[idx].spec is .None {
                                 let hash: [u8; 32] = [0u8; 32]
                                 st.snows[idx].spec = .Some(SnowSpec {
                                     config_hash: hash
