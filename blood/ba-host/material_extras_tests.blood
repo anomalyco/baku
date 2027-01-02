@@ -485,3 +485,93 @@ test "scene view curves save load and bake baview01 in snapshot" {
         }
     }
 }
+
+test "multi scene view curves import from each scene independently" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs } {
+        let eng = match met_curves_engine(true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let ce = match core_engine_from_cmd(eng) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let s2_h = match ce.create(ba_core.dom.Kind.Scene, "SceneB") {
+            .Ok(v) => v,
+            .Err(_) => {
+                ba_core.dom.NativeEngine.close(mut ce)
+                assert false
+                return
+            }
+        }
+        let curves_b: [Vec<ba_core.blend_bridge.world_view.ViewCurvePoint>; 4] = [
+            Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>(),
+            Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>(),
+            Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>(),
+            Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>()
+        ]
+        let comb_b = Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>()
+        comb_b.push(ba_core.blend_bridge.world_view.ViewCurvePoint { x: 0.0f32, y: 0.0f32, handle: .Auto })
+        comb_b.push(ba_core.blend_bridge.world_view.ViewCurvePoint { x: 0.5f32, y: 0.80f32, handle: .Auto })
+        comb_b.push(ba_core.blend_bridge.world_view.ViewCurvePoint { x: 1.0f32, y: 1.0f32, handle: .Auto })
+        curves_b[3u64] = comb_b
+        let vc_b = ba_core.blend_bridge.world_view.ViewCurves {
+            film_like: false,
+            extrapolate: true,
+            curves: curves_b,
+            black_level: [0.0f32, 0.0f32, 0.0f32],
+            white_level: [1.0f32, 1.0f32, 1.0f32]
+        }
+        match ce.set_view_curves(s2_h, .Some(vc_b)) {
+            .Ok(_) => {},
+            .Err(_) => {
+                ba_core.dom.NativeEngine.close(mut ce)
+                assert false
+                return
+            }
+        }
+        let save_res = ba_core.dom.NativeEngine.exact_save(mut ce)
+        ba_core.dom.NativeEngine.close(mut ce)
+        let bytes = match save_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let reopened = match cmd_engine_from_blend_bytes(bytes.view_of(), "", false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert reopened.doc.scenes.len() == 2u64
+        let saw_a = false
+        let saw_b = false
+        for sc in reopened.doc.scenes {
+            if sc.name == "SceneB" {
+                assert sc.color.use_curve_mapping
+                let .Some(vc) = sc.color.view_curves else { assert false; return }
+                assert !vc.film_like && vc.extrapolate
+                assert vc.curves[3u64].len() == 3u64
+                assert std.f32.abs(vc.curves[3u64][1u64].y - 0.80f32) < 1e-5f32
+                saw_b = true
+            } else {
+                assert sc.color.use_curve_mapping
+                let .Some(vc) = sc.color.view_curves else { assert false; return }
+                assert vc.film_like && !vc.extrapolate
+                assert vc.curves[3u64].len() == 3u64
+                assert std.f32.abs(vc.curves[3u64][1u64].y - 0.25f32) < 1e-5f32
+                saw_a = true
+            }
+        }
+        assert saw_a && saw_b
+    }
+}

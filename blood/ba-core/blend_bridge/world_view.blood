@@ -511,6 +511,11 @@ pub fn extract_view_curves(file: ba_blend.Blend) -> Option<ViewCurves> {
     let .Some(scene) = wv_active_scene(file) else {
         return .None
     }
+    extract_view_curves_for_scene(scene)
+}
+
+/// Extract a specific `Scene` datablock's `view_settings.curve_mapping` points and levels.
+pub fn extract_view_curves_for_scene(scene: ba_blend.Value) -> Option<ViewCurves> {
     let .Some(vw) = scene.field("view_settings") else {
         return .None
     }
