@@ -1879,7 +1879,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     })?
     s.save_blend_current("scene.blend")?
 
-    let film = baku.Film { width: 640u32, height: 480u32, samples: 24u32, device: "{dev}" }
+    let film = baku.Film { width: 640u32, height: 480u32, samples: 32u32, device: "{dev}", denoise: true }
     s.render(film, "render.png", 0u32)?
     s.lint()?
 }
