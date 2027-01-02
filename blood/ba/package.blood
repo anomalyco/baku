@@ -23,8 +23,10 @@ Package {
         Dep { name: "ba_frames", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
-        Dep { name: "crypto", source: .Blood }
-        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" } }
+        Dep { name: "crypto.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto/awslc" }, caps: [.Random], allow_ffi: true }
+        Dep { name: "dtls.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls/awslc" }, caps: [.Random], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "tar", source: .Blood }
         Dep { name: "zip", source: .Blood }
         Dep { name: "xz", source: .Blood }

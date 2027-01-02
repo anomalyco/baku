@@ -16,11 +16,14 @@ Package {
         Dep { name: "tar", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
-        Dep { name: "crypto", source: .Blood }
-        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
-        Dep { name: "p2p_core", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_core" }, caps: [.Fs] }
-        Dep { name: "p2p_conn", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_conn" }, caps: [.Fs] }
-        Dep { name: "p2p_endpoint", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_endpoint" }, allow_ffi: true, caps: [.Fs, .Random, .Clock, .Net] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" } }
+        Dep { name: "crypto.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto/awslc" }, caps: [.Random], allow_ffi: true }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls" } }
+        Dep { name: "dtls.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls/awslc" }, caps: [.Random], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "p2p_core", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "08f8455d2d2fad62f4650cc6b48ecc0f1e165542", path: "pkg/p2p_core" }, caps: [.Fs] }
+        Dep { name: "p2p_conn", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "08f8455d2d2fad62f4650cc6b48ecc0f1e165542", path: "pkg/p2p_conn" }, caps: [.Fs] }
+        Dep { name: "p2p_endpoint", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "08f8455d2d2fad62f4650cc6b48ecc0f1e165542", path: "pkg/p2p_endpoint" }, allow_ffi: true, caps: [.Fs, .Random, .Clock, .Net] }
     ]
     ffi: Ffi {
         symbols: ["ba_farmos_*", "ba_sos_*", "ba_sup_*", "ba_exos_*"]

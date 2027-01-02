@@ -277,3 +277,23 @@ pub fn NetHandle.wait_relay_ready(net: NetHandle, stop: view std.sync.Shared<std
         })
         match move step { .Done { ok } => return ok, .Wait { bell } => net_wait_bell(move bell, fna_wait_ns(deadline, has_dl)) } } }
 
+
+pub fn net_stream_open_hdr(kind: StreamKind, pub_key: [u8; 32]) -> [u8; 33] {
+    let out: [u8; 33] = [0u8; 33]
+    out[0u64] = wire_encode_stream_open(kind)
+    for i in 0..32u64 { out[1u64 + i] = pub_key[i] }
+    out
+}
+
+pub fn net_parse_stream_open_hdr(bytes: [u8]) -> Option<(StreamKind, [u8; 32])> {
+    if bytes.len() < 33u64 { return .None }
+    let .Ok(kind) = wire_decode_stream_open(bytes[0u64]) else { return .None }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { pk[i] = bytes[1u64 + i] }
+    .Some((kind, pk))
+}
+
+pub fn net_pid_in(list: [[u8; 32]], pid: [u8; 32]) -> Option<[u8; 32]> needs { crypto.Crypto } {
+    for pk in list { if ct_eq_32(p2p_core.mc_ed25519_peer_id(pk), pid) { return .Some(pk) } }
+    .None
+}

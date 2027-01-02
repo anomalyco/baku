@@ -121,6 +121,8 @@ priv fn main_run() -> i32 needs {
     ba_edit.codec.EditMedia,
     tls.Tls,
     crypto.Crypto,
+    dtls.awslc.Sys,
+    tls.awslc.Sys,
     std.os.Libc,
     std.sys.Env,
     std.sys.Stdio,
@@ -245,6 +247,8 @@ pub fn run_daemon_body() -> u8 needs {
     ba_edit.codec.EditMedia,
     tls.Tls,
     crypto.Crypto,
+    dtls.awslc.Sys,
+    tls.awslc.Sys,
     std.os.Libc,
     std.sys.Env,
     std.sys.Stdio,
@@ -301,6 +305,8 @@ pub fn daemon_root_stock_macos() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
+            dtls.awslc.Sys,
+            tls.awslc.Sys,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()
@@ -322,6 +328,8 @@ pub fn daemon_root_stock_macos() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
+            dtls.awslc.Sys,
+            tls.awslc.Sys,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()
@@ -363,6 +371,8 @@ pub fn daemon_root_stock_linux() -> i32 {
                 ba_supervisor.SupSyms,
                 crypto.awslc.Sys,
                 crypto.awslc.Live,
+            dtls.awslc.Sys,
+            tls.awslc.Sys,
                     tls.Unaudited,
             } {
                 run_daemon_body().to_i32()
@@ -385,6 +395,8 @@ pub fn daemon_root_stock_linux() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
+            dtls.awslc.Sys,
+            tls.awslc.Sys,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()
@@ -426,6 +438,8 @@ pub fn daemon_root_stock_windows() -> i32 {
                 ba_supervisor.SupSyms,
                 crypto.awslc.Sys,
                 crypto.awslc.Live,
+            dtls.awslc.Sys,
+            tls.awslc.Sys,
                     tls.Unaudited,
             } {
                 run_daemon_body().to_i32()
@@ -448,6 +462,8 @@ pub fn daemon_root_stock_windows() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
+            dtls.awslc.Sys,
+            tls.awslc.Sys,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()

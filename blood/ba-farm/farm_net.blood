@@ -7,7 +7,7 @@ priv struct fn_StreamRt {
     stream_id: u64, sid: u16, kind: StreamKind, peer: [u8; 32], conn_gen: u64, header_pending: bool, fin_sent: bool
 }
 priv struct fn_Peer {
-    peer: [u8; 32], ep_id: Option<p2p_core.ConnId>, connected: bool, conn_gen: u64, is_relay: bool, direct: Option<DirectPeer>, dial_routes: Vec<Route>, tx: TxScheduler
+    peer: [u8; 32], p2p_id: [u8; 32], pub_known: bool, ep_id: Option<p2p_core.ConnId>, connected: bool, conn_gen: u64, is_relay: bool, direct: Option<DirectPeer>, dial_routes: Vec<Route>, tx: TxScheduler
     registered: Set<u64>, pending_control: Option<Vec<u8>>, pending_slice: Option<(u64, Vec<u8>)>, ctrl_sid: Option<u16>, ctrl_hdr_sent: bool, streams: Vec<u64>
     sid_to_stream: Map<u16, u64>, pending_hdr: Vec<(u16, u64)>, pending_opens: Vec<(u64, StreamKind)>, metrics_next_ns: u64
 }
@@ -24,19 +24,18 @@ priv linear enum fn_WaitStart {
 priv linear enum fn_LoopWait {
     Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done
 }
-priv fn fn_tx_new() -> TxScheduler needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+priv fn fn_tx_new() -> TxScheduler needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     match TxScheduler.new(TxConfig { slice_bytes: WIRE_DEFAULT_SLICE, conn_tx_budget: 4194304u64, control_reserve: WIRE_DEFAULT_CTRL_RESERVE }) {
         .Ok(t) => t
         .Err(_) => fn_tx_new()
     } }
-priv fn fn_peer_new(peer: [u8; 32]) -> fn_Peer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
-    fn_Peer {
-        peer, ep_id: .None, connected: false, conn_gen: 0u64, is_relay: false, direct: .None, dial_routes: Vec.new<Route>(), tx: fn_tx_new(), registered: Set.new<u64>(),
+priv fn fn_peer_new(peer: [u8; 32]) -> fn_Peer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    fn_Peer { peer, p2p_id: p2p_core.mc_ed25519_peer_id(peer), pub_known: true, ep_id: .None, connected: false, conn_gen: 0u64, is_relay: false, direct: .None, dial_routes: Vec.new<Route>(), tx: fn_tx_new(), registered: Set.new<u64>(),
         pending_control: .None, pending_slice: .None, ctrl_sid: .None, ctrl_hdr_sent: false, streams: Vec.new<u64>(), sid_to_stream: Map.new<u16, u64>(),
         pending_hdr: Vec.new<(u16, u64)>(), pending_opens: Vec.new<(u64, StreamKind)>(), metrics_next_ns: 0u64,
     } }
 priv fn fn_local_v4s(loopback: bool) -> Vec<[u8;
-    4]> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    4]> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let out = Vec.new<[u8; 4]>(); if loopback { out.push([127u8, 0u8, 0u8, 1u8]); return out }
     let la_opt: Option<Vec<std.sys.Ipv4Addr>> = try { .Some(std.sys.Net.local_addrs()?) } catch { _ => .None }
     let la = match move la_opt { .Some(v) => v, .None => Vec.new<std.sys.Ipv4Addr>() }
@@ -47,7 +46,7 @@ priv fn fn_local_v4s(loopback: bool) -> Vec<[u8;
 }
 priv fn fn_local_routes(policy: FarmPolicy, port: u16, local_v4: Vec<[u8;
     4]>, relay_authed: bool, relay_url: str, srflx: Option<p2p_core.SocketAddr>) -> Vec<Route> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-        std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+        std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let out = Vec.new<Route>(); if policy.loopback { if port != 0u16 { out.push(Route.Ipv4 { octets: [127u8, 0u8, 0u8, 1u8], port: port }) }; return out }
     if policy.relay && relay_authed && relay_url.len() > 0u64 { out.push(Route.Relay { url: relay_url.clone() }) }
     if !policy.relay_only && port != 0u16 {
@@ -60,22 +59,18 @@ priv fn fn_local_routes(policy: FarmPolicy, port: u16, local_v4: Vec<[u8;
                     if !dup { out.push(Route.Ipv4 { octets, port: sa.port }) } }, .V6 { octets } => out.push(Route.Ipv6 { octets, port: sa.port }) } } }
     out
 }
-
 priv fn fn_shared_routes(mut g: NetShared, rs_routes: Vec<Route>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } { g.local_routes = rs_routes.clone(); net_ring_bell(mut g) }
-
-priv fn fn_refresh_local_routes(rs: fn_Rt) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } { g.local_routes = rs_routes.clone(); net_ring_bell(mut g) }
+priv fn fn_refresh_local_routes(rs: fn_Rt) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let srflx = p2p_endpoint.me_srflx(rs.ep); let relay_authed = p2p_endpoint.me_relay_authed(rs.ep); let raw_u = p2p_endpoint.me_relay_url(rs.ep)
     let url = if raw_u.len() > 0u64 { match relay_url_canonical(raw_u) { .Ok(c) => c, .Err(_) => rs.relay_url.clone() } } else { rs.relay_url.clone() }
     let routes = fn_local_routes(rs.policy.clone(), p2p_endpoint.me_udp_port(rs.ep), rs.local_v4.clone(), relay_authed, url, srflx)
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g => fn_shared_routes(mut g, routes); true })
 }
-
 priv fn fn_shared_push_ctrl(rs: fn_Rt, move ev: NetCtrlEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } { let _ = std.sync.Shared.with_mutex(rs.state, { mut g => g.ctrl_events.push_back(move ev); net_ring_bell(mut g); true }) }
-
+    crypto.Crypto, tls.Tls, dtls.Dtls } { let _ = std.sync.Shared.with_mutex(rs.state, { mut g => g.ctrl_events.push_back(move ev); net_ring_bell(mut g); true }) }
 priv fn fn_shared_push_accept(rs: fn_Rt, kind: StreamKind, stream_id: u64, peer: [u8;
-    32]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
         match kind {
             .BlobPull => g.accept_pull.push_back((stream_id, peer))
@@ -86,19 +81,15 @@ priv fn fn_shared_push_accept(rs: fn_Rt, kind: StreamKind, stream_id: u64, peer:
         net_ring_bell(mut g); true
     })
 }
-
-
-
-
 priv fn fn_shared_stream_apply(rs: fn_Rt, stream_id: u64, op: u8, move bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g => let old = std.Map.remove(mut g.streams, stream_id);
         match move old { .Some(s) => { if op == 0u8 { if !s.reset && bytes.len() > 0u64 { s.rx_bytes += bytes.len();
             s.rx.push_back(move bytes) } } else if op == 1u8 { if s.remote_eof { std.Map.insert(mut g.streams, stream_id, move s); return true }; s.remote_eof = true } else { s.reset = true; s.rx.clear(); s.rx_bytes = 0u64; s.tx.clear(); s.tx_bytes = 0u64 };
                 std.Map.insert(mut g.streams, stream_id, move s); net_ring_bell(mut g) }, .None => () }; true })
 }
 priv fn fn_shared_stream_tx_state(rs: fn_Rt, stream_id: u64) -> (bool, u64, bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     std.sync.Shared.with_mutex(rs.state, { g =>
         match std.Map.get_view(g.streams, stream_id) {
             .Some(s) => (true, s.tx_bytes, s.fin_requested, s.reset)
@@ -106,9 +97,8 @@ priv fn fn_shared_stream_tx_state(rs: fn_Rt, stream_id: u64) -> (bool, u64, bool
         }
     })
 }
-
 priv fn fn_shared_stream_pop_tx(rs: fn_Rt, stream_id: u64, len: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let out = Vec.with_capacity<u8>(len)
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g => let old = std.Map.remove(mut g.streams, stream_id);
         match move old { .Some(s) => { if !s.reset { while out.len() < len { let front = match s.tx.front() { .Some(f) => f.len(), .None => 0u64 }; if front == 0u64 { break };
@@ -118,39 +108,34 @@ priv fn fn_shared_stream_pop_tx(rs: fn_Rt, stream_id: u64, len: u64) -> Vec<u8> 
                         std.Map.insert(mut g.streams, stream_id, move s); net_ring_bell(mut g) }, .None => () }; true })
     out
 }
-
 priv fn fn_shared_drain_control_tx(rs: fn_Rt, peer: [u8;
-    32]) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32]) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     std.sync.Shared.with_mutex(rs.state, { mut g =>
         let out = Vec.new<Vec<u8>>(); for p in mut g.peers { if ct_eq_32(p.peer, peer) { while p.control_tx.pop_front() is .Some(f) { out.push(move f) } } }; out
     })
 }
-
-priv fn fn_shared_new_stream_id(rs: fn_Rt) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+priv fn fn_shared_new_stream_id(rs: fn_Rt) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     std.sync.Shared.with_mutex(rs.state, { mut g =>
         let id = g.next_stream_id; g.next_stream_id += 1u64; id
     })
 }
-
 priv fn fn_shared_insert_stream(rs: fn_Rt, move v: NetStreamView) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
     let id = v.stream_id
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
         std.Map.insert(mut g.streams, id, move v); net_ring_bell(mut g); true
     })
 }
-
 priv fn fn_shared_mark_peer_disconnected(rs: fn_Rt, peer: [u8;
-    32], gen: u64, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32], gen: u64, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
         let kept = Vec.new<NetPeerView>(); let old = std.mem.replace<Vec<NetPeerView>>(mut g.peers, Vec.new<NetPeerView>())
         for p in move old { if !ct_eq_32(p.peer, peer) { kept.push(p) } }
         g.peers = kept; g.ctrl_events.push_back(NetCtrlEvent.PeerDisconnected { peer, conn_gen: gen, reason: reason.clone() }); net_ring_bell(mut g); true
     })
 }
-
 priv fn fn_shared_mark_peer_connected(rs: fn_Rt, peer: [u8;
-    32], info: ConnInfo) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32], info: ConnInfo) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     std.sync.Shared.with_mutex(rs.state, { mut g =>
         let gen = g.next_conn_gen; g.next_conn_gen += 1u64; let found = false
         for p in mut g.peers {
@@ -159,45 +144,46 @@ priv fn fn_shared_mark_peer_connected(rs: fn_Rt, peer: [u8;
         g.ctrl_events.push_back(NetCtrlEvent.PeerConnected { peer, conn_gen: gen }); net_ring_bell(mut g); gen
     })
 }
-
 priv fn fn_shared_update_info(rs: fn_Rt, peer: [u8;
-    32], info: ConnInfo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32], info: ConnInfo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
         for p in mut g.peers { if ct_eq_32(p.peer, peer) && p.connected { p.info = info.clone() } }; true
     })
 }
 
-
+priv fn fn_is_revoked_pid(rs: fn_Rt, pid: [u8; 32]) -> bool needs { crypto.Crypto } { if net_pid_in(rs.cfg.revoked.view_of(), pid) is .Some(_) { return true }
+    let revs = std.sync.Shared.with_mutex(rs.state, { g => g.revoked.clone() }); net_pid_in(revs.view_of(), pid) is .Some(_) }
 priv fn fn_shared_is_revoked(rs: fn_Rt, peer: [u8;
-    32]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     std.sync.Shared.with_mutex(rs.state, { g =>
         for r in g.revoked { if ct_eq_32(r, peer) { return true } }; false
     })
 }
 
 priv fn fn_peer_idx(rs: fn_Rt, peer: [u8;
-    32]) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
-    let i: u64 = 0u64; while i < rs.peers.len() { if ct_eq_32(rs.peers[i].peer, peer) { return .Some(i) }; i += 1u64 }
+    32]) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let i: u64 = 0u64; while i < rs.peers.len() { if rs.peers[i].pub_known && ct_eq_32(rs.peers[i].peer, peer) { return .Some(i) }; i += 1u64 }
     .None
 }
 
+priv fn fn_peer_idx_pid(rs: fn_Rt, pid: [u8; 32]) -> Option<u64> { let i: u64 = 0u64; while i < rs.peers.len() { if ct_eq_32(rs.peers[i].p2p_id, pid) { return .Some(i) }; i += 1u64 }; .None }
 priv fn fn_peer_idx_cid(rs: fn_Rt, cid: p2p_core.ConnId) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let i: u64 = 0u64; while i < rs.peers.len() { if rs.peers[i].ep_id is .Some(c) { if c == cid { return .Some(i) } }; i += 1u64 }
     .None
 }
 
 priv fn fn_stream_by_sid(rs: fn_Rt, peer_idx: u64, sid: u16) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     match std.Map.get_view(rs.peers[peer_idx].sid_to_stream, sid) {
         .Some(id) => .Some(id)
         .None => .None
     } }
 
-priv fn fn_remove_peer_at(mut rs: fn_Rt, pi: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
-    let peer = rs.peers[pi].peer; fn_reset_peer_streams(mut rs, peer); let _ = try { let _ = rs.peers.remove(pi)?; true } catch { _ => false } }
+priv fn fn_remove_peer_at(mut rs: fn_Rt, pi: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let peer = rs.peers[pi].peer; if rs.peers[pi].pub_known { fn_reset_peer_streams(mut rs, peer) }; let _ = try { let _ = rs.peers.remove(pi)?; true } catch { _ => false } }
 priv fn fn_reset_peer_streams(mut rs: fn_Rt, peer: [u8;
-    32]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
         std.Map.for_each_mut(mut g.streams, { _k, mut s =>
             if ct_eq_32(s.peer, peer) { s.reset = true; s.rx.clear(); s.rx_bytes = 0u64; s.tx.clear(); s.tx_bytes = 0u64 }
@@ -212,7 +198,7 @@ priv fn fn_reset_peer_streams(mut rs: fn_Rt, peer: [u8;
     } }
 
 pub fn FarmNet.start(cfg: NetConfig) -> Result<FarmNet, FarmError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.sys.Threads, std.os.Libc, crypto.Crypto } fails { FarmError } {
+    std.sys.Threads, std.os.Libc, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys } fails { FarmError } {
     let seed = cfg.seed; let local_pub = p2p_core.mc_ed25519_public(seed); let policy = cfg.policy.clone()
     let sh = NetShared {
         policy: policy.clone(), local_pub, accept_inbound: cfg.accept_inbound, allow_unknown_inbound: cfg.allow_unknown_inbound, allowed_peers: cfg.allowed_peers.clone(),
@@ -245,13 +231,15 @@ pub fn FarmNet.stop(move net: FarmNet) needs { std.sys.Threads } {
 pub fn FarmNet.close(move net: FarmNet) needs { std.sys.Threads } { FarmNet.stop(move net) }
 
 priv fn fn_init_fail(state: view std.sync.Shared<std.sync.Mutex<NetShared>>, msg: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(state, { mut g =>
         g.init_done = true; g.init_failed = true; g.init_msg = msg.clone(); net_ring_bell(mut g); true
     })
 }
 
-priv fn fn_reactor_entry(move init: fn_Init) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+priv fn fn_reactor_entry(move init: fn_Init) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys } {
+    provide { dtls.awslc.Live, tls.awslc.Live } { fn_reactor_body(move init) } }
+priv fn fn_reactor_body(move init: fn_Init) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let fn_Init { state, cfg: ncfg } = move init; let seed = ncfg.seed; let policy = ncfg.policy.clone(); let local_pub = p2p_core.mc_ed25519_public(seed)
     let relay_raw = if policy.relay && !policy.relay_url.is_empty() { policy.relay_url.clone() } else if policy.relay { DEFAULT_RELAY_URL.clone() } else { "" }
     let relay_url = if relay_raw.len() > 0u64 { match relay_url_to_ws(relay_raw) { .Ok(u) => u, .Err(_) => { fn_init_fail(state, "invalid relay url");
@@ -300,14 +288,14 @@ priv fn fn_reactor_entry(move init: fn_Init) -> () needs { std.sys.Net, std.sys.
 }
 
 priv fn fn_drain_cmds(mut rs: fn_Rt) -> Vec<NetCmd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
     std.sync.Shared.with_mutex(rs.state, { mut g =>
         let out = Vec.new<NetCmd>(); while g.cmds.pop_front() is .Some(c) { out.push(move c) }; rs.seen_gen = g.work_gen; if g.shutting_down { rs.shutting_down = true }; out
     })
 }
 
 priv fn fn_has_direct_route(policy: FarmPolicy, routes: Vec<Route>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for r in routes {
         match r { .Relay { .. } => (), .Ipv4 { .. } => { if nd_route_permitted(policy, r) { return true } }, .Ipv6 { .. } => { if nd_route_permitted(policy,
             r) { return true } } } }
@@ -315,16 +303,16 @@ priv fn fn_has_direct_route(policy: FarmPolicy, routes: Vec<Route>) -> bool need
 }
 
 priv fn fn_start_relay(mut rs: fn_Rt, pi: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
-    let peer = rs.peers[pi].peer; let opts = p2p_endpoint.me_dial_options(); opts.protocol = FARM_NET_PROTOCOL; opts.expected_peer_key = .Key { key: peer }
-    let res = p2p_endpoint.me_dial_start(mut rs.ep, peer, opts)
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let pid = rs.peers[pi].p2p_id; let opts = p2p_endpoint.me_dial_options(); opts.protocol = FARM_NET_PROTOCOL; opts.expected_peer_key = .Key { key: pid }
+    let res = p2p_endpoint.me_dial_start(mut rs.ep, pid, opts)
     match move res {
         .Ok(c) => { rs.peers[pi].ep_id = .Some(c.id); rs.peers[pi].is_relay = true; rs.peers[pi].direct = .None; true }
         .Err(_) => false
     } }
 
 priv fn fn_start_direct(mut rs: fn_Rt, pi: u64, routes: Vec<Route>, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let peer = rs.peers[pi].peer; let old = std.mem.take(mut rs.peers[pi].direct); let d = match move old { .Some(x) => x, .None => nd_peer_new() }
     let cid_opt = nd_start_dial(mut rs.ep, rs.cfg, mut d, peer, routes, now_ns); rs.peers[pi].direct = .Some(move d)
     match cid_opt {
@@ -333,7 +321,7 @@ priv fn fn_start_direct(mut rs: fn_Rt, pi: u64, routes: Vec<Route>, now_ns: u64)
     } }
 
 priv fn fn_open_local_stream(mut rs: fn_Rt, pi: u64, stream_id: u64, kind: StreamKind) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let peer = rs.peers[pi].peer; let gen = rs.peers[pi].conn_gen; let cid_opt = rs.peers[pi].ep_id
     let .Some(cid) = cid_opt else { rs.peers[pi].pending_opens.push((stream_id, kind)); return }; let opened = p2p_endpoint.me_open_stream(mut rs.ep, cid)
     match move opened {
@@ -345,11 +333,12 @@ priv fn fn_open_local_stream(mut rs: fn_Rt, pi: u64, stream_id: u64, kind: Strea
         .Err(e) => { if e is .Full { rs.peers[pi].pending_opens.push((stream_id, kind)) } else { fn_shared_stream_apply(rs, stream_id, 2u8, Vec.new<u8>()) } } } }
 
 priv fn fn_process_cmds(mut rs: fn_Rt, move cmds: Vec<NetCmd>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for cmd in move cmds {
         match move cmd {
             .Dial { peer, routes } => {
                 if ct_eq_32(peer, rs.local_pub) || fn_peer_idx(rs, peer) is .Some(_) { continue }
+                if fn_peer_idx_pid(rs, p2p_core.mc_ed25519_peer_id(peer)) is .Some(ei) { rs.peers[ei].peer = peer; rs.peers[ei].pub_known = true; continue }
                 rs.peers.push(fn_peer_new(peer)); let pi = rs.peers.len() - 1u64; let relay_ok = rs.policy.relay && !rs.policy.loopback;
                     let direct_ok = nd_direct_allowed(rs.policy) && !rs.policy.relay_only; let started = false
                 if rs.policy.loopback { started = fn_start_direct(mut rs, pi, routes.clone(), now_ns) }
@@ -373,14 +362,14 @@ priv fn fn_process_cmds(mut rs: fn_Rt, move cmds: Vec<NetCmd>, now_ns: u64) need
 
 priv fn fn_disconnect_peer(mut rs: fn_Rt, peer: [u8;
     32], reason: str, close_reason: p2p_conn.CloseReason) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-        crypto.Crypto } {
-    let .Some(pi) = fn_peer_idx(rs, peer) else { return }; let connected = rs.peers[pi].connected; let gen = rs.peers[pi].conn_gen; let cid_opt = rs.peers[pi].ep_id
+        crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let pi_o: Option<u64> = match fn_peer_idx(rs, peer) { .Some(i) => .Some(i), .None => fn_peer_idx_pid(rs, p2p_core.mc_ed25519_peer_id(peer)) }; let .Some(pi) = pi_o else { return }; let connected = rs.peers[pi].connected; let gen = rs.peers[pi].conn_gen; let cid_opt = rs.peers[pi].ep_id
     if connected { fn_flush_peer(mut rs, pi, 0u64); let _ = p2p_endpoint.me_step(mut rs.ep, 0u64); fn_shared_mark_peer_disconnected(rs, peer, gen, reason.clone()) }
     fn_remove_peer_at(mut rs, pi)
     match cid_opt { .Some(cid) => p2p_endpoint.me_abort_conn(mut rs.ep, cid, close_reason, 0u64), .None => () } }
 
 priv fn fn_reset_rt_at(mut rs: fn_Rt, pi: u64, lid: u64, code: u16, call_ep: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let rt_opt: Option<(u16, [u8; 32])> = match std.Map.get_view(rs.streams, lid) { .Some(rt) => .Some((rt.sid, rt.peer)), .None => .None }
     if rs.peers[pi].ctrl_sid is .Some(cs) { if rt_opt is .Some(p) && p.0 == cs { rs.peers[pi].ctrl_sid = .None; rs.peers[pi].ctrl_hdr_sent = false } }
     let _ = std.Map.remove(mut rs.streams, lid); let _ = rs.peers[pi].tx.cancel_blob_stream(lid); let _ = rs.peers[pi].registered.remove(lid)
@@ -394,7 +383,7 @@ priv fn fn_reset_rt_at(mut rs: fn_Rt, pi: u64, lid: u64, code: u16, call_ep: boo
 }
 
 priv fn fn_reset_local_stream(mut rs: fn_Rt, stream_id: u64, code: u16, call_ep: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let i: u64 = 0u64
     while i < rs.peers.len() { if std.Map.get_view(rs.streams, stream_id) is .Some(rt) { if ct_eq_32(rt.peer, rs.peers[i].peer) { fn_reset_rt_at(mut rs, i, stream_id, code,
         call_ep); return } }; i += 1u64 }
@@ -402,7 +391,7 @@ priv fn fn_reset_local_stream(mut rs: fn_Rt, stream_id: u64, code: u16, call_ep:
 }
 
 priv fn fn_direct_packet(mut rs: fn_Rt, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
-    std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if !nd_direct_allowed(rs.policy) || rs.policy.relay_only { return }; let dec = nd_decode(raw); let .Some(pkt) = move dec else { return };
         if ct_eq_32(pkt.src_pub, rs.local_pub) { return }
     if !ct_eq_32(pkt.dst_pub, rs.local_pub) { if pkt.body is .Offer { .. } { nd_send_reject(mut rs.ep, rs.cfg, pkt.src_pub, remote, pkt.dial_id, ND_REJ_WRONG_PEER) }; return }
@@ -418,13 +407,13 @@ priv fn fn_direct_packet(mut rs: fn_Rt, remote: p2p_core.SocketAddr, raw: [u8], 
     if was_new && !removed { let empty = match rs.peers[pi].direct { .Some(d) => d.ep_id is .None, .None => true }; if empty { fn_remove_peer_at(mut rs, pi) } } }
 
 priv fn fn_replace_peer_conn(mut rs: fn_Rt, pi: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
     let peer = rs.peers[pi].peer; let connected = rs.peers[pi].connected; let gen = rs.peers[pi].conn_gen
     if connected { fn_shared_mark_peer_disconnected(rs, peer, gen, "connection replaced by peer") }
     fn_reset_peer_streams(mut rs, peer); rs.peers[pi].connected = false; rs.peers[pi].conn_gen = 0u64
 }
 
-priv fn fn_drain_udp(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+priv fn fn_drain_udp(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let scratch = std.bytes.Bytes.with_capacity(65536u64); let v6 = false
     while true {
         let got = p2p_endpoint.me_udp_recv_ep(mut rs.ep, v6, mut scratch); let .Some(remote) = move got else { if v6 { break } else { v6 = true; continue } }
@@ -432,33 +421,37 @@ priv fn fn_drain_udp(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.Po
             if nd_is_sig(raw) { fn_direct_packet(mut rs, remote, raw, now_ns) } else { let _ = p2p_endpoint.me_on_udp_packet(mut rs.ep, v6, remote, raw, now_ns) } } }
 
 priv fn fn_inbound_allowed(rs: fn_Rt, peer: [u8;
-    32], protocol: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
-    if protocol != FARM_NET_PROTOCOL || !rs.cfg.accept_inbound { return false }; if fn_shared_is_revoked(rs, peer) { return false }
-    for r in rs.cfg.revoked { if ct_eq_32(r, peer) { return false } }; for a in rs.cfg.allowed_peers { if ct_eq_32(a, peer) { return true } }; rs.cfg.allow_unknown_inbound
+    32], protocol: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    if protocol != FARM_NET_PROTOCOL || !rs.cfg.accept_inbound || fn_is_revoked_pid(rs, peer) { return false }
+    if net_pid_in(rs.cfg.allowed_peers.view_of(), peer) is .Some(_) { return true }; rs.cfg.allow_unknown_inbound
 }
 
 priv fn fn_register_conn(mut rs: fn_Rt, peer: [u8;
-    32], cid: p2p_core.ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
-    match fn_peer_idx(rs, peer) {
-        .Some(pi) => { rs.peers[pi].ep_id = .Some(cid); rs.peers[pi].is_relay = true; rs.peers[pi].direct = .None }
-        .None => { let p = fn_peer_new(peer); p.ep_id = .Some(cid); p.is_relay = true; rs.peers.push(p) } } }
+    32], cid: p2p_core.ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    match fn_peer_idx_pid(rs, peer) {
+        .Some(pi) => { let oldc = rs.peers[pi].ep_id; rs.peers[pi].ep_id = .Some(cid); rs.peers[pi].is_relay = true; rs.peers[pi].direct = .None;
+            if oldc is .Some(oc) && oc != cid { fn_replace_peer_conn(mut rs, pi) } }
+        .None => { let p = match net_pid_in(rs.cfg.allowed_peers.view_of(), peer) { .Some(pk) => fn_peer_new(pk), .None => { let q = fn_peer_new([0u8; 32]); q.p2p_id = peer; q.pub_known = false; q } };
+            p.ep_id = .Some(cid); p.is_relay = true; rs.peers.push(p) } } }
 
 priv fn fn_mark_connected(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
-    if rs.peers[pi].connected { return }; let peer = rs.peers[pi].peer; let gen = fn_shared_mark_peer_connected(rs, peer, ConnInfo.empty())
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
+    if rs.peers[pi].connected || !rs.peers[pi].pub_known { return }; let peer = rs.peers[pi].peer; let gen = fn_shared_mark_peer_connected(rs, peer, ConnInfo.empty())
     rs.peers[pi].connected = true; rs.peers[pi].conn_gen = gen; let old = std.mem.take(mut rs.peers[pi].direct)
     match move old { .Some(d) => { d.state = 3u8; rs.peers[pi].direct = .Some(move d) }, .None => () }; fn_refresh_metrics(mut rs, pi, now_ns)
     let opens = std.mem.replace<Vec<(u64, StreamKind)>>(mut rs.peers[pi].pending_opens, Vec.new<(u64, StreamKind)>())
-    for o in opens { fn_open_local_stream(mut rs, pi, o.0, o.1) } }
+    for o in opens { fn_open_local_stream(mut rs, pi, o.0, o.1) }
+    if rs.peers[pi].is_relay && rs.peers[pi].ctrl_sid is .None { if rs.peers[pi].ep_id is .Some(cid) {
+        if p2p_endpoint.me_open_stream(mut rs.ep, cid) is .Ok(st) { rs.peers[pi].ctrl_sid = .Some(st.id); rs.peers[pi].ctrl_hdr_sent = false } } } }
 
 priv fn fn_drain_ep_events(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
     let keep = true
     while keep {
         let ev_opt = p2p_endpoint.me_poll_event(mut rs.ep); let .Some(ev) = move ev_opt else { keep = false; continue }
         match move ev {
-            .Connected { conn, .. } => match fn_peer_idx_cid(rs, conn.id) { .Some(pi) => fn_mark_connected(mut rs, pi, now_ns), .None => { let np = fn_peer_new(conn.remote_key);
-                np.ep_id = .Some(conn.id); np.is_relay = true; rs.peers.push(np); fn_mark_connected(mut rs, rs.peers.len() - 1u64, now_ns) } },
+            .Connected { conn, .. } => { if fn_peer_idx_cid(rs, conn.id) is .None { fn_register_conn(mut rs, conn.remote_key, conn.id) };
+                if fn_peer_idx_cid(rs, conn.id) is .Some(pi) { fn_mark_connected(mut rs, pi, now_ns) } },
             .PathChanged { conn, .. } => if fn_peer_idx_cid(rs, conn) is .Some(pi) { rs.peers[pi].metrics_next_ns = 0u64 },
             .Closed { conn, reason, .. } => if fn_peer_idx_cid(rs, conn) is .Some(pi) { let peer = rs.peers[pi].peer; let connected = rs.peers[pi].connected;
                 let gen = rs.peers[pi].conn_gen; if connected { fn_shared_mark_peer_disconnected(rs, peer, gen, p2p_endpoint.me_close_reason_str(reason).clone()) };
@@ -477,7 +470,7 @@ priv fn fn_drain_ep_events(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.
             .StreamReset { stream, .. } => if fn_peer_idx_cid(rs, stream.conn) is .Some(pi) { if fn_stream_by_sid(rs, pi, stream.id) is .Some(lid) { fn_reset_rt_at(mut rs, pi,
                 lid, 0u16, false) } },
             .StreamHalfClosed { .. } => (),
-            .IncomingOffer { token, peer_key, protocol } => { if !fn_inbound_allowed(rs, peer_key, protocol) { let rr: p2p_conn.CloseReason = if fn_shared_is_revoked(rs,
+            .IncomingOffer { token, peer_key, protocol } => { if !fn_inbound_allowed(rs, peer_key, protocol) { let rr: p2p_conn.CloseReason = if fn_is_revoked_pid(rs,
                 peer_key) { .Revoked } else { .PolicyDenied };
                     let _ = p2p_endpoint.me_authorize_offer(mut rs.ep, token, .Some(rr)) } else { match p2p_endpoint.me_authorize_offer(mut rs.ep, token,
                         .None) { .Ok(.Some(conn)) => fn_register_conn(mut rs, peer_key, conn.id), _ => () } } },
@@ -488,7 +481,7 @@ priv fn fn_drain_ep_events(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.
         } } }
 
 priv fn fn_accept_new_streams(mut rs: fn_Rt, pi: u64, cid: p2p_core.ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let keep = true
     while keep {
         let st_opt = p2p_endpoint.me_try_accept_stream(mut rs.ep, cid)
@@ -500,7 +493,7 @@ priv fn fn_accept_new_streams(mut rs: fn_Rt, pi: u64, cid: p2p_core.ConnId) need
         } } }
 
 priv fn fn_deliver_bytes(mut rs: fn_Rt, pi: u64, lid: u64, kind: StreamKind, peer: [u8;
-    32], gen: u64, move bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+    32], gen: u64, move bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if kind != .Control { fn_shared_stream_apply(rs, lid, 0u8, move bytes); return }; let dec = wire_try_decode_frame(bytes.view_of())
     match move dec {
         .Ok(.Some(frame)) => if frame.consumed == bytes.len() && frame.header.stream_kind == .Control { fn_shared_push_ctrl(rs, NetCtrlEvent.ControlFrame { peer, conn_gen: gen,
@@ -508,27 +501,31 @@ priv fn fn_deliver_bytes(mut rs: fn_Rt, pi: u64, lid: u64, kind: StreamKind, pee
         _ => fn_reset_rt_at(mut rs, pi, lid, 0u16, true)
     } }
 
-priv fn fn_read_pending_headers(mut rs: fn_Rt, pi: u64, cid: p2p_core.ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+priv fn fn_read_pending_headers(mut rs: fn_Rt, pi: u64, cid: p2p_core.ConnId, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let old = std.mem.replace<Vec<(u16, u64)>>(mut rs.peers[pi].pending_hdr, Vec.new<(u16, u64)>()); let kept = Vec.new<(u16, u64)>()
     for item in old { let sid = item.0; let lid = item.1; let res = p2p_endpoint.me_try_recv(mut rs.ep, cid, sid); match res {
         .Empty => kept.push(item),
-        .Data { bytes } => { if bytes.len() == 0u64 { p2p_endpoint.me_reset_stream(mut rs.ep, cid, sid, 0u16); continue };
-            let kind = match wire_decode_stream_open(bytes[0]) { .Ok(k) => k, .Err(_) => { p2p_endpoint.me_reset_stream(mut rs.ep, cid, sid, 0u16); continue } };
-                let peer = rs.peers[pi].peer; let gen = rs.peers[pi].conn_gen;
-                    fn_shared_insert_stream(rs, NetStreamView { stream_id: lid, kind, peer, conn_gen: gen, rx: std.VecDeque.new<Vec<u8>>(), rx_bytes: 0u64,
-                        tx: std.VecDeque.new<Vec<u8>>(), tx_bytes: 0u64, fin_requested: false, reset: false, remote_eof: false });
-                            std.Map.insert(mut rs.streams, lid, fn_StreamRt { stream_id: lid, sid, kind, peer, conn_gen: gen, header_pending: false, fin_sent: false });
-                                std.Map.insert(mut rs.peers[pi].sid_to_stream, sid, lid); rs.peers[pi].streams.push(lid);
-                                    if kind != .Control { fn_shared_push_accept(rs, kind, lid, peer) }; if bytes.len() > 1u64 { let rest = bytes.view_of()[1u64..].to_vec();
-                                        fn_deliver_bytes(mut rs, pi, lid, kind, peer, gen, move rest) } },
+        .Data { bytes } => { let .Some(hdr) = net_parse_stream_open_hdr(bytes.view_of()) else { p2p_endpoint.me_reset_stream(mut rs.ep, cid, sid, 0u16); continue };
+            let kind = hdr.0; let cpk = hdr.1; let id_ok = ct_eq_32(p2p_core.mc_ed25519_peer_id(cpk), rs.peers[pi].p2p_id)
+                && (!rs.peers[pi].pub_known || ct_eq_32(cpk, rs.peers[pi].peer))
+            if !id_ok || (!rs.peers[pi].pub_known && fn_shared_is_revoked(rs, cpk)) {
+                let rr: p2p_conn.CloseReason = if id_ok { .Revoked } else { .PolicyDenied }; if rs.peers[pi].connected { fn_shared_mark_peer_disconnected(rs, rs.peers[pi].peer, rs.peers[pi].conn_gen, "identity mismatch") }; fn_remove_peer_at(mut rs, pi); p2p_endpoint.me_abort_conn(mut rs.ep, cid, rr, 0u64); return false }
+            if !rs.peers[pi].pub_known { rs.peers[pi].peer = cpk; rs.peers[pi].pub_known = true; fn_mark_connected(mut rs, pi, now_ns) }
+            let peer = rs.peers[pi].peer; let gen = rs.peers[pi].conn_gen;
+            fn_shared_insert_stream(rs, NetStreamView { stream_id: lid, kind, peer, conn_gen: gen, rx: std.VecDeque.new<Vec<u8>>(), rx_bytes: 0u64,
+                tx: std.VecDeque.new<Vec<u8>>(), tx_bytes: 0u64, fin_requested: false, reset: false, remote_eof: false });
+            std.Map.insert(mut rs.streams, lid, fn_StreamRt { stream_id: lid, sid, kind, peer, conn_gen: gen, header_pending: false, fin_sent: false });
+            std.Map.insert(mut rs.peers[pi].sid_to_stream, sid, lid); rs.peers[pi].streams.push(lid);
+            if kind != .Control { fn_shared_push_accept(rs, kind, lid, peer) }
+            if bytes.len() > 33u64 { let rest = bytes.view_of()[33u64..].to_vec(); fn_deliver_bytes(mut rs, pi, lid, kind, peer, gen, move rest) } },
         _ => { p2p_endpoint.me_reset_stream(mut rs.ep, cid, sid, 0u16); fn_shared_stream_apply(rs, lid, 2u8, Vec.new<u8>()) }
     } }
-    rs.peers[pi].pending_hdr = kept
+    rs.peers[pi].pending_hdr = kept; true
 }
 
 priv fn fn_poll_stream_rx(mut rs: fn_Rt, pi: u64, cid: p2p_core.ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-    std.os.Libc, crypto.Crypto } {
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let sids = rs.peers[pi].streams.clone()
     for lid in sids {
         let rt_opt: Option<(u16, StreamKind, [u8;
@@ -543,7 +540,7 @@ priv fn fn_poll_stream_rx(mut rs: fn_Rt, pi: u64, cid: p2p_core.ConnId) needs { 
                 keep = false }, .Reset { .. } => { fn_reset_rt_at(mut rs, pi, lid, 0u16, false); keep = false }, .Closed { .. } => keep = false } } } }
 
 priv fn fn_refresh_metrics(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
     let cid_opt = rs.peers[pi].ep_id; rs.peers[pi].metrics_next_ns = now_ns + NET_STATS_INTERVAL_NS; let .Some(cid) = cid_opt else { return }; let info = ConnInfo.empty()
     match p2p_endpoint.me_path_info(mut rs.ep, cid) { .Some(p) => { info.path = match p.mode { .None => .Unknown, .Relay => .Relay, _ => .Direct }; info.rtt_ms = p.rtt_ms;
         info.rtt_us = p.rtt_ms.saturating_mul(1000u64); info.path_detail = p2p_endpoint.me_path_mode_str(p.mode).clone(); info.ice_gen = p.ice_gen;
@@ -564,7 +561,7 @@ priv fn fn_refresh_metrics(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.
 }
 
 priv fn fn_flush_peer(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = now_ns; let .Some(cid) = rs.peers[pi].ep_id else { return }; if !rs.peers[pi].connected { return }
     for f in move fn_shared_drain_control_tx(rs, rs.peers[pi].peer) { rs.peers[pi].tx.enqueue_control(move f) }
     let st_opt = p2p_endpoint.me_stats(mut rs.ep, cid); let relay_paused = match st_opt { .Some(s) => s.relay_paused, .None => false }
@@ -573,7 +570,7 @@ priv fn fn_flush_peer(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, 
         if rs.peers[pi].ctrl_sid is .None { match p2p_endpoint.me_open_stream(mut rs.ep, cid) { .Ok(st) => { rs.peers[pi].ctrl_sid = .Some(st.id);
             rs.peers[pi].ctrl_hdr_sent = false }, .Err(_) => return } }
         let .Some(csid) = rs.peers[pi].ctrl_sid else { return }
-        if !rs.peers[pi].ctrl_hdr_sent { let hbuf: [u8; 1] = [wire_encode_stream_open(.Control)]; let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, csid, hbuf);
+        if !rs.peers[pi].ctrl_hdr_sent { let hbuf = net_stream_open_hdr(.Control, rs.local_pub); let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, csid, hbuf);
             match sr { .Sent => rs.peers[pi].ctrl_hdr_sent = true, .WouldBlock | .Full => { return }, .Closed | .InvalidFormat => { rs.peers[pi].ctrl_sid = .None;
                 rs.peers[pi].ctrl_hdr_sent = false; return } } }
         let pc = std.mem.take(mut rs.peers[pi].pending_control)
@@ -593,7 +590,7 @@ priv fn fn_flush_peer(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, 
         let rt_opt: Option<(u16, StreamKind, bool, bool)> = match std.Map.get_view(rs.streams, lid) { .Some(rt) => .Some((rt.sid, rt.kind, rt.header_pending, rt.fin_sent)),
             .None => .None }
         let .Some(rtv) = move rt_opt else { continue }; if rtv.1 == .Control { continue }; let st = fn_shared_stream_tx_state(rs, lid); if !st.0 || st.3 { continue }
-        if rtv.2 { let hbuf: [u8; 1] = [wire_encode_stream_open(rtv.1)]; let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, rtv.0, hbuf);
+        if rtv.2 { let hbuf = net_stream_open_hdr(rtv.1, rs.local_pub); let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, rtv.0, hbuf);
             match sr { .Sent => { let _ = std.Map.modify(mut rs.streams, lid, { mut rt => rt.header_pending = false }) }, .WouldBlock | .Full => return, .Closed => return,
                 .InvalidFormat => { fn_reset_rt_at(mut rs, pi, lid, 0u16, true); continue } } }
         let st2 = fn_shared_stream_tx_state(rs, lid); if !st2.0 || st2.3 { continue }; let psl = match rs.peers[pi].pending_slice { .Some(p) => p.0 == lid, .None => false }
@@ -632,14 +629,16 @@ priv fn fn_flush_peer(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, 
             .Blocked | .Idle => keepb = false
         } } }
 
-priv fn fn_poll_peers(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+priv fn fn_poll_peers(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let i: u64 = 0u64
     while i < rs.peers.len() {
         let peer = rs.peers[i].peer; let old_d = std.mem.take(mut rs.peers[i].direct); match move old_d { .Some(d) => { let _ = nd_tick(mut rs.ep, rs.cfg, mut d, now_ns);
             rs.peers[i].direct = .Some(move d) }, .None => () }
         if rs.peers[i].ep_id is .Some(cid) {
-            if !rs.peers[i].connected && p2p_endpoint.me_conn_is_connected(rs.ep, cid) { fn_mark_connected(mut rs, i, now_ns) }
-            if rs.peers[i].connected { fn_accept_new_streams(mut rs, i, cid); fn_read_pending_headers(mut rs, i, cid); fn_poll_stream_rx(mut rs, i, cid);
+            let ep_on = p2p_endpoint.me_conn_is_connected(rs.ep, cid)
+            if !rs.peers[i].connected && ep_on { fn_mark_connected(mut rs, i, now_ns) }
+            if rs.peers[i].connected || ep_on { fn_accept_new_streams(mut rs, i, cid); if !fn_read_pending_headers(mut rs, i, cid, now_ns) { continue } }
+            if rs.peers[i].connected { fn_poll_stream_rx(mut rs, i, cid);
                 fn_flush_peer(mut rs, i, now_ns); if rs.peers[i].metrics_next_ns == 0u64 || now_ns >= rs.peers[i].metrics_next_ns { fn_refresh_metrics(mut rs, i, now_ns) } } }
         if rs.mdns_fd is .Some(fd) && mdns_enabled(rs.policy) { let wants = match rs.peers[i].direct { .Some(d) => d.mdns_querying && d.state == 2u8 && d.is_initiator &&
             !d.answered, .None => false }; if wants { let _ = rs.mdns.query_due(fd, peer, now_ns) } }
@@ -647,7 +646,7 @@ priv fn fn_poll_peers(mut rs: fn_Rt, now_ns: u64) needs { std.sys.Net, std.sys.P
     } }
 
 priv fn fn_mdns_poll_fd(mut rs: fn_Rt, fd: std.os.Fd, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
-    crypto.Crypto } {
+    crypto.Crypto, tls.Tls, dtls.Dtls } {
     let scratch = std.bytes.Bytes.with_capacity(65535u64); let keep = true
     while keep {
         scratch.clear(); let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(fd, mut scratch, 65535u64)?) } catch { e => .Err(e) }
@@ -673,7 +672,7 @@ priv fn fn_mdns_poll_fd(mut rs: fn_Rt, fd: std.os.Fd, now_ns: u64) needs { std.s
     rs.mdns.prune(now_ns); let _ = rs.mdns.announce_due(fd, now_ns)
 }
 
-priv fn fn_shutdown(move rs: fn_Rt) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
+priv fn fn_shutdown(move rs: fn_Rt) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let fn_Rt { state, ep, mdns_fd, .. } = move rs; match move mdns_fd { .Some(fd) => mdns_close(move fd), .None => () }
     p2p_endpoint.me_close(move ep, .Some(.Shutdown), 0u64); net_release_state(move state)
 }

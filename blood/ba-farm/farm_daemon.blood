@@ -273,7 +273,7 @@ pub fn dentry_run(args: Vec<str>) -> i32 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
     std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots,
     std.sys.Unix, std.os.Libc, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmOs, FarmHost, CloudMock,
-    tls.Tls, ba_supervisor.SupOs, ba_ext.ExtOs, crypto.Crypto
+    tls.Tls, ba_supervisor.SupOs, ba_ext.ExtOs, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys
 } {
     let first = if args.len() > 0u64 { args[0].clone() } else { "" }
     let farm_mode = first == "--farm-home" || first == "--farm-worker" || first == "--farm-admin"
@@ -347,7 +347,7 @@ priv fn dm_home_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> nee
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
     std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix,
     std.os.Libc, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmOs, FarmHost, tls.Tls, ba_supervisor.SupOs,
-    ba_ext.ExtOs, crypto.Crypto
+    ba_ext.ExtOs, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys
 } {
     let paths = match ad_env_paths(env.clone()) { .Ok(v) => v, .Err(e) => return .Err(dm_perm(e)) }
     let base_policy = dm_policy_load(paths.config_dir.clone())?
@@ -443,7 +443,7 @@ priv fn dm_worker_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> n
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
     std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix,
     std.os.Libc, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmOs, FarmHost, tls.Tls, ba_supervisor.SupOs,
-    ba_ext.ExtOs, crypto.Crypto
+    ba_ext.ExtOs, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys
 } {
     let paths = match ad_env_paths(env.clone()) { .Ok(v) => v, .Err(e) => return .Err(dm_perm(e)) }
     let base_policy = dm_policy_load(paths.config_dir.clone())?
@@ -578,7 +578,7 @@ priv fn dm_eph_stdin_entry(move a: dm_EphArg) -> () needs { FarmOs, std.sys.Cloc
 priv fn dm_ephemeral_body(env: FarmEnv) -> Result<i32,FarmError> needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
     std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix,
-    std.os.Libc, FarmOs, FarmHost, tls.Tls, ba_supervisor.SupOs, ba_ext.ExtOs, crypto.Crypto
+    std.os.Libc, FarmOs, FarmHost, tls.Tls, ba_supervisor.SupOs, ba_ext.ExtOs, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys
 } {
     let paths = match ad_env_paths(env.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let raw = dm_read_line_stdin(INVITE_MAX_TICKET_BYTES)?

@@ -311,12 +311,12 @@ pub fn nd_send_reject(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, to_pub: [u8
     16], code: u8) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } { let _ = nd_send_body(mut ep, cfg, to_pub, dial_id, remote, DirectSigBody.Reject { code, hint_alpn: "" }) }
 
 pub fn nd_dispatch_filtered(mut ep: p2p_endpoint.Endpoint, move entry_in: p2p_endpoint.ConnEntry, move actions: Vec<p2p_conn.P2pAction>, now_ns: u64) needs { std.sys.Net,
-    std.sys.Poll, crypto.Crypto } {
+    std.sys.Poll, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let entry = entry_in; let filtered = nd_filter_sig_actions(move actions); p2p_endpoint.me_dispatch(mut ep, mut entry, move filtered, now_ns)
     if !entry.closed { p2p_endpoint.me_store_restore(mut ep.store, move entry) } }
 
 pub fn nd_create_entry(mut ep: p2p_endpoint.Endpoint, remote: [u8; 32], is_init: bool, now_ns: u64) -> Result<p2p_core.ConnId, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let reserved = p2p_endpoint.me_store_reserve_id(mut ep.store); let (idx, id) = match reserved { .Ok(pair) => pair, .Err(_) => return .Err("connection store full") }
     let conn_seed = p2p_endpoint.me_rand_bytes_32() catch { _ => return .Err("random source unavailable") }
     let ice_mat = p2p_endpoint.me_rand_bytes_32() catch { _ => return .Err("random source unavailable") }
@@ -325,16 +325,16 @@ pub fn nd_create_entry(mut ep: p2p_endpoint.Endpoint, remote: [u8; 32], is_init:
     cfg.max_tx_bytes = co.max_tx_bytes; cfg.max_rx_bytes = co.max_rx_bytes; cfg.max_stream_tx_bytes = co.max_stream_tx_bytes
     cfg.max_stream_rx_bytes = co.max_stream_rx_bytes; cfg.max_streams = co.max_streams; cfg.drain_timeout_ms = co.drain_timeout_ms
     cfg.idle_timeout_ms = co.idle_timeout_ms; cfg.require_dtls_cookie = co.require_dtls_cookie; cfg.dtls_mtu = co.dtls_mtu
-    cfg.data_channel_label = co.data_channel_label.clone(); cfg.path = co.path; cfg.expected_peer_key = .Some(remote)
+    cfg.data_channel_label = co.data_channel_label.clone(); cfg.path = co.path; let rpid = p2p_core.mc_ed25519_peer_id(remote); cfg.expected_peer_id = .Some(rpid)
     cfg.raw_datachannel_mode = false; cfg.protocol = FARM_NET_PROTOCOL; cfg.manual_rx_credit = co.manual_rx_credit
     let now_secs = p2p_endpoint.me_now_wall_secs(); let conn = p2p_conn.mn_new(cfg, conn_seed, now_secs, now_ns)
     if p2p_conn.mn_phase(conn) == .Closed { p2p_conn.mn_wipe(mut conn); p2p_endpoint.me_store_unreserve(mut ep.store, idx); return .Err("connection init failed") }
     p2p_endpoint.me_attach_current_candidates(ep, mut conn, 0u32, now_ns)
     let entry = p2p_endpoint.ConnEntry {
-        id, conn, remote_key: remote, protocol: FARM_NET_PROTOCOL, is_initiator: is_init, raw_datachannel: false,
+        id, conn, remote_key: rpid, protocol: FARM_NET_PROTOCOL, is_initiator: is_init, raw_datachannel: false,
         connected: false, closed: false, close_reason: .None, close_retryable: false, rx_high_water: ep.rx_high_water_bytes,
         manual_rx_credit: co.manual_rx_credit, max_rx_bytes: co.max_rx_bytes, rx_bytes_total: 0u64, rx_msgs_total: 0u64,
-        accept_token: 0u64, expected_peer_key: .Some(remote), dial_pin: .RemoteKey, dial_opts: .None, offer_failed: false,
+        accept_token: 0u64, expected_peer_key: .Some(rpid), dial_pin: .RemoteKey, dial_opts: .None, offer_failed: false,
         ignore_relay_until_answer: false, pending_remote_cands: std.VecDeque.new(), streams: [], udp_packets_tx: 0u64,
         udp_packets_rx: 0u64, relay_frames_tx: 0u64, relay_frames_rx: 0u64, path_mode: .None, path_phase: .Init,
         path_rtt_ms: 0u64, path_ice_gen: 0u64, path_peer_key: .None, path_local_addr: .None, path_remote_addr: .None,
@@ -358,7 +358,7 @@ pub fn nd_feed_routes(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut d: Dire
 }
 
 pub fn nd_start_dial(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut d: DirectPeer, peer: [u8; 32], routes: Vec<Route>, now_ns: u64) -> Option<p2p_core.ConnId>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if !nd_direct_allowed(cfg.policy) || ct_eq_32(peer, cfg.local_pub) { return .None }; let did: [u8; 16] = [0u8; 16]
     match p2p_endpoint.me_rand_bytes_32() catch { _ => return .None } { v => { let i: u64 = 0u64; while i < 16u64 { did[i] = v[i]; i += 1u64 } } }
     d.ep_id = .None; d.state = 2u8; d.is_initiator = true; d.answered = false; d.offer_cookie = .None; d.dial_id = did
@@ -374,7 +374,7 @@ pub fn nd_start_dial(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut d: Direc
 
 priv fn nd_make_responder(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut de: DirectState, mut d: DirectPeer, peer: [u8; 32], dial_id: [u8;
     16], sdp: str, remote: p2p_core.SocketAddr, fp: str, now_ns: u64) -> Vec<DirectEvent>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let out = Vec.new<DirectEvent>(); let old_opt = d.ep_id
     match old_opt { .Some(old) => { p2p_endpoint.me_abort_conn(mut ep, old, .LocalClose, 0u64); d.ep_id = .None }, .None => () }
     d.state = 2u8; d.is_initiator = false; d.dial_id = dial_id; d.answered = true; d.remote_fp = fp.clone(); d.last_remote = .Some(remote)
@@ -395,7 +395,7 @@ priv fn nd_make_responder(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut de:
 
 priv fn nd_handle_offer(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut de: DirectState, mut d: DirectPeer, peer: [u8; 32], dial_id: [u8;
     16], alpn: str, sdp: str, remote: p2p_core.SocketAddr, cookie: Option<[u8; 32]>, now_ns: u64) -> Vec<DirectEvent>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let out = Vec.new<DirectEvent>(); if !nd_direct_allowed(cfg.policy) || ct_eq_32(peer, cfg.local_pub) { return out }
     if alpn != FARM_NET_PROTOCOL { nd_send_reject(mut ep, cfg, peer, remote, dial_id, nd_REJ_ALPN); return out }
     if d.ep_id is .None && !nd_admitted(cfg, peer) { nd_send_reject(mut ep, cfg, peer, remote, dial_id, nd_REJ_CLOSED); return out }
@@ -426,7 +426,7 @@ priv fn nd_handle_offer(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut de: D
 }
 
 priv fn nd_handle_answer(mut ep: p2p_endpoint.Endpoint, mut d: DirectPeer, peer: [u8; 32], dial_id: [u8; 16], sdp: str, remote: p2p_core.SocketAddr, now_ns: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = peer; if d.state != 2u8 || !d.is_initiator || d.answered || !nd_arr16_eq(d.dial_id, dial_id) { return }
     let .Some(cid) = d.ep_id else { return }; let .Some(entry) = p2p_endpoint.me_store_take(mut ep.store, cid) else { return }
     let res = p2p_conn.mn_on_answer(mut entry.conn, sdp, now_ns); let acts0: Vec<p2p_conn.P2pAction> = Vec.new(); let ok = false
@@ -437,7 +437,7 @@ priv fn nd_handle_answer(mut ep: p2p_endpoint.Endpoint, mut d: DirectPeer, peer:
 
 priv fn nd_handle_reject(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut d: DirectPeer, peer: [u8; 32], src_pub: [u8; 32], dial_id: [u8;
     16], code: u8, remote: p2p_core.SocketAddr) -> Vec<DirectEvent>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let out = Vec.new<DirectEvent>(); if d.state != 2u8 || !d.is_initiator || d.answered || !nd_arr16_eq(d.dial_id, dial_id) { return out }
     if code == nd_REJ_WRONG_PEER && !ct_eq_32(src_pub, peer) {
         let matched = false; let ti: u64 = 0u64
@@ -469,7 +469,7 @@ priv fn nd_handle_challenge(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut d
 
 priv fn nd_handle_restart_offer(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut d: DirectPeer, peer: [u8; 32], dial_id: [u8;
     16], sdp: str, remote: p2p_core.SocketAddr, now_ns: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if d.ep_id is .None || !nd_arr16_eq(d.dial_id, dial_id) { nd_send_reject(mut ep, cfg, peer, remote, dial_id, nd_REJ_CLOSED); return }
     let .Some(cid) = d.ep_id else { return }; let .Some(entry) = p2p_endpoint.me_store_take(mut ep.store, cid) else { return }
     let res = p2p_conn.mn_on_offer(mut entry.conn, sdp, now_ns); let ans_sdp = ""; let acts0: Vec<p2p_conn.P2pAction> = Vec.new(); let ok = false
@@ -479,7 +479,7 @@ priv fn nd_handle_restart_offer(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, m
 }
 
 priv fn nd_handle_restart_answer(mut ep: p2p_endpoint.Endpoint, mut d: DirectPeer, dial_id: [u8; 16], sdp: str, now_ns: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if d.ep_id is .None || !nd_arr16_eq(d.dial_id, dial_id) { return }; let .Some(cid) = d.ep_id else { return }
     let .Some(entry) = p2p_endpoint.me_store_take(mut ep.store, cid) else { return }
     let res = p2p_conn.mn_on_answer(mut entry.conn, sdp, now_ns); let acts0: Vec<p2p_conn.P2pAction> = Vec.new(); let ok = false
@@ -488,14 +488,14 @@ priv fn nd_handle_restart_answer(mut ep: p2p_endpoint.Endpoint, mut d: DirectPee
 }
 
 
-priv fn nd_handle_candidate(mut ep: p2p_endpoint.Endpoint, mut d: DirectPeer, candidate: str, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+priv fn nd_handle_candidate(mut ep: p2p_endpoint.Endpoint, mut d: DirectPeer, candidate: str, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let .Some(cid) = d.ep_id else { return }; let .Some(entry) = p2p_endpoint.me_store_take(mut ep.store, cid) else { return }
     let acts = p2p_conn.mn_on_remote_candidate(mut entry.conn, candidate, now_ns); nd_dispatch_filtered(mut ep, move entry, move acts, now_ns)
 }
 
 pub fn nd_handle_packet(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut de: DirectState, mut d: DirectPeer, peer: [u8;
     32], remote: p2p_core.SocketAddr, move pkt: DirectSigPkt, now_ns: u64) -> Vec<DirectEvent>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let out = Vec.new<DirectEvent>(); if !nd_direct_allowed(cfg.policy) || ct_eq_32(pkt.src_pub, cfg.local_pub) { return out }
     let src_pub = pkt.src_pub; let dst_pub = pkt.dst_pub; let dial_id = pkt.dial_id; let body = pkt.body
     if !ct_eq_32(dst_pub, cfg.local_pub) { if body is .Offer { .. } { nd_send_reject(mut ep, cfg, src_pub, remote, dial_id, nd_REJ_WRONG_PEER) }; return out }
@@ -514,7 +514,7 @@ pub fn nd_handle_packet(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut de: D
 }
 
 pub fn nd_tick(mut ep: p2p_endpoint.Endpoint, cfg: DirectCfg, mut d: DirectPeer, now_ns: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = cfg; if d.state != 2u8 || !d.is_initiator || d.answered || d.offer_targets.len() == 0u64 { return false }
     if d.next_rtx_ns == 0u64 || now_ns < d.next_rtx_ns { return false }
     for t in d.offer_targets { if !t.wrong_peer && t.bytes.len() > 0u64 { let _ = nd_send_bytes(mut ep, t.addr, t.bytes.view_of()) } }

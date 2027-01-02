@@ -1368,7 +1368,7 @@ priv fn nt_push_entry(move a: nt_PushArg) -> () needs { std.sys.Fs, std.sys.Cloc
 }
 
 priv fn nt_start_net(seed: [u8; 32]) -> FarmNet
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.os.Libc, crypto.Crypto }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.os.Libc, crypto.Crypto, dtls.awslc.Sys, tls.awslc.Sys }
     fails { FarmError } {
     try { (FarmNet.start(nt_net_cfg(seed))?)? } catch { e => fail e }
 }
@@ -1394,7 +1394,7 @@ priv fn nt_spawn_push(move arg: nt_PushArg) -> Result<std.sys.Thread<()>, FarmEr
 }
 
 test "net_loopback_control_and_swarm_p2p" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, tls.Unaudited } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, tls.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("nt-net-")?
         let base = td.path().clone()
         defer std.test.TempDir.close_quiet(move td)
@@ -1549,7 +1549,7 @@ test "net_loopback_control_and_swarm_p2p" {
 }
 
 test "net_loopback_peer_restart_and_glare" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, tls.Unaudited } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, tls.Unaudited } {
         let seedA = nt_seed(41u8)
         let seedB = nt_seed(42u8)
         let netA = nt_start_net(seedA)?
