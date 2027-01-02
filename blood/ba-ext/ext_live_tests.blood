@@ -872,3 +872,119 @@ test "test_ext hooks, raw library load, manifest ABI and missing-symbol rejectio
         }
     }
 }
+
+test "LoadedNativeExt enforces canonical confinement for lib_path and assets_dir when package_root is set" {
+    if std.os.windows() {
+        return
+    }
+    provide { std.sys.Host, ExtOs } {
+        let blood = match te3_find_blood() {
+            .Some(p) => p
+            .None => {
+                std.sys.Stdio.eprintln("blood compiler not found via BLOOD, BA_BLOOD_BIN, or PATH")
+                assert false
+                return
+            }
+        }
+        let td = std.r#test.TempDir.with_prefix("ba-ext-live-confine")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let db_dir = te3_join(base, "db_confine")
+        let fixture_src = match te3_locate_fixture("test_ext") {
+            .Some(p) => p
+            .None => {
+                std.sys.Stdio.eprintln("test_ext fixture directory not found")
+                assert false
+                return
+            }
+        }
+
+        // Build once in an outside directory, then copy the binary inside pkg_root.
+        let outside_root = te3_join(base, "pkg-outside")
+        let outside_lib = match te3_prepare_fixture(blood, fixture_src, outside_root, "test_ext", "baku_test_ext", db_dir) {
+            .Ok(p) => p
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                assert false
+                return
+            }
+        }
+        let outside_assets = te3_join(outside_root, "secret_assets")
+        std.sys.Fs.make_dir_all(outside_assets)?
+
+        let target = host_target_triple()
+        let names = target_lib_filenames("baku_test_ext", target)
+        assert names.len() > 0u64
+        let lib_bytes = std.sys.Fs.read(outside_lib)?
+
+        // 1. Direct outside lib_path and symlinked lib_path escaping package_root are rejected.
+        let pkg_root = te3_join(base, "pkg")
+        let pkg_lib_dir = te3_join(te3_join(pkg_root, "lib"), target)
+        std.sys.Fs.make_dir_all(pkg_lib_dir)?
+        let link_lib = te3_join(pkg_lib_dir, names[0])
+        std.sys.Fs.symlink(outside_lib, link_lib)?
+
+        match LoadedNativeExt.load(outside_lib, .None, .Some(pkg_root.clone())) {
+            .Ok(loaded) => { loaded.run_shutdown(); assert false }
+            .Err(err) => assert NativeExtError.tag(err) == 3u8
+        }
+        match LoadedNativeExt.load(link_lib, .None, .Some(pkg_root.clone())) {
+            .Ok(loaded) => { loaded.run_shutdown(); assert false }
+            .Err(err) => assert NativeExtError.tag(err) == 3u8
+        }
+
+        // 2. Escaping assets/ symlink and dangling assets/ symlink are rejected.
+        let pkg_assets_esc = te3_join(base, "pkg_assets_esc")
+        let in_lib_dir = te3_join(te3_join(pkg_assets_esc, "lib"), target)
+        std.sys.Fs.make_dir_all(in_lib_dir)?
+        let in_lib = te3_join(in_lib_dir, names[0])
+        std.sys.Fs.write(in_lib, lib_bytes)?
+        std.sys.Fs.symlink(outside_assets, te3_join(pkg_assets_esc, "assets"))?
+        match LoadedNativeExt.load(in_lib, .None, .Some(pkg_assets_esc.clone())) {
+            .Ok(loaded) => { loaded.run_shutdown(); assert false }
+            .Err(err) => assert NativeExtError.tag(err) == 3u8
+        }
+
+        let pkg_assets_dang = te3_join(base, "pkg_assets_dang")
+        let dang_lib_dir = te3_join(te3_join(pkg_assets_dang, "lib"), target)
+        std.sys.Fs.make_dir_all(dang_lib_dir)?
+        let dang_lib = te3_join(dang_lib_dir, names[0])
+        std.sys.Fs.write(dang_lib, lib_bytes)?
+        std.sys.Fs.symlink(te3_join(outside_root, "no_such_assets"), te3_join(pkg_assets_dang, "assets"))?
+        match LoadedNativeExt.load(dang_lib, .None, .Some(pkg_assets_dang.clone())) {
+            .Ok(loaded) => { loaded.run_shutdown(); assert false }
+            .Err(err) => assert NativeExtError.tag(err) == 3u8
+        }
+
+        // 3. Internal assets/ symlink inside package_root stays allowed and resolves canonically.
+        let pkg_assets_int = te3_join(base, "pkg_assets_int")
+        let int_lib_dir = te3_join(te3_join(pkg_assets_int, "lib"), target)
+        let real_assets = te3_join(pkg_assets_int, "internal_assets")
+        std.sys.Fs.make_dir_all(int_lib_dir)?
+        std.sys.Fs.make_dir_all(real_assets)?
+        let int_lib = te3_join(int_lib_dir, names[0])
+        std.sys.Fs.write(int_lib, lib_bytes)?
+        std.sys.Fs.symlink(real_assets, te3_join(pkg_assets_int, "assets"))?
+        let loaded_int = match LoadedNativeExt.load(int_lib, .None, .Some(pkg_assets_int.clone())) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("internal assets symlink load failed: ${NativeExtError.format(e)}")
+                assert false
+                return
+            }
+        }
+        assert loaded_int.assets_dir == std.sys.Fs.resolve(real_assets)?
+        loaded_int.run_shutdown()
+
+        // 4. Raw shared-library load (package_root = None) continues to work.
+        let loaded_raw = match LoadedNativeExt.load(outside_lib, .None, .None) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("raw load failed: ${NativeExtError.format(e)}")
+                assert false
+                return
+            }
+        }
+        loaded_raw.run_shutdown()
+    }
+}
