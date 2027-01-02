@@ -1,0 +1,653 @@
+/// Tests for FBX scene conversion, mapping-aware layer lookup, all format round trips, and validation.
+namespace ba.fbx
+
+priv fn fixture_scene() -> Scene {
+    let scene: Scene = Scene.new()
+
+    scene.models.push(Model { id: 100, name: "SceneRoot", kind: .Null })
+    scene.models.push(Model {
+        id: 200,
+        name: "Body",
+        kind: .Mesh,
+        parent: .Some(100),
+        mesh_id: .Some(300),
+        translation: [1.0, 2.5, -3.25],
+        rotation: [0.0, 45.0, 0.0],
+        scaling: [2.0, 2.0, 2.0],
+    })
+    scene.models.push(Model { id: 400, name: "Hips", kind: .Root, parent: .Some(100) })
+    scene.models.push(Model { id: 401, name: "Spine", kind: .LimbNode, parent: .Some(400), translation: [0.0, 0.0, 10.0] })
+    scene.models.push(Model { id: 402, name: "Arm", kind: .LimbNode, parent: .Some(401), rotation: [0.0, 0.0, 90.0] })
+    scene.models.push(Model { id: 403, name: "Hand", kind: .LimbNode, parent: .Some(402), scaling: [1.5, 1.5, 1.5] })
+
+    let positions: Vec<[f64; 3]> = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [2.0, 1.5, -0.5],
+    ]
+    let polygons: Vec<Vec<u32>> = []
+    let triangle: Vec<u32> = [0u32, 1u32, 2u32]
+    let quad: Vec<u32> = [2u32, 1u32, 3u32, 4u32]
+    polygons.push(move triangle)
+    polygons.push(move quad)
+    let normal_values: Vec<[f64; 3]> = [
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.5, 0.5, 0.5],
+        [0.25, 0.75, 0.5],
+    ]
+    let normal_indices: Vec<i32> = [0i32, 2i32, 1i32, 3i32, 4i32, 5i32, 6i32]
+    let uv_values: Vec<[f64; 2]> = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+        [0.5, 0.25],
+    ]
+    let material_indices: Vec<i32> = [0i32, 1i32]
+    let material_ids: Vec<i64> = [500i64, 501i64]
+    scene.meshes.push(Mesh {
+        id: 300,
+        name: "BodyMesh",
+        positions,
+        polygons,
+        normals: .Some(NormalLayer {
+            mapping: .ByPolygonVertex,
+            reference: .IndexToDirect,
+            values: normal_values,
+            indices: normal_indices,
+        }),
+        uvs: .Some(UvLayer {
+            mapping: .ByVertice,
+            reference: .Direct,
+            values: uv_values,
+            indices: [],
+        }),
+        material_indices,
+        material_ids,
+    })
+
+    scene.materials.push(Material {
+        id: 500,
+        name: "SkinMat",
+        shading: .Phong,
+        diffuse: [0.8, 0.2, 0.1],
+        specular: [0.3, 0.4, 0.5],
+        emissive: [0.01, 0.02, 0.03],
+        shininess: 12.5,
+        opacity: 0.75,
+        texture: .Some("skin.png"),
+    })
+    scene.materials.push(Material {
+        id: 501,
+        name: "ClothMat",
+        shading: .Lambert,
+        diffuse: [0.1, 0.2, 0.3],
+        specular: [0.0, 0.0, 0.0],
+        emissive: [0.04, 0.05, 0.06],
+        shininess: 3.0,
+        opacity: 0.9,
+        texture: .None,
+    })
+
+    let skin: Skin = Skin { id: 600, name: "BodySkin", mesh_id: 300 }
+    let cluster0: SkinCluster = SkinCluster {
+        bone_id: 401,
+        indexes: [0i32, 1i32, 2i32],
+        weights: [0.75, 0.25, 0.5],
+        transform: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            10.0, 20.0, 30.0, 1.0,
+        ],
+        transform_link: [
+            0.5, 0.0, 0.0, 0.0,
+            0.0, 0.5, 0.0, 0.0,
+            0.0, 0.0, 0.5, 0.0,
+            -1.0, -2.0, -3.0, 1.0,
+        ],
+    }
+    let cluster1: SkinCluster = SkinCluster {
+        bone_id: 402,
+        indexes: [2i32, 3i32, 4i32],
+        weights: [0.5, 1.0, 0.25],
+        transform: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            5.0, 6.0, 7.0, 1.0,
+        ],
+        transform_link: [
+            2.0, 0.0, 0.0, 0.0,
+            0.0, 2.0, 0.0, 0.0,
+            0.0, 0.0, 2.0, 0.0,
+            8.0, 9.0, 10.0, 1.0,
+        ],
+    }
+    skin.clusters.push(cluster0)
+    skin.clusters.push(cluster1)
+    scene.skins.push(skin)
+
+    let layer: AnimationLayer = AnimationLayer { id: 701, name: "BaseLayer", curve_node_ids: [710i64, 711i64, 712i64] }
+    let node_t: AnimationCurveNode = AnimationCurveNode {
+        id: 710,
+        name: "T",
+        channel: .Translation,
+        target_id: 400,
+        curves: [.Some(720i64), .Some(721i64), .None],
+    }
+    let node_r: AnimationCurveNode = AnimationCurveNode {
+        id: 711,
+        name: "R",
+        channel: .Rotation,
+        target_id: 401,
+        curves: [.None, .None, .Some(722i64)],
+    }
+    let node_s: AnimationCurveNode = AnimationCurveNode {
+        id: 712,
+        name: "S",
+        channel: .Scaling,
+        target_id: 402,
+        curves: [.None, .None, .None],
+    }
+    let curve_tx: AnimationCurve = AnimationCurve {
+        id: 720,
+        name: "Hips_T_X",
+        key_times: [0i64, seconds_to_ktime(0.5), seconds_to_ktime(1.0)],
+        key_values: [0.0, 4.25, 10.5],
+        key_attr_flags: [1i32, 2i32, 1i32],
+    }
+    let curve_ty: AnimationCurve = AnimationCurve {
+        id: 721,
+        name: "Hips_T_Y",
+        key_times: [0i64, 46_186_158i64],
+        key_values: [-2.5, 1.5],
+        key_attr_flags: [1i32, 1i32],
+    }
+    let curve_rz: AnimationCurve = AnimationCurve {
+        id: 722,
+        name: "Spine_R_Z",
+        key_times: [0i64, 11_546_539_500i64, 23_093_079_000i64],
+        key_values: [0.0, 0.125, 1.5],
+        key_attr_flags: [1i32, 2i32, 2i32],
+    }
+    let anim: Animation = Animation { id: 700, name: "Walk" }
+    anim.layers.push(layer)
+    anim.curve_nodes.push(node_t)
+    anim.curve_nodes.push(node_r)
+    anim.curve_nodes.push(node_s)
+    anim.curves.push(curve_rz)
+    anim.curves.push(curve_tx)
+    anim.curves.push(curve_ty)
+    scene.animations.push(anim)
+    scene
+}
+
+priv fn assert_vec_f64_eq(have: Vec<f64>, want: Vec<f64>) {
+    assert have.len() == want.len()
+    for i in 0..have.len() {
+        assert have[i] == want[i]
+    }
+}
+
+priv fn assert_vec_i32_eq(have: Vec<i32>, want: Vec<i32>) {
+    assert have.len() == want.len()
+    for i in 0..have.len() {
+        assert have[i] == want[i]
+    }
+}
+
+priv fn assert_vec_i64_eq(have: Vec<i64>, want: Vec<i64>) {
+    assert have.len() == want.len()
+    for i in 0..have.len() {
+        assert have[i] == want[i]
+    }
+}
+
+priv fn assert_vec_u32_eq(have: Vec<u32>, want: Vec<u32>) {
+    assert have.len() == want.len()
+    for i in 0..have.len() {
+        assert have[i] == want[i]
+    }
+}
+
+priv fn assert_array_3_eq(have: [f64; 3], want: [f64; 3]) {
+    assert have[0] == want[0]
+    assert have[1] == want[1]
+    assert have[2] == want[2]
+}
+
+priv fn assert_array_2_eq(have: [f64; 2], want: [f64; 2]) {
+    assert have[0] == want[0]
+    assert have[1] == want[1]
+}
+
+priv fn assert_array_16_eq(have: [f64; 16], want: [f64; 16]) {
+    for i in 0..16u64 {
+        assert have[i] == want[i]
+    }
+}
+
+priv fn assert_normal_option_eq(have: Option<[f64; 3]>, want: [f64; 3]) {
+    let .Some(value) = have else { assert false; return }
+    assert_array_3_eq(value, want)
+}
+
+priv fn assert_uv_option_eq(have: Option<[f64; 2]>, want: [f64; 2]) {
+    let .Some(value) = have else { assert false; return }
+    assert_array_2_eq(value, want)
+}
+
+priv fn assert_fixture_scene(s: Scene) {
+    assert s.models.len() == 6u64
+    assert s.models[0].id == 100i64 && s.models[0].kind is .Null
+    let body: Model = s.models[1]
+    assert body.id == 200i64 && body.name == "Body" && body.kind is .Mesh
+    assert body.parent is .Some(100i64) && body.mesh_id is .Some(300i64)
+    assert_array_3_eq(body.translation, [1.0, 2.5, -3.25])
+    assert_array_3_eq(body.rotation, [0.0, 45.0, 0.0])
+    assert_array_3_eq(body.scaling, [2.0, 2.0, 2.0])
+    assert s.models[2].id == 400i64 && s.models[2].kind is .Root
+    assert s.models[2].parent is .Some(100i64)
+    assert s.models[3].id == 401i64 && s.models[3].kind is .LimbNode
+    assert s.models[3].parent is .Some(400i64)
+    assert s.models[4].id == 402i64 && s.models[4].parent is .Some(401i64)
+    assert s.models[5].id == 403i64 && s.models[5].parent is .Some(402i64)
+    assert_array_3_eq(s.models[5].scaling, [1.5, 1.5, 1.5])
+
+    assert s.skeletons.len() == 1u64
+    assert s.skeletons[0].name == "Hips"
+    assert s.skeletons[0].root == 400i64
+    assert_vec_i64_eq(s.skeletons[0].bones, [400i64, 401i64, 402i64, 403i64])
+
+    assert s.meshes.len() == 1u64
+    let mesh: Mesh = s.meshes[0]
+    assert mesh.id == 300i64 && mesh.name == "BodyMesh"
+    assert mesh.positions.len() == 5u64
+    assert_array_3_eq(mesh.positions[0], [0.0, 0.0, 0.0])
+    assert_array_3_eq(mesh.positions[2], [1.0, 1.0, 0.0])
+    assert_array_3_eq(mesh.positions[4], [2.0, 1.5, -0.5])
+    assert mesh.polygons.len() == 2u64
+    assert_vec_u32_eq(mesh.polygons[0], [0u32, 1u32, 2u32])
+    assert_vec_u32_eq(mesh.polygons[1], [2u32, 1u32, 3u32, 4u32])
+    assert_vec_i32_eq(mesh.material_indices, [0i32, 1i32])
+    assert_vec_i64_eq(mesh.material_ids, [500i64, 501i64])
+
+    if mesh.normals is .Some(normals) {
+        assert normals.mapping is .ByPolygonVertex
+        assert normals.reference is .IndexToDirect
+        assert normals.values.len() == 8u64
+        assert_vec_i32_eq(normals.indices, [0i32, 2i32, 1i32, 3i32, 4i32, 5i32, 6i32])
+        assert_array_3_eq(normals.values[6], [0.5, 0.5, 0.5])
+    } else {
+        assert false
+    }
+    let .Some(n0) = mesh.normal_at( 0u64, 0u64) else { assert false; return }
+    let .Some(n1) = mesh.normal_at( 0u64, 1u64) else { assert false; return }
+    let .Some(n2) = mesh.normal_at( 1u64, 3u64) else { assert false; return }
+    assert_array_3_eq(n0, [0.0, 0.0, 1.0])
+    assert_array_3_eq(n1, [1.0, 0.0, 0.0])
+    assert_array_3_eq(n2, [0.5, 0.5, 0.5])
+
+    if mesh.uvs is .Some(uvs) {
+        assert uvs.mapping is .ByVertice
+        assert uvs.reference is .Direct
+        assert uvs.values.len() == 5u64
+        assert uvs.indices.len() == 0u64
+        assert_array_2_eq(uvs.values[4], [0.5, 0.25])
+    } else {
+        assert false
+    }
+    let .Some(uv0) = mesh.uv_at( 1u64, 1u64) else { assert false; return }
+    let .Some(uv1) = mesh.uv_at( 1u64, 2u64) else { assert false; return }
+    assert_array_2_eq(uv0, [1.0, 0.0])
+    assert_array_2_eq(uv1, [0.0, 1.0])
+
+    assert s.materials.len() == 2u64
+    let skin_mat: Material = s.materials[0]
+    assert skin_mat.id == 500i64 && skin_mat.name == "SkinMat" && skin_mat.shading is .Phong
+    assert_array_3_eq(skin_mat.diffuse, [0.8, 0.2, 0.1])
+    assert_array_3_eq(skin_mat.specular, [0.3, 0.4, 0.5])
+    assert_array_3_eq(skin_mat.emissive, [0.01, 0.02, 0.03])
+    assert skin_mat.shininess == 12.5 && skin_mat.opacity == 0.75
+    assert skin_mat.texture is .Some("skin.png")
+    let cloth_mat: Material = s.materials[1]
+    assert cloth_mat.id == 501i64 && cloth_mat.name == "ClothMat" && cloth_mat.shading is .Lambert
+    assert_array_3_eq(cloth_mat.diffuse, [0.1, 0.2, 0.3])
+    assert cloth_mat.shininess == 3.0 && cloth_mat.opacity == 0.9
+    assert cloth_mat.texture is .None
+
+    assert s.skins.len() == 1u64
+    let skin: Skin = s.skins[0]
+    assert skin.id == 600i64 && skin.name == "BodySkin" && skin.mesh_id == 300i64
+    assert skin.clusters.len() == 2u64
+    let c0: SkinCluster = skin.clusters[0]
+    assert c0.bone_id == 401i64
+    assert_vec_i32_eq(c0.indexes, [0i32, 1i32, 2i32])
+    assert_vec_f64_eq(c0.weights, [0.75, 0.25, 0.5])
+    assert_array_16_eq(c0.transform, [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, -1.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        10.0, 20.0, 30.0, 1.0,
+    ])
+    assert_array_16_eq(c0.transform_link, [
+        0.5, 0.0, 0.0, 0.0,
+        0.0, 0.5, 0.0, 0.0,
+        0.0, 0.0, 0.5, 0.0,
+        -1.0, -2.0, -3.0, 1.0,
+    ])
+    let c1: SkinCluster = skin.clusters[1]
+    assert c1.bone_id == 402i64
+    assert_vec_i32_eq(c1.indexes, [2i32, 3i32, 4i32])
+    assert_vec_f64_eq(c1.weights, [0.5, 1.0, 0.25])
+    assert_array_16_eq(c1.transform_link, [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        8.0, 9.0, 10.0, 1.0,
+    ])
+
+    assert s.animations.len() == 1u64
+    let anim: Animation = s.animations[0]
+    assert anim.id == 700i64 && anim.name == "Walk"
+    assert anim.layers.len() == 1u64
+    assert anim.layers[0].id == 701i64 && anim.layers[0].name == "BaseLayer"
+    assert_vec_i64_eq(anim.layers[0].curve_node_ids, [710i64, 711i64, 712i64])
+    assert anim.curve_nodes.len() == 3u64
+    let nt: AnimationCurveNode = anim.curve_nodes[0]
+    assert nt.id == 710i64 && nt.name == "T" && nt.channel is .Translation
+    assert nt.target_id == 400i64
+    assert nt.curves[0] is .Some(720i64) && nt.curves[1] is .Some(721i64) && nt.curves[2] is .None
+    let nr: AnimationCurveNode = anim.curve_nodes[1]
+    assert nr.id == 711i64 && nr.channel is .Rotation && nr.target_id == 401i64
+    assert nr.curves[0] is .None && nr.curves[1] is .None && nr.curves[2] is .Some(722i64)
+    let ns: AnimationCurveNode = anim.curve_nodes[2]
+    assert ns.id == 712i64 && ns.channel is .Scaling && ns.target_id == 402i64
+    assert ns.curves[0] is .None && ns.curves[1] is .None && ns.curves[2] is .None
+    assert anim.curves.len() == 3u64
+    let crz: AnimationCurve = anim.curves[0]
+    let ctx: AnimationCurve = anim.curves[1]
+    let cty: AnimationCurve = anim.curves[2]
+    assert crz.id == 722i64 && crz.name == "Spine_R_Z"
+    assert_vec_i64_eq(crz.key_times, [0i64, 11_546_539_500i64, 23_093_079_000i64])
+    assert_vec_f64_eq(crz.key_values, [0.0, 0.125, 1.5])
+    assert_vec_i32_eq(crz.key_attr_flags, [1i32, 2i32, 2i32])
+    assert ctx.id == 720i64 && ctx.name == "Hips_T_X"
+    assert_vec_i64_eq(ctx.key_times, [0i64, 23_093_079_000i64, 46_186_158_000i64])
+    assert_vec_f64_eq(ctx.key_values, [0.0, 4.25, 10.5])
+    assert_vec_i32_eq(ctx.key_attr_flags, [1i32, 2i32, 1i32])
+    assert cty.id == 721i64 && cty.name == "Hips_T_Y"
+    assert_vec_i64_eq(cty.key_times, [0i64, 46_186_158i64])
+    assert_vec_f64_eq(cty.key_values, [-2.5, 1.5])
+    assert_vec_i32_eq(cty.key_attr_flags, [1i32, 1i32])
+    assert (ktime_to_seconds(46_186_158_000i64) - 1.0).abs() < 1.0e-12
+}
+
+priv fn mapping_probe(mapping: MappingMode, reference: ReferenceMode) -> Mesh {
+    let positions: Vec<[f64; 3]> = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ]
+    let polygons: Vec<Vec<u32>> = []
+    let p0: Vec<u32> = [0u32, 1u32, 2u32]
+    let p1: Vec<u32> = [1u32, 2u32, 3u32]
+    polygons.push(move p0)
+    polygons.push(move p1)
+    let slots: u64 = probe_slot_count(mapping)
+    let values_len: u64 = if reference is .Direct { slots } else { slots + 1u64 }
+    let normals: Vec<[f64; 3]> = []
+    let uvs: Vec<[f64; 2]> = []
+    let i: u64 = 0
+    while i < values_len {
+        normals.push([i.to_f64(), i.to_f64() + 10.0, i.to_f64() + 20.0])
+        uvs.push([i.to_f64(), i.to_f64() + 100.0])
+        i += 1u64
+    }
+    let normal_indices: Vec<i32> = []
+    let uv_indices: Vec<i32> = []
+    if reference is .IndexToDirect {
+        let s: u64 = 0
+        while s < slots {
+            let idx: i32 = ((s + 1u64) % values_len).to_i32()
+            normal_indices.push(idx)
+            uv_indices.push(idx)
+            s += 1u64
+        }
+    }
+    Mesh {
+        id: 1,
+        name: "Probe",
+        positions,
+        polygons,
+        normals: .Some(NormalLayer { mapping, reference, values: normals, indices: normal_indices }),
+        uvs: .Some(UvLayer { mapping, reference, values: uvs, indices: uv_indices }),
+    }
+}
+
+priv fn probe_slot_count(mapping: MappingMode) -> u64 {
+    match mapping {
+        .ByPolygonVertex => 6u64,
+        .ByVertice => 4u64,
+        .ByPolygon => 2u64,
+        .AllSame => 1u64,
+    }
+}
+
+priv fn probe_slot(mapping: MappingMode, polygon: u64, corner: u64) -> u64 {
+    match mapping {
+        .ByPolygonVertex => if polygon == 0u64 { corner } else { 3u64 + corner },
+        .ByVertice => if polygon == 0u64 { corner } else { corner + 1u64 },
+        .ByPolygon => polygon,
+        .AllSame => 0u64,
+    }
+}
+
+test "mapping-aware normal and UV lookup covers all four mappings and both reference modes" {
+    let modes: [MappingMode; 4] = [.ByPolygonVertex, .ByVertice, .ByPolygon, .AllSame]
+    let refs: [ReferenceMode; 2] = [.Direct, .IndexToDirect]
+    for mapping in modes {
+        for reference in refs {
+            let mesh: Mesh = mapping_probe(mapping, reference)
+            let slots: u64 = probe_slot_count(mapping)
+            let values_len: u64 = if reference is .Direct { slots } else { slots + 1u64 }
+            let corners: [u64; 3] = [0u64, 1u64, 2u64]
+            for polygon in 0..2u64 {
+                for corner in corners {
+                    let slot: u64 = probe_slot(mapping, polygon, corner)
+                    let index: u64 = if reference is .Direct { slot } else { (slot + 1u64) % values_len }
+                    let n: Option<[f64; 3]> = mesh.normal_at( polygon, corner)
+                    let uv: Option<[f64; 2]> = mesh.uv_at( polygon, corner)
+                    let want_n: [f64; 3] = [index.to_f64(), index.to_f64() + 10.0, index.to_f64() + 20.0]
+                    let want_uv: [f64; 2] = [index.to_f64(), index.to_f64() + 100.0]
+                    assert_normal_option_eq(n, want_n)
+                    assert_uv_option_eq(uv, want_uv)
+                }
+            }
+            assert mesh.normal_at( 2u64, 0u64) is .None
+            assert mesh.normal_at( 0u64, 3u64) is .None
+            assert mesh.uv_at( 2u64, 0u64) is .None
+            assert mesh.uv_at( 0u64, 3u64) is .None
+        }
+    }
+    let bare: Mesh = Mesh { positions: [[0.0, 0.0, 0.0]], polygons: [] }
+    assert bare.normal_at(0u64, 0u64) is .None
+    assert bare.uv_at(0u64, 0u64) is .None
+}
+
+test "binary v7400 round-trip preserves the full rigged skinned animated scene" {
+    let scene: Scene = fixture_scene()
+    let options: Options = Options { version: VERSION_7_4, arrays: .Uncompressed }
+    let bytes: Vec<u8> = encode_scene_binary(scene, options)?
+    assert bytes.len() > BINARY_HEADER_LEN
+    let decoded: Scene = decode_scene(bytes.view_of(), Limits.default())?
+    assert_fixture_scene(decoded)
+}
+
+test "binary v7500 round-trip with zlib arrays preserves the full scene" {
+    let scene: Scene = fixture_scene()
+    let options: Options = Options { version: VERSION_7_5, arrays: .Zlib }
+    let bytes: Vec<u8> = encode_scene_binary(scene, options)?
+    assert bytes.len() > BINARY_HEADER_LEN
+    let decoded: Scene = decode_scene(bytes.view_of(), Limits.default())?
+    assert_fixture_scene(decoded)
+}
+
+test "ASCII round-trip preserves the full rigged skinned animated scene" {
+    let scene: Scene = fixture_scene()
+    let text: str = format_scene_ascii(scene)
+    assert text.contains("Objects:")
+    assert text.contains("Model::Body")
+    assert text.contains("Deformer::BodySkin")
+    assert !text.contains("\0")
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let decoded: Scene = decode_scene(bytes.view_of(), Limits.default())?
+    assert_fixture_scene(decoded)
+}
+
+test "binary to scene to ASCII to scene to binary preserves the full scene" {
+    let original: Scene = fixture_scene()
+    let binary_7400: Vec<u8> = encode_scene_binary(original, Options { version: VERSION_7_4 })?
+    let scene_a: Scene = decode_scene(binary_7400.view_of(), Limits.default())?
+    assert_fixture_scene(scene_a)
+    let ascii: str = format_scene_ascii(scene_a)
+    let ascii_bytes: Vec<u8> = std.bytes.of_str(ascii)
+    let scene_b: Scene = decode_scene(ascii_bytes.view_of(), Limits.default())?
+    assert_fixture_scene(scene_b)
+    let binary_7500: Vec<u8> = encode_scene_binary(scene_b, Options { version: VERSION_7_5, arrays: .Zlib })?
+    let scene_c: Scene = decode_scene(binary_7500.view_of(), Limits.default())?
+    assert_fixture_scene(scene_c)
+    let reencoded: Vec<u8> = encode_scene_binary(scene_c, Options { version: VERSION_7_4 })?
+    let final_scene: Scene = decode_scene(reencoded.view_of(), Limits.default())?
+    assert_fixture_scene(final_scene)
+    assert reencoded.len() == binary_7400.len()
+}
+
+priv fn test_object(kind: str, id: i64, name: str, tag: str) -> Node {
+    let n: Node = Node.new(kind)
+    n.push_property(.I64(id))
+    n.push_property(.String(object_name_to_binary("${kind}::${name}")))
+    n.push_property(.String(tag.clone()))
+    n
+}
+
+priv fn test_connection(kind: str, child: i64, parent: i64, property: str) -> Node {
+    let n: Node = Node.new("C")
+    n.push_property(.String(kind.clone()))
+    n.push_property(.I64(child))
+    n.push_property(.I64(parent))
+    if !property.is_empty() {
+        n.push_property(.String(property.clone()))
+    }
+    n
+}
+
+priv fn test_document(move objects: Vec<Node>, move connections: Vec<Node>) -> Document {
+    let doc: Document = Document.new(VERSION_7_4)
+    let objects_node: Node = Node.new("Objects")
+    for child in move objects {
+        objects_node.push_child(move child)
+    }
+    let connections_node: Node = Node.new("Connections")
+    for child in move connections {
+        connections_node.push_child(move child)
+    }
+    doc.push_node(move objects_node)
+    doc.push_node(move connections_node)
+    doc
+}
+
+priv fn test_geometry_node(pvi_values: Vec<i32>) -> Node {
+    let geometry: Node = test_object("Geometry", 300i64, "Mesh", "Mesh")
+    geometry.push_child(move value_node("Vertices", .F64Array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])))
+    geometry.push_child(move value_node("PolygonVertexIndex", .I32Array(pvi_values.clone())))
+    geometry
+}
+
+priv fn scene_error_kind(doc: Document) -> Option<Error.Kind> {
+    try {
+        let _ = Scene.from_document(doc)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+}
+
+test "scene conversion rejects out-of-range polygon, layer, material, skin, and animation data" {
+    let bad_polygon: Node = test_geometry_node([0i32, 1i32, -5i32])
+    let doc_polygon: Document = test_document([bad_polygon], [])
+    assert scene_error_kind(doc_polygon) is .Some(.InvalidGeometry)
+
+    let bad_normal_geometry: Node = test_geometry_node([0i32, 1i32, -3i32])
+    let normal_layer: Node = Node.new("LayerElementNormal")
+    normal_layer.push_child(move value_node("MappingInformationType", .String("ByPolygonVertex")))
+    normal_layer.push_child(move value_node("ReferenceInformationType", .String("IndexToDirect")))
+    normal_layer.push_child(move value_node("Normals", .F64Array([0.0, 0.0, 1.0])))
+    normal_layer.push_child(move value_node("NormalsIndex", .I32Array([0i32, 1i32, 0i32])))
+    bad_normal_geometry.push_child(move normal_layer)
+    assert scene_error_kind(test_document([bad_normal_geometry], [])) is .Some(.InvalidGeometry)
+
+    let bad_material_geometry: Node = test_geometry_node([0i32, 1i32, -3i32])
+    let material_layer: Node = Node.new("LayerElementMaterial")
+    material_layer.push_child(move value_node("MappingInformationType", .String("ByPolygon")))
+    material_layer.push_child(move value_node("ReferenceInformationType", .String("IndexToDirect")))
+    material_layer.push_child(move value_node("Materials", .I32Array([2i32])))
+    bad_material_geometry.push_child(move material_layer)
+    assert scene_error_kind(test_document([bad_material_geometry], [])) is .Some(.InvalidGeometry)
+
+    let geometry: Node = test_geometry_node([0i32, 1i32, -3i32])
+    let mesh_model: Node = test_object("Model", 200i64, "Body", "Mesh")
+    let bone_model: Node = test_object("Model", 400i64, "Bone", "LimbNode")
+    let skin_node: Node = test_object("Deformer", 600i64, "Skin", "Skin")
+    let cluster_node: Node = test_object("Deformer", 601i64, "Cluster", "Cluster")
+    cluster_node.push_child(move value_node("Indexes", .I32Array([0i32, 9i32])))
+    cluster_node.push_child(move value_node("Weights", .F64Array([1.0, 1.0])))
+    let connections: Vec<Node> = []
+    connections.push(test_connection("OO", 300i64, 200i64, ""))
+    connections.push(test_connection("OO", 600i64, 300i64, ""))
+    connections.push(test_connection("OO", 601i64, 600i64, ""))
+    connections.push(test_connection("OO", 601i64, 400i64, ""))
+    let bad_skin: Document = test_document([geometry, mesh_model, bone_model, skin_node, cluster_node], connections)
+    assert scene_error_kind(bad_skin) is .Some(.InvalidGeometry)
+
+    let curve: Node = test_object("AnimationCurve", 720i64, "BadKeys", "")
+    curve.push_child(move value_node("KeyTime", .I64Array([0i64, 1i64])))
+    curve.push_child(move value_node("KeyValueFloat", .F64Array([1.0])))
+    assert scene_error_kind(test_document([curve], [])) is .Some(.InvalidAnimation)
+
+    let bad_connection_node: Node = Node.new("C")
+    bad_connection_node.push_property(.String("OO"))
+    bad_connection_node.push_property(.I64(1i64))
+    assert scene_error_kind(test_document([], [bad_connection_node])) is .Some(.InvalidConnection)
+}
+
+test "scene conversion rejects malformed weights length and missing skin links" {
+    let geometry: Node = test_geometry_node([0i32, 1i32, -3i32])
+    let mesh_model: Node = test_object("Model", 200i64, "Body", "Mesh")
+    let bone_model: Node = test_object("Model", 400i64, "Bone", "LimbNode")
+    let skin_node: Node = test_object("Deformer", 600i64, "Skin", "Skin")
+    let cluster_node: Node = test_object("Deformer", 601i64, "Cluster", "Cluster")
+    cluster_node.push_child(move value_node("Indexes", .I32Array([0i32, 1i32])))
+    cluster_node.push_child(move value_node("Weights", .F64Array([1.0])))
+    let connections: Vec<Node> = []
+    connections.push(test_connection("OO", 300i64, 200i64, ""))
+    connections.push(test_connection("OO", 600i64, 300i64, ""))
+    connections.push(test_connection("OO", 601i64, 600i64, ""))
+    connections.push(test_connection("OO", 601i64, 400i64, ""))
+    let doc_bad_weights: Document = test_document([geometry, mesh_model, bone_model, skin_node, cluster_node], connections)
+    assert scene_error_kind(doc_bad_weights) is .Some(.InvalidGeometry)
+
+    let geometry2: Node = test_geometry_node([0i32, 1i32, -3i32])
+    let skin2: Node = test_object("Deformer", 600i64, "Skin", "Skin")
+    let doc_missing: Document = test_document([geometry2, skin2], [])
+    assert scene_error_kind(doc_missing) is .Some(.InvalidConnection)
+}

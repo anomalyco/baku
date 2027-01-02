@@ -1,0 +1,439 @@
+/// Binary codec tests for `blood/ba-fbx/binary.blood`: round-trips, all property types, large compressed
+/// and uncompressed arrays, object names, strict limits, and corruption handling.
+namespace ba.fbx
+
+priv fn binary_decode_kind(bytes: [u8], limits: Limits) -> Option<Error.Kind> {
+    try {
+        let _ = decode_binary(bytes, limits)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+}
+
+priv fn binary_leaf_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let node = Node.new("A")
+    doc.push_node(move node)
+    doc
+}
+
+priv fn binary_i32_array_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let node = Node.new("A")
+    let vals: Vec<i32> = [1, 2, 3, 4]
+    node.push_property(.I32Array(move vals))
+    doc.push_node(move node)
+    doc
+}
+
+priv fn binary_string_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let node = Node.new("A")
+    node.push_property(.String("ab"))
+    doc.push_node(move node)
+    doc
+}
+
+priv fn binary_all_types_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let n = Node.new("All")
+    n.push_property(.Bool(true))
+    n.push_property(.Bool(false))
+    n.push_property(.I16(-12345i16))
+    n.push_property(.I16(32767i16))
+    n.push_property(.I32(-2_000_000_000i32))
+    n.push_property(.I32(2_147_483_647i32))
+    n.push_property(.I64(-9_000_000_000_000i64))
+    n.push_property(.I64(9_223_372_036_854_775_807i64))
+    n.push_property(.F32(1.5f32))
+    n.push_property(.F32(-0.25f32))
+    n.push_property(.F64(3.141592653589793))
+    n.push_property(.F64(-1.0e300))
+    n.push_property(.String("hello \0\x01 world"))
+    n.push_property(.String(""))
+    n.push_property(.Raw([0u8, 1, 2, 253, 254, 255]))
+    let ba: Vec<bool> = [true, false, true, true, false]
+    n.push_property(.BoolArray(move ba))
+    let ia: Vec<i32> = [-1, 0, 1, 1_000_000]
+    n.push_property(.I32Array(move ia))
+    let la: Vec<i64> = [-1i64, 1_099_511_627_776i64]
+    n.push_property(.I64Array(move la))
+    let fa: Vec<f32> = [1.5f32, -2.25f32, 0.0f32]
+    n.push_property(.F32Array(move fa))
+    let da: Vec<f64> = [0.5, -3.25, 1.0e100]
+    n.push_property(.F64Array(move da))
+    doc.push_node(move n)
+    doc
+}
+
+priv fn binary_nested_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let empty = Node.new("Empty")
+    doc.push_node(move empty)
+    let prop = Node.new("Prop")
+    prop.push_property(.I32(42i32))
+    doc.push_node(move prop)
+    let leaf = Node.new("Leaf")
+    leaf.push_property(.String("x\0\x01y"))
+    let l4 = Node.new("L4")
+    l4.push_child(move leaf)
+    let l3 = Node.new("L3")
+    l3.push_child(move l4)
+    let l2 = Node.new("L2")
+    l2.push_child(move l3)
+    let l1 = Node.new("L1")
+    l1.push_child(move l2)
+    doc.push_node(move l1)
+    doc
+}
+
+priv fn binary_object_name_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let n = Node.new("Model\0\x01Mesh")
+    n.push_property(.String("Root\0\x01Bone"))
+    n.push_property(.Raw([0u8, 1, 0, 1]))
+    n.push_property(.String("café→😀"))
+    doc.push_node(move n)
+    doc
+}
+
+priv fn binary_empty_arrays_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let n = Node.new("EmptyArrays")
+    let eb: Vec<bool> = []
+    n.push_property(.BoolArray(move eb))
+    let ei: Vec<i32> = []
+    n.push_property(.I32Array(move ei))
+    let el: Vec<i64> = []
+    n.push_property(.I64Array(move el))
+    let ef: Vec<f32> = []
+    n.push_property(.F32Array(move ef))
+    let ed: Vec<f64> = []
+    n.push_property(.F64Array(move ed))
+    n.push_property(.String(""))
+    let er: Vec<u8> = []
+    n.push_property(.Raw(move er))
+    doc.push_node(move n)
+    doc
+}
+
+priv fn binary_large_arrays_document() -> Document {
+    let doc = Document.new(VERSION_7_4)
+    let n = Node.new("Large")
+    let bools: Vec<bool> = Vec.with_capacity<bool>(2048u64)
+    let i: u64 = 0u64
+    while i < 2048u64 {
+        bools.push((i % 2u64) == 0u64)
+        i += 1u64
+    }
+    n.push_property(.BoolArray(move bools))
+    let i32s: Vec<i32> = Vec.with_capacity<i32>(4096u64)
+    i = 0u64
+    while i < 4096u64 {
+        i32s.push((i % 97u64).to_i64().to_i32() - 48i32)
+        i += 1u64
+    }
+    n.push_property(.I32Array(move i32s))
+    let i64s: Vec<i64> = Vec.with_capacity<i64>(1024u64)
+    i = 0u64
+    while i < 1024u64 {
+        i64s.push(i.to_i64() * 1_000_000_007i64 - 500_000_000_000i64)
+        i += 1u64
+    }
+    n.push_property(.I64Array(move i64s))
+    let f32s: Vec<f32> = Vec.with_capacity<f32>(2048u64)
+    i = 0u64
+    while i < 2048u64 {
+        f32s.push((i % 17u64).to_f32() * 0.25f32 - 2.0f32)
+        i += 1u64
+    }
+    n.push_property(.F32Array(move f32s))
+    let f64s: Vec<f64> = Vec.with_capacity<f64>(2048u64)
+    i = 0u64
+    while i < 2048u64 {
+        f64s.push(i.to_f64() * 0.125 - 64.0)
+        i += 1u64
+    }
+    n.push_property(.F64Array(move f64s))
+    doc.push_node(move n)
+    doc
+}
+
+test "binary round-trip preserves all 13 property types for v7100, v7400, v7500, and v7700" {
+    let versions: [u32; 4] = [MIN_VERSION, VERSION_7_4, VERSION_7_5, MAX_VERSION]
+    for version in versions {
+        let wire = encode_binary(binary_all_types_document(), Options { version })?
+        let decoded = decode_binary(wire.view_of(), Limits.default())?
+        assert decoded.version == version
+        let .Some(all) = Document.find_node(decoded, "All") else { assert false; return }
+        assert all.properties.len() == 20u64
+        assert Property.kind(all.properties[0]) == .Bool && Property.as_bool(all.properties[0]) == .Some(true)
+        assert Property.kind(all.properties[1]) == .Bool && Property.as_bool(all.properties[1]) == .Some(false)
+        assert Property.kind(all.properties[2]) == .I16 && Property.as_i32(all.properties[2]) == .Some(-12345i32)
+        assert Property.kind(all.properties[3]) == .I16 && Property.as_i32(all.properties[3]) == .Some(32767i32)
+        assert Property.kind(all.properties[4]) == .I32 && Property.as_i32(all.properties[4]) == .Some(-2_000_000_000i32)
+        assert Property.kind(all.properties[5]) == .I32 && Property.as_i32(all.properties[5]) == .Some(2_147_483_647i32)
+        assert Property.kind(all.properties[6]) == .I64 && Property.as_i64(all.properties[6]) == .Some(-9_000_000_000_000i64)
+        assert Property.kind(all.properties[7]) == .I64 && Property.as_i64(all.properties[7]) == .Some(9_223_372_036_854_775_807i64)
+        assert Property.kind(all.properties[8]) == .F32 && Property.as_f64(all.properties[8]) == .Some(1.5)
+        assert Property.kind(all.properties[9]) == .F32 && Property.as_f64(all.properties[9]) == .Some(-0.25)
+        assert Property.kind(all.properties[10]) == .F64 && Property.as_f64(all.properties[10]) == .Some(3.141592653589793)
+        assert Property.kind(all.properties[11]) == .F64 && Property.as_f64(all.properties[11]) == .Some(-1.0e300)
+        let .Some(s1) = Property.as_str_view(all.properties[12]) else { assert false; return }
+        assert s1 == "hello \0\x01 world"
+        let .Some(s2) = Property.as_str_view(all.properties[13]) else { assert false; return }
+        assert s2 == ""
+        let .Some(raw) = Property.as_bytes(all.properties[14]) else { assert false; return }
+        assert raw.len() == 6u64 && raw[0] == 0u8 && raw[5] == 255u8
+        let .Some(ba) = Property.as_bool_array(all.properties[15]) else { assert false; return }
+        assert ba.len() == 5u64 && ba[0] && !ba[1] && ba[2] && ba[3] && !ba[4]
+        let .Some(ia) = Property.as_i32_array(all.properties[16]) else { assert false; return }
+        assert ia.len() == 4u64 && ia[0] == -1i32 && ia[1] == 0i32 && ia[2] == 1i32 && ia[3] == 1_000_000i32
+        let .Some(la) = Property.as_i64_array(all.properties[17]) else { assert false; return }
+        assert la.len() == 2u64 && la[0] == -1i64 && la[1] == 1_099_511_627_776i64
+        let .Some(fa) = Property.as_f32_array(all.properties[18]) else { assert false; return }
+        assert fa.len() == 3u64 && fa[0] == 1.5f32 && fa[1] == -2.25f32 && fa[2] == 0.0f32
+        let .Some(da) = Property.as_f64_array(all.properties[19]) else { assert false; return }
+        assert da.len() == 3u64 && da[0] == 0.5 && da[1] == -3.25 && da[2] == 1.0e100
+        let rewired = encode_binary(decoded, Options { version })?
+        assert std.bytes.eq(wire.view_of(), rewired.view_of())
+    }
+    let bad_enc: Result<Vec<u8>, Error> = try {
+        .Ok(encode_binary(binary_leaf_document(), Options { version: 6000u32 })?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Err(enc_error) = bad_enc else { assert false; return }
+    assert enc_error.kind == .UnsupportedVersion { version: 6000u32 }
+}
+
+test "binary round-trip preserves empty nodes, nested trees, and zero-node documents" {
+    let versions: [u32; 2] = [VERSION_7_4, VERSION_7_5]
+    for version in versions {
+        let wire = encode_binary(binary_nested_document(), Options { version })?
+        let decoded = decode_binary(wire.view_of(), Limits.default())?
+        assert decoded.nodes.len() == 3u64
+        let .Some(empty) = Document.find_node(decoded, "Empty") else { assert false; return }
+        assert empty.properties.len() == 0u64 && empty.children.len() == 0u64
+        let .Some(prop) = Document.find_node(decoded, "Prop") else { assert false; return }
+        assert prop.properties.len() == 1u64 && prop.children.len() == 0u64
+        let .Some(l1) = Document.find_node(decoded, "L1") else { assert false; return }
+        assert l1.children.len() == 1u64 && l1.children[0].name == "L2"
+        assert l1.children[0].children[0].name == "L3"
+        assert l1.children[0].children[0].children[0].name == "L4"
+        let leaf = l1.children[0].children[0].children[0].children[0]
+        assert leaf.name == "Leaf" && leaf.children.len() == 0u64
+        let .Some(leaf_str) = Property.as_str_view(leaf.properties[0]) else { assert false; return }
+        assert leaf_str == "x\0\x01y"
+        let rewired = encode_binary(decoded, Options { version })?
+        assert std.bytes.eq(wire.view_of(), rewired.view_of())
+    }
+    let empty_wire = encode_binary(Document.new(VERSION_7_4), Options { version: VERSION_7_4 })?
+    let empty_back = decode_binary(empty_wire.view_of(), Limits.default())?
+    assert empty_back.version == VERSION_7_4 && empty_back.nodes.len() == 0u64
+    let empty_wide = encode_binary(Document.new(VERSION_7_5), Options { version: VERSION_7_5 })?
+    let empty_wide_back = decode_binary(empty_wide.view_of(), Limits.default())?
+    assert empty_wide_back.version == VERSION_7_5 && empty_wide_back.nodes.len() == 0u64
+}
+
+test "binary round-trip preserves compressed and uncompressed large arrays" {
+    let versions: [u32; 2] = [VERSION_7_4, VERSION_7_5]
+    for version in versions {
+        let raw_wire = encode_binary(binary_large_arrays_document(), Options { version, arrays: .Uncompressed })?
+        let zlib_wire = encode_binary(binary_large_arrays_document(), Options { version, arrays: .Zlib })?
+        assert zlib_wire.len() < raw_wire.len()
+        let raw_back = decode_binary(raw_wire.view_of(), Limits.default())?
+        let zlib_back = decode_binary(zlib_wire.view_of(), Limits.default())?
+        let raw_again = encode_binary(raw_back, Options { version, arrays: .Uncompressed })?
+        let zlib_again = encode_binary(zlib_back, Options { version, arrays: .Zlib })?
+        assert std.bytes.eq(raw_wire.view_of(), raw_again.view_of())
+        assert std.bytes.eq(zlib_wire.view_of(), zlib_again.view_of())
+        let .Some(large) = Document.find_node(zlib_back, "Large") else { assert false; return }
+        assert large.properties.len() == 5u64
+        let .Some(bools) = Property.as_bool_array(large.properties[0]) else { assert false; return }
+        assert bools.len() == 2048u64 && bools[0] && !bools[1] && !bools[2047]
+        let .Some(i32s) = Property.as_i32_array(large.properties[1]) else { assert false; return }
+        assert i32s.len() == 4096u64 && i32s[0] == -48i32 && i32s[48] == 0i32 && i32s[4095] == (4095u64 % 97u64).to_i64().to_i32() - 48i32
+        let .Some(i64s) = Property.as_i64_array(large.properties[2]) else { assert false; return }
+        assert i64s.len() == 1024u64 && i64s[0] == -500_000_000_000i64 && i64s[1023] == 1023i64 * 1_000_000_007i64 - 500_000_000_000i64
+        let .Some(f32s) = Property.as_f32_array(large.properties[3]) else { assert false; return }
+        assert f32s.len() == 2048u64 && f32s[0] == -2.0f32 && f32s[1] == -1.75f32
+        let .Some(f64s) = Property.as_f64_array(large.properties[4]) else { assert false; return }
+        assert f64s.len() == 2048u64 && f64s[0] == -64.0 && f64s[2047] == 2047.0 * 0.125 - 64.0
+    }
+}
+
+test "binary round-trip preserves object-name NUL-SOH strings in node names and properties" {
+    let versions: [u32; 2] = [VERSION_7_4, VERSION_7_5]
+    for version in versions {
+        let wire = encode_binary(binary_object_name_document(), Options { version })?
+        let decoded = decode_binary(wire.view_of(), Limits.default())?
+        let .Some(node) = Document.find_node(decoded, "Model\0\x01Mesh") else { assert false; return }
+        let .Some(s) = Property.as_str_view(node.properties[0]) else { assert false; return }
+        assert s == "Root\0\x01Bone" && s.len() == 10u64
+        let .Some(raw) = Property.as_bytes(node.properties[1]) else { assert false; return }
+        assert raw.len() == 4u64 && raw[0] == 0u8 && raw[1] == 1u8 && raw[2] == 0u8 && raw[3] == 1u8
+        let .Some(utf8) = Property.as_str_view(node.properties[2]) else { assert false; return }
+        assert utf8 == "café→😀" && utf8.len() == 12u64
+    }
+    assert object_name_to_binary("Model::Mesh") == "Model\0\x01Mesh"
+    assert object_name_to_ascii("Root\0\x01Bone") == "Root::Bone"
+}
+
+test "binary round-trip preserves empty arrays, empty strings, and empty raw properties" {
+    let versions: [u32; 2] = [VERSION_7_4, VERSION_7_5]
+    let modes: [ArrayEncoding; 2] = [.Uncompressed, .Zlib]
+    for version in versions {
+        for mode in modes {
+            let wire = encode_binary(binary_empty_arrays_document(), Options { version, arrays: mode })?
+            let decoded = decode_binary(wire.view_of(), Limits.default())?
+            let .Some(node) = Document.find_node(decoded, "EmptyArrays") else { assert false; return }
+            assert node.properties.len() == 7u64
+            let .Some(bools) = Property.as_bool_array(node.properties[0]) else { assert false; return }
+            assert bools.len() == 0u64
+            let .Some(i32s) = Property.as_i32_array(node.properties[1]) else { assert false; return }
+            assert i32s.len() == 0u64
+            let .Some(i64s) = Property.as_i64_array(node.properties[2]) else { assert false; return }
+            assert i64s.len() == 0u64
+            let .Some(f32s) = Property.as_f32_array(node.properties[3]) else { assert false; return }
+            assert f32s.len() == 0u64
+            let .Some(f64s) = Property.as_f64_array(node.properties[4]) else { assert false; return }
+            assert f64s.len() == 0u64
+            let .Some(empty_s) = Property.as_str_view(node.properties[5]) else { assert false; return }
+            assert empty_s == ""
+            let .Some(empty_r) = Property.as_bytes(node.properties[6]) else { assert false; return }
+            assert empty_r.len() == 0u64
+            let again = encode_binary(decoded, Options { version, arrays: mode })?
+            assert std.bytes.eq(wire.view_of(), again.view_of())
+        }
+    }
+}
+
+test "decode auto-detects binary magic and delegates ASCII text" {
+    let wire = encode_binary(binary_leaf_document(), Options.default())?
+    let decoded = decode(wire.view_of(), Limits.default())?
+    assert decoded.version == VERSION_7_4 && decoded.nodes.len() == 1u64
+    let ascii_bytes: [u8] = "FBXHeaderExtension: { FBXVersion: 7400 }
+"
+    let ascii_doc = decode(ascii_bytes, Limits.default())?
+    assert ascii_doc.version == VERSION_7_4
+}
+
+test "binary reader rejects bad magic, unsupported versions, and truncated headers" {
+    let bytes = encode_binary(binary_leaf_document(), Options.default())?
+    let bad = bytes.clone()
+    bad[0u64] = 0x58u8
+    assert binary_decode_kind(bad.view_of(), Limits.default()) == .Some(.InvalidMagic)
+    let bad_tail = bytes.clone()
+    bad_tail[21u64] = 0x00u8
+    assert binary_decode_kind(bad_tail.view_of(), Limits.default()) == .Some(.InvalidMagic)
+    let bad_ver = bytes.clone()
+    bad_ver.put_u32_le(23u64, 6000u32)
+    assert binary_decode_kind(bad_ver.view_of(), Limits.default()) == .Some(.UnsupportedVersion { version: 6000u32 })
+    let high_ver = bytes.clone()
+    high_ver.put_u32_le(23u64, 7701u32)
+    assert binary_decode_kind(high_ver.view_of(), Limits.default()) == .Some(.UnsupportedVersion { version: 7701u32 })
+    let t10: Vec<u8> = bytes[0u64..10u64].to_vec()
+    assert binary_decode_kind(t10.view_of(), Limits.default()) == .Some(.Truncated)
+    let t20: Vec<u8> = bytes[0u64..20u64].to_vec()
+    assert binary_decode_kind(t20.view_of(), Limits.default()) == .Some(.Truncated)
+    let t26: Vec<u8> = bytes[0u64..26u64].to_vec()
+    assert binary_decode_kind(t26.view_of(), Limits.default()) == .Some(.Truncated)
+    let t30: Vec<u8> = bytes[0u64..30u64].to_vec()
+    assert binary_decode_kind(t30.view_of(), Limits.default()) == .Some(.Truncated)
+    let wide = encode_binary(binary_leaf_document(), Options { version: VERSION_7_5 })?
+    let w37: Vec<u8> = wide[0u64..37u64].to_vec()
+    assert binary_decode_kind(w37.view_of(), Limits.default()) == .Some(.Truncated)
+}
+
+test "binary reader rejects truncated arrays and invalid property encodings" {
+    let raw = encode_binary(binary_i32_array_document(), Options.default())?
+    let cut: Vec<u8> = raw[0u64..58u64].to_vec()
+    cut.put_u32_le(27u64, 58u32)
+    cut.put_u32_le(35u64, 17u32)
+    assert binary_decode_kind(cut.view_of(), Limits.default()) == .Some(.Truncated)
+
+    let bad_type = raw.clone()
+    bad_type[41u64] = 90u8
+    assert binary_decode_kind(bad_type.view_of(), Limits.default()) == .Some(.InvalidPropertyType { code: 90u8 })
+
+    let bad_encoding = raw.clone()
+    bad_encoding.put_u32_le(46u64, 2u32)
+    assert binary_decode_kind(bad_encoding.view_of(), Limits.default()) == .Some(.InvalidCompression { encoding: 2u32 })
+
+    let bad_raw_len = raw.clone()
+    bad_raw_len.put_u32_le(42u64, 5u32)
+    assert binary_decode_kind(bad_raw_len.view_of(), Limits.default()) == .Some(.InvalidNodeRecord)
+
+    let zlib_wire = encode_binary(binary_i32_array_document(), Options { arrays: .Zlib })?
+    let bad_zlen = zlib_wire.clone()
+    bad_zlen.put_u32_le(42u64, 5u32)
+    assert binary_decode_kind(bad_zlen.view_of(), Limits.default()) == .Some(.InvalidZlib)
+    let corrupt_zlib = zlib_wire.clone()
+    corrupt_zlib[54u64] = corrupt_zlib[54u64] ^ 0xFFu8
+    assert binary_decode_kind(corrupt_zlib.view_of(), Limits.default()) == .Some(.InvalidZlib)
+
+    let text = encode_binary(binary_string_document(), Options.default())?
+    let bad_utf8 = text.clone()
+    bad_utf8[46u64] = 0xFFu8
+    bad_utf8[47u64] = 0xFEu8
+    assert binary_decode_kind(bad_utf8.view_of(), Limits.default()) == .Some(.InvalidUtf8)
+}
+
+test "binary reader rejects backward and out-of-range offsets and bad footers" {
+    let bytes = encode_binary(binary_leaf_document(), Options.default())?
+    let backward = bytes.clone()
+    backward.put_u32_le(27u64, 28u32)
+    assert binary_decode_kind(backward.view_of(), Limits.default()) == .Some(.BackwardOffset { offset: 28u64 })
+    let out_of_range = bytes.clone()
+    out_of_range.put_u32_le(27u64, 1000u32)
+    assert binary_decode_kind(out_of_range.view_of(), Limits.default()) == .Some(.OffsetOutOfRange { offset: 1000u64 })
+    let wide = encode_binary(binary_leaf_document(), Options { version: VERSION_7_5 })?
+    let wide_back = wide.clone()
+    wide_back.put_u64_le(27u64, 30u64)
+    assert binary_decode_kind(wide_back.view_of(), Limits.default()) == .Some(.BackwardOffset { offset: 30u64 })
+
+    let bad_magic = bytes.clone()
+    let last = bad_magic.len() - 1u64
+    bad_magic[last] = 0u8
+    assert binary_decode_kind(bad_magic.view_of(), Limits.default()) == .Some(.InvalidFooter)
+    let short_footer: Vec<u8> = bytes[0u64..last].to_vec()
+    assert binary_decode_kind(short_footer.view_of(), Limits.default()) == .Some(.InvalidFooter)
+    let bad_footer_ver = bytes.clone()
+    bad_footer_ver.put_u32_le(80u64, 7500u32)
+    assert binary_decode_kind(bad_footer_ver.view_of(), Limits.default()) == .Some(.InvalidFooter)
+    let trailing = bytes.clone()
+    trailing.push_byte(0u8)
+    assert binary_decode_kind(trailing.view_of(), Limits.default()) == .Some(.TrailingData)
+}
+
+test "binary reader enforces depth, node, array, string, input, and decompression limits" {
+    let bytes = encode_binary(binary_leaf_document(), Options.default())?
+    let too_big = Limits { max_bytes: 10u64 }
+    assert binary_decode_kind(bytes.view_of(), too_big) == .Some(.InputTooLarge { size: bytes.len(), max: 10u64 })
+
+    let nested = encode_binary(binary_nested_document(), Options.default())?
+    assert binary_decode_kind(nested.view_of(), Limits { max_depth: 3u64 }) == .Some(.DepthLimit { max: 3u64 })
+    assert binary_decode_kind(nested.view_of(), Limits { max_nodes: 4u64 }) == .Some(.NodeLimit { max: 4u64 })
+    let nested_ok = decode_binary(nested.view_of(), Limits { max_depth: 5u64, max_nodes: 7u64 })?
+    assert nested_ok.nodes.len() == 3u64
+
+    let arr = encode_binary(binary_i32_array_document(), Options.default())?
+    assert binary_decode_kind(arr.view_of(), Limits { max_array_len: 2u64 }) == .Some(.ArrayLimit { len: 4u64, max: 2u64 })
+    let text = encode_binary(binary_string_document(), Options.default())?
+    assert binary_decode_kind(text.view_of(), Limits { max_string_bytes: 1u64 }) == .Some(.StringLimit { len: 2u64, max: 1u64 })
+
+    let bomb_doc = Document.new(VERSION_7_4)
+    let bomb_node = Node.new("Bomb")
+    let zeros: Vec<i32> = Vec.with_capacity<i32>(4096u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        zeros.push(0i32)
+        i += 1u64
+    }
+    bomb_node.push_property(.I32Array(move zeros))
+    bomb_doc.push_node(move bomb_node)
+    let bomb_wire = encode_binary(bomb_doc, Options { arrays: .Zlib })?
+    assert binary_decode_kind(bomb_wire.view_of(), Limits { max_decompressed_bytes: 64u64 }) == .Some(.DecompressedTooLarge { max: 64u64 })
+}

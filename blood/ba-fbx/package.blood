@@ -1,0 +1,8 @@
+/// `ba.fbx`: pure-Blood FBX 7.x (7.1-7.7) binary and ASCII reader and writer with a DOM and
+/// high-level scene model. No capabilities, no FFI, no `unsafe`.
+Package {
+    name: "ba.fbx"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
