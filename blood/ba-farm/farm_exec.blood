@@ -190,8 +190,12 @@ priv fn ec_pool_start(mut pool: RenderPool, req: view ExecRenderReq) -> Result<(
     dirs.push(farm_path_join(jobs.clone(), "cache")); dirs.push(farm_path_join(jobs.clone(), "data")); dirs.push(farm_path_join(jobs.clone(), "run"))
     for d in dirs { std.sys.Fs.make_dir_all(d.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create render scratch directory: ${e.kind.message()}")) } }
     match sandbox_prepare_dir(work.clone()) { .Ok(_) => {}, .Err(e) => return .Err(ec_fail(.Fatal, "worker_render_failed", "prepare render scratch: ${e.message}")) }
-    let input = match man_unpack_linked_from_file(req.scene_path.clone(), farm_path_join(work.clone(), "linked")) {
-        .Ok(v) => v,
+    let input = farm_path_join(work.clone(), "scene.blend")
+    std.sys.Fs.copy_file(req.scene_path.clone(), input.clone()) catch { e => {
+        ec_remove_tree_quiet(work.clone()); return .Err(ec_fail(.Fatal, "worker_render_failed", "stage sealed scene: ${e.kind.message()}"))
+    } }
+    match man_unpack_linked_from_file(input.clone(), farm_path_join(work.clone(), "linked")) {
+        .Ok(_) => {},
         .Err(e) => { ec_remove_tree_quiet(work.clone()); return .Err(ec_fail(.Fatal, "worker_render_failed", "stage linked scene: ${e.message}")) }, }
     let stage = match shader_cache_prepare(req.cache_root.clone(), work.clone(), req.recipe.device) {
         .Ok(v) => v,

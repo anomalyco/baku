@@ -6,7 +6,7 @@ namespace ba_farm
 pub struct CloudGrant {
     pub invite_id: Id16, pub session_id: str, pub scope: Hash32, pub token_digest: Hash32,
     pub issued_s: u64, pub redeem_by_s: u64, pub expires_s: u64, pub bound_peer: Option<[u8; 32]>,
-    pub revoked: bool, pub draining: bool,
+    pub revoked: bool, pub draining: bool, pub health_status: str,
 }
 pub struct CloudPermit {
     pub permit_id: Id16, pub session_id: str, pub invite_ids: Vec<Id16>, pub expires_s: u64, pub cloud_only: bool,
@@ -70,7 +70,7 @@ pub fn broker_add_cloud_invite(mut st: BrokerState, session_id: str, invite_id: 
   scope: Hash32, token_digest: Hash32, issued_s: u64, redeem_by_s: u64, expires_s: u64) -> bool {
     if bka_find_grant(st, invite_id) is .Some(_) { return false }
     st.grants.push(CloudGrant { invite_id, session_id: session_id.clone(), scope, token_digest, issued_s,
-        redeem_by_s, expires_s, bound_peer: .None, revoked: false, draining: false })
+        redeem_by_s, expires_s, bound_peer: .None, revoked: false, draining: false, health_status: "unknown".clone() })
     true
 }
 pub fn broker_bind_cloud_invite(mut st: BrokerState, invite_id: Id16, peer: [u8; 32], now_s: u64) -> bool {
@@ -103,10 +103,9 @@ pub fn broker_revoke_cloud_invite(mut st: BrokerState, invite_id: Id16) -> Optio
     peer
 }
 priv fn bka_inspect_invite(st: BrokerState, id: Id16, now_s: u64, now_ms: u64) -> str {
-    let _ = now_ms
     let .Some(gi) = bka_find_grant(st, id) else { return "gone".clone() }
     let g = st.grants[gi].clone()
-    if g.revoked { return "gone".clone() }
+    if g.revoked || g.health_status == "terminated" { return "gone".clone() }
     if g.draining {
         match g.bound_peer { .Some(ph) => if bka_peer_active(st, ph) { return "busy".clone() } else { return "idle".clone() }, .None => return "idle".clone() }
     }
@@ -114,10 +113,17 @@ priv fn bka_inspect_invite(st: BrokerState, id: Id16, now_s: u64, now_ms: u64) -
     let .Some(ph) = g.bound_peer else { return "pending".clone() }
     let .Some(pi) = bka_find_peer(st, ph) else { return "pending".clone() }
     let p = st.peers[pi].clone()
+    if p.health_status == "terminated" { return "gone".clone() }
     let ins = st.sched.inspect_worker(ph)
     if ins.state == .Busy || ins.active_leases > 0u64 || ins.state == .Yielded { return "busy".clone() }
-    if !p.connected || p.ineligibility is .Some(_) { return "pending".clone() }
-    if ins.state == .Reconnecting || ins.state == .Offline || ins.state == .Revoked || ins.state == .Draining { return "pending".clone() }
+    if !p.connected {
+        if broker_peer_reconnecting(p.clone(), now_ms) { return "reconnecting".clone() }
+        return "gone".clone()
+    }
+    if p.ineligibility is .Some(_) { return "pending".clone() }
+    if ins.state == .Reconnecting { return "reconnecting".clone() }
+    if ins.state == .Offline || ins.state == .Revoked { return "gone".clone() }
+    if ins.state == .Draining { return "pending".clone() }
     "idle".clone()
 }
 pub fn broker_inspect_invite(st: BrokerState, id: Id16, now_s: u64, now_ms: u64) -> str {
@@ -250,8 +256,9 @@ pub fn broker_available_workers(st: BrokerState, authorized_peers: Vec<[u8; 32]>
     let out = Vec.new<str>()
     out.push("home".clone())
     for i in 0..st.peers.len() {
-        let p = st.peers[i].clone()
-        if authorized_peers.contains(p.id) && p.connected && p.ineligibility is .None && !st.revoked_peers.contains(p.id) {
+        let p = st.peers[i].clone(); let ins = st.sched.inspect_worker(p.id)
+        let dead = ins.state == .Offline || ins.state == .Reconnecting || ins.state == .Revoked
+        if authorized_peers.contains(p.id) && p.connected && p.ineligibility is .None && !st.revoked_peers.contains(p.id) && !dead {
             out.push(hex_32(p.id))
         }
     }
@@ -337,6 +344,10 @@ pub fn broker_resolve_pinned(st: BrokerState, selector: str, authorized_peers: V
     if !p.connected {
         return .Err(bka_refusal_worker("worker_offline", "pinned worker is offline or disconnected", "Start or resume the worker, or omit --worker to render locally.", wid))
     }
+    let pins = st.sched.inspect_worker(wid)
+    if pins.state == .Offline || pins.state == .Reconnecting || pins.state == .Revoked {
+        return .Err(bka_refusal_worker("worker_offline", "pinned worker is offline or disconnected", "Start or resume the worker, or omit --worker to render locally.", wid))
+    }
     match p.ineligibility {
         .Some(reason) => return .Err(bka_refusal_worker(reason.clone(), "worker is ineligible for this Home", "Use a compatible worker or render without --worker.", wid)),
         .None => {},
@@ -352,7 +363,8 @@ pub fn broker_roster(st: BrokerState, session_id: str, authorized_peers: Vec<[u8
         let p = st.peers[i].clone()
         if p.role_cloud || !authorized_peers.contains(p.id) || st.revoked_peers.contains(p.id) { continue }
         let ins = st.sched.inspect_worker(p.id)
-        if p.connected && p.ineligibility is .None {
+        let dead = ins.state == .Offline || ins.state == .Reconnecting || ins.state == .Revoked
+        if p.connected && p.ineligibility is .None && !dead {
             let state_s = broker_peer_state(p.clone(), ins, st.created_ms)
             workers.push(WorkerSummary { id: hex_32(p.id), hostname: p.hostname.clone(), label: p.name.clone(), state: state_s,
                 device: broker_primary_device(p.devices), target: p.ext_caps.target.clone(), has_blood: p.ext_caps.has_blood,
@@ -440,9 +452,47 @@ pub fn broker_run_executed_device(st: BrokerState, run_id: Id16, fallback: Devic
 }
 pub fn broker_set_invite_health(mut st: BrokerState, id: Id16, status: str) -> bool {
     let .Some(gi) = bka_find_grant(st, id) else { return false }
-    let .Some(peer) = st.grants[gi].bound_peer else { return false }
-    let .Some(pi) = bka_find_peer(st, peer) else { return false }
-    st.peers[pi].health_status = status.clone()
+    let peer_opt = st.grants[gi].bound_peer
+    if status == "terminated" { let _ = broker_revoke_cloud_invite(mut st, id) }
+    st.grants[gi].health_status = status.clone()
+    match peer_opt {
+        .Some(peer) => { match bka_find_peer(st, peer) { .Some(pi) => { st.peers[pi].health_status = status.clone() }, .None => {} } },
+        .None => {},
+    }
     st.changed_seq = st.changed_seq + 1u64
-    true
+    peer_opt is .Some(_) || status == "terminated"
+}
+pub fn broker_run_failure_refusal(st: BrokerState, run_id: Id16, code: str, message: str) -> BrokerRefusal {
+    let raw_code = if code.len() > 0u64 { code.clone() } else { "worker_render_failed".clone() }
+    let reason = if raw_code == "cycles_render_failed" || raw_code == "worker_ext_failed" { "worker_render_failed".clone() } else { raw_code.clone() }
+    let r = broker_refusal(reason, message.clone(), "Check the farm worker log and retry.")
+    r.error_code = raw_code
+    for i in 0..st.runs.len() {
+        if id16_eq(st.runs[i].run_id, run_id) {
+            if st.runs[i].failed_worker.len() > 0u64 { r.worker = st.runs[i].failed_worker.clone() }
+            else if st.runs[i].pinned_peer is .Some(pp) { r.worker = hex_32(pp) }
+        }
+    }
+    r
+}
+pub fn broker_admit_late_peer(mut st: BrokerState, peer: [u8; 32], sessions: Vec<str>) -> Vec<u64> {
+    let admitted = Vec.new<u64>()
+    if st.revoked_peers.contains(peer) { return admitted }
+    let .Some(pi) = bka_find_peer(st, peer) else { return admitted }
+    let p = st.peers[pi].clone()
+    if !p.connected || p.role_cloud || p.ineligibility is .Some(_) { return admitted }
+    for i in 0..st.runs.len() {
+        let r = st.runs[i].clone()
+        if r.job_id == 0u64 || r.cloud_only || r.is_remote_run || r.pinned_peer is .Some(_) { continue }
+        if r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" || r.stage == "publishing" { continue }
+        if !sessions.contains(r.session_id) || !p.devices.contains(r.spec.recipe.device) { continue }
+        if p.max_scene_bytes is .Some(mx) && r.scene_bytes > mx { continue }
+        if !st.runs[i].allowed_peers.contains(peer) {
+            st.runs[i].allowed_peers.push(peer)
+            st.sched.allow_peer_on_job(r.job_id, peer)
+            admitted.push(r.job_id)
+            st.changed_seq = st.changed_seq + 1u64
+        }
+    }
+    admitted
 }

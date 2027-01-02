@@ -239,6 +239,8 @@ pub fn shared_cas_put(shared_root: str, digest: [u8; 32], data: [u8]) -> Result<
             return .Err(lk_io_err("write shared cache temp", e))
         } }
         std.sys.Fs.close(move op) catch { e => { lk_rm_quiet(tmp.clone()); return .Err(lk_io_err("close shared cache temp", e)) } }
+        let existing: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target.clone())
+        if existing is .Ok(_) { lk_rm_quiet(target.clone()) }
         std.sys.Fs.rename(tmp.clone(), target) catch { e => { lk_rm_quiet(tmp.clone()); return .Err(lk_io_err("publish shared cache chunk", e)) } }
         return .Ok(())
     }

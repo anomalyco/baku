@@ -2258,7 +2258,8 @@ test "cloud_billing_caps_fallback_and_50_pods" {
         if do_create {
             assert sal.live_pods == 1u64
             assert sal.reserved_micro > 0u64
-            assert podsa[0].state == .Booting
+            assert podsa[0].state == .Terminating
+            assert podsa[0].recovered_orphan
             assert podsa[0].provider_pod_id == "prov-amb"
             assert podsa[0].actual_rate_micro == .Some(95_000u64)
             assert !podsa[0].ambiguous_create
@@ -2266,7 +2267,8 @@ test "cloud_billing_caps_fallback_and_50_pods" {
             assert sal.live_pods == 0u64
             assert sal.reserved_micro == 0u64
             assert podsa[0].state == .Terminated
-            assert sal.spent_ceiling_micro == 0u64
+            assert sal.spent_ceiling_micro == sa_keep.reserved_micro
+            assert sal.spent_actual_micro == sa_keep.reserved_micro
         }
         assert sta.check_invariants().is_ok()
     }
@@ -2485,14 +2487,14 @@ test "cloud_staged_keepwarm_rollover_clock_and_snapshot" {
     assert af.len() == 0u64
     assert stf.pods().len() == 0u64
     let obsor = Vec.new<ObservedPod>()
-    obsor.push(ObservedPod { provider_pod_id: "orph-1", tag: "ba-lab-deadbeef", alive: true, actual_rate_micro: .Some(100_000u64) })
+    obsor.push(ObservedPod { provider_pod_id: "orph-1", tag: "ba-lab-deadbeef00000001", alive: true, actual_rate_micro: .Some(100_000u64) })
     let aor = stf.on_list_observed(obsor, 100u64)
     let saw_or_persist = false
     for i in 0..aor.len() { if aor[i] is .PersistLedger { saw_or_persist = true } }
     assert saw_or_persist
     let podsor = stf.pods()
     assert podsor.len() == 1u64
-    assert podsor[0].tag == "ba-lab-deadbeef"
+    assert podsor[0].tag == "ba-lab-deadbeef00000001"
     assert podsor[0].state == .Terminating
     assert podsor[0].recovered_orphan
     assert podsor[0].reserved_micro == 0u64
@@ -2500,12 +2502,12 @@ test "cloud_staged_keepwarm_rollover_clock_and_snapshot" {
     let saw_or_term = false
     for i in 0..aor2.len() {
         match aor2[i] {
-            .Terminate { tag, provider_pod_id } => { assert tag == "ba-lab-deadbeef"; assert provider_pod_id == "orph-1"; saw_or_term = true },
+            .Terminate { tag, provider_pod_id } => { assert tag == "ba-lab-deadbeef00000001"; assert provider_pod_id == "orph-1"; saw_or_term = true },
             _ => { },
         }
     }
     assert saw_or_term
-    let _ = stf.on_terminate_result("ba-lab-deadbeef", .ConfirmedGone, 2000u64)
+    let _ = stf.on_terminate_result("ba-lab-deadbeef00000001", .ConfirmedGone, 2000u64)
     assert stf.is_zero_pods()
     assert stf.check_invariants().is_ok()
 
@@ -2676,7 +2678,8 @@ test "cloud_staged_keepwarm_rollover_clock_and_snapshot" {
     let saw_cr_p = false
     for i in 0..acr2.len() { if acr2[i] is .PersistLedger { saw_cr_p = true } }
     assert saw_cr_p
-    assert stcr2.pods()[0].state == .Booting
+    assert stcr2.pods()[0].state == .Terminating
+    assert stcr2.pods()[0].recovered_orphan
     assert stcr2.pods()[0].provider_pod_id == "pid-crash"
     assert !stcr2.pods()[0].ambiguous_create
     let acr3 = stcr2.reconcile(0u64, .Down, 4000u64)

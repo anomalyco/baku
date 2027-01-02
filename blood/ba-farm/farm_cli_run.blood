@@ -281,9 +281,76 @@ priv fn cfr_is_gpu(env: FarmEnv, sel: cf_Selection) -> bool needs { FarmOs, std.
     for n in names { for p in rec.config.presets.clone() { if p.name == n && p.vram_gb > 0u32 { return true } } }
     false }
 
+priv fn cfr_req_id(permit: str, cloud_only: bool) -> str {
+    if permit.len() == 0u64 { return "".clone() }
+    if cloud_only { return "cloud-only:${permit}" }
+    "cloud:${permit}" }
+priv fn cfr_call_permit(g: cf_Globals, globals_bsl: [u8], req_id: str, cmd: str, params: std.json.Value,
+    start_mode: u8, pretty: bool) -> Result<str, (i32, str)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, ba_supervisor.SupOs, FarmCli, FarmOs } {
+    if req_id.len() == 0u64 { return FarmCli.session_call(globals_bsl, cmd, ba_protocol.json_encode_sorted(params), start_mode) }
+    let pair = match FarmCli.resolve_session(globals_bsl, start_mode) { .Ok(v) => v, .Err(t) => return .Err(t) }
+    let root = ba_supervisor.resolve_runtime_root(if g.runtime_root.len() > 0u64 { Option.Some(g.runtime_root.clone()) } else { Option.None })
+    let st = match ba_supervisor.session_observe_socket(root, pair.0.clone()) {
+        .Ok(v) => v, .Err(msg) => return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", msg, "", .None, pretty))) }
+    let req = ba_protocol.Request { id: .Some(req_id.clone()), cmd: cmd.clone(), params: params.clone(),
+        token: st.1.clone(), protocol: ba_protocol.PROTOCOL_VERSION, extensions: .None }
+    let frame = match ba_protocol.encode_frame(std.bytes.of_str(ba_protocol.Request.encode(req.clone()))) {
+        .Ok(f) => f, .Err(e) => return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", e, "", .None, pretty))) }
+    let fd = match ba_supervisor.sos_unix_connect(st.0.clone(), ba_protocol.SILENCE_LIMIT_MS) {
+        .Ok(f) => f, .Err(msg) => return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", msg, "", .None, pretty))) }
+    let wrote = match ba_supervisor.sos_sock_write_all(fd, frame.view_of(), ba_protocol.SILENCE_LIMIT_MS) {
+        .Ok(_) => true, .Err(_) => false }
+    if !wrote {
+        ba_supervisor.sos_close(fd)
+        return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket write failed", "", .None, pretty)))
+    }
+    let sigs = Vec.with_capacity<std.sys.Signal>(2u64); sigs.push(.Int); sigs.push(.Term)
+    let watcher = try { std.sys.Signals.open(sigs)? } catch {
+        std.sys.IoError { .. } => { ba_supervisor.sos_close(fd)
+            return .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "cannot watch render signals", "", .None, pretty))) } }
+    let result: Result<str, (i32, str)> = .Ok("".clone()); let done = false
+    while !done {
+        let pr = FarmOs.fd_poll(fd.to_i32(), FOS_POLL_IN, 50i32)
+        if pr == 0i32 {
+            let sig_opt: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
+            if sig_opt is .Some(_) { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "render interrupted", "", .None, pretty))); break }
+            continue
+        }
+        if pr < 0i32 { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket poll failed", "", .None, pretty))); break }
+        let fr = match ba_supervisor.rpc_read_frame(fd, ba_protocol.SILENCE_LIMIT_MS) {
+            .Ok(v) => v,
+            .Err(msg) => { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", msg, "", .None, pretty))); break } }
+        let .Some(bytes) = fr else {
+            result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "daemon closed the socket before responding", "", .None, pretty))); break }
+        let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.decode_value_bytes(bytes.view_of(), 64u64)?) } catch { std.json.Bad { .. } => Option.None }
+        let .Some(parsed) = parsed_opt else {
+            result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket I/O error: invalid json", "", .None, pretty))); break }
+        if ba_protocol.json_obj_get(parsed.clone(), "ok") is .None { continue }
+        let resp = match ba_protocol.Response.decode(bytes) {
+            .Ok(r) => r,
+            .Err(e) => { result = .Err((1i32, ba_protocol.format_cli_error_json("CONNECTION_ERROR", "socket I/O error: ${e}", "", .None, pretty))); break } }
+        if resp.ok {
+            let v = match resp.result { .Some(r) => r, .None => std.json.Value.Null }
+            result = .Ok(ba_protocol.json_encode_sorted(v))
+        } else {
+            match resp.error.clone() {
+                .Some(e) => {
+                    let code = if e.code.len() > 0u64 { e.code.clone() } else { "INTERNAL_ERROR".clone() }
+                    let ex = ba_protocol.exit_code_for_str(code.clone())
+                    let hint = match e.fix_hint { .Some(h) => h.clone(), .None => "".clone() }
+                    result = .Err((if ex > 0i32 { ex } else { 1i32 }, ba_protocol.format_cli_error_json(code, e.message, hint, e.details, pretty)))
+                },
+                .None => result = .Err((1i32, ba_protocol.format_cli_error_json("INTERNAL_ERROR", "daemon returned error without body", "", .None, pretty))),
+            }
+        }; done = true
+    }
+    let _ = try { std.sys.Signals.close(move watcher)?; true } catch { _ => false }
+    ba_supervisor.sos_close(fd)
+    result }
 pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns,
-        std.sys.Poll, std.sys.TlsRoots, std.sys.Env, ba_supervisor.SupOs, FarmOs, FarmHost, FarmCli, tls.Tls } {
+        std.sys.Poll, std.sys.Signals, std.sys.TlsRoots, std.sys.Env, ba_supervisor.SupOs, FarmOs, FarmHost, FarmCli, tls.Tls } {
     let g = cf_globals_from_bsl(globals_bsl.clone(), env.clone()); let pretty = g.pretty
     match cf_local_check(g.clone(), env.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }; for a in args.clone() {
         if a == "--" { break }
@@ -331,18 +398,14 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
         permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     } else {
         let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), false)
-        match cf_ensure_home_broker(env.clone(), g.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }
         let up = match pool_up(env.clone(), opts) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }; lease_provider = sel.provider.clone()
         lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }; ids_raw = std.text.join(up.invites.clone(), ",")
         permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     }
-    ba_protocol.json_obj_set(mut params_v, "_cloud_only", .Bool { value: cloud_only })
-    ba_protocol.json_obj_set(mut params_v, "_cloud_permit", .Str { value: permit.clone() })
-    ba_protocol.json_obj_set(mut params_v, "_cloud_require_gpu", .Bool { value: require_gpu })
-    ba_protocol.json_obj_set(mut params_v, "invite", .Str { value: ids_raw.clone() })
     if cmd == "render.frame" { ba_protocol.json_obj_set(mut params_v, "farm", .Bool { value: true }) }
-    let params_json = ba_protocol.json_encode_sorted(params_v); let start_mode: u8 = if g.no_start { 0u8 } else { 1u8 }
-    match FarmCli.session_call(globals_bsl, cmd.clone(), params_json, start_mode) {
+    let req_id = cfr_req_id(permit.clone(), cloud_only)
+    let start_mode: u8 = if g.no_start { 0u8 } else { 1u8 }
+    match cfr_call_permit(g.clone(), globals_bsl, req_id, cmd.clone(), params_v.clone(), start_mode, pretty) {
         .Ok(text) => { cf_print_json(text, pretty); 0 },
         .Err(t) => cfr_err_tuple(t, pretty), } }
 
@@ -359,7 +422,7 @@ priv fn cfr_parse_json_val(text: str) -> std.json.Value {
 
 pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns,
-        std.sys.Poll, std.sys.TlsRoots, std.sys.Env, ba_supervisor.SupOs, FarmOs, FarmHost, FarmCli, tls.Tls } {
+        std.sys.Poll, std.sys.Signals, std.sys.TlsRoots, std.sys.Env, ba_supervisor.SupOs, FarmOs, FarmHost, FarmCli, tls.Tls } {
     let g = cf_globals_from_bsl(globals_bsl.clone(), env.clone()); let pretty = g.pretty
     match cf_local_check(g.clone(), env.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }; for a in args.clone() {
         if a == "--" { break }
@@ -442,7 +505,7 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
             ids_raw = manual_raw.clone()
             if cf_permit_ids(ids_raw.clone()).len() == 0u64 { return cf_farm_fail(farm_err(.Invalid, "expected public invite ID(s)"), pretty) }
             permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
-        } else { match cf_ensure_home_broker(env.clone(), g.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }
+        } else {
             let initial = if cloud_only && wants_render && sel.count > 1u64 { 1u64 } else { sel.count }
             let mid_kw = match sel.keep_warm_s { .Some(k) => if k > 0u64 { k } else { 0u64 }, .None => if initial < sel.count { 300u64 } else { 0u64 } }
             let sel_i = sel.clone(); sel_i.count = initial; let opts1 = cf_opts_from_sel(sel_i, g.session.clone(), false); opts1.keep_warm_s = mid_kw
@@ -515,11 +578,13 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
         if opts.film_transparent is .Some(ft) { ba_protocol.json_obj_set(mut params, "film_transparent", .Bool { value: ft }) }
         if opts.device_explicit { ba_protocol.json_obj_set(mut params, "device", .Str { value: opts.device.clone() }) }
         if worker_sel.len() > 0u64 { ba_protocol.json_obj_set(mut params, "worker", .Str { value: worker_sel.clone() }) }
-        if has_cloud { let pp = match cfr_pull_permit(env.clone(), g.clone(), true, ids_raw.clone(), cloud_only) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
-            ba_protocol.json_obj_set(mut params, "_cloud_permit", .Str { value: pp.clone() })
-            ba_protocol.json_obj_set(mut params, "_cloud_only", .Bool { value: cloud_only })
-            ba_protocol.json_obj_set(mut params, "invite", .Str { value: ids_raw.clone() }) }
-        match FarmCli.session_call(scoped_bsl.clone(), "render.frame".clone(), ba_protocol.json_encode_sorted(params), 1u8) {
+        let req_id = ""
+        if has_cloud {
+            let pp = match cfr_pull_permit(env.clone(), g.clone(), true, ids_raw.clone(), cloud_only) {
+                .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+            req_id = cfr_req_id(pp, cloud_only)
+        }
+        match cfr_call_permit(g.clone(), scoped_bsl.clone(), req_id, "render.frame".clone(), params.clone(), 1u8, pretty) {
             .Ok(text) => { render_val = .Some(cfr_parse_json_val(text)) },
             .Err(t) => return cfr_err_tuple(t, pretty), }
     }; let seq_val: Option<std.json.Value> = .None
@@ -541,11 +606,13 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
         if opts.film_transparent is .Some(ft) { ba_protocol.json_obj_set(mut params, "film_transparent", .Bool { value: ft }) }
         if opts.device_explicit { ba_protocol.json_obj_set(mut params, "device", .Str { value: opts.device.clone() }) }
         if worker_sel.len() > 0u64 { ba_protocol.json_obj_set(mut params, "worker", .Str { value: worker_sel.clone() }) }
-        if has_cloud { let pp = match cfr_pull_permit(env.clone(), g.clone(), true, ids_raw.clone(), cloud_only) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
-            ba_protocol.json_obj_set(mut params, "_cloud_permit", .Str { value: pp.clone() })
-            ba_protocol.json_obj_set(mut params, "_cloud_only", .Bool { value: cloud_only })
-            ba_protocol.json_obj_set(mut params, "invite", .Str { value: ids_raw.clone() }) }
-        match FarmCli.session_call(scoped_bsl.clone(), "render.sequence".clone(), ba_protocol.json_encode_sorted(params), 1u8) {
+        let req_id = ""
+        if has_cloud {
+            let pp = match cfr_pull_permit(env.clone(), g.clone(), true, ids_raw.clone(), cloud_only) {
+                .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
+            req_id = cfr_req_id(pp, cloud_only)
+        }
+        match cfr_call_permit(g.clone(), scoped_bsl.clone(), req_id, "render.sequence".clone(), params.clone(), 1u8, pretty) {
             .Ok(text) => { seq_val = .Some(cfr_parse_json_val(text)) },
             .Err(t) => return cfr_err_tuple(t, pretty), }
     }; let out = ba_protocol.json_empty_obj()

@@ -129,6 +129,9 @@ priv fn st_write_job(mut w: JsonWriter, r: BrokerRun, ji: Option<JobInspect>, ca
     for i in 0..r.lanes.len() { for k in 0..r.lanes[i].frames.len() {
         let f = r.lanes[i].frames[k]; match last_opt { .None => last_opt = .Some(f), .Some(cur) => if f > cur { last_opt = .Some(f) } }
     } }
+    for i in 0..r.provenance.len() {
+        let f = r.provenance[i].frame; match last_opt { .None => last_opt = .Some(f), .Some(cur) => if f > cur { last_opt = .Some(f) } }
+    }
     w.begin_obj(); w.field_str("session", r.session_id.clone())
     w.key("job"); match r.job_name.clone() { .Some(j) => w.str(j.clone()), .None => w.null() }
     w.field_str("stage", stage); w.field_str("state", state_s)
@@ -140,7 +143,7 @@ priv fn st_write_job(mut w: JsonWriter, r: BrokerRun, ji: Option<JobInspect>, ca
     w.field_u64("home_bytes_transferred", r.home_bytes_total); w.field_u64("peer_bytes_transferred", r.peer_bytes_total)
     w.field_u64("fluid_sample_bytes", 0u64); w.field_u64("max_fluid_slice_bytes", 0u64)
     w.field_u64("input_bytes_sent", r.home_bytes_total); w.field_u64("cache_hit_bytes", r.cache_hit_bytes_total)
-    w.field_u64("output_bytes", 0u64); w.field_u64("eta_s", 0u64); w.field_u64("relay_bytes", 0u64); w.field_null("ineligibility")
+    w.field_u64("output_bytes", r.output_bytes); w.field_u64("eta_s", 0u64); w.field_u64("relay_bytes", 0u64); w.field_null("ineligibility")
     w.key("last_committed_frame"); match last_opt { .Some(f) => w.i64(f.to_i64()), .None => w.null() }
     w.field_u64("home_frames", home_frames); w.field_bool("skip_home", r.skip_home)
     w.key("lanes"); w.begin_arr()

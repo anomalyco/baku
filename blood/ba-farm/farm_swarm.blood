@@ -245,7 +245,7 @@ pub fn swarm_serve_pull_once(net: NetHandle, sid: u64, peer: [u8; 32],
                 let _ = chunk_count; let _ = bits; first_done = true
                 let allowed = if need_auth {
                     match sw_reauthorize(auth, peer, authed, auth_job, auth_epoch, auth_token) { .Some(m) => ct_eq_32(m, manifest), .None => false }
-                } else { true }
+                } else if use_allow { std.sync.Shared.with_mutex(cas, { c => c.is_manifest_allowed(peer, manifest) }) } else { true }
                 if !allowed { let _ = swarm_send_blob(net, sid, .BlobPull, BlobMsg.ChunkDenied { digest: manifest }, false, stop); continue }
                 let hb = std.sync.Shared.with_mutex(cas, { mut c => sw_cas_have_bits(c, manifest) })
                 match hb {
@@ -397,7 +397,7 @@ priv fn sw_pull_chunks_from_source(net: NetHandle, cas: view std.sync.Shared<std
                 else { stats.peer_bytes += raw_len; stats.p2p_succeeded += 1u64 }
                 match req.shared_cas_dir { .Some(sd) => { let _ = shared_cas_put(sd, d, raw.view_of()) }, .None => () }
                 sw_progress_add(progress, raw_len, m.total_bytes); let _ = sw_remove_digest(mut remaining, d) },
-            .Missing => { return .Ok(.Missing) }, .Denied => { return .Ok(.Denied) }, } }
+            .Missing => { net.stream_reset(sid); return .Ok(.Missing) }, .Denied => { net.stream_reset(sid); return .Ok(.Denied) }, } }
     net.stream_close(sid); .Ok(.Done) }
 priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route>, req: SwarmFetchReq,
     use_auth: bool, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,

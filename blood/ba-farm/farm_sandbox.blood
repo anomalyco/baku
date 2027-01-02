@@ -374,9 +374,9 @@ priv fn sb_env_gpu_off() -> bool needs { std.sys.Env } {
         .None => false,
     }
 }
-priv fn sb_gpu_select_devices(req_up: str, requested: str, gpu_off: bool) -> Result<Vec<Device>, FarmError> needs { FarmHost } {
+priv fn sb_gpu_select_devices(req_up: str, requested: str, gpu_off: bool, policy_present: bool) -> Result<Vec<Device>, FarmError> needs { FarmHost } {
     if gpu_off {
-        if req_up == "AUTO" || req_up == "CPU" {
+        if !policy_present || req_up == "AUTO" || req_up == "CPU" {
             let out = Vec.with_capacity<Device>(1u64); out.push(.Cpu); return .Ok(out)
         }
         let msg = "GPU admission is disabled for farm device policy '${requested}'"
@@ -413,18 +413,22 @@ priv fn sb_gpu_arch_for(primary: Device, gpus: Vec<(u8, str)>) -> str {
 }
 pub fn gpu_probe_local(policy: FarmPolicy, force_cpu: bool) -> Result<(Vec<Device>, str, Bsg1Profile), FarmError> needs { FarmHost, std.sys.Env, std.sys.Fs } {
     let env_dev = match std.sys.Env.var("BAKU_CYCLES_DEVICE") { .Some(v) => std.text.trim(v), .None => "".clone() }
+    let pol_dev = match policy.device.clone() {
+        .Some(v) => { let t = std.text.trim(v); if t.len() > 0u64 { t } else { "".clone() } },
+        .None => "".clone(),
+    };
+    let policy_present = force_cpu || pol_dev.len() > 0u64
     let requested = if force_cpu {
         "CPU".clone()
+    } else if pol_dev.len() > 0u64 {
+        pol_dev.clone()
     } else if env_dev.len() > 0u64 {
         env_dev.clone()
     } else {
-        match policy.device.clone() {
-            .Some(v) => { let t = std.text.trim(v); if t.len() > 0u64 { t } else { "AUTO".clone() } },
-            .None => "AUTO".clone(),
-        }
+        "AUTO".clone()
     };
     let req_up = std.text.ascii_upper_str(requested.clone())
-    let devices = sb_gpu_select_devices(req_up, requested, sb_env_gpu_off())?
+    let devices = sb_gpu_select_devices(req_up, requested, sb_env_gpu_off(), policy_present)?
     let payload = Vec.with_capacity<u8>(1u64); payload.push(3u8)
     let out = sb_gpu_rt(payload, "probe Cycles and GPU runtime info")?
     let info = match sb_gpu_parse_info(out) {

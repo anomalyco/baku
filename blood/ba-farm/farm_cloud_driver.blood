@@ -331,7 +331,7 @@ priv fn cdv_do_provision(mut r: cdv_Run, mut st: CloudState, tag: str, ikey: str
             .Ok(v) => v, .Err(_) => { cdv_reject(mut r, mut st, mut queue, tag, "cloud reservation arithmetic overflow"); return },
         }
         if unit > cap {
-            let msg = "cloud reservation exceeds --max-usd: $${provider_format_usd(unit)} required, $${provider_format_usd(cap)} available"
+            let msg = "cloud reservation exceeds --max-usd: $$${provider_format_usd(unit)} required, $$${provider_format_usd(cap)} available"
             r.last_reason = msg.clone(); r.tried.push((preset_name.clone(), msg))
             let acts = st.on_provision_result(tag, .CapacityUnavailable, r.now_ms); cdv_append(mut queue, acts); return
         }

@@ -973,6 +973,7 @@ test "cloud_ledger_v1_and_anchor_roundtrip" {
             assert cfg.presets.len() >= 3u64
             cfg.api_key_env = key_names[i].clone()
             cfg.image = "ghcr.io/anomalyco/ba-worker:latest".clone()
+            if names[i] == "huggingface" { cfg.r#namespace = "team".clone() }
             provider_validate(cfg)?
         }
         let cfg_big = provider_builtin_config("runpod".clone())?

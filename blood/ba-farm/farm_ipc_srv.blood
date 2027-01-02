@@ -9,14 +9,12 @@ priv const ips_TICK_MS: u64 = 100u64
 priv const ips_HEARTBEAT_MS: u64 = 5000u64
 priv const ips_READ_CHUNK: u64 = 65536u64
 priv const ips_STREAM_CHUNK: u64 = 262144u64
-priv struct ips_Arg {
-    pub env: FarmEnv, pub broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, pub trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
+priv struct ips_Arg { pub env: FarmEnv, pub broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, pub trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
     pub cas: std.sync.Shared<std.sync.Mutex<CasStore>>, pub auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     pub net: NetHandle, pub stop: std.sync.Shared<std.sync.Atomic<bool>>, pub sock_path: str, pub cap_path: str,
     pub listen_fd: i32, pub cap: [u8; 32],
 }
-priv struct ips_ConnArg {
-    pub env: FarmEnv, pub broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, pub trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
+priv struct ips_ConnArg { pub env: FarmEnv, pub broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, pub trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
     pub cas: std.sync.Shared<std.sync.Mutex<CasStore>>, pub auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     pub net: NetHandle, pub stop: std.sync.Shared<std.sync.Atomic<bool>>, pub fd: i32, pub cap: [u8; 32],
 }
@@ -24,8 +22,7 @@ priv struct ips_BfiOut { pub ok: bool, pub keep_pin: bool }
 priv fn ips_flag(stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool { std.sync.Shared.with(stop, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) }) }
 priv fn ips_io(what: str, rc: i32) -> FarmError needs { FarmOs } {
     let e = FosError.from_rc(what, rc); farm_err_at(.Io, "${what}: ${e.msg}", "farm IPC socket", "Check that the farm broker is running and retry.") }
-priv fn ips_reason(k: FarmErrKind) -> str {
-    match k { .Invalid => "invalid_request", .Auth | .Revoked => "unauthorized", .DiskFull => "disk_full",
+priv fn ips_reason(k: FarmErrKind) -> str { match k { .Invalid => "invalid_request", .Auth | .Revoked => "unauthorized", .DiskFull => "disk_full",
         .MissingExt => "missing_extension", .Closed => "broker_closed", .OverBudget => "over_budget", .NotFound => "not_found",
         .Conflict => "conflict", .Corrupt | .Protocol => "protocol_error", .Io => "io_error", .RenderFailed => "render_failed",
         .Cancelled => "cancelled", .Timeout => "timeout", _ => "failed" } }
@@ -36,12 +33,10 @@ priv fn ips_lookup(names: TrustNames, session: str) -> Result<Option<Id16>, Farm
 priv fn ips_ensure_dir(dir: str) -> Result<(), FarmError> needs { FarmOs } {
     let r = try { trust_open_private_dir(dir, true)? } catch { e => return .Err(e) }; let _ = FarmOs.fd_close(r); .Ok(()) }
 priv fn ips_read_exact(fd: i32, mut buf: [u8], stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<bool, FarmError> needs { FarmOs } {
-    let off = 0u64; while off < buf.len() {
-        if ips_flag(stop) { return .Ok(false) }
+    let off = 0u64; while off < buf.len() { if ips_flag(stop) { return .Ok(false) }
         let pr = FarmOs.fd_poll(fd, FOS_POLL_IN, ips_POLL_MS); if pr == 0i32 { continue }
         if pr < 0i32 { return .Err(ips_io("poll farm IPC socket", pr)) }
-        let n = 0u64; let rc = FarmOs.fd_read(fd, mut buf[off..], 0i32, mut n); if rc != 0i32 {
-            if rc == FOS_TIMEOUT { continue }
+        let n = 0u64; let rc = FarmOs.fd_read(fd, mut buf[off..], 0i32, mut n); if rc != 0i32 { if rc == FOS_TIMEOUT { continue }
             if rc == FOS_EOF { if off == 0u64 { return .Ok(false) }; return .Err(ip_fail(.Closed, "farm IPC peer closed mid-message")) }
             return .Err(ips_io("read farm IPC socket", rc)) }
         if n == 0u64 { if off == 0u64 { return .Ok(false) }; return .Err(ip_fail(.Closed, "farm IPC peer closed mid-message")) }
@@ -50,8 +45,7 @@ priv fn ips_read_exact(fd: i32, mut buf: [u8], stop: view std.sync.Shared<std.sy
 priv fn ips_read_body(fd: i32, n: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<Vec<u8>, FarmError> needs { FarmOs } {
     if n == 0u64 { return .Ok(Vec.new<u8>()) }
     let b = Vec.filled(n, 0u8); if !ips_read_exact(fd, mut b, stop)? { return .Err(ip_fail(.Closed, "truncated farm IPC frame body")) }; .Ok(b) }
-priv fn ips_write_all(fd: i32, data: [u8]) -> Result<(), FarmError> needs { FarmOs } {
-    let off = 0u64; while off < data.len() {
+priv fn ips_write_all(fd: i32, data: [u8]) -> Result<(), FarmError> needs { FarmOs } { let off = 0u64; while off < data.len() {
         let n = 0u64; let rc = FarmOs.fd_write(fd, data[off..data.len()], -1i32, mut n); if rc != 0i32 { return .Err(ips_io("write farm IPC socket", rc)) }
         if n == 0u64 { return .Err(ip_fail(.Closed, "farm IPC peer stopped accepting socket bytes")) }
         off = off + n }
@@ -74,25 +68,19 @@ priv fn ips_read_bfi_frame(fd: i32, stop: view std.sync.Shared<std.sync.Atomic<b
     let parsed = try { ipcb_header_decode(hdr.view_of())? } catch { e => return .Err(e) }
     let body = if parsed.1 == 0u32 { Vec.new<u8>() } else { ips_read_body(fd, parsed.1.to_u64(), stop)? }
     .Ok(.Some(ip_Frame { tag: parsed.0, id: 0u32, body: body })) }
-priv fn ips_opt_id_eq(a: Option<Id16>, b: Option<Id16>) -> bool {
-    match a { .Some(x) => match b { .Some(y) => id16_eq(x, y), .None => false }, .None => b is .None } }
+priv fn ips_opt_id_eq(a: Option<Id16>, b: Option<Id16>) -> bool { match a { .Some(x) => match b { .Some(y) => id16_eq(x, y), .None => false }, .None => b is .None } }
 priv fn ips_names(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> TrustNames {
     std.sync.Shared.with_mutex(broker, { st => trust_names_open(st.paths.farm_state.clone(), st.paths.runtime_root.clone(), st.paths.trust_dir.clone(),
         st.paths.config_file.clone()) }) }
-priv fn ips_cache_dir(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> str {
-    std.sync.Shared.with_mutex(broker, { st => st.paths.cache_dir.clone() }) }
+priv fn ips_cache_dir(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> str { std.sync.Shared.with_mutex(broker, { st => st.paths.cache_dir.clone() }) }
 priv fn ips_paths(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> FarmPaths { std.sync.Shared.with_mutex(broker, { st => st.paths.clone() }) }
 priv fn ips_session_ok(trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>, names: TrustNames, session: str, gen: Option<Id16>)
-    -> Result<bool, FarmError> needs { FarmOs, std.sys.Fs } {
-    let named = ips_lookup(names, session)?; match named {
+    -> Result<bool, FarmError> needs { FarmOs, std.sys.Fs } { let named = ips_lookup(names, session)?; match named {
         .Some(g) => .Ok(ips_opt_id_eq(gen, .Some(g))),
-        .None => {
-            let any = std.sync.Shared.with_mutex(trust, { t => {
-                let tc = t.clone(); let ps = trust_peers(tc.clone()); let yes = false
+        .None => { let any = std.sync.Shared.with_mutex(trust, { t => { let tc = t.clone(); let ps = trust_peers(tc.clone()); let yes = false
                 for i in 0..ps.len() { if trust_peer_grants(tc.clone(), ps[i]).len() > 0u64 { yes = true } }; yes } })
             .Ok(!any) } } }
-priv fn ips_trust_peers(trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>, gen: Id16) -> Vec<[u8; 32]> {
-    std.sync.Shared.with_mutex(trust, { t => {
+priv fn ips_trust_peers(trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>, gen: Id16) -> Vec<[u8; 32]> { std.sync.Shared.with_mutex(trust, { t => {
         let out = Vec.new<[u8; 32]>(); let tc = t.clone(); let ps = trust_peers(tc.clone())
         for i in 0..ps.len() { if trust_has_grant(tc.clone(), ps[i], gen) { out.push(ps[i].raw) } }; out } }) }
 priv fn ips_permit_peers(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, session: str, pid: Id16) -> Vec<[u8; 32]> needs { std.sys.Clock } {
@@ -106,13 +94,12 @@ priv fn ips_auth_check(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>
         .Some(p) => permit = .Some(p),
         .None => return .Err(broker_refusal("invalid_permit", "invalid cloud operation ID", "Use cloud:, cloud-only: or cloud-forward: plus 32 hex chars.")) } }
     match permit {
-        .Some(p) => {
-            if !(p.skip_home && gen is .None) {
+        .Some(p) => { if !(p.skip_home && gen is .None) {
                 match ips_session_ok(trust, names, session, gen) {
                     .Ok(true) => {}, .Ok(false) => return .Err(broker_refusal("stale_generation", "stale or missing session grant", "Re-run the session grant.")),
                     .Err(_) => return .Err(broker_refusal("session_not_granted", "session grant check failed", "Grant the session on Home and retry.")) } }
             if !ips_permit_ok(broker, session, p.permit_id) {
-                return .Err(broker_refusal("invalid_permit", "cloud permit is missing, expired, or already consumed", "Retry the cloud operation to obtain a fresh permit.")) }
+                return .Err(broker_refusal("invalid_permit", "cloud-only render refused: cloud permit is missing, expired, or already consumed", "Retry the cloud render to obtain a fresh permit.")) }
             .Ok(.Some(p)) },
         .None => {
             match ips_session_ok(trust, names, session, gen) {
@@ -225,21 +212,30 @@ priv fn ips_complete_home(broker: view std.sync.Shared<std.sync.Mutex<BrokerStat
         broker_complete_task(mut st, home, task_id, token, outs, meta, now_mono_ms()).1 } })
     home_dispatch_sched_events(net, evs.view_of()); .Ok(())
 }
+priv fn ips_drain_pending_pixels(fd: i32, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { FarmOs } {
+    loop { if ips_flag(stop) { return false }; let pr = FarmOs.fd_poll(fd, FOS_POLL_IN, ips_POLL_MS); if pr < 0i32 { return false }; if pr == 0i32 { continue }
+        let fr = match ips_read_bfc1_frame(fd, stop) { .Ok(v) => v, .Err(_) => return false }; let .Some(frame) = fr else { return false }
+        if frame.tag == ipc_TAG_RENDER_FAILED { return true }
+        if frame.tag == ipc_TAG_CLIENT_HEARTBEAT && (frame.body.len() == 0u64 || frame.body[0u64] == 0u8) { return false }
+        if frame.tag == ipc_TAG_PIXELS && frame.body.len() >= 52u64 { let bytes = std.bytes.load_u64_le(frame.body.view_of(), 44u64)
+            return match ips_read_body(fd, bytes, stop) { .Ok(_) => true, .Err(_) => false } } } }
 priv fn ips_drive_bfc1_core(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, net: NetHandle, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
     fd: i32, id: u32, run_id: Id16, owner: str, recipe: Recipe, skip_home: bool) -> Result<bool, FarmError> needs { FarmOs, std.sys.Fs, std.sys.Clock } {
-    let delivered = Vec.new<u32>(); let last_hb = now_mono_ms(); loop {
+    let delivered = Vec.new<u32>(); let last_hb = now_mono_ms(); let pending_home = false; loop {
         if ips_flag(stop) { return .Ok(false) }
         let pr = FarmOs.fd_poll(fd, FOS_POLL_IN, ips_POLL_MS); if pr < 0i32 { return .Err(ips_io("poll farm IPC socket", pr)) }
         if pr > 0i32 {
             let fr = ips_read_bfc1_frame(fd, stop)?; let .Some(frame) = fr else { return .Ok(false) }
             if frame.tag == ipc_TAG_CLIENT_HEARTBEAT { if frame.body.len() == 0u64 || frame.body[0u64] == 0u8 { return .Ok(false) } }
             else if frame.tag == ipc_TAG_PIXELS {
+                pending_home = false
                 let c = BinCur.new(frame.body); let _su = ip_u64(mut c)?; let _eu = ip_u64(mut c)?; let attempt = Id16 { raw: ip_b16(mut c)? }
                 let _un = ip_unit_e(mut c)?; let bytes = ip_u64(mut c)?; let elapsed = ip_u64(mut c)?
                 let image = ips_read_body(fd, bytes, stop)?; let parts = ips_attempt_parts(attempt); let sha = sha256_bytes(image.view_of())
                 ips_complete_home(broker, cas, net, run_id, recipe, parts.0, parts.1, sha, image, elapsed, owner.clone())?
             } else if frame.tag == ipc_TAG_RENDER_FAILED {
+                pending_home = false
                 let c = BinCur.new(frame.body); let attempt = Id16 { raw: ip_b16(mut c)? }; let _un = ip_unit_e(mut c)?; let refu = ip_refusal_e(mut c)?
                 let parts = ips_attempt_parts(attempt); let fevs = std.sync.Shared.with_mutex(broker, { mut st => { let home = st.home_id
                     broker_fail_task(mut st, home, parts.0, parts.1, .Fatal, refu.reason.clone(), refu.detail.clone(), now_mono_ms()).1 } })
@@ -254,7 +250,7 @@ priv fn ips_drive_bfc1_core(broker: view std.sync.Shared<std.sync.Mutex<BrokerSt
                     ips_w_bfc1(fd, ipc_TAG_VERIFIED, id, w.finish())?; if bytes.len() > 0u64 { ips_write_all(fd, bytes)? }; delivered.push(ordinal) },
                 .HomeRender { task_id, lease_token, ordinal: _o, unit } => {
                     let attempt = ips_attempt_id(task_id, lease_token); let w = BinWriter.with_capacity(40u64); w.raw(attempt.raw); ip_unit_w(mut w, unit)
-                    ips_w_bfc1(fd, ipc_TAG_RENDER, id, w.finish())? },
+                    ips_w_bfc1(fd, ipc_TAG_RENDER, id, w.finish())?; pending_home = true },
                 .RemoteDone { .. } => {},
                 .Complete => {
                     let exec_dev = std.sync.Shared.with_mutex(broker, { st => broker_run_executed_device(st.clone(), run_id, recipe.device) })
@@ -279,16 +275,18 @@ priv fn ips_drive_bfc1_core(broker: view std.sync.Shared<std.sync.Mutex<BrokerSt
                         .None => broker_refusal("publication_failed", "publication was rejected or cancelled", "Check the output directory and retry.") }
                     let rw = BinWriter.with_capacity(176u64); rw.u8(1u8); ip_refusal_w(mut rw, refu); ips_w_bfc1(fd, ipc_TAG_PUBLISHED_ACK, id, rw.finish())?
                     return .Ok(false) },
-                .Failed { code, message } => { let rc = if code.len() > 0u64 { code } else { "render_failed".clone() }
-                    ips_send_outcome(fd, ipc_TAG_COMPLETE, id, .None, .Some(broker_refusal(rc, message, "")))?; return .Ok(false) },
-                .Cancelled => { ips_send_outcome(fd, ipc_TAG_COMPLETE, id, .None, .Some(broker_refusal("cancelled", "run was cancelled", "")))?; return .Ok(false) },
+                .Failed { code, message } => { if pending_home { let _ = ips_drain_pending_pixels(fd, stop); pending_home = false }
+                    let refu = std.sync.Shared.with_mutex(broker, { st => broker_run_failure_refusal(st.clone(), run_id, code.clone(), message.clone()) })
+                    ips_send_outcome(fd, ipc_TAG_COMPLETE, id, .None, .Some(refu))?; return .Ok(false) },
+                .Cancelled => { if pending_home { let _ = ips_drain_pending_pixels(fd, stop); pending_home = false }
+                    ips_send_outcome(fd, ipc_TAG_COMPLETE, id, .None, .Some(broker_refusal("cancelled", "run was cancelled", "")))?; return .Ok(false) },
                 .Progress { .. } => {} } }
         if !skip_home {
             let claim = std.sync.Shared.with_mutex(broker, { mut st => broker_claim_for_home(mut st, run_id, now_mono_ms()) }); match claim.0 {
                 .Assigned { job_id: _jid, task_id, kind: _k, lease_token, attempt: _at, inputs: _inp, peer_hints: _ph, is_hedge: _hd } => {
                     match claim.1 { .Some(tp) => if id16_eq(tp.run_id, run_id) {
                         let attempt = ips_attempt_id(task_id, lease_token); let w = BinWriter.with_capacity(48u64); w.raw(attempt.raw); ip_unit_w(mut w, tp.unit)
-                        ips_w_bfc1(fd, ipc_TAG_RENDER, id, w.finish())?
+                        ips_w_bfc1(fd, ipc_TAG_RENDER, id, w.finish())?; pending_home = true
                     } else { let _ = std.sync.Shared.with_mutex(broker, { mut st => { let home = st.home_id
                         let _ = broker_fail_task(mut st, home, task_id, lease_token, .Yielded, "deferred", "task is for another run", now_mono_ms())
                         true } }) }, .None => {} } },
@@ -333,7 +331,14 @@ priv fn ips_h_roster(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
     let names = ips_names(broker); let sraw2 = Hash32 { raw: sraw }; let reason = "broker_unavailable".clone()
     if hash32_eq(sraw2, trust_names_scope(names)) { match ips_lookup(names, session.clone())? {
         .Some(gen) => { let peers = ips_trust_peers(trust, gen)
-            let roster = std.sync.Shared.with_mutex(broker, { st => broker_roster(st.clone(), session.clone(), peers.clone()) })
+            let raw = std.sync.Shared.with_mutex(broker, { st => broker_roster(st.clone(), session.clone(), peers.clone()) })
+            let workers = Vec.new<WorkerSummary>(); let offline = Vec.new<OfflineWorker>()
+            for i in 0..raw.offline.len() { offline.push(raw.offline[i].clone()) }
+            for i in 0..raw.workers.len() { let wk = raw.workers[i].clone()
+                if wk.state == "offline" || wk.state == "reconnecting" {
+                    offline.push(OfflineWorker { id: wk.id.clone(), hostname: wk.hostname.clone(), label: wk.label.clone() })
+                } else { workers.push(wk) } }
+            let roster = Roster { workers: workers, aliases: raw.aliases.clone(), offline: offline }
             let packed = ip_roster_enc(roster); let w = BinWriter.with_capacity(256u64 + packed.len()); w.u8(1u8); w.lp_bytes(packed)
             return ips_w_bfc1(fd, ipc_TAG_ROSTER, id, w.finish()) },
         .None => reason = "session_not_granted".clone() } }
@@ -414,12 +419,13 @@ priv fn ips_h_start(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mutex<Br
             if peers.len() == 0u64 { match req.generation { .Some(g) => peers = ips_trust_peers(trust, g), .None => {} } } },
         .None => { match req.generation { .Some(g) => peers = ips_trust_peers(trust, g), .None => {} } } }
     ips_allow_manifests(cas, peers.clone(), report.manifest_digest, staged.clone())
-    let skip_home = skip_start; let cloud_only = skip_start; let permit_id: Option<Id16> = .None
+    let skip_home = skip_start || req.spec.worker is .Some(_); let cloud_only = skip_start; let permit_id: Option<Id16> = .None
     match permit { .Some(p) => { permit_id = .Some(p.permit_id); if p.skip_home { skip_home = true }; if p.cloud_only { cloud_only = true } }, .None => {} }
     let waiter_id: Option<str> = match req.waiter { .Some(w) => .Some(hex_16(w.raw)), .None => .None }
     let start = std.sync.Shared.with_mutex(broker, { mut st => broker_start_render(mut st, run_id, req.spec.clone(), report.manifest_digest,
         report.total_bytes, "auto".clone(), ext_extra.clone(), peers.clone(), skip_home, cloud_only, permit_id, false, waiter_id.clone(), now_mono_ms()) })
     let job_id = match start { .Ok(j) => j, .Err(r) => { ips_unpin(cas, owner.clone()); ips_refuse_broker(fd, id, r)?; return .Ok(()) } }
+    match waiter_id.clone() { .Some(w) => { let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_release_waiter(mut st, w) }); () }, .None => () }
     ips_push_grant(broker, net, job_id); ips_drive_bfc1(broker, cas, auth, net, stop, fd, id, run_id, owner, req.spec.recipe, skip_home) }
 priv fn ips_handle_bfc1(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, net: NetHandle,
@@ -477,6 +483,7 @@ priv fn ips_h_remote_run(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mut
         .Ok(v) => v, .Err(e) => { ips_unpin(cas, owner.clone()); return ips_bfi_refused(fd, ips_reason(e.kind), e.message, e.fix) } }
     let staged = match ips_stage_exts(env.clone(), cas, rspec.extensions.clone(), owner.clone()) {
         .Ok(v) => v, .Err(e) => { ips_unpin(cas, owner.clone()); return ips_bfi_refused(fd, ips_reason(e.kind), e.message, e.fix) } }
+    let ext_extra = ext_staged_encode(staged.view_of())
     let peers = Vec.new<[u8; 32]>(); match permit { .Some(p) => { peers = ips_permit_peers(broker, req.session.clone(), p.permit_id)
             if peers.len() == 0u64 { match req.generation { .Some(g) => peers = ips_trust_peers(trust, g), .None => {} } } },
         .None => { match req.generation { .Some(g) => peers = ips_trust_peers(trust, g), .None => {} } } }
@@ -487,8 +494,9 @@ priv fn ips_h_remote_run(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mut
     let file_format = match rspec.file_format.clone() { .Some(v) => v, .None => "png".clone() }
     let cloud_only = false; let permit_id: Option<Id16> = .None
     match permit { .Some(p) => { permit_id = .Some(p.permit_id); if p.skip_home || p.cloud_only { cloud_only = true } }, .None => {} }
-    let start = std.sync.Shared.with_mutex(broker, { mut st => broker_start_remote_run(mut st, run_id, run_spec.clone(), rspec.clone(),
-        report.manifest_digest, report.total_bytes, file_format.clone(), peers.clone(), cloud_only, permit_id, req.worker.clone(), false, now_mono_ms()) })
+    let start = std.sync.Shared.with_mutex(broker, { mut st => { let sr = broker_start_remote_run(mut st, run_id, run_spec.clone(), rspec.clone(),
+        report.manifest_digest, report.total_bytes, file_format.clone(), peers.clone(), cloud_only, permit_id, req.worker.clone(), false, now_mono_ms())
+        if sr is .Ok(t) { for i in 0..st.runs.len() { if st.runs[i].job_id == t.0 { st.runs[i].ext_extra = ext_extra.clone() } } }; sr } })
     let job_id = match start { .Ok(t) => t.0, .Err(r) => { ips_unpin(cas, owner.clone()); return ips_bfi_refused(fd, r.reason, r.detail, r.hint) } }
     ips_push_grant(broker, net, job_id); let res = ips_drive_bfi_remote_core(broker, stop, fd, run_id); ips_drive_bfi_finish(broker, cas, auth, net, run_id, owner, res) }
 priv fn ips_drive_bfi_pinned_core(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,

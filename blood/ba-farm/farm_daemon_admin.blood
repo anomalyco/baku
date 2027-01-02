@@ -240,12 +240,10 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid invitation request")) }
         if !dm_session_ok(session.clone()) { return .Err(dm_reject("invalid session ID")) }
         if loopback != s.policy.loopback { return .Err(dm_reject("home broker loopback policy mismatch (broker loopback=${s.policy.loopback}, requested=${loopback})")) }
-        let addr = dma_wait_relay(s)?
-        let now = now_unix_s()
+        let addr = dma_wait_relay(s)?; let now = now_unix_s()
         let redeem_by = if lifetime == 0u64 || lifetime >= 300u64 { now + 300u64 } else { now + lifetime }
         let expires = if lifetime == 0u64 { 0u64 } else { now + lifetime }
-        let id = Id16 { raw: rand_bytes_16() }
-        let nonce = Hash32 { raw: rand_bytes_32() }
+        let id = Id16 { raw: rand_bytes_16() }; let nonce = Hash32 { raw: rand_bytes_32() }
         let scope_res: Result<Hash32,FarmError> = std.sync.Shared.with_mutex(s.trust, { t =>
             match t.names { .Some(n) => .Ok(trust_names_scope(n)), .None => .Err(dm_reject("missing name store")) } })
         let scope = match scope_res { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -258,10 +256,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         match tr_add { .Ok(_) => {}, .Err(e) => return .Err(e) }
         let digest = invite_cloud_digest(id, nonce)
         let added = std.sync.Shared.with_mutex(s.broker, { mut st => broker_add_cloud_invite(mut st, session.clone(), id, gen_scope, digest, now, redeem_by, expires) })
-        if !added {
-            let _ = dma_trust_revoke(s.trust, hex_16(id.raw))
-            return .Err(dm_reject("no cloud route available"))
-        }
+        if !added { let _ = dma_trust_revoke(s.trust, hex_16(id.raw)); return .Err(dm_reject("no cloud route available")) }
         let _ = try { config_set_farm_flag(s.paths.config_dir.clone(), true)?; true } catch { _ => false }
         home_publish_status_now(s.broker, s.paths.clone(), s.pid)
         let w = BinWriter.new(); w.lp_str(hex_16(id.raw)); w.lp_str(ticket)
@@ -275,13 +270,17 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         return .Ok(dma_tag(dm_TAG_STATE, dma_lp(st_s)))
     }
     if op == ADMIN_OP_HEALTH {
-        let c = BinCur.new(payload)
-        let id_hex = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid health request")) }
+        let c = BinCur.new(payload); let id_hex = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid health request")) }
         let status = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid health request")) }
         match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid health request")) }
         if !is_lower_hex_exact(id_hex.clone(), 32u64) { return .Err(dm_reject("invalid invitation ID")) }
         if !ad_health_ok(status.clone()) { return .Err(dm_reject("invalid health status '${status}'")) }
-        let hid = match hex_decode_16(id_hex) { .Ok(b) => Id16 { raw: b }, .Err(_) => return .Err(dm_reject("invalid invitation ID")) }; let _ = std.sync.Shared.with_mutex(s.broker, { mut st => broker_set_invite_health(mut st, hid, status.clone()) })
+        let hid = match hex_decode_16(id_hex) { .Ok(b) => Id16 { raw: b }, .Err(_) => return .Err(dm_reject("invalid invitation ID")) }
+        let _ = std.sync.Shared.with_mutex(s.broker, { mut st => broker_set_invite_health(mut st, hid, status.clone()) })
+        if status == "terminated" {
+            let rp = std.sync.Shared.with_mutex(s.broker, { mut st => broker_revoke_cloud_invite(mut st, hid) })
+            match rp { .Some(p) => { hm_revoke_full(s.net, p, "cloud_health_terminated".clone(), s.broker, s.cas, s.auth, now_mono_ms()) }, .None => {} }
+        }
         return .Ok(dma_ok())
     }
     if op == ADMIN_OP_PERMIT {
@@ -289,8 +288,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         let session = match c.lp_str() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid permit request")) }
         let count = match c.u32_le() { .Ok(v) => v.to_u64(), .Err(_) => return .Err(dm_reject("invalid permit request")) }
         if count > (c.remaining() / 16u64) { return .Err(dm_reject("invalid permit request")) }
-        let ids = Vec.with_capacity<Id16>(count)
-        let i: u64 = 0u64
+        let ids = Vec.with_capacity<Id16>(count); let i: u64 = 0u64
         while i < count {
             let rb = match c.bytes16() { .Ok(v) => v, .Err(_) => return .Err(dm_reject("invalid permit request")) }
             ids.push(Id16 { raw: rb }); i = i + 1u64

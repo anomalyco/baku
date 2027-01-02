@@ -675,3 +675,6 @@ pub fn Scheduler.check_invariants(s: Scheduler) -> Result<(), str> {
     }
     .Ok(())
 }
+pub fn Scheduler.allow_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
+    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id && !s.tasks[i].allow_peers.contains(peer) { s.tasks[i].allow_peers.push(peer) } }
+}

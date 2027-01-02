@@ -197,13 +197,26 @@ priv fn cs_commit_manifest_file(tmp: str, target: str, bytes: [u8], dir: str) ->
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => return .Err(cs_io_err(move e)) }
     .Ok(())
 }
+priv fn cs_disk_chunk_ok(cas: CasStore, digest: [u8; 32], want_len: u64) -> bool needs { std.sys.Fs } {
+    let hex = std.enc.hex_32(digest); if !std.Map.contains_str(cas.entries, hex.clone()) { return false }
+    let fd = std.sys.Fs.open(cs_chunk_path_hex(cas, hex), .ReadNonBlockNoFollow) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd); let st = std.sys.Fs.stat_fd(fd) catch { _ => return false }
+    if st.kind != std.sys.FileKind.File || st.len != want_len { return false }
+    let out = std.bytes.Bytes.with_capacity(want_len)
+    match cs_read_exact_into(fd, 0u64, want_len, mut out) { .Ok(_) => {}, .Err(_) => return false }
+    std.hash.blake3(out.view_of()) == digest }
 priv fn cs_put_chunk_inner(mut cas: CasStore, digest: [u8; 32], data: [u8], pin_owner: Option<str>) -> Result<bool, CasError> needs { std.sys.Fs } {
     let hex = std.enc.hex_32(digest)
     let existing = std.Map.lookup_str(cas.entries, hex)
     if existing is .Some(meta) {
-        cs_touch_if_unpinned(mut cas, hex, meta)
-        if pin_owner is .Some(owner) { let _ = cs_pin_hex(mut cas, hex, owner) }
-        return .Ok(false)
+        if cs_disk_chunk_ok(cas, digest, meta.size) {
+            cs_touch_if_unpinned(mut cas, hex, meta)
+            if pin_owner is .Some(owner) { let _ = cs_pin_hex(mut cas, hex, owner) }
+            return .Ok(false)
+        }
+        cs_remove_quiet(cs_chunk_path_hex(cas, hex))
+        cs_purge_entry(mut cas, hex, meta)
+        cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64
     }
     let need = data.len()
     if cas.max_bytes is .Some(cap) {
@@ -392,14 +405,16 @@ pub fn CasStore.put_manifest_bytes(mut cas: CasStore, bytes: [u8]) -> Result<Cas
     cas.stats.manifest_fsyncs = cas.stats.manifest_fsyncs + 1u64
     .Ok(m)
 }
-pub fn CasStore.missing_chunks(cas: CasStore, m: CasManifest) -> Vec<[u8; 32]> {
+pub fn CasStore.missing_chunks(mut cas: CasStore, m: CasManifest) -> Vec<[u8; 32]> needs { std.sys.Fs } {
     let out = Vec.new<[u8; 32]>()
     let seen = Set.new<str>()
     for i in 0u64..m.chunks.len() {
-        let c = m.chunks[i]
-        let hex = std.enc.hex_32(c.digest)
-        if seen.insert(hex.clone()) { if !std.Map.contains_str(cas.entries, hex) { out.push(c.digest) } }
-    }
+        let c = m.chunks[i]; let hex = std.enc.hex_32(c.digest)
+        if seen.insert(hex.clone()) && !cs_disk_chunk_ok(cas, c.digest, c.len) {
+            out.push(c.digest)
+            match std.Map.lookup_str(cas.entries, hex.clone()) {
+                .Some(meta) => { cs_remove_quiet(cs_chunk_path_hex(cas, hex.clone())); cs_purge_entry(mut cas, hex, meta); cas.stats.eviction_gen = cas.stats.eviction_gen + 1u64 },
+                .None => {}, } } }
     out
 }
 pub fn CasStore.pin_manifest(mut cas: CasStore, manifest_digest: [u8; 32], owner: str) -> Result<(), CasError> needs { std.sys.Fs } {

@@ -98,9 +98,13 @@ priv fn cf_flags_contains(f: cf_Flags, name: str) -> bool {
     cf_flags_has(f.clone(), name.clone()) && !cf_vec_has(f.taken.clone(), name) }
 priv fn cf_flags_take(mut f: cf_Flags, name: str) -> Option<str> {
     if cf_vec_has(f.taken.clone(), name.clone()) { return .None }
+    let found = false; let val = ""
     let i: u64 = 0u64; while i < f.map.len() {
-        if f.map[i].0 == name { let val = f.map[i].1.clone(); f.taken.push(name.clone()); return .Some(val) }
-        i = i + 1u64 }
+        if f.map[i].0 == name {
+            if name == "--invite" && found { val = "${val},${f.map[i].1}" } else { val = f.map[i].1.clone() }
+            found = true
+        }; i = i + 1u64 }
+    if found { f.taken.push(name.clone()); return .Some(val) }
     .None }
 priv fn cf_flags_need(mut f: cf_Flags, name: str) -> Result<str, FarmError> {
     match cf_flags_take(mut f, name.clone()) {
@@ -131,7 +135,7 @@ priv fn cf_split_args(args: Vec<str>, render_mode: bool, json_value: bool) -> Re
             let nxt = args[i + 1u64]; if nxt.len() == 0u64 || nxt.starts_with("--") { return .Err(farm_err(.Invalid, "missing farm flag value")) }
             value = nxt.clone(); i = i + 1u64
         }; if name == "--ext-source" { f.ext.push(value.clone()) } else {
-            if cf_flags_has(f.clone(), name.clone()) { return .Err(farm_err(.Invalid, "duplicate farm flag")) }
+            if cf_flags_has(f.clone(), name.clone()) && name != "--invite" { return .Err(farm_err(.Invalid, "duplicate farm flag")) }
             f.map.push((name.clone(), value.clone()))
         }; i = i + 1u64 }
     .Ok((f, rest)) }
@@ -393,12 +397,18 @@ priv fn cf_permit_ids(raw: str) -> Vec<Id16> {
 priv fn cf_wait_invites_ready(sock: str, ids: Vec<Id16>) -> Result<(), FarmError> needs { FarmOs, std.sys.Clock } {
     if ids.len() == 0u64 { return .Err(farm_err(.Invalid, "expected public invite ID(s)")) }
     while true {
-        let ready = 0u64; let alive = 0u64; for id in ids.clone() {
-            let st = match admin_inspect(sock.clone(), hex_16(id.raw), -1i32) { .Ok(v) => v, .Err(_) => "gone".clone() }
-            if st == "idle" || st == "busy" { ready = ready + 1u64; alive = alive + 1u64 }
-            else if st == "pending" || st == "reconnecting" { alive = alive + 1u64 }
-        }; if ready > 0u64 { return .Ok(()) }; if alive == 0u64 { return .Err(farm_err(.Unavailable, "no ready cloud workers in permit request")) }
-        sleep_ms(50u64) }
+        let ready = 0u64; let pending = 0u64; let dead = Vec.new<str>()
+        for id in ids.clone() {
+            let hex = hex_16(id.raw)
+            let st = match admin_inspect(sock.clone(), hex.clone(), -1i32) { .Ok(v) => v, .Err(_) => "gone".clone() }
+            if st == "idle" || st == "busy" { ready = ready + 1u64 }
+            else if st == "pending" || st == "reconnecting" || st == "warming" { pending = pending + 1u64 }
+            else { dead.push("${hex} (state=${st})") }
+        }; if ready > 0u64 { return .Ok(()) }
+        if pending == 0u64 {
+            let msg = if dead.len() > 0u64 { std.text.join(dead, ", ") } else { "unknown".clone() }
+            return .Err(farm_err(.Unavailable, "all cloud workers disappeared or became unavailable: ${msg}"))
+        }; sleep_ms(50u64) }
     .Ok(()) }
 priv fn cf_mint_permit(env: FarmEnv, g: cf_Globals, raw_ids: str, skip_home: bool, wait_ready: bool) -> Result<str, FarmError>
     needs { std.sys.Env, std.sys.Fs, FarmOs, std.sys.Clock, std.sys.Process } {
@@ -614,7 +624,6 @@ priv fn cf_farm_up(env: FarmEnv, g: cf_Globals, args: Vec<str>) -> Result<str, F
     let raw_exts = f.ext.clone(); let sel = cf_selection_from_flags(mut f, "")?; cf_check_region_env(env.clone(), sel.clone())?
     for spec in raw_exts { let es = cf_ext_parse_source(spec.clone())?; let _ = ext_reg_add(env.clone(), es.id, es.source, es.target)? }
     let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), sel.dry_run); if sel.dry_run { return pool_estimate(env, opts) }
-    let _ = cf_ensure_home_broker(env.clone(), g)?
     let res = pool_up(env, opts)?; .Ok(res.json) }
 priv fn cf_farm_control(env: FarmEnv, verb: str, args: Vec<str>) -> Result<str, FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random,
