@@ -1,0 +1,255 @@
+/// Exact orientation predicates with error-bounded `f64` fast paths and adaptive
+/// expansion arithmetic for near-collinear and near-coplanar inputs.
+namespace ba.csg
+
+priv const EXACT_SPLITTER: f64 = 134_217_729.0
+priv const EXACT_ERROR_BOUND: f64 = 1.0e-12
+priv fn exact_pow2(x: f64, k: i64) -> f64 {
+    if x == 0.0 || k == 0 { return x }
+    let result = x
+    let remaining = k
+    while remaining > 1000 {
+        result *= std.f64.from_bits((1000u64 + 1023u64) << 52u64)
+        remaining -= 1000
+    }
+    while remaining < -1000 {
+        result *= std.f64.from_bits((1023u64 - 1000u64) << 52u64)
+        remaining += 1000
+    }
+    if remaining > 0 {
+        result *= std.f64.from_bits((remaining + 1023i64).to_u64() << 52u64)
+    }
+    if remaining < 0 {
+        result *= std.f64.from_bits((remaining + 1023i64).to_u64() << 52u64)
+    }
+    result
+}
+
+priv fn exact_exponent(m: f64) -> i64 {
+    let bits = m.to_bits() & 0x7fff_ffff_ffff_ffff
+    let field = bits >> 52
+    if field == 0u64 { -1022 } else { field.to_i64() - 1023 }
+}
+
+priv fn exact_two_diff(a: f64, b: f64) -> (f64, f64) {
+    let x = a - b
+    let bvirt = a - x
+    let avirt = x + bvirt
+    let bround = bvirt - b
+    let around = a - avirt
+    let y = around + bround
+    (x, y)
+}
+
+priv fn exact_two_product(a: f64, b: f64) -> (f64, f64) {
+    let x = a * b
+    let c = EXACT_SPLITTER * a
+    let abig = c - a
+    let ahi = c - abig
+    let alo = a - ahi
+    let d = EXACT_SPLITTER * b
+    let dbig = d - b
+    let bhi = d - dbig
+    let blo = b - bhi
+    let err1 = x - ahi * bhi
+    let err2 = err1 - alo * bhi
+    let err3 = err2 - ahi * blo
+    let y = alo * blo - err3
+    (x, y)
+}
+
+priv fn exact_grow_expansion(mut e: [f64], len: u64, b: f64) -> u64 {
+    if b == 0.0 { return len }
+    let q = b
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let ei = e[i]
+        let s = q + ei
+        let v = s - q
+        let h = (q - (s - v)) + (ei - v)
+        q = s
+        if h != 0.0 {
+            e[out] = h
+            out += 1
+        }
+        i += 1
+    }
+    if q != 0.0 {
+        e[out] = q
+        out += 1
+    }
+    out
+}
+
+priv fn exact_add_two_product(mut exp: [f64], len: u64, a: f64, b: f64, sgn: f64) -> u64 {
+    if a == 0.0 || b == 0.0 { return len }
+    let (product, err) = exact_two_product(a, b)
+    let n = exact_grow_expansion(mut exp, len, product * sgn)
+    exact_grow_expansion(mut exp, n, err * sgn)
+}
+
+priv fn exact_add_quad(mut exp: [f64], len: u64, a0: f64, a1: f64, b0: f64, b1: f64, sgn: f64) -> u64 {
+    let n = exact_add_two_product(mut exp, len, a0, b0, sgn)
+    let n2 = exact_add_two_product(mut exp, n, a0, b1, sgn)
+    let n3 = exact_add_two_product(mut exp, n2, a1, b0, sgn)
+    exact_add_two_product(mut exp, n3, a1, b1, sgn)
+}
+
+priv fn exact_add_triple_scalar(mut exp: [f64], len: u64, a: f64, b: f64, c: f64, sgn: f64) -> u64 {
+    if a == 0.0 || b == 0.0 || c == 0.0 { return len }
+    let (ab, ab_err) = exact_two_product(a, b)
+    let n = exact_add_two_product(mut exp, len, ab, c, sgn)
+    if ab_err == 0.0 { return n }
+    exact_add_two_product(mut exp, n, ab_err, c, sgn)
+}
+
+priv fn exact_add_triple_quad(
+    mut exp: [f64], len: u64,
+    a0: f64, a1: f64,
+    b0: f64, b1: f64,
+    c0: f64, c1: f64,
+    sgn: f64,
+) -> u64 {
+    let avs: [f64; 2] = [a0, a1]
+    let bvs: [f64; 2] = [b0, b1]
+    let cvs: [f64; 2] = [c0, c1]
+    let n = len
+    let i: u64 = 0
+    while i < 2 {
+        let j: u64 = 0
+        while j < 2 {
+            let k: u64 = 0
+            while k < 2 {
+                n = exact_add_triple_scalar(mut exp, n, avs[i], bvs[j], cvs[k], sgn)
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn exact_expansion_sign(exp: [f64], len: u64) -> i32 {
+    let i = len
+    while i > 0 {
+        i -= 1
+        let v = exp[i]
+        if v > 0.0 { return 1 }
+        if v < 0.0 { return -1 }
+    }
+    0
+}
+
+/// Exact sign of `(b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)`:
+/// `1` for counter-clockwise `(a, b, c)`, `-1` for clockwise, `0` for collinear
+/// or any non-finite input.
+pub fn orient2d(a: Vec2, b: Vec2, c: Vec2) -> i32 {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() { return 0 }
+    let max_abs = std.f64.max(
+        std.f64.max(std.f64.max(a.x.abs(), a.y.abs()), std.f64.max(b.x.abs(), b.y.abs())),
+        std.f64.max(c.x.abs(), c.y.abs()),
+    )
+    if max_abs == 0.0 { return 0 }
+    let k = -exact_exponent(max_abs)
+    let ax = exact_pow2(a.x, k)
+    let ay = exact_pow2(a.y, k)
+    let bx = exact_pow2(b.x, k)
+    let by = exact_pow2(b.y, k)
+    let cx = exact_pow2(c.x, k)
+    let cy = exact_pow2(c.y, k)
+
+    let acx = ax - cx
+    let bcx = bx - cx
+    let acy = ay - cy
+    let bcy = by - cy
+    let detleft = acx * bcy
+    let detright = acy * bcx
+    let det = detleft - detright
+    let detsum = detleft.abs() + detright.abs()
+    if detsum == 0.0 { return 0 }
+    let bound = EXACT_ERROR_BOUND * detsum
+    if det > bound { return 1 }
+    if det < -bound { return -1 }
+
+    let terms: [f64; 256] = [0.0; 256]
+    let len: u64 = 0
+    let (acx_hi, acx_lo) = exact_two_diff(ax, cx)
+    let (acy_hi, acy_lo) = exact_two_diff(ay, cy)
+    let (bcx_hi, bcx_lo) = exact_two_diff(bx, cx)
+    let (bcy_hi, bcy_lo) = exact_two_diff(by, cy)
+    len = exact_add_quad(mut terms, len, acx_hi, acx_lo, bcy_hi, bcy_lo, 1.0)
+    len = exact_add_quad(mut terms, len, acy_hi, acy_lo, bcx_hi, bcx_lo, -1.0)
+    exact_expansion_sign(terms, len)
+}
+
+/// Exact sign of `dot(cross(b - a, c - a), d - a)`: `1` when `d` lies on the
+/// normal side of counter-clockwise `(a, b, c)`, `-1` on the opposite side, `0`
+/// when coplanar or any input is non-finite.
+pub fn orient3d(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> i32 {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() { return 0 }
+    let max_abs = std.f64.max(
+        std.f64.max(
+            std.f64.max(std.f64.max(a.x.abs(), a.y.abs()), a.z.abs()),
+            std.f64.max(std.f64.max(b.x.abs(), b.y.abs()), b.z.abs()),
+        ),
+        std.f64.max(
+            std.f64.max(std.f64.max(c.x.abs(), c.y.abs()), c.z.abs()),
+            std.f64.max(std.f64.max(d.x.abs(), d.y.abs()), d.z.abs()),
+        ),
+    )
+    if max_abs == 0.0 { return 0 }
+    let k = -exact_exponent(max_abs)
+    let ax = exact_pow2(a.x, k)
+    let ay = exact_pow2(a.y, k)
+    let az = exact_pow2(a.z, k)
+    let bx = exact_pow2(b.x, k)
+    let by = exact_pow2(b.y, k)
+    let bz = exact_pow2(b.z, k)
+    let cx = exact_pow2(c.x, k)
+    let cy = exact_pow2(c.y, k)
+    let cz = exact_pow2(c.z, k)
+    let dx = exact_pow2(d.x, k)
+    let dy = exact_pow2(d.y, k)
+    let dz = exact_pow2(d.z, k)
+
+    let ux = bx - ax
+    let uy = by - ay
+    let uz = bz - az
+    let vx = cx - ax
+    let vy = cy - ay
+    let vz = cz - az
+    let wx = dx - ax
+    let wy = dy - ay
+    let wz = dz - az
+    let det = ux * (vy * wz - vz * wy)
+        + uy * (vz * wx - vx * wz)
+        + uz * (vx * wy - vy * wx)
+    let permanent = ux.abs() * (vy.abs() * wz.abs() + vz.abs() * wy.abs())
+        + uy.abs() * (vz.abs() * wx.abs() + vx.abs() * wz.abs())
+        + uz.abs() * (vx.abs() * wy.abs() + vy.abs() * wx.abs())
+    if permanent == 0.0 { return 0 }
+    let bound = EXACT_ERROR_BOUND * permanent
+    if det > bound { return 1 }
+    if det < -bound { return -1 }
+
+    let terms: [f64; 256] = [0.0; 256]
+    let len: u64 = 0
+    let (ux0, ux1) = exact_two_diff(bx, ax)
+    let (uy0, uy1) = exact_two_diff(by, ay)
+    let (uz0, uz1) = exact_two_diff(bz, az)
+    let (vx0, vx1) = exact_two_diff(cx, ax)
+    let (vy0, vy1) = exact_two_diff(cy, ay)
+    let (vz0, vz1) = exact_two_diff(cz, az)
+    let (wx0, wx1) = exact_two_diff(dx, ax)
+    let (wy0, wy1) = exact_two_diff(dy, ay)
+    let (wz0, wz1) = exact_two_diff(dz, az)
+    len = exact_add_triple_quad(mut terms, len, ux0, ux1, vy0, vy1, wz0, wz1, 1.0)
+    len = exact_add_triple_quad(mut terms, len, ux0, ux1, vz0, vz1, wy0, wy1, -1.0)
+    len = exact_add_triple_quad(mut terms, len, uy0, uy1, vx0, vx1, wz0, wz1, -1.0)
+    len = exact_add_triple_quad(mut terms, len, uy0, uy1, vz0, vz1, wx0, wx1, 1.0)
+    len = exact_add_triple_quad(mut terms, len, uz0, uz1, vx0, vx1, wy0, wy1, 1.0)
+    len = exact_add_triple_quad(mut terms, len, uz0, uz1, vy0, vy1, wx0, wx1, -1.0)
+    exact_expansion_sign(terms, len)
+}
