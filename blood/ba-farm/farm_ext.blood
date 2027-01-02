@@ -491,13 +491,49 @@ pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)]
                 }
                 match src_opt {
                     .Some(src) => {
-                        let tmp_res = ef_temp_file(cache_dir.clone(), ".bin".clone())
-                        let tmp = match tmp_res { .Ok(v) => v, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)) }; cleanup_path = tmp.clone()
-                        match ext_fetch_url_to_file(src.source.clone(), ex_prov_integrity(req.clone()), tmp.clone(), loop_ok) {
-                            .Ok(_) => archive_opt = .Some(tmp.clone()),
-                            .Err(e) => {
-                                ef_remove_quiet(tmp.clone()); if e.kind is .Cancelled { return .Err(e) }; return .Err(ex_wrap_missing(id.clone(), e))
-                            },
+                        let bdir = farm_path_join(cache_dir.clone(), "url-blobs")
+                        let _ = ef_ensure_dir(bdir.clone())
+                        let exp = ex_prov_integrity(req.clone())
+                        let pin_key = match ext_parse_url_integrity(src.source.clone()) {
+                            .Ok(sp) => match sp.1.blake3 { .Some(b) => hex_32(b), .None => match sp.1.sha256 { .Some(s) => hex_32(s), .None => "".clone() } },
+                            .Err(_) => "".clone(),
+                        }
+                        if pin_key.len() == 0u64 {
+                            pin_key = match exp.blake3 { .Some(b) => hex_32(b), .None => match exp.sha256 { .Some(s) => hex_32(s), .None => "".clone() } }
+                        }
+                        if pin_key.len() == 64u64 {
+                            let cpath = farm_path_join(bdir.clone(), "${pin_key}.baext")
+                            let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(cpath.clone())?) } catch { _ => Option.None }
+                            let ok_hit = match raw_opt {
+                                .Some(raw) => {
+                                    let b_ok = match exp.blake3 { .Some(p) => ct_eq_32(std.hash.blake3(raw.view_of()), p), .None => true }
+                                    let s_ok = match exp.sha256 { .Some(p) => ct_eq_32(sha256_bytes(raw.view_of()), p), .None => true }
+                                    let u_ok = match ext_parse_url_integrity(src.source.clone()) {
+                                        .Ok(sp) => (match sp.1.blake3 { .Some(p) => ct_eq_32(std.hash.blake3(raw.view_of()), p), .None => true })
+                                            && (match sp.1.sha256 { .Some(p) => ct_eq_32(sha256_bytes(raw.view_of()), p), .None => true }),
+                                        .Err(_) => false,
+                                    }
+                                    b_ok && s_ok && u_ok
+                                },
+                                .None => false,
+                            }
+                            if ok_hit { archive_opt = .Some(cpath) } else { ef_remove_quiet(cpath) }
+                        }
+                        if archive_opt is .None {
+                            let tmp_res = ef_temp_file(cache_dir.clone(), ".bin".clone())
+                            let tmp = match tmp_res { .Ok(v) => v, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)) }
+                            match ext_fetch_url_to_file(src.source.clone(), exp, tmp.clone(), loop_ok) {
+                                .Ok(info) => {
+                                    let key = if pin_key.len() == 64u64 { pin_key } else { hex_32(info.1) }
+                                    let dst = farm_path_join(bdir, "${key}.baext")
+                                    ef_remove_quiet(dst.clone())
+                                    let moved = try { std.sys.Fs.rename(tmp.clone(), dst.clone())?; true } catch { _ => false }
+                                    if moved { archive_opt = .Some(dst) } else { cleanup_path = tmp.clone(); archive_opt = .Some(tmp) }
+                                },
+                                .Err(e) => {
+                                    ef_remove_quiet(tmp.clone()); if e.kind is .Cancelled { return .Err(e) }; return .Err(ex_wrap_missing(id.clone(), e))
+                                },
+                            }
                         }
                     },
                     .None => return .Err(ex_err(.MissingExt, "missing_extension: extension '${id}' has no staged archive or URL source")),

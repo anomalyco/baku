@@ -120,11 +120,11 @@ priv fn dm_make_dirs(paths: FarmPaths) -> Result<(),FarmError> needs { FarmOs } 
     .Ok(())
 }
 priv fn dm_policy_load(config_dir: str) -> Result<FarmPolicy,FarmError> needs { std.sys.Fs, FarmOs } {
-    let p = try { policy_load(config_dir)? } catch { e => return .Err(dm_perm(e)) }
+    let p = try { policy_load(config_dir)? } catch { e => return .Err(if std.text.contains(e.message, "farm cache budget") { e } else { dm_perm(e) }) }
     .Ok(p)
 }
 priv fn dm_validate_policy(p: FarmPolicy) -> Result<(),FarmError> {
-    try { policy_validate(p)? } catch { e => return .Err(dm_perm(e)) }
+    try { policy_validate(p)? } catch { e => return .Err(if std.text.contains(e.message, "farm cache budget") { e } else { dm_perm(e) }) }
     .Ok(())
 }
 priv fn dm_maybe_disable_farm(paths: FarmPaths, role: Role) needs { FarmOs, std.sys.Fs } {

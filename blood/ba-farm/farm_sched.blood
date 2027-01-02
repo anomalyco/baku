@@ -412,7 +412,7 @@ pub fn Scheduler.heartbeat(mut s: Scheduler, peer: [u8; 32], task_id: u64, lease
     }
     if sc_retired_has(s.tasks[ti], peer, lease_token) { return .Drop { reason: .Superseded } }
     if sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) && s.jobs[ji].state == .Cancelled { return .Drop { reason: .Cancelled } }
-    if s.tasks[ti].state == .Done { return .Drop { reason: .Superseded } }
+    if s.tasks[ti].state == .Done { return .Drop { reason: .Expired } }
     .Unknown
 }
 pub fn Scheduler.complete_task(mut s: Scheduler, peer: [u8; 32], task_id: u64, lease_token: u64, move outputs: Vec<BlobRef>, now_ms: u64) -> (CompleteOutcome, Vec<SchedEvent>) {
@@ -668,13 +668,11 @@ pub fn Scheduler.check_invariants(s: Scheduler) -> Result<(), str> {
     for vi in 0..visible.len() { if !visible[vi].ever_dispatched { return .Err("visible job never dispatched") } }
     for ji in 0..s.jobs.len() {
         if s.jobs[ji].alive && (s.jobs[ji].state == .Done || s.jobs[ji].state == .Failed || s.jobs[ji].state == .Cancelled) {
-            for t in 0..s.tasks.len() {
-                if s.tasks[t].alive && s.tasks[t].job_id == s.jobs[ji].job_id && s.tasks[t].leases.len() > 0u64 { return .Err("terminal job holds lease") }
-            }
-        }
-    }
-    .Ok(())
-}
+            for t in 0..s.tasks.len() { if s.tasks[t].alive && s.tasks[t].job_id == s.jobs[ji].job_id && s.tasks[t].leases.len() > 0u64 { return .Err("terminal job holds lease") } }
+        } }
+    .Ok(()) }
 pub fn Scheduler.allow_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
-    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id && !s.tasks[i].allow_peers.contains(peer) { s.tasks[i].allow_peers.push(peer) } }
-}
+    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id && !s.tasks[i].allow_peers.contains(peer) { s.tasks[i].allow_peers.push(peer) } } }
+pub fn Scheduler.deny_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
+    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id { s.tasks[i].allow_peers.retain { p => p != peer } } } }
+pub fn Scheduler.unrevoke_worker(mut s: Scheduler, peer: [u8; 32]) { if sc_find_worker(s, peer) is .Some(i) { s.workers[i].revoked = false } }

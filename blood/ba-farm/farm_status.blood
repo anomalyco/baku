@@ -141,7 +141,7 @@ priv fn st_write_job(mut w: JsonWriter, r: BrokerRun, ji: Option<JobInspect>, ca
     w.key("p2p_fallback_reasons"); w.begin_obj(); w.end_obj(); w.field_u64("p2p_saved_bytes", r.peer_bytes_total)
     w.field_u64("home_bytes_sent", r.home_bytes_total); w.field_u64("home_scene_bytes_sent", r.home_bytes_total)
     w.field_u64("home_bytes_transferred", r.home_bytes_total); w.field_u64("peer_bytes_transferred", r.peer_bytes_total)
-    w.field_u64("fluid_sample_bytes", 0u64); w.field_u64("max_fluid_slice_bytes", 0u64)
+    w.field_u64("fluid_sample_bytes", r.sample_bytes); w.field_u64("max_fluid_slice_bytes", r.sample_bytes)
     w.field_u64("input_bytes_sent", r.home_bytes_total); w.field_u64("cache_hit_bytes", r.cache_hit_bytes_total)
     w.field_u64("output_bytes", r.output_bytes); w.field_u64("eta_s", 0u64); w.field_u64("relay_bytes", 0u64); w.field_null("ineligibility")
     w.key("last_committed_frame"); match last_opt { .Some(f) => w.i64(f.to_i64()), .None => w.null() }

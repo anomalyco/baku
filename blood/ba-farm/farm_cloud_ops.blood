@@ -112,15 +112,26 @@ priv fn cdo_down_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provider: 
     let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
     let now_ms = r.now_ms; st.on_crash_recovery(now_ms)
     if st.is_zero_pods() { cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", Vec.new<str>()); return .Ok(cdo_control_json(r, st)) }
-    let a1 = st.reconcile(0u64, .Down, now_ms); cdv_pump(mut r, mut st, mut a1)?
-    let a2 = st.reconcile(0u64, .Down, now_ms); if a2.len() > 0u64 { cdv_pump(mut r, mut st, mut a2)? }; let live = cdv_active_tags(st.clone())
-    if live.len() > 0u64 && r.terminate_failures.len() == 0u64 { let a3 = st.reconcile(0u64, .Down, now_ms); if a3.len() > 0u64 { cdv_pump(mut r, mut st, mut a3)? } }
+    let pump_err = ""
+    let a1 = st.reconcile(0u64, .Down, now_ms)
+    match cdv_pump(mut r, mut st, mut a1) { .Ok(_) => {}, .Err(e) => pump_err = cdv_redact(e.message, r.secrets.clone()) }
+    if pump_err.len() == 0u64 {
+        let a2 = st.reconcile(0u64, .Down, now_ms)
+        if a2.len() > 0u64 { match cdv_pump(mut r, mut st, mut a2) { .Ok(_) => {}, .Err(e) => pump_err = cdv_redact(e.message, r.secrets.clone()) } }
+    }
+    let live = cdv_active_tags(st.clone())
+    if pump_err.len() == 0u64 && live.len() > 0u64 && r.terminate_failures.len() == 0u64 {
+        let a3 = st.reconcile(0u64, .Down, now_ms)
+        if a3.len() > 0u64 { match cdv_pump(mut r, mut st, mut a3) { .Ok(_) => {}, .Err(e) => pump_err = cdv_redact(e.message, r.secrets.clone()) } }
+    }
     cdv_release_use_fds(mut r); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
     let _ = cdv_save(r.clone(), st.clone()); let remaining = cdv_active_tags(st.clone()); if remaining.len() > 0u64 {
         let msgs = Vec.new<str>(); for m in r.terminate_failures.clone() { msgs.push(m.clone()) }
-        if msgs.len() == 0u64 { for tag in remaining { msgs.push("cloud termination still pending for ${tag}: provider did not confirm termination; run ba farm reconcile") } }
+        let why = if pump_err.len() > 0u64 { pump_err.clone() } else { "provider did not confirm termination".clone() }
+        if msgs.len() == 0u64 { for tag in remaining { msgs.push("cloud termination still pending for ${tag}: ${why}; run ba farm reconcile") } }
         return .Err(farm_err(.Conflict, cdv_redact(std.text.join(msgs, "; "), r.secrets.clone())))
     }
+    if pump_err.len() > 0u64 { return .Err(farm_err(.Conflict, "cloud termination still pending: ${pump_err}; run ba farm reconcile")) }
     .Ok(cdo_control_json(r, st))
 }
 pub fn pool_summary_readonly(env: FarmEnv) -> PoolAggSummary needs { FarmOs, std.sys.Fs } {

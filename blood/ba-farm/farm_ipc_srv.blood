@@ -409,6 +409,7 @@ priv fn ips_h_start(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mutex<Br
     ips_w_bfc1(fd, ipc_TAG_START_REPLY, id, ip_start_reply_enc(bs0))?; let spool = farm_path_join(ips_cache_dir(broker), "spool")
     let tmp = match ips_stage_spool(fd, req.scene_len, stop, spool) {
         .Ok(v) => v, .Err(e) => { let _ = ips_refuse_start(fd, id, ips_reason(e.kind), e.message, e.fix); return .Ok(()) } }
+    let sample_bytes = man_sim_sample_bytes(tmp.clone())
     let ing_res = std.sync.Shared.with_mutex(cas, { mut c => man_ingest_scene_file(mut c, tmp.clone(), Option.Some(owner.clone())) })
     ips_unlink(tmp.clone()); let report = match ing_res {
         .Ok(v) => v, .Err(e) => { ips_unpin(cas, owner.clone()); let _ = ips_refuse_start(fd, id, ips_reason(e.kind), e.message, e.fix); return .Ok(()) } }
@@ -422,8 +423,9 @@ priv fn ips_h_start(env: FarmEnv, broker: view std.sync.Shared<std.sync.Mutex<Br
     let skip_home = skip_start || req.spec.worker is .Some(_); let cloud_only = skip_start; let permit_id: Option<Id16> = .None
     match permit { .Some(p) => { permit_id = .Some(p.permit_id); if p.skip_home { skip_home = true }; if p.cloud_only { cloud_only = true } }, .None => {} }
     let waiter_id: Option<str> = match req.waiter { .Some(w) => .Some(hex_16(w.raw)), .None => .None }
-    let start = std.sync.Shared.with_mutex(broker, { mut st => broker_start_render(mut st, run_id, req.spec.clone(), report.manifest_digest,
-        report.total_bytes, "auto".clone(), ext_extra.clone(), peers.clone(), skip_home, cloud_only, permit_id, false, waiter_id.clone(), now_mono_ms()) })
+    let start = std.sync.Shared.with_mutex(broker, { mut st => { let sr = broker_start_render(mut st, run_id, req.spec.clone(), report.manifest_digest,
+        report.total_bytes, "auto".clone(), ext_extra.clone(), peers.clone(), skip_home, cloud_only, permit_id, false, waiter_id.clone(), now_mono_ms())
+        if sr is .Ok(j) { for i in 0..st.runs.len() { if st.runs[i].job_id == j { st.runs[i].sample_bytes = sample_bytes } } }; sr } })
     let job_id = match start { .Ok(j) => j, .Err(r) => { ips_unpin(cas, owner.clone()); ips_refuse_broker(fd, id, r)?; return .Ok(()) } }
     match waiter_id.clone() { .Some(w) => { let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_release_waiter(mut st, w) }); () }, .None => () }
     ips_push_grant(broker, net, job_id); ips_drive_bfc1(broker, cas, auth, net, stop, fd, id, run_id, owner, req.spec.recipe, skip_home) }

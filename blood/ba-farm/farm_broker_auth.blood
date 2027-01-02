@@ -496,3 +496,27 @@ pub fn broker_admit_late_peer(mut st: BrokerState, peer: [u8; 32], sessions: Vec
     }
     admitted
 }
+pub fn broker_fail_eff_kind(mut st: BrokerState, peer: [u8; 32], task_id: u64, kind: FailureKind, code: str) -> FailureKind {
+    let ri_opt: Option<u64> = .None
+    for i in 0..st.runs.len() { if st.runs[i].task_ids.contains(task_id) { ri_opt = .Some(i); break } }
+    let .Some(ri) = ri_opt else { return kind }
+    if st.runs[ri].pinned_peer is .Some(_) && (kind == .Sigkill || kind == .Oom) { return .Fatal }
+    if code == "cycles_render_failed" && kind == .Retryable {
+        let kept = Vec.new<[u8; 32]>()
+        for i in 0..st.runs[ri].allowed_peers.len() {
+            let p = st.runs[ri].allowed_peers[i]
+            if p != peer { kept.push(p) }
+        }
+        let has_live = false
+        for i in 0..kept.len() {
+            let p = kept[i]
+            if p == st.home_id && !st.runs[ri].skip_home { has_live = true }
+            else if bka_find_peer(st, p) is .Some(pi) && st.peers[pi].connected && !st.revoked_peers.contains(p) { has_live = true }
+        }
+        if !has_live || kept.len() == 0u64 { return .Fatal }
+        st.runs[ri].allowed_peers = kept
+        st.sched.deny_peer_on_job(st.runs[ri].job_id, peer)
+        st.changed_seq = st.changed_seq + 1u64
+    }
+    kind
+}

@@ -472,3 +472,27 @@ pub fn man_unpack_linked_from_file(scene_path: str, dest_dir: str) -> Result<str
     }
     .Ok(scene_path.clone())
 }
+priv fn mf_sum_sim_spans(sim: ManSimIndex, payload_end: u64) -> u64 {
+    match mf_spans_collect(sim, payload_end) {
+        .Ok(spans) => { let tot = 0u64; for sp in spans { if sp.1 > sp.0 { tot = sat_add_u64(tot, sp.1 - sp.0) } }; tot },
+        .Err(_) => 0u64,
+    }
+}
+pub fn man_sim_sample_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return 0u64 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => return 0u64 }
+    if st.kind != std.sys.FileKind.File { return 0u64 }
+    let size = st.len
+    let is_sim = match mf_ends_magic(fd, size, mf_SIM_MAGIC) { .Ok(v) => v, .Err(_) => false }
+    if is_sim {
+        return match man_sim_parse_file_footer(fd, size) { .Ok(.Some((sim, pend))) => mf_sum_sim_spans(sim, pend), _ => 0u64 }
+    }
+    let is_lnk = match mf_ends_magic(fd, size, mf_LINKED_MAGIC) { .Ok(v) => v, .Err(_) => false }
+    if is_lnk {
+        if linked_parse_file_footer(fd, size) is .Ok(.Some((idx, _))) {
+            return match man_sim_parse_file_footer(fd, idx.scene_len) { .Ok(.Some((sim, pend))) => mf_sum_sim_spans(sim, pend), _ => 0u64 }
+        }
+    }
+    0u64
+}

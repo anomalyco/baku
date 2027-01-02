@@ -269,7 +269,8 @@ priv fn fp_parse_at(bytes: [u8], path: str) -> FarmPolicy fails { FarmError } {
     let ru = try { root.opt_str("relay_url")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "relay_url must be a string or null") }
     if ru is .Some(u) {
         let t = std.text.trim(u)
-        if t.len() > 0u64 { if !fp_relay_url_ok(t) { fail fp_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL") }; p.relay_url = t.clone() }
+        if t.len() > 0u64 { if !fp_relay_url_ok(t) { fail fp_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL") };
+            match relay_url_canonical(t) { .Ok(c) => { p.relay_url = c }, .Err(_) => { fail fp_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL") } } }
     }
     let su = try { root.opt_str("stun_addr")? } catch { std.json.Bad { .. } => fail fp_policy_fail(path, "stun_addr must be a string or null") }
     if su is .Some(u) {

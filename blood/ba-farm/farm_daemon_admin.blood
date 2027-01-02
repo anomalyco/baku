@@ -132,7 +132,7 @@ priv fn dma_drop_grant(mut st: BrokerState, id: Id16) {
 priv fn dma_clear_revoked(mut st: BrokerState, peer: [u8; 32]) {
     let kept = Vec.new<[u8; 32]>()
     for p in st.revoked_peers { if !ct_eq_32(p, peer) { kept.push(p) } }
-    st.revoked_peers = kept
+    st.revoked_peers = kept; st.sched.unrevoke_worker(peer)
     st.changed_seq = st.changed_seq + 1u64
 }
 priv fn dma_home_active(s: view dm_HomeSrv) -> bool {
@@ -324,7 +324,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         let hosted = match host_res { .Ok(v) => v, .Err(e) => return .Err(e) }
         if ba_supervisor.farm_generation_grant(s.paths.runtime_root.clone(), session.clone()) is .Err(_) { return .Err(farm_err(.Unavailable, "cannot grant session generation")) }
         let _ = std.sync.Shared.with_mutex(s.broker, { mut st => { dma_clear_revoked(mut st, worker_raw); true } })
-        s.net.unrevoke_peer(worker_raw)
+        let _ = std.sync.Shared.with_mutex(s.auth, { mut a => { a.unrevoke_peer(worker_raw); true } }); s.net.unrevoke_peer(worker_raw)
         let _ = try { config_set_farm_flag(s.paths.config_dir.clone(), true)?; true } catch { _ => false }
         home_publish_status_now(s.broker, s.paths.clone(), s.pid)
         match hosted {

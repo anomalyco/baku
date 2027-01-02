@@ -313,7 +313,7 @@ priv fn hm_complete_core(net: NetHandle, broker: view std.sync.Shared<std.sync.M
             fail_code = "corrupt_frame".clone(); fail_detail = "output blob SHA-256 does not match completion metadata".clone() }
     }; let fmt = if meta.format.len() > 0u64 { meta.format.clone() } else { info.format.clone() }; if fail_code.len() == 0u64 {
         match img_validate_output(bytes.view_of(), fmt.clone(), info.width, info.height) {
-            .Ok(pair) => { if pair.0 != meta.width || pair.1 != meta.height {
+            .Ok(pair) => { if (meta.width != 0u32 || meta.height != 0u32) && (pair.0 != meta.width || pair.1 != meta.height) {
                 fail_code = "corrupt_frame".clone(); fail_detail = "reported dimensions do not match the decoded image".clone() } },
             .Err(e) => { fail_code = "corrupt_frame".clone(); fail_detail = e.message }, } }
     if fail_code.len() > 0u64 {

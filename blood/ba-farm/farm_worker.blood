@@ -29,7 +29,7 @@ priv struct wk_Assign { priv job_id: u64, priv task_id: u64, priv lease_token: u
 }
 priv enum wk_Post { Complete { task_id: u64, lease_token: u64, outputs: Vec<WireBlob>, meta: CompleteMeta },
     Fail { task_id: u64, lease_token: u64, kind: FailureKind, code: str, detail: str },
-    Finished { task_id: u64 },
+    Finished { task_id: u64, lease_token: u64 },
     Cache { eviction_gen: u64, used_bytes: u64, budget_bytes: u64, digests: Vec<[u8; 32]> },
 }
 priv struct wk_Slot { priv assignment: Option<wk_Assign>, priv posts: std.VecDeque<wk_Post>, priv flush_req: bool,
@@ -195,7 +195,7 @@ priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], mut outbox: Outbox,
         match swarm_push_bytes(net, home_id, data.view_of(), stop) {
             .Ok(digest) => {
                 let meta = CompleteMeta { sha256: e.sha256, output_len: e.len, render_ms: 0u64, stage_ms: 0u64,
-                    home_bytes: data.len(), peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64,
+                    home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64,
                     p2p_fallbacks: 0u64, device_used: .Cpu, width: 0u32, height: 0u32, format: "".clone(),
                     warnings: Vec.new<str>(), remote_result: Vec.new<u8>(), out_manifest: .None, out_scene_bytes: 0u64 }
                 let outputs = Vec.new<WireBlob>(); outputs.push(WireBlob { digest: digest, size: e.len })
@@ -420,7 +420,7 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                     }
                 }
                 let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner("task-${task_id}") })
-                if wk_flag(cancel) { wk_push_post(slot, wk_Post.Finished { task_id: task_id }) }
+                if wk_flag(cancel) { wk_push_post(slot, wk_Post.Finished { task_id: task_id, lease_token: lease_token }) }
                 else {
                     match failure {
                         .Some(ef) => wk_push_post(slot, wk_Post.Fail { task_id: task_id, lease_token: lease_token,
@@ -428,7 +428,7 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                         .None => match completion {
                             .Some(pair) => wk_push_post(slot, wk_Post.Complete { task_id: task_id, lease_token: lease_token,
                                 outputs: pair.0, meta: pair.1 }),
-                            .None => wk_push_post(slot, wk_Post.Finished { task_id: task_id }),
+                            .None => wk_push_post(slot, wk_Post.Finished { task_id: task_id, lease_token: lease_token }),
                         },
                     }
                 }
@@ -489,7 +489,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             .Some(NetCtrlEvent.PeerDisconnected { peer, conn_gen: _, reason: _ }) => if ct_eq_32(peer, home_id) {
                 let hello_pending = helloSent
                 authed = false; helloSent = false; claim_inflight = false; next_dial_ms = now + backoff_ms
-                wk_request_close(slot, true, true); wk_cancel_active(mut active, cancel)
+                wk_request_close(slot, true, true)
                 backoff_ms = if backoff_ms > 2500u64 { 5000u64 } else { backoff_ms * 2u64 }
                 if cfg.ephemeral && !ever_accepted && invite_token.len() > 0u64 {
                     if hello_pending { exit_kind = Option.Some(WorkerExit.AuthRejected { code: "unauthorized".clone(),
@@ -561,7 +561,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                         ControlMsg.HeartbeatAck { lease_token, keep, drop_reason } => if !keep {
                             wk_request_close(slot, false, true)
                             match active { .Some(a) => if a.lease_token == lease_token {
-                                if drop_reason == 2u8 || drop_reason == 4u8 { wk_drop_active(mut active) } else { wk_cancel_active(mut active, cancel) } }, .None => () } },
+                                if drop_reason == 2u8 || drop_reason == 4u8 || drop_reason == 6u8 { wk_drop_active(mut active) } else { wk_cancel_active(mut active, cancel) } }, .None => () } },
                         ControlMsg.DropLease { task_id, lease_token, reason_tag } => {
                             wk_request_close(slot, false, true)
                             match active { .Some(a) => if a.task_id == task_id && a.lease_token == lease_token {
@@ -580,15 +580,15 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                         ControlMsg.SwarmRevoke { job_id, issued } => {
                             std.sync.Shared.with_mutex(auth, { mut st => { st.revoke_job(job_id, issued); true } })
                             let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner("job-${job_id}") })
-                            wk_request_close(slot, true, true)
-                            match active { .Some(a) => if a.job_id == job_id { wk_cancel_active(mut active, cancel) }, .None => () } },
+                            if active is .None { wk_request_close(slot, true, true) } },
                         ControlMsg.Revoke { peer_id: _, reason } => {
                             wk_set(cancel, true); wk_set(stop, true); wk_request_close(slot, true, true); net.revoke_peer(home_id)
                             exit_kind = Option.Some(WorkerExit.Revoked { reason: reason }) },
                         ControlMsg.Ping { nonce } => { let _ = net.send_control(home_id, wire_encode_control(ControlMsg.Pong { nonce: nonce })) },
                         ControlMsg.CloudRpc { req_id, op: _, is_reply, body } => if is_reply {
                             std.sync.Shared.with_mutex(cloud_rpc, { mut r => { r.complete(req_id, body.view_of()); true } }) },
-                        ControlMsg.CompleteAck { task_id: _, lease_token: _, outcome_tag } => if outcome_tag == 2u8 { let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.stale = sat_add_u64(s.stale, 1u64); true } }) },
+                        ControlMsg.CompleteAck { task_id: _, lease_token: _, outcome_tag } => if outcome_tag == 2u8 {
+                            let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.stale = sat_add_u64(s.stale, 1u64); true } }); next_pub_ms = 0u64 },
                         ControlMsg.WorkerStatus { yielded: _, outbox_frames: _, health: _, routes: _, extra: _ } => (),
                         ControlMsg.Hello { .. } => (), ControlMsg.ClaimTask { .. } => (), ControlMsg.Heartbeat { .. } => (),
                         ControlMsg.CompleteTask { .. } => (), ControlMsg.FailTask { .. } => (), ControlMsg.CacheReport { .. } => (),
@@ -596,19 +596,19 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                     .Err(_) => (), } },
             .Some(NetCtrlEvent.RelayReady { authed: _, url: _ }) => (),
             .None => (), }
-        if !net.is_connected(home_id) && active is .Some(_) { wk_request_close(slot, true, true); wk_cancel_active(mut active, cancel) }
-        let posts = wk_drain_posts(slot)
+        if !net.is_connected(home_id) && active is .Some(_) { wk_request_close(slot, true, true) }
+        let posts = if authed && net.is_connected(home_id) { wk_drain_posts(slot) } else { Vec.new<wk_Post>() }
         for p in move posts {
             match p {
                 wk_Post.Complete { task_id: tid, lease_token, outputs, meta } => {
                     let _ = net.send_control(home_id, wire_encode_control(ControlMsg.CompleteTask { task_id: tid,
                         lease_token: lease_token, outputs: outputs, meta: complete_meta_encode(meta) }))
-                    match active { .Some(a) => if a.task_id == tid { active = Option.None }, .None => () } },
+                    match active { .Some(a) => if a.task_id == tid && a.lease_token == lease_token { active = Option.None }, .None => () } },
                 wk_Post.Fail { task_id: tid, lease_token, kind, code, detail } => {
                     let _ = net.send_control(home_id, wire_encode_control(ControlMsg.FailTask { task_id: tid,
                         lease_token: lease_token, failure_tag: wk_failure_tag(kind), code: code, detail: detail }))
-                    match active { .Some(a) => if a.task_id == tid { active = Option.None }, .None => () } },
-                wk_Post.Finished { task_id: tid } => { match active { .Some(a) => if a.task_id == tid { active = Option.None }, .None => () } },
+                    match active { .Some(a) => if a.task_id == tid && a.lease_token == lease_token { active = Option.None }, .None => () } },
+                wk_Post.Finished { task_id: tid, lease_token } => { match active { .Some(a) => if a.task_id == tid && a.lease_token == lease_token { active = Option.None }, .None => () } },
                 wk_Post.Cache { eviction_gen, used_bytes, budget_bytes, digests } => if authed {
                     let _ = net.send_control(home_id, wire_encode_control(ControlMsg.CacheReport { eviction_gen: eviction_gen,
                         used_bytes: used_bytes, budget_bytes: budget_bytes, digests: digests })) }, }
@@ -635,12 +635,12 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             let sil = if sil_hb > 0u64 && sil_hb < sil_lease { sil_hb } else { sil_lease }
             if now > sat_add_u64(last_ctrl_ms, sil) {
                 net.disconnect_peer(home_id); authed = false; helloSent = false; claim_inflight = false; next_dial_ms = now + backoff_ms
-                wk_request_close(slot, true, true); wk_cancel_active(mut active, cancel) } }
+                wk_request_close(slot, true, true) } }
         if now >= next_hb_ms {
             next_hb_ms = now + heartbeat_ms
             if net.is_connected(home_id) { let nonce = next_req_id; next_req_id = sat_add_u64(next_req_id, 1u64)
                 let _ = net.send_control(home_id, wire_encode_control(ControlMsg.Ping { nonce: nonce })) }
-            if authed { match active { .Some(a) => if !a.dropped {
+            if authed { let _ = std.sync.Shared.with_mutex(slot, { mut s => { if s.outbox_frames > 0u64 { s.flush_req = true }; true } }); match active { .Some(a) => if !a.dropped {
                 let pr = wk_prog_get(progress)
                 let _ = net.send_control(home_id, wire_encode_control(ControlMsg.Heartbeat { task_id: a.task_id,
                     lease_token: a.lease_token, phase_tag: wk_phase_tag(pr.phase), bytes_done: pr.bytes_done,

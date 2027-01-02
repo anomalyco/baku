@@ -41,7 +41,7 @@ pub struct BrokerRun {
     pub started_ms: Option<u64>, pub finished_ms: Option<u64>, pub error_code: str, pub error_msg: str, pub stage: str,
     pub cancelled_predispatch: bool, pub home_bytes_total: u64, pub peer_bytes_total: u64, pub cache_hit_bytes_total: u64,
     pub p2p_succeeded_total: u64, pub p2p_fallbacks_total: u64, pub allowed_peers: Vec<[u8; 32]>,
-    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "",
+    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64,
 }
 pub struct BrokerState {
     pub home_id: [u8; 32], pub seed: [u8; 32], pub epoch: u64, pub policy: FarmPolicy, pub paths: FarmPaths,
@@ -72,7 +72,7 @@ pub fn broker_refusal(reason: str, detail: str, hint: str) -> BrokerRefusal {
         has_capacity: false, required_bytes: 0u64, available_bytes: 0u64, matches: Vec.new<str>() } }
 priv fn bk_quota_refusal(worker: str, required: u64, available: u64) -> BrokerRefusal {
     let r = broker_refusal("worker_quota", "scene exceeds worker scene quota", "Use a worker with a larger max_scene_bytes quota or a smaller scene.")
-    r.worker = worker.clone(); r.required_bytes = required; r.available_bytes = available; r
+    r.worker = worker.clone(); r.has_capacity = true; r.required_bytes = required; r.available_bytes = available; r
 }
 priv fn bk_invalid_permit() -> BrokerRefusal {
     broker_refusal("invalid_permit", "cloud-only render refused: cloud permit is missing, expired, or already consumed", "Retry the cloud render to obtain a fresh permit.")
@@ -604,7 +604,7 @@ pub fn broker_complete_task(mut st: BrokerState, peer: [u8; 32], task_id: u64, l
 }
 pub fn broker_fail_task(mut st: BrokerState, peer: [u8; 32], task_id: u64, lease_token: u64, kind: FailureKind,
   code: str, detail: str, now_ms: u64) -> (FailOutcome, Vec<SchedEvent>) {
-    let (outcome, events) = st.sched.fail_task(peer, task_id, lease_token, kind, now_ms)
+    let ek = broker_fail_eff_kind(mut st, peer, task_id, kind, code.clone()); let (outcome, events) = st.sched.fail_task(peer, task_id, lease_token, ek, now_ms)
     let .Some(ri) = bk_run_by_task(st, task_id) else { return (outcome, events) }
     if outcome == .Requeued {
         let li_opt = st.runs[ri].lanes.find_index { l => l.peer_id == peer }

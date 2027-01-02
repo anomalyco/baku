@@ -84,6 +84,7 @@ pub fn SwarmAuthState.revoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) {
     if !sw_peers_has(st.revoked_peers, peer) { st.revoked_peers.push(peer) }
     std.Map.for_each_mut(mut st.active, { _j, mut g =>
         let kept = Vec.new<SwarmRosterEntry>(); for e in g.body.roster { if !ct_eq_32(e.peer_id, peer) { kept.push(e.clone()) } }; g.body.roster = kept }) }
+pub fn SwarmAuthState.unrevoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) { st.revoked_peers.retain { p => !ct_eq_32(p, peer) } }
 pub fn SwarmAuthState.is_job_revoked(st: SwarmAuthState, job_id: u64, issued: u64) -> bool {
     match std.Map.lookup(st.revoked_issued, job_id) { .Some(rev) => issued <= rev, .None => false } }
 pub fn SwarmAuthState.authorize_pull(st: SwarmAuthState, caller_peer: [u8; 32], job_id: u64,
