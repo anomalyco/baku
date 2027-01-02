@@ -2938,6 +2938,20 @@ priv fn dfc_render_settings(raw: ba_blend.Value, iprops: std.BTreeMap<str, std.j
     return render
 }
 
+// Blender 5 keeps add-on settings such as `cycles_curves` in
+// `id.system_properties`, which takes precedence over `id.properties`.
+priv fn dfc_system_group(v: ba_blend.Value, name: str) -> Option<std.json.Value> {
+    let .Some(root) = v.follow("id.system_properties") else { return .None }
+    if root.ty != "IDProperty" || root.int("type") != 6i64 { return .None }
+    for member in dfc_idprop_members(root) {
+        if member.int("type") == 6i64 && member.string("name") == name {
+            let seen = Set.new<u64>()
+            return dfc_idprop_json(member, mut seen)
+        }
+    }
+    .None
+}
+
 priv fn dfc_scene_data(blend: ba_blend.Blend, raw: ba_blend.Value, gen: u64, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.SceneData {
     let out = ba_commands.dom.SceneData.new(raw.old, raw.id_name())
     out.frame_current = dfc_i32_or(raw, "r.cfra", 1i32)
@@ -3079,6 +3093,10 @@ priv fn dfc_scene_data(blend: ba_blend.Blend, raw: ba_blend.Value, gen: u64, mut
     out.action = dfc_bound_action(blend, raw, gen)
     out.idprops = ip.props
     out.idprop_bytes = ip.bytes
+    if dfc_system_group(raw, "cycles_curves") is .Some(group) {
+        out.idprops.insert("cycles_curves".clone(), move group)
+        let _ = out.idprop_bytes.remove("cycles_curves".clone())
+    }
     return out
 }
 

@@ -176,7 +176,45 @@ priv fn lc_idprops_to_dom(
     (jm, bm)
 }
 
+// ---------------------------------------------------------------------------
+// `cycles_curves`: packed (shape, subdivisions) in SceneState, a property
+// group in the document and in `.blend` files.
+// ---------------------------------------------------------------------------
 
+priv const lc_CYCLES_CURVES_KEY: str = "cycles_curves"
+
+priv fn lc_cycles_curves_member(group: std.json.Value, key: str, fallback: u32, max: i64) -> u32 {
+    let v = ba_commands.jv.get_or_null(group, key)
+    let n = match v.as_i64() {
+        .Some(i) => i,
+        .None => match v.as_f64() {
+            .Some(x) => if !std.f64.is_finite(x) { fallback.to_i64() } else if x < 0.0f64 { 0i64 } else if x > max.to_f64() { max } else { x.to_i64() },
+            .None => fallback.to_i64(),
+        },
+    }
+    if n < 0i64 { return 0u32 }
+    if n > max { return max.to_u32() }
+    n.to_u32()
+}
+
+priv fn lc_cycles_curves_from_dom(props: std.BTreeMap<str, std.json.Value>, mut out: Map<str, IdProp>) {
+    let .Some(group) = props.get_cloned(lc_CYCLES_CURVES_KEY.clone()) else { return }
+    if !group.is_object() { return }
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u32_le(lc_cycles_curves_member(group, "shape", 0u32, 2i64))
+    b.push_u32_le(lc_cycles_curves_member(group, "subdivisions", 2u32, 24i64))
+    out.insert(lc_CYCLES_CURVES_KEY.clone(), IdProp.Bytes { value: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn lc_cycles_curves_to_dom(mut props: std.BTreeMap<str, std.json.Value>, mut bytes: std.BTreeMap<str, Vec<u8>>) {
+    let .Some(packed) = bytes.get_cloned(lc_CYCLES_CURVES_KEY.clone()) else { return }
+    if packed.len() != 8u64 { return }
+    let group = ba_commands.jv.obj()
+    ba_commands.jv.set(mut group, "shape", ba_commands.jv.i64_v(load_u32_le(packed.view_of(), 0u64).to_i64()))
+    ba_commands.jv.set(mut group, "subdivisions", ba_commands.jv.i64_v(load_u32_le(packed.view_of(), 4u64).to_i64()))
+    let _ = bytes.remove(lc_CYCLES_CURVES_KEY.clone())
+    props.insert(lc_CYCLES_CURVES_KEY.clone(), move group)
+}
 
 // ---------------------------------------------------------------------------
 // Mesh attributes
@@ -6368,6 +6406,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
     match sc_opt {
         .Some(sc) => {
             st.idprops = lc_idprops_from_dom(sc.idprops.clone(), sc.idprop_bytes.clone())
+            lc_cycles_curves_from_dom(sc.idprops.clone(), mut st.idprops)
             match sc.idprop_bytes.get_cloned("ba_extensions".clone()) {
                 .Some(eb) => {
                     let dec = try decode_baextm01(eb.view_of())
@@ -8686,6 +8725,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     let (jm, bm) = maps
     sc.idprops = move jm
     sc.idprop_bytes = move bm
+    lc_cycles_curves_to_dom(mut sc.idprops, mut sc.idprop_bytes)
     for entry in std.BTreeMap.entries_cloned(mut_scene_extra_bytes) {
         sc.idprop_bytes.insert(entry.0.clone(), lc_vec_u8_copy(entry.1.view_of()))
     }

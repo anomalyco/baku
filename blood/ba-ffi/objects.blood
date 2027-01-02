@@ -1111,6 +1111,8 @@ pub fn impl_ba_curves_set_attribute(scene: u64, id: u32, name: u64, domain: u32,
     }
 }
 
+// Kept packed here; `live_core` writes it to the document as the
+// `cycles_curves` property group that the renderer reads.
 priv fn objects_curves_shape_inner(mut st: SceneState, shape: u32, subdivisions: u32) -> () fails { FfiError } {
     if shape > 2u32 || subdivisions > 24u32 {
         fail err_invalid("curve shape is 0..2 and subdivisions 0..24")
