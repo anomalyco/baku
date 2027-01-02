@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs @NAME@ (@CLI@, @CLI@-daemon and the standalone Cycles worker) from Anomaly's release service.
+# Installs @NAME@ (@CLI@ and the standalone Cycles worker) from Anomaly's release service.
 #
 #   curl -fsSL @SERVICE@/cli/stable/install | sh
 #   curl -fsSL @SERVICE@/cli/stable/install | sh -s -- uninstall
@@ -232,12 +232,12 @@ else
 fi
 rm -f "$tmp/$archive"
 new="$tmp/unpacked/$app-$version-$platform"
-[ -x "$new/bin/$cli" ] && [ -x "$new/bin/$cli-daemon" ] && [ -x "$new/lib/cycles/ba-cycles-worker" ] ||
+[ -x "$new/bin/$cli" ] && [ -x "$new/lib/cycles/ba-cycles-worker" ] ||
   fail "$archive is not a $name $platform build"
 
 # Check that the host provides the runtime libraries the binaries link.
 if [ "$platform" = linux-x64 ] && command -v ldd >/dev/null 2>&1; then
-  missing="$(ldd "$new/bin/$cli-daemon" "$new/lib/cycles/ba-cycles-worker" 2>/dev/null | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')"
+  missing="$(ldd "$new/bin/$cli" "$new/lib/cycles/ba-cycles-worker" 2>/dev/null | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')"
   [ -z "$missing" ] || fail "$name needs system libraries this system lacks: $missing"
 fi
 
@@ -289,9 +289,11 @@ if [ -e "$dir/$cli" ] && [ ! -L "$dir/$cli" ]; then
   fail "$dir/$cli exists and is not a link; remove it, or set BAKU_INSTALL to another directory"
 fi
 ln -sfn "$prefix/current/bin/$cli" "$dir/$cli"
-# The ba-daemon link earlier installs made; ba finds ba-daemon beside its own path.
-if [ -L "$dir/$cli-daemon" ] && [ "$(readlink "$dir/$cli-daemon")" = "$prefix/bin/$cli-daemon" ]; then
-  rm -f "$dir/$cli-daemon"
+# Remove any ba-daemon link earlier installs made; daemon mode is now `ba daemon serve`.
+if [ -L "$dir/$cli-daemon" ]; then
+  case "$(readlink "$dir/$cli-daemon")" in
+    "$prefix/bin/$cli-daemon" | "$prefix/current/bin/$cli-daemon") rm -f "$dir/$cli-daemon" ;;
+  esac
 fi
 
 echo "Installed $("$prefix/current/bin/$cli" --version) to $prefix/versions/$version, linked from $dir/$cli"

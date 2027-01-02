@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- ba-daemon's hardened-runtime entitlements (sign-macos.sh): Blender's own
+<!-- ba (including `ba daemon serve`) and ba-cycles-worker hardened-runtime entitlements (sign-macos.sh): Blender's own
      (release/darwin/entitlements.plist in Blender 5.3) without camera and microphone, which a
      headless daemon never uses. -->
 <plist version="1.0">
