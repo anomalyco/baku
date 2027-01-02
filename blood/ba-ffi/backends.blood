@@ -842,11 +842,33 @@ pub layer RenderBackend.Standalone: RenderBackend {
     }
 }
 
+pub layer SimFrameSvc.Standalone: SimFrameSvc {
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("ba_fluid_gpu", "solve_liquid_frame")
+    }
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("ba_snow_gpu", "solve_snow_frame")
+    }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_snow_gpu", "solve_snow_frame_scene")
+    }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_cloth_gpu", "solve_garment_scene")
+    }
+}
+
 /// Composite default backend layer provided by `ba_ffi_dispatch_inner`.
 /// Wave 3 grand integration swaps this single definition to the live layers.
 pub layer DefaultBackends = {
     CoreBackend.Standalone,
     SimBackend.Standalone,
+    SimFrameSvc.Standalone,
     MediaBackend.Standalone,
     ExtBackend.Standalone,
     RenderBackend.Standalone,

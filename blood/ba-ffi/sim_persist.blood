@@ -716,6 +716,29 @@ priv fn sim_persist_copy_sim_cache_dir(src: str, dst: str) needs { std.sys.Fs } 
     }
 }
 
+priv fn sim_persist_flush_snow_frames(mut s: SceneState, si: u64) -> bool needs { std.sys.Fs } fails { FfiError } {
+    if si >= s.snows.len() { return false }
+    let src = s.snows[si].clone()
+    let dir_opt = sim_persist_snow_keyed_dir(src.clone())
+    let .Some(dir) = dir_opt else { return false }
+    let entries = src.frame_bytes.clone().into_entries()
+    let wrote = false
+    for ei in 0u64..entries.len() {
+        let frame = entries[ei].0
+        if frame == 4294967295u32 { continue }
+        let bytes = entries[ei].1.clone()
+        if bytes.is_empty() { continue }
+        let path = path_join(dir.clone(), sim_persist_snow_frame_name(frame))
+        if sim_persist_fs_exists(path.clone()) { continue }
+        if !wrote {
+            sim_persist_fs_mkdir_all(dir.clone())?
+            wrote = true
+        }
+        sim_persist_fs_write_atomic(path, bytes.view_of())?
+    }
+    wrote
+}
+
 // ---- Auto cache dirs and persistence pipeline ----
 
 priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) -> bool {
@@ -771,6 +794,7 @@ priv fn sim_persist_persist_inner(
     let _ = sim_persist_assign_auto_cache_dirs(mut s, auto_root)
     let out = PersistedSimSources.new()
     for i in 0u64..s.snows.len() {
+        let _ = sim_persist_flush_snow_frames(mut s, i)?
         let snow = s.snows[i].clone()
         let dir_opt = sim_persist_snow_keyed_dir(snow)
         let .Some(dir) = dir_opt else {
@@ -847,6 +871,7 @@ priv fn sim_persist_persist_for_save(
     let relocated_live_root: Option<str> = .None
     let out = PersistedSimSources.new()
     for i in 0u64..s.snows.len() {
+        let _ = sim_persist_flush_snow_frames(mut s, i)?
         let snow = s.snows[i].clone()
         let dir0_opt = sim_persist_snow_keyed_dir(snow)
         let .Some(dir0) = dir0_opt else {
@@ -1169,10 +1194,22 @@ pub fn engine_ensure_sim_frames(
             let .Some(dir) = dir_opt else {
                 fail err_invalid("snow source $si has no .bsnow cache directory")
             }
-            let frame_path = path_join(dir, sim_persist_snow_frame_name(frame))
-            if sim_persist_fs_exists(frame_path) { continue }
-            sim_persist_fs_mkdir_all(dir)?
-            let solved = try SimFrameSvc.solve_snow_frame(source, frame)
+            let frame_path = path_join(dir.clone(), sim_persist_snow_frame_name(frame))
+            if sim_persist_fs_exists(frame_path.clone()) { continue }
+            match source.frame_bytes.lookup(frame) {
+                .Some(mem_bytes) => if !mem_bytes.is_empty() {
+                    sim_persist_fs_mkdir_all(dir.clone())?
+                    sim_persist_fs_write_atomic(frame_path, mem_bytes.view_of())?
+                    s.edited = true
+                    changed = true
+                    continue
+                },
+                .None => {},
+            }
+            sim_persist_fs_mkdir_all(dir.clone())?
+            let req = snow_scene_request(s, source)?
+            req.frame = frame
+            let solved = try SimFrameSvc.solve_snow_frame_scene(req)
             match solved {
                 .Ok(result) => {
                     let stats = result.stats

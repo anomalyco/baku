@@ -1971,7 +1971,7 @@ priv fn film_draw_tile_label(
 }
 
 priv fn film_scene_render_inner(
-    st: SceneState,
+    mut st: SceneState,
     scene_handle: u64,
     cfg: BaFilm,
     preview: Option<PreviewPreset>,
@@ -1980,7 +1980,7 @@ priv fn film_scene_render_inner(
     denoise: bool,
     frames: [u32],
     path: str,
-) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if path_parent(path) is .Some(parent) {
         if !parent.is_empty() {
             let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
@@ -1990,6 +1990,7 @@ priv fn film_scene_render_inner(
             }
         }
     }
+    let _ = engine_ensure_sim_frames(mut st, frames)?
     let count = frames.len()
     let columns = cfg.columns.to_u64()
     let sheet = cfg.columns > 0u32
@@ -2025,6 +2026,15 @@ priv fn film_scene_render_inner(
         film_eval_scene_at(mut snap, frame)?
         film_restore_shape_basis(mut snap)
         snap.frame_current = frame.to_i32()
+        if !snap.liquids.is_empty() {
+            match engine_materialize_overlay_classified(mut snap, frame) {
+                .Ok(_) => {},
+                .Err((_kind, msg)) => fail err_engine("failed to materialize Blood fluid overlay at frame ${frame}: ${msg}"),
+            }
+        }
+        if !snap.snows.is_empty() {
+            let _ = engine_materialize_snow_overlay(mut snap, frame)?
+        }
         if cfg.shutter > 0.0f32 {
             film_cam_shutter_set(mut snap, cfg.shutter)
             let ci = film_main_camera_idx(mut snap)?
@@ -3175,11 +3185,11 @@ pub fn impl_ba_scene_frame(scene: u64, frame: u32) needs { FfiOs } fails { FfiEr
     }
 }
 
-pub fn impl_ba_scene_render(scene: u64, film: u64, device: u64, frames: u64, count: u64, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render(scene: u64, film: u64, device: u64, frames: u64, count: u64, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     impl_ba_scene_render_ex(scene, film, device, frames, count, 0u32, png)?
 }
 
-pub fn impl_ba_scene_render_ex(scene: u64, film: u64, device: u64, frames: u64, count: u64, denoise: u32, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render_ex(scene: u64, film: u64, device: u64, frames: u64, count: u64, denoise: u32, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if denoise > 1u32 { fail err_invalid("expected denoise 0 or 1") }
     let cfg = read_BaFilm(film)?
     let preset_opt = active_preview_preset()
@@ -3203,7 +3213,7 @@ pub fn impl_ba_scene_render_ex(scene: u64, film: u64, device: u64, frames: u64, 
     }
     let frame_list = read_u32_slice(frames, count)?
     let (s_idx, s_bid, st) = scene_take(scene)?
-    let res = try film_scene_render_inner(st, scene, cfg, preview_opt, preview_dev_opt, cycles_device, denoise != 0u32, frame_list.view_of(), path)
+    let res = try film_scene_render_inner(mut st, scene, cfg, preview_opt, preview_dev_opt, cycles_device, denoise != 0u32, frame_list.view_of(), path)
     scene_put(s_idx, s_bid, move st)
     match res {
         .Ok(_) => {},

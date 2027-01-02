@@ -70,51 +70,601 @@ pub fn snow_recipe_relief(bump: [f32; 3], grain: f32) -> [f32; 3] {
 
 priv fn snow_graph_f32(v: f32) -> ShaderVal { ShaderVal.F32 { v: v } }
 priv fn snow_graph_vec3(v: [f32; 3]) -> ShaderVal { ShaderVal.Vec3 { v: v } }
+priv fn snow_graph_str(v: str) -> ShaderVal { ShaderVal.Str { v: v.clone() } }
+priv fn snow_graph_bool(v: bool) -> ShaderVal { ShaderVal.Bool { v: v } }
+
+priv fn snow_g_add(mut g: MaterialGraph, ty: str) -> u32 {
+    let id = g.next_node_id
+    g.next_node_id = id + 1u32
+    g.nodes.push(ShaderNode {
+        id: id,
+        node_type: ty.clone(),
+        label: "",
+        params: Map.new<str, ShaderVal>(),
+    })
+    id
+}
+
+priv fn snow_g_set(mut g: MaterialGraph, id: u32, key: str, v: ShaderVal) {
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].id == id {
+            g.nodes[i].params.insert(key.clone(), v.clone())
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn snow_g_f32(mut g: MaterialGraph, id: u32, key: str, v: f32) {
+    snow_g_set(mut g, id, key, snow_graph_f32(v))
+}
+
+priv fn snow_g_str(mut g: MaterialGraph, id: u32, key: str, v: str) {
+    snow_g_set(mut g, id, key, snow_graph_str(v))
+}
+
+priv fn snow_g_bool(mut g: MaterialGraph, id: u32, key: str, v: bool) {
+    snow_g_set(mut g, id, key, snow_graph_bool(v))
+}
+
+priv fn snow_g_vec3(mut g: MaterialGraph, id: u32, key: str, v: [f32; 3]) {
+    snow_g_set(mut g, id, key, snow_graph_vec3(v))
+}
+
+priv fn snow_g_link(mut g: MaterialGraph, src: u32, out: str, dst: u32, inp: str) {
+    if dst != 0u32 {
+        let i = 0u64
+        while i < g.nodes.len() {
+            if g.nodes[i].id == dst {
+                let _ = g.nodes[i].params.remove(inp.clone())
+                break
+            }
+            i += 1u64
+        }
+    }
+    g.links.push(ShaderLink {
+        src_node: src,
+        src_output: out.clone(),
+        dst_node: dst,
+        dst_input: inp.clone(),
+    })
+}
+
+priv fn snow_g_map_range(mut g: MaterialGraph, range: [f32; 4]) -> u32 {
+    let id = snow_g_add(mut g, "map_range")
+    snow_g_f32(mut g, id, "from_min", range[0u64])
+    snow_g_f32(mut g, id, "from_max", range[1u64])
+    snow_g_f32(mut g, id, "to_min", range[2u64])
+    snow_g_f32(mut g, id, "to_max", range[3u64])
+    snow_g_bool(mut g, id, "clamp", true)
+    id
+}
+
+priv fn snow_g_math(mut g: MaterialGraph, op: str) -> u32 {
+    let id = snow_g_add(mut g, "math")
+    snow_g_str(mut g, id, "math_type", op)
+    id
+}
+
+priv fn snow_g_mix(mut g: MaterialGraph, op: str) -> u32 {
+    let id = snow_g_add(mut g, "mix")
+    snow_g_str(mut g, id, "mix_type", op)
+    snow_g_bool(mut g, id, "use_clamp", true)
+    id
+}
+
+priv fn snow_g_vmath(mut g: MaterialGraph, op: str) -> u32 {
+    let id = snow_g_add(mut g, "vector_math")
+    snow_g_str(mut g, id, "math_type", op)
+    id
+}
+
+priv fn snow_g_attr(mut g: MaterialGraph, name: str) -> u32 {
+    let id = snow_g_add(mut g, "attribute")
+    snow_g_str(mut g, id, "attribute", name)
+    snow_g_vec3(mut g, id, "missing", [0.0f32, 0.0f32, 0.0f32])
+    snow_g_f32(mut g, id, "missing_alpha", 0.0f32)
+    id
+}
+
+priv fn snow_g_noise(mut g: MaterialGraph, at: u32, params: [f32; 3]) -> u32 {
+    let id = snow_g_add(mut g, "noise_texture")
+    snow_g_str(mut g, id, "dimensions", "3D")
+    snow_g_f32(mut g, id, "scale", params[0u64])
+    snow_g_f32(mut g, id, "detail", params[1u64])
+    snow_g_f32(mut g, id, "roughness", params[2u64])
+    snow_g_link(mut g, at, "position", id, "vector")
+    id
+}
+
+priv fn snow_g_principled_defaults(mut g: MaterialGraph, id: u32, color: [f32; 3]) {
+    snow_g_vec3(mut g, id, "base_color", color)
+    snow_g_f32(mut g, id, "metallic", 0.0f32)
+    snow_g_f32(mut g, id, "roughness", 0.5f32)
+    snow_g_f32(mut g, id, "ior", SNOW_RECIPE_ICE_IOR)
+    snow_g_f32(mut g, id, "alpha", 1.0f32)
+    snow_g_vec3(mut g, id, "emission_color", [1.0f32, 1.0f32, 1.0f32])
+    snow_g_f32(mut g, id, "emission_strength", 0.0f32)
+    snow_g_f32(mut g, id, "transmission", 0.0f32)
+    snow_g_f32(mut g, id, "coat", 0.0f32)
+    snow_g_f32(mut g, id, "subsurface_weight", 0.0f32)
+}
+
+priv fn snow_build_look_graph() -> MaterialGraph {
+    let g = MaterialGraph.new()
+    let principled = snow_g_add(mut g, "principled_bsdf")
+    snow_g_principled_defaults(mut g, principled, [0.8f32, 0.8f32, 0.8f32])
+
+    let state = snow_g_attr(mut g, ".cycles.attr.snow_state")
+    let rgb = snow_g_add(mut g, "separate_color")
+    snow_g_link(mut g, state, "color", rgb, "color")
+    let pos = snow_g_add(mut g, "geometry")
+
+    let pack_attr = snow_g_attr(mut g, "snow_pack")
+    let pack_extra = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, pack_attr, "fac", pack_extra, "value")
+    let pack_base = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, rgb, "r", pack_base, "value1")
+    snow_g_link(mut g, pack_extra, "result", pack_base, "value2")
+    let packed = snow_g_map_range(mut g, SNOW_RECIPE_PACKED_RANGE)
+    snow_g_link(mut g, pack_base, "value", packed, "value")
+
+    let tint = snow_g_add(mut g, "rgb_ramp")
+    let stops = Vec.with_capacity<(f32, [f32; 4])>(3u64)
+    stops.push((SNOW_RECIPE_TINT_POS[0u64], SNOW_RECIPE_TINT_COLORS[0u64]))
+    stops.push((SNOW_RECIPE_TINT_POS[1u64], SNOW_RECIPE_TINT_COLORS[1u64]))
+    stops.push((SNOW_RECIPE_TINT_POS[2u64], SNOW_RECIPE_TINT_COLORS[2u64]))
+    snow_g_bool(mut g, tint, "interpolate", true)
+    snow_g_set(mut g, tint, "color_ramp", ShaderVal.Ramp { stops: stops })
+    snow_g_link(mut g, packed, "result", tint, "fac")
+
+    let patch = snow_g_noise(mut g, pos, SNOW_RECIPE_PATCH_NOISE)
+    let clod = snow_g_noise(mut g, pos, SNOW_RECIPE_CLOD_NOISE)
+    let mottled = snow_g_map_range(mut g, SNOW_RECIPE_MOTTLE_RANGE)
+    snow_g_link(mut g, patch, "fac", mottled, "value")
+    let color = snow_g_vmath(mut g, "scale")
+    snow_g_link(mut g, tint, "color", color, "vector1")
+    snow_g_link(mut g, mottled, "result", color, "scale")
+
+    let fine = snow_g_noise(mut g, pos, SNOW_RECIPE_FINE_NOISE)
+    let clod_rel = snow_recipe_relief(SNOW_RECIPE_CLOD_BUMP, SNOW_RECIPE_GRAIN)
+    let b1 = snow_g_add(mut g, "bump")
+    let torn = snow_g_map_range(mut g, [SNOW_RECIPE_BROKEN_RANGE[0u64], SNOW_RECIPE_BROKEN_RANGE[1u64], clod_rel[0u64], clod_rel[1u64]])
+    snow_g_link(mut g, rgb, "g", torn, "value")
+    snow_g_link(mut g, torn, "result", b1, "strength")
+    snow_g_f32(mut g, b1, "distance", clod_rel[2u64])
+    snow_g_link(mut g, clod, "fac", b1, "height")
+    let fine_rel = snow_recipe_relief(SNOW_RECIPE_FINE_BUMP, SNOW_RECIPE_GRAIN)
+    let b2 = snow_g_add(mut g, "bump")
+    let rasp = snow_g_map_range(mut g, [SNOW_RECIPE_BROKEN_RANGE[0u64], SNOW_RECIPE_BROKEN_RANGE[1u64], fine_rel[0u64], fine_rel[1u64]])
+    snow_g_link(mut g, rgb, "g", rasp, "value")
+    snow_g_link(mut g, rasp, "result", b2, "strength")
+    snow_g_f32(mut g, b2, "distance", fine_rel[2u64])
+    snow_g_link(mut g, fine, "fac", b2, "height")
+    snow_g_link(mut g, b1, "normal", b2, "normal")
+
+    let rough = snow_g_map_range(mut g, SNOW_RECIPE_ROUGH_RANGE)
+    snow_g_link(mut g, packed, "result", rough, "value")
+    let depth = snow_g_map_range(mut g, SNOW_RECIPE_DEPTH_RANGE)
+    snow_g_link(mut g, packed, "result", depth, "value")
+
+    let stain = snow_g_attr(mut g, ".cycles.attr.snow_stain")
+    let stain_fac_attr = snow_g_attr(mut g, "snow_stain_fac")
+    let stain_fac = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, stain_fac_attr, "fac", stain_fac, "value")
+    let wet_attr = snow_g_attr(mut g, "snow_wet")
+    let wet_extra = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, wet_attr, "fac", wet_extra, "value")
+    let grit_attr = snow_g_attr(mut g, "snow_grit")
+    let grit = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, grit_attr, "fac", grit, "value")
+    let glaze_attr = snow_g_attr(mut g, ".cycles.attr.snow_glaze")
+    let glaze_sep = snow_g_add(mut g, "separate_color")
+    snow_g_link(mut g, glaze_attr, "color", glaze_sep, "color")
+    let glaze_inv = snow_g_map_range(mut g, [0.0f32, 1.0f32, 1.0f32, 0.0f32])
+    snow_g_link(mut g, glaze_sep, "r", glaze_inv, "value")
+
+    let stain_len = snow_g_vmath(mut g, "length")
+    snow_g_link(mut g, stain, "color", stain_len, "vector1")
+    let color_present = snow_g_map_range(mut g, [0.005f32, 0.03f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, stain_len, "value", color_present, "value")
+    let stain_amt = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, stain, "alpha", stain_amt, "value1")
+    snow_g_link(mut g, stain_fac, "result", stain_amt, "value2")
+    let stain_safe = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, stain_amt, "value", stain_safe, "value1")
+    snow_g_link(mut g, color_present, "result", stain_safe, "value2")
+
+    let slush_noise = snow_g_noise(mut g, pos, [145.0f32, 10.0f32, 0.82f32])
+    let grain_vor = snow_g_add(mut g, "voronoi_texture")
+    snow_g_str(mut g, grain_vor, "dimensions", "3D")
+    snow_g_f32(mut g, grain_vor, "scale", 900.0f32)
+    snow_g_str(mut g, grain_vor, "feature", "f1")
+    snow_g_link(mut g, pos, "position", grain_vor, "vector")
+
+    let grain_jitter = snow_g_map_range(mut g, [0.28f32, 0.72f32, -0.10f32, 0.10f32])
+    snow_g_link(mut g, fine, "fac", grain_jitter, "value")
+    let slush_jitter = snow_g_map_range(mut g, [0.28f32, 0.72f32, -0.11f32, 0.11f32])
+    snow_g_link(mut g, slush_noise, "fac", slush_jitter, "value")
+    let total_jitter = snow_g_math(mut g, "add")
+    snow_g_link(mut g, grain_jitter, "result", total_jitter, "value1")
+    snow_g_link(mut g, slush_jitter, "result", total_jitter, "value2")
+
+    let wet_state = snow_g_map_range(mut g, SNOW_RECIPE_WET_STATE_RANGE)
+    snow_g_link(mut g, rgb, "b", wet_state, "value")
+    let wet_base = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, wet_state, "result", wet_base, "value1")
+    snow_g_link(mut g, wet_extra, "result", wet_base, "value2")
+    let wet_raw = snow_g_math(mut g, "add")
+    snow_g_link(mut g, wet_base, "value", wet_raw, "value1")
+    snow_g_link(mut g, total_jitter, "value", wet_raw, "value2")
+    let wet_gate = snow_g_map_range(mut g, [0.02f32, 0.14f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, wet_base, "value", wet_gate, "value")
+    let wet_eff = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, wet_raw, "value", wet_eff, "value1")
+    snow_g_link(mut g, wet_gate, "result", wet_eff, "value2")
+
+    let stain_raw = snow_g_math(mut g, "add")
+    snow_g_link(mut g, stain_safe, "value", stain_raw, "value1")
+    snow_g_link(mut g, total_jitter, "value", stain_raw, "value2")
+    let stain_gate = snow_g_map_range(mut g, [0.002f32, 0.04f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, stain_safe, "value", stain_gate, "value")
+    let stain_eff = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, stain_raw, "value", stain_eff, "value1")
+    snow_g_link(mut g, stain_gate, "result", stain_eff, "value2")
+
+    let wet_or_stain = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, wet_eff, "value", wet_or_stain, "value1")
+    snow_g_link(mut g, stain_eff, "value", wet_or_stain, "value2")
+
+    let wet_grain_str = snow_g_map_range(mut g, [0.04f32, 0.55f32, 0.0f32, 0.85f32])
+    snow_g_link(mut g, wet_or_stain, "value", wet_grain_str, "value")
+    let grain_bump_str = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, wet_grain_str, "result", grain_bump_str, "value1")
+    snow_g_link(mut g, glaze_inv, "result", grain_bump_str, "value2")
+    let b3 = snow_g_add(mut g, "bump")
+    snow_g_link(mut g, grain_bump_str, "value", b3, "strength")
+    snow_g_f32(mut g, b3, "distance", 0.0018f32)
+    snow_g_link(mut g, grain_vor, "distance", b3, "height")
+    snow_g_link(mut g, b2, "normal", b3, "normal")
+
+    let pit_bump_raw = snow_g_map_range(mut g, [0.05f32, 0.60f32, 0.0f32, 0.95f32])
+    snow_g_link(mut g, wet_or_stain, "value", pit_bump_raw, "value")
+    let pit_bump_str = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, pit_bump_raw, "result", pit_bump_str, "value1")
+    snow_g_link(mut g, glaze_inv, "result", pit_bump_str, "value2")
+    let b4 = snow_g_add(mut g, "bump")
+    snow_g_link(mut g, pit_bump_str, "value", b4, "strength")
+    snow_g_f32(mut g, b4, "distance", 0.0060f32)
+    snow_g_link(mut g, slush_noise, "fac", b4, "height")
+    snow_g_link(mut g, b3, "normal", b4, "normal")
+
+    let grit_bump_str = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.0f32, 0.95f32])
+    snow_g_link(mut g, grit, "result", grit_bump_str, "value")
+    let b5 = snow_g_add(mut g, "bump")
+    snow_g_link(mut g, grit_bump_str, "result", b5, "strength")
+    snow_g_f32(mut g, b5, "distance", 0.0045f32)
+    snow_g_link(mut g, grain_vor, "distance", b5, "height")
+    snow_g_link(mut g, b4, "normal", b5, "normal")
+
+    let coat_bump_str = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.90f32, 0.0f32])
+    snow_g_link(mut g, glaze_sep, "r", coat_bump_str, "value")
+    let b_coat = snow_g_add(mut g, "bump")
+    snow_g_link(mut g, coat_bump_str, "result", b_coat, "strength")
+    snow_g_f32(mut g, b_coat, "distance", 0.0024f32)
+    snow_g_link(mut g, grain_vor, "distance", b_coat, "height")
+
+    let wet_dark_raw = snow_g_map_range(mut g, [0.0f32, 0.62f32, 0.0f32, 0.88f32])
+    snow_g_link(mut g, wet_eff, "value", wet_dark_raw, "value")
+    let clear_wet_mask = snow_g_map_range(mut g, [0.002f32, 0.06f32, 1.0f32, 0.0f32])
+    snow_g_link(mut g, stain_safe, "value", clear_wet_mask, "value")
+    let wet_dark_fac = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, wet_dark_raw, "result", wet_dark_fac, "value1")
+    snow_g_link(mut g, clear_wet_mask, "result", wet_dark_fac, "value2")
+    let wet_color = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, wet_dark_fac, "value", wet_color, "fac")
+    snow_g_link(mut g, color, "vector", wet_color, "color1")
+    snow_g_vec3(mut g, wet_color, "color2", [0.16f32, 0.21f32, 0.29f32])
+
+    let rim_stain = snow_g_vmath(mut g, "scale")
+    snow_g_link(mut g, stain, "color", rim_stain, "vector1")
+    snow_g_f32(mut g, rim_stain, "scale", 2.0f32)
+    let rim_fac = snow_g_map_range(mut g, [0.04f32, 0.32f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, stain_eff, "value", rim_fac, "value")
+    let mid_stain = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, rim_fac, "result", mid_stain, "fac")
+    snow_g_link(mut g, rim_stain, "vector", mid_stain, "color1")
+    snow_g_link(mut g, stain, "color", mid_stain, "color2")
+
+    let deep_stain = snow_g_vmath(mut g, "scale")
+    snow_g_link(mut g, stain, "color", deep_stain, "vector1")
+    snow_g_f32(mut g, deep_stain, "scale", 0.24f32)
+    let sat_fac = snow_g_map_range(mut g, [0.32f32, 0.90f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, stain_eff, "value", sat_fac, "value")
+    let stain_albedo = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, sat_fac, "result", stain_albedo, "fac")
+    snow_g_link(mut g, mid_stain, "color", stain_albedo, "color1")
+    snow_g_link(mut g, deep_stain, "vector", stain_albedo, "color2")
+
+    let grain_shade = snow_g_map_range(mut g, [0.28f32, 0.72f32, 0.58f32, 1.38f32])
+    snow_g_link(mut g, slush_noise, "fac", grain_shade, "value")
+    let stain_grained = snow_g_vmath(mut g, "scale")
+    snow_g_link(mut g, stain_albedo, "color", stain_grained, "vector1")
+    snow_g_link(mut g, grain_shade, "result", stain_grained, "scale")
+
+    let albedo_fac = snow_g_map_range(mut g, [0.004f32, 0.30f32, 0.0f32, 0.98f32])
+    snow_g_link(mut g, stain_eff, "value", albedo_fac, "value")
+    let stained_color = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, albedo_fac, "result", stained_color, "fac")
+    snow_g_link(mut g, wet_color, "color", stained_color, "color1")
+    snow_g_link(mut g, stain_grained, "vector", stained_color, "color2")
+
+    let grit_speck = snow_g_map_range(mut g, [0.25f32, 0.72f32, 0.45f32, 1.15f32])
+    snow_g_link(mut g, fine, "fac", grit_speck, "value")
+    let grit_raw = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, grit, "result", grit_raw, "value1")
+    snow_g_link(mut g, grit_speck, "result", grit_raw, "value2")
+    let grit_dark_fac = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.0f32, 0.92f32])
+    snow_g_link(mut g, grit_raw, "value", grit_dark_fac, "value")
+    let final_color = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, grit_dark_fac, "result", final_color, "fac")
+    snow_g_link(mut g, stained_color, "color", final_color, "color1")
+    snow_g_vec3(mut g, final_color, "color2", SNOW_RECIPE_GRIT_COLOR)
+
+    let damp_rough = snow_g_map_range(mut g, [0.0f32, 0.68f32, 1.0f32, 0.86f32])
+    snow_g_link(mut g, wet_eff, "value", damp_rough, "value")
+    let slush_rough = snow_g_map_range(mut g, [0.68f32, 0.96f32, 1.0f32, 0.52f32])
+    snow_g_link(mut g, wet_eff, "value", slush_rough, "value")
+    let rough_mul = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, damp_rough, "result", rough_mul, "value1")
+    snow_g_link(mut g, slush_rough, "result", rough_mul, "value2")
+    let rough_wet = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, rough, "result", rough_wet, "value1")
+    snow_g_link(mut g, rough_mul, "value", rough_wet, "value2")
+    let grain_r_var = snow_g_map_range(mut g, [0.05f32, 0.65f32, -0.10f32, 0.14f32])
+    snow_g_link(mut g, grain_vor, "distance", grain_r_var, "value")
+    let grain_r_gated = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, grain_r_var, "result", grain_r_gated, "value1")
+    snow_g_link(mut g, wet_or_stain, "value", grain_r_gated, "value2")
+    let rough_grained = snow_g_math(mut g, "add")
+    snow_g_link(mut g, rough_wet, "value", rough_grained, "value1")
+    snow_g_link(mut g, grain_r_gated, "value", rough_grained, "value2")
+    let grit_rough_add = snow_g_map_range(mut g, [0.0f32, 1.0f32, 0.0f32, 0.18f32])
+    snow_g_link(mut g, grit, "result", grit_rough_add, "value")
+    let rough_with_grit = snow_g_math(mut g, "add")
+    snow_g_link(mut g, rough_grained, "value", rough_with_grit, "value1")
+    snow_g_link(mut g, grit_rough_add, "result", rough_with_grit, "value2")
+    let final_rough = snow_g_map_range(mut g, [0.18f32, 0.94f32, 0.18f32, 0.94f32])
+    snow_g_link(mut g, rough_with_grit, "value", final_rough, "value")
+
+    let slush_coat_base = snow_g_map_range(mut g, [0.68f32, 0.95f32, 0.0f32, 0.28f32])
+    snow_g_link(mut g, wet_base, "value", slush_coat_base, "value")
+    let grain_crest = snow_g_map_range(mut g, [0.05f32, 0.48f32, 1.0f32, 0.15f32])
+    snow_g_link(mut g, grain_vor, "distance", grain_crest, "value")
+    let slush_coat = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, slush_coat_base, "result", slush_coat, "value1")
+    snow_g_link(mut g, grain_crest, "result", slush_coat, "value2")
+    let glaze_coat = snow_g_map_range(mut g, [0.02f32, 0.70f32, 0.0f32, 0.92f32])
+    snow_g_link(mut g, glaze_sep, "r", glaze_coat, "value")
+    let final_coat = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, slush_coat, "value", final_coat, "value1")
+    snow_g_link(mut g, glaze_coat, "result", final_coat, "value2")
+    let coat_rough = snow_g_map_range(mut g, [0.0f32, 0.70f32, 0.20f32, 0.035f32])
+    snow_g_link(mut g, glaze_sep, "r", coat_rough, "value")
+
+    let stain_sss_scaled = snow_g_vmath(mut g, "scale")
+    snow_g_link(mut g, stain, "color", stain_sss_scaled, "vector1")
+    snow_g_f32(mut g, stain_sss_scaled, "scale", 2.2f32)
+    let stain_sss = snow_g_vmath(mut g, "add")
+    snow_g_link(mut g, stain_sss_scaled, "vector", stain_sss, "vector1")
+    snow_g_vec3(mut g, stain_sss, "vector2", [0.02f32, 0.02f32, 0.02f32])
+    let sss_fac = snow_g_map_range(mut g, [0.01f32, 0.25f32, 0.0f32, 1.0f32])
+    snow_g_link(mut g, stain_safe, "value", sss_fac, "value")
+    let final_sss = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, sss_fac, "result", final_sss, "fac")
+    snow_g_vec3(mut g, final_sss, "color1", SNOW_RECIPE_SUBSURFACE_RADIUS)
+    snow_g_link(mut g, stain_sss, "vector", final_sss, "color2")
+
+    let surface_mask = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, wet_or_stain, "value", surface_mask, "value1")
+    snow_g_link(mut g, grit, "result", surface_mask, "value2")
+
+    let sss_weight = snow_g_map_range(mut g, [0.0f32, 0.85f32, SNOW_RECIPE_SUBSURFACE_WEIGHT, 0.22f32])
+    snow_g_link(mut g, surface_mask, "value", sss_weight, "value")
+    let depth_scale = snow_g_map_range(mut g, [0.05f32, 0.65f32, 1.0f32, 0.14f32])
+    snow_g_link(mut g, surface_mask, "value", depth_scale, "value")
+    let final_depth = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, depth, "result", final_depth, "value1")
+    snow_g_link(mut g, depth_scale, "result", final_depth, "value2")
+
+    let spec_level = snow_g_map_range(mut g, [0.0f32, 1.0f32, SNOW_RECIPE_SPECULAR_RANGE[0u64], SNOW_RECIPE_SPECULAR_RANGE[1u64]])
+    snow_g_link(mut g, wet_eff, "value", spec_level, "value")
+
+    snow_g_f32(mut g, principled, "coat_ior", 1.333f32)
+    snow_g_str(mut g, principled, "subsurface_method", "random_walk")
+    snow_g_link(mut g, spec_level, "result", principled, "specular_ior_level")
+    snow_g_link(mut g, sss_weight, "result", principled, "subsurface_weight")
+    snow_g_link(mut g, final_color, "color", principled, "base_color")
+    snow_g_link(mut g, final_rough, "result", principled, "roughness")
+    snow_g_link(mut g, final_coat, "value", principled, "coat")
+    snow_g_link(mut g, coat_rough, "result", principled, "coat_roughness")
+    snow_g_link(mut g, b_coat, "normal", principled, "coat_normal")
+    snow_g_link(mut g, final_sss, "color", principled, "subsurface_radius")
+    snow_g_link(mut g, final_depth, "value", principled, "subsurface_scale")
+    snow_g_link(mut g, b5, "normal", principled, "normal")
+
+    let cam = snow_g_add(mut g, "camera_info")
+    let lit_bounds = [
+        1.0f32 - SNOW_RECIPE_SPARKLE,
+        1.0f32 - SNOW_RECIPE_SPARKLE + SNOW_RECIPE_SPARKLE_WIDTH,
+        SNOW_RECIPE_SPARKLE_TO[0u64],
+        SNOW_RECIPE_SPARKLE_TO[1u64],
+    ]
+    let cells_near = snow_g_add(mut g, "voronoi_texture")
+    snow_g_str(mut g, cells_near, "dimensions", "3D")
+    snow_g_f32(mut g, cells_near, "scale", SNOW_RECIPE_VORONOI_SCALE)
+    snow_g_str(mut g, cells_near, "feature", "f1")
+    snow_g_link(mut g, pos, "position", cells_near, "vector")
+    let chance_near = snow_g_add(mut g, "separate_color")
+    snow_g_link(mut g, cells_near, "color", chance_near, "color")
+    let lit_near = snow_g_map_range(mut g, lit_bounds)
+    snow_g_link(mut g, chance_near, "b", lit_near, "value")
+
+    let cells_mid = snow_g_add(mut g, "voronoi_texture")
+    snow_g_str(mut g, cells_mid, "dimensions", "3D")
+    snow_g_f32(mut g, cells_mid, "scale", SNOW_RECIPE_VORONOI_SCALE_MID)
+    snow_g_str(mut g, cells_mid, "feature", "f1")
+    snow_g_link(mut g, pos, "position", cells_mid, "vector")
+    let chance_mid = snow_g_add(mut g, "separate_color")
+    snow_g_link(mut g, cells_mid, "color", chance_mid, "color")
+    let lit_mid = snow_g_map_range(mut g, lit_bounds)
+    snow_g_link(mut g, chance_mid, "b", lit_mid, "value")
+
+    let cells_far = snow_g_add(mut g, "voronoi_texture")
+    snow_g_str(mut g, cells_far, "dimensions", "3D")
+    snow_g_f32(mut g, cells_far, "scale", SNOW_RECIPE_VORONOI_SCALE_FAR)
+    snow_g_str(mut g, cells_far, "feature", "f1")
+    snow_g_link(mut g, pos, "position", cells_far, "vector")
+    let chance_far = snow_g_add(mut g, "separate_color")
+    snow_g_link(mut g, cells_far, "color", chance_far, "color")
+    let lit_far = snow_g_map_range(mut g, lit_bounds)
+    snow_g_link(mut g, chance_far, "b", lit_far, "value")
+
+    let near_w = snow_g_map_range(mut g, [SNOW_RECIPE_SPARKLE_MID_DIST[0u64], SNOW_RECIPE_SPARKLE_MID_DIST[1u64], 1.0f32, 0.0f32])
+    snow_g_link(mut g, cam, "view_distance", near_w, "value")
+    let mid_in = snow_g_map_range(mut g, [SNOW_RECIPE_SPARKLE_MID_DIST[0u64], SNOW_RECIPE_SPARKLE_MID_DIST[1u64], 0.0f32, 1.0f32])
+    snow_g_link(mut g, cam, "view_distance", mid_in, "value")
+    let mid_out = snow_g_map_range(mut g, [SNOW_RECIPE_SPARKLE_FAR_DIST[0u64], SNOW_RECIPE_SPARKLE_FAR_DIST[1u64], 1.0f32, 0.0f32])
+    snow_g_link(mut g, cam, "view_distance", mid_out, "value")
+    let far_w = snow_g_map_range(mut g, [SNOW_RECIPE_SPARKLE_FAR_DIST[0u64], SNOW_RECIPE_SPARKLE_FAR_DIST[1u64], 0.0f32, 1.0f32])
+    snow_g_link(mut g, cam, "view_distance", far_w, "value")
+    let mid_w = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, mid_in, "result", mid_w, "value1")
+    snow_g_link(mut g, mid_out, "result", mid_w, "value2")
+
+    let lit_n = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, lit_near, "result", lit_n, "value1")
+    snow_g_link(mut g, near_w, "result", lit_n, "value2")
+    let lit_m = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, lit_mid, "result", lit_m, "value1")
+    snow_g_link(mut g, mid_w, "value", lit_m, "value2")
+    let lit_f = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, lit_far, "result", lit_f, "value1")
+    snow_g_link(mut g, far_w, "result", lit_f, "value2")
+    let lit_nm = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, lit_n, "value", lit_nm, "value1")
+    snow_g_link(mut g, lit_m, "value", lit_nm, "value2")
+    let lit_all = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, lit_nm, "value", lit_all, "value1")
+    snow_g_link(mut g, lit_f, "value", lit_all, "value2")
+
+    let cell_nm = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, mid_in, "result", cell_nm, "fac")
+    snow_g_link(mut g, cells_near, "color", cell_nm, "color1")
+    snow_g_link(mut g, cells_mid, "color", cell_nm, "color2")
+    let cell_color = snow_g_mix(mut g, "mix")
+    snow_g_link(mut g, far_w, "result", cell_color, "fac")
+    snow_g_link(mut g, cell_nm, "color", cell_color, "color1")
+    snow_g_link(mut g, cells_far, "color", cell_color, "color2")
+
+    let tilt = snow_g_vmath(mut g, "subtract")
+    snow_g_link(mut g, cell_color, "color", tilt, "vector1")
+    snow_g_vec3(mut g, tilt, "vector2", SNOW_RECIPE_TILT_CENTER)
+    let wide = snow_g_vmath(mut g, "scale")
+    snow_g_link(mut g, tilt, "vector", wide, "vector1")
+    snow_g_f32(mut g, wide, "scale", SNOW_RECIPE_FACET_SCALE)
+    let facing = snow_g_vmath(mut g, "add")
+    snow_g_link(mut g, wide, "vector", facing, "vector1")
+    snow_g_link(mut g, pos, "normal", facing, "vector2")
+    let facet = snow_g_vmath(mut g, "normalize")
+    snow_g_link(mut g, facing, "vector", facet, "vector1")
+
+    let dry_sparkle = snow_g_map_range(mut g, [0.0f32, 0.35f32, 1.0f32, 0.0f32])
+    snow_g_link(mut g, surface_mask, "value", dry_sparkle, "value")
+    let slush_glint = snow_g_map_range(mut g, [0.68f32, 0.95f32, 0.0f32, 0.65f32])
+    snow_g_link(mut g, wet_base, "value", slush_glint, "value")
+    let sparkle_mask = snow_g_math(mut g, "maximum")
+    snow_g_link(mut g, dry_sparkle, "result", sparkle_mask, "value1")
+    snow_g_link(mut g, slush_glint, "result", sparkle_mask, "value2")
+    let final_lit = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, lit_all, "value", final_lit, "value1")
+    snow_g_link(mut g, sparkle_mask, "value", final_lit, "value2")
+    let mirror_col = snow_g_vmath(mut g, "scale")
+    snow_g_vec3(mut g, mirror_col, "vector1", SNOW_RECIPE_MIRROR_COLOR)
+    snow_g_link(mut g, final_lit, "value", mirror_col, "scale")
+    let mirror = snow_g_add(mut g, "glossy_bsdf")
+    snow_g_link(mut g, mirror_col, "vector", mirror, "color")
+    snow_g_f32(mut g, mirror, "roughness", SNOW_RECIPE_MIRROR_ROUGHNESS)
+    snow_g_link(mut g, facet, "vector", mirror, "normal")
+
+    let light_path = snow_g_add(mut g, "light_path")
+    let veil = snow_g_map_range(mut g, [0.0f32, SNOW_RECIPE_VEIL_REACH, SNOW_RECIPE_VEIL[0u64], SNOW_RECIPE_VEIL[1u64]])
+    snow_g_link(mut g, light_path, "ray_length", veil, "value")
+    let clear_share = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, veil, "result", clear_share, "value1")
+    snow_g_link(mut g, sss_weight, "result", clear_share, "value2")
+    let filtered = snow_g_math(mut g, "multiply")
+    snow_g_link(mut g, light_path, "is_shadow_ray", filtered, "value1")
+    snow_g_link(mut g, clear_share, "value", filtered, "value2")
+    let alpha = snow_g_math(mut g, "subtract")
+    snow_g_f32(mut g, alpha, "value1", 1.0f32)
+    snow_g_link(mut g, filtered, "value", alpha, "value2")
+    snow_g_link(mut g, alpha, "value", principled, "alpha")
+
+    let root = snow_g_add(mut g, "add_closure")
+    snow_g_link(mut g, principled, "BSDF", root, "closure1")
+    snow_g_link(mut g, mirror, "BSDF", root, "closure2")
+    g.surface_out = .Some((root, "closure"))
+    g.volume_out = .None
+    g.displacement_out = .None
+    g
+}
+
+priv fn snow_build_flake_graph() -> MaterialGraph {
+    let g = MaterialGraph.new()
+    let principled = snow_g_add(mut g, "principled_bsdf")
+    snow_g_principled_defaults(mut g, principled, SNOW_RECIPE_FLAKE_COLOR)
+    snow_g_f32(mut g, principled, "roughness", SNOW_RECIPE_FLAKE_ROUGHNESS)
+    snow_g_f32(mut g, principled, "transmission", SNOW_RECIPE_FLAKE_TRANSMISSION)
+    snow_g_f32(mut g, principled, "ior", SNOW_RECIPE_FLAKE_IOR)
+    snow_g_f32(mut g, principled, "specular_ior_level", SNOW_RECIPE_FLAKE_SPECULAR)
+    g.surface_out = .Some((principled, "BSDF"))
+    g.volume_out = .None
+    g.displacement_out = .None
+    g
+}
+
+priv fn snow_build_cling_graph() -> MaterialGraph {
+    let g = MaterialGraph.new()
+    let principled = snow_g_add(mut g, "principled_bsdf")
+    snow_g_principled_defaults(mut g, principled, SNOW_RECIPE_CLING_COLOR)
+    snow_g_f32(mut g, principled, "roughness", SNOW_RECIPE_CLING_ROUGHNESS)
+    snow_g_f32(mut g, principled, "specular_ior_level", SNOW_RECIPE_SPECULAR_RANGE[0u64])
+    snow_g_f32(mut g, principled, "ior", SNOW_RECIPE_ICE_IOR)
+    snow_g_f32(mut g, principled, "subsurface_weight", 0.0f32)
+    let geom = snow_g_add(mut g, "geometry")
+    let lumps = snow_g_add(mut g, "noise_texture")
+    snow_g_str(mut g, lumps, "dimensions", "3D")
+    snow_g_f32(mut g, lumps, "scale", SNOW_RECIPE_CLING_LUMPS)
+    snow_g_f32(mut g, lumps, "detail", 3.0f32)
+    snow_g_f32(mut g, lumps, "roughness", 0.5f32)
+    snow_g_link(mut g, geom, "normal", lumps, "vector")
+    let bump = snow_g_add(mut g, "bump")
+    snow_g_f32(mut g, bump, "strength", SNOW_RECIPE_CLING_BUMP[0u64])
+    snow_g_f32(mut g, bump, "distance", SNOW_RECIPE_CLING_BUMP[1u64])
+    snow_g_link(mut g, lumps, "fac", bump, "height")
+    snow_g_link(mut g, bump, "normal", principled, "normal")
+    g.surface_out = .Some((principled, "BSDF"))
+    g.volume_out = .None
+    g.displacement_out = .None
+    g
+}
 
 pub fn snow_recipe_graph(kind: u32) -> MaterialGraph {
-    let color: [f32; 3] = if kind == 1u32 {
-        SNOW_RECIPE_FLAKE_COLOR
-    } else if kind == 2u32 {
-        SNOW_RECIPE_CLING_COLOR
-    } else {
-        [SNOW_RECIPE_TINT_COLORS[0u64][0u64], SNOW_RECIPE_TINT_COLORS[0u64][1u64], SNOW_RECIPE_TINT_COLORS[0u64][2u64]]
-    }
-    let rough: f32 = if kind == 1u32 {
-        SNOW_RECIPE_FLAKE_ROUGHNESS
-    } else if kind == 2u32 {
-        SNOW_RECIPE_CLING_ROUGHNESS
-    } else {
-        0.30f32
-    }
-    let params = Map.new<str, ShaderVal>()
-    params.insert("base_color", snow_graph_vec3(color))
-    params.insert("metallic", snow_graph_f32(0.0f32))
-    params.insert("roughness", snow_graph_f32(rough))
-    params.insert("ior", snow_graph_f32(SNOW_RECIPE_ICE_IOR))
-    params.insert("alpha", snow_graph_f32(1.0f32))
-    params.insert("emission_color", snow_graph_vec3([1.0f32, 1.0f32, 1.0f32]))
-    params.insert("emission_strength", snow_graph_f32(0.0f32))
-    params.insert("transmission", snow_graph_f32(if kind == 1u32 { SNOW_RECIPE_FLAKE_TRANSMISSION } else { 0.0f32 }))
-    params.insert("coat", snow_graph_f32(if kind == 1u32 { 0.0f32 } else { 0.15f32 }))
-    params.insert("subsurface_weight", snow_graph_f32(if kind == 0u32 { SNOW_RECIPE_SUBSURFACE_WEIGHT } else { 0.0f32 }))
-    params.insert("subsurface_radius", snow_graph_vec3(SNOW_RECIPE_SUBSURFACE_RADIUS))
-    params.insert("subsurface_scale", snow_graph_f32(0.01f32))
-    params.insert("specular_ior_level", snow_graph_f32(0.5f32))
-    let nodes = Vec.with_capacity<ShaderNode>(1u64)
-    nodes.push(ShaderNode {
-        id: 1u32,
-        node_type: "principled_bsdf",
-        label: "",
-        params: params,
-    })
-    MaterialGraph {
-        next_node_id: 2u32,
-        nodes: nodes,
-        links: Vec.new<ShaderLink>(),
-        surface_out: .Some((1u32, "BSDF")),
-        volume_out: .None,
-        displacement_out: .None,
-    }
+    if kind == 1u32 { return snow_build_flake_graph() }
+    if kind == 2u32 { return snow_build_cling_graph() }
+    snow_build_look_graph()
 }
 
 pub fn snow_recipe() -> MaterialGraph {
@@ -2507,7 +3057,7 @@ priv fn snow_empty_mesh(id: u32) -> SimMeshInstance {
     }
 }
 
-priv fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequest fails { FfiError } {
+pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequest fails { FfiError } {
     let solids = Vec.new<SimMeshInstance>()
     let cover_surfaces = Vec.new<Vec<SimMeshInstance>>()
     let cover_holds = Vec.new<Vec<u32>>()
@@ -2607,7 +3157,7 @@ priv fn snow_ensure_frame(mut st: SceneState, index: u32, frame: u32) -> SnowCac
     if frame > src.config.last_frame {
         fail err_engine("snow frame $frame exceeds last_frame ${src.config.last_frame}")
     }
-    let keyed_dir_opt = snow_source_keyed_dir(src.clone())
+    let keyed_dir_opt = sim_persist_snow_keyed_dir(src.clone())
     match src.frame_bytes.lookup(frame) {
         .Some(bytes) => {
             let decoded = snow_decode_frame_bytes(bytes.view_of(), keyed_dir_opt)?

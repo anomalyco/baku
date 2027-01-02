@@ -2348,193 +2348,7 @@ priv fn ls_propagate_pinned_slivers(
     out
 }
 
-pub layer SimBackendLive: SimBackend needs {
-    FfiOs,
-    std.Unsafe,
-    std.sys.Fs,
-    std.sys.Env,
-    graphics.gpu.Gpu,
-    ExtBackend,
-} {
-    fn gpu_available() -> bool {
-        ba_host.gpu_available()
-    }
-
-    fn wake_step(config: BaWakeConfig, props: [BaProp], t_ns: u64) -> WakeFrame fails { FfiError } {
-        eval_wake_cpu(config, props, t_ns)?
-    }
-
-    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
-        ls_solve_liquid_frame_core(source, frame)?
-    }
-
-    fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError } {
-        if !ba_host.gpu_available() {
-            fail err_engine("smoke VDB export requires a hardware GPU")
-        }
-        let cfg = source.config
-        let d = ba_fluid_gpu.config.DomainConfig.default()
-        d.mode = ba_fluid_gpu.config.SolverMode.Gas
-        d.resolution = [cfg.grid[0u64], cfg.grid[1u64], cfg.grid[2u64]]
-        d.domain_min = [cfg.min[0u64], cfg.min[1u64], cfg.min[2u64]]
-        d.domain_max = [cfg.max[0u64], cfg.max[1u64], cfg.max[2u64]]
-        d.fps = cfg.fps
-        let ctx = ba_fluid_gpu.GpuContext.new() catch {
-            e => fail ls_fluid_err(e)
-        }
-        defer ctx.destroy()
-        let session = ba_fluid_gpu.session.FluidSession.new()
-        session.init_domain(d.clone()) catch {
-            e => fail ls_fluid_err(e)
-        }
-        let emitters = source.emitters.clone()
-        if emitters.len() == 0u64 {
-            let ge = ba_fluid_gpu.emitter.GasEmitter {
-                id: "Smoke.0",
-                shape: .Sphere { center: cfg.center, radius: cfg.radius },
-                density: cfg.density,
-                temperature_k: cfg.temperature_k,
-                fuel: 0.0f32,
-                speed: cfg.speed,
-                emission_rate: cfg.emission_rate,
-                start_frame: cfg.first,
-                end_frame: if cfg.last == std.u32.MAX { .None } else { .Some(cfg.last) },
-                enabled: true,
-            }
-            session.add_gas_emitter(ge) catch {
-                e => fail ls_fluid_err(e)
-            }
-        } else {
-            for i in 0u64..emitters.len() {
-                let e0 = emitters[i]
-                let shape: ba_fluid_gpu.emitter.GasEmitterShape = if e0.shape == 0u32 {
-                    .Sphere { center: e0.center, radius: e0.size[0u64] }
-                } else if e0.shape == 1u32 {
-                    .Box { center: e0.center, half_extents: e0.size }
-                } else if e0.shape == 2u32 {
-                    .Cylinder { center: e0.center, radius: e0.size[0u64], half_height: e0.size[1u64] }
-                } else {
-                    fail err_invalid("gas emitter shape must be 0=Sphere, 1=Box, 2=Cylinder")
-                }
-                let ge = ba_fluid_gpu.emitter.GasEmitter {
-                    id: "SmokeEmitter.${i}",
-                    shape: shape,
-                    density: e0.density,
-                    temperature_k: e0.temperature_k,
-                    fuel: e0.fuel,
-                    speed: e0.speed,
-                    emission_rate: e0.emission_rate,
-                    start_frame: e0.start_frame,
-                    end_frame: if e0.end_frame == std.u32.MAX { .None } else { .Some(e0.end_frame) },
-                    enabled: true,
-                }
-                session.add_gas_emitter(ge) catch {
-                    e => fail ls_fluid_err(e)
-                }
-            }
-        }
-        while session.current_frame() < frame {
-            let _tel = session.step_frame(mut ctx) catch {
-                e => fail ls_fluid_err(e)
-            }
-        }
-        let vol = session.extract_gas_frame(mut ctx, cfg.threshold) catch {
-            e => fail ls_fluid_err(e)
-        }
-        let bytes = ba_fluid_gpu.vdb_writer.write_vdb_bytes(vol, false) catch {
-            e => fail ls_fluid_err(e)
-        }
-        bytes
-    }
-
-    fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError } {
-        let _ = cache_dir
-        let sc = ba_snow_gpu.SnowSceneConfig.default()
-        let solver = ba_snow_gpu.SnowConfig.default()
-        solver.cell = config.cell
-        solver.fps = config.fps
-        solver.min = config.min
-        solver.max = config.max
-        solver.gravity = config.gravity
-        solver.substeps = config.substeps
-        solver.courant = config.courant
-        solver.rest_speed = config.rest_speed
-        solver.rest_frames = config.rest_frames
-        solver.measure_contact = config.measure_contact != 0u32
-        let sm = ba_snow_gpu.SnowMaterial.default()
-        sm.density = mat.density
-        sm.youngs = mat.youngs
-        sm.poisson = mat.poisson
-        sm.stiffening = mat.stiffening
-        sm.crush = mat.crush
-        sm.crush_hardening = mat.crush_hardening
-        sm.tensile = mat.tensile
-        sm.cohesion = mat.cohesion
-        sm.strength_hardening = mat.strength_hardening
-        sm.friction_deg = mat.friction_deg
-        sm.crack_opening = mat.crack_opening
-        sm.crack_slip = mat.crack_slip
-        sm.healing = mat.healing
-        sm.sinter_time = mat.sinter_time
-        sm.residual = mat.residual
-        sm.displacement = mat.displacement
-        sm.damping = mat.damping
-        sm.variation = mat.variation
-        sm.wetness = mat.wetness
-        let mats = Vec.new<ba_snow_gpu.SnowMaterial>()
-        mats.push(sm)
-        solver.materials = mats
-        sc.solver = solver
-        if ba_host.gpu_available() {
-            let verts = Vec.new<[f32; 3]>()
-            verts.push([config.min[0u64], config.min[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
-            verts.push([config.max[0u64], config.min[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
-            verts.push([config.max[0u64], config.max[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
-            verts.push([config.min[0u64], config.max[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
-            let tris = Vec.new<[u32; 3]>()
-            tris.push([0u32, 1u32, 2u32])
-            tris.push([0u32, 2u32, 3u32])
-            let surf = ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: true }
-            let surfaces = Vec.new<ba_snow_gpu.Surface>()
-            surfaces.push(surf)
-            let ccfg = ba_snow_gpu.CoverConfig.default()
-            let cover = ba_snow_gpu.Cover { surfaces: surfaces, config: ccfg }
-            let covers = Vec.new<ba_snow_gpu.Cover>()
-            covers.push(cover)
-            sc.covers = covers
-            let session = ba_snow_gpu.SnowSession.new(move sc) catch {
-                e => fail ls_snow_err(e)
-            }
-            defer session.destroy()
-            let st = session.step() catch {
-                e => fail ls_snow_err(e)
-            }
-            let fr = session.frame() catch {
-                e => fail ls_snow_err(e)
-            }
-            fr.frame = 0u32
-            let bytes = ba_snow_gpu.cache_encode_v2(fr) catch {
-                e => fail ls_snow_err(e)
-            }
-            let out_stats = BaSnowStats {
-                frame: st.frame,
-                substeps: st.substeps,
-                sorts: st.sorts,
-                particles: st.particles,
-                active: st.active,
-                blocks: st.blocks,
-                active_blocks: st.active_blocks,
-                grid_blocks: st.grid_blocks,
-                escaped: st.escaped,
-                limited: st.limited,
-                max_speed: st.max_speed,
-            }
-            return (out_stats, bytes)
-        }
-        fail err_engine("snow simulation requires a hardware GPU")
-    }
-
-    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+pub fn ls_solve_snow_frame_scene_core(req: SnowSceneSolveRequest) -> SnowSolveResult needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env } fails { FfiError } {
         if !ba_host.gpu_available() {
             fail err_engine("snow simulation requires a hardware GPU")
         }
@@ -2986,6 +2800,196 @@ pub layer SimBackendLive: SimBackend needs {
             contacts: contacts,
             vertex_contacts: vertex_contacts,
         }
+}
+
+pub layer SimBackendLive: SimBackend needs {
+    FfiOs,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Env,
+    graphics.gpu.Gpu,
+    ExtBackend,
+} {
+    fn gpu_available() -> bool {
+        ba_host.gpu_available()
+    }
+
+    fn wake_step(config: BaWakeConfig, props: [BaProp], t_ns: u64) -> WakeFrame fails { FfiError } {
+        eval_wake_cpu(config, props, t_ns)?
+    }
+
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        ls_solve_liquid_frame_core(source, frame)?
+    }
+
+    fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError } {
+        if !ba_host.gpu_available() {
+            fail err_engine("smoke VDB export requires a hardware GPU")
+        }
+        let cfg = source.config
+        let d = ba_fluid_gpu.config.DomainConfig.default()
+        d.mode = ba_fluid_gpu.config.SolverMode.Gas
+        d.resolution = [cfg.grid[0u64], cfg.grid[1u64], cfg.grid[2u64]]
+        d.domain_min = [cfg.min[0u64], cfg.min[1u64], cfg.min[2u64]]
+        d.domain_max = [cfg.max[0u64], cfg.max[1u64], cfg.max[2u64]]
+        d.fps = cfg.fps
+        let ctx = ba_fluid_gpu.GpuContext.new() catch {
+            e => fail ls_fluid_err(e)
+        }
+        defer ctx.destroy()
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(d.clone()) catch {
+            e => fail ls_fluid_err(e)
+        }
+        let emitters = source.emitters.clone()
+        if emitters.len() == 0u64 {
+            let ge = ba_fluid_gpu.emitter.GasEmitter {
+                id: "Smoke.0",
+                shape: .Sphere { center: cfg.center, radius: cfg.radius },
+                density: cfg.density,
+                temperature_k: cfg.temperature_k,
+                fuel: 0.0f32,
+                speed: cfg.speed,
+                emission_rate: cfg.emission_rate,
+                start_frame: cfg.first,
+                end_frame: if cfg.last == std.u32.MAX { .None } else { .Some(cfg.last) },
+                enabled: true,
+            }
+            session.add_gas_emitter(ge) catch {
+                e => fail ls_fluid_err(e)
+            }
+        } else {
+            for i in 0u64..emitters.len() {
+                let e0 = emitters[i]
+                let shape: ba_fluid_gpu.emitter.GasEmitterShape = if e0.shape == 0u32 {
+                    .Sphere { center: e0.center, radius: e0.size[0u64] }
+                } else if e0.shape == 1u32 {
+                    .Box { center: e0.center, half_extents: e0.size }
+                } else if e0.shape == 2u32 {
+                    .Cylinder { center: e0.center, radius: e0.size[0u64], half_height: e0.size[1u64] }
+                } else {
+                    fail err_invalid("gas emitter shape must be 0=Sphere, 1=Box, 2=Cylinder")
+                }
+                let ge = ba_fluid_gpu.emitter.GasEmitter {
+                    id: "SmokeEmitter.${i}",
+                    shape: shape,
+                    density: e0.density,
+                    temperature_k: e0.temperature_k,
+                    fuel: e0.fuel,
+                    speed: e0.speed,
+                    emission_rate: e0.emission_rate,
+                    start_frame: e0.start_frame,
+                    end_frame: if e0.end_frame == std.u32.MAX { .None } else { .Some(e0.end_frame) },
+                    enabled: true,
+                }
+                session.add_gas_emitter(ge) catch {
+                    e => fail ls_fluid_err(e)
+                }
+            }
+        }
+        while session.current_frame() < frame {
+            let _tel = session.step_frame(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        let vol = session.extract_gas_frame(mut ctx, cfg.threshold) catch {
+            e => fail ls_fluid_err(e)
+        }
+        let bytes = ba_fluid_gpu.vdb_writer.write_vdb_bytes(vol, false) catch {
+            e => fail ls_fluid_err(e)
+        }
+        bytes
+    }
+
+    fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError } {
+        let _ = cache_dir
+        let sc = ba_snow_gpu.SnowSceneConfig.default()
+        let solver = ba_snow_gpu.SnowConfig.default()
+        solver.cell = config.cell
+        solver.fps = config.fps
+        solver.min = config.min
+        solver.max = config.max
+        solver.gravity = config.gravity
+        solver.substeps = config.substeps
+        solver.courant = config.courant
+        solver.rest_speed = config.rest_speed
+        solver.rest_frames = config.rest_frames
+        solver.measure_contact = config.measure_contact != 0u32
+        let sm = ba_snow_gpu.SnowMaterial.default()
+        sm.density = mat.density
+        sm.youngs = mat.youngs
+        sm.poisson = mat.poisson
+        sm.stiffening = mat.stiffening
+        sm.crush = mat.crush
+        sm.crush_hardening = mat.crush_hardening
+        sm.tensile = mat.tensile
+        sm.cohesion = mat.cohesion
+        sm.strength_hardening = mat.strength_hardening
+        sm.friction_deg = mat.friction_deg
+        sm.crack_opening = mat.crack_opening
+        sm.crack_slip = mat.crack_slip
+        sm.healing = mat.healing
+        sm.sinter_time = mat.sinter_time
+        sm.residual = mat.residual
+        sm.displacement = mat.displacement
+        sm.damping = mat.damping
+        sm.variation = mat.variation
+        sm.wetness = mat.wetness
+        let mats = Vec.new<ba_snow_gpu.SnowMaterial>()
+        mats.push(sm)
+        solver.materials = mats
+        sc.solver = solver
+        if ba_host.gpu_available() {
+            let verts = Vec.new<[f32; 3]>()
+            verts.push([config.min[0u64], config.min[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            verts.push([config.max[0u64], config.min[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            verts.push([config.max[0u64], config.max[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            verts.push([config.min[0u64], config.max[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            let tris = Vec.new<[u32; 3]>()
+            tris.push([0u32, 1u32, 2u32])
+            tris.push([0u32, 2u32, 3u32])
+            let surf = ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: true }
+            let surfaces = Vec.new<ba_snow_gpu.Surface>()
+            surfaces.push(surf)
+            let ccfg = ba_snow_gpu.CoverConfig.default()
+            let cover = ba_snow_gpu.Cover { surfaces: surfaces, config: ccfg }
+            let covers = Vec.new<ba_snow_gpu.Cover>()
+            covers.push(cover)
+            sc.covers = covers
+            let session = ba_snow_gpu.SnowSession.new(move sc) catch {
+                e => fail ls_snow_err(e)
+            }
+            defer session.destroy()
+            let st = session.step() catch {
+                e => fail ls_snow_err(e)
+            }
+            let fr = session.frame() catch {
+                e => fail ls_snow_err(e)
+            }
+            fr.frame = 0u32
+            let bytes = ba_snow_gpu.cache_encode_v2(fr) catch {
+                e => fail ls_snow_err(e)
+            }
+            let out_stats = BaSnowStats {
+                frame: st.frame,
+                substeps: st.substeps,
+                sorts: st.sorts,
+                particles: st.particles,
+                active: st.active,
+                blocks: st.blocks,
+                active_blocks: st.active_blocks,
+                grid_blocks: st.grid_blocks,
+                escaped: st.escaped,
+                limited: st.limited,
+                max_speed: st.max_speed,
+            }
+            return (out_stats, bytes)
+        }
+        fail err_engine("snow simulation requires a hardware GPU")
+    }
+
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        ls_solve_snow_frame_scene_core(req)?
     }
 
     fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
@@ -4068,6 +4072,7 @@ pub service SimFrameSvc {
     fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError };
     fn solve_liquid_frame_scene(req: LiquidSceneSolveRequest) -> CachedJetSurface fails { FfiError };
     fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError };
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError };
     fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError };
 }
 
@@ -4084,6 +4089,9 @@ pub layer SimFrameSvcLive: SimFrameSvc needs {
     }
     fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
         ls_solve_snow_frame_core(source, frame)?
+    }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        ls_solve_snow_frame_scene_core(req)?
     }
     fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
         ls_solve_garment_scene_core(req)?

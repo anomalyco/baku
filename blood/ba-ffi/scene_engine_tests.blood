@@ -3705,6 +3705,7 @@ priv layer scene_engine_tests_fail_render: RenderBackend {
 
 priv layer scene_engine_tests_fail_backends = {
     CoreBackend.Standalone,
+    SimFrameSvc.Standalone,
     MediaBackend.Standalone,
     scene_engine_tests_fail_render,
 }
