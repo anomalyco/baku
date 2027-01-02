@@ -1333,7 +1333,7 @@ priv fn dr_preview_frame_with_map(
     settings: ba_core.preview_raster.Settings,
     device: ba_core.preview_raster.Device,
     need_depth: bool,
-) -> Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError> needs { graphics.gpu.Gpu } {
+) -> Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError> needs { graphics.gpu.Gpu, ba_core.CoreOs } {
     let polys = dr_opt_poly_map(move poly_map)
     let camera = dr_snapshot_camera(snapshot, settings.width.to_u32(), settings.height.to_u32())?
     let scene = dr_preview_scene_with_map(snapshot, polys, mut cache)?
@@ -1346,7 +1346,7 @@ priv fn dr_preview_frame_with_map(
             .Ok((pair.0, .Cpu))
         }
         .Gpu => {
-            let frame = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_gpu(scene, camera, settings)) {
+            let frame = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_gpu_cached(scene, camera, settings)) {
                 .Ok(v) => v
                 .Err(e) => return .Err(e)
             }
@@ -1357,7 +1357,7 @@ priv fn dr_preview_frame_with_map(
         }
         .Auto => {
             if ba_core.preview_raster.gpu_available() {
-                match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_gpu(scene, camera, settings)) {
+                match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_gpu_cached(scene, camera, settings)) {
                     .Ok(frame) => {
                         if !need_depth {
                             frame.depth = Vec.new<f32>()
@@ -1463,7 +1463,7 @@ priv fn dr_preview_frame_gpu_free(
     device: ba_core.preview_raster.Device,
     need_depth: bool,
     mut cache: PreviewMeshCache,
-) -> Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError> needs { graphics.gpu.Gpu } {
+) -> Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError> needs { graphics.gpu.Gpu, ba_core.CoreOs } {
     let empty_polys = Map.new<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>()
     let camera = dr_snapshot_camera(snapshot, settings.width.to_u32(), settings.height.to_u32())?
     let scene = dr_preview_scene_with_map(snapshot, empty_polys, mut cache)?
@@ -1475,7 +1475,7 @@ priv fn dr_preview_frame_gpu_free(
         return .Ok((cpu.0, .Cpu))
     }
     let available = ba_core.preview_raster.gpu_available()
-    let frame = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_auto(scene, camera, settings)) {
+    let frame = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_auto_cached(scene, camera, settings)) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }

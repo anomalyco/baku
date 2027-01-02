@@ -439,7 +439,7 @@ priv fn cg_check_job_limits(job: GpuComposeJob, meta: cg_Meta, caps: graphics.gp
 
 priv fn cg_decompress(name: str, kind: str, zst: [u8]) -> Vec<u8> fails { ba_edit.Error } {
     let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
-    match res {
+    match move res {
         .Ok(bytes) => move bytes
         .Err(_) => fail ba_edit.err("invalid embedded ${kind} zstd payload for ${name}")
     }

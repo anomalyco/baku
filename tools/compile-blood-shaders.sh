@@ -359,6 +359,9 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+case "$tmp" in
+  *$'\t'*|*$'\n'*|*$'\r'*) die "unsupported control character in TMPDIR path: $tmp" ;;
+esac
 
 if [[ -n "$slang_dir_arg" ]]; then
   slang_dir="$(cd "$slang_dir_arg" && pwd)"
@@ -1412,7 +1415,7 @@ process_core() {
     cat <<'BLOOD'
 priv fn prgen_decompress(name: str, kind: str, zst: [u8]) -> Result<Vec<u8>, ba_core.Error> {
     let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
-    match res {
+    match move res {
         .Ok(bytes) => .Ok(move bytes)
         .Err(_) => .Err(ba_core.err("invalid embedded ${kind} zstd payload for '${name}'"))
     }

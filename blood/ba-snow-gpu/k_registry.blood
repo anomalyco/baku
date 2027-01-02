@@ -424,7 +424,7 @@ priv fn kr_meta(name: str) -> (str, str, [u32; 3]) fails { SnowError } {
 
 priv fn kr_decompress(name: str, kind: str, zst: [u8]) -> Vec<u8> fails { SnowError } {
     let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
-    match res {
+    match move res {
         .Ok(bytes) => move bytes
         .Err(_) => fail err_gpu("invalid embedded ${kind} zstd payload for '${name}'")
     }
@@ -682,8 +682,9 @@ pub fn all_shader_sources() -> Vec<ShaderSourceEntry> fails { SnowError } {
 
 pub fn compile_named_kernel(name: str) -> GpuKernel needs { graphics.gpu.Gpu } fails { SnowError } {
     let (_group, _hash, wg) = kr_meta(name)?
+    let backend = graphics.gpu.Gpu.capabilities().backend
     if std.os.target() is .MacOs {
-        if !gpu_is_metal() {
+        if !(backend is .Metal || backend is .Sim) {
             fail err_gpu("kernel ${name}: SPIR-V bytecode is not embedded on macOS")
         }
         let (prog, param_words) = kernel_program(name)?
@@ -692,8 +693,11 @@ pub fn compile_named_kernel(name: str) -> GpuKernel needs { graphics.gpu.Gpu } f
         let bytes = kernel_msl_bytes(name)?
         GpuKernel.compile(name, wg, bytes.view_of(), mask)?
     } else {
-        if gpu_is_metal() {
+        if backend is .Metal {
             fail err_gpu("kernel ${name}: MSL source is not embedded on this target")
+        }
+        if !(backend is .Vulkan || backend is .Sim) {
+            fail err_gpu("kernel ${name}: unsupported shader backend ${backend}")
         }
         let bytes = kernel_spv_bytes(name)?
         GpuKernel.compile(name, wg, bytes.view_of(), 0u32)?

@@ -444,28 +444,31 @@ pub fn GpuContext.ensure_kernel(mut ctx: GpuContext, group: str, name: str) -> g
     let .Some(spec) = ba_fluid_gpu.k.build_kernel(group, name)? else {
         fail err_gpu("unknown fluid kernel $group.$name")
     }
-    let is_metal = ctx.is_metal()
+    let backend = ctx.caps.backend
     if std.os.target() is .MacOs {
-        if !is_metal {
+        if !(backend is .Metal || backend is .Sim) {
             fail err_gpu("kernel $full SPIR-V is not embedded on macOS")
         }
         let .Some(res) = ba_fluid_gpu.gen.compiled_msl(group, name) else {
             fail err_gpu("missing precompiled shader blob for $group.$name (run tools/compile-blood-shaders.sh --pkg fluid)")
         }
-        let bytes = match res {
-            .Ok(bytes) => bytes
+        let bytes = match move res {
+            .Ok(bytes) => move bytes
             .Err(_) => fail err_gpu("kernel $full has invalid MSL zstd payload")
         }
         register_kernel_bytes(mut ctx.runner, mut ctx.cache, full, spec.program, spec.param_words, move bytes, true)?
     } else {
-        if is_metal {
+        if backend is .Metal {
             fail err_gpu("kernel $full MSL is not embedded on this target")
+        }
+        if !(backend is .Vulkan || backend is .Sim) {
+            fail err_gpu("kernel $full unsupported shader backend $backend")
         }
         let .Some(res) = ba_fluid_gpu.gen.compiled_spv(group, name) else {
             fail err_gpu("missing precompiled shader blob for $group.$name (run tools/compile-blood-shaders.sh --pkg fluid)")
         }
-        let bytes = match res {
-            .Ok(bytes) => bytes
+        let bytes = match move res {
+            .Ok(bytes) => move bytes
             .Err(_) => fail err_gpu("kernel $full has invalid SPIR-V zstd payload")
         }
         register_kernel_bytes(mut ctx.runner, mut ctx.cache, full, spec.program, spec.param_words, move bytes, false)?

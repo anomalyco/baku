@@ -1647,3 +1647,16 @@ test "gpu preview cache on Metal" {
         tpr_gpu_cache_test()?
     }
 }
+test "preview shader cache initializes once and rejects wrong target format" {
+    provide { ba_core.CoreOs } {
+        let use_spirv = !(std.os.target() is .MacOs)
+        assert ba_core.preview_raster.preview_shader_cache_handle(!use_spirv).is_err()
+        let h1 = ba_core.preview_raster.preview_shader_cache_handle(use_spirv)?
+        let h2 = ba_core.preview_raster.preview_shader_cache_handle(use_spirv)?
+        assert h1 != 0u64
+        assert h1 == h2
+        let count = std.hot.try_with_box<ba_core.preview_raster.PreviewShaderCache, u64>(h1, { c => c.len() }) ?? 0u64
+        assert count == 19u64
+        assert ba_core.preview_raster.preview_shader_cache_handle(!use_spirv).is_err()
+    }
+}

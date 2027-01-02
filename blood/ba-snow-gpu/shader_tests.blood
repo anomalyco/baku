@@ -496,3 +496,12 @@ test "dispatch_cpu smoke on layout_begin and layout_plan" {
     sht_check_arg(args_small.view_of(), 5u64, 1u32, 1u32, 1u32, 0u32)
     sht_check_arg(args_small.view_of(), 6u64, 1u32, 1u32, 1u32, 0u32)
 }
+
+test "compile_named_kernel supports Gpu.Sim using target-native shader" {
+    provide { graphics.gpu.Gpu.Sim } {
+        let k = compile_named_kernel("grid_settle")?
+        assert k.is_metal == (std.os.target() is .MacOs)
+        assert k.active_mask != 0u32
+        GpuKernel.destroy(move k)
+    }
+}

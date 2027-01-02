@@ -982,13 +982,103 @@ pub linear struct GpuPreviewState {
     priv use_spirv: bool
 }
 
-priv fn prgpu_gpu_set(mut r: graphics.dispatch.gpu.Runner, mut kset: PrgpuKernelSet, name: str, p: graphics.shaders.ComputeProgram, use_spirv: bool) -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu } {
+/// Process-wide cache of the 19 decompressed preview compute modules for the
+/// current target OS so repeated `render_scene_gpu_cached` calls (such as
+/// multi-frame preview sequences) decompress each zstd shader at most once.
+pub struct PreviewShaderCache {
+    priv modules: Map<str, graphics.dispatch.gpu.KernelModule>
+}
+
+priv fn prgpu_cache_insert(mut m: Map<str, graphics.dispatch.gpu.KernelModule>, name: str, use_spirv: bool) -> Result<(), ba_core.Error> {
     let module = kernel_module(name, use_spirv)?
+    m.insert(name.clone(), move module)
+    .Ok(())
+}
+
+priv fn prgpu_build_shader_cache(use_spirv: bool) -> Result<PreviewShaderCache, ba_core.Error> {
+    let m = Map.new<str, graphics.dispatch.gpu.KernelModule>()
+    prgpu_cache_insert(mut m, "instance_cull", use_spirv)?
+    prgpu_cache_insert(mut m, "instance_scatter", use_spirv)?
+    prgpu_cache_insert(mut m, "point_cull", use_spirv)?
+    prgpu_cache_insert(mut m, "point_scatter", use_spirv)?
+    prgpu_cache_insert(mut m, "clear", use_spirv)?
+    prgpu_cache_insert(mut m, "clip_setup", use_spirv)?
+    prgpu_cache_insert(mut m, "clip_setup_cloud", use_spirv)?
+    prgpu_cache_insert(mut m, "bin_count", use_spirv)?
+    prgpu_cache_insert(mut m, "tri_size_work", use_spirv)?
+    prgpu_cache_insert(mut m, "raster_depth", use_spirv)?
+    prgpu_cache_insert(mut m, "raster_id", use_spirv)?
+    prgpu_cache_insert(mut m, "raster_shade", use_spirv)?
+    prgpu_cache_insert(mut m, "point_prepare", use_spirv)?
+    prgpu_cache_insert(mut m, "point_depth", use_spirv)?
+    prgpu_cache_insert(mut m, "point_id", use_spirv)?
+    prgpu_cache_insert(mut m, "point_shade", use_spirv)?
+    prgpu_cache_insert(mut m, "point_soft", use_spirv)?
+    prgpu_cache_insert(mut m, "resolve_1x", use_spirv)?
+    prgpu_cache_insert(mut m, "resolve_ssaa2x2", use_spirv)?
+    .Ok(PreviewShaderCache { modules: move m })
+}
+
+/// Return the shared `std.hot` box handle holding the 19 decompressed preview
+/// `KernelModule`s, decompressing lazily once per process.
+pub fn preview_shader_cache_handle(use_spirv: bool) -> Result<u64, ba_core.Error> needs { ba_core.CoreOs } {
+    if std.os.target() is .MacOs {
+        if use_spirv {
+            return .Err(ba_core.err("SPIR-V preview shaders are not embedded on macOS"))
+        }
+    } else {
+        if !use_spirv {
+            return .Err(ba_core.err("MSL preview shaders are not embedded on this target"))
+        }
+    }
+    let slot = ba_core.os_slot_load(ba_core.COS_SLOT_PREVIEW_SHADER_CACHE)?
+    if slot != 0u64 {
+        return .Ok(slot)
+    }
+    let built = prgpu_build_shader_cache(use_spirv)?
+    let handle: u64 = match move std.hot.try_box_new_shared<PreviewShaderCache>(move built) {
+        .Ok(h) => h
+        .Err(_) => return .Err(ba_core.err("preview shader cache allocation failed"))
+    }
+    let won = ba_core.os_slot_cas(ba_core.COS_SLOT_PREVIEW_SHADER_CACHE, 0u64, handle)?
+    if won {
+        return .Ok(handle)
+    }
+    let _ = std.hot.try_box_drop<PreviewShaderCache>(handle)
+    let winner = ba_core.os_slot_load(ba_core.COS_SLOT_PREVIEW_SHADER_CACHE)?
+    if winner == 0u64 {
+        return .Err(ba_core.err("preview shader cache slot was cleared"))
+    }
+    .Ok(winner)
+}
+
+pub fn PreviewShaderCache.len(c: PreviewShaderCache) -> u64 {
+    c.modules.len()
+}
+
+priv fn prgpu_gpu_set_module(mut r: graphics.dispatch.gpu.Runner, mut kset: PrgpuKernelSet, name: str, p: graphics.shaders.ComputeProgram, module: graphics.dispatch.gpu.KernelModule) -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu } {
     let k = r.set_kernel(name, p, module) catch {
         graphics.dispatch.gpu.Error { .. } => { return .Err(ba_core.err("preview kernel registration failed")) }
     }
     kset.items.push(PrgpuKernelSig { name: name.clone(), kernel: k })
     .Ok(())
+}
+
+priv fn prgpu_gpu_set(mut r: graphics.dispatch.gpu.Runner, mut kset: PrgpuKernelSet, name: str, p: graphics.shaders.ComputeProgram, use_spirv: bool, cache_handle: u64) -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu } {
+    if cache_handle != 0u64 {
+        let cached = std.hot.try_with_box<PreviewShaderCache, Option<graphics.dispatch.gpu.KernelModule>>(cache_handle, { c =>
+            c.modules.get_cloned(name)
+        })
+        match move cached {
+            .Some(opt) => match move opt {
+                .Some(module) => return prgpu_gpu_set_module(mut r, mut kset, name, p, module)
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    let module = kernel_module(name, use_spirv)?
+    prgpu_gpu_set_module(mut r, mut kset, name, p, module)
 }
 
 priv struct PrgpuAttemptFailure {
@@ -1085,31 +1175,31 @@ priv fn prgpu_cpu_read(r: graphics.dispatch.cpu.Runner, name: str) -> Result<Vec
     .Ok(words)
 }
 
-priv fn prgpu_gpu_register_all(mut r: graphics.dispatch.gpu.Runner, use_spirv: bool) -> Result<PrgpuKernelSet, ba_core.Error> needs { graphics.gpu.Gpu } {
+priv fn prgpu_gpu_register_all(mut r: graphics.dispatch.gpu.Runner, use_spirv: bool, cache_handle: u64) -> Result<PrgpuKernelSet, ba_core.Error> needs { graphics.gpu.Gpu } {
     let kset = PrgpuKernelSet {}
-    prgpu_gpu_set(mut r, mut kset, "instance_cull", prog_instance_cull(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "instance_scatter", prog_instance_scatter(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "point_cull", prog_point_cull(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "point_scatter", prog_point_scatter(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "clear", prog_clear(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "clip_setup", prog_clip_setup(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "clip_setup_cloud", prog_clip_setup_cloud(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "bin_count", prog_bin_count(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "tri_size_work", prog_tri_size_work(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "raster_depth", prog_raster_depth(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "raster_id", prog_raster_id(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "raster_shade", prog_raster_shade(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "point_prepare", prog_point_prepare(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "point_depth", prog_point_depth(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "point_id", prog_point_id(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "point_shade", prog_point_shade(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "point_soft", prog_point_soft(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "resolve_1x", prog_resolve_1x(), use_spirv)?
-    prgpu_gpu_set(mut r, mut kset, "resolve_ssaa2x2", prog_resolve_ssaa2x2(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "instance_cull", prog_instance_cull(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "instance_scatter", prog_instance_scatter(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "point_cull", prog_point_cull(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "point_scatter", prog_point_scatter(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "clear", prog_clear(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "clip_setup", prog_clip_setup(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "clip_setup_cloud", prog_clip_setup_cloud(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "bin_count", prog_bin_count(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "tri_size_work", prog_tri_size_work(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "raster_depth", prog_raster_depth(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "raster_id", prog_raster_id(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "raster_shade", prog_raster_shade(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "point_prepare", prog_point_prepare(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "point_depth", prog_point_depth(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "point_id", prog_point_id(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "point_shade", prog_point_shade(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "point_soft", prog_point_soft(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "resolve_1x", prog_resolve_1x(), use_spirv, cache_handle)?
+    prgpu_gpu_set(mut r, mut kset, "resolve_ssaa2x2", prog_resolve_ssaa2x2(), use_spirv, cache_handle)?
     .Ok(kset)
 }
 
-pub fn GpuPreviewState.new() -> Result<GpuPreviewState, ba_core.Error> needs { graphics.gpu.Gpu } {
+priv fn prgpu_check_caps() -> Result<bool, ba_core.Error> needs { graphics.gpu.Gpu } {
     let caps = graphics.gpu.Gpu.capabilities()
     if caps.backend is .Sim || caps.backend is .D3d12 || caps.backend is .WebGpu {
         return .Err(ba_core.err("GPU preview requires Vulkan or Metal"))
@@ -1120,9 +1210,12 @@ pub fn GpuPreviewState.new() -> Result<GpuPreviewState, ba_core.Error> needs { g
     if caps.max_buffer_size == 0u64 {
         return .Err(ba_core.err("GPU preview requires a nonzero max buffer size"))
     }
-    let use_spirv = caps.backend is .Vulkan
+    .Ok(caps.backend is .Vulkan)
+}
+
+priv fn prgpu_new_with_cache(use_spirv: bool, cache_handle: u64) -> Result<GpuPreviewState, ba_core.Error> needs { graphics.gpu.Gpu } {
     let runner = graphics.dispatch.gpu.Runner.new()
-    let kset = match prgpu_gpu_register_all(mut runner, use_spirv) {
+    let kset = match prgpu_gpu_register_all(mut runner, use_spirv, cache_handle) {
         .Ok(k) => k
         .Err(e) => {
             runner.destroy()
@@ -1139,6 +1232,19 @@ pub fn GpuPreviewState.new() -> Result<GpuPreviewState, ba_core.Error> needs { g
         frame_counter: 0u64
         use_spirv: use_spirv
     })
+}
+
+pub fn GpuPreviewState.new() -> Result<GpuPreviewState, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let use_spirv = prgpu_check_caps()?
+    prgpu_new_with_cache(use_spirv, 0u64)
+}
+
+/// Like `GpuPreviewState.new`, reusing the process-wide decompressed preview
+/// shader cache in `COS_SLOT_PREVIEW_SHADER_CACHE`.
+pub fn GpuPreviewState.new_cached() -> Result<GpuPreviewState, ba_core.Error> needs { graphics.gpu.Gpu, ba_core.CoreOs } {
+    let use_spirv = prgpu_check_caps()?
+    let handle = preview_shader_cache_handle(use_spirv)?
+    prgpu_new_with_cache(use_spirv, handle)
 }
 
 pub fn GpuPreviewState.destroy(move s: GpuPreviewState) needs { graphics.gpu.Gpu } {
@@ -1378,6 +1484,12 @@ pub fn render_scene_gpu(scene: PreparedScene, camera: Camera, settings: Settings
     state.render(scene, camera, settings)
 }
 
+pub fn render_scene_gpu_cached(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> needs { graphics.gpu.Gpu, ba_core.CoreOs } {
+    let state = GpuPreviewState.new_cached()?
+    defer state.destroy()
+    state.render(scene, camera, settings)
+}
+
 pub fn gpu_available() -> bool needs { graphics.gpu.Gpu } {
     let caps = graphics.gpu.Gpu.capabilities()
     if caps.backend is .Vulkan || caps.backend is .Metal {
@@ -1420,6 +1532,21 @@ pub fn render_scene_auto(scene: PreparedScene, camera: Camera, settings: Setting
                 return render_scene_cpu(scene, camera, settings)
             }
             .Ok(frame)
+        }
+        .Err(_e) => render_scene_cpu(scene, camera, settings)
+    }
+}
+
+pub fn render_scene_auto_cached(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> needs { graphics.gpu.Gpu, ba_core.CoreOs } {
+    if !gpu_available() {
+        return render_scene_cpu(scene, camera, settings)
+    }
+    match move render_scene_gpu_cached(scene, camera, settings) {
+        .Ok(frame) => {
+            if prgpu_frame_unrendered(frame, settings) {
+                return render_scene_cpu(scene, camera, settings)
+            }
+            .Ok(move frame)
         }
         .Err(_e) => render_scene_cpu(scene, camera, settings)
     }

@@ -341,7 +341,7 @@ pub fn kernel_program(id: KernelId) -> graphics.shaders.ComputeProgram {
 
 priv fn kmb_decompress(zst: [u8], kind: str) -> Result<Vec<u8>, Error> {
     let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
-    match res {
+    match move res {
         .Ok(bytes) => .Ok(move bytes)
         .Err(_) => .Err(err("invalid embedded ${kind} zstd payload"))
     }
@@ -378,7 +378,7 @@ priv fn kmb_msl_bytes(id: KernelId) -> Vec<u8> fails { Error } {
         .Extrude => kmb_decompress(MSL_EXTRUDE_ZST, "MSL")
         .Subsurf => kmb_decompress(MSL_SUBSURF_ZST, "MSL")
     }
-    match res {
+    match move res {
         .Ok(bytes) => move bytes
         .Err(e) => fail e
     }
@@ -415,7 +415,7 @@ priv fn kmb_spv_bytes(id: KernelId) -> Vec<u8> fails { Error } {
         .Extrude => kmb_decompress(SPV_EXTRUDE_ZST, "SPIR-V")
         .Subsurf => kmb_decompress(SPV_SUBSURF_ZST, "SPIR-V")
     }
-    match res {
+    match move res {
         .Ok(bytes) => move bytes
         .Err(e) => fail e
     }

@@ -206,7 +206,7 @@ priv fn extract_ensure_kernel(
     caps: graphics.gpu.DeviceCapabilities,
 ) needs { graphics.gpu.Gpu } fails { Error } {
     if cache.extract_sig is .None {
-        let metal = caps.backend is .Metal
+        let metal = (caps.backend is .Metal) || ((caps.backend is .Sim) && (std.os.target() is .MacOs))
         let zst: [u8] = if std.os.target() is .MacOs { MSL_EXTRACT_ZST } else { SPV_EXTRACT_ZST }
         let module = extract_zstd_module(metal, EXTRACT_KERNEL, zst, EXTRACT_UBO_BYTES)?
         let sig = try {

@@ -60,7 +60,7 @@ pub fn make_kernel_module(
         match backend {
             .Metal => {
                 let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(shader_zst, std.u64.MAX)
-                let bytes = match res {
+                let bytes = match move res {
                     .Ok(b) => move b
                     .Err(_) => fail err_gpu("metal shader MSL zstd payload is invalid")
                 }
@@ -77,7 +77,7 @@ pub fn make_kernel_module(
         match backend {
             .Vulkan => {
                 let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(shader_zst, std.u64.MAX)
-                let bytes = match res {
+                let bytes = match move res {
                     .Ok(b) => move b
                     .Err(_) => fail err_gpu("vulkan shader SPIR-V zstd payload is invalid")
                 }

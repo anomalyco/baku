@@ -135,7 +135,7 @@ pub fn kernel_hash(name: str) -> str {
 
 priv fn prgen_decompress(name: str, kind: str, zst: [u8]) -> Result<Vec<u8>, ba_core.Error> {
     let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
-    match res {
+    match move res {
         .Ok(bytes) => .Ok(move bytes)
         .Err(_) => .Err(ba_core.err("invalid embedded ${kind} zstd payload for '${name}'"))
     }
