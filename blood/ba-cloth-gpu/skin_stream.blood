@@ -150,29 +150,29 @@ priv fn sks_ensure_kernels(
     mut runner: graphics.dispatch.gpu.Runner,
     mut cache: KernelCache,
 ) -> (graphics.dispatch.Kernel, graphics.dispatch.Kernel, graphics.dispatch.Kernel) needs { graphics.gpu.Gpu } fails { Error } {
-    let deform = cache.ensure_prog(
+    let zst_skin_deform: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_SKIN_DEFORM_ZST } else { ba_cloth_gpu.SPV_SKIN_DEFORM_ZST }
+    let deform = cache.ensure_prog_zst(
         mut runner,
         "cloth.skin.deform",
         prog_skin_deform(),
         PW_SKIN_DEFORM,
-        MSL_SKIN_DEFORM,
-        SPV_SKIN_DEFORM_B64,
+        zst_skin_deform,
     )?
-    let measure = cache.ensure_prog(
+    let zst_skin_measure: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_SKIN_MEASURE_ZST } else { ba_cloth_gpu.SPV_SKIN_MEASURE_ZST }
+    let measure = cache.ensure_prog_zst(
         mut runner,
         "cloth.skin.measure",
         prog_skin_measure(),
         PW_SKIN_MEASURE,
-        MSL_SKIN_MEASURE,
-        SPV_SKIN_MEASURE_B64,
+        zst_skin_measure,
     )?
-    let update = cache.ensure_prog(
+    let zst_skin_update_steps: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_SKIN_UPDATE_STEPS_ZST } else { ba_cloth_gpu.SPV_SKIN_UPDATE_STEPS_ZST }
+    let update = cache.ensure_prog_zst(
         mut runner,
         "cloth.skin.update_steps",
         prog_skin_update_steps(),
         PW_SKIN_UPDATE_STEPS,
-        MSL_SKIN_UPDATE_STEPS,
-        SPV_SKIN_UPDATE_STEPS_B64,
+        zst_skin_update_steps,
     )?
     (deform, measure, update)
 }
@@ -579,13 +579,13 @@ priv fn sks_render_surface(
             > budget {
         return .None
     }
-    let sig = cache.ensure_prog(
+    let zst_stream_main: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_STREAM_MAIN_ZST } else { ba_cloth_gpu.SPV_STREAM_MAIN_ZST }
+    let sig = cache.ensure_prog_zst(
         mut runner,
         "cloth.stream.main",
         prog_stream_main(),
         PW_STREAM_MAIN,
-        MSL_STREAM_MAIN,
-        SPV_STREAM_MAIN_B64,
+        zst_stream_main,
     )?
     let tri_name = "${scope}triangles"
     let out_name = "${scope}surface"

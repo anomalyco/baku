@@ -62,3 +62,98 @@ test "shader_sources freshness and codegen emitter" {
         se_run()
     }
 }
+
+priv fn se_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn se_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn se_check_zstd_pair(label: str, msl_zst: [u8], spv_zst: [u8]) needs { std.sys.Stdio } {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        std.sys.Stdio.eprintln("${label}: MSL zstd decompress failed")
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    let msl_text_res: Result<str, std.Malformed> = try std.text.from_utf8(msl_bytes)
+    let .Ok(msl_text) = msl_text_res else {
+        std.sys.Stdio.eprintln("${label}: MSL is not valid UTF-8")
+        assert false
+        return
+    }
+    assert msl_text.starts_with("#include <metal_stdlib>")
+    assert msl_text.contains("cs_main")
+    let msl_re = se_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert se_sha256_hex(msl_re.view_of()) == se_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        std.sys.Stdio.eprintln("${label}: MSL recompressed zstd decompress failed")
+        assert false
+        return
+    }
+    assert se_sha256_hex(msl_dec.view_of()) == se_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        std.sys.Stdio.eprintln("${label}: SPIR-V zstd decompress failed")
+        assert false
+        return
+    }
+    assert !spv_bytes.is_empty()
+    assert spv_bytes.len() >= 20u64
+    assert spv_bytes.len() % 4u64 == 0u64
+    assert spv_bytes[0u64] == 0x03u8
+    assert spv_bytes[1u64] == 0x02u8
+    assert spv_bytes[2u64] == 0x23u8
+    assert spv_bytes[3u64] == 0x07u8
+    let spv_re = se_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert se_sha256_hex(spv_re.view_of()) == se_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        std.sys.Stdio.eprintln("${label}: SPIR-V recompressed zstd decompress failed")
+        assert false
+        return
+    }
+    assert se_sha256_hex(spv_dec.view_of()) == se_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn se_roundtrip_all_kernels() needs { std.sys.Stdio } {
+    se_check_zstd_pair("rods_scatter", MSL_RODS_SCATTER_ZST, SPV_RODS_SCATTER_ZST)
+    se_check_zstd_pair("rods_solve", MSL_RODS_SOLVE_ZST, SPV_RODS_SOLVE_ZST)
+    se_check_zstd_pair("interp_eval", MSL_INTERP_EVAL_ZST, SPV_INTERP_EVAL_ZST)
+    se_check_zstd_pair("groom_scatter", MSL_GROOM_SCATTER_ZST, SPV_GROOM_SCATTER_ZST)
+    se_check_zstd_pair("groom_solve", MSL_GROOM_SOLVE_ZST, SPV_GROOM_SOLVE_ZST)
+    se_check_zstd_pair("groom_settle_fused", MSL_GROOM_SETTLE_FUSED_ZST, SPV_GROOM_SETTLE_FUSED_ZST)
+    se_check_zstd_pair("groom_seg_hash_build", MSL_GROOM_SEG_HASH_BUILD_ZST, SPV_GROOM_SEG_HASH_BUILD_ZST)
+    se_check_zstd_pair("groom_seg_contact_solve", MSL_GROOM_SEG_CONTACT_SOLVE_ZST, SPV_GROOM_SEG_CONTACT_SOLVE_ZST)
+    se_check_zstd_pair("groom_seg_contact_apply", MSL_GROOM_SEG_CONTACT_APPLY_ZST, SPV_GROOM_SEG_CONTACT_APPLY_ZST)
+    se_check_zstd_pair("groom_seg_contact_ftl", MSL_GROOM_SEG_CONTACT_FTL_ZST, SPV_GROOM_SEG_CONTACT_FTL_ZST)
+    se_check_zstd_pair("groom_seg_contact_align", MSL_GROOM_SEG_CONTACT_ALIGN_ZST, SPV_GROOM_SEG_CONTACT_ALIGN_ZST)
+    se_check_zstd_pair("groom_settle_check", MSL_GROOM_SETTLE_CHECK_ZST, SPV_GROOM_SETTLE_CHECK_ZST)
+    se_check_zstd_pair("groom_zero_vel", MSL_GROOM_ZERO_VEL_ZST, SPV_GROOM_ZERO_VEL_ZST)
+    se_check_zstd_pair("groom_solve_wg", MSL_GROOM_SOLVE_WG_ZST, SPV_GROOM_SOLVE_WG_ZST)
+    se_check_zstd_pair("groom_settle_wg", MSL_GROOM_SETTLE_WG_ZST, SPV_GROOM_SETTLE_WG_ZST)
+    se_check_zstd_pair("rods_scatter_16", MSL_RODS_SCATTER_16_ZST, SPV_RODS_SCATTER_16_ZST)
+    se_check_zstd_pair("rods_solve_16", MSL_RODS_SOLVE_16_ZST, SPV_RODS_SOLVE_16_ZST)
+    se_check_zstd_pair("rods_scatter_64", MSL_RODS_SCATTER_64_ZST, SPV_RODS_SCATTER_64_ZST)
+    se_check_zstd_pair("rods_solve_64", MSL_RODS_SOLVE_64_ZST, SPV_RODS_SOLVE_64_ZST)
+    se_check_zstd_pair("rods_scatter_128", MSL_RODS_SCATTER_128_ZST, SPV_RODS_SCATTER_128_ZST)
+    se_check_zstd_pair("rods_solve_128", MSL_RODS_SOLVE_128_ZST, SPV_RODS_SOLVE_128_ZST)
+}
+
+test "embedded shader zstd sha256 roundtrip for all 21 hair kernels" {
+    provide { std.sys.SystemStdio } {
+        se_roundtrip_all_kernels()
+    }
+}

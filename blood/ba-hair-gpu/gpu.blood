@@ -479,37 +479,39 @@ priv fn hgpu_ensure_kernel(
         10u32 => PW_GROOM_SOLVE_WG
         _ => PW_GROOM_SETTLE_WG
     }
-    let msl: str = match which {
-        0u32 => MSL_GROOM_SCATTER.clone()
-        1u32 => MSL_GROOM_SOLVE.clone()
-        2u32 => MSL_GROOM_SETTLE_FUSED.clone()
-        3u32 => MSL_GROOM_SEG_HASH_BUILD.clone()
-        4u32 => MSL_GROOM_SEG_CONTACT_SOLVE.clone()
-        5u32 => MSL_GROOM_SEG_CONTACT_APPLY.clone()
-        6u32 => MSL_GROOM_SEG_CONTACT_FTL.clone()
-        7u32 => MSL_GROOM_SEG_CONTACT_ALIGN.clone()
-        8u32 => MSL_GROOM_SETTLE_CHECK.clone()
-        9u32 => MSL_GROOM_ZERO_VEL.clone()
-        10u32 => MSL_GROOM_SOLVE_WG.clone()
-        _ => MSL_GROOM_SETTLE_WG.clone()
-    }
-    let spv: str = match which {
-        0u32 => SPV_GROOM_SCATTER_B64.clone()
-        1u32 => SPV_GROOM_SOLVE_B64.clone()
-        2u32 => SPV_GROOM_SETTLE_FUSED_B64.clone()
-        3u32 => SPV_GROOM_SEG_HASH_BUILD_B64.clone()
-        4u32 => SPV_GROOM_SEG_CONTACT_SOLVE_B64.clone()
-        5u32 => SPV_GROOM_SEG_CONTACT_APPLY_B64.clone()
-        6u32 => SPV_GROOM_SEG_CONTACT_FTL_B64.clone()
-        7u32 => SPV_GROOM_SEG_CONTACT_ALIGN_B64.clone()
-        8u32 => SPV_GROOM_SETTLE_CHECK_B64.clone()
-        9u32 => SPV_GROOM_ZERO_VEL_B64.clone()
-        10u32 => SPV_GROOM_SOLVE_WG_B64.clone()
-        _ => SPV_GROOM_SETTLE_WG_B64.clone()
-    }
     let manifest = make_manifest(prog, pw)?
     let backend = graphics.gpu.Gpu.capabilities().backend
-    let module = make_kernel_module(backend, msl, spv)?
+    let module = if std.os.target() is .MacOs {
+        match which {
+            0u32 => make_kernel_module(backend, MSL_GROOM_SCATTER_ZST)?
+            1u32 => make_kernel_module(backend, MSL_GROOM_SOLVE_ZST)?
+            2u32 => make_kernel_module(backend, MSL_GROOM_SETTLE_FUSED_ZST)?
+            3u32 => make_kernel_module(backend, MSL_GROOM_SEG_HASH_BUILD_ZST)?
+            4u32 => make_kernel_module(backend, MSL_GROOM_SEG_CONTACT_SOLVE_ZST)?
+            5u32 => make_kernel_module(backend, MSL_GROOM_SEG_CONTACT_APPLY_ZST)?
+            6u32 => make_kernel_module(backend, MSL_GROOM_SEG_CONTACT_FTL_ZST)?
+            7u32 => make_kernel_module(backend, MSL_GROOM_SEG_CONTACT_ALIGN_ZST)?
+            8u32 => make_kernel_module(backend, MSL_GROOM_SETTLE_CHECK_ZST)?
+            9u32 => make_kernel_module(backend, MSL_GROOM_ZERO_VEL_ZST)?
+            10u32 => make_kernel_module(backend, MSL_GROOM_SOLVE_WG_ZST)?
+            _ => make_kernel_module(backend, MSL_GROOM_SETTLE_WG_ZST)?
+        }
+    } else {
+        match which {
+            0u32 => make_kernel_module(backend, SPV_GROOM_SCATTER_ZST)?
+            1u32 => make_kernel_module(backend, SPV_GROOM_SOLVE_ZST)?
+            2u32 => make_kernel_module(backend, SPV_GROOM_SETTLE_FUSED_ZST)?
+            3u32 => make_kernel_module(backend, SPV_GROOM_SEG_HASH_BUILD_ZST)?
+            4u32 => make_kernel_module(backend, SPV_GROOM_SEG_CONTACT_SOLVE_ZST)?
+            5u32 => make_kernel_module(backend, SPV_GROOM_SEG_CONTACT_APPLY_ZST)?
+            6u32 => make_kernel_module(backend, SPV_GROOM_SEG_CONTACT_FTL_ZST)?
+            7u32 => make_kernel_module(backend, SPV_GROOM_SEG_CONTACT_ALIGN_ZST)?
+            8u32 => make_kernel_module(backend, SPV_GROOM_SETTLE_CHECK_ZST)?
+            9u32 => make_kernel_module(backend, SPV_GROOM_ZERO_VEL_ZST)?
+            10u32 => make_kernel_module(backend, SPV_GROOM_SOLVE_WG_ZST)?
+            _ => make_kernel_module(backend, SPV_GROOM_SETTLE_WG_ZST)?
+        }
+    }
     let sig = try {
         runner.set_compiled_kernel(name, manifest, module)?
     } catch {

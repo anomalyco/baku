@@ -52,31 +52,43 @@ pub fn make_manifest(prog: graphics.shaders.ComputeProgram, param_words: u32) ->
     manifest
 }
 
-pub fn make_kernel_module(
+/// Kernel-id sentinel used by `softbody/layer.blood` with `KernelCache.ensure_prog`.
+pub const MSL_LAYER_SOLVE: str = "layer_solve"
+/// Kernel-id sentinel used by `softbody/layer.blood` with `KernelCache.ensure_prog`.
+pub const SPV_LAYER_SOLVE_B64: str = "layer_solve"
+
+pub fn make_kernel_module_zst(
     backend: graphics.gpu.BackendKind,
-    msl: str,
-    spv_b64: str,
+    shader_zst: [u8],
 ) -> graphics.dispatch.gpu.KernelModule fails { Error } {
-    if backend is .Metal || backend is .Sim {
-        graphics.dispatch.gpu.KernelModule {
-            format: .Msl
-            entry: "cs_main"
-            bytes: std.bytes.of_str(msl)
-            params: .Some(graphics.dispatch.gpu.ParamsMode.None)
-        }
-    } else if backend is .Vulkan {
-        let encoded = std.bytes.of_str(spv_b64)
-        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-            _ => fail err("kernel SPIR-V base64 is invalid")
-        }
-        graphics.dispatch.gpu.KernelModule {
-            format: .Spirv
-            entry: "main"
-            bytes: move decoded
-            params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+    if std.os.target() is .MacOs {
+        if backend is .Metal || backend is .Sim {
+            let bytes = std.compress.zstd.decompress(shader_zst, std.u64.MAX) catch {
+                _ => fail err("kernel MSL zstd payload is invalid")
+            }
+            graphics.dispatch.gpu.KernelModule {
+                format: .Msl
+                entry: "cs_main"
+                bytes: move bytes
+                params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+            }
+        } else {
+            fail err("shader module backend ${backend} is not supported on macOS")
         }
     } else {
-        fail err("shader module backend ${backend} is not supported")
+        if backend is .Vulkan || backend is .Sim {
+            let bytes = std.compress.zstd.decompress(shader_zst, std.u64.MAX) catch {
+                _ => fail err("kernel SPIR-V zstd payload is invalid")
+            }
+            graphics.dispatch.gpu.KernelModule {
+                format: .Spirv
+                entry: "main"
+                bytes: move bytes
+                params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+            }
+        } else {
+            fail err("shader module backend ${backend} is not supported on this target")
+        }
     }
 }
 
@@ -178,14 +190,36 @@ pub fn KernelCache.ensure(
     name: str,
     build: fn() -> graphics.shaders.ComputeProgram,
     param_words: u32,
-    msl: str,
-    spv_b64: str,
+    shader_zst: [u8],
 ) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
     if c.get(name) is .Some(sig) {
         return sig
     }
     let prog = build()
-    c.ensure_prog(mut runner, name, prog, param_words, msl, spv_b64)?
+    c.ensure_prog_zst(mut runner, name, prog, param_words, shader_zst)?
+}
+
+pub fn KernelCache.ensure_prog_zst(
+    mut c: KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    prog: graphics.shaders.ComputeProgram,
+    param_words: u32,
+    shader_zst: [u8],
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
+    if c.get(name) is .Some(sig) {
+        return sig
+    }
+    let manifest = make_manifest(prog, param_words)?
+    let backend = graphics.gpu.Gpu.capabilities().backend
+    let module = make_kernel_module_zst(backend, shader_zst)?
+    let sig = try {
+        runner.set_compiled_kernel(name, manifest, module)?
+    } catch {
+        e => fail gpu_err_with_detail("register kernel ${name}", e)
+    }
+    c.sigs.insert(name.clone(), sig.clone())
+    sig
 }
 
 pub fn KernelCache.ensure_prog(
@@ -197,19 +231,11 @@ pub fn KernelCache.ensure_prog(
     msl: str,
     spv_b64: str,
 ) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
-    if c.get(name) is .Some(sig) {
-        return sig
+    if msl == MSL_LAYER_SOLVE && spv_b64 == SPV_LAYER_SOLVE_B64 {
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_LAYER_SOLVE_ZST } else { SPV_LAYER_SOLVE_ZST }
+        return c.ensure_prog_zst(mut runner, name, prog, param_words, zst)?
     }
-    let manifest = make_manifest(prog, param_words)?
-    let backend = graphics.gpu.Gpu.capabilities().backend
-    let module = make_kernel_module(backend, msl, spv_b64)?
-    let sig = try {
-        runner.set_compiled_kernel(name, manifest, module)?
-    } catch {
-        e => fail gpu_err_with_detail("register kernel ${name}", e)
-    }
-    c.sigs.insert(name.clone(), sig.clone())
-    sig
+    fail err("unsupported shader payload for kernel ${name}")
 }
 
 pub fn KernelCache.ensure_cpu(

@@ -189,14 +189,14 @@ priv fn att_ensure_solve_attach(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_attach_solve_attach: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_ATTACH_SOLVE_ATTACH_ZST } else { ba_cloth_gpu.SPV_ATTACH_SOLVE_ATTACH_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_attach_solve_attach(),
         ba_cloth_gpu.garment.PW_ATTACH_SOLVE_ATTACH,
-        ba_cloth_gpu.MSL_ATTACH_SOLVE_ATTACH,
-        ba_cloth_gpu.SPV_ATTACH_SOLVE_ATTACH_B64,
+        zst_attach_solve_attach,
     )?
 }
 
@@ -208,14 +208,14 @@ priv fn att_ensure_solve_ties(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_attach_solve_ties: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_ATTACH_SOLVE_TIES_ZST } else { ba_cloth_gpu.SPV_ATTACH_SOLVE_TIES_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_attach_solve_ties(),
         ba_cloth_gpu.garment.PW_ATTACH_SOLVE_TIES,
-        ba_cloth_gpu.MSL_ATTACH_SOLVE_TIES,
-        ba_cloth_gpu.SPV_ATTACH_SOLVE_TIES_B64,
+        zst_attach_solve_ties,
     )?
 }
 

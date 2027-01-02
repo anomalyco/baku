@@ -716,14 +716,14 @@ priv fn bdy_ensure_renew(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_renew: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_RENEW_ZST } else { ba_cloth_gpu.SPV_BODY_RENEW_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_renew(),
         ba_cloth_gpu.garment.PW_BODY_RENEW,
-        ba_cloth_gpu.MSL_BODY_RENEW,
-        ba_cloth_gpu.SPV_BODY_RENEW_B64,
+        zst_body_renew,
     )?
 }
 
@@ -735,14 +735,14 @@ priv fn bdy_ensure_reset_edges(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_reset_edges: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_RESET_EDGES_ZST } else { ba_cloth_gpu.SPV_BODY_RESET_EDGES_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_reset_edges(),
         ba_cloth_gpu.garment.PW_BODY_RESET_EDGES,
-        ba_cloth_gpu.MSL_BODY_RESET_EDGES,
-        ba_cloth_gpu.SPV_BODY_RESET_EDGES_B64,
+        zst_body_reset_edges,
     )?
 }
 
@@ -754,14 +754,14 @@ priv fn bdy_ensure_measure(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_measure: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_MEASURE_ZST } else { ba_cloth_gpu.SPV_BODY_MEASURE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_measure(),
         ba_cloth_gpu.garment.PW_BODY_MEASURE,
-        ba_cloth_gpu.MSL_BODY_MEASURE,
-        ba_cloth_gpu.SPV_BODY_MEASURE_B64,
+        zst_body_measure,
     )?
 }
 
@@ -773,14 +773,14 @@ priv fn bdy_ensure_seek(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_seek: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_SEEK_ZST } else { ba_cloth_gpu.SPV_BODY_SEEK_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_seek(),
         ba_cloth_gpu.garment.PW_BODY_SEEK,
-        ba_cloth_gpu.MSL_BODY_SEEK,
-        ba_cloth_gpu.SPV_BODY_SEEK_B64,
+        zst_body_seek,
     )?
 }
 
@@ -792,14 +792,14 @@ priv fn bdy_ensure_adopt(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_adopt: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_ADOPT_ZST } else { ba_cloth_gpu.SPV_BODY_ADOPT_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_adopt(),
         ba_cloth_gpu.garment.PW_BODY_ADOPT,
-        ba_cloth_gpu.MSL_BODY_ADOPT,
-        ba_cloth_gpu.SPV_BODY_ADOPT_B64,
+        zst_body_adopt,
     )?
 }
 
@@ -811,14 +811,14 @@ priv fn bdy_ensure_brink(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_brink: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_BRINK_ZST } else { ba_cloth_gpu.SPV_BODY_BRINK_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_brink(),
         ba_cloth_gpu.garment.PW_BODY_BRINK,
-        ba_cloth_gpu.MSL_BODY_BRINK,
-        ba_cloth_gpu.SPV_BODY_BRINK_B64,
+        zst_body_brink,
     )?
 }
 
@@ -830,14 +830,14 @@ priv fn bdy_ensure_press(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_press: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_PRESS_ZST } else { ba_cloth_gpu.SPV_BODY_PRESS_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_press(),
         ba_cloth_gpu.garment.PW_BODY_PRESS,
-        ba_cloth_gpu.MSL_BODY_PRESS,
-        ba_cloth_gpu.SPV_BODY_PRESS_B64,
+        zst_body_press,
     )?
 }
 
@@ -849,14 +849,14 @@ priv fn bdy_ensure_brace(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_brace: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_BRACE_ZST } else { ba_cloth_gpu.SPV_BODY_BRACE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_brace(),
         ba_cloth_gpu.garment.PW_BODY_BRACE,
-        ba_cloth_gpu.MSL_BODY_BRACE,
-        ba_cloth_gpu.SPV_BODY_BRACE_B64,
+        zst_body_brace,
     )?
 }
 
@@ -868,14 +868,14 @@ priv fn bdy_ensure_alloc_planes(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_alloc_planes: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_ALLOC_PLANES_ZST } else { ba_cloth_gpu.SPV_BODY_ALLOC_PLANES_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_alloc_planes(),
         ba_cloth_gpu.garment.PW_BODY_ALLOC_PLANES,
-        ba_cloth_gpu.MSL_BODY_ALLOC_PLANES,
-        ba_cloth_gpu.SPV_BODY_ALLOC_PLANES_B64,
+        zst_body_alloc_planes,
     )?
 }
 
@@ -887,14 +887,14 @@ priv fn bdy_ensure_scatter_planes(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_scatter_planes: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_SCATTER_PLANES_ZST } else { ba_cloth_gpu.SPV_BODY_SCATTER_PLANES_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_scatter_planes(),
         ba_cloth_gpu.garment.PW_BODY_SCATTER_PLANES,
-        ba_cloth_gpu.MSL_BODY_SCATTER_PLANES,
-        ba_cloth_gpu.SPV_BODY_SCATTER_PLANES_B64,
+        zst_body_scatter_planes,
     )?
 }
 
@@ -906,14 +906,14 @@ priv fn bdy_ensure_stop(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_stop: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_STOP_ZST } else { ba_cloth_gpu.SPV_BODY_STOP_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_stop(),
         ba_cloth_gpu.garment.PW_BODY_STOP,
-        ba_cloth_gpu.MSL_BODY_STOP,
-        ba_cloth_gpu.SPV_BODY_STOP_B64,
+        zst_body_stop,
     )?
 }
 
@@ -925,14 +925,14 @@ priv fn bdy_ensure_stop_heavy(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_stop_heavy: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_STOP_HEAVY_ZST } else { ba_cloth_gpu.SPV_BODY_STOP_HEAVY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_stop_heavy(),
         ba_cloth_gpu.garment.PW_BODY_STOP_HEAVY,
-        ba_cloth_gpu.MSL_BODY_STOP_HEAVY,
-        ba_cloth_gpu.SPV_BODY_STOP_HEAVY_B64,
+        zst_body_stop_heavy,
     )?
 }
 
@@ -944,14 +944,14 @@ priv fn bdy_ensure_settle(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_settle: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_SETTLE_ZST } else { ba_cloth_gpu.SPV_BODY_SETTLE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_settle(),
         ba_cloth_gpu.garment.PW_BODY_SETTLE,
-        ba_cloth_gpu.MSL_BODY_SETTLE,
-        ba_cloth_gpu.SPV_BODY_SETTLE_B64,
+        zst_body_settle,
     )?
 }
 
@@ -963,14 +963,14 @@ priv fn bdy_ensure_plan_check(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_plan_check: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_PLAN_CHECK_ZST } else { ba_cloth_gpu.SPV_BODY_PLAN_CHECK_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_plan_check(),
         ba_cloth_gpu.garment.PW_BODY_PLAN_CHECK,
-        ba_cloth_gpu.MSL_BODY_PLAN_CHECK,
-        ba_cloth_gpu.SPV_BODY_PLAN_CHECK_B64,
+        zst_body_plan_check,
     )?
 }
 
@@ -982,14 +982,14 @@ priv fn bdy_ensure_plan_plan(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_plan_plan: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_PLAN_PLAN_ZST } else { ba_cloth_gpu.SPV_BODY_PLAN_PLAN_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_plan_plan(),
         ba_cloth_gpu.garment.PW_BODY_PLAN_PLAN,
-        ba_cloth_gpu.MSL_BODY_PLAN_PLAN,
-        ba_cloth_gpu.SPV_BODY_PLAN_PLAN_B64,
+        zst_body_plan_plan,
     )?
 }
 
@@ -1001,14 +1001,14 @@ priv fn bdy_ensure_plan_heavy(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_plan_plan_heavy: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_PLAN_PLAN_HEAVY_ZST } else { ba_cloth_gpu.SPV_BODY_PLAN_PLAN_HEAVY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_plan_plan_heavy(),
         ba_cloth_gpu.garment.PW_BODY_PLAN_PLAN_HEAVY,
-        ba_cloth_gpu.MSL_BODY_PLAN_PLAN_HEAVY,
-        ba_cloth_gpu.SPV_BODY_PLAN_PLAN_HEAVY_B64,
+        zst_body_plan_plan_heavy,
     )?
 }
 
@@ -1020,14 +1020,14 @@ priv fn bdy_ensure_sharpen(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_sharp_sharpen: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_SHARP_SHARPEN_ZST } else { ba_cloth_gpu.SPV_BODY_SHARP_SHARPEN_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_sharp_sharpen(),
         ba_cloth_gpu.garment.PW_BODY_SHARP_SHARPEN,
-        ba_cloth_gpu.MSL_BODY_SHARP_SHARPEN,
-        ba_cloth_gpu.SPV_BODY_SHARP_SHARPEN_B64,
+        zst_body_sharp_sharpen,
     )?
 }
 
@@ -1039,14 +1039,14 @@ priv fn bdy_ensure_sharpen_corners(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_sharp_sharpen_corners: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_SHARP_SHARPEN_CORNERS_ZST } else { ba_cloth_gpu.SPV_BODY_SHARP_SHARPEN_CORNERS_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_sharp_sharpen_corners(),
         ba_cloth_gpu.garment.PW_BODY_SHARP_SHARPEN_CORNERS,
-        ba_cloth_gpu.MSL_BODY_SHARP_SHARPEN_CORNERS,
-        ba_cloth_gpu.SPV_BODY_SHARP_SHARPEN_CORNERS_B64,
+        zst_body_sharp_sharpen_corners,
     )?
 }
 
@@ -1058,14 +1058,14 @@ priv fn bdy_ensure_fence(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_fence_fence: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_FENCE_FENCE_ZST } else { ba_cloth_gpu.SPV_BODY_FENCE_FENCE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_fence_fence(),
         ba_cloth_gpu.garment.PW_BODY_FENCE_FENCE,
-        ba_cloth_gpu.MSL_BODY_FENCE_FENCE,
-        ba_cloth_gpu.SPV_BODY_FENCE_FENCE_B64,
+        zst_body_fence_fence,
     )?
 }
 
@@ -1077,14 +1077,14 @@ priv fn bdy_ensure_fence_heavy(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_fence_fence_heavy: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_FENCE_FENCE_HEAVY_ZST } else { ba_cloth_gpu.SPV_BODY_FENCE_FENCE_HEAVY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_fence_fence_heavy(),
         ba_cloth_gpu.garment.PW_BODY_FENCE_FENCE_HEAVY,
-        ba_cloth_gpu.MSL_BODY_FENCE_FENCE_HEAVY,
-        ba_cloth_gpu.SPV_BODY_FENCE_FENCE_HEAVY_B64,
+        zst_body_fence_fence_heavy,
     )?
 }
 
@@ -1096,14 +1096,14 @@ priv fn bdy_ensure_release(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_body_fence_release: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_BODY_FENCE_RELEASE_ZST } else { ba_cloth_gpu.SPV_BODY_FENCE_RELEASE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_body_fence_release(),
         ba_cloth_gpu.garment.PW_BODY_FENCE_RELEASE,
-        ba_cloth_gpu.MSL_BODY_FENCE_RELEASE,
-        ba_cloth_gpu.SPV_BODY_FENCE_RELEASE_B64,
+        zst_body_fence_release,
     )?
 }
 

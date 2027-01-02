@@ -269,14 +269,14 @@ priv fn chm_ensure_measure(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_chamber_measure: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CHAMBER_MEASURE_ZST } else { ba_cloth_gpu.SPV_CHAMBER_MEASURE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_chamber_measure(),
         ba_cloth_gpu.garment.PW_CHAMBER_MEASURE,
-        ba_cloth_gpu.MSL_CHAMBER_MEASURE,
-        ba_cloth_gpu.SPV_CHAMBER_MEASURE_B64,
+        zst_chamber_measure,
     )?
 }
 
@@ -288,14 +288,14 @@ priv fn chm_ensure_gather(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_chamber_gather: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CHAMBER_GATHER_ZST } else { ba_cloth_gpu.SPV_CHAMBER_GATHER_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_chamber_gather(),
         ba_cloth_gpu.garment.PW_CHAMBER_GATHER,
-        ba_cloth_gpu.MSL_CHAMBER_GATHER,
-        ba_cloth_gpu.SPV_CHAMBER_GATHER_B64,
+        zst_chamber_gather,
     )?
 }
 
@@ -307,14 +307,14 @@ priv fn chm_ensure_add(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_chamber_add: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CHAMBER_ADD_ZST } else { ba_cloth_gpu.SPV_CHAMBER_ADD_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_chamber_add(),
         ba_cloth_gpu.garment.PW_CHAMBER_ADD,
-        ba_cloth_gpu.MSL_CHAMBER_ADD,
-        ba_cloth_gpu.SPV_CHAMBER_ADD_B64,
+        zst_chamber_add,
     )?
 }
 
@@ -326,14 +326,14 @@ priv fn chm_ensure_balance(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_chamber_balance: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CHAMBER_BALANCE_ZST } else { ba_cloth_gpu.SPV_CHAMBER_BALANCE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_chamber_balance(),
         ba_cloth_gpu.garment.PW_CHAMBER_BALANCE,
-        ba_cloth_gpu.MSL_CHAMBER_BALANCE,
-        ba_cloth_gpu.SPV_CHAMBER_BALANCE_B64,
+        zst_chamber_balance,
     )?
 }
 
@@ -345,14 +345,14 @@ priv fn chm_ensure_inflate(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_chamber_inflate: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CHAMBER_INFLATE_ZST } else { ba_cloth_gpu.SPV_CHAMBER_INFLATE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_chamber_inflate(),
         ba_cloth_gpu.garment.PW_CHAMBER_INFLATE,
-        ba_cloth_gpu.MSL_CHAMBER_INFLATE,
-        ba_cloth_gpu.SPV_CHAMBER_INFLATE_B64,
+        zst_chamber_inflate,
     )?
 }
 

@@ -471,57 +471,57 @@ priv fn slv_register_kernels(
     mut cache: KernelCache,
     solid: bool,
 ) -> slv_Sigs needs { graphics.gpu.Gpu } fails { Error } {
-    let predict = cache.ensure_prog(
+    let zst_cloth_predict: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CLOTH_PREDICT_ZST } else { ba_cloth_gpu.SPV_CLOTH_PREDICT_ZST }
+    let predict = cache.ensure_prog_zst(
         mut runner,
         "cloth.predict",
         prog_cloth_predict(),
         PW_CLOTH_PREDICT,
-        MSL_CLOTH_PREDICT,
-        SPV_CLOTH_PREDICT_B64,
+        zst_cloth_predict,
     )?
-    let scatter = cache.ensure_prog(
+    let zst_cloth_scatter: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CLOTH_SCATTER_ZST } else { ba_cloth_gpu.SPV_CLOTH_SCATTER_ZST }
+    let scatter = cache.ensure_prog_zst(
         mut runner,
         "cloth.scatter",
         prog_cloth_scatter(),
         PW_CLOTH_SCATTER,
-        MSL_CLOTH_SCATTER,
-        SPV_CLOTH_SCATTER_B64,
+        zst_cloth_scatter,
     )?
-    let finish = cache.ensure_prog(
+    let zst_cloth_finish: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CLOTH_FINISH_ZST } else { ba_cloth_gpu.SPV_CLOTH_FINISH_ZST }
+    let finish = cache.ensure_prog_zst(
         mut runner,
         "cloth.finish",
         prog_cloth_finish(),
         PW_CLOTH_FINISH,
-        MSL_CLOTH_FINISH,
-        SPV_CLOTH_FINISH_B64,
+        zst_cloth_finish,
     )?
     let project = if solid {
-        cache.ensure_prog(
+        let zst_tet_tetra: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_TET_TETRA_ZST } else { ba_cloth_gpu.SPV_TET_TETRA_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.tet.tetra",
             prog_tet_tetra(),
             PW_TET_TETRA,
-            MSL_TET_TETRA,
-            SPV_TET_TETRA_B64,
+            zst_tet_tetra,
         )?
     } else {
-        cache.ensure_prog(
+        let zst_fabric_distance_rule: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_FABRIC_DISTANCE_RULE_ZST } else { ba_cloth_gpu.SPV_FABRIC_DISTANCE_RULE_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.fabric.distance_rule",
             prog_fabric_distance_rule(),
             PW_FABRIC_DISTANCE_RULE,
-            MSL_FABRIC_DISTANCE_RULE,
-            SPV_FABRIC_DISTANCE_RULE_B64,
+            zst_fabric_distance_rule,
         )?
     }
     let transfer = if solid {
-        cache.ensure_prog(
+        let zst_tet_embed: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_TET_EMBED_ZST } else { ba_cloth_gpu.SPV_TET_EMBED_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.tet.embed",
             prog_tet_embed(),
             PW_TET_EMBED,
-            MSL_TET_EMBED,
-            SPV_TET_EMBED_B64,
+            zst_tet_embed,
         )?
     } else {
         predict.clone()
@@ -529,121 +529,121 @@ priv fn slv_register_kernels(
     let resolve = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_cloth_resolve: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CLOTH_RESOLVE_ZST } else { ba_cloth_gpu.SPV_CLOTH_RESOLVE_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.resolve",
             prog_cloth_resolve(),
             PW_CLOTH_RESOLVE,
-            MSL_CLOTH_RESOLVE,
-            SPV_CLOTH_RESOLVE_B64,
+            zst_cloth_resolve,
         )?
     }
     let freeze = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_cloth_freeze: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CLOTH_FREEZE_ZST } else { ba_cloth_gpu.SPV_CLOTH_FREEZE_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.freeze",
             prog_cloth_freeze(),
             PW_CLOTH_FREEZE,
-            MSL_CLOTH_FREEZE,
-            SPV_CLOTH_FREEZE_B64,
+            zst_cloth_freeze,
         )?
     }
     let hinge = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_fabric_hinge: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_FABRIC_HINGE_ZST } else { ba_cloth_gpu.SPV_FABRIC_HINGE_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.fabric.hinge",
             prog_fabric_hinge(),
             PW_FABRIC_HINGE,
-            MSL_FABRIC_HINGE,
-            SPV_FABRIC_HINGE_B64,
+            zst_fabric_hinge,
         )?
     }
     let polish = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_fabric_polish: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_FABRIC_POLISH_ZST } else { ba_cloth_gpu.SPV_FABRIC_POLISH_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.fabric.polish",
             prog_fabric_polish(),
             PW_FABRIC_POLISH,
-            MSL_FABRIC_POLISH,
-            SPV_FABRIC_POLISH_B64,
+            zst_fabric_polish,
         )?
     }
     let residual = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_fabric_residual: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_FABRIC_RESIDUAL_ZST } else { ba_cloth_gpu.SPV_FABRIC_RESIDUAL_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.fabric.residual",
             prog_fabric_residual(),
             PW_FABRIC_RESIDUAL,
-            MSL_FABRIC_RESIDUAL,
-            SPV_FABRIC_RESIDUAL_B64,
+            zst_fabric_residual,
         )?
     }
     let recover = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_fabric_recover: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_FABRIC_RECOVER_ZST } else { ba_cloth_gpu.SPV_FABRIC_RECOVER_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.fabric.recover",
             prog_fabric_recover(),
             PW_FABRIC_RECOVER,
-            MSL_FABRIC_RECOVER,
-            SPV_FABRIC_RECOVER_B64,
+            zst_fabric_recover,
         )?
     }
     let strain = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_fabric_strain: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_FABRIC_STRAIN_ZST } else { ba_cloth_gpu.SPV_FABRIC_STRAIN_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.fabric.strain",
             prog_fabric_strain(),
             PW_FABRIC_STRAIN,
-            MSL_FABRIC_STRAIN,
-            SPV_FABRIC_STRAIN_B64,
+            zst_fabric_strain,
         )?
     }
     let accelerate = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_cloth_accelerate: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CLOTH_ACCELERATE_ZST } else { ba_cloth_gpu.SPV_CLOTH_ACCELERATE_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.accelerate",
             prog_cloth_accelerate(),
             PW_CLOTH_ACCELERATE,
-            MSL_CLOTH_ACCELERATE,
-            SPV_CLOTH_ACCELERATE_B64,
+            zst_cloth_accelerate,
         )?
     }
     let refresh = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_cloth_refresh: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CLOTH_REFRESH_ZST } else { ba_cloth_gpu.SPV_CLOTH_REFRESH_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.refresh",
             prog_cloth_refresh(),
             PW_CLOTH_REFRESH,
-            MSL_CLOTH_REFRESH,
-            SPV_CLOTH_REFRESH_B64,
+            zst_cloth_refresh,
         )?
     }
     let curvature = if solid {
         predict.clone()
     } else {
-        cache.ensure_prog(
+        let zst_fabric_curvature: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_FABRIC_CURVATURE_ZST } else { ba_cloth_gpu.SPV_FABRIC_CURVATURE_ZST }
+        cache.ensure_prog_zst(
             mut runner,
             "cloth.fabric.curvature",
             prog_fabric_curvature(),
             PW_FABRIC_CURVATURE,
-            MSL_FABRIC_CURVATURE,
-            SPV_FABRIC_CURVATURE_B64,
+            zst_fabric_curvature,
         )?
     }
     slv_Sigs {

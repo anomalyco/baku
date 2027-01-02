@@ -306,118 +306,358 @@ priv fn kr_param_words_of(name: str) -> u32 {
     SOLVER_UBO_WORDS
 }
 
-priv fn kr_meta(name: str) -> (str, str, str, str, [u32; 3]) fails { SnowError } {
+priv fn kr_meta(name: str) -> (str, str, [u32; 3]) fails { SnowError } {
     match name {
-        "grid_settle" => ("core", HASH_GRID_SETTLE.clone(), MSL_GRID_SETTLE.clone(), SPV_GRID_SETTLE_B64.clone(), [64u32, 1u32, 1u32])
-        "step_advance" => ("core", HASH_STEP_ADVANCE.clone(), MSL_STEP_ADVANCE.clone(), SPV_STEP_ADVANCE_B64.clone(), [64u32, 1u32, 1u32])
-        "step_observe" => ("core", HASH_STEP_OBSERVE.clone(), MSL_STEP_OBSERVE.clone(), SPV_STEP_OBSERVE_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_step_advance" => ("core", HASH_COUPLE_STEP_ADVANCE.clone(), MSL_COUPLE_STEP_ADVANCE.clone(), SPV_COUPLE_STEP_ADVANCE_B64.clone(), [64u32, 1u32, 1u32])
-        "deform_sdf_build_narrow_band" => ("core", HASH_DEFORM_SDF_BUILD_NARROW_BAND.clone(), MSL_DEFORM_SDF_BUILD_NARROW_BAND.clone(), SPV_DEFORM_SDF_BUILD_NARROW_BAND_B64.clone(), [64u32, 1u32, 1u32])
-        "contact_accumulate" => ("core", HASH_CONTACT_ACCUMULATE.clone(), MSL_CONTACT_ACCUMULATE.clone(), SPV_CONTACT_ACCUMULATE_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_begin" => ("layout", HASH_LAYOUT_BEGIN.clone(), MSL_LAYOUT_BEGIN.clone(), SPV_LAYOUT_BEGIN_B64.clone(), [1u32, 1u32, 1u32])
-        "layout_forget" => ("layout", HASH_LAYOUT_FORGET.clone(), MSL_LAYOUT_FORGET.clone(), SPV_LAYOUT_FORGET_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_claim" => ("layout", HASH_LAYOUT_CLAIM.clone(), MSL_LAYOUT_CLAIM.clone(), SPV_LAYOUT_CLAIM_B64.clone(), [256u32, 1u32, 1u32])
-        "layout_plan" => ("layout", HASH_LAYOUT_PLAN.clone(), MSL_LAYOUT_PLAN.clone(), SPV_LAYOUT_PLAN_B64.clone(), [1u32, 1u32, 1u32])
-        "layout_number" => ("layout", HASH_LAYOUT_NUMBER.clone(), MSL_LAYOUT_NUMBER.clone(), SPV_LAYOUT_NUMBER_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_count" => ("layout", HASH_LAYOUT_COUNT.clone(), MSL_LAYOUT_COUNT.clone(), SPV_LAYOUT_COUNT_B64.clone(), [256u32, 1u32, 1u32])
-        "layout_scan_bins" => ("layout", HASH_LAYOUT_SCAN_BINS.clone(), MSL_LAYOUT_SCAN_BINS.clone(), SPV_LAYOUT_SCAN_BINS_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_scan_chunk" => ("layout", HASH_LAYOUT_SCAN_CHUNK.clone(), MSL_LAYOUT_SCAN_CHUNK.clone(), SPV_LAYOUT_SCAN_CHUNK_B64.clone(), [256u32, 1u32, 1u32])
-        "layout_scan_top" => ("layout", HASH_LAYOUT_SCAN_TOP.clone(), MSL_LAYOUT_SCAN_TOP.clone(), SPV_LAYOUT_SCAN_TOP_B64.clone(), [1u32, 1u32, 1u32])
-        "layout_scan_block" => ("layout", HASH_LAYOUT_SCAN_BLOCK.clone(), MSL_LAYOUT_SCAN_BLOCK.clone(), SPV_LAYOUT_SCAN_BLOCK_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_move_particles" => ("layout", HASH_LAYOUT_MOVE_PARTICLES.clone(), MSL_LAYOUT_MOVE_PARTICLES.clone(), SPV_LAYOUT_MOVE_PARTICLES_B64.clone(), [256u32, 1u32, 1u32])
-        "layout_halo" => ("layout", HASH_LAYOUT_HALO.clone(), MSL_LAYOUT_HALO.clone(), SPV_LAYOUT_HALO_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_number_halo" => ("layout", HASH_LAYOUT_NUMBER_HALO.clone(), MSL_LAYOUT_NUMBER_HALO.clone(), SPV_LAYOUT_NUMBER_HALO_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_link" => ("layout", HASH_LAYOUT_LINK.clone(), MSL_LAYOUT_LINK.clone(), SPV_LAYOUT_LINK_B64.clone(), [64u32, 1u32, 1u32])
-        "layout_reach" => ("layout", HASH_LAYOUT_REACH.clone(), MSL_LAYOUT_REACH.clone(), SPV_LAYOUT_REACH_B64.clone(), [64u32, 1u32, 1u32])
-        "full_begin" => ("layout", HASH_FULL_BEGIN.clone(), MSL_FULL_BEGIN.clone(), SPV_FULL_BEGIN_B64.clone(), [1u32, 1u32, 1u32])
-        "full_forget" => ("layout", HASH_FULL_FORGET.clone(), MSL_FULL_FORGET.clone(), SPV_FULL_FORGET_B64.clone(), [64u32, 1u32, 1u32])
-        "full_claim" => ("layout", HASH_FULL_CLAIM.clone(), MSL_FULL_CLAIM.clone(), SPV_FULL_CLAIM_B64.clone(), [256u32, 1u32, 1u32])
-        "full_plan" => ("layout", HASH_FULL_PLAN.clone(), MSL_FULL_PLAN.clone(), SPV_FULL_PLAN_B64.clone(), [1u32, 1u32, 1u32])
-        "full_measure" => ("layout", HASH_FULL_MEASURE.clone(), MSL_FULL_MEASURE.clone(), SPV_FULL_MEASURE_B64.clone(), [256u32, 1u32, 1u32])
-        "full_classify" => ("layout", HASH_FULL_CLASSIFY.clone(), MSL_FULL_CLASSIFY.clone(), SPV_FULL_CLASSIFY_B64.clone(), [64u32, 1u32, 1u32])
-        "full_wake_near" => ("layout", HASH_FULL_WAKE_NEAR.clone(), MSL_FULL_WAKE_NEAR.clone(), SPV_FULL_WAKE_NEAR_B64.clone(), [64u32, 1u32, 1u32])
-        "full_hold_ring" => ("layout", HASH_FULL_HOLD_RING.clone(), MSL_FULL_HOLD_RING.clone(), SPV_FULL_HOLD_RING_B64.clone(), [64u32, 1u32, 1u32])
-        "full_order" => ("layout", HASH_FULL_ORDER.clone(), MSL_FULL_ORDER.clone(), SPV_FULL_ORDER_B64.clone(), [64u32, 1u32, 1u32])
-        "full_zero_cells" => ("layout", HASH_FULL_ZERO_CELLS.clone(), MSL_FULL_ZERO_CELLS.clone(), SPV_FULL_ZERO_CELLS_B64.clone(), [256u32, 1u32, 1u32])
-        "full_count" => ("layout", HASH_FULL_COUNT.clone(), MSL_FULL_COUNT.clone(), SPV_FULL_COUNT_B64.clone(), [256u32, 1u32, 1u32])
-        "full_scan_cells" => ("layout", HASH_FULL_SCAN_CELLS.clone(), MSL_FULL_SCAN_CELLS.clone(), SPV_FULL_SCAN_CELLS_B64.clone(), [256u32, 1u32, 1u32])
-        "full_scan_chunks" => ("layout", HASH_FULL_SCAN_CHUNKS.clone(), MSL_FULL_SCAN_CHUNKS.clone(), SPV_FULL_SCAN_CHUNKS_B64.clone(), [256u32, 1u32, 1u32])
-        "full_scan_top" => ("layout", HASH_FULL_SCAN_TOP.clone(), MSL_FULL_SCAN_TOP.clone(), SPV_FULL_SCAN_TOP_B64.clone(), [1u32, 1u32, 1u32])
-        "full_scan_finish" => ("layout", HASH_FULL_SCAN_FINISH.clone(), MSL_FULL_SCAN_FINISH.clone(), SPV_FULL_SCAN_FINISH_B64.clone(), [256u32, 1u32, 1u32])
-        "full_move_particles" => ("layout", HASH_FULL_MOVE_PARTICLES.clone(), MSL_FULL_MOVE_PARTICLES.clone(), SPV_FULL_MOVE_PARTICLES_B64.clone(), [256u32, 1u32, 1u32])
-        "full_count_halo" => ("layout", HASH_FULL_COUNT_HALO.clone(), MSL_FULL_COUNT_HALO.clone(), SPV_FULL_COUNT_HALO_B64.clone(), [64u32, 1u32, 1u32])
-        "full_finish" => ("layout", HASH_FULL_FINISH.clone(), MSL_FULL_FINISH.clone(), SPV_FULL_FINISH_B64.clone(), [1u32, 1u32, 1u32])
-        "mesh_forget" => ("mesh", HASH_MESH_FORGET.clone(), MSL_MESH_FORGET.clone(), SPV_MESH_FORGET_B64.clone(), [64u32, 1u32, 1u32])
-        "mesh_begin" => ("mesh", HASH_MESH_BEGIN.clone(), MSL_MESH_BEGIN.clone(), SPV_MESH_BEGIN_B64.clone(), [1u32, 1u32, 1u32])
-        "mesh_mark_full" => ("mesh", HASH_MESH_MARK_FULL.clone(), MSL_MESH_MARK_FULL.clone(), SPV_MESH_MARK_FULL_B64.clone(), [64u32, 1u32, 1u32])
-        "mesh_mark_interior" => ("mesh", HASH_MESH_MARK_INTERIOR.clone(), MSL_MESH_MARK_INTERIOR.clone(), SPV_MESH_MARK_INTERIOR_B64.clone(), [64u32, 1u32, 1u32])
-        "mesh_claim" => ("mesh", HASH_MESH_CLAIM.clone(), MSL_MESH_CLAIM.clone(), SPV_MESH_CLAIM_B64.clone(), [64u32, 1u32, 1u32])
-        "mesh_number" => ("mesh", HASH_MESH_NUMBER.clone(), MSL_MESH_NUMBER.clone(), SPV_MESH_NUMBER_B64.clone(), [64u32, 1u32, 1u32])
-        "mesh_plan" => ("mesh", HASH_MESH_PLAN.clone(), MSL_MESH_PLAN.clone(), SPV_MESH_PLAN_B64.clone(), [1u32, 1u32, 1u32])
-        "mesh_splat" => ("mesh", HASH_MESH_SPLAT.clone(), MSL_MESH_SPLAT.clone(), SPV_MESH_SPLAT_B64.clone(), [128u32, 1u32, 1u32])
-        "mesh_relax" => ("mesh", HASH_MESH_RELAX.clone(), MSL_MESH_RELAX.clone(), SPV_MESH_RELAX_B64.clone(), [128u32, 1u32, 1u32])
-        "mesh_classify" => ("mesh", HASH_MESH_CLASSIFY.clone(), MSL_MESH_CLASSIFY.clone(), SPV_MESH_CLASSIFY_B64.clone(), [128u32, 1u32, 1u32])
-        "mesh_scan_chunk" => ("mesh", HASH_MESH_SCAN_CHUNK.clone(), MSL_MESH_SCAN_CHUNK.clone(), SPV_MESH_SCAN_CHUNK_B64.clone(), [256u32, 1u32, 1u32])
-        "mesh_scan_top" => ("mesh", HASH_MESH_SCAN_TOP.clone(), MSL_MESH_SCAN_TOP.clone(), SPV_MESH_SCAN_TOP_B64.clone(), [1u32, 1u32, 1u32])
-        "mesh_scan_finish" => ("mesh", HASH_MESH_SCAN_FINISH.clone(), MSL_MESH_SCAN_FINISH.clone(), SPV_MESH_SCAN_FINISH_B64.clone(), [64u32, 1u32, 1u32])
-        "mesh_emit_vertices" => ("mesh", HASH_MESH_EMIT_VERTICES.clone(), MSL_MESH_EMIT_VERTICES.clone(), SPV_MESH_EMIT_VERTICES_B64.clone(), [128u32, 1u32, 1u32])
-        "mesh_emit_triangles" => ("mesh", HASH_MESH_EMIT_TRIANGLES.clone(), MSL_MESH_EMIT_TRIANGLES.clone(), SPV_MESH_EMIT_TRIANGLES_B64.clone(), [128u32, 1u32, 1u32])
-        "couple_mesh_emit_vertices" => ("mesh", HASH_COUPLE_MESH_EMIT_VERTICES.clone(), MSL_COUPLE_MESH_EMIT_VERTICES.clone(), SPV_COUPLE_MESH_EMIT_VERTICES_B64.clone(), [128u32, 1u32, 1u32])
-        "refine_init_verts" => ("refine", HASH_REFINE_INIT_VERTS.clone(), MSL_REFINE_INIT_VERTS.clone(), SPV_REFINE_INIT_VERTS_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_init_verts_stain" => ("refine", HASH_REFINE_INIT_VERTS_STAIN.clone(), MSL_REFINE_INIT_VERTS_STAIN.clone(), SPV_REFINE_INIT_VERTS_STAIN_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_plan_stain" => ("refine", HASH_REFINE_PLAN_STAIN.clone(), MSL_REFINE_PLAN_STAIN.clone(), SPV_REFINE_PLAN_STAIN_B64.clone(), [1u32, 1u32, 1u32])
-        "refine_flip_quads" => ("refine", HASH_REFINE_FLIP_QUADS.clone(), MSL_REFINE_FLIP_QUADS.clone(), SPV_REFINE_FLIP_QUADS_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_count_v2t" => ("refine", HASH_REFINE_COUNT_V2T.clone(), MSL_REFINE_COUNT_V2T.clone(), SPV_REFINE_COUNT_V2T_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_scan_v2t_chunk" => ("refine", HASH_REFINE_SCAN_V2T_CHUNK.clone(), MSL_REFINE_SCAN_V2T_CHUNK.clone(), SPV_REFINE_SCAN_V2T_CHUNK_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_scan_v2t_mid" => ("refine", HASH_REFINE_SCAN_V2T_MID.clone(), MSL_REFINE_SCAN_V2T_MID.clone(), SPV_REFINE_SCAN_V2T_MID_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_scan_v2t_top" => ("refine", HASH_REFINE_SCAN_V2T_TOP.clone(), MSL_REFINE_SCAN_V2T_TOP.clone(), SPV_REFINE_SCAN_V2T_TOP_B64.clone(), [1u32, 1u32, 1u32])
-        "refine_scan_v2t_finish" => ("refine", HASH_REFINE_SCAN_V2T_FINISH.clone(), MSL_REFINE_SCAN_V2T_FINISH.clone(), SPV_REFINE_SCAN_V2T_FINISH_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_fill_v2t" => ("refine", HASH_REFINE_FILL_V2T.clone(), MSL_REFINE_FILL_V2T.clone(), SPV_REFINE_FILL_V2T_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_build_adj_and_normals" => ("refine", HASH_REFINE_BUILD_ADJ_AND_NORMALS.clone(), MSL_REFINE_BUILD_ADJ_AND_NORMALS.clone(), SPV_REFINE_BUILD_ADJ_AND_NORMALS_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_filter_normals" => ("refine", HASH_REFINE_FILTER_NORMALS.clone(), MSL_REFINE_FILTER_NORMALS.clone(), SPV_REFINE_FILTER_NORMALS_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_project_verts" => ("refine", HASH_REFINE_PROJECT_VERTS.clone(), MSL_REFINE_PROJECT_VERTS.clone(), SPV_REFINE_PROJECT_VERTS_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_finalize_normals" => ("refine", HASH_REFINE_FINALIZE_NORMALS.clone(), MSL_REFINE_FINALIZE_NORMALS.clone(), SPV_REFINE_FINALIZE_NORMALS_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_compute_cot_weights" => ("refine", HASH_REFINE_COMPUTE_COT_WEIGHTS.clone(), MSL_REFINE_COMPUTE_COT_WEIGHTS.clone(), SPV_REFINE_COMPUTE_COT_WEIGHTS_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_diffuse_state" => ("refine", HASH_REFINE_DIFFUSE_STATE.clone(), MSL_REFINE_DIFFUSE_STATE.clone(), SPV_REFINE_DIFFUSE_STATE_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_diffuse_stain_wet" => ("refine", HASH_REFINE_DIFFUSE_STAIN_WET.clone(), MSL_REFINE_DIFFUSE_STAIN_WET.clone(), SPV_REFINE_DIFFUSE_STAIN_WET_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_diffuse_stain_only" => ("refine", HASH_REFINE_DIFFUSE_STAIN_ONLY.clone(), MSL_REFINE_DIFFUSE_STAIN_ONLY.clone(), SPV_REFINE_DIFFUSE_STAIN_ONLY_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_unpremultiply_stain" => ("refine", HASH_REFINE_UNPREMULTIPLY_STAIN.clone(), MSL_REFINE_UNPREMULTIPLY_STAIN.clone(), SPV_REFINE_UNPREMULTIPLY_STAIN_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_dilate_stain_rgb" => ("refine", HASH_REFINE_DILATE_STAIN_RGB.clone(), MSL_REFINE_DILATE_STAIN_RGB.clone(), SPV_REFINE_DILATE_STAIN_RGB_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_pack_refined" => ("refine", HASH_REFINE_PACK_REFINED.clone(), MSL_REFINE_PACK_REFINED.clone(), SPV_REFINE_PACK_REFINED_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_pack_refined_stain" => ("refine", HASH_REFINE_PACK_REFINED_STAIN.clone(), MSL_REFINE_PACK_REFINED_STAIN.clone(), SPV_REFINE_PACK_REFINED_STAIN_B64.clone(), [256u32, 1u32, 1u32])
-        "refine_block_hash" => ("refine", HASH_REFINE_BLOCK_HASH.clone(), MSL_REFINE_BLOCK_HASH.clone(), SPV_REFINE_BLOCK_HASH_B64.clone(), [64u32, 1u32, 1u32])
-        "refine_block_hash_coupled" => ("refine", HASH_REFINE_BLOCK_HASH_COUPLED.clone(), MSL_REFINE_BLOCK_HASH_COUPLED.clone(), SPV_REFINE_BLOCK_HASH_COUPLED_B64.clone(), [64u32, 1u32, 1u32])
-        "air_seed_flakes" => ("air", HASH_AIR_SEED_FLAKES.clone(), MSL_AIR_SEED_FLAKES.clone(), SPV_AIR_SEED_FLAKES_B64.clone(), [64u32, 1u32, 1u32])
-        "air_flakes" => ("air", HASH_AIR_FLAKES.clone(), MSL_AIR_FLAKES.clone(), SPV_AIR_FLAKES_B64.clone(), [64u32, 1u32, 1u32])
-        "air_shed" => ("air", HASH_AIR_SHED.clone(), MSL_AIR_SHED.clone(), SPV_AIR_SHED_B64.clone(), [256u32, 1u32, 1u32])
-        "air_grains" => ("air", HASH_AIR_GRAINS.clone(), MSL_AIR_GRAINS.clone(), SPV_AIR_GRAINS_B64.clone(), [64u32, 1u32, 1u32])
-        "air_deposit" => ("air", HASH_AIR_DEPOSIT.clone(), MSL_AIR_DEPOSIT.clone(), SPV_AIR_DEPOSIT_B64.clone(), [64u32, 1u32, 1u32])
-        "air_keep" => ("air", HASH_AIR_KEEP.clone(), MSL_AIR_KEEP.clone(), SPV_AIR_KEEP_B64.clone(), [64u32, 1u32, 1u32])
-        "air_finish" => ("air", HASH_AIR_FINISH.clone(), MSL_AIR_FINISH.clone(), SPV_AIR_FINISH_B64.clone(), [1u32, 1u32, 1u32])
-        "wind_init" => ("air", HASH_WIND_INIT.clone(), MSL_WIND_INIT.clone(), SPV_WIND_INIT_B64.clone(), [256u32, 1u32, 1u32])
-        "wind_voxelise" => ("air", HASH_WIND_VOXELISE.clone(), MSL_WIND_VOXELISE.clone(), SPV_WIND_VOXELISE_B64.clone(), [256u32, 1u32, 1u32])
-        "wind_advect_forward" => ("air", HASH_WIND_ADVECT_FORWARD.clone(), MSL_WIND_ADVECT_FORWARD.clone(), SPV_WIND_ADVECT_FORWARD_B64.clone(), [256u32, 1u32, 1u32])
-        "wind_advect_correct" => ("air", HASH_WIND_ADVECT_CORRECT.clone(), MSL_WIND_ADVECT_CORRECT.clone(), SPV_WIND_ADVECT_CORRECT_B64.clone(), [256u32, 1u32, 1u32])
-        "wind_diverge" => ("air", HASH_WIND_DIVERGE.clone(), MSL_WIND_DIVERGE.clone(), SPV_WIND_DIVERGE_B64.clone(), [256u32, 1u32, 1u32])
-        "wind_pressure_red" => ("air", HASH_WIND_PRESSURE_RED.clone(), MSL_WIND_PRESSURE_RED.clone(), SPV_WIND_PRESSURE_RED_B64.clone(), [256u32, 1u32, 1u32])
-        "wind_pressure_black" => ("air", HASH_WIND_PRESSURE_BLACK.clone(), MSL_WIND_PRESSURE_BLACK.clone(), SPV_WIND_PRESSURE_BLACK_B64.clone(), [256u32, 1u32, 1u32])
-        "wind_project" => ("air", HASH_WIND_PROJECT.clone(), MSL_WIND_PROJECT.clone(), SPV_WIND_PROJECT_B64.clone(), [256u32, 1u32, 1u32])
-        "couple_init_pore_grid" => ("couple", HASH_COUPLE_INIT_PORE_GRID.clone(), MSL_COUPLE_INIT_PORE_GRID.clone(), SPV_COUPLE_INIT_PORE_GRID_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_move_wet_layout" => ("couple", HASH_COUPLE_MOVE_WET_LAYOUT.clone(), MSL_COUPLE_MOVE_WET_LAYOUT.clone(), SPV_COUPLE_MOVE_WET_LAYOUT_B64.clone(), [256u32, 1u32, 1u32])
-        "couple_move_wet_full" => ("couple", HASH_COUPLE_MOVE_WET_FULL.clone(), MSL_COUPLE_MOVE_WET_FULL.clone(), SPV_COUPLE_MOVE_WET_FULL_B64.clone(), [256u32, 1u32, 1u32])
-        "couple_snow_to_liquid_splat" => ("couple", HASH_COUPLE_SNOW_TO_LIQUID_SPLAT.clone(), MSL_COUPLE_SNOW_TO_LIQUID_SPLAT.clone(), SPV_COUPLE_SNOW_TO_LIQUID_SPLAT_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_snow_to_liquid_sdf" => ("couple", HASH_COUPLE_SNOW_TO_LIQUID_SDF.clone(), MSL_COUPLE_SNOW_TO_LIQUID_SDF.clone(), SPV_COUPLE_SNOW_TO_LIQUID_SDF_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_cool_free_liquid_particles" => ("couple", HASH_COUPLE_COOL_FREE_LIQUID_PARTICLES.clone(), MSL_COUPLE_COOL_FREE_LIQUID_PARTICLES.clone(), SPV_COUPLE_COOL_FREE_LIQUID_PARTICLES_B64.clone(), [128u32, 1u32, 1u32])
-        "couple_ingest_infiltration" => ("couple", HASH_COUPLE_INGEST_INFILTRATION.clone(), MSL_COUPLE_INGEST_INFILTRATION.clone(), SPV_COUPLE_INGEST_INFILTRATION_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_darcy_richards_step" => ("couple", HASH_COUPLE_DARCY_RICHARDS_STEP.clone(), MSL_COUPLE_DARCY_RICHARDS_STEP.clone(), SPV_COUPLE_DARCY_RICHARDS_STEP_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_stefan_enthalpy_step" => ("couple", HASH_COUPLE_STEFAN_ENTHALPY_STEP.clone(), MSL_COUPLE_STEFAN_ENTHALPY_STEP.clone(), SPV_COUPLE_STEFAN_ENTHALPY_STEP_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_wake_from_liquid" => ("couple", HASH_COUPLE_WAKE_FROM_LIQUID.clone(), MSL_COUPLE_WAKE_FROM_LIQUID.clone(), SPV_COUPLE_WAKE_FROM_LIQUID_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_liquid_to_snow_particles" => ("couple", HASH_COUPLE_LIQUID_TO_SNOW_PARTICLES.clone(), MSL_COUPLE_LIQUID_TO_SNOW_PARTICLES.clone(), SPV_COUPLE_LIQUID_TO_SNOW_PARTICLES_B64.clone(), [256u32, 1u32, 1u32])
-        "couple_commit_meltwater" => ("couple", HASH_COUPLE_COMMIT_MELTWATER.clone(), MSL_COUPLE_COMMIT_MELTWATER.clone(), SPV_COUPLE_COMMIT_MELTWATER_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_collect_dead_slots" => ("couple", HASH_COUPLE_COLLECT_DEAD_SLOTS.clone(), MSL_COUPLE_COLLECT_DEAD_SLOTS.clone(), SPV_COUPLE_COLLECT_DEAD_SLOTS_B64.clone(), [128u32, 1u32, 1u32])
-        "couple_exfiltrate_pore_liquid" => ("couple", HASH_COUPLE_EXFILTRATE_PORE_LIQUID.clone(), MSL_COUPLE_EXFILTRATE_PORE_LIQUID.clone(), SPV_COUPLE_EXFILTRATE_PORE_LIQUID_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_liquid_to_snow_grid" => ("couple", HASH_COUPLE_LIQUID_TO_SNOW_GRID.clone(), MSL_COUPLE_LIQUID_TO_SNOW_GRID.clone(), SPV_COUPLE_LIQUID_TO_SNOW_GRID_B64.clone(), [64u32, 1u32, 1u32])
-        "couple_wick_stain" => ("couple", HASH_COUPLE_WICK_STAIN.clone(), MSL_COUPLE_WICK_STAIN.clone(), SPV_COUPLE_WICK_STAIN_B64.clone(), [256u32, 1u32, 1u32])
+        "grid_settle" => ("core", HASH_GRID_SETTLE.clone(), [64u32, 1u32, 1u32])
+        "step_advance" => ("core", HASH_STEP_ADVANCE.clone(), [64u32, 1u32, 1u32])
+        "step_observe" => ("core", HASH_STEP_OBSERVE.clone(), [64u32, 1u32, 1u32])
+        "couple_step_advance" => ("core", HASH_COUPLE_STEP_ADVANCE.clone(), [64u32, 1u32, 1u32])
+        "deform_sdf_build_narrow_band" => ("core", HASH_DEFORM_SDF_BUILD_NARROW_BAND.clone(), [64u32, 1u32, 1u32])
+        "contact_accumulate" => ("core", HASH_CONTACT_ACCUMULATE.clone(), [64u32, 1u32, 1u32])
+        "layout_begin" => ("layout", HASH_LAYOUT_BEGIN.clone(), [1u32, 1u32, 1u32])
+        "layout_forget" => ("layout", HASH_LAYOUT_FORGET.clone(), [64u32, 1u32, 1u32])
+        "layout_claim" => ("layout", HASH_LAYOUT_CLAIM.clone(), [256u32, 1u32, 1u32])
+        "layout_plan" => ("layout", HASH_LAYOUT_PLAN.clone(), [1u32, 1u32, 1u32])
+        "layout_number" => ("layout", HASH_LAYOUT_NUMBER.clone(), [64u32, 1u32, 1u32])
+        "layout_count" => ("layout", HASH_LAYOUT_COUNT.clone(), [256u32, 1u32, 1u32])
+        "layout_scan_bins" => ("layout", HASH_LAYOUT_SCAN_BINS.clone(), [64u32, 1u32, 1u32])
+        "layout_scan_chunk" => ("layout", HASH_LAYOUT_SCAN_CHUNK.clone(), [256u32, 1u32, 1u32])
+        "layout_scan_top" => ("layout", HASH_LAYOUT_SCAN_TOP.clone(), [1u32, 1u32, 1u32])
+        "layout_scan_block" => ("layout", HASH_LAYOUT_SCAN_BLOCK.clone(), [64u32, 1u32, 1u32])
+        "layout_move_particles" => ("layout", HASH_LAYOUT_MOVE_PARTICLES.clone(), [256u32, 1u32, 1u32])
+        "layout_halo" => ("layout", HASH_LAYOUT_HALO.clone(), [64u32, 1u32, 1u32])
+        "layout_number_halo" => ("layout", HASH_LAYOUT_NUMBER_HALO.clone(), [64u32, 1u32, 1u32])
+        "layout_link" => ("layout", HASH_LAYOUT_LINK.clone(), [64u32, 1u32, 1u32])
+        "layout_reach" => ("layout", HASH_LAYOUT_REACH.clone(), [64u32, 1u32, 1u32])
+        "full_begin" => ("layout", HASH_FULL_BEGIN.clone(), [1u32, 1u32, 1u32])
+        "full_forget" => ("layout", HASH_FULL_FORGET.clone(), [64u32, 1u32, 1u32])
+        "full_claim" => ("layout", HASH_FULL_CLAIM.clone(), [256u32, 1u32, 1u32])
+        "full_plan" => ("layout", HASH_FULL_PLAN.clone(), [1u32, 1u32, 1u32])
+        "full_measure" => ("layout", HASH_FULL_MEASURE.clone(), [256u32, 1u32, 1u32])
+        "full_classify" => ("layout", HASH_FULL_CLASSIFY.clone(), [64u32, 1u32, 1u32])
+        "full_wake_near" => ("layout", HASH_FULL_WAKE_NEAR.clone(), [64u32, 1u32, 1u32])
+        "full_hold_ring" => ("layout", HASH_FULL_HOLD_RING.clone(), [64u32, 1u32, 1u32])
+        "full_order" => ("layout", HASH_FULL_ORDER.clone(), [64u32, 1u32, 1u32])
+        "full_zero_cells" => ("layout", HASH_FULL_ZERO_CELLS.clone(), [256u32, 1u32, 1u32])
+        "full_count" => ("layout", HASH_FULL_COUNT.clone(), [256u32, 1u32, 1u32])
+        "full_scan_cells" => ("layout", HASH_FULL_SCAN_CELLS.clone(), [256u32, 1u32, 1u32])
+        "full_scan_chunks" => ("layout", HASH_FULL_SCAN_CHUNKS.clone(), [256u32, 1u32, 1u32])
+        "full_scan_top" => ("layout", HASH_FULL_SCAN_TOP.clone(), [1u32, 1u32, 1u32])
+        "full_scan_finish" => ("layout", HASH_FULL_SCAN_FINISH.clone(), [256u32, 1u32, 1u32])
+        "full_move_particles" => ("layout", HASH_FULL_MOVE_PARTICLES.clone(), [256u32, 1u32, 1u32])
+        "full_count_halo" => ("layout", HASH_FULL_COUNT_HALO.clone(), [64u32, 1u32, 1u32])
+        "full_finish" => ("layout", HASH_FULL_FINISH.clone(), [1u32, 1u32, 1u32])
+        "mesh_forget" => ("mesh", HASH_MESH_FORGET.clone(), [64u32, 1u32, 1u32])
+        "mesh_begin" => ("mesh", HASH_MESH_BEGIN.clone(), [1u32, 1u32, 1u32])
+        "mesh_mark_full" => ("mesh", HASH_MESH_MARK_FULL.clone(), [64u32, 1u32, 1u32])
+        "mesh_mark_interior" => ("mesh", HASH_MESH_MARK_INTERIOR.clone(), [64u32, 1u32, 1u32])
+        "mesh_claim" => ("mesh", HASH_MESH_CLAIM.clone(), [64u32, 1u32, 1u32])
+        "mesh_number" => ("mesh", HASH_MESH_NUMBER.clone(), [64u32, 1u32, 1u32])
+        "mesh_plan" => ("mesh", HASH_MESH_PLAN.clone(), [1u32, 1u32, 1u32])
+        "mesh_splat" => ("mesh", HASH_MESH_SPLAT.clone(), [128u32, 1u32, 1u32])
+        "mesh_relax" => ("mesh", HASH_MESH_RELAX.clone(), [128u32, 1u32, 1u32])
+        "mesh_classify" => ("mesh", HASH_MESH_CLASSIFY.clone(), [128u32, 1u32, 1u32])
+        "mesh_scan_chunk" => ("mesh", HASH_MESH_SCAN_CHUNK.clone(), [256u32, 1u32, 1u32])
+        "mesh_scan_top" => ("mesh", HASH_MESH_SCAN_TOP.clone(), [1u32, 1u32, 1u32])
+        "mesh_scan_finish" => ("mesh", HASH_MESH_SCAN_FINISH.clone(), [64u32, 1u32, 1u32])
+        "mesh_emit_vertices" => ("mesh", HASH_MESH_EMIT_VERTICES.clone(), [128u32, 1u32, 1u32])
+        "mesh_emit_triangles" => ("mesh", HASH_MESH_EMIT_TRIANGLES.clone(), [128u32, 1u32, 1u32])
+        "couple_mesh_emit_vertices" => ("mesh", HASH_COUPLE_MESH_EMIT_VERTICES.clone(), [128u32, 1u32, 1u32])
+        "refine_init_verts" => ("refine", HASH_REFINE_INIT_VERTS.clone(), [256u32, 1u32, 1u32])
+        "refine_init_verts_stain" => ("refine", HASH_REFINE_INIT_VERTS_STAIN.clone(), [256u32, 1u32, 1u32])
+        "refine_plan_stain" => ("refine", HASH_REFINE_PLAN_STAIN.clone(), [1u32, 1u32, 1u32])
+        "refine_flip_quads" => ("refine", HASH_REFINE_FLIP_QUADS.clone(), [256u32, 1u32, 1u32])
+        "refine_count_v2t" => ("refine", HASH_REFINE_COUNT_V2T.clone(), [256u32, 1u32, 1u32])
+        "refine_scan_v2t_chunk" => ("refine", HASH_REFINE_SCAN_V2T_CHUNK.clone(), [256u32, 1u32, 1u32])
+        "refine_scan_v2t_mid" => ("refine", HASH_REFINE_SCAN_V2T_MID.clone(), [256u32, 1u32, 1u32])
+        "refine_scan_v2t_top" => ("refine", HASH_REFINE_SCAN_V2T_TOP.clone(), [1u32, 1u32, 1u32])
+        "refine_scan_v2t_finish" => ("refine", HASH_REFINE_SCAN_V2T_FINISH.clone(), [256u32, 1u32, 1u32])
+        "refine_fill_v2t" => ("refine", HASH_REFINE_FILL_V2T.clone(), [256u32, 1u32, 1u32])
+        "refine_build_adj_and_normals" => ("refine", HASH_REFINE_BUILD_ADJ_AND_NORMALS.clone(), [256u32, 1u32, 1u32])
+        "refine_filter_normals" => ("refine", HASH_REFINE_FILTER_NORMALS.clone(), [256u32, 1u32, 1u32])
+        "refine_project_verts" => ("refine", HASH_REFINE_PROJECT_VERTS.clone(), [256u32, 1u32, 1u32])
+        "refine_finalize_normals" => ("refine", HASH_REFINE_FINALIZE_NORMALS.clone(), [256u32, 1u32, 1u32])
+        "refine_compute_cot_weights" => ("refine", HASH_REFINE_COMPUTE_COT_WEIGHTS.clone(), [256u32, 1u32, 1u32])
+        "refine_diffuse_state" => ("refine", HASH_REFINE_DIFFUSE_STATE.clone(), [256u32, 1u32, 1u32])
+        "refine_diffuse_stain_wet" => ("refine", HASH_REFINE_DIFFUSE_STAIN_WET.clone(), [256u32, 1u32, 1u32])
+        "refine_diffuse_stain_only" => ("refine", HASH_REFINE_DIFFUSE_STAIN_ONLY.clone(), [256u32, 1u32, 1u32])
+        "refine_unpremultiply_stain" => ("refine", HASH_REFINE_UNPREMULTIPLY_STAIN.clone(), [256u32, 1u32, 1u32])
+        "refine_dilate_stain_rgb" => ("refine", HASH_REFINE_DILATE_STAIN_RGB.clone(), [256u32, 1u32, 1u32])
+        "refine_pack_refined" => ("refine", HASH_REFINE_PACK_REFINED.clone(), [256u32, 1u32, 1u32])
+        "refine_pack_refined_stain" => ("refine", HASH_REFINE_PACK_REFINED_STAIN.clone(), [256u32, 1u32, 1u32])
+        "refine_block_hash" => ("refine", HASH_REFINE_BLOCK_HASH.clone(), [64u32, 1u32, 1u32])
+        "refine_block_hash_coupled" => ("refine", HASH_REFINE_BLOCK_HASH_COUPLED.clone(), [64u32, 1u32, 1u32])
+        "air_seed_flakes" => ("air", HASH_AIR_SEED_FLAKES.clone(), [64u32, 1u32, 1u32])
+        "air_flakes" => ("air", HASH_AIR_FLAKES.clone(), [64u32, 1u32, 1u32])
+        "air_shed" => ("air", HASH_AIR_SHED.clone(), [256u32, 1u32, 1u32])
+        "air_grains" => ("air", HASH_AIR_GRAINS.clone(), [64u32, 1u32, 1u32])
+        "air_deposit" => ("air", HASH_AIR_DEPOSIT.clone(), [64u32, 1u32, 1u32])
+        "air_keep" => ("air", HASH_AIR_KEEP.clone(), [64u32, 1u32, 1u32])
+        "air_finish" => ("air", HASH_AIR_FINISH.clone(), [1u32, 1u32, 1u32])
+        "wind_init" => ("air", HASH_WIND_INIT.clone(), [256u32, 1u32, 1u32])
+        "wind_voxelise" => ("air", HASH_WIND_VOXELISE.clone(), [256u32, 1u32, 1u32])
+        "wind_advect_forward" => ("air", HASH_WIND_ADVECT_FORWARD.clone(), [256u32, 1u32, 1u32])
+        "wind_advect_correct" => ("air", HASH_WIND_ADVECT_CORRECT.clone(), [256u32, 1u32, 1u32])
+        "wind_diverge" => ("air", HASH_WIND_DIVERGE.clone(), [256u32, 1u32, 1u32])
+        "wind_pressure_red" => ("air", HASH_WIND_PRESSURE_RED.clone(), [256u32, 1u32, 1u32])
+        "wind_pressure_black" => ("air", HASH_WIND_PRESSURE_BLACK.clone(), [256u32, 1u32, 1u32])
+        "wind_project" => ("air", HASH_WIND_PROJECT.clone(), [256u32, 1u32, 1u32])
+        "couple_init_pore_grid" => ("couple", HASH_COUPLE_INIT_PORE_GRID.clone(), [64u32, 1u32, 1u32])
+        "couple_move_wet_layout" => ("couple", HASH_COUPLE_MOVE_WET_LAYOUT.clone(), [256u32, 1u32, 1u32])
+        "couple_move_wet_full" => ("couple", HASH_COUPLE_MOVE_WET_FULL.clone(), [256u32, 1u32, 1u32])
+        "couple_snow_to_liquid_splat" => ("couple", HASH_COUPLE_SNOW_TO_LIQUID_SPLAT.clone(), [64u32, 1u32, 1u32])
+        "couple_snow_to_liquid_sdf" => ("couple", HASH_COUPLE_SNOW_TO_LIQUID_SDF.clone(), [64u32, 1u32, 1u32])
+        "couple_cool_free_liquid_particles" => ("couple", HASH_COUPLE_COOL_FREE_LIQUID_PARTICLES.clone(), [128u32, 1u32, 1u32])
+        "couple_ingest_infiltration" => ("couple", HASH_COUPLE_INGEST_INFILTRATION.clone(), [64u32, 1u32, 1u32])
+        "couple_darcy_richards_step" => ("couple", HASH_COUPLE_DARCY_RICHARDS_STEP.clone(), [64u32, 1u32, 1u32])
+        "couple_stefan_enthalpy_step" => ("couple", HASH_COUPLE_STEFAN_ENTHALPY_STEP.clone(), [64u32, 1u32, 1u32])
+        "couple_wake_from_liquid" => ("couple", HASH_COUPLE_WAKE_FROM_LIQUID.clone(), [64u32, 1u32, 1u32])
+        "couple_liquid_to_snow_particles" => ("couple", HASH_COUPLE_LIQUID_TO_SNOW_PARTICLES.clone(), [256u32, 1u32, 1u32])
+        "couple_commit_meltwater" => ("couple", HASH_COUPLE_COMMIT_MELTWATER.clone(), [64u32, 1u32, 1u32])
+        "couple_collect_dead_slots" => ("couple", HASH_COUPLE_COLLECT_DEAD_SLOTS.clone(), [128u32, 1u32, 1u32])
+        "couple_exfiltrate_pore_liquid" => ("couple", HASH_COUPLE_EXFILTRATE_PORE_LIQUID.clone(), [64u32, 1u32, 1u32])
+        "couple_liquid_to_snow_grid" => ("couple", HASH_COUPLE_LIQUID_TO_SNOW_GRID.clone(), [64u32, 1u32, 1u32])
+        "couple_wick_stain" => ("couple", HASH_COUPLE_WICK_STAIN.clone(), [256u32, 1u32, 1u32])
+        _ => fail err_gpu("unknown snow kernel '${name}'")
+    }
+}
+
+priv fn kr_decompress(name: str, kind: str, zst: [u8]) -> Vec<u8> fails { SnowError } {
+    let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
+    match move res {
+        .Ok(bytes) => move bytes
+        .Err(_) => fail err_gpu("invalid embedded ${kind} zstd payload for '${name}'")
+    }
+}
+
+pub fn kernel_msl_bytes(name: str) -> Vec<u8> fails { SnowError } {
+    match name {
+        "grid_settle" => kr_decompress(name, "MSL", MSL_GRID_SETTLE_ZST)?
+        "step_advance" => kr_decompress(name, "MSL", MSL_STEP_ADVANCE_ZST)?
+        "step_observe" => kr_decompress(name, "MSL", MSL_STEP_OBSERVE_ZST)?
+        "couple_step_advance" => kr_decompress(name, "MSL", MSL_COUPLE_STEP_ADVANCE_ZST)?
+        "deform_sdf_build_narrow_band" => kr_decompress(name, "MSL", MSL_DEFORM_SDF_BUILD_NARROW_BAND_ZST)?
+        "contact_accumulate" => kr_decompress(name, "MSL", MSL_CONTACT_ACCUMULATE_ZST)?
+        "layout_begin" => kr_decompress(name, "MSL", MSL_LAYOUT_BEGIN_ZST)?
+        "layout_forget" => kr_decompress(name, "MSL", MSL_LAYOUT_FORGET_ZST)?
+        "layout_claim" => kr_decompress(name, "MSL", MSL_LAYOUT_CLAIM_ZST)?
+        "layout_plan" => kr_decompress(name, "MSL", MSL_LAYOUT_PLAN_ZST)?
+        "layout_number" => kr_decompress(name, "MSL", MSL_LAYOUT_NUMBER_ZST)?
+        "layout_count" => kr_decompress(name, "MSL", MSL_LAYOUT_COUNT_ZST)?
+        "layout_scan_bins" => kr_decompress(name, "MSL", MSL_LAYOUT_SCAN_BINS_ZST)?
+        "layout_scan_chunk" => kr_decompress(name, "MSL", MSL_LAYOUT_SCAN_CHUNK_ZST)?
+        "layout_scan_top" => kr_decompress(name, "MSL", MSL_LAYOUT_SCAN_TOP_ZST)?
+        "layout_scan_block" => kr_decompress(name, "MSL", MSL_LAYOUT_SCAN_BLOCK_ZST)?
+        "layout_move_particles" => kr_decompress(name, "MSL", MSL_LAYOUT_MOVE_PARTICLES_ZST)?
+        "layout_halo" => kr_decompress(name, "MSL", MSL_LAYOUT_HALO_ZST)?
+        "layout_number_halo" => kr_decompress(name, "MSL", MSL_LAYOUT_NUMBER_HALO_ZST)?
+        "layout_link" => kr_decompress(name, "MSL", MSL_LAYOUT_LINK_ZST)?
+        "layout_reach" => kr_decompress(name, "MSL", MSL_LAYOUT_REACH_ZST)?
+        "full_begin" => kr_decompress(name, "MSL", MSL_FULL_BEGIN_ZST)?
+        "full_forget" => kr_decompress(name, "MSL", MSL_FULL_FORGET_ZST)?
+        "full_claim" => kr_decompress(name, "MSL", MSL_FULL_CLAIM_ZST)?
+        "full_plan" => kr_decompress(name, "MSL", MSL_FULL_PLAN_ZST)?
+        "full_measure" => kr_decompress(name, "MSL", MSL_FULL_MEASURE_ZST)?
+        "full_classify" => kr_decompress(name, "MSL", MSL_FULL_CLASSIFY_ZST)?
+        "full_wake_near" => kr_decompress(name, "MSL", MSL_FULL_WAKE_NEAR_ZST)?
+        "full_hold_ring" => kr_decompress(name, "MSL", MSL_FULL_HOLD_RING_ZST)?
+        "full_order" => kr_decompress(name, "MSL", MSL_FULL_ORDER_ZST)?
+        "full_zero_cells" => kr_decompress(name, "MSL", MSL_FULL_ZERO_CELLS_ZST)?
+        "full_count" => kr_decompress(name, "MSL", MSL_FULL_COUNT_ZST)?
+        "full_scan_cells" => kr_decompress(name, "MSL", MSL_FULL_SCAN_CELLS_ZST)?
+        "full_scan_chunks" => kr_decompress(name, "MSL", MSL_FULL_SCAN_CHUNKS_ZST)?
+        "full_scan_top" => kr_decompress(name, "MSL", MSL_FULL_SCAN_TOP_ZST)?
+        "full_scan_finish" => kr_decompress(name, "MSL", MSL_FULL_SCAN_FINISH_ZST)?
+        "full_move_particles" => kr_decompress(name, "MSL", MSL_FULL_MOVE_PARTICLES_ZST)?
+        "full_count_halo" => kr_decompress(name, "MSL", MSL_FULL_COUNT_HALO_ZST)?
+        "full_finish" => kr_decompress(name, "MSL", MSL_FULL_FINISH_ZST)?
+        "mesh_forget" => kr_decompress(name, "MSL", MSL_MESH_FORGET_ZST)?
+        "mesh_begin" => kr_decompress(name, "MSL", MSL_MESH_BEGIN_ZST)?
+        "mesh_mark_full" => kr_decompress(name, "MSL", MSL_MESH_MARK_FULL_ZST)?
+        "mesh_mark_interior" => kr_decompress(name, "MSL", MSL_MESH_MARK_INTERIOR_ZST)?
+        "mesh_claim" => kr_decompress(name, "MSL", MSL_MESH_CLAIM_ZST)?
+        "mesh_number" => kr_decompress(name, "MSL", MSL_MESH_NUMBER_ZST)?
+        "mesh_plan" => kr_decompress(name, "MSL", MSL_MESH_PLAN_ZST)?
+        "mesh_splat" => kr_decompress(name, "MSL", MSL_MESH_SPLAT_ZST)?
+        "mesh_relax" => kr_decompress(name, "MSL", MSL_MESH_RELAX_ZST)?
+        "mesh_classify" => kr_decompress(name, "MSL", MSL_MESH_CLASSIFY_ZST)?
+        "mesh_scan_chunk" => kr_decompress(name, "MSL", MSL_MESH_SCAN_CHUNK_ZST)?
+        "mesh_scan_top" => kr_decompress(name, "MSL", MSL_MESH_SCAN_TOP_ZST)?
+        "mesh_scan_finish" => kr_decompress(name, "MSL", MSL_MESH_SCAN_FINISH_ZST)?
+        "mesh_emit_vertices" => kr_decompress(name, "MSL", MSL_MESH_EMIT_VERTICES_ZST)?
+        "mesh_emit_triangles" => kr_decompress(name, "MSL", MSL_MESH_EMIT_TRIANGLES_ZST)?
+        "couple_mesh_emit_vertices" => kr_decompress(name, "MSL", MSL_COUPLE_MESH_EMIT_VERTICES_ZST)?
+        "refine_init_verts" => kr_decompress(name, "MSL", MSL_REFINE_INIT_VERTS_ZST)?
+        "refine_init_verts_stain" => kr_decompress(name, "MSL", MSL_REFINE_INIT_VERTS_STAIN_ZST)?
+        "refine_plan_stain" => kr_decompress(name, "MSL", MSL_REFINE_PLAN_STAIN_ZST)?
+        "refine_flip_quads" => kr_decompress(name, "MSL", MSL_REFINE_FLIP_QUADS_ZST)?
+        "refine_count_v2t" => kr_decompress(name, "MSL", MSL_REFINE_COUNT_V2T_ZST)?
+        "refine_scan_v2t_chunk" => kr_decompress(name, "MSL", MSL_REFINE_SCAN_V2T_CHUNK_ZST)?
+        "refine_scan_v2t_mid" => kr_decompress(name, "MSL", MSL_REFINE_SCAN_V2T_MID_ZST)?
+        "refine_scan_v2t_top" => kr_decompress(name, "MSL", MSL_REFINE_SCAN_V2T_TOP_ZST)?
+        "refine_scan_v2t_finish" => kr_decompress(name, "MSL", MSL_REFINE_SCAN_V2T_FINISH_ZST)?
+        "refine_fill_v2t" => kr_decompress(name, "MSL", MSL_REFINE_FILL_V2T_ZST)?
+        "refine_build_adj_and_normals" => kr_decompress(name, "MSL", MSL_REFINE_BUILD_ADJ_AND_NORMALS_ZST)?
+        "refine_filter_normals" => kr_decompress(name, "MSL", MSL_REFINE_FILTER_NORMALS_ZST)?
+        "refine_project_verts" => kr_decompress(name, "MSL", MSL_REFINE_PROJECT_VERTS_ZST)?
+        "refine_finalize_normals" => kr_decompress(name, "MSL", MSL_REFINE_FINALIZE_NORMALS_ZST)?
+        "refine_compute_cot_weights" => kr_decompress(name, "MSL", MSL_REFINE_COMPUTE_COT_WEIGHTS_ZST)?
+        "refine_diffuse_state" => kr_decompress(name, "MSL", MSL_REFINE_DIFFUSE_STATE_ZST)?
+        "refine_diffuse_stain_wet" => kr_decompress(name, "MSL", MSL_REFINE_DIFFUSE_STAIN_WET_ZST)?
+        "refine_diffuse_stain_only" => kr_decompress(name, "MSL", MSL_REFINE_DIFFUSE_STAIN_ONLY_ZST)?
+        "refine_unpremultiply_stain" => kr_decompress(name, "MSL", MSL_REFINE_UNPREMULTIPLY_STAIN_ZST)?
+        "refine_dilate_stain_rgb" => kr_decompress(name, "MSL", MSL_REFINE_DILATE_STAIN_RGB_ZST)?
+        "refine_pack_refined" => kr_decompress(name, "MSL", MSL_REFINE_PACK_REFINED_ZST)?
+        "refine_pack_refined_stain" => kr_decompress(name, "MSL", MSL_REFINE_PACK_REFINED_STAIN_ZST)?
+        "refine_block_hash" => kr_decompress(name, "MSL", MSL_REFINE_BLOCK_HASH_ZST)?
+        "refine_block_hash_coupled" => kr_decompress(name, "MSL", MSL_REFINE_BLOCK_HASH_COUPLED_ZST)?
+        "air_seed_flakes" => kr_decompress(name, "MSL", MSL_AIR_SEED_FLAKES_ZST)?
+        "air_flakes" => kr_decompress(name, "MSL", MSL_AIR_FLAKES_ZST)?
+        "air_shed" => kr_decompress(name, "MSL", MSL_AIR_SHED_ZST)?
+        "air_grains" => kr_decompress(name, "MSL", MSL_AIR_GRAINS_ZST)?
+        "air_deposit" => kr_decompress(name, "MSL", MSL_AIR_DEPOSIT_ZST)?
+        "air_keep" => kr_decompress(name, "MSL", MSL_AIR_KEEP_ZST)?
+        "air_finish" => kr_decompress(name, "MSL", MSL_AIR_FINISH_ZST)?
+        "wind_init" => kr_decompress(name, "MSL", MSL_WIND_INIT_ZST)?
+        "wind_voxelise" => kr_decompress(name, "MSL", MSL_WIND_VOXELISE_ZST)?
+        "wind_advect_forward" => kr_decompress(name, "MSL", MSL_WIND_ADVECT_FORWARD_ZST)?
+        "wind_advect_correct" => kr_decompress(name, "MSL", MSL_WIND_ADVECT_CORRECT_ZST)?
+        "wind_diverge" => kr_decompress(name, "MSL", MSL_WIND_DIVERGE_ZST)?
+        "wind_pressure_red" => kr_decompress(name, "MSL", MSL_WIND_PRESSURE_RED_ZST)?
+        "wind_pressure_black" => kr_decompress(name, "MSL", MSL_WIND_PRESSURE_BLACK_ZST)?
+        "wind_project" => kr_decompress(name, "MSL", MSL_WIND_PROJECT_ZST)?
+        "couple_init_pore_grid" => kr_decompress(name, "MSL", MSL_COUPLE_INIT_PORE_GRID_ZST)?
+        "couple_move_wet_layout" => kr_decompress(name, "MSL", MSL_COUPLE_MOVE_WET_LAYOUT_ZST)?
+        "couple_move_wet_full" => kr_decompress(name, "MSL", MSL_COUPLE_MOVE_WET_FULL_ZST)?
+        "couple_snow_to_liquid_splat" => kr_decompress(name, "MSL", MSL_COUPLE_SNOW_TO_LIQUID_SPLAT_ZST)?
+        "couple_snow_to_liquid_sdf" => kr_decompress(name, "MSL", MSL_COUPLE_SNOW_TO_LIQUID_SDF_ZST)?
+        "couple_cool_free_liquid_particles" => kr_decompress(name, "MSL", MSL_COUPLE_COOL_FREE_LIQUID_PARTICLES_ZST)?
+        "couple_ingest_infiltration" => kr_decompress(name, "MSL", MSL_COUPLE_INGEST_INFILTRATION_ZST)?
+        "couple_darcy_richards_step" => kr_decompress(name, "MSL", MSL_COUPLE_DARCY_RICHARDS_STEP_ZST)?
+        "couple_stefan_enthalpy_step" => kr_decompress(name, "MSL", MSL_COUPLE_STEFAN_ENTHALPY_STEP_ZST)?
+        "couple_wake_from_liquid" => kr_decompress(name, "MSL", MSL_COUPLE_WAKE_FROM_LIQUID_ZST)?
+        "couple_liquid_to_snow_particles" => kr_decompress(name, "MSL", MSL_COUPLE_LIQUID_TO_SNOW_PARTICLES_ZST)?
+        "couple_commit_meltwater" => kr_decompress(name, "MSL", MSL_COUPLE_COMMIT_MELTWATER_ZST)?
+        "couple_collect_dead_slots" => kr_decompress(name, "MSL", MSL_COUPLE_COLLECT_DEAD_SLOTS_ZST)?
+        "couple_exfiltrate_pore_liquid" => kr_decompress(name, "MSL", MSL_COUPLE_EXFILTRATE_PORE_LIQUID_ZST)?
+        "couple_liquid_to_snow_grid" => kr_decompress(name, "MSL", MSL_COUPLE_LIQUID_TO_SNOW_GRID_ZST)?
+        "couple_wick_stain" => kr_decompress(name, "MSL", MSL_COUPLE_WICK_STAIN_ZST)?
+        _ => fail err_gpu("unknown snow kernel '${name}'")
+    }
+}
+
+pub fn kernel_spv_bytes(name: str) -> Vec<u8> fails { SnowError } {
+    match name {
+        "grid_settle" => kr_decompress(name, "SPIR-V", SPV_GRID_SETTLE_ZST)?
+        "step_advance" => kr_decompress(name, "SPIR-V", SPV_STEP_ADVANCE_ZST)?
+        "step_observe" => kr_decompress(name, "SPIR-V", SPV_STEP_OBSERVE_ZST)?
+        "couple_step_advance" => kr_decompress(name, "SPIR-V", SPV_COUPLE_STEP_ADVANCE_ZST)?
+        "deform_sdf_build_narrow_band" => kr_decompress(name, "SPIR-V", SPV_DEFORM_SDF_BUILD_NARROW_BAND_ZST)?
+        "contact_accumulate" => kr_decompress(name, "SPIR-V", SPV_CONTACT_ACCUMULATE_ZST)?
+        "layout_begin" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_BEGIN_ZST)?
+        "layout_forget" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_FORGET_ZST)?
+        "layout_claim" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_CLAIM_ZST)?
+        "layout_plan" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_PLAN_ZST)?
+        "layout_number" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_NUMBER_ZST)?
+        "layout_count" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_COUNT_ZST)?
+        "layout_scan_bins" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_SCAN_BINS_ZST)?
+        "layout_scan_chunk" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_SCAN_CHUNK_ZST)?
+        "layout_scan_top" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_SCAN_TOP_ZST)?
+        "layout_scan_block" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_SCAN_BLOCK_ZST)?
+        "layout_move_particles" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_MOVE_PARTICLES_ZST)?
+        "layout_halo" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_HALO_ZST)?
+        "layout_number_halo" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_NUMBER_HALO_ZST)?
+        "layout_link" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_LINK_ZST)?
+        "layout_reach" => kr_decompress(name, "SPIR-V", SPV_LAYOUT_REACH_ZST)?
+        "full_begin" => kr_decompress(name, "SPIR-V", SPV_FULL_BEGIN_ZST)?
+        "full_forget" => kr_decompress(name, "SPIR-V", SPV_FULL_FORGET_ZST)?
+        "full_claim" => kr_decompress(name, "SPIR-V", SPV_FULL_CLAIM_ZST)?
+        "full_plan" => kr_decompress(name, "SPIR-V", SPV_FULL_PLAN_ZST)?
+        "full_measure" => kr_decompress(name, "SPIR-V", SPV_FULL_MEASURE_ZST)?
+        "full_classify" => kr_decompress(name, "SPIR-V", SPV_FULL_CLASSIFY_ZST)?
+        "full_wake_near" => kr_decompress(name, "SPIR-V", SPV_FULL_WAKE_NEAR_ZST)?
+        "full_hold_ring" => kr_decompress(name, "SPIR-V", SPV_FULL_HOLD_RING_ZST)?
+        "full_order" => kr_decompress(name, "SPIR-V", SPV_FULL_ORDER_ZST)?
+        "full_zero_cells" => kr_decompress(name, "SPIR-V", SPV_FULL_ZERO_CELLS_ZST)?
+        "full_count" => kr_decompress(name, "SPIR-V", SPV_FULL_COUNT_ZST)?
+        "full_scan_cells" => kr_decompress(name, "SPIR-V", SPV_FULL_SCAN_CELLS_ZST)?
+        "full_scan_chunks" => kr_decompress(name, "SPIR-V", SPV_FULL_SCAN_CHUNKS_ZST)?
+        "full_scan_top" => kr_decompress(name, "SPIR-V", SPV_FULL_SCAN_TOP_ZST)?
+        "full_scan_finish" => kr_decompress(name, "SPIR-V", SPV_FULL_SCAN_FINISH_ZST)?
+        "full_move_particles" => kr_decompress(name, "SPIR-V", SPV_FULL_MOVE_PARTICLES_ZST)?
+        "full_count_halo" => kr_decompress(name, "SPIR-V", SPV_FULL_COUNT_HALO_ZST)?
+        "full_finish" => kr_decompress(name, "SPIR-V", SPV_FULL_FINISH_ZST)?
+        "mesh_forget" => kr_decompress(name, "SPIR-V", SPV_MESH_FORGET_ZST)?
+        "mesh_begin" => kr_decompress(name, "SPIR-V", SPV_MESH_BEGIN_ZST)?
+        "mesh_mark_full" => kr_decompress(name, "SPIR-V", SPV_MESH_MARK_FULL_ZST)?
+        "mesh_mark_interior" => kr_decompress(name, "SPIR-V", SPV_MESH_MARK_INTERIOR_ZST)?
+        "mesh_claim" => kr_decompress(name, "SPIR-V", SPV_MESH_CLAIM_ZST)?
+        "mesh_number" => kr_decompress(name, "SPIR-V", SPV_MESH_NUMBER_ZST)?
+        "mesh_plan" => kr_decompress(name, "SPIR-V", SPV_MESH_PLAN_ZST)?
+        "mesh_splat" => kr_decompress(name, "SPIR-V", SPV_MESH_SPLAT_ZST)?
+        "mesh_relax" => kr_decompress(name, "SPIR-V", SPV_MESH_RELAX_ZST)?
+        "mesh_classify" => kr_decompress(name, "SPIR-V", SPV_MESH_CLASSIFY_ZST)?
+        "mesh_scan_chunk" => kr_decompress(name, "SPIR-V", SPV_MESH_SCAN_CHUNK_ZST)?
+        "mesh_scan_top" => kr_decompress(name, "SPIR-V", SPV_MESH_SCAN_TOP_ZST)?
+        "mesh_scan_finish" => kr_decompress(name, "SPIR-V", SPV_MESH_SCAN_FINISH_ZST)?
+        "mesh_emit_vertices" => kr_decompress(name, "SPIR-V", SPV_MESH_EMIT_VERTICES_ZST)?
+        "mesh_emit_triangles" => kr_decompress(name, "SPIR-V", SPV_MESH_EMIT_TRIANGLES_ZST)?
+        "couple_mesh_emit_vertices" => kr_decompress(name, "SPIR-V", SPV_COUPLE_MESH_EMIT_VERTICES_ZST)?
+        "refine_init_verts" => kr_decompress(name, "SPIR-V", SPV_REFINE_INIT_VERTS_ZST)?
+        "refine_init_verts_stain" => kr_decompress(name, "SPIR-V", SPV_REFINE_INIT_VERTS_STAIN_ZST)?
+        "refine_plan_stain" => kr_decompress(name, "SPIR-V", SPV_REFINE_PLAN_STAIN_ZST)?
+        "refine_flip_quads" => kr_decompress(name, "SPIR-V", SPV_REFINE_FLIP_QUADS_ZST)?
+        "refine_count_v2t" => kr_decompress(name, "SPIR-V", SPV_REFINE_COUNT_V2T_ZST)?
+        "refine_scan_v2t_chunk" => kr_decompress(name, "SPIR-V", SPV_REFINE_SCAN_V2T_CHUNK_ZST)?
+        "refine_scan_v2t_mid" => kr_decompress(name, "SPIR-V", SPV_REFINE_SCAN_V2T_MID_ZST)?
+        "refine_scan_v2t_top" => kr_decompress(name, "SPIR-V", SPV_REFINE_SCAN_V2T_TOP_ZST)?
+        "refine_scan_v2t_finish" => kr_decompress(name, "SPIR-V", SPV_REFINE_SCAN_V2T_FINISH_ZST)?
+        "refine_fill_v2t" => kr_decompress(name, "SPIR-V", SPV_REFINE_FILL_V2T_ZST)?
+        "refine_build_adj_and_normals" => kr_decompress(name, "SPIR-V", SPV_REFINE_BUILD_ADJ_AND_NORMALS_ZST)?
+        "refine_filter_normals" => kr_decompress(name, "SPIR-V", SPV_REFINE_FILTER_NORMALS_ZST)?
+        "refine_project_verts" => kr_decompress(name, "SPIR-V", SPV_REFINE_PROJECT_VERTS_ZST)?
+        "refine_finalize_normals" => kr_decompress(name, "SPIR-V", SPV_REFINE_FINALIZE_NORMALS_ZST)?
+        "refine_compute_cot_weights" => kr_decompress(name, "SPIR-V", SPV_REFINE_COMPUTE_COT_WEIGHTS_ZST)?
+        "refine_diffuse_state" => kr_decompress(name, "SPIR-V", SPV_REFINE_DIFFUSE_STATE_ZST)?
+        "refine_diffuse_stain_wet" => kr_decompress(name, "SPIR-V", SPV_REFINE_DIFFUSE_STAIN_WET_ZST)?
+        "refine_diffuse_stain_only" => kr_decompress(name, "SPIR-V", SPV_REFINE_DIFFUSE_STAIN_ONLY_ZST)?
+        "refine_unpremultiply_stain" => kr_decompress(name, "SPIR-V", SPV_REFINE_UNPREMULTIPLY_STAIN_ZST)?
+        "refine_dilate_stain_rgb" => kr_decompress(name, "SPIR-V", SPV_REFINE_DILATE_STAIN_RGB_ZST)?
+        "refine_pack_refined" => kr_decompress(name, "SPIR-V", SPV_REFINE_PACK_REFINED_ZST)?
+        "refine_pack_refined_stain" => kr_decompress(name, "SPIR-V", SPV_REFINE_PACK_REFINED_STAIN_ZST)?
+        "refine_block_hash" => kr_decompress(name, "SPIR-V", SPV_REFINE_BLOCK_HASH_ZST)?
+        "refine_block_hash_coupled" => kr_decompress(name, "SPIR-V", SPV_REFINE_BLOCK_HASH_COUPLED_ZST)?
+        "air_seed_flakes" => kr_decompress(name, "SPIR-V", SPV_AIR_SEED_FLAKES_ZST)?
+        "air_flakes" => kr_decompress(name, "SPIR-V", SPV_AIR_FLAKES_ZST)?
+        "air_shed" => kr_decompress(name, "SPIR-V", SPV_AIR_SHED_ZST)?
+        "air_grains" => kr_decompress(name, "SPIR-V", SPV_AIR_GRAINS_ZST)?
+        "air_deposit" => kr_decompress(name, "SPIR-V", SPV_AIR_DEPOSIT_ZST)?
+        "air_keep" => kr_decompress(name, "SPIR-V", SPV_AIR_KEEP_ZST)?
+        "air_finish" => kr_decompress(name, "SPIR-V", SPV_AIR_FINISH_ZST)?
+        "wind_init" => kr_decompress(name, "SPIR-V", SPV_WIND_INIT_ZST)?
+        "wind_voxelise" => kr_decompress(name, "SPIR-V", SPV_WIND_VOXELISE_ZST)?
+        "wind_advect_forward" => kr_decompress(name, "SPIR-V", SPV_WIND_ADVECT_FORWARD_ZST)?
+        "wind_advect_correct" => kr_decompress(name, "SPIR-V", SPV_WIND_ADVECT_CORRECT_ZST)?
+        "wind_diverge" => kr_decompress(name, "SPIR-V", SPV_WIND_DIVERGE_ZST)?
+        "wind_pressure_red" => kr_decompress(name, "SPIR-V", SPV_WIND_PRESSURE_RED_ZST)?
+        "wind_pressure_black" => kr_decompress(name, "SPIR-V", SPV_WIND_PRESSURE_BLACK_ZST)?
+        "wind_project" => kr_decompress(name, "SPIR-V", SPV_WIND_PROJECT_ZST)?
+        "couple_init_pore_grid" => kr_decompress(name, "SPIR-V", SPV_COUPLE_INIT_PORE_GRID_ZST)?
+        "couple_move_wet_layout" => kr_decompress(name, "SPIR-V", SPV_COUPLE_MOVE_WET_LAYOUT_ZST)?
+        "couple_move_wet_full" => kr_decompress(name, "SPIR-V", SPV_COUPLE_MOVE_WET_FULL_ZST)?
+        "couple_snow_to_liquid_splat" => kr_decompress(name, "SPIR-V", SPV_COUPLE_SNOW_TO_LIQUID_SPLAT_ZST)?
+        "couple_snow_to_liquid_sdf" => kr_decompress(name, "SPIR-V", SPV_COUPLE_SNOW_TO_LIQUID_SDF_ZST)?
+        "couple_cool_free_liquid_particles" => kr_decompress(name, "SPIR-V", SPV_COUPLE_COOL_FREE_LIQUID_PARTICLES_ZST)?
+        "couple_ingest_infiltration" => kr_decompress(name, "SPIR-V", SPV_COUPLE_INGEST_INFILTRATION_ZST)?
+        "couple_darcy_richards_step" => kr_decompress(name, "SPIR-V", SPV_COUPLE_DARCY_RICHARDS_STEP_ZST)?
+        "couple_stefan_enthalpy_step" => kr_decompress(name, "SPIR-V", SPV_COUPLE_STEFAN_ENTHALPY_STEP_ZST)?
+        "couple_wake_from_liquid" => kr_decompress(name, "SPIR-V", SPV_COUPLE_WAKE_FROM_LIQUID_ZST)?
+        "couple_liquid_to_snow_particles" => kr_decompress(name, "SPIR-V", SPV_COUPLE_LIQUID_TO_SNOW_PARTICLES_ZST)?
+        "couple_commit_meltwater" => kr_decompress(name, "SPIR-V", SPV_COUPLE_COMMIT_MELTWATER_ZST)?
+        "couple_collect_dead_slots" => kr_decompress(name, "SPIR-V", SPV_COUPLE_COLLECT_DEAD_SLOTS_ZST)?
+        "couple_exfiltrate_pore_liquid" => kr_decompress(name, "SPIR-V", SPV_COUPLE_EXFILTRATE_PORE_LIQUID_ZST)?
+        "couple_liquid_to_snow_grid" => kr_decompress(name, "SPIR-V", SPV_COUPLE_LIQUID_TO_SNOW_GRID_ZST)?
+        "couple_wick_stain" => kr_decompress(name, "SPIR-V", SPV_COUPLE_WICK_STAIN_ZST)?
         _ => fail err_gpu("unknown snow kernel '${name}'")
     }
 }
@@ -428,7 +668,7 @@ pub fn all_shader_sources() -> Vec<ShaderSourceEntry> fails { SnowError } {
     for name in names {
         let (prog, param_words) = kernel_program(name)?
         let slang = kc_wrap_slang_ubo(prog, param_words) catch { e => fail kr_wrap(name, e) }
-        let (group, hash, _msl, _spv, _wg) = kr_meta(name)?
+        let (group, hash, _wg) = kr_meta(name)?
         out.push(ShaderSourceEntry {
             name: name.clone()
             group: move group
@@ -441,15 +681,27 @@ pub fn all_shader_sources() -> Vec<ShaderSourceEntry> fails { SnowError } {
 }
 
 pub fn compile_named_kernel(name: str) -> GpuKernel needs { graphics.gpu.Gpu } fails { SnowError } {
-    let (_group, _hash, msl, spv, wg) = kr_meta(name)?
-    let mask = if gpu_is_vulkan() {
-        0u32
-    } else {
+    let (_group, _hash, wg) = kr_meta(name)?
+    let backend = graphics.gpu.Gpu.capabilities().backend
+    if std.os.target() is .MacOs {
+        if !(backend is .Metal || backend is .Sim) {
+            fail err_gpu("kernel ${name}: SPIR-V bytecode is not embedded on macOS")
+        }
         let (prog, param_words) = kernel_program(name)?
         let has_ubo = param_words > 0u32 && prog.manifest().reads_inputs
-        kc_manifest_mask(prog, has_ubo)
+        let mask = kc_manifest_mask(prog, has_ubo)
+        let bytes = kernel_msl_bytes(name)?
+        GpuKernel.compile(name, wg, bytes.view_of(), mask)?
+    } else {
+        if backend is .Metal {
+            fail err_gpu("kernel ${name}: MSL source is not embedded on this target")
+        }
+        if !(backend is .Vulkan || backend is .Sim) {
+            fail err_gpu("kernel ${name}: unsupported shader backend ${backend}")
+        }
+        let bytes = kernel_spv_bytes(name)?
+        GpuKernel.compile(name, wg, bytes.view_of(), 0u32)?
     }
-    GpuKernel.compile(name, wg, msl, spv, mask)?
 }
 
 pub fn kernel_dispatch_signature(name: str) -> graphics.dispatch.Kernel fails { SnowError } {
@@ -465,9 +717,16 @@ pub fn kernel_dispatch_signature(name: str) -> graphics.dispatch.Kernel fails { 
     }
 }
 
-pub fn kernel_artifact(name: str) -> (str, str, str, [u32; 3], u32) fails { SnowError } {
-    let (_group, hash, msl, spv, wg) = kr_meta(name)?
-    (move hash, move msl, move spv, wg, kr_param_words_of(name))
+pub fn kernel_artifact(name: str) -> (str, str, Vec<u8>, [u32; 3], u32) fails { SnowError } {
+    let (_group, hash, wg) = kr_meta(name)?
+    let msl_bytes = kernel_msl_bytes(name)?
+    let msl_res: Result<str, std.Malformed> = try std.text.from_utf8(msl_bytes)
+    let msl_text = match msl_res {
+        .Ok(text) => text
+        .Err(_) => fail err_gpu("kernel ${name}: MSL is not valid UTF-8")
+    }
+    let spv_bytes = kernel_spv_bytes(name)?
+    (move hash, move msl_text, move spv_bytes, wg, kr_param_words_of(name))
 }
 
 priv fn kr_hash(name: str) -> str {

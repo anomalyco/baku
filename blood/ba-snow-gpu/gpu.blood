@@ -740,30 +740,24 @@ pub linear struct GpuKernel {
 pub fn GpuKernel.compile(
     name: str,
     workgroup: [u32; 3],
-    msl: str,
-    spv_b64: str,
+    bytes: [u8],
     manifest_mask: u32,
 ) -> GpuKernel needs { graphics.gpu.Gpu } fails { SnowError } {
-    let metal = gpu_is_metal()
+    let metal = if std.os.target() is .MacOs { true } else { false }
     let mask = 0u32
     let entry: str = if metal { "cs_main" } else { "main" }
     let shader: graphics.gpu.Shader = if metal {
         mask = manifest_mask
-        let bytes = std.bytes.of_str(msl)
         let desc = graphics.gpu.ShaderDesc {
             format: .Msl
             fast_math: false
             label: name.clone()
         }
-        graphics.gpu.Gpu.compile_shader_with(desc, bytes.view_of()) catch {
+        graphics.gpu.Gpu.compile_shader_with(desc, bytes) catch {
             cause => fail err_from_gpu_detail(cause, "shader ${name}")
         }
     } else {
-        let encoded = std.bytes.of_str(spv_b64)
-        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-            _ => fail err_gpu("${name}: invalid SPIR-V base64")
-        }
-        let info = graphics.shader_reflect.parse_spirv(decoded.view_of()) catch {
+        let info = graphics.shader_reflect.parse_spirv(bytes) catch {
             err => fail err_gpu("${name}: invalid SPIR-V: ${std.text.show(err)}")
         }
         for b in info.bindings {
@@ -788,7 +782,7 @@ pub fn GpuKernel.compile(
             fast_math: false
             label: name.clone()
         }
-        graphics.gpu.Gpu.compile_shader_with(desc, decoded.view_of()) catch {
+        graphics.gpu.Gpu.compile_shader_with(desc, bytes) catch {
             cause => fail err_from_gpu_detail(cause, "shader ${name}")
         }
     }

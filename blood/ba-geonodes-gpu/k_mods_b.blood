@@ -339,69 +339,85 @@ pub fn kernel_program(id: KernelId) -> graphics.shaders.ComputeProgram {
     }
 }
 
-priv fn kmb_msl(id: KernelId) -> str {
-    match id {
-        .Fill => MSL_FILL
-        .Gather => MSL_GATHER
-        .FaceNormals => MSL_FACE_NORMALS
-        .VertexNormals => MSL_VERTEX_NORMALS
-        .Transform => MSL_TRANSFORM
-        .FieldSetPosition => MSL_FIELD_SET_POSITION
-        .DensityCounts => MSL_DENSITY_COUNTS
-        .DensitySamples => MSL_DENSITY_SAMPLES
-        .ScatterCdf => MSL_SCATTER_CDF
-        .ScatterSample => MSL_SCATTER_SAMPLE
-        .InstanceTransforms => MSL_INSTANCE_TRANSFORMS
-        .RealizeGeometry => MSL_REALIZE_GEOMETRY
-        .RealizeAttributes => MSL_REALIZE_ATTRIBUTES
-        .WeldInsert => MSL_WELD_INSERT
-        .WeldNeighbor => MSL_WELD_NEIGHBOR
-        .ArmatureSkin => MSL_ARMATURE_SKIN
-        .ArmatureDeform => MSL_ARMATURE_DEFORM
-        .Displace => MSL_DISPLACE
-        .ArrayBounds => MSL_ARRAY_BOUNDS
-        .ArrayTransform => MSL_ARRAY_TRANSFORM
-        .BevelEdgePos => MSL_BEVEL_EDGE_POS
-        .BevelVertexPos => MSL_BEVEL_VERTEX_POS
-        .BevelEdgeUv => MSL_BEVEL_EDGE_UV
-        .BevelVertexUv => MSL_BEVEL_VERTEX_UV
-        .Mirror => MSL_MIRROR
-        .Solidify => MSL_SOLIDIFY
-        .Extrude => MSL_EXTRUDE
-        .Subsurf => MSL_SUBSURF
+priv fn kmb_decompress(zst: [u8], kind: str) -> Result<Vec<u8>, Error> {
+    let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
+    match move res {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(_) => .Err(err("invalid embedded ${kind} zstd payload"))
     }
 }
 
-priv fn kmb_spv(id: KernelId) -> str {
-    match id {
-        .Fill => SPV_FILL_B64
-        .Gather => SPV_GATHER_B64
-        .FaceNormals => SPV_FACE_NORMALS_B64
-        .VertexNormals => SPV_VERTEX_NORMALS_B64
-        .Transform => SPV_TRANSFORM_B64
-        .FieldSetPosition => SPV_FIELD_SET_POSITION_B64
-        .DensityCounts => SPV_DENSITY_COUNTS_B64
-        .DensitySamples => SPV_DENSITY_SAMPLES_B64
-        .ScatterCdf => SPV_SCATTER_CDF_B64
-        .ScatterSample => SPV_SCATTER_SAMPLE_B64
-        .InstanceTransforms => SPV_INSTANCE_TRANSFORMS_B64
-        .RealizeGeometry => SPV_REALIZE_GEOMETRY_B64
-        .RealizeAttributes => SPV_REALIZE_ATTRIBUTES_B64
-        .WeldInsert => SPV_WELD_INSERT_B64
-        .WeldNeighbor => SPV_WELD_NEIGHBOR_B64
-        .ArmatureSkin => SPV_ARMATURE_SKIN_B64
-        .ArmatureDeform => SPV_ARMATURE_DEFORM_B64
-        .Displace => SPV_DISPLACE_B64
-        .ArrayBounds => SPV_ARRAY_BOUNDS_B64
-        .ArrayTransform => SPV_ARRAY_TRANSFORM_B64
-        .BevelEdgePos => SPV_BEVEL_EDGE_POS_B64
-        .BevelVertexPos => SPV_BEVEL_VERTEX_POS_B64
-        .BevelEdgeUv => SPV_BEVEL_EDGE_UV_B64
-        .BevelVertexUv => SPV_BEVEL_VERTEX_UV_B64
-        .Mirror => SPV_MIRROR_B64
-        .Solidify => SPV_SOLIDIFY_B64
-        .Extrude => SPV_EXTRUDE_B64
-        .Subsurf => SPV_SUBSURF_B64
+priv fn kmb_msl_bytes(id: KernelId) -> Vec<u8> fails { Error } {
+    let res: Result<Vec<u8>, Error> = match id {
+        .Fill => kmb_decompress(MSL_FILL_ZST, "MSL")
+        .Gather => kmb_decompress(MSL_GATHER_ZST, "MSL")
+        .FaceNormals => kmb_decompress(MSL_FACE_NORMALS_ZST, "MSL")
+        .VertexNormals => kmb_decompress(MSL_VERTEX_NORMALS_ZST, "MSL")
+        .Transform => kmb_decompress(MSL_TRANSFORM_ZST, "MSL")
+        .FieldSetPosition => kmb_decompress(MSL_FIELD_SET_POSITION_ZST, "MSL")
+        .DensityCounts => kmb_decompress(MSL_DENSITY_COUNTS_ZST, "MSL")
+        .DensitySamples => kmb_decompress(MSL_DENSITY_SAMPLES_ZST, "MSL")
+        .ScatterCdf => kmb_decompress(MSL_SCATTER_CDF_ZST, "MSL")
+        .ScatterSample => kmb_decompress(MSL_SCATTER_SAMPLE_ZST, "MSL")
+        .InstanceTransforms => kmb_decompress(MSL_INSTANCE_TRANSFORMS_ZST, "MSL")
+        .RealizeGeometry => kmb_decompress(MSL_REALIZE_GEOMETRY_ZST, "MSL")
+        .RealizeAttributes => kmb_decompress(MSL_REALIZE_ATTRIBUTES_ZST, "MSL")
+        .WeldInsert => kmb_decompress(MSL_WELD_INSERT_ZST, "MSL")
+        .WeldNeighbor => kmb_decompress(MSL_WELD_NEIGHBOR_ZST, "MSL")
+        .ArmatureSkin => kmb_decompress(MSL_ARMATURE_SKIN_ZST, "MSL")
+        .ArmatureDeform => kmb_decompress(MSL_ARMATURE_DEFORM_ZST, "MSL")
+        .Displace => kmb_decompress(MSL_DISPLACE_ZST, "MSL")
+        .ArrayBounds => kmb_decompress(MSL_ARRAY_BOUNDS_ZST, "MSL")
+        .ArrayTransform => kmb_decompress(MSL_ARRAY_TRANSFORM_ZST, "MSL")
+        .BevelEdgePos => kmb_decompress(MSL_BEVEL_EDGE_POS_ZST, "MSL")
+        .BevelVertexPos => kmb_decompress(MSL_BEVEL_VERTEX_POS_ZST, "MSL")
+        .BevelEdgeUv => kmb_decompress(MSL_BEVEL_EDGE_UV_ZST, "MSL")
+        .BevelVertexUv => kmb_decompress(MSL_BEVEL_VERTEX_UV_ZST, "MSL")
+        .Mirror => kmb_decompress(MSL_MIRROR_ZST, "MSL")
+        .Solidify => kmb_decompress(MSL_SOLIDIFY_ZST, "MSL")
+        .Extrude => kmb_decompress(MSL_EXTRUDE_ZST, "MSL")
+        .Subsurf => kmb_decompress(MSL_SUBSURF_ZST, "MSL")
+    }
+    match move res {
+        .Ok(bytes) => move bytes
+        .Err(e) => fail e
+    }
+}
+
+priv fn kmb_spv_bytes(id: KernelId) -> Vec<u8> fails { Error } {
+    let res: Result<Vec<u8>, Error> = match id {
+        .Fill => kmb_decompress(SPV_FILL_ZST, "SPIR-V")
+        .Gather => kmb_decompress(SPV_GATHER_ZST, "SPIR-V")
+        .FaceNormals => kmb_decompress(SPV_FACE_NORMALS_ZST, "SPIR-V")
+        .VertexNormals => kmb_decompress(SPV_VERTEX_NORMALS_ZST, "SPIR-V")
+        .Transform => kmb_decompress(SPV_TRANSFORM_ZST, "SPIR-V")
+        .FieldSetPosition => kmb_decompress(SPV_FIELD_SET_POSITION_ZST, "SPIR-V")
+        .DensityCounts => kmb_decompress(SPV_DENSITY_COUNTS_ZST, "SPIR-V")
+        .DensitySamples => kmb_decompress(SPV_DENSITY_SAMPLES_ZST, "SPIR-V")
+        .ScatterCdf => kmb_decompress(SPV_SCATTER_CDF_ZST, "SPIR-V")
+        .ScatterSample => kmb_decompress(SPV_SCATTER_SAMPLE_ZST, "SPIR-V")
+        .InstanceTransforms => kmb_decompress(SPV_INSTANCE_TRANSFORMS_ZST, "SPIR-V")
+        .RealizeGeometry => kmb_decompress(SPV_REALIZE_GEOMETRY_ZST, "SPIR-V")
+        .RealizeAttributes => kmb_decompress(SPV_REALIZE_ATTRIBUTES_ZST, "SPIR-V")
+        .WeldInsert => kmb_decompress(SPV_WELD_INSERT_ZST, "SPIR-V")
+        .WeldNeighbor => kmb_decompress(SPV_WELD_NEIGHBOR_ZST, "SPIR-V")
+        .ArmatureSkin => kmb_decompress(SPV_ARMATURE_SKIN_ZST, "SPIR-V")
+        .ArmatureDeform => kmb_decompress(SPV_ARMATURE_DEFORM_ZST, "SPIR-V")
+        .Displace => kmb_decompress(SPV_DISPLACE_ZST, "SPIR-V")
+        .ArrayBounds => kmb_decompress(SPV_ARRAY_BOUNDS_ZST, "SPIR-V")
+        .ArrayTransform => kmb_decompress(SPV_ARRAY_TRANSFORM_ZST, "SPIR-V")
+        .BevelEdgePos => kmb_decompress(SPV_BEVEL_EDGE_POS_ZST, "SPIR-V")
+        .BevelVertexPos => kmb_decompress(SPV_BEVEL_VERTEX_POS_ZST, "SPIR-V")
+        .BevelEdgeUv => kmb_decompress(SPV_BEVEL_EDGE_UV_ZST, "SPIR-V")
+        .BevelVertexUv => kmb_decompress(SPV_BEVEL_VERTEX_UV_ZST, "SPIR-V")
+        .Mirror => kmb_decompress(SPV_MIRROR_ZST, "SPIR-V")
+        .Solidify => kmb_decompress(SPV_SOLIDIFY_ZST, "SPIR-V")
+        .Extrude => kmb_decompress(SPV_EXTRUDE_ZST, "SPIR-V")
+        .Subsurf => kmb_decompress(SPV_SUBSURF_ZST, "SPIR-V")
+    }
+    match move res {
+        .Ok(bytes) => move bytes
+        .Err(e) => fail e
     }
 }
 
@@ -446,23 +462,28 @@ pub fn kernel_module(id: KernelId, metal: bool) -> graphics.dispatch.gpu.KernelM
         metal_slot: 0u32
         bytes: param_bytes
     }
-    if metal {
-        return graphics.dispatch.gpu.KernelModule {
+    if std.os.target() is .MacOs {
+        if !metal {
+            fail err("${id.name()} SPIR-V is not embedded on macOS")
+        }
+        let bytes = kmb_msl_bytes(id)?
+        graphics.dispatch.gpu.KernelModule {
             format: .Msl
             entry: "cs_main"
-            bytes: std.bytes.of_str(kmb_msl(id))
+            bytes: move bytes
             params: .Some(params)
         }
-    }
-    let encoded = std.bytes.of_str(kmb_spv(id))
-    let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-        _ => fail err("${id.name()} SPIR-V base64 is invalid")
-    }
-    graphics.dispatch.gpu.KernelModule {
-        format: .Spirv
-        entry: "main"
-        bytes: move decoded
-        params: .Some(params)
+    } else {
+        if metal {
+            fail err("${id.name()} MSL is not embedded on this target")
+        }
+        let bytes = kmb_spv_bytes(id)?
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move bytes
+            params: .Some(params)
+        }
     }
 }
 

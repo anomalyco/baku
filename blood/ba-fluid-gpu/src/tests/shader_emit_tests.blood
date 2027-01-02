@@ -10,6 +10,136 @@ priv fn emit_write_text(path: str, text: str) needs { std.sys.Fs } {
     assert ok
 }
 
+priv fn emit_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn emit_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn emit_msl_is_valid(msl: [u8]) -> bool {
+    if msl.is_empty() { return false }
+    let res: Result<str, std.Malformed> = try std.text.from_utf8(msl.to_vec())
+    match res {
+        .Ok(text) => text.starts_with("#include <metal_stdlib>") && text.contains("cs_main")
+        .Err(_) => false
+    }
+}
+
+priv fn emit_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn emit_check_zstd_pair(label: str, msl_zst: [u8], spv_zst: [u8]) needs { std.sys.Stdio } {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        std.sys.Stdio.eprintln("${label}: MSL zstd decompress failed")
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    let msl_text_res: Result<str, std.Malformed> = try std.text.from_utf8(msl_bytes)
+    let .Ok(msl_text) = msl_text_res else {
+        std.sys.Stdio.eprintln("${label}: MSL is not valid UTF-8")
+        assert false
+        return
+    }
+    assert msl_text.starts_with("#include <metal_stdlib>")
+    assert msl_text.contains("cs_main")
+    let msl_re = emit_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert emit_sha256_hex(msl_re.view_of()) == emit_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        std.sys.Stdio.eprintln("${label}: MSL recompressed zstd decompress failed")
+        assert false
+        return
+    }
+    assert emit_sha256_hex(msl_dec.view_of()) == emit_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        std.sys.Stdio.eprintln("${label}: SPIR-V zstd decompress failed")
+        assert false
+        return
+    }
+    assert !spv_bytes.is_empty()
+    assert spv_bytes.len() >= 20u64
+    assert spv_bytes.len() % 4u64 == 0u64
+    assert spv_bytes[0u64] == 0x03u8
+    assert spv_bytes[1u64] == 0x02u8
+    assert spv_bytes[2u64] == 0x23u8
+    assert spv_bytes[3u64] == 0x07u8
+    let spv_re = emit_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert emit_sha256_hex(spv_re.view_of()) == emit_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        std.sys.Stdio.eprintln("${label}: SPIR-V recompressed zstd decompress failed")
+        assert false
+        return
+    }
+    assert emit_sha256_hex(spv_dec.view_of()) == emit_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn emit_roundtrip_all_kernels() needs { std.sys.Stdio } {
+    let ids = ba_fluid_gpu.k.all_kernel_ids()
+    assert ids.len() == 176u64
+    let scratch = std.compress.zstd.CompressScratch.new()
+    for id in ids {
+        let (group, name) = id
+        let label = "${group}.${name}"
+        let .Some(msl_opt) = ba_fluid_gpu.gen.compiled_msl(group, name) else {
+            std.sys.Stdio.eprintln("${label}: missing MSL")
+            assert false
+            return
+        }
+        let .Ok(msl_bytes) = msl_opt else {
+            std.sys.Stdio.eprintln("${label}: invalid MSL zstd payload")
+            assert false
+            return
+        }
+        assert emit_msl_is_valid(msl_bytes.view_of())
+        let msl_re = emit_zstd_recompress(msl_bytes.view_of(), mut scratch)
+        let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+        let .Ok(msl_dec) = msl_dec_res else {
+            std.sys.Stdio.eprintln("${label}: MSL recompressed zstd decompress failed")
+            assert false
+            return
+        }
+        assert emit_sha256_hex(msl_dec.view_of()) == emit_sha256_hex(msl_bytes.view_of())
+        let .Some(spv_opt) = ba_fluid_gpu.gen.compiled_spv(group, name) else {
+            std.sys.Stdio.eprintln("${label}: missing SPIR-V")
+            assert false
+            return
+        }
+        let .Ok(spv_bytes) = spv_opt else {
+            std.sys.Stdio.eprintln("${label}: invalid SPIR-V zstd payload")
+            assert false
+            return
+        }
+        assert emit_spv_is_valid(spv_bytes.view_of())
+        let spv_re = emit_zstd_recompress(spv_bytes.view_of(), mut scratch)
+        let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+        let .Ok(spv_dec) = spv_dec_res else {
+            std.sys.Stdio.eprintln("${label}: SPIR-V recompressed zstd decompress failed")
+            assert false
+            return
+        }
+        assert emit_sha256_hex(spv_dec.view_of()) == emit_sha256_hex(spv_bytes.view_of())
+    }
+    emit_check_zstd_pair("atlas.main", ba_fluid_gpu.gen.atlas.MSL_MAIN_ZST, ba_fluid_gpu.gen.atlas.SPV_MAIN_ZST)
+    emit_check_zstd_pair("smoke.probe", ba_fluid_gpu.gen.smoke.MSL_PROBE_ZST, ba_fluid_gpu.gen.smoke.SPV_PROBE_ZST)
+    emit_check_zstd_pair("smoke.args", ba_fluid_gpu.gen.smoke.MSL_ARGS_ZST, ba_fluid_gpu.gen.smoke.SPV_ARGS_ZST)
+}
+
 priv fn run_shader_sources_check() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let ids = ba_fluid_gpu.k.all_kernel_ids()
     let emit_dir = std.sys.Env.var("BAKU_EMIT_SLANG_DIR") ?? ""
@@ -75,23 +205,51 @@ priv fn run_shader_sources_check() needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             assert false
             return
         }
-        let .Some(blob) = ba_fluid_gpu.gen.compiled_blob(group, name) else {
+        let .Some(expected_hash) = ba_fluid_gpu.gen.compiled_hash(group, name) else {
             std.sys.Stdio.eprintln("MISSING_BLOB $group.$name")
             assert false
             return
         }
         let actual = ba_fluid_gpu.blake3_hex(slang)
-        if actual != blob.hash {
-            std.sys.Stdio.eprintln("STALE_BLOB $group.$name: got $actual expected ${blob.hash}")
+        if actual != expected_hash {
+            std.sys.Stdio.eprintln("STALE_BLOB $group.$name: got $actual expected ${expected_hash}")
             assert false
         }
-        assert !blob.msl.is_empty()
-        assert !blob.spv_b64.is_empty()
+        let .Some(msl_res) = ba_fluid_gpu.gen.compiled_msl(group, name) else {
+            std.sys.Stdio.eprintln("MISSING_MSL $group.$name")
+            assert false
+            return
+        }
+        let .Ok(msl_bytes) = msl_res else {
+            std.sys.Stdio.eprintln("INVALID_MSL_ZST $group.$name")
+            assert false
+            return
+        }
+        assert !msl_bytes.is_empty()
+        assert emit_msl_is_valid(msl_bytes.view_of())
+        let .Some(spv_res) = ba_fluid_gpu.gen.compiled_spv(group, name) else {
+            std.sys.Stdio.eprintln("MISSING_SPV $group.$name")
+            assert false
+            return
+        }
+        let .Ok(spv_bytes) = spv_res else {
+            std.sys.Stdio.eprintln("INVALID_SPV_ZST $group.$name")
+            assert false
+            return
+        }
+        assert !spv_bytes.is_empty()
+        assert emit_spv_is_valid(spv_bytes.view_of())
     }
 }
 
 test "shader_sources freshness and codegen emitter" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
         run_shader_sources_check()
+    }
+}
+
+test "embedded shader zstd sha256 roundtrip for all 176 fluid kernels" {
+    provide { std.sys.SystemStdio } {
+        emit_roundtrip_all_kernels()
     }
 }

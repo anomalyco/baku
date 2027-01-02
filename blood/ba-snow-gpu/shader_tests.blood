@@ -32,15 +32,15 @@ priv fn sht_verify_entry(entry: ShaderSourceEntry) needs { std.sys.Stdio } {
         e => {
             std.sys.Stdio.eprintln("kernel_artifact('${entry.name}') failed: ${e.message()}")
             assert false
-            ("", "", "", [1u32, 1u32, 1u32], 0u32)
+            ("", "", Vec.new<u8>(), [1u32, 1u32, 1u32], 0u32)
         }
     }
-    let (artifact_hash, msl, spv_b64, workgroup, _param_words) = artifact
+    let (artifact_hash, msl, spv, workgroup, _param_words) = artifact
     if artifact_hash != entry.expected_hash {
         std.sys.Stdio.eprintln("stale generated artifact hash for '${entry.name}'")
         assert false
     }
-    if msl.is_empty() || spv_b64.is_empty() {
+    if msl.is_empty() || spv.is_empty() {
         std.sys.Stdio.eprintln("empty generated shader artifact for '${entry.name}'")
         assert false
     }
@@ -54,16 +54,8 @@ priv fn sht_verify_entry(entry: ShaderSourceEntry) needs { std.sys.Stdio } {
         }
     }
     assert msl_ok
-    let encoded = std.bytes.of_str(spv_b64)
-    let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("invalid base64 SPIR-V for '${entry.name}'")
-            assert false
-            Vec.new<u8>()
-        }
-    }
     let spv_ok = try {
-        let info = graphics.shader_reflect.parse_spirv(decoded.view_of())?
+        let info = graphics.shader_reflect.parse_spirv(spv.view_of())?
         let want_stage = graphics.shader_reflect.StageMask.compute()
         let found = false
         for ep in info.entry_points {
@@ -116,6 +108,125 @@ priv fn sht_verify_entry(entry: ShaderSourceEntry) needs { std.sys.Stdio } {
         }
     }
     assert sig_ok
+}
+
+priv fn sht_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn sht_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn sht_msl_is_valid(msl: [u8]) -> bool {
+    if msl.is_empty() { return false }
+    let res: Result<str, std.Malformed> = try std.text.from_utf8(msl.to_vec())
+    match res {
+        .Ok(text) => text.starts_with("#include <metal_stdlib>") && text.contains("cs_main")
+        .Err(_) => false
+    }
+}
+
+priv fn sht_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn sht_check_zstd_pair(label: str, msl_zst: [u8], spv_zst: [u8]) needs { std.sys.Stdio } {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        std.sys.Stdio.eprintln("${label}: MSL zstd decompress failed")
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    let msl_text_res: Result<str, std.Malformed> = try std.text.from_utf8(msl_bytes)
+    let .Ok(msl_text) = msl_text_res else {
+        std.sys.Stdio.eprintln("${label}: MSL is not valid UTF-8")
+        assert false
+        return
+    }
+    assert msl_text.starts_with("#include <metal_stdlib>")
+    assert msl_text.contains("cs_main")
+    let msl_re = sht_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert sht_sha256_hex(msl_re.view_of()) == sht_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        std.sys.Stdio.eprintln("${label}: MSL recompressed zstd decompress failed")
+        assert false
+        return
+    }
+    assert sht_sha256_hex(msl_dec.view_of()) == sht_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        std.sys.Stdio.eprintln("${label}: SPIR-V zstd decompress failed")
+        assert false
+        return
+    }
+    assert !spv_bytes.is_empty()
+    assert spv_bytes.len() >= 20u64
+    assert spv_bytes.len() % 4u64 == 0u64
+    assert spv_bytes[0u64] == 0x03u8
+    assert spv_bytes[1u64] == 0x02u8
+    assert spv_bytes[2u64] == 0x23u8
+    assert spv_bytes[3u64] == 0x07u8
+    let spv_re = sht_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert sht_sha256_hex(spv_re.view_of()) == sht_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        std.sys.Stdio.eprintln("${label}: SPIR-V recompressed zstd decompress failed")
+        assert false
+        return
+    }
+    assert sht_sha256_hex(spv_dec.view_of()) == sht_sha256_hex(spv_bytes.view_of())
+}
+
+priv fn sht_roundtrip_all_kernels() needs { std.sys.Stdio } {
+    let names = all_kernel_names()
+    assert names.len() == 110u64
+    let scratch = std.compress.zstd.CompressScratch.new()
+    for name in names {
+        let msl_res: Result<Vec<u8>, SnowError> = try kernel_msl_bytes(name)
+        let .Ok(msl_bytes) = msl_res else {
+            std.sys.Stdio.eprintln("${name}: MSL zstd decompress failed")
+            assert false
+            return
+        }
+        assert sht_msl_is_valid(msl_bytes.view_of())
+        let msl_re = sht_zstd_recompress(msl_bytes.view_of(), mut scratch)
+        let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+        let .Ok(msl_dec) = msl_dec_res else {
+            std.sys.Stdio.eprintln("${name}: MSL recompressed zstd decompress failed")
+            assert false
+            return
+        }
+        assert sht_sha256_hex(msl_dec.view_of()) == sht_sha256_hex(msl_bytes.view_of())
+        let spv_res: Result<Vec<u8>, SnowError> = try kernel_spv_bytes(name)
+        let .Ok(spv_bytes) = spv_res else {
+            std.sys.Stdio.eprintln("${name}: SPIR-V zstd decompress failed")
+            assert false
+            return
+        }
+        assert sht_spv_is_valid(spv_bytes.view_of())
+        let spv_re = sht_zstd_recompress(spv_bytes.view_of(), mut scratch)
+        let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+        let .Ok(spv_dec) = spv_dec_res else {
+            std.sys.Stdio.eprintln("${name}: SPIR-V recompressed zstd decompress failed")
+            assert false
+            return
+        }
+        assert sht_sha256_hex(spv_dec.view_of()) == sht_sha256_hex(spv_bytes.view_of())
+    }
+    sht_check_zstd_pair("grid_settle", MSL_GRID_SETTLE_ZST, SPV_GRID_SETTLE_ZST)
+    sht_check_zstd_pair("step_advance", MSL_STEP_ADVANCE_ZST, SPV_STEP_ADVANCE_ZST)
 }
 
 priv fn sht_compute_host_hash() -> Option<str> needs { std.sys.Fs } {
@@ -288,6 +399,12 @@ test "shader_sources freshness and codegen emitter for all 110 kernels" {
     }
 }
 
+test "embedded shader zstd sha256 roundtrip for all 110 snow kernels" {
+    provide { std.sys.Host } {
+        sht_roundtrip_all_kernels()
+    }
+}
+
 test "revision is deterministic 32-byte blake3" {
     let a = revision()
     let b = revision()
@@ -378,4 +495,13 @@ test "dispatch_cpu smoke on layout_begin and layout_plan" {
     sht_check_arg(args_small.view_of(), 4u64, 2u32, 1u32, 1u32, 0u32)
     sht_check_arg(args_small.view_of(), 5u64, 1u32, 1u32, 1u32, 0u32)
     sht_check_arg(args_small.view_of(), 6u64, 1u32, 1u32, 1u32, 0u32)
+}
+
+test "compile_named_kernel supports Gpu.Sim using target-native shader" {
+    provide { graphics.gpu.Gpu.Sim } {
+        let k = compile_named_kernel("grid_settle")?
+        assert k.is_metal == (std.os.target() is .MacOs)
+        assert k.active_mask != 0u32
+        GpuKernel.destroy(move k)
+    }
 }

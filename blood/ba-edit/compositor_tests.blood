@@ -654,35 +654,35 @@ priv fn cpt_check_shader_entry(name: str, slang: str, hash: str) fails { ba_edit
         if HASH_HORIZONTAL != live {
             fail ba_edit.err("${name}: generated HASH constant != live ${live}")
         }
-        if MSL_HORIZONTAL.len() == 0u64 || SPV_HORIZONTAL_B64.len() == 0u64 {
+        if MSL_HORIZONTAL_ZST.len() == 0u64 || SPV_HORIZONTAL_ZST.len() == 0u64 {
             fail ba_edit.err("${name}: generated MSL or SPIR-V is empty")
         }
     } else if name == "vertical" {
         if HASH_VERTICAL != live {
             fail ba_edit.err("${name}: generated HASH constant != live ${live}")
         }
-        if MSL_VERTICAL.len() == 0u64 || SPV_VERTICAL_B64.len() == 0u64 {
+        if MSL_VERTICAL_ZST.len() == 0u64 || SPV_VERTICAL_ZST.len() == 0u64 {
             fail ba_edit.err("${name}: generated MSL or SPIR-V is empty")
         }
     } else if name == "down" {
         if HASH_DOWN != live {
             fail ba_edit.err("${name}: generated HASH constant != live ${live}")
         }
-        if MSL_DOWN.len() == 0u64 || SPV_DOWN_B64.len() == 0u64 {
+        if MSL_DOWN_ZST.len() == 0u64 || SPV_DOWN_ZST.len() == 0u64 {
             fail ba_edit.err("${name}: generated MSL or SPIR-V is empty")
         }
     } else if name == "up" {
         if HASH_UP != live {
             fail ba_edit.err("${name}: generated HASH constant != live ${live}")
         }
-        if MSL_UP.len() == 0u64 || SPV_UP_B64.len() == 0u64 {
+        if MSL_UP_ZST.len() == 0u64 || SPV_UP_ZST.len() == 0u64 {
             fail ba_edit.err("${name}: generated MSL or SPIR-V is empty")
         }
     } else if name == "finish" {
         if HASH_FINISH != live {
             fail ba_edit.err("${name}: generated HASH constant != live ${live}")
         }
-        if MSL_FINISH.len() == 0u64 || SPV_FINISH_B64.len() == 0u64 {
+        if MSL_FINISH_ZST.len() == 0u64 || SPV_FINISH_ZST.len() == 0u64 {
             fail ba_edit.err("${name}: generated MSL or SPIR-V is empty")
         }
     } else {
@@ -719,6 +719,79 @@ test "compositor shader_sources emit and freshness" {
             let (name, slang, hash) = entry
             cpt_check_shader_entry(name, slang, hash)?
         }
+    }
+}
+
+priv fn cpt_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn cpt_zstd_recompress(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let out: Vec<u8> = []
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    move out
+}
+
+priv fn cpt_msl_is_valid(msl: [u8]) -> bool {
+    if msl.is_empty() { return false }
+    let res: Result<str, std.Malformed> = try std.text.from_utf8(msl.to_vec())
+    match res {
+        .Ok(text) => text.starts_with("#include <metal_stdlib>") && text.contains("cs_main")
+        .Err(_) => false
+    }
+}
+
+priv fn cpt_spv_is_valid(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() % 4u64 != 0u64 { return false }
+    spv[0u64] == 0x03u8 && spv[1u64] == 0x02u8 && spv[2u64] == 0x23u8 && spv[3u64] == 0x07u8
+}
+
+priv fn cpt_check_zstd_pair(msl_zst: [u8], spv_zst: [u8]) {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let msl_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_zst, std.u64.MAX)
+    let .Ok(msl_bytes) = msl_res else {
+        assert false
+        return
+    }
+    assert !msl_bytes.is_empty()
+    assert cpt_msl_is_valid(msl_bytes.view_of())
+    let msl_re = cpt_zstd_recompress(msl_bytes.view_of(), mut scratch)
+    assert cpt_sha256_hex(msl_re.view_of()) == cpt_sha256_hex(msl_zst)
+    let msl_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(msl_re.view_of(), std.u64.MAX)
+    let .Ok(msl_dec) = msl_dec_res else {
+        assert false
+        return
+    }
+    assert cpt_sha256_hex(msl_dec.view_of()) == cpt_sha256_hex(msl_bytes.view_of())
+    let spv_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_zst, std.u64.MAX)
+    let .Ok(spv_bytes) = spv_res else {
+        assert false
+        return
+    }
+    assert !spv_bytes.is_empty()
+    assert cpt_spv_is_valid(spv_bytes.view_of())
+    let spv_re = cpt_zstd_recompress(spv_bytes.view_of(), mut scratch)
+    assert cpt_sha256_hex(spv_re.view_of()) == cpt_sha256_hex(spv_zst)
+    let spv_dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(spv_re.view_of(), std.u64.MAX)
+    let .Ok(spv_dec) = spv_dec_res else {
+        assert false
+        return
+    }
+    assert cpt_sha256_hex(spv_dec.view_of()) == cpt_sha256_hex(spv_bytes.view_of())
+}
+
+test "embedded shader zstd sha256 roundtrip for ba_edit compositor kernels" {
+    provide { std.sys.Host } {
+        cpt_check_zstd_pair(MSL_HORIZONTAL_ZST, SPV_HORIZONTAL_ZST)
+        cpt_check_zstd_pair(MSL_VERTICAL_ZST, SPV_VERTICAL_ZST)
+        cpt_check_zstd_pair(MSL_DOWN_ZST, SPV_DOWN_ZST)
+        cpt_check_zstd_pair(MSL_UP_ZST, SPV_UP_ZST)
+        cpt_check_zstd_pair(MSL_FINISH_ZST, SPV_FINISH_ZST)
     }
 }
 

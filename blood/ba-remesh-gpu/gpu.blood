@@ -155,23 +155,36 @@ priv fn extract_output_fits(input_bytes: u64, size: u64, budget: u64, limit: u64
     input_bytes + overhead <= budget
 }
 
-priv fn extract_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
-    if metal {
+priv fn extract_zstd_module(
+    metal: bool,
+    label: str,
+    zst: [u8],
+    ubo_bytes: u32,
+) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    if std.os.target() is .MacOs {
+        if !metal {
+            fail err("${label} SPIR-V is not embedded on macOS")
+        }
+        let decoded = std.compress.zstd.decompress(zst, std.u64.MAX) catch {
+            _ => fail err("${label} MSL zstd payload is invalid")
+        }
         graphics.dispatch.gpu.KernelModule {
             format: .Msl
             entry: "cs_main"
-            bytes: std.bytes.of_str(MSL_EXTRACT)
+            bytes: move decoded
             params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
                 group: 0u32
                 binding: 0u32
                 metal_slot: 0u32
-                bytes: EXTRACT_UBO_BYTES
+                bytes: ubo_bytes
             })
         }
     } else {
-        let encoded = std.bytes.of_str(SPV_EXTRACT_B64)
-        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-            _ => fail err("remesh.extract SPIR-V base64 is invalid")
+        if metal {
+            fail err("${label} MSL is not embedded on this target")
+        }
+        let decoded = std.compress.zstd.decompress(zst, std.u64.MAX) catch {
+            _ => fail err("${label} SPIR-V zstd payload is invalid")
         }
         graphics.dispatch.gpu.KernelModule {
             format: .Spirv
@@ -181,7 +194,7 @@ priv fn extract_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails 
                 group: 0u32
                 binding: 0u32
                 metal_slot: 0u32
-                bytes: EXTRACT_UBO_BYTES
+                bytes: ubo_bytes
             })
         }
     }
@@ -193,7 +206,9 @@ priv fn extract_ensure_kernel(
     caps: graphics.gpu.DeviceCapabilities,
 ) needs { graphics.gpu.Gpu } fails { Error } {
     if cache.extract_sig is .None {
-        let module = extract_module(caps.backend is .Metal)?
+        let metal = (caps.backend is .Metal) || ((caps.backend is .Sim) && (std.os.target() is .MacOs))
+        let zst: [u8] = if std.os.target() is .MacOs { MSL_EXTRACT_ZST } else { SPV_EXTRACT_ZST }
+        let module = extract_zstd_module(metal, EXTRACT_KERNEL, zst, EXTRACT_UBO_BYTES)?
         let sig = try {
             runner.set_kernel(EXTRACT_KERNEL, prog_extract(), module)?
         } catch {

@@ -437,28 +437,39 @@ priv fn cg_check_job_limits(job: GpuComposeJob, meta: cg_Meta, caps: graphics.gp
     cg_check_groups(meta.dst_w, meta.dst_h, max_dim, "compose.finish")?
 }
 
+priv fn cg_decompress(name: str, kind: str, zst: [u8]) -> Vec<u8> fails { ba_edit.Error } {
+    let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
+    match move res {
+        .Ok(bytes) => move bytes
+        .Err(_) => fail ba_edit.err("invalid embedded ${kind} zstd payload for ${name}")
+    }
+}
+
 priv fn cg_kernel_module(
     metal: bool,
     name: str,
-    msl: str,
-    spv_b64: str,
+    zst: [u8],
 ) -> graphics.dispatch.gpu.KernelModule fails { ba_edit.Error } {
-    if metal {
+    if std.os.target() is .MacOs {
+        if !metal {
+            fail ba_edit.err("${name} SPIR-V is not embedded on macOS")
+        }
+        let bytes = cg_decompress(name, "MSL", zst)?
         graphics.dispatch.gpu.KernelModule {
             format: .Msl
             entry: "cs_main"
-            bytes: std.bytes.of_str(msl)
+            bytes: move bytes
             params: .None
         }
     } else {
-        let encoded = std.bytes.of_str(spv_b64)
-        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
-            _ => fail ba_edit.err("${name} SPIR-V base64 is invalid")
+        if metal {
+            fail ba_edit.err("${name} MSL is not embedded on this target")
         }
+        let bytes = cg_decompress(name, "SPIR-V", zst)?
         graphics.dispatch.gpu.KernelModule {
             format: .Spirv
             entry: "main"
-            bytes: move decoded
+            bytes: move bytes
             params: .None
         }
     }
@@ -469,9 +480,10 @@ priv fn cg_register_kernels(
     mut cache: cg_KernelCache,
     caps: graphics.gpu.DeviceCapabilities,
 ) needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
-    let metal = caps.backend is .Metal
+    let metal = (caps.backend is .Metal) || ((caps.backend is .Sim) && (std.os.target() is .MacOs))
     let mh = kernel_manifest(prog_horizontal())?
-    let modh = cg_kernel_module(metal, "compose.horizontal", MSL_HORIZONTAL, SPV_HORIZONTAL_B64)?
+    let zst_h: [u8] = if std.os.target() is .MacOs { MSL_HORIZONTAL_ZST } else { SPV_HORIZONTAL_ZST }
+    let modh = cg_kernel_module(metal, "compose.horizontal", zst_h)?
     let sh = try {
         runner.set_compiled_kernel("compose.horizontal", mh, modh)?
     } catch {
@@ -479,7 +491,8 @@ priv fn cg_register_kernels(
     }
     cache.horizontal = .Some(move sh)
     let mv = kernel_manifest(prog_vertical())?
-    let modv = cg_kernel_module(metal, "compose.vertical", MSL_VERTICAL, SPV_VERTICAL_B64)?
+    let zst_v: [u8] = if std.os.target() is .MacOs { MSL_VERTICAL_ZST } else { SPV_VERTICAL_ZST }
+    let modv = cg_kernel_module(metal, "compose.vertical", zst_v)?
     let sv = try {
         runner.set_compiled_kernel("compose.vertical", mv, modv)?
     } catch {
@@ -487,7 +500,8 @@ priv fn cg_register_kernels(
     }
     cache.vertical = .Some(move sv)
     let md = kernel_manifest(prog_down())?
-    let modd = cg_kernel_module(metal, "compose.down", MSL_DOWN, SPV_DOWN_B64)?
+    let zst_d: [u8] = if std.os.target() is .MacOs { MSL_DOWN_ZST } else { SPV_DOWN_ZST }
+    let modd = cg_kernel_module(metal, "compose.down", zst_d)?
     let sd = try {
         runner.set_compiled_kernel("compose.down", md, modd)?
     } catch {
@@ -495,7 +509,8 @@ priv fn cg_register_kernels(
     }
     cache.down = .Some(move sd)
     let mu = kernel_manifest(prog_up())?
-    let modu = cg_kernel_module(metal, "compose.up", MSL_UP, SPV_UP_B64)?
+    let zst_u: [u8] = if std.os.target() is .MacOs { MSL_UP_ZST } else { SPV_UP_ZST }
+    let modu = cg_kernel_module(metal, "compose.up", zst_u)?
     let su = try {
         runner.set_compiled_kernel("compose.up", mu, modu)?
     } catch {
@@ -503,7 +518,8 @@ priv fn cg_register_kernels(
     }
     cache.up = .Some(move su)
     let mf = kernel_manifest(prog_finish())?
-    let modf = cg_kernel_module(metal, "compose.finish", MSL_FINISH, SPV_FINISH_B64)?
+    let zst_f: [u8] = if std.os.target() is .MacOs { MSL_FINISH_ZST } else { SPV_FINISH_ZST }
+    let modf = cg_kernel_module(metal, "compose.finish", zst_f)?
     let sf = try {
         runner.set_compiled_kernel("compose.finish", mf, modf)?
     } catch {

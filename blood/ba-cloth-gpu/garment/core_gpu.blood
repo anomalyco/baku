@@ -314,10 +314,9 @@ priv fn g_ensure(
     name: str,
     prog: graphics.shaders.ComputeProgram,
     pw: u32,
-    msl: str,
-    spv: str,
+    shader_zst: [u8],
 ) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
-    cache.ensure_prog(mut runner, name, prog, pw, msl, spv)?
+    cache.ensure_prog_zst(mut runner, name, prog, pw, shader_zst)?
 }
 
 // GPU-side buffer copy; source and target ranges must not overlap.

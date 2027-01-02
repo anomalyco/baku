@@ -1516,14 +1516,14 @@ priv fn crs_ensure_measure(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_coarse_measure: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_COARSE_MEASURE_ZST } else { ba_cloth_gpu.SPV_COARSE_MEASURE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_coarse_measure(),
         ba_cloth_gpu.garment.PW_COARSE_MEASURE,
-        ba_cloth_gpu.MSL_COARSE_MEASURE,
-        ba_cloth_gpu.SPV_COARSE_MEASURE_B64,
+        zst_coarse_measure,
     )?
 }
 
@@ -1535,14 +1535,14 @@ priv fn crs_ensure_gather(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_coarse_gather: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_COARSE_GATHER_ZST } else { ba_cloth_gpu.SPV_COARSE_GATHER_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_coarse_gather(),
         ba_cloth_gpu.garment.PW_COARSE_GATHER,
-        ba_cloth_gpu.MSL_COARSE_GATHER,
-        ba_cloth_gpu.SPV_COARSE_GATHER_B64,
+        zst_coarse_gather,
     )?
 }
 
@@ -1554,14 +1554,14 @@ priv fn crs_ensure_ease(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_coarse_ease: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_COARSE_EASE_ZST } else { ba_cloth_gpu.SPV_COARSE_EASE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_coarse_ease(),
         ba_cloth_gpu.garment.PW_COARSE_EASE,
-        ba_cloth_gpu.MSL_COARSE_EASE,
-        ba_cloth_gpu.SPV_COARSE_EASE_B64,
+        zst_coarse_ease,
     )?
 }
 
@@ -1573,14 +1573,14 @@ priv fn crs_ensure_solve_all(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_coarse_solve_all: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_COARSE_SOLVE_ALL_ZST } else { ba_cloth_gpu.SPV_COARSE_SOLVE_ALL_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_coarse_solve_all(),
         ba_cloth_gpu.garment.PW_COARSE_SOLVE_ALL,
-        ba_cloth_gpu.MSL_COARSE_SOLVE_ALL,
-        ba_cloth_gpu.SPV_COARSE_SOLVE_ALL_B64,
+        zst_coarse_solve_all,
     )?
 }
 
@@ -1592,14 +1592,14 @@ priv fn crs_ensure_follow(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_coarse_follow: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_COARSE_FOLLOW_ZST } else { ba_cloth_gpu.SPV_COARSE_FOLLOW_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_coarse_follow(),
         ba_cloth_gpu.garment.PW_COARSE_FOLLOW,
-        ba_cloth_gpu.MSL_COARSE_FOLLOW,
-        ba_cloth_gpu.SPV_COARSE_FOLLOW_B64,
+        zst_coarse_follow,
     )?
 }
 
@@ -1611,14 +1611,14 @@ priv fn crs_ensure_pull(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_coarse_pull: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_COARSE_PULL_ZST } else { ba_cloth_gpu.SPV_COARSE_PULL_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_coarse_pull(),
         ba_cloth_gpu.garment.PW_COARSE_PULL,
-        ba_cloth_gpu.MSL_COARSE_PULL,
-        ba_cloth_gpu.SPV_COARSE_PULL_B64,
+        zst_coarse_pull,
     )?
 }
 

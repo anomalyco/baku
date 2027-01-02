@@ -1215,7 +1215,8 @@ priv fn itp_ensure_sig(
     let prog = prog_interp_eval()
     let manifest = make_manifest(prog, PW_INTERP_EVAL)?
     let backend = graphics.gpu.Gpu.capabilities().backend
-    let module = make_kernel_module(backend, MSL_INTERP_EVAL, SPV_INTERP_EVAL_B64)?
+    let zst: [u8] = if std.os.target() is .MacOs { MSL_INTERP_EVAL_ZST } else { SPV_INTERP_EVAL_ZST }
+    let module = make_kernel_module(backend, zst)?
     let sig = try {
         runner.set_compiled_kernel(name, manifest, module)?
     } catch {

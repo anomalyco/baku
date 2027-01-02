@@ -6,6 +6,12 @@
 #   snow                 -> blood/ba-snow-gpu/shaders_gen_<group>.blood + revision_gen.blood
 #   cloth, hair          -> blood/ba-{cloth,hair}-gpu/shaders_gen*.blood
 #   geonodes, eval       -> blood/ba-{geonodes,eval}-gpu/shaders_gen.blood
+#   edit                 -> blood/ba-edit/shaders_gen.blood
+#   core                 -> blood/ba-core/preview_raster/shaders_gen.blood
+#
+# Each kernel is stored as a deterministic, checksummed, raw zstd-compressed
+# `[u8; N]` byte literal (`MSL_<K>_ZST` and `SPV_<K>_ZST`) encoded via Blood's
+# built-in `std.compress.zstd` (zero external compressor dependency).
 #
 # Usage: tools/compile-blood-shaders.sh [--check] [--require-val]
 #                                       [--pkg NAME[,NAME...]] [--group NAME]
@@ -18,7 +24,8 @@
 #   --require-val       Fail when spirv-val is not available (otherwise validation
 #                       is skipped when spirv-val is absent).
 #   --pkg NAME          Packages to process: bake, remesh, rigid, fluid, snow,
-#                       cloth, hair, geonodes, eval, or all (default: all).
+#                       cloth, hair, geonodes, eval, edit, core, or all
+#                       (default: all).
 #                       Repeatable and/or comma-separated.
 #   --group NAME        Restrict groups for fluid, snow, cloth, or hair. For snow
 #                       NAME is core, layout, mesh, refine, air, couple, revision,
@@ -72,6 +79,8 @@ pkg_cloth=0
 pkg_hair=0
 pkg_geonodes=0
 pkg_eval=0
+pkg_edit=0
+pkg_core=0
 
 set_all_pkgs() {
   pkg_bake=1
@@ -83,6 +92,8 @@ set_all_pkgs() {
   pkg_hair=1
   pkg_geonodes=1
   pkg_eval=1
+  pkg_edit=1
+  pkg_core=1
 }
 
 add_pkg_token() {
@@ -98,8 +109,10 @@ add_pkg_token() {
     hair) pkg_hair=1 ;;
     geonodes) pkg_geonodes=1 ;;
     eval) pkg_eval=1 ;;
+    edit) pkg_edit=1 ;;
+    core) pkg_core=1 ;;
     *)
-      die "invalid --pkg: $tok (expected bake, remesh, rigid, fluid, snow, cloth, hair, geonodes, eval, or all)"
+      die "invalid --pkg: $tok (expected bake, remesh, rigid, fluid, snow, cloth, hair, geonodes, eval, edit, core, or all)"
       ;;
   esac
 }
@@ -205,13 +218,15 @@ done
 
 if [[ "$pkg_bake" -eq 0 && "$pkg_remesh" -eq 0 && "$pkg_rigid" -eq 0 \
       && "$pkg_fluid" -eq 0 && "$pkg_snow" -eq 0 && "$pkg_cloth" -eq 0 \
-      && "$pkg_hair" -eq 0 && "$pkg_geonodes" -eq 0 && "$pkg_eval" -eq 0 ]]; then
+      && "$pkg_hair" -eq 0 && "$pkg_geonodes" -eq 0 && "$pkg_eval" -eq 0 \
+      && "$pkg_edit" -eq 0 && "$pkg_core" -eq 0 ]]; then
   set_all_pkgs
 fi
 
 if [[ -n "$group_filter" ]]; then
   if [[ "$pkg_bake" -eq 1 || "$pkg_remesh" -eq 1 || "$pkg_rigid" -eq 1 \
-        || "$pkg_geonodes" -eq 1 || "$pkg_eval" -eq 1 ]]; then
+        || "$pkg_geonodes" -eq 1 || "$pkg_eval" -eq 1 \
+        || "$pkg_edit" -eq 1 || "$pkg_core" -eq 1 ]]; then
     die "--group is only supported for fluid, snow, cloth, and hair packages"
   fi
   if [[ "$group_filter" == "all" ]]; then
@@ -344,15 +359,21 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+case "$tmp" in
+  *$'\t'*|*$'\n'*|*$'\r'*) die "unsupported control character in TMPDIR path: $tmp" ;;
+esac
 
 if [[ -n "$slang_dir_arg" ]]; then
   slang_dir="$(cd "$slang_dir_arg" && pwd)"
   fluid_slang_dir="$slang_dir"
+  core_slang_dir="$slang_dir"
 else
   slang_dir="$tmp/slang"
   mkdir -p "$slang_dir"
   fluid_slang_dir="$tmp/slang_fluid"
   mkdir -p "$fluid_slang_dir"
+  core_slang_dir="$tmp/slang_core"
+  mkdir -p "$core_slang_dir"
 fi
 build_dir="$tmp/build"
 gen_dir="$tmp/gen"
@@ -380,56 +401,181 @@ if [[ "$frozen" -eq 1 ]]; then
   frozen_arg="--frozen"
 fi
 
-# Emit a standard double-quoted Blood string literal: escapes backslash, quote,
-# dollar (Blood interpolation), and control whitespace; preserves trailing newline.
-encode_blood_string() {
-  local file="$1"
-  local trailing=0
-  if [[ -s "$file" ]]; then
-    if [[ "$(tail -c 1 "$file" | od -An -tu1 | tr -d ' \t\r\n')" == "10" ]]; then
-      trailing=1
-    fi
+# Compress compiled MSL and SPIR-V binaries into deterministic, checksummed
+# zstd frames using Blood's built-in std.compress.zstd (zero external tool
+# dependency, byte-identical across OSes for the pinned Blood toolchain) and
+# emit `HASH_<K>`, `MSL_<K>_ZST`, and `SPV_<K>_ZST` Blood fragments.
+shader_enc_bin=""
+ensure_shader_encoder() {
+  if [[ -n "$shader_enc_bin" && -x "$shader_enc_bin" ]]; then
+    return 0
   fi
-  awk -v trailing="$trailing" '
-    BEGIN {
-      bs = sprintf("%c", 92)
-      tab = sprintf("%c", 9)
-      cr = sprintf("%c", 13)
-      printf "\""
+  local enc_dir="$tmp/enc_pkg"
+  mkdir -p "$enc_dir"
+  cat > "$enc_dir/package.blood" <<'BLOOD'
+Package {
+    name: "ba_shader_zst_enc"
+    version: "0.1.0"
+    entry: "ba_shader_zst_enc.main"
+    caps: [.Env, .Fs, .Stdio]
+}
+BLOOD
+  cat > "$enc_dir/main.blood" <<'BLOOD'
+namespace ba_shader_zst_enc
+
+priv fn hex_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
+}
+
+priv fn push_byte_lit(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(98u8)
+    out.push_byte(34u8)
+    for b in data {
+        if b >= 32u8 && b <= 126u8 && b != 34u8 && b != 92u8 && b != 36u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(92u8)
+            out.push_byte(120u8)
+            out.push_byte(hex_lower(b >> 4u8))
+            out.push_byte(hex_lower(b & 15u8))
+        }
     }
-    {
-      if (NR > 1) printf "\\n"
-      line = $0
-      sent = ""
-      for (c = 1; c < 256; c++) {
-        if (c == 10) continue
-        ch = sprintf("%c", c)
-        if (index(line, ch) == 0) { sent = ch; break }
-      }
-      if (sent == "") sent = sprintf("%c", 1)
-      gsub(/\\/, sent "b", line)
-      gsub(/"/, sent "q", line)
-      gsub(tab, sent "t", line)
-      gsub(cr, sent "r", line)
-      gsub(/\$/, sent "d", line)
-      np = split(line, parts, sent)
-      printf "%s", parts[1]
-      for (i = 2; i <= np; i++) {
-        code = substr(parts[i], 1, 1)
-        rest = substr(parts[i], 2)
-        if (code == "b") printf "%s%s", bs, bs
-        else if (code == "q") printf "%s%s", bs, "\""
-        else if (code == "t") printf "%s%s", bs, "t"
-        else if (code == "r") printf "%s%s", bs, "r"
-        else if (code == "d") printf "$$"
-        printf "%s", rest
-      }
+    out.push_byte(34u8)
+}
+
+priv fn compress_verified(raw: [u8], mut scratch: std.compress.zstd.CompressScratch, mut zst: Vec<u8>) -> bool {
+    zst.clear()
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
     }
-    END {
-      if (trailing == 1) printf "\\n"
-      printf "\""
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut zst)
+    let dec = std.compress.zstd.decompress(zst.view_of(), std.u64.MAX) catch {
+        _ => return false
     }
-  ' "$file"
+    if dec.len() != raw.len() {
+        return false
+    }
+    let i = 0u64
+    while i < raw.len() {
+        if dec[i] != raw[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn encode_one(
+    upper: str,
+    hash: str,
+    msl_path: str,
+    spv_path: str,
+    frag_path: str,
+    mut scratch: std.compress.zstd.CompressScratch,
+    mut msl_zst: Vec<u8>,
+    mut spv_zst: Vec<u8>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let msl_raw = std.sys.Fs.read(msl_path.clone()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("compile-blood-shaders: cannot read MSL ${msl_path}")
+            return false
+        }
+    }
+    let spv_raw = std.sys.Fs.read(spv_path.clone()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("compile-blood-shaders: cannot read SPIR-V ${spv_path}")
+            return false
+        }
+    }
+    if !compress_verified(msl_raw.view_of(), mut scratch, mut msl_zst) {
+        std.sys.Stdio.eprintln("compile-blood-shaders: MSL zstd round-trip failed for ${upper}")
+        return false
+    }
+    if !compress_verified(spv_raw.view_of(), mut scratch, mut spv_zst) {
+        std.sys.Stdio.eprintln("compile-blood-shaders: SPIR-V zstd round-trip failed for ${upper}")
+        return false
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64 + (msl_zst.len() + spv_zst.len()) * 3u64)
+    out.push_str("pub const HASH_")
+    out.push_str(upper)
+    out.push_str(": str = \"")
+    out.push_str(hash)
+    out.push_str("\"\n")
+    out.push_str("pub const MSL_")
+    out.push_str(upper)
+    out.push_str("_ZST: [u8; ")
+    out.push_u64(msl_zst.len())
+    out.push_str("] = ")
+    push_byte_lit(mut out, msl_zst.view_of())
+    out.push_byte(10u8)
+    out.push_str("pub const SPV_")
+    out.push_str(upper)
+    out.push_str("_ZST: [u8; ")
+    out.push_u64(spv_zst.len())
+    out.push_str("] = ")
+    push_byte_lit(mut out, spv_zst.view_of())
+    out.push_str("\n\n")
+    let ok = try {
+        std.sys.Fs.write(frag_path.clone(), std.bytes.Bytes.into_vec(move out))?
+        true
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("compile-blood-shaders: cannot write fragment ${frag_path}")
+            false
+        }
+    }
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let .Some(list_path) = std.sys.Env.var("BA_SHADER_ENCODE_LIST") else {
+            std.sys.Stdio.eprintln("compile-blood-shaders: BA_SHADER_ENCODE_LIST is not set")
+            return 2u8
+        }
+        let raw = std.sys.Fs.read_text(list_path.clone()) catch {
+            _ => {
+                std.sys.Stdio.eprintln("compile-blood-shaders: cannot read encode list ${list_path}")
+                return 2u8
+            }
+        }
+        let scratch = std.compress.zstd.CompressScratch.new()
+        let msl_zst: Vec<u8> = []
+        let spv_zst: Vec<u8> = []
+        let bad = 0u64
+        for line in std.text.lines(raw) {
+            if std.text.trim(line.clone()).is_empty() {
+                continue
+            }
+            let parts = std.text.split(line, "\t")
+            if parts.len() != 5u64 {
+                std.sys.Stdio.eprintln("compile-blood-shaders: malformed encode list line: ${line}")
+                bad += 1u64
+                continue
+            }
+            if !encode_one(parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone(), parts[4].clone(), mut scratch, mut msl_zst, mut spv_zst) {
+                bad += 1u64
+            }
+        }
+        if bad > 0u64 { 1u8 } else { 0u8 }
+    }
+}
+BLOOD
+  shader_enc_bin="$tmp/encode_shader_zst"
+  if ! ( unset BLOOD_DB; cd "$enc_dir" && "$blood_bin" --no-color build ba_shader_zst_enc.main -o "$shader_enc_bin" ) >/dev/null; then
+    die "failed to build temporary Blood zstd shader encoder"
+  fi
+}
+
+run_shader_encode() {
+  local list_file="$1"
+  [[ -s "$list_file" ]] || return 0
+  ensure_shader_encoder
+  if ! BA_SHADER_ENCODE_LIST="$list_file" "$shader_enc_bin"; then
+    die "zstd shader encoding failed"
+  fi
 }
 
 # Recompute the BLAKE3 hex of every .slang listed in a "hash<TAB>path" list
@@ -506,6 +652,17 @@ find_emitted() {
     local exact="$slang_dir/${pkg}__${kernel}.${ext}"
     [[ -f "$exact" ]] || die "missing emitted ${pkg}__${kernel}.${ext} in $slang_dir (shader_sources did not emit it)"
     printf '%s\n' "$exact"
+    return 0
+  fi
+  if [[ "$flexible" -eq 2 ]]; then
+    local prefixed="$slang_dir/${pkg}__${kernel}.${ext}"
+    local bare="$slang_dir/${kernel}.${ext}"
+    if [[ -f "$prefixed" ]]; then
+      printf '%s\n' "$prefixed"
+      return 0
+    fi
+    [[ -f "$bare" ]] || die "missing emitted ${kernel}.${ext} in $slang_dir (shader_sources did not emit it)"
+    printf '%s\n' "$bare"
     return 0
   fi
   local matches=()
@@ -597,20 +754,12 @@ compile_job() {
       || { echo "spirv-val failed for $base" >&2; return 1; }
   fi
 
-  local b64 upper
-  b64="$(base64 < "$spv" | tr -d '\r\n')"
-  [[ -n "$b64" ]] || { echo "failed to base64-encode SPIR-V for $base" >&2; return 1; }
+  local upper meta
   upper="$(printf '%s' "$kernel" | tr '[:lower:]' '[:upper:]')"
-
-  {
-    printf 'pub const HASH_%s: str = "%s"\n' "$upper" "$hash"
-    printf 'pub const MSL_%s: str = ' "$upper"
-    encode_blood_string "$msl" || { echo "encode failed for $base" >&2; return 1; }
-    printf '\n'
-    printf 'pub const SPV_%s_B64: str = "%s"\n\n' "$upper" "$b64"
-  } > "$frag"
-  if [[ ! -s "$frag" ]]; then
-    echo "failed to write generated fragment for $base" >&2
+  meta="$build_dir/${base}.meta"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$upper" "$hash" "$msl" "$spv" "$frag" > "$meta"
+  if [[ ! -s "$meta" ]]; then
+    echo "failed to write encode metadata for $base" >&2
     return 1
   fi
 }
@@ -687,6 +836,21 @@ compile_all_jobs() {
     nfail="$(wc -l < "$failed_list" | tr -d ' ')"
     die "one or more shader compilations failed ($nfail)"
   fi
+  local enc_list="$tmp/encode_list.tsv"
+  : > "$enc_list"
+  i=0
+  while [[ "$i" -lt "$n" ]]; do
+    base="${pkg_bases[$i]}"
+    cat "$build_dir/${base}.meta" >> "$enc_list"
+    i=$((i + 1))
+  done
+  run_shader_encode "$enc_list"
+  i=0
+  while [[ "$i" -lt "$n" ]]; do
+    base="${pkg_bases[$i]}"
+    [[ -s "$build_dir/${base}.frag" ]] || die "missing encoded fragment for $base"
+    i=$((i + 1))
+  done
 }
 
 is_target() {
@@ -791,14 +955,38 @@ process_fluid() {
       i=$((i + 1))
     done
     {
-      printf 'pub fn lookup(name: str) -> Option<ba_fluid_gpu.CompiledBlob> {\n'
-      printf '    match name {\n'
       m=${#fluid_knames[@]}
+      printf 'pub fn lookup_hash(name: str) -> Option<str> {\n'
+      printf '    match name {\n'
       j=0
       while [[ "$j" -lt "$m" ]]; do
         kern="${fluid_knames[$j]}"
         upper="$(printf '%s' "$kern" | tr '[:lower:]' '[:upper:]')"
-        printf '        "%s" => .Some(ba_fluid_gpu.CompiledBlob { hash: HASH_%s.clone(), msl: MSL_%s.clone(), spv_b64: SPV_%s_B64.clone() })\n' "$kern" "$upper" "$upper" "$upper"
+        printf '        "%s" => .Some(HASH_%s.clone())\n' "$kern" "$upper"
+        j=$((j + 1))
+      done
+      printf '        _ => .None\n'
+      printf '    }\n'
+      printf '}\n\n'
+      printf 'pub fn lookup_msl(name: str) -> Option<Result<Vec<u8>, std.compress.zstd.Error>> {\n'
+      printf '    match name {\n'
+      j=0
+      while [[ "$j" -lt "$m" ]]; do
+        kern="${fluid_knames[$j]}"
+        upper="$(printf '%s' "$kern" | tr '[:lower:]' '[:upper:]')"
+        printf '        "%s" => .Some(try std.compress.zstd.decompress(MSL_%s_ZST, std.u64.MAX))\n' "$kern" "$upper"
+        j=$((j + 1))
+      done
+      printf '        _ => .None\n'
+      printf '    }\n'
+      printf '}\n\n'
+      printf 'pub fn lookup_spv(name: str) -> Option<Result<Vec<u8>, std.compress.zstd.Error>> {\n'
+      printf '    match name {\n'
+      j=0
+      while [[ "$j" -lt "$m" ]]; do
+        kern="${fluid_knames[$j]}"
+        upper="$(printf '%s' "$kern" | tr '[:lower:]' '[:upper:]')"
+        printf '        "%s" => .Some(try std.compress.zstd.decompress(SPV_%s_ZST, std.u64.MAX))\n' "$kern" "$upper"
         j=$((j + 1))
       done
       printf '        _ => .None\n'
@@ -814,10 +1002,26 @@ process_fluid() {
     {
       printf '// Generated by tools/compile-blood-fluid-shaders.sh (slangc %s). Do not edit by hand.\n' "$slang_ver"
       printf 'namespace ba_fluid_gpu.gen\n\n'
-      printf 'pub fn compiled_blob(group: str, name: str) -> Option<ba_fluid_gpu.CompiledBlob> {\n'
+      printf 'pub fn compiled_hash(group: str, name: str) -> Option<str> {\n'
       printf '    match group {\n'
       while IFS= read -r grp; do
-        printf '        "%s" => ba_fluid_gpu.gen.%s.lookup(name)\n' "$grp" "$grp"
+        printf '        "%s" => ba_fluid_gpu.gen.%s.lookup_hash(name)\n' "$grp" "$grp"
+      done < "$groups_file"
+      printf '        _ => .None\n'
+      printf '    }\n'
+      printf '}\n\n'
+      printf 'pub fn compiled_msl(group: str, name: str) -> Option<Result<Vec<u8>, std.compress.zstd.Error>> {\n'
+      printf '    match group {\n'
+      while IFS= read -r grp; do
+        printf '        "%s" => ba_fluid_gpu.gen.%s.lookup_msl(name)\n' "$grp" "$grp"
+      done < "$groups_file"
+      printf '        _ => .None\n'
+      printf '    }\n'
+      printf '}\n\n'
+      printf 'pub fn compiled_spv(group: str, name: str) -> Option<Result<Vec<u8>, std.compress.zstd.Error>> {\n'
+      printf '    match group {\n'
+      while IFS= read -r grp; do
+        printf '        "%s" => ba_fluid_gpu.gen.%s.lookup_spv(name)\n' "$grp" "$grp"
       done < "$groups_file"
       printf '        _ => .None\n'
       printf '    }\n'
@@ -1167,6 +1371,117 @@ process_cloth_hair() {
   fi
 }
 
+CORE_KERNELS=(
+  instance_cull instance_scatter point_cull point_scatter clear
+  clip_setup clip_setup_cloud bin_count tri_size_work
+  raster_depth raster_id raster_shade
+  point_prepare point_depth point_id point_shade point_soft
+  resolve_1x resolve_ssaa2x2
+  comp_blur_h comp_blur_v comp_alpha_over comp_exposure_gamma comp_mix comp_glare_threshold
+)
+
+process_core() {
+  local saved_slang_dir="$slang_dir"
+  slang_dir="$core_slang_dir"
+  pkg_bases=()
+  pkg_kernels=()
+  current_hash_list="$tmp/hash_core.txt"
+  : > "$current_hash_list"
+  local k upper
+  for k in "${CORE_KERNELS[@]}"; do
+    prepare_kernel core "$k" "core__${k}" 2
+  done
+  verify_current_hashes
+  compile_all_jobs
+
+  local rel="blood/ba-core/preview_raster/shaders_gen.blood"
+  local out="$gen_dir/$rel"
+  mkdir -p "$(dirname "$out")"
+  {
+    printf '// Generated by tools/compile-blood-shaders.sh (slangc %s). Do not edit by hand.\n\n' "$slang_ver"
+    printf 'namespace ba_core.preview_raster\n\n'
+    for k in "${CORE_KERNELS[@]}"; do
+      cat "$build_dir/core__${k}.frag"
+    done
+    printf 'pub fn kernel_hash(name: str) -> str {\n'
+    printf '    match name {\n'
+    for k in "${CORE_KERNELS[@]}"; do
+      upper="$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')"
+      printf '        "%s" => HASH_%s.clone()\n' "$k" "$upper"
+    done
+    printf '        _ => ""\n'
+    printf '    }\n'
+    printf '}\n\n'
+    cat <<'BLOOD'
+priv fn prgen_decompress(name: str, kind: str, zst: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(zst, std.u64.MAX)
+    match move res {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(_) => .Err(ba_core.err("invalid embedded ${kind} zstd payload for '${name}'"))
+    }
+}
+
+BLOOD
+    printf 'pub fn kernel_msl_bytes(name: str) -> Result<Vec<u8>, ba_core.Error> {\n'
+    printf '    match name {\n'
+    for k in "${CORE_KERNELS[@]}"; do
+      upper="$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')"
+      printf '        "%s" => prgen_decompress(name, "MSL", MSL_%s_ZST)\n' "$k" "$upper"
+    done
+    printf '        _ => .Err(ba_core.err("MSL source for '\''${name}'\'' has not been generated"))\n'
+    printf '    }\n'
+    printf '}\n\n'
+    printf 'pub fn kernel_spv_bytes(name: str) -> Result<Vec<u8>, ba_core.Error> {\n'
+    printf '    match name {\n'
+    for k in "${CORE_KERNELS[@]}"; do
+      upper="$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')"
+      printf '        "%s" => prgen_decompress(name, "SPIR-V", SPV_%s_ZST)\n' "$k" "$upper"
+    done
+    printf '        _ => .Err(ba_core.err("SPIR-V bytecode for '\''${name}'\'' has not been generated"))\n'
+    printf '    }\n'
+    printf '}\n\n'
+    cat <<'BLOOD'
+pub fn kernel_module(name: str, use_spirv: bool) -> Result<graphics.dispatch.gpu.KernelModule, ba_core.Error> {
+    if kernel_hash(name).is_empty() {
+        return .Err(ba_core.err("shader bytecode for '${name}' has not been generated"))
+    }
+    let pbytes = kernel_param_words(name) * 4u32
+    let params = graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+        group: 0u32
+        binding: 0u32
+        metal_slot: 0u32
+        bytes: pbytes
+    }
+    if std.os.target() is .MacOs {
+        if use_spirv {
+            return .Err(ba_core.err("SPIR-V bytecode for '${name}' is not embedded on macOS"))
+        }
+        let bytes = kernel_msl_bytes(name)?
+        .Ok(graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: move bytes
+            params: .Some(params)
+        })
+    } else {
+        if !use_spirv {
+            return .Err(ba_core.err("MSL source for '${name}' is not embedded on this target"))
+        }
+        let bytes = kernel_spv_bytes(name)?
+        .Ok(graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move bytes
+            params: .Some(params)
+        })
+    }
+}
+BLOOD
+  } > "$out"
+  targets+=("$rel")
+  slang_dir="$saved_slang_dir"
+}
+
 # ---------------------------------------------------------------------------
 # Emit Slang sources via the per-package shader_sources tests (unless
 # --slang-dir was supplied).
@@ -1229,6 +1544,18 @@ if [[ -z "$slang_dir_arg" ]]; then
       BAKU_EMIT_SLANG_DIR="$slang_dir" "$blood_bin" --no-color $frozen_arg test --engine native blood/ba-hair-gpu/shader_emit_tests.blood -k "shader_sources"
     )
   fi
+  if [[ "$pkg_edit" -eq 1 ]]; then
+    (
+      cd "$repo_root"
+      BAKU_EMIT_SLANG_DIR="$slang_dir" "$blood_bin" --no-color $frozen_arg test --engine native blood/ba-edit/compositor_tests.blood -k "shader_sources"
+    )
+  fi
+  if [[ "$pkg_core" -eq 1 ]]; then
+    (
+      cd "$repo_root"
+      BAKU_EMIT_SLANG_DIR="$core_slang_dir" "$blood_bin" --no-color $frozen_arg test --engine native blood/ba-core/tests/preview_raster_tests.blood -k "shader_sources"
+    )
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -1270,6 +1597,13 @@ fi
 if [[ "$pkg_eval" -eq 1 ]]; then
   process_single eval ba_eval_gpu blood/ba-eval-gpu/shaders_gen.blood 0 tools/compile-blood-shaders-geo-eval.sh \
     armature normals shrink shrink_stream smooth smooth_corrective smooth_reconstruct subdiv displace_axis overlap
+fi
+if [[ "$pkg_edit" -eq 1 ]]; then
+  process_single edit ba_edit.compositor blood/ba-edit/shaders_gen.blood 0 tools/compile-blood-shaders.sh \
+    horizontal vertical down up finish
+fi
+if [[ "$pkg_core" -eq 1 ]]; then
+  process_core
 fi
 
 if [[ "$check" -eq 1 ]]; then

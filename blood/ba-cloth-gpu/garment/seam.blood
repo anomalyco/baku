@@ -362,14 +362,14 @@ priv fn sem_ensure_close(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_seam_close: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_SEAM_CLOSE_ZST } else { ba_cloth_gpu.SPV_SEAM_CLOSE_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_seam_close(),
         ba_cloth_gpu.garment.PW_SEAM_CLOSE,
-        ba_cloth_gpu.MSL_SEAM_CLOSE,
-        ba_cloth_gpu.SPV_SEAM_CLOSE_B64,
+        zst_seam_close,
     )?
 }
 
@@ -381,14 +381,14 @@ priv fn sem_ensure_carry(
     if cache.get(name) is .Some(s) {
         return s
     }
+    let zst_seam_carry: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_SEAM_CARRY_ZST } else { ba_cloth_gpu.SPV_SEAM_CARRY_ZST }
     g_ensure(
         mut cache,
         mut runner,
         name,
         ba_cloth_gpu.garment.prog_seam_carry(),
         ba_cloth_gpu.garment.PW_SEAM_CARRY,
-        ba_cloth_gpu.MSL_SEAM_CARRY,
-        ba_cloth_gpu.SPV_SEAM_CARRY_B64,
+        zst_seam_carry,
     )?
 }
 

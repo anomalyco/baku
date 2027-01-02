@@ -8,7 +8,7 @@ pub const COS_ARCH_X86_64: i32 = 1i32
 pub const COS_ARCH_AARCH64: i32 = 2i32
 pub const COS_ARCH_OTHER: i32 = 0i32
 
-// Global atomic u64 slot ids (ba_cos_slot_*); slots 16..63 are free.
+// Global atomic u64 slot ids (ba_cos_slot_*); slot 16 is dom/eval.blood, 60..63 are tests/driver_noise, 18..59 are free.
 pub const COS_SLOT_PERF_RING: u32 = 0u32
 pub const COS_SLOT_SCHEMA_ORACLE: u32 = 1u32
 pub const COS_SLOT_GP_CACHE: u32 = 2u32
@@ -25,6 +25,7 @@ pub const COS_SLOT_INIT_CACHE: u32 = 12u32
 pub const COS_SLOT_PREVIEW_MESH_CACHE: u32 = 13u32
 pub const COS_SLOT_WORKER_CAPS_CACHE: u32 = 14u32
 pub const COS_SLOT_WORKER_DEVICES_CACHE: u32 = 15u32
+pub const COS_SLOT_PREVIEW_SHADER_CACHE: u32 = 17u32
 
 // Control-plane hook opcodes (engine_abi/cp_hook.rs).
 pub const COS_CP_NOOP: u32 = 0u32

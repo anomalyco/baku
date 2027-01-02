@@ -20,14 +20,6 @@ namespace ba_fluid_gpu
 priv const BATCH_FLUSH_STEPS: u64 = 512u64
 priv const BATCH_FLUSH_USES: u64 = 4096u64
 
-/// Precompiled MSL + SPIR-V (base64) + BLAKE3 hex hash of the wrapped Slang source.
-@derive(Eq, Show)
-pub struct CompiledBlob {
-    pub hash: str
-    pub msl: str
-    pub spv_b64: str
-}
-
 /// Metadata + builder output for one portable `graphics.shaders` compute entry point.
 pub struct KernelSpec {
     pub group: str
@@ -201,13 +193,13 @@ pub fn map_dispatch_error(e: graphics.dispatch.Error) -> FluidError {
 
 /// Register a kernel into an arbitrary `Runner` + `KernelCache` using `BindingManifest.add_uniform`
 /// for arbitrary-size UBOs at `(0, 0)` / Metal `buffer(0)` (no 128-byte push-constant ceiling).
-pub fn register_kernel_blob(
+pub fn register_kernel_bytes(
     mut runner: graphics.dispatch.gpu.Runner,
     mut cache: KernelCache,
     full_name: str,
     program: graphics.shaders.ComputeProgram,
     param_words: u32,
-    blob: CompiledBlob,
+    move shader_bytes: Vec<u8>,
     is_metal: bool,
 ) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { FluidError } {
     if cache.get(full_name) is .Some(sig) {
@@ -224,14 +216,11 @@ pub fn register_kernel_blob(
         graphics.dispatch.gpu.KernelModule {
             format: .Msl,
             entry: "cs_main",
-            bytes: std.bytes.of_str(blob.msl),
+            bytes: move shader_bytes,
             params: .Some(graphics.dispatch.gpu.ParamsMode.None),
         }
     } else {
-        let enc = std.bytes.of_str(blob.spv_b64)
-        let decoded = std.enc.base64_decode_vec(enc.view_of(), .Standard) catch {
-            _ => fail err_gpu("kernel $full_name has invalid SPIR-V base64")
-        }
+        let decoded = move shader_bytes
         // Slang -O2 strips descriptors it proves dead, while Vulkan's bind-group
         // replay rejects any binding absent from the reflected SPIR-V layout.
         // Prune the manifest against the compiled SPIR-V so both always agree.
@@ -455,11 +444,35 @@ pub fn GpuContext.ensure_kernel(mut ctx: GpuContext, group: str, name: str) -> g
     let .Some(spec) = ba_fluid_gpu.k.build_kernel(group, name)? else {
         fail err_gpu("unknown fluid kernel $group.$name")
     }
-    let .Some(blob) = ba_fluid_gpu.gen.compiled_blob(group, name) else {
-        fail err_gpu("missing precompiled shader blob for $group.$name (run tools/compile-blood-shaders.sh --pkg fluid)")
+    let backend = ctx.caps.backend
+    if std.os.target() is .MacOs {
+        if !(backend is .Metal || backend is .Sim) {
+            fail err_gpu("kernel $full SPIR-V is not embedded on macOS")
+        }
+        let .Some(res) = ba_fluid_gpu.gen.compiled_msl(group, name) else {
+            fail err_gpu("missing precompiled shader blob for $group.$name (run tools/compile-blood-shaders.sh --pkg fluid)")
+        }
+        let bytes = match move res {
+            .Ok(bytes) => move bytes
+            .Err(_) => fail err_gpu("kernel $full has invalid MSL zstd payload")
+        }
+        register_kernel_bytes(mut ctx.runner, mut ctx.cache, full, spec.program, spec.param_words, move bytes, true)?
+    } else {
+        if backend is .Metal {
+            fail err_gpu("kernel $full MSL is not embedded on this target")
+        }
+        if !(backend is .Vulkan || backend is .Sim) {
+            fail err_gpu("kernel $full unsupported shader backend $backend")
+        }
+        let .Some(res) = ba_fluid_gpu.gen.compiled_spv(group, name) else {
+            fail err_gpu("missing precompiled shader blob for $group.$name (run tools/compile-blood-shaders.sh --pkg fluid)")
+        }
+        let bytes = match move res {
+            .Ok(bytes) => move bytes
+            .Err(_) => fail err_gpu("kernel $full has invalid SPIR-V zstd payload")
+        }
+        register_kernel_bytes(mut ctx.runner, mut ctx.cache, full, spec.program, spec.param_words, move bytes, false)?
     }
-    let is_metal = ctx.is_metal()
-    register_kernel_blob(mut ctx.runner, mut ctx.cache, full, spec.program, spec.param_words, blob, is_metal)?
 }
 
 /// Execute a single `graphics.dispatch.List` and accumulate GPU timestamp duration if available.

@@ -365,32 +365,32 @@ priv fn sim_build(
     closed: [bool],
     cloth: Assembly,
 ) -> Simulation needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let zst_step_predict: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_STEP_PREDICT_ZST } else { ba_cloth_gpu.SPV_STEP_PREDICT_ZST }
     let step_predict = g_ensure(
         mut cache,
         mut runner,
         "garment.step.predict",
         ba_cloth_gpu.garment.prog_step_predict(),
         ba_cloth_gpu.garment.PW_STEP_PREDICT,
-        ba_cloth_gpu.MSL_STEP_PREDICT,
-        ba_cloth_gpu.SPV_STEP_PREDICT_B64,
+        zst_step_predict,
     )?
+    let zst_step_finish: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_STEP_FINISH_ZST } else { ba_cloth_gpu.SPV_STEP_FINISH_ZST }
     let step_finish = g_ensure(
         mut cache,
         mut runner,
         "garment.step.finish",
         ba_cloth_gpu.garment.prog_step_finish(),
         ba_cloth_gpu.garment.PW_STEP_FINISH,
-        ba_cloth_gpu.MSL_STEP_FINISH,
-        ba_cloth_gpu.SPV_STEP_FINISH_B64,
+        zst_step_finish,
     )?
+    let zst_step_fence: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_STEP_FENCE_ZST } else { ba_cloth_gpu.SPV_STEP_FENCE_ZST }
     let step_fence = g_ensure(
         mut cache,
         mut runner,
         "garment.step.fence",
         ba_cloth_gpu.garment.prog_step_fence(),
         ba_cloth_gpu.garment.PW_STEP_FENCE,
-        ba_cloth_gpu.MSL_STEP_FENCE,
-        ba_cloth_gpu.SPV_STEP_FENCE_B64,
+        zst_step_fence,
     )?
     let scope = cache.alloc_scope("garment")
     let n = cloth.positions.len()

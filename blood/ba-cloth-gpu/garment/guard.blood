@@ -328,235 +328,235 @@ priv fn grd_new(
     let plan_watch = if cache.get("garment.contact.plan.plan_watch") is .Some(s) {
         s
     } else {
+        let zst_ccplan_plan_watch: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_WATCH_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_WATCH_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.plan.plan_watch",
             ba_cloth_gpu.garment.prog_ccplan_plan_watch(),
             ba_cloth_gpu.garment.PW_CCPLAN_PLAN_WATCH,
-            ba_cloth_gpu.MSL_CCPLAN_PLAN_WATCH,
-            ba_cloth_gpu.SPV_CCPLAN_PLAN_WATCH_B64,
+            zst_ccplan_plan_watch,
         )?
     }
     let plan_check = if cache.get("garment.contact.plan.plan_check") is .Some(s) {
         s
     } else {
+        let zst_ccplan_plan_check: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_CHECK_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_CHECK_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.plan.plan_check",
             ba_cloth_gpu.garment.prog_ccplan_plan_check(),
             ba_cloth_gpu.garment.PW_CCPLAN_PLAN_CHECK,
-            ba_cloth_gpu.MSL_CCPLAN_PLAN_CHECK,
-            ba_cloth_gpu.SPV_CCPLAN_PLAN_CHECK_B64,
+            zst_ccplan_plan_check,
         )?
     }
     let watch = if cache.get("garment.contact.guard.watch") is .Some(s) {
         s
     } else {
+        let zst_guard_watch: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_WATCH_ZST } else { ba_cloth_gpu.SPV_GUARD_WATCH_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.watch",
             ba_cloth_gpu.garment.prog_guard_watch(),
             ba_cloth_gpu.garment.PW_GUARD_WATCH,
-            ba_cloth_gpu.MSL_GUARD_WATCH,
-            ba_cloth_gpu.SPV_GUARD_WATCH_B64,
+            zst_guard_watch,
         )?
     }
     let keep_in_path = if cache.get("garment.contact.guard.keep_in_path") is .Some(s) {
         s
     } else {
+        let zst_guard_keep_in_path: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_KEEP_IN_PATH_ZST } else { ba_cloth_gpu.SPV_GUARD_KEEP_IN_PATH_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.keep_in_path",
             ba_cloth_gpu.garment.prog_guard_keep_in_path(),
             ba_cloth_gpu.garment.PW_GUARD_KEEP_IN_PATH,
-            ba_cloth_gpu.MSL_GUARD_KEEP_IN_PATH,
-            ba_cloth_gpu.SPV_GUARD_KEEP_IN_PATH_B64,
+            zst_guard_keep_in_path,
         )?
     }
     let check = if cache.get("garment.contact.guard.check") is .Some(s) {
         s
     } else {
+        let zst_guard_check: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_CHECK_ZST } else { ba_cloth_gpu.SPV_GUARD_CHECK_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.check",
             ba_cloth_gpu.garment.prog_guard_check(),
             ba_cloth_gpu.garment.PW_GUARD_CHECK,
-            ba_cloth_gpu.MSL_GUARD_CHECK,
-            ba_cloth_gpu.SPV_GUARD_CHECK_B64,
+            zst_guard_check,
         )?
     }
     let cut = if cache.get("garment.contact.guard.cut") is .Some(s) {
         s
     } else {
+        let zst_guard_cut: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_CUT_ZST } else { ba_cloth_gpu.SPV_GUARD_CUT_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.cut",
             ba_cloth_gpu.garment.prog_guard_cut(),
             ba_cloth_gpu.garment.PW_GUARD_CUT,
-            ba_cloth_gpu.MSL_GUARD_CUT,
-            ba_cloth_gpu.SPV_GUARD_CUT_B64,
+            zst_guard_cut,
         )?
     }
     let yield_way = if cache.get("garment.contact.guard.yield_way") is .Some(s) {
         s
     } else {
+        let zst_guard_yield_way: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_YIELD_WAY_ZST } else { ba_cloth_gpu.SPV_GUARD_YIELD_WAY_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.yield_way",
             ba_cloth_gpu.garment.prog_guard_yield_way(),
             ba_cloth_gpu.garment.PW_GUARD_YIELD_WAY,
-            ba_cloth_gpu.MSL_GUARD_YIELD_WAY,
-            ba_cloth_gpu.SPV_GUARD_YIELD_WAY_B64,
+            zst_guard_yield_way,
         )?
     }
     let cut_held = if cache.get("garment.contact.guard.cut_held") is .Some(s) {
         s
     } else {
+        let zst_guard_cut_held: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_CUT_HELD_ZST } else { ba_cloth_gpu.SPV_GUARD_CUT_HELD_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.cut_held",
             ba_cloth_gpu.garment.prog_guard_cut_held(),
             ba_cloth_gpu.garment.PW_GUARD_CUT_HELD,
-            ba_cloth_gpu.MSL_GUARD_CUT_HELD,
-            ba_cloth_gpu.SPV_GUARD_CUT_HELD_B64,
+            zst_guard_cut_held,
         )?
     }
     let yield_held = if cache.get("garment.contact.guard.yield_held") is .Some(s) {
         s
     } else {
+        let zst_guard_yield_held: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_YIELD_HELD_ZST } else { ba_cloth_gpu.SPV_GUARD_YIELD_HELD_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.yield_held",
             ba_cloth_gpu.garment.prog_guard_yield_held(),
             ba_cloth_gpu.garment.PW_GUARD_YIELD_HELD,
-            ba_cloth_gpu.MSL_GUARD_YIELD_HELD,
-            ba_cloth_gpu.SPV_GUARD_YIELD_HELD_B64,
+            zst_guard_yield_held,
         )?
     }
     let plan_zones = if cache.get("garment.contact.plan.plan_zones") is .Some(s) {
         s
     } else {
+        let zst_ccplan_plan_zones: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_ZONES_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_ZONES_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.plan.plan_zones",
             ba_cloth_gpu.garment.prog_ccplan_plan_zones(),
             ba_cloth_gpu.garment.PW_CCPLAN_PLAN_ZONES,
-            ba_cloth_gpu.MSL_CCPLAN_PLAN_ZONES,
-            ba_cloth_gpu.SPV_CCPLAN_PLAN_ZONES_B64,
+            zst_ccplan_plan_zones,
         )?
     }
     let untie = if cache.get("garment.contact.guard.untie") is .Some(s) {
         s
     } else {
+        let zst_guard_untie: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_UNTIE_ZST } else { ba_cloth_gpu.SPV_GUARD_UNTIE_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.untie",
             ba_cloth_gpu.garment.prog_guard_untie(),
             ba_cloth_gpu.garment.PW_GUARD_UNTIE,
-            ba_cloth_gpu.MSL_GUARD_UNTIE,
-            ba_cloth_gpu.SPV_GUARD_UNTIE_B64,
+            zst_guard_untie,
         )?
     }
     let tie = if cache.get("garment.contact.guard.tie") is .Some(s) {
         s
     } else {
+        let zst_guard_tie: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_TIE_ZST } else { ba_cloth_gpu.SPV_GUARD_TIE_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.tie",
             ba_cloth_gpu.garment.prog_guard_tie(),
             ba_cloth_gpu.garment.PW_GUARD_TIE,
-            ba_cloth_gpu.MSL_GUARD_TIE,
-            ba_cloth_gpu.SPV_GUARD_TIE_B64,
+            zst_guard_tie,
         )?
     }
     let shorten = if cache.get("garment.contact.guard.shorten") is .Some(s) {
         s
     } else {
+        let zst_guard_shorten: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_SHORTEN_ZST } else { ba_cloth_gpu.SPV_GUARD_SHORTEN_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.shorten",
             ba_cloth_gpu.garment.prog_guard_shorten(),
             ba_cloth_gpu.garment.PW_GUARD_SHORTEN,
-            ba_cloth_gpu.MSL_GUARD_SHORTEN,
-            ba_cloth_gpu.SPV_GUARD_SHORTEN_B64,
+            zst_guard_shorten,
         )?
     }
     let clear_totals = if cache.get("garment.contact.guard.clear_totals") is .Some(s) {
         s
     } else {
+        let zst_guard_clear_totals: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_CLEAR_TOTALS_ZST } else { ba_cloth_gpu.SPV_GUARD_CLEAR_TOTALS_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.clear_totals",
             ba_cloth_gpu.garment.prog_guard_clear_totals(),
             ba_cloth_gpu.garment.PW_GUARD_CLEAR_TOTALS,
-            ba_cloth_gpu.MSL_GUARD_CLEAR_TOTALS,
-            ba_cloth_gpu.SPV_GUARD_CLEAR_TOTALS_B64,
+            zst_guard_clear_totals,
         )?
     }
     let gather = if cache.get("garment.contact.guard.gather") is .Some(s) {
         s
     } else {
+        let zst_guard_gather: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_GATHER_ZST } else { ba_cloth_gpu.SPV_GUARD_GATHER_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.gather",
             ba_cloth_gpu.garment.prog_guard_gather(),
             ba_cloth_gpu.garment.PW_GUARD_GATHER,
-            ba_cloth_gpu.MSL_GUARD_GATHER,
-            ba_cloth_gpu.SPV_GUARD_GATHER_B64,
+            zst_guard_gather,
         )?
     }
     let carry = if cache.get("garment.contact.guard.carry") is .Some(s) {
         s
     } else {
+        let zst_guard_carry: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_CARRY_ZST } else { ba_cloth_gpu.SPV_GUARD_CARRY_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.carry",
             ba_cloth_gpu.garment.prog_guard_carry(),
             ba_cloth_gpu.garment.PW_GUARD_CARRY,
-            ba_cloth_gpu.MSL_GUARD_CARRY,
-            ba_cloth_gpu.SPV_GUARD_CARRY_B64,
+            zst_guard_carry,
         )?
     }
     let plan_finish = if cache.get("garment.contact.plan.plan_finish") is .Some(s) {
         s
     } else {
+        let zst_ccplan_plan_finish: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_CCPLAN_PLAN_FINISH_ZST } else { ba_cloth_gpu.SPV_CCPLAN_PLAN_FINISH_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.plan.plan_finish",
             ba_cloth_gpu.garment.prog_ccplan_plan_finish(),
             ba_cloth_gpu.garment.PW_CCPLAN_PLAN_FINISH,
-            ba_cloth_gpu.MSL_CCPLAN_PLAN_FINISH,
-            ba_cloth_gpu.SPV_CCPLAN_PLAN_FINISH_B64,
+            zst_ccplan_plan_finish,
         )?
     }
     let finish = if cache.get("garment.contact.guard.finish") is .Some(s) {
         s
     } else {
+        let zst_guard_finish: [u8] = if std.os.target() is .MacOs { ba_cloth_gpu.MSL_GUARD_FINISH_ZST } else { ba_cloth_gpu.SPV_GUARD_FINISH_ZST }
         g_ensure(
             mut cache,
             mut runner,
             "garment.contact.guard.finish",
             ba_cloth_gpu.garment.prog_guard_finish(),
             ba_cloth_gpu.garment.PW_GUARD_FINISH,
-            ba_cloth_gpu.MSL_GUARD_FINISH,
-            ba_cloth_gpu.SPV_GUARD_FINISH_B64,
+            zst_guard_finish,
         )?
     }
     Guard {
