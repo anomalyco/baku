@@ -3553,13 +3553,16 @@ priv fn scene_core_decode_payload(payload: Vec<u8>, is_engine: bool) -> SceneSta
     let next_obj_id = r.read_u32("scene")?
     let next_mat_id = r.read_u32("scene")?
     let next_img_id = r.read_u32("scene")?
-    if r.remaining() > 0u64 {
+    let saw_lqv2 = false
+    let saw_lgv1 = false
+    while r.remaining() > 0u64 {
         if r.remaining() < 4u64 { fail err_invalid("trailing bytes in scene payload") }
         let t0 = r.read_u8("scene liquid extension")?
         let t1 = r.read_u8("scene liquid extension")?
         let t2 = r.read_u8("scene liquid extension")?
         let t3 = r.read_u8("scene liquid extension")?
-        if t0 == 76u8 && t1 == 81u8 && t2 == 86u8 && t3 == 50u8 {
+        if t0 == 76u8 && t1 == 81u8 && t2 == 86u8 && t3 == 50u8 && !saw_lqv2 && !saw_lgv1 {
+            saw_lqv2 = true
             let n_v2 = r.read_count("scene liquid options v2")?
             if n_v2 > r.remaining() / 228u64 { fail err_invalid("truncated scene liquid options v2") }
             for _ in 0u64..n_v2 {
@@ -3569,9 +3572,12 @@ priv fn scene_core_decode_payload(payload: Vec<u8>, is_engine: bool) -> SceneSta
                 v2.validate()?
                 liquids[idx].options_v2 = .Some(v2)
             }
-        } else if t0 == 76u8 && t1 == 71u8 && t2 == 86u8 && t3 == 49u8 {
+        } else if t0 == 76u8 && t1 == 71u8 && t2 == 86u8 && t3 == 49u8 && !saw_lgv1 {
+            saw_lgv1 = true
             let n_geo = r.read_count("scene liquid geometry hashes")?
-            if n_geo > liquids.len() { fail err_invalid("scene liquid geometry hash count out of range") }
+            if n_geo > liquids.len() || n_geo > r.remaining() / 37u64 {
+                fail err_invalid("scene liquid geometry hash count out of range")
+            }
             for _ in 0u64..n_geo {
                 let idx = r.read_u32("scene liquid geometry hashes")?.to_u64()
                 if idx >= liquids.len() { fail err_invalid("scene liquid geometry hash index out of range") }
@@ -3589,33 +3595,6 @@ priv fn scene_core_decode_payload(payload: Vec<u8>, is_engine: bool) -> SceneSta
             }
         } else {
             fail err_invalid("trailing bytes in scene payload")
-        }
-    }
-    if r.remaining() > 0u64 {
-        if r.remaining() < 4u64 { fail err_invalid("trailing bytes in scene payload") }
-        let t0 = r.read_u8("scene liquid geometry hashes")?
-        let t1 = r.read_u8("scene liquid geometry hashes")?
-        let t2 = r.read_u8("scene liquid geometry hashes")?
-        let t3 = r.read_u8("scene liquid geometry hashes")?
-        if t0 != 76u8 || t1 != 71u8 || t2 != 86u8 || t3 != 49u8 {
-            fail err_invalid("trailing bytes in scene payload")
-        }
-        let n_geo = r.read_count("scene liquid geometry hashes")?
-        if n_geo > liquids.len() { fail err_invalid("scene liquid geometry hash count out of range") }
-        for _ in 0u64..n_geo {
-            let idx = r.read_u32("scene liquid geometry hashes")?.to_u64()
-            if idx >= liquids.len() { fail err_invalid("scene liquid geometry hash index out of range") }
-            let has_base = r.read_bool("scene liquid geometry hashes")?
-            if has_base {
-                let bh: [u8; 32] = [0u8; 32]
-                for k in 0u64..32u64 { bh[k] = r.read_u8("scene liquid base hash")? }
-                liquids[idx].base_config_hash = .Some(bh)
-            } else {
-                liquids[idx].base_config_hash = .None
-            }
-            let gh: [u8; 32] = [0u8; 32]
-            for k in 0u64..32u64 { gh[k] = r.read_u8("scene liquid geometry hash")? }
-            liquids[idx].obstacle_geo_hash = gh
         }
     }
     r.finished("scene payload")?
