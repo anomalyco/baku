@@ -312,6 +312,163 @@ pub fn Mat.set_sheen(m: Mat, value: f32) -> Mat needs { Baku } fails { BaError }
 pub fn Mat.set_anisotropic(m: Mat, value: f32) -> Mat needs { Baku } fails { BaError } {
     mat_set_param(m, BA_MAT_ANISOTROPIC, value)?
 }
+/// Merge top-level keys from a JSON object into the material's glTF extras.
+pub fn Mat.set_extra_json(m: Mat, json: str) -> Mat needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.material_set_extras_json(m.scene.handle, m.id, cstr(json)?, 1u32))?
+    }
+    m
+}
+/// Replace the material's glTF extras with a JSON object. `"{}"` clears them.
+pub fn Mat.replace_extras_json(m: Mat, json: str) -> Mat needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.material_set_extras_json(m.scene.handle, m.id, cstr(json)?, 0u32))?
+    }
+    m
+}
+/// Remove all glTF extras from the material.
+pub fn Mat.clear_extras(m: Mat) -> Mat needs { Baku } fails { BaError } {
+    m.replace_extras_json("{}")?
+}
+/// Read the material's glTF extras as JSON (`"{}"` when unset).
+pub fn Mat.extras_json(m: Mat) -> str needs { Baku } fails { BaError } {
+    let buf: Vec<u8> = []
+    let n = 0u64
+    let st = Baku.material_get_extras_json(m.scene.handle, m.id, mut std.Vec.view_of_mut(mut buf), mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        buf = Vec.filled(n, 0u8)
+        expect_ok(Baku.material_get_extras_json(m.scene.handle, m.id, mut std.Vec.view_of_mut(mut buf), mut n))?
+    } else {
+        expect_ok(st)?
+    }
+    buf.truncate(n)
+    read_utf8_from_buf(buf, n)?
+}
+/// Remove one top-level key from the material's glTF extras.
+pub fn Mat.remove_extra(m: Mat, key: str) -> Mat needs { Baku } fails { BaError } {
+    if key.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "remove_extra needs a non-empty key | fix: pass the extras key to remove")
+    }
+    let raw = m.extras_json()?
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let parsed = match parsed_opt {
+        .Some(v) => v,
+        .None => fail rejected(BA_INVALID_ARGUMENT, "material extras JSON is invalid | fix: rewrite it with replace_extras_json"),
+    }
+    let out = std.json.object()
+    if parsed is .Object { keys, values } {
+        if keys.len() != values.len() {
+            fail rejected(BA_INVALID_ARGUMENT, "material extras JSON object is malformed")
+        }
+        for i in 0u64..keys.len() {
+            if keys[i] != key {
+                std.json.ObjectBuilder.push(mut out, keys[i].clone(), values[i].clone())
+            }
+        }
+    } else {
+        fail rejected(BA_INVALID_ARGUMENT, "material extras must be a JSON object | fix: rewrite it with replace_extras_json")
+    }
+    let updated = std.json.ObjectBuilder.finish(move out)
+    m.replace_extras_json(std.json.encode(updated))?
+}
+/// Set one finite float extra, merging it into the existing extras.
+pub fn Mat.set_extra_f32(m: Mat, key: str, value: f32) -> Mat needs { Baku } fails { BaError } {
+    if key.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "set_extra_f32 needs a non-empty key | fix: pass the extras key")
+    }
+    if !std.f32.is_finite(value) {
+        fail rejected(BA_INVALID_ARGUMENT, "extra '${key}' value is ${value} | fix: pass a finite number")
+    }
+    let v = if value == 0.0 { 0.0f32 } else { value }
+    let frag: str = "{"
+    frag.push(json_str(key))
+    frag.push(":")
+    frag.push(json_f32(v))
+    frag.push("}")
+    m.set_extra_json(frag)?
+}
+/// Set one integer extra, merging it into the existing extras.
+pub fn Mat.set_extra_i64(m: Mat, key: str, value: i64) -> Mat needs { Baku } fails { BaError } {
+    if key.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "set_extra_i64 needs a non-empty key | fix: pass the extras key")
+    }
+    let frag: str = "{"
+    frag.push(json_str(key))
+    frag.push(":")
+    std.text.push_i64(mut frag, value)
+    frag.push("}")
+    m.set_extra_json(frag)?
+}
+/// Set one boolean extra, merging it into the existing extras.
+pub fn Mat.set_extra_bool(m: Mat, key: str, value: bool) -> Mat needs { Baku } fails { BaError } {
+    if key.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "set_extra_bool needs a non-empty key | fix: pass the extras key")
+    }
+    let frag: str = "{"
+    frag.push(json_str(key))
+    frag.push(":")
+    frag.push(if value { "true" } else { "false" })
+    frag.push("}")
+    m.set_extra_json(frag)?
+}
+/// Set one string extra, merging it into the existing extras.
+pub fn Mat.set_extra_str(m: Mat, key: str, value: str) -> Mat needs { Baku } fails { BaError } {
+    if key.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "set_extra_str needs a non-empty key | fix: pass the extras key")
+    }
+    let frag: str = "{"
+    frag.push(json_str(key))
+    frag.push(":")
+    frag.push(json_str(value))
+    frag.push("}")
+    m.set_extra_json(frag)?
+}
+/// Set one finite xyz extra, merging it into the existing extras.
+pub fn Mat.set_extra_vec3(m: Mat, key: str, value: [f32; 3]) -> Mat needs { Baku } fails { BaError } {
+    if key.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "set_extra_vec3 needs a non-empty key | fix: pass the extras key")
+    }
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(value[i]) {
+            fail rejected(BA_INVALID_ARGUMENT, "extra '${key}' component ${i} is ${value[i]} | fix: pass finite x, y, z numbers")
+        }
+    }
+    let frag: str = "{"
+    frag.push(json_str(key))
+    frag.push(":[")
+    for i in 0u64..3u64 {
+        if i > 0u64 { frag.push(",") }
+        let v = if value[i] == 0.0 { 0.0f32 } else { value[i] }
+        frag.push(json_f32(v))
+    }
+    frag.push("]}")
+    m.set_extra_json(frag)?
+}
+/// Set one finite rgba extra, merging it into the existing extras.
+pub fn Mat.set_extra_vec4(m: Mat, key: str, value: [f32; 4]) -> Mat needs { Baku } fails { BaError } {
+    if key.is_empty() {
+        fail rejected(BA_INVALID_ARGUMENT, "set_extra_vec4 needs a non-empty key | fix: pass the extras key")
+    }
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(value[i]) {
+            fail rejected(BA_INVALID_ARGUMENT, "extra '${key}' component ${i} is ${value[i]} | fix: pass finite x, y, z, w numbers")
+        }
+    }
+    let frag: str = "{"
+    frag.push(json_str(key))
+    frag.push(":[")
+    for i in 0u64..4u64 {
+        if i > 0u64 { frag.push(",") }
+        let v = if value[i] == 0.0 { 0.0f32 } else { value[i] }
+        frag.push(json_f32(v))
+    }
+    frag.push("]}")
+    m.set_extra_json(frag)?
+}
 
 /// Procedural grime between a base color and a grime color, with roughness and micro-pitting.
 pub fn MatGraph.make_grime(g: MatGraph, base_rgb: [f32; 3], grime_rgb: [f32; 3], amount: f32, scale: f32) -> MatGraph needs { Baku } fails { BaError } {

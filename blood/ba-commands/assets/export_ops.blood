@@ -914,6 +914,7 @@ pub fn export_to_outputs(
         let model = model0
         let _ = ba_commands.assets.scene.collect_optics(e, sel, mut model)?
         let obj_names = model_object_names(model)
+        let _ = ba_commands.assets.scene.validate_gltf_material_extras(e, model)?
         let (root, bin, images) = ba_commands.assets.gltf.write_model_gltf(model, y_up, embed)?
         let want_rig = ba_commands.jv.flag(params, "skins", true)?
         let want_morphs = ba_commands.jv.flag(params, "morphs", true)?

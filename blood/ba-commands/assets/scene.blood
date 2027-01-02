@@ -890,8 +890,8 @@ priv fn texture_index_for_name(mut model: ba_commands.assets.model.Model, mut e:
     .Some(model.textures.len() - 1u64)
 }
 
-priv fn read_material(mut model: ba_commands.assets.model.Model, mut e: ba_commands.dom.NativeEngine, md: ba_commands.dom.MaterialData, read_disk: (str) -> Option<Vec<u8>>) -> ba_commands.assets.model.Material {
-    let mat = ba_commands.assets.model.Material.default_mat(md.name)
+priv fn read_material(mut model: ba_commands.assets.model.Model, mut e: ba_commands.dom.NativeEngine, md: ba_commands.dom.MaterialData, read_disk: (str) -> Option<Vec<u8>>) -> Result<ba_commands.assets.model.Material, ba_protocol.CommandError> {
+    let mat = ba_commands.assets.model.Material.default_mat(md.name.clone())
     mat.base_color = md.diffuse_color
     mat.metallic = md.metallic
     mat.roughness = md.roughness
@@ -904,6 +904,23 @@ priv fn read_material(mut model: ba_commands.assets.model.Model, mut e: ba_comma
     }
     mat.alpha_cutoff = md.alpha_threshold
     mat.double_sided = !md.use_backface_culling
+    // Keep generic scene collection permissive for non-glTF formats (STL/OBJ/PLY/FBX/USD);
+    // glTF exporters call validate_gltf_material_extras, and malformed values stay
+    // represented here so direct write_model_gltf / scene.build callers still reject them.
+    if md.idprop_bytes.get_cloned(ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone()) is .Some(_) {
+        mat.extras = .Some(ba_commands.jv.null_v())
+    } else {
+        match md.idprops.get_cloned(ba_commands.assets.model.GLTF_EXTRAS_IDPROP) {
+            .Some(v) => {
+                match ba_commands.assets.model.decode_extras_idprop(v.clone()) {
+                    .Ok(.Some(obj)) => mat.extras = .Some(obj),
+                    .Ok(.None) => {}
+                    .Err(_) => mat.extras = .Some(v),
+                }
+            }
+            .None => {}
+        }
+    }
     if md.use_nodes {
         let tree = md.node_tree.clone()
         match find_node_idx_by_bl(tree, "ShaderNodeBsdfPrincipled") {
@@ -1024,26 +1041,26 @@ priv fn read_material(mut model: ba_commands.assets.model.Model, mut e: ba_comma
             .None => {}
         }
     }
-    mat
+    .Ok(mat)
 }
 
-priv fn material_index_for_name(mut model: ba_commands.assets.model.Model, mut e: ba_commands.dom.NativeEngine, name: str, read_disk: (str) -> Option<Vec<u8>>) -> Option<u64> {
+priv fn material_index_for_name(mut model: ba_commands.assets.model.Model, mut e: ba_commands.dom.NativeEngine, name: str, read_disk: (str) -> Option<Vec<u8>>) -> Result<Option<u64>, ba_protocol.CommandError> {
     let n = model.materials.len()
     let i: u64 = 0
     while i < n {
         if model.materials[i].name == name {
-            return .Some(i)
+            return .Ok(.Some(i))
         }
         i = i + 1
     }
     match find_material_index_by_name(e, name) {
         .Some(mi) => {
             let md = e.doc.materials[mi].clone()
-            let m = read_material(mut model, mut e, md, read_disk)
+            let m = read_material(mut model, mut e, md, read_disk)?
             model.materials.push(move m)
-            .Some(model.materials.len() - 1u64)
+            .Ok(.Some(model.materials.len() - 1u64))
         }
-        .None => .None,
+        .None => .Ok(.None),
     }
 }
 
@@ -1265,7 +1282,7 @@ priv fn shaded_normals_model(mesh: ba_commands.assets.model.Mesh, sharp_face: [b
     out
 }
 
-priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, md: ba_commands.dom.MeshData, read_disk: (str) -> Option<Vec<u8>>) -> ba_commands.assets.model.Mesh {
+priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, md: ba_commands.dom.MeshData, read_disk: (str) -> Option<Vec<u8>>) -> Result<ba_commands.assets.model.Mesh, ba_protocol.CommandError> {
     let mesh = ba_commands.assets.model.Mesh.new(obj.name)
     mesh.transform = object_affine(e, obj)
     let geom = md.geom.clone()
@@ -1351,7 +1368,8 @@ priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_com
             mesh.slots.push(.None)
         } else {
             let e_slot = e.clone()
-            match material_index_for_name(mut model, mut e_slot, sname, read_disk) {
+            let mat_idx = material_index_for_name(mut model, mut e_slot, sname, read_disk)?
+            match mat_idx {
                 .Some(idx) => mesh.slots.push(.Some(idx)),
                 .None => mesh.slots.push(.None),
             }
@@ -1598,7 +1616,8 @@ priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_com
                     match json_str(item) {
                         .Some(mname) => {
                             let e_var = e.clone()
-                            match material_index_for_name(mut model, mut e_var, mname, read_disk) {
+                            let mat_idx = material_index_for_name(mut model, mut e_var, mname, read_disk)?
+                            match mat_idx {
                                 .Some(idx) => slots.push(.Some(idx)),
                                 .None => slots.push(.None),
                             }
@@ -1613,10 +1632,10 @@ priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_com
         }
         .None => {}
     }
-    mesh
+    .Ok(mesh)
 }
 
-priv fn collect_evaluated_mesh(mut model: ba_commands.assets.model.Model, e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, em: ba_commands.dom.EvaluatedMesh, read_disk: (str) -> Option<Vec<u8>>) -> ba_commands.assets.model.Mesh {
+priv fn collect_evaluated_mesh(mut model: ba_commands.assets.model.Model, e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, em: ba_commands.dom.EvaluatedMesh, read_disk: (str) -> Option<Vec<u8>>) -> Result<ba_commands.assets.model.Mesh, ba_protocol.CommandError> {
     let mesh = ba_commands.assets.model.Mesh.new(obj.name)
     mesh.transform = em.transform
     mesh.positions = em.positions.clone()
@@ -1677,13 +1696,14 @@ priv fn collect_evaluated_mesh(mut model: ba_commands.assets.model.Model, e: ba_
             mesh.slots.push(.None)
         } else {
             let e_slot = e.clone()
-            match material_index_for_name(mut model, mut e_slot, sname, read_disk) {
+            let mat_idx = material_index_for_name(mut model, mut e_slot, sname, read_disk)?
+            match mat_idx {
                 .Some(idx) => mesh.slots.push(.Some(idx)),
                 .None => mesh.slots.push(.None),
             }
         }
     }
-    mesh
+    .Ok(mesh)
 }
 
 priv fn scene_no_disk_reader(_p: str) -> Option<Vec<u8>> {
@@ -1761,7 +1781,7 @@ priv fn collect_impl(e: ba_commands.dom.NativeEngine, sel: Selection, read_disk:
                             md2.geom.corner_normals = Vec.new<[f32; 3]>()
                             md2.geom.point_normals = Vec.new<[f32; 3]>()
                             md2.shape_keys = Vec.new<ba_commands.dom.ShapeKey>()
-                            let mesh = collect_object_mesh(mut model, e, obj, md2, read_disk)
+                            let mesh = collect_object_mesh(mut model, e, obj, md2, read_disk)?
                             model.meshes.push(move mesh)
                             oi = oi + 1u64
                             continue
@@ -1775,7 +1795,7 @@ priv fn collect_impl(e: ba_commands.dom.NativeEngine, sel: Selection, read_disk:
         if sel.apply_modifiers && has_apply_mod {
             match e.evaluated_mesh_named(obj.name.clone()) {
                 .Ok(em) => {
-                    let mesh = collect_evaluated_mesh(mut model, e, obj, em, read_disk)
+                    let mesh = collect_evaluated_mesh(mut model, e, obj, em, read_disk)?
                     model.meshes.push(move mesh)
                     oi = oi + 1u64
                     continue
@@ -1785,7 +1805,7 @@ priv fn collect_impl(e: ba_commands.dom.NativeEngine, sel: Selection, read_disk:
         }
         match mut_md_opt {
             .Some(md) => {
-                let mesh = collect_object_mesh(mut model, e, obj, md, read_disk)
+                let mesh = collect_object_mesh(mut model, e, obj, md, read_disk)?
                 model.meshes.push(move mesh)
             }
             .None => {}
@@ -3278,7 +3298,34 @@ priv fn add_action_slot(mut action: ba_commands.dom.ActionData, target_type: str
     action.slots.push(move s)
 }
 
-priv fn create_materials(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, image_names: [str], clone_names: [Option<str>], srgb_used: [bool], mut warnings: Vec<str>) -> Vec<str> {
+/// Strictly validate `gltf2_extras` on every material referenced by `model` before glTF export.
+pub fn validate_gltf_material_extras(e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model) -> Result<(), ba_protocol.CommandError> {
+    let key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP
+    let i: u64 = 0u64
+    while i < model.materials.len() {
+        let name = model.materials[i].name.clone()
+        match find_material_index_by_name(e, name) {
+            .Some(mi) => {
+                let md = e.doc.materials[mi]
+                if md.idprop_bytes.get_cloned(key) is .Some(_) {
+                    return .Err(ba_commands.jv.err_val("material '${md.name}' gltf2_extras must be a UTF-8 JSON object string, not raw bytes | fix: store a JSON object string"))
+                }
+                match md.idprops.get_cloned(key) {
+                    .Some(v) => match ba_commands.assets.model.decode_extras_idprop(v) {
+                        .Ok(_) => {}
+                        .Err(msg) => return .Err(ba_commands.jv.err_val("material '${md.name}': ${msg}")),
+                    },
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn create_materials(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, image_names: [str], clone_names: [Option<str>], srgb_used: [bool], mut warnings: Vec<str>) -> Result<Vec<str>, ba_protocol.CommandError> {
     let out = Vec.new<str>()
     let midx: u64 = 0
     while midx < model.materials.len() {
@@ -3299,6 +3346,17 @@ priv fn create_materials(mut e: ba_commands.dom.NativeEngine, model: ba_commands
         }
         mdata.alpha_threshold = mat.alpha_cutoff
         mdata.use_backface_culling = !mat.double_sided
+        match mat.extras.clone() {
+            .Some(ex) => match ba_commands.assets.model.decode_extras_object(ex) {
+                .Ok(.Some(obj)) => {
+                    let encoded = ba_commands.jv.encode_sorted(obj)
+                    mdata.idprops.insert(ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v(encoded))
+                }
+                .Ok(.None) => {}
+                .Err(msg) => return .Err(ba_commands.jv.err_val("material '${mat.name}': ${msg}")),
+            }
+            .None => {}
+        }
         let tree_id = alloc_id(mut e)
         let tree = build_material_tree(tree_id, mat, image_names, clone_names, srgb_used, mut warnings)
         mdata.node_tree = move tree
@@ -3306,7 +3364,7 @@ priv fn create_materials(mut e: ba_commands.dom.NativeEngine, model: ba_commands
         out.push(mname)
         midx = midx + 1u64
     }
-    out
+    .Ok(out)
 }
 
 priv fn create_armatures(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, mut warnings: Vec<str>) -> (Vec<str>, Vec<Vec<str>>, Vec<Vec<ba_commands.math.Mat4>>, u64) {
@@ -3510,7 +3568,7 @@ priv fn build_inner(mut e: ba_commands.dom.NativeEngine, model: ba_commands.asse
         }
         i = i + 1u64
     }
-    let mat_names = create_materials(mut e, model, image_names.view_of(), clone_names.view_of(), srgb_used.view_of(), mut warnings)
+    let mat_names = create_materials(mut e, model, image_names.view_of(), clone_names.view_of(), srgb_used.view_of(), mut warnings)?
     created_datablocks = created_datablocks + mat_names.len()
     let rig_tuple = create_armatures(mut e, model, mut warnings)
     let rig_objects = rig_tuple.0

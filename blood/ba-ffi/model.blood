@@ -253,6 +253,79 @@ priv fn model_check_size(verts: u64, tris: u64) -> () fails { FfiError } {
     }
 }
 
+priv fn model_point2_eq(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64]
+}
+
+priv fn model_point3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+priv fn model_clean_indices_p2(pts: [[f32; 2]], drop_closing: bool) -> Vec<u64> {
+    let kept = Vec.new<u64>()
+    for i in 0u64..pts.len() {
+        let keep = if kept.len() == 0u64 {
+            true
+        } else {
+            let prev = pts[kept[kept.len() - 1u64]]
+            !model_point2_eq(prev, pts[i])
+        }
+        if keep { kept.push(i) }
+    }
+    if drop_closing && kept.len() > 1u64 {
+        let first = pts[kept[0u64]]
+        let last = pts[kept[kept.len() - 1u64]]
+        if model_point2_eq(first, last) {
+            let _ = kept.pop() ?? 0u64
+        }
+    }
+    kept
+}
+
+priv fn model_clean_indices_p3(pts: [[f32; 3]], drop_closing: bool) -> Vec<u64> {
+    let kept = Vec.new<u64>()
+    for i in 0u64..pts.len() {
+        let keep = if kept.len() == 0u64 {
+            true
+        } else {
+            let prev = pts[kept[kept.len() - 1u64]]
+            !model_point3_eq(prev, pts[i])
+        }
+        if keep { kept.push(i) }
+    }
+    if drop_closing && kept.len() > 1u64 {
+        let first = pts[kept[0u64]]
+        let last = pts[kept[kept.len() - 1u64]]
+        if model_point3_eq(first, last) {
+            let _ = kept.pop() ?? 0u64
+        }
+    }
+    kept
+}
+
+priv fn model_apex_counts(is_apex: [bool], n: u64, closed: bool, do_start: bool, do_end: bool) -> (u64, u64) fails { FfiError } {
+    let m = is_apex.len()
+    let verts = 0u64
+    for i in 0u64..m {
+        let add = if is_apex[i] { 1u64 } else { n }
+        verts = checked_add_u64(verts, add)?
+    }
+    let spans = if closed { m } else if m > 0u64 { m - 1u64 } else { 0u64 }
+    let side_tris = 0u64
+    for i in 0u64..spans {
+        let j = (i + 1u64) % m
+        let ai = is_apex[i]
+        let aj = is_apex[j]
+        let add = if ai || aj { n } else { checked_mul_u64(2u64, n)? }
+        side_tris = checked_add_u64(side_tris, add)?
+    }
+    let cap_count = (if do_start { 1u64 } else { 0u64 }) + (if do_end { 1u64 } else { 0u64 })
+    let cap_each = if n >= 2u64 { n - 2u64 } else { 0u64 }
+    let cap_tris = checked_mul_u64(cap_count, cap_each)?
+    let total_tris = checked_add_u64(side_tris, cap_tris)?
+    (verts, total_tris)
+}
+
 priv fn model_validate_geom(positions: [[f32; 3]], indices: [u32]) -> () fails { FfiError } {
     if positions.is_empty() || indices.is_empty() {
         fail err_invalid("the operation left no geometry | fix: check that it does not remove the whole object")
@@ -386,34 +459,83 @@ priv fn model_face_normal(positions: [[f32; 3]], a: u32, b: u32, c: u32) -> Vec3
 }
 
 priv fn model_vertex_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32; 3]> {
-    let acc = Vec.filled<Vec3>(positions.len(), Vec3.zero())
+    let acc = Vec.filled<[f64; 3]>(positions.len(), [0.0f64, 0.0f64, 0.0f64])
     let tc = indices.len() / 3u64
     for t in 0u64..tc {
         let i0 = indices[t * 3u64].to_u64()
         let i1 = indices[t * 3u64 + 1u64].to_u64()
         let i2 = indices[t * 3u64 + 2u64].to_u64()
         if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() { continue }
-        let pa = Vec3.from_arr(positions[i0])
-        let pb = Vec3.from_arr(positions[i1])
-        let pc = Vec3.from_arr(positions[i2])
-        let n = pb.sub(pa).cross(pc.sub(pa)).try_normalize() ?? Vec3.zero()
-        if n.len_sq() <= 0.0f32 { continue }
-        let u1 = pb.sub(pa).try_normalize() ?? Vec3.zero()
-        let v1 = pc.sub(pa).try_normalize() ?? Vec3.zero()
-        let a0 = std.f32.acos(std.f32.clamp(u1.dot(v1), -1.0f32, 1.0f32))
-        let u2 = pa.sub(pb).try_normalize() ?? Vec3.zero()
-        let v2 = pc.sub(pb).try_normalize() ?? Vec3.zero()
-        let a1 = std.f32.acos(std.f32.clamp(u2.dot(v2), -1.0f32, 1.0f32))
-        let u3 = pa.sub(pc).try_normalize() ?? Vec3.zero()
-        let v3 = pb.sub(pc).try_normalize() ?? Vec3.zero()
-        let a2 = std.f32.acos(std.f32.clamp(u3.dot(v3), -1.0f32, 1.0f32))
-        acc[i0] = acc[i0].add(n.scale(a0))
-        acc[i1] = acc[i1].add(n.scale(a1))
-        acc[i2] = acc[i2].add(n.scale(a2))
+        let pa = positions[i0]
+        let pb = positions[i1]
+        let pc = positions[i2]
+        let ax = pa[0u64].to_f64()
+        let ay = pa[1u64].to_f64()
+        let az = pa[2u64].to_f64()
+        let bx = pb[0u64].to_f64()
+        let by = pb[1u64].to_f64()
+        let bz = pb[2u64].to_f64()
+        let cx = pc[0u64].to_f64()
+        let cy = pc[1u64].to_f64()
+        let cz = pc[2u64].to_f64()
+        let e1x = bx - ax
+        let e1y = by - ay
+        let e1z = bz - az
+        let e2x = cx - ax
+        let e2y = cy - ay
+        let e2z = cz - az
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        let cross_len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        if !(cross_len > 0.0f64 && std.f64.is_finite(cross_len)) { continue }
+        let ux = nx / cross_len
+        let uy = ny / cross_len
+        let uz = nz / cross_len
+
+        let dot_a = e1x * e2x + e1y * e2y + e1z * e2z
+        let ang_a = std.f64.atan2(cross_len, dot_a)
+
+        let b1x = ax - bx
+        let b1y = ay - by
+        let b1z = az - bz
+        let b2x = cx - bx
+        let b2y = cy - by
+        let b2z = cz - bz
+        let dot_b = b1x * b2x + b1y * b2y + b1z * b2z
+        let ang_b = std.f64.atan2(cross_len, dot_b)
+
+        let c1x = ax - cx
+        let c1y = ay - cy
+        let c1z = az - cz
+        let c2x = bx - cx
+        let c2y = by - cy
+        let c2z = bz - cz
+        let dot_c = c1x * c2x + c1y * c2y + c1z * c2z
+        let ang_c = std.f64.atan2(cross_len, dot_c)
+
+        let a0 = acc[i0]
+        acc[i0] = [a0[0u64] + ux * ang_a, a0[1u64] + uy * ang_a, a0[2u64] + uz * ang_a]
+        let a1 = acc[i1]
+        acc[i1] = [a1[0u64] + ux * ang_b, a1[1u64] + uy * ang_b, a1[2u64] + uz * ang_b]
+        let a2 = acc[i2]
+        acc[i2] = [a2[0u64] + ux * ang_c, a2[1u64] + uy * ang_c, a2[2u64] + uz * ang_c]
     }
     let out = Vec.with_capacity<[f32; 3]>(positions.len())
     for n in acc {
-        out.push(Vec3.to_arr(n.try_normalize() ?? Vec3.zero()))
+        let len = std.f64.sqrt(n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64])
+        if len > 0.0f64 && std.f64.is_finite(len) {
+            let fx = (n[0u64] / len).to_f32()
+            let fy = (n[1u64] / len).to_f32()
+            let fz = (n[2u64] / len).to_f32()
+            if std.f32.is_finite(fx) && std.f32.is_finite(fy) && std.f32.is_finite(fz) {
+                out.push([fx, fy, fz])
+            } else {
+                out.push([0.0f32, 0.0f32, 0.0f32])
+            }
+        } else {
+            out.push([0.0f32, 0.0f32, 0.0f32])
+        }
     }
     out
 }
@@ -4008,4 +4130,410 @@ pub fn impl_ba_mesh_clear_modifiers(scene: u64, id: u32) needs { FfiOs } fails {
         .Ok(_) => {},
         .Err(e) => fail e.clone(),
     }
+}
+
+priv fn model_read_up(up: u64) -> Option<[f32; 3]> needs { std.Unsafe } fails { FfiError } {
+    if up == 0u64 { return .None }
+    let v = read_f32_3(up)?
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(v[i]) {
+            fail err_invalid("up vector contains a non-finite component | fix: pass three finite x, y, z numbers")
+        }
+    }
+    .Some([v[0u64], v[1u64], v[2u64]])
+}
+
+priv fn model_insert_shape_result(
+    scene: u64,
+    nm: str,
+    move res: Result<ba_shape.Geometry, ba_shape.ShapeError>,
+    out_id: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let g = match res {
+        .Ok(v) => v,
+        .Err(e) => fail model_shape_fail(e),
+    }
+    model_check_size(g.positions.len(), g.indices.len())?
+    let geo = model_shape_to_geom(move g, false, 0u32)
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let ins = try model_insert_mesh(mut st, nm, move geo, true)
+    scene_put(s_idx, s_bid, move st)
+    match ins {
+        .Ok(id) => write_out_u32(out_id, id)?,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_loft(scene: u64, name: u64, points: u64, total_points: u64, ring_lengths: u64, ring_count: u64, flags: u32, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if (flags & (std.u32.MAX - 7u32)) != 0u32 {
+        fail err_invalid("unknown loft flag bits $flags | fix: use BA_LOFT_CAP_START (1), BA_LOFT_CAP_END (2) and BA_LOFT_CLOSED (4)")
+    }
+    let nm = read_text(name)?
+    check_ptr(out_id, 4u64)?
+    if ring_count == 0u64 {
+        fail err_invalid("loft has no rings | fix: pass two or more finite rings")
+    }
+    if total_points == 0u64 {
+        fail err_invalid("loft has no points | fix: pass at least one finite point per ring")
+    }
+    if ring_count > ISIZE_MAX / 4u64 {
+        fail err_invalid("loft ring count overflow")
+    }
+    if total_points > ISIZE_MAX / 12u64 {
+        fail err_invalid("loft point count overflow")
+    }
+    let lengths = read_u32_slice(ring_lengths, ring_count)?
+    let sum: u64 = 0u64
+    for i in 0u64..ring_count {
+        let len = lengths[i].to_u64()
+        if len == 0u64 {
+            fail err_invalid("loft ring $i is empty | fix: give every ring one apex point or three or more perimeter points")
+        }
+        sum = checked_add_u64(sum, len)?
+    }
+    if sum != total_points {
+        fail err_invalid("loft ring lengths sum to $sum but total_points is $total_points | fix: make ring_lengths sum to total_points")
+    }
+    let flat = read_f32_slice(points, checked_mul_u64(total_points, 3u64)?)?
+    check_finite_f32_slice("loft points", flat.view_of())?
+    let rings = Vec.with_capacity<Vec<[f32; 3]>>(ring_count)
+    let cursor: u64 = 0u64
+    for i in 0u64..ring_count {
+        let len = lengths[i].to_u64()
+        let ring = Vec.with_capacity<[f32; 3]>(len)
+        for k in 0u64..len {
+            let o = checked_mul_u64(cursor + k, 3u64)?
+            ring.push([flat[o], flat[o + 1u64], flat[o + 2u64]])
+        }
+        cursor = checked_add_u64(cursor, len)?
+        rings.push(move ring)
+    }
+    let loft_closed = (flags & BA_LOFT_CLOSED) != 0u32
+    let loft_cap_start = (flags & BA_LOFT_CAP_START) != 0u32
+    let loft_cap_end = (flags & BA_LOFT_CAP_END) != 0u32
+    let preflight_ok = ring_count >= 2u64
+    let preflight_n = 0u64
+    let preflight_have_n = false
+    let preflight_apex = Vec.with_capacity<bool>(ring_count)
+    if preflight_ok {
+        for i in 0u64..ring_count {
+            let kept = model_clean_indices_p3(rings[i].view_of(), true)
+            let k = kept.len()
+            if k == 1u64 {
+                if loft_closed {
+                    preflight_ok = false
+                    break
+                }
+                preflight_apex.push(true)
+            } else if k >= 3u64 {
+                if !preflight_have_n {
+                    preflight_n = k
+                    preflight_have_n = true
+                } else if preflight_n != k {
+                    preflight_ok = false
+                    break
+                }
+                preflight_apex.push(false)
+            } else {
+                preflight_ok = false
+                break
+            }
+        }
+    }
+    if preflight_ok && preflight_have_n {
+        let m = preflight_apex.len()
+        let do_start = !loft_closed && loft_cap_start && !preflight_apex[0u64]
+        let do_end = !loft_closed && loft_cap_end && !preflight_apex[m - 1u64]
+        let counts = model_apex_counts(preflight_apex.view_of(), preflight_n, loft_closed, do_start, do_end)?
+        model_check_size(counts.0, counts.1)?
+    }
+    let opts = ba_shape.model.LoftOptions {
+        caps: true,
+        cap_start: .Some(loft_cap_start),
+        cap_end: .Some(loft_cap_end),
+        closed: loft_closed,
+    }
+    let res = try ba_shape.model.loft(rings.view_of(), opts)
+    model_insert_shape_result(scene, nm, res, out_id)?
+}
+
+pub fn impl_ba_scene_tube_path(scene: u64, name: u64, path: u64, path_count: u64, radius: f32, radii: u64, radius_stride: u32, segments: u32, up: u64, flags: u32, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if (flags & (std.u32.MAX - 3u32)) != 0u32 {
+        fail err_invalid("unknown tube flag bits $flags | fix: use BA_SWEEP_CAPS (1) and BA_SWEEP_CLOSED (2)")
+    }
+    let nm = read_text(name)?
+    check_ptr(out_id, 4u64)?
+    if radius_stride == 0u32 {
+        check_finite_f32("tube radius", radius)?
+    }
+    if path_count == 0u64 {
+        fail err_invalid("tube path is empty | fix: pass two or more finite x, y, z points")
+    }
+    if path_count > ISIZE_MAX / 12u64 {
+        fail err_invalid("tube path count overflow")
+    }
+    if segments < 3u32 {
+        fail err_invalid("tube segments is $segments | fix: pass 3 or more")
+    }
+    let path_vals = read_f32_slice(path, checked_mul_u64(path_count, 3u64)?)?
+    check_finite_f32_slice("tube path", path_vals.view_of())?
+    let pth = Vec.with_capacity<[f32; 3]>(path_count)
+    for i in 0u64..path_count {
+        let o = checked_mul_u64(i, 3u64)?
+        pth.push([path_vals[o], path_vals[o + 1u64], path_vals[o + 2u64]])
+    }
+    if radius_stride > 2u32 {
+        fail err_invalid("tube radius_stride is $radius_stride | fix: pass 0 for a constant radius, 1 for one radius per point, or 2 for separate x and y radii")
+    }
+    let radii_vec = Vec.new<f32>()
+    let radii_xy = Vec.new<[f32; 2]>()
+    if radius_stride == 1u32 {
+        let vals = read_f32_slice(radii, path_count)?
+        check_finite_f32_slice("tube radii", vals.view_of())?
+        for v in vals { radii_vec.push(v) }
+    } else if radius_stride == 2u32 {
+        let vals = read_f32_slice(radii, checked_mul_u64(path_count, 2u64)?)?
+        check_finite_f32_slice("tube radii_xy", vals.view_of())?
+        for i in 0u64..path_count {
+            let o = checked_mul_u64(i, 2u64)?
+            radii_xy.push([vals[o], vals[o + 1u64]])
+        }
+    }
+    let up_opt = model_read_up(up)?
+    let tube_closed = (flags & BA_SWEEP_CLOSED) != 0u32
+    let tube_caps = (flags & BA_SWEEP_CAPS) != 0u32
+    if path_count >= 2u64 {
+        let kept = model_clean_indices_p3(pth.view_of(), tube_closed)
+        let m = kept.len()
+        if m >= 2u64 {
+            let is_apex = Vec.with_capacity<bool>(m)
+            for k in 0u64..m {
+                let idx = kept[k]
+                let ap = if radius_stride == 1u32 {
+                    radii_vec[idx] == 0.0f32
+                } else if radius_stride == 2u32 {
+                    radii_xy[idx][0u64] == 0.0f32 && radii_xy[idx][1u64] == 0.0f32
+                } else {
+                    false
+                }
+                is_apex.push(ap)
+            }
+            let do_start = !tube_closed && tube_caps && !is_apex[0u64]
+            let do_end = !tube_closed && tube_caps && !is_apex[m - 1u64]
+            let counts = model_apex_counts(is_apex.view_of(), segments.to_u64(), tube_closed, do_start, do_end)?
+            model_check_size(counts.0, counts.1)?
+        }
+    }
+    let opts = ba_shape.model.TubeOptions {
+        radius: radius,
+        radii: radii_vec,
+        radii_xy: radii_xy,
+        segments: segments.to_u64(),
+        caps: tube_caps,
+        closed: tube_closed,
+        up: up_opt,
+    }
+    let res = try ba_shape.model.tube(pth.view_of(), opts)
+    model_insert_shape_result(scene, nm, res, out_id)?
+}
+
+pub fn impl_ba_scene_sweep_with(scene: u64, name: u64, profile: u64, profile_count: u64, path: u64, path_count: u64, scales: u64, scale_stride: u32, twist_deg: f32, twists_deg: u64, up: u64, flags: u32, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if (flags & (std.u32.MAX - 3u32)) != 0u32 {
+        fail err_invalid("unknown sweep flag bits $flags | fix: use BA_SWEEP_CAPS (1) and BA_SWEEP_CLOSED (2)")
+    }
+    let nm = read_text(name)?
+    check_ptr(out_id, 4u64)?
+    check_finite_f32("sweep twist_deg", twist_deg)?
+    if profile_count == 0u64 {
+        fail err_invalid("sweep profile is empty | fix: pass three or more finite x, y points")
+    }
+    if profile_count > ISIZE_MAX / 8u64 {
+        fail err_invalid("sweep profile count overflow")
+    }
+    if path_count == 0u64 {
+        fail err_invalid("sweep path is empty | fix: pass two or more finite x, y, z points")
+    }
+    if path_count > ISIZE_MAX / 12u64 {
+        fail err_invalid("sweep path count overflow")
+    }
+    let prof_vals = read_f32_slice(profile, checked_mul_u64(profile_count, 2u64)?)?
+    check_finite_f32_slice("sweep profile", prof_vals.view_of())?
+    let prof = Vec.with_capacity<[f32; 2]>(profile_count)
+    for i in 0u64..profile_count {
+        let o = checked_mul_u64(i, 2u64)?
+        prof.push([prof_vals[o], prof_vals[o + 1u64]])
+    }
+    let path_vals = read_f32_slice(path, checked_mul_u64(path_count, 3u64)?)?
+    check_finite_f32_slice("sweep path", path_vals.view_of())?
+    let pth = Vec.with_capacity<[f32; 3]>(path_count)
+    for i in 0u64..path_count {
+        let o = checked_mul_u64(i, 3u64)?
+        pth.push([path_vals[o], path_vals[o + 1u64], path_vals[o + 2u64]])
+    }
+    if scale_stride > 2u32 {
+        fail err_invalid("sweep scale_stride is $scale_stride | fix: pass 0 for unit scale, 1 for one scale per point, or 2 for separate x and y scales")
+    }
+    let scales_vec = Vec.new<f32>()
+    let scales_xy = Vec.new<[f32; 2]>()
+    if scale_stride == 1u32 {
+        let vals = read_f32_slice(scales, path_count)?
+        check_finite_f32_slice("sweep scales", vals.view_of())?
+        for v in vals { scales_vec.push(v) }
+    } else if scale_stride == 2u32 {
+        let vals = read_f32_slice(scales, checked_mul_u64(path_count, 2u64)?)?
+        check_finite_f32_slice("sweep scales_xy", vals.view_of())?
+        for i in 0u64..path_count {
+            let o = checked_mul_u64(i, 2u64)?
+            scales_xy.push([vals[o], vals[o + 1u64]])
+        }
+    }
+    if twists_deg != 0u64 && twist_deg != 0.0f32 {
+        fail err_invalid("sweep has both twist_deg and twists_deg | fix: pass a constant twist_deg or per-point twists_deg, not both")
+    }
+    let twists_vec = Vec.new<f32>()
+    if twists_deg != 0u64 {
+        let vals = read_f32_slice(twists_deg, path_count)?
+        check_finite_f32_slice("sweep twists_deg", vals.view_of())?
+        for v in vals { twists_vec.push(v) }
+    }
+    let up_opt = model_read_up(up)?
+    let sweep_closed = (flags & BA_SWEEP_CLOSED) != 0u32
+    let sweep_caps = (flags & BA_SWEEP_CAPS) != 0u32
+    let pn = model_clean_indices_p2(prof.view_of(), true).len()
+    if pn >= 3u64 && path_count >= 2u64 {
+        let kept = model_clean_indices_p3(pth.view_of(), sweep_closed)
+        let m = kept.len()
+        if m >= 2u64 {
+            let is_apex = Vec.with_capacity<bool>(m)
+            for k in 0u64..m {
+                let idx = kept[k]
+                let ap = if scale_stride == 1u32 {
+                    scales_vec[idx] == 0.0f32
+                } else if scale_stride == 2u32 {
+                    scales_xy[idx][0u64] == 0.0f32 && scales_xy[idx][1u64] == 0.0f32
+                } else {
+                    false
+                }
+                is_apex.push(ap)
+            }
+            let do_start = !sweep_closed && sweep_caps && !is_apex[0u64]
+            let do_end = !sweep_closed && sweep_caps && !is_apex[m - 1u64]
+            let counts = model_apex_counts(is_apex.view_of(), pn, sweep_closed, do_start, do_end)?
+            model_check_size(counts.0, counts.1)?
+        }
+    }
+    let opts = ba_shape.model.SweepOptions {
+        scales: scales_vec,
+        scales_xy: scales_xy,
+        twist_deg: twist_deg,
+        twists_deg: twists_vec,
+        caps: sweep_caps,
+        closed: sweep_closed,
+        up: up_opt,
+    }
+    let res = try ba_shape.model.sweep_with(prof.view_of(), pth.view_of(), opts)
+    model_insert_shape_result(scene, nm, res, out_id)?
+}
+
+pub fn impl_ba_scene_extrude_2d(scene: u64, name: u64, outline: u64, outline_count: u64, holes: u64, total_hole_points: u64, hole_lengths: u64, hole_count: u64, z0: f32, depth: f32, bevel: f32, bevel_segments: u32, flags: u32, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if (flags & (std.u32.MAX - 1u32)) != 0u32 {
+        fail err_invalid("unknown extrude flag bits $flags | fix: use BA_EXTRUDE_CAPS (1)")
+    }
+    let nm = read_text(name)?
+    check_ptr(out_id, 4u64)?
+    check_finite_f32("extrude z0", z0)?
+    check_finite_f32("extrude depth", depth)?
+    check_finite_f32("extrude bevel", bevel)?
+    if bevel < 0.0f32 {
+        fail err_invalid("extrude bevel is $bevel | fix: pass 0 or a positive width")
+    }
+    if bevel > 0.0f32 && bevel_segments == 0u32 {
+        fail err_invalid("extrude bevel_segments is 0 | fix: pass 1 or more when bevel is above 0")
+    }
+    if outline_count == 0u64 {
+        fail err_invalid("extrude outline is empty | fix: pass three or more finite x, y points")
+    }
+    if outline_count > ISIZE_MAX / 8u64 {
+        fail err_invalid("extrude outline count overflow")
+    }
+    let out_vals = read_f32_slice(outline, checked_mul_u64(outline_count, 2u64)?)?
+    check_finite_f32_slice("extrude outline", out_vals.view_of())?
+    let out_pts = Vec.with_capacity<[f32; 2]>(outline_count)
+    for i in 0u64..outline_count {
+        let o = checked_mul_u64(i, 2u64)?
+        out_pts.push([out_vals[o], out_vals[o + 1u64]])
+    }
+    let hole_rings = Vec.new<Vec<[f32; 2]>>()
+    if hole_count == 0u64 {
+        if total_hole_points != 0u64 {
+            fail err_invalid("extrude has no holes but total_hole_points is $total_hole_points | fix: pass total_hole_points 0 when hole_count is 0")
+        }
+    } else {
+        if hole_count > ISIZE_MAX / 4u64 {
+            fail err_invalid("extrude hole count overflow")
+        }
+        if total_hole_points > ISIZE_MAX / 8u64 {
+            fail err_invalid("extrude hole point count overflow")
+        }
+        let lengths = read_u32_slice(hole_lengths, hole_count)?
+        let sum: u64 = 0u64
+        for i in 0u64..hole_count {
+            let len = lengths[i].to_u64()
+            if len == 0u64 {
+                fail err_invalid("extrude hole $i is empty | fix: give every hole three or more finite x, y points")
+            }
+            sum = checked_add_u64(sum, len)?
+        }
+        if sum != total_hole_points {
+            fail err_invalid("extrude hole lengths sum to $sum but total_hole_points is $total_hole_points | fix: make hole_lengths sum to total_hole_points")
+        }
+        let flat = read_f32_slice(holes, checked_mul_u64(total_hole_points, 2u64)?)?
+        check_finite_f32_slice("extrude holes", flat.view_of())?
+        let cursor: u64 = 0u64
+        for i in 0u64..hole_count {
+            let len = lengths[i].to_u64()
+            let ring = Vec.with_capacity<[f32; 2]>(len)
+            for k in 0u64..len {
+                let o = checked_mul_u64(cursor + k, 2u64)?
+                ring.push([flat[o], flat[o + 1u64]])
+            }
+            cursor = checked_add_u64(cursor, len)?
+            hole_rings.push(move ring)
+        }
+    }
+    let extrude_caps = (flags & BA_EXTRUDE_CAPS) != 0u32
+    let total_n = model_clean_indices_p2(out_pts.view_of(), true).len()
+    for hi in 0u64..hole_rings.len() {
+        total_n = checked_add_u64(total_n, model_clean_indices_p2(hole_rings[hi].view_of(), true).len())?
+    }
+    if total_n >= 3u64 {
+        let layers = if bevel > 0.0f32 {
+            checked_mul_u64(2u64, checked_add_u64(bevel_segments.to_u64(), 1u64)?)?
+        } else {
+            2u64
+        }
+        let verts = checked_mul_u64(layers, total_n)?
+        let transitions = if layers > 1u64 { layers - 1u64 } else { 0u64 }
+        let side_tris = checked_mul_u64(2u64, checked_mul_u64(transitions, total_n)?)?
+        let cap_tris = if extrude_caps {
+            let hole_rings_n = hole_rings.len()
+            let per_cap_base = checked_add_u64(total_n, checked_mul_u64(hole_rings_n, 2u64)?)?
+            if per_cap_base < 2u64 {
+                0u64
+            } else {
+                checked_mul_u64(2u64, per_cap_base - 2u64)?
+            }
+        } else {
+            0u64
+        }
+        model_check_size(verts, checked_add_u64(side_tris, cap_tris)?)?
+    }
+    let opts = ba_shape.model.ExtrudeOptions {
+        z0: z0,
+        caps: extrude_caps,
+        bevel: bevel,
+        bevel_segments: bevel_segments.to_u64(),
+    }
+    let res = try ba_shape.model.extrude_2d(out_pts.view_of(), hole_rings.view_of(), depth, opts)
+    model_insert_shape_result(scene, nm, res, out_id)?
 }

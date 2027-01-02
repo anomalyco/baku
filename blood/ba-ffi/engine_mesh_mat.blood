@@ -1998,3 +1998,97 @@ pub fn impl_ba_material_get_color(scene: u64, mat_id: u32, param: u32, out_rgba:
     }
     write_out_f32_4(out_rgba, c)?
 }
+
+// ---------------------------------------------------------------------------
+// Public C ABI implementations: material glTF extras JSON
+// ---------------------------------------------------------------------------
+
+priv fn engine_mesh_mat_set_extras_inner(mut st: SceneState, mat_id: u32, parsed: std.json.Value, merge: bool) fails { FfiError } {
+    let .Some(mi) = st.find_material_idx(mat_id) else {
+        fail err_invalid("material index")
+    }
+    let extras_key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone()
+    let base = ba_commands.jv.obj()
+    if merge {
+        match st.materials[mi].idprops.lookup(extras_key.clone()) {
+            .Some(.Text { value }) => {
+                match ba_commands.assets.model.decode_extras_idprop(ba_commands.jv.str_v(value)) {
+                    .Ok(.Some(old)) => {
+                        for entry in ba_commands.jv.entries(old) {
+                            ba_commands.jv.set(mut base, entry.0.clone(), entry.1.clone())
+                        }
+                    }
+                    .Ok(.None) => {}
+                    .Err(msg) => fail err_invalid("stored material extras is invalid: ${msg} | fix: overwrite it with replace_extras_json or clear_extras"),
+                }
+            }
+            .Some(_) => fail err_invalid("stored material extras is invalid: material gltf2_extras must be a JSON object string | fix: overwrite it with replace_extras_json or clear_extras")
+            .None => {}
+        }
+        for entry in ba_commands.jv.entries(parsed.clone()) {
+            ba_commands.jv.set(mut base, entry.0.clone(), entry.1.clone())
+        }
+    } else {
+        base = parsed.clone()
+    }
+    if ba_commands.jv.keys(base.clone()).is_empty() {
+        let _ = st.materials[mi].idprops.remove(extras_key.clone())
+    } else {
+        let encoded = ba_commands.jv.encode_sorted(base.clone())
+        st.materials[mi].idprops.insert(extras_key.clone(), IdProp.Text { value: encoded })
+    }
+    st.edited = true
+}
+
+pub fn impl_ba_material_set_extras_json(scene: u64, mat_id: u32, json_ptr: u64, merge: u32) needs { FfiOs } fails { FfiError } {
+    let raw = read_text(json_ptr)?
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let parsed = match parsed_opt {
+        .Some(v) => v,
+        .None => fail err_invalid("material extras is not valid JSON | fix: pass a JSON object such as {\"key\":1}"),
+    }
+    match ba_commands.assets.model.decode_extras_object(parsed.clone()) {
+        .Ok(_) => {}
+        .Err(msg) => fail err_invalid(msg),
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_mesh_mat_set_extras_inner(mut st, mat_id, parsed, merge != 0u32)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn engine_mesh_mat_extras_json_inner(st: SceneState, mat_id: u32) -> str fails { FfiError } {
+    let .Some(mi) = st.find_material_idx(mat_id) else {
+        fail err_invalid("material index")
+    }
+    let extras_key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone()
+    match st.materials[mi].idprops.lookup(extras_key) {
+        .None => "{}",
+        .Some(.Text { value }) => {
+            match ba_commands.assets.model.decode_extras_idprop(ba_commands.jv.str_v(value)) {
+                .Ok(.None) => "{}",
+                .Ok(.Some(obj)) => ba_commands.jv.encode_sorted(obj),
+                .Err(msg) => fail err_invalid("stored material extras is invalid: ${msg} | fix: overwrite it with replace_extras_json or clear_extras"),
+            }
+        }
+        .Some(_) => fail err_invalid("stored material extras is invalid: material gltf2_extras must be a JSON object string | fix: overwrite it with replace_extras_json or clear_extras")
+    }
+}
+
+pub fn impl_ba_material_get_extras_json(scene: u64, mat_id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_mesh_mat_extras_json_inner(st, mat_id)
+    scene_put(s_idx, s_bid, move st)
+    let text = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_str_buf(text, out_buf, cap, out_len)?
+}

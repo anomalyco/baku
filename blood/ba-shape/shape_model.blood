@@ -18,11 +18,134 @@ pub fn lathe(profile: [[f32; 2]], segments: u64, closed: bool) -> ba_shape.Geome
     ba_shape.solids.revolve(mut pts, segments, closed, 0u64, 0.0f32)?
 }
 
+@derive(Copy)
+pub struct LoftOptions {
+    pub caps: bool = true
+    pub cap_start: Option<bool> = .None
+    pub cap_end: Option<bool> = .None
+    pub closed: bool = false
+}
+
+pub struct TubeOptions {
+    pub radius: f32 = 0.08f32
+    pub radii: Vec<f32> = []
+    pub radii_xy: Vec<[f32; 2]> = []
+    pub segments: u64 = 24u64
+    pub caps: bool = true
+    pub closed: bool = false
+    pub up: Option<[f32; 3]> = .None
+}
+
+pub struct SweepOptions {
+    pub scales: Vec<f32> = []
+    pub scales_xy: Vec<[f32; 2]> = []
+    pub twist_deg: f32 = 0.0f32
+    pub twists_deg: Vec<f32> = []
+    pub caps: bool = true
+    pub closed: bool = false
+    pub up: Option<[f32; 3]> = .None
+}
+
+@derive(Copy)
+pub struct ExtrudeOptions {
+    pub z0: f32 = 0.0f32
+    pub caps: bool = true
+    pub bevel: f32 = 0.0f32
+    pub bevel_segments: u64 = 1u64
+}
+
+pub fn sweep_with(profile: [[f32; 2]], path: [[f32; 3]], opts: SweepOptions) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    ba_shape.sweep.build_sweep_core(
+        profile,
+        path,
+        opts.scales.view_of(),
+        opts.scales_xy.view_of(),
+        opts.twist_deg,
+        opts.twists_deg.view_of(),
+        opts.caps,
+        opts.closed,
+        opts.up,
+    )?
+}
+
 pub fn sweep(profile: [[f32; 2]], path: [[f32; 3]]) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
-    let args = Vec.with_capacity<ba_shape.Value>(2u64)
-    args.push(ba_shape.Value.vec2_list(profile))
-    args.push(ba_shape.Value.vec3_list(path))
-    ba_shape.sweep.build("sweep", args.view_of(), ba_shape.Value.null())?
+    ba_shape.model.sweep_with(profile, path, SweepOptions {})?
+}
+
+pub fn loft(rings: [Vec<[f32; 3]>], opts: LoftOptions) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let cap_start = match opts.cap_start {
+        .Some(v) => v,
+        .None => opts.caps,
+    }
+    let cap_end = match opts.cap_end {
+        .Some(v) => v,
+        .None => opts.caps,
+    }
+    ba_shape.sweep.build_loft_core(rings, cap_start, cap_end, opts.closed)?
+}
+
+pub fn tube(path: [[f32; 3]], opts: TubeOptions) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if !opts.radii.is_empty() && !opts.radii_xy.is_empty() {
+        fail ba_shape.err("pass either radii or radii_xy, not both | fix: use one radius list")
+    }
+    let n = path.len()
+    let radii_xy = Vec.with_capacity<[f32; 2]>(n)
+    if !opts.radii_xy.is_empty() {
+        if opts.radii_xy.len() != n {
+            fail ba_shape.err("radii_xy: provide one radius per path point | fix: pass ${n} entries")
+        }
+        for i in 0u64..n {
+            radii_xy.push(opts.radii_xy[i])
+        }
+    } else if !opts.radii.is_empty() {
+        if opts.radii.len() != n {
+            fail ba_shape.err("radii: provide one radius per path point | fix: pass ${n} entries")
+        }
+        for i in 0u64..n {
+            let r = opts.radii[i]
+            radii_xy.push([r, r])
+        }
+    } else {
+        let r = opts.radius
+        if !(std.f32.is_finite(r) && r > 0.0f32) {
+            let rstr = mdl_f32_str(r)
+            fail ba_shape.err("the tube radius is ${rstr} | fix: pass a finite radius above 0")
+        }
+        for i in 0u64..n {
+            radii_xy.push([r, r])
+        }
+    }
+    ba_shape.sweep.build_tube_core(path, radii_xy.view_of(), opts.segments, opts.closed, opts.caps, opts.up)?
+}
+
+pub fn extrude_2d(
+    outline: [[f32; 2]],
+    holes: [Vec<[f32; 2]>],
+    depth: f32,
+    opts: ExtrudeOptions,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if !(std.f32.is_finite(depth) && depth > 0.0f32) {
+        let dstr = mdl_f32_str(depth)
+        fail ba_shape.err("the extrusion depth is ${dstr} | fix: pass a finite depth above 0")
+    }
+    if !std.f32.is_finite(opts.z0) {
+        fail ba_shape.err("z0 must be finite | fix: pass a finite starting height")
+    }
+    let z1 = opts.z0 + depth
+    if !(std.f32.is_finite(z1) && opts.z0 < z1) {
+        let dstr = mdl_f32_str(depth)
+        let zstr = mdl_f32_str(opts.z0)
+        fail ba_shape.err("the extrusion depth ${dstr} from z0 ${zstr} does not reach a higher finite z1 | fix: use smaller depth or z0")
+    }
+    ba_shape.extrude.build_extrude(outline, holes, opts.z0, z1, opts.caps, opts.bevel, opts.bevel_segments)?
+}
+
+pub fn spline_3d(pts: [[f32; 3]], segments: u64, closed: bool) -> Vec<[f32; 3]> fails { ba_shape.ShapeError } {
+    ba_shape.sweep.spline3(pts, segments, closed)?
+}
+
+pub fn spline_2d(pts: [[f32; 2]], segments: u64, closed: bool) -> Vec<[f32; 2]> fails { ba_shape.ShapeError } {
+    ba_shape.sweep.spline2(pts, segments, closed)?
 }
 
 pub fn bevel(g: ba_shape.Geometry, width: f32, segments: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Exhaustive C11 ABI layout verification for all 102 baku.h structs and all 346 BaHostApi slots.
+// Exhaustive C11 ABI layout verification for all 102 baku.h structs and all 352 BaHostApi slots.
 namespace ba_ffi
 
 test "abi layout structs batch 1" {
@@ -1250,10 +1250,10 @@ test "abi layout structs batch 3" {
     assert std.mem.offset_of<BaBoneDef>("roll") == 36u64
 }
 
-test "abi layout BaHostApi all 346 slots" {
-    assert std.mem.size_of<BaHostApi>() == 2776u64
+test "abi layout BaHostApi all 352 slots" {
+    assert std.mem.size_of<BaHostApi>() == 2824u64
     assert std.mem.align_of<BaHostApi>() == 8u64
-    assert std.mem.size_of<BaHostApi>() == 8u64 + 346u64 * 8u64
+    assert std.mem.size_of<BaHostApi>() == 8u64 + 352u64 * 8u64
     assert BA_HOST_ABI_VERSION == 3u32
     assert std.mem.size_of<BaLiquidOptions>() == 92u64
     assert BA_LIQUID_HAS_CLOSING_ITERS == 128u32
@@ -1625,5 +1625,11 @@ test "abi layout BaHostApi all 346 slots" {
     assert std.mem.offset_of<BaHostApi>("scene_point_cloud") == 2752u64
     assert std.mem.offset_of<BaHostApi>("object_set_instance_ids") == 2760u64
     assert std.mem.offset_of<BaHostApi>("scene_liquid_ex") == 2768u64
+    assert std.mem.offset_of<BaHostApi>("scene_loft") == 2776u64
+    assert std.mem.offset_of<BaHostApi>("scene_tube_path") == 2784u64
+    assert std.mem.offset_of<BaHostApi>("scene_sweep_with") == 2792u64
+    assert std.mem.offset_of<BaHostApi>("scene_extrude_2d") == 2800u64
+    assert std.mem.offset_of<BaHostApi>("material_set_extras_json") == 2808u64
+    assert std.mem.offset_of<BaHostApi>("material_get_extras_json") == 2816u64
 }
 

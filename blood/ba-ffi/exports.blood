@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// All 350 C ABI @export entrypoints of libba_ffi (348 declared in include/baku.h
+// All 356 C ABI @export entrypoints of libba_ffi (354 declared in include/baku.h
 // plus ba_host_lookup and ba_ffi_bind_host_dispatch) and the single trap-isolated
 // @c_fn dispatch boundary.
 //
@@ -18,7 +18,7 @@ priv fn pack_mptr(p: Option<std.ffi.MutPtr<u8>>) -> u64 {
     match p { .Some(q) => q.raw(), .None => 0u64 }
 }
 
-/// Internal opcode constants for the 345 BaStatus-returning C ABI entrypoints.
+/// Internal opcode constants for the 351 BaStatus-returning C ABI entrypoints.
 pub const OP_BA_BYTES_FREE: u32 = 3u32
 pub const OP_BA_SCENE_NEW: u32 = 4u32
 pub const OP_BA_SCENE_OPEN_BLEND: u32 = 5u32
@@ -364,6 +364,12 @@ pub const OP_BA_SCENE_INSTANCES_TRS: u32 = 344u32
 pub const OP_BA_SCENE_POINT_CLOUD: u32 = 345u32
 pub const OP_BA_OBJECT_SET_INSTANCE_IDS: u32 = 346u32
 pub const OP_BA_SCENE_LIQUID_EX: u32 = 347u32
+pub const OP_BA_SCENE_LOFT: u32 = 348u32
+pub const OP_BA_SCENE_TUBE_PATH: u32 = 349u32
+pub const OP_BA_SCENE_SWEEP_WITH: u32 = 350u32
+pub const OP_BA_SCENE_EXTRUDE_2D: u32 = 351u32
+pub const OP_BA_MATERIAL_SET_EXTRAS_JSON: u32 = 352u32
+pub const OP_BA_MATERIAL_GET_EXTRAS_JSON: u32 = 353u32
 pub const OP_BA_SET_LAST_ERROR: u32 = 1000u32
 pub const OP_BA_POISON_HELD: u32 = 1001u32
 pub const OP_BA_TLS_CLEANUP: u32 = 1002u32
@@ -2476,5 +2482,41 @@ pub fn ba_object_set_instance_ids(scene: u64, object: u32, ids: Option<std.ffi.P
 pub fn ba_scene_liquid_ex(scene: u64, preset: Option<std.ffi.Ptr<u8>>, material: u32, domain: Option<std.ffi.Ptr<u8>>, look: Option<std.ffi.Ptr<u8>>, emitters: Option<std.ffi.Ptr<u8>>, emitter_count: std.ffi.CSize, obstacles: Option<std.ffi.Ptr<u8>>, obstacle_count: std.ffi.CSize, options: Option<std.ffi.Ptr<u8>>, window_keys: Option<std.ffi.Ptr<u8>>, window_key_count: std.ffi.CSize, nested_parent_dir: Option<std.ffi.Ptr<u8>>, nested_export_dir: Option<std.ffi.Ptr<u8>>) -> i32 {
     let args: [u64; 14] = [scene, pack_ptr(preset), material.to_u64(), pack_ptr(domain), pack_ptr(look), pack_ptr(emitters), emitter_count.to_u64(), pack_ptr(obstacles), obstacle_count.to_u64(), pack_ptr(options), pack_ptr(window_keys), window_key_count.to_u64(), pack_ptr(nested_parent_dir), pack_ptr(nested_export_dir)]
     provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LIQUID_EX, args) }
+}
+
+@export("ba_scene_loft")
+pub fn ba_scene_loft(scene: u64, name: Option<std.ffi.Ptr<u8>>, points: Option<std.ffi.Ptr<u8>>, total_points: std.ffi.CSize, ring_lengths: Option<std.ffi.Ptr<u8>>, ring_count: std.ffi.CSize, flags: u32, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 8] = [scene, pack_ptr(name), pack_ptr(points), total_points.to_u64(), pack_ptr(ring_lengths), ring_count.to_u64(), flags.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LOFT, args) }
+}
+
+@export("ba_scene_tube_path")
+pub fn ba_scene_tube_path(scene: u64, name: Option<std.ffi.Ptr<u8>>, path: Option<std.ffi.Ptr<u8>>, path_count: std.ffi.CSize, radius: f32, radii: Option<std.ffi.Ptr<u8>>, radius_stride: u32, segments: u32, up: Option<std.ffi.Ptr<u8>>, flags: u32, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 11] = [scene, pack_ptr(name), pack_ptr(path), path_count.to_u64(), std.f32.to_bits(radius).to_u64(), pack_ptr(radii), radius_stride.to_u64(), segments.to_u64(), pack_ptr(up), flags.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_TUBE_PATH, args) }
+}
+
+@export("ba_scene_sweep_with")
+pub fn ba_scene_sweep_with(scene: u64, name: Option<std.ffi.Ptr<u8>>, profile: Option<std.ffi.Ptr<u8>>, profile_count: std.ffi.CSize, path: Option<std.ffi.Ptr<u8>>, path_count: std.ffi.CSize, scales: Option<std.ffi.Ptr<u8>>, scale_stride: u32, twist_deg: f32, twists_deg: Option<std.ffi.Ptr<u8>>, up: Option<std.ffi.Ptr<u8>>, flags: u32, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 13] = [scene, pack_ptr(name), pack_ptr(profile), profile_count.to_u64(), pack_ptr(path), path_count.to_u64(), pack_ptr(scales), scale_stride.to_u64(), std.f32.to_bits(twist_deg).to_u64(), pack_ptr(twists_deg), pack_ptr(up), flags.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SWEEP_WITH, args) }
+}
+
+@export("ba_scene_extrude_2d")
+pub fn ba_scene_extrude_2d(scene: u64, name: Option<std.ffi.Ptr<u8>>, outline: Option<std.ffi.Ptr<u8>>, outline_count: std.ffi.CSize, holes: Option<std.ffi.Ptr<u8>>, total_hole_points: std.ffi.CSize, hole_lengths: Option<std.ffi.Ptr<u8>>, hole_count: std.ffi.CSize, z0: f32, depth: f32, bevel: f32, bevel_segments: u32, flags: u32, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 14] = [scene, pack_ptr(name), pack_ptr(outline), outline_count.to_u64(), pack_ptr(holes), total_hole_points.to_u64(), pack_ptr(hole_lengths), hole_count.to_u64(), std.f32.to_bits(z0).to_u64(), std.f32.to_bits(depth).to_u64(), std.f32.to_bits(bevel).to_u64(), bevel_segments.to_u64(), flags.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_EXTRUDE_2D, args) }
+}
+
+@export("ba_material_set_extras_json")
+pub fn ba_material_set_extras_json(scene: u64, mat_id: u32, json: Option<std.ffi.Ptr<u8>>, merge: u32) -> i32 {
+    let args: [u64; 4] = [scene, mat_id.to_u64(), pack_ptr(json), merge.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_SET_EXTRAS_JSON, args) }
+}
+
+@export("ba_material_get_extras_json")
+pub fn ba_material_get_extras_json(scene: u64, mat_id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, mat_id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_GET_EXTRAS_JSON, args) }
 }
 

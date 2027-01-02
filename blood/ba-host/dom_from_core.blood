@@ -1872,7 +1872,88 @@ priv fn dfc_material_data(blend: ba_blend.Blend, raw: ba_blend.Value, m: ba_blen
     let ip = dfc_idprops_of(raw)
     out.idprops = ip.props
     out.idprop_bytes = ip.bytes
+    dfc_strict_material_extras(raw, mut out)
     return out
+}
+
+priv fn dfc_strict_material_extras(raw: ba_blend.Value, mut out: ba_commands.dom.MaterialData) {
+    let key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP
+    let root_opt: Option<ba_blend.Value> = .None
+    let paths: [str; 4] = ["id.properties", "properties", "id_properties", "prop"]
+    let pi = 0u64
+    while pi < 4u64 {
+        let p = paths[pi]
+        pi = pi + 1u64
+        if raw.field(p) is .Some(_) {
+            match raw.follow(p) {
+                .Some(r) => {
+                    if r.ty == "IDProperty" && r.int("type") == 6i64 {
+                        root_opt = .Some(r)
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let .Some(root) = root_opt else { return }
+    let members = dfc_idprop_members(root)
+    for member in members {
+        if member.string("name") != key {
+            continue
+        }
+        let ty = member.int("type")
+        let sub = member.int("subtype")
+        if ty == 0i64 && sub == 0i64 {
+            let valid_text: Option<str> = .None
+            let raw_len = member.int("len")
+            let fallback_bytes = Vec.new<u8>()
+            match member.data_bytes("data.pointer") {
+                .Some(bytes) => {
+                    fallback_bytes.push_bytes(bytes)
+                    if raw_len > 0i64 {
+                        let len = raw_len.to_u64()
+                        if len <= bytes.len() && bytes[len - 1u64] == 0u8 {
+                            let has_nul = false
+                            let bi = 0u64
+                            while bi < len - 1u64 {
+                                if bytes[bi] == 0u8 {
+                                    has_nul = true
+                                    break
+                                }
+                                bi = bi + 1u64
+                            }
+                            if !has_nul {
+                                match (try std.text.from_utf8_slice(bytes[0u64..len - 1u64])) {
+                                    .Ok(s) => valid_text = .Some(s),
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            match valid_text {
+                .Some(s) => {
+                    let _ = out.idprop_bytes.remove(key.clone())
+                    out.idprops.insert(key.clone(), ba_commands.jv.str_v(s))
+                }
+                .None => {
+                    let _ = out.idprops.remove(key.clone())
+                    out.idprop_bytes.insert(key.clone(), move fallback_bytes)
+                }
+            }
+        } else if ty == 0i64 {
+            let _ = out.idprops.remove(key.clone())
+            if out.idprop_bytes.get_cloned(key) is .None {
+                out.idprop_bytes.insert(key.clone(), dfc_idprop_bytes(member))
+            }
+        } else if out.idprops.get_cloned(key) is .None {
+            out.idprop_bytes.insert(key.clone(), Vec.new<u8>())
+        }
+        return
+    }
 }
 
 priv fn dfc_world_data(blend: ba_blend.Blend, raw: ba_blend.Value, w: ba_blend.World) -> ba_commands.dom.WorldData {

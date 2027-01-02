@@ -2783,7 +2783,138 @@ priv fn tgl_run_studio() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sy
     .Ok(())
 }
 
+// --------------------------- material extras tests ---------------------------
+
+priv fn tgl_glb_notes_extras(extras_v: std.json.Value) -> std.BTreeMap<ba_core.OrdId16, ba_core.glb.MaterialNote> {
+    let notes = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.MaterialNote>()
+    let note = ba_core.glb.MaterialNote.default()
+    note.name = "ExtrasMat"
+    note.extras = Option<std.json.Value>.Some(extras_v.clone())
+    notes.insert(ba_core.OrdId16.from_id(tgl_id(10u32)), move note)
+    notes
+}
+
+priv fn tgl_glb_export_material_json(path: str, notes: std.BTreeMap<ba_core.OrdId16, ba_core.glb.MaterialNote>) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let entities = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.EntityNote>()
+    let options = ba_core.glb.ExportOptions.default()
+    let owned_notes = notes.clone()
+    let _ = ba_core.glb.export_with(tgl_glb_scene(), path.clone(), true, move owned_notes, move entities, move options)?
+    let root = tgl_glb_check(path)?
+    let mats = tgl_jget(root, "materials")
+    assert ba_core.j_as_vec(mats).len() == 1u64
+    .Ok(tgl_jat(mats, 0u64))
+}
+
+priv fn tgl_run_glb_material_extras() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-glb-extras-")?
+    let rich = ba_core.j_parse("{\"overdriveTint\":[1.8,0.35,0.1,1.0],\"nested\":{\"emitter\":\"cyan\",\"levels\":[1,2,3]},\"tags\":[\"a\",\"b\"],\"mixed\":[1,\"two\",true,null,{\"k\":\"v\"}],\"flag\":true,\"none\":null,\"escaped\":\"line\\nquote\\\"slash\\\\tab\\t\",\"nul\":\"a\\u0000b\",\"unicode\":\"h\\u00e9llo \\u2603\"}")?
+    let path = ba_core.path_join(dir.clone(), "extras.glb")
+    let m0 = tgl_glb_export_material_json(path, tgl_glb_notes_extras(rich.clone()))?
+    let got = match ba_core.j_get(m0.clone(), "extras") {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("missing exported material extras"))
+    }
+    assert ba_core.j_eq(got, rich)
+    let got_obj = match ba_core.j_get(got.clone(), "nested") {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("missing nested extras")),
+    }
+    assert ba_core.j_eq(got_obj, ba_core.j_parse("{\"emitter\":\"cyan\",\"levels\":[1,2,3]}")?)
+
+    let empty_obj = ba_core.j_parse("{}")?
+    let path_empty = ba_core.path_join(dir.clone(), "empty.glb")
+    let m_empty = tgl_glb_export_material_json(path_empty, tgl_glb_notes_extras(empty_obj))?
+    assert !ba_core.j_has(m_empty, "extras")
+
+    let none_notes = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.MaterialNote>()
+    let path_none = ba_core.path_join(dir.clone(), "none.glb")
+    let m_none = tgl_glb_export_material_json(path_none, none_notes)?
+    assert !ba_core.j_has(m_none, "extras")
+
+    let bad_extras = ba_core.j_parse("[1, 2]")?
+    let path_bad = ba_core.path_join(dir.clone(), "bad.glb")
+    let bad_notes = tgl_glb_notes_extras(bad_extras)
+    let bad_entities = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.EntityNote>()
+    let bad_options = ba_core.glb.ExportOptions.default()
+    let bad_res = ba_core.glb.export_with(tgl_glb_scene(), path_bad, true, move bad_notes, move bad_entities, move bad_options)
+    match bad_res {
+        .Err(_) => {}
+        .Ok(_) => return .Err(ba_core.err("non-object material extras must be rejected"))
+    }
+
+    // Helper API edge cases.
+    assert ba_core.glb.GLTF_EXTRAS_IDPROP == "gltf2_extras"
+    let parsed_ok = ba_core.glb.parse_material_extras("{\"a\":1}")?
+    assert ba_core.j_eq(parsed_ok, ba_core.j_parse("{\"a\":1}")?)
+    assert ba_core.glb.parse_material_extras("{").is_err()
+    assert ba_core.glb.parse_material_extras("[1]").is_err()
+    assert ba_core.glb.parse_material_extras("null").is_err()
+    assert ba_core.glb.parse_material_extras("\"x\"").is_err()
+    let from_str = match ba_core.glb.material_extras_from_idprop(ba_core.j_str("{\"a\":1}")) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("string extras idprop must parse"))
+    }
+    assert ba_core.j_eq(from_str, ba_core.j_parse("{\"a\":1}")?)
+    let from_obj = match ba_core.glb.material_extras_from_idprop(ba_core.j_parse("{\"a\":2}")?) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("object extras idprop must be kept"))
+    }
+    assert ba_core.j_eq(from_obj, ba_core.j_parse("{\"a\":2}")?)
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_str("{}")).is_none()
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_str("[1]")).is_none()
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_str("not json")).is_none()
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_parse("{}")?).is_none()
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_null()).is_none()
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_parse("[1]")?).is_none()
+
+    let merged = match ba_core.glb.merge_material_extras(
+        Option<std.json.Value>.Some(ba_core.j_parse("{\"keep\":1,\"over\":\"old\"}")?),
+        ba_core.j_parse("{\"over\":\"new\",\"added\":[true]}")?,
+    )? {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("merge must produce extras")),
+    }
+    assert ba_core.j_eq(merged, ba_core.j_parse("{\"keep\":1,\"over\":\"new\",\"added\":[true]}")?)
+    let merged_fresh = match ba_core.glb.merge_material_extras(.None, ba_core.j_parse("{\"x\":null}")?)? {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("fresh merge must produce extras")),
+    }
+    assert ba_core.j_eq(merged_fresh, ba_core.j_parse("{\"x\":null}")?)
+    assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("{}")?)?.is_none()
+    assert ba_core.glb.merge_material_extras(Option<std.json.Value>.Some(ba_core.j_str("bad")), ba_core.j_parse("{}")?).is_err()
+    assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("[1]")?).is_err()
+    assert ba_core.glb.parse_material_extras("{\"x\":1,\"x\":2}").is_err()
+    assert ba_core.glb.parse_material_extras("{\"a\":{\"x\":1,\"x\":2}}").is_err()
+    assert ba_core.glb.parse_material_extras("{\"a\":[{\"x\":1,\"x\":2}]}").is_err()
+    assert ba_core.glb.material_extras_from_idprop(ba_core.j_str("{\"x\":1,\"x\":2}")).is_none()
+    assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("{\"x\":1,\"x\":2}")?).is_err()
+    assert ba_core.glb.merge_material_extras(.None, ba_core.j_parse("{\"a\":{\"x\":1,\"x\":2}}")?).is_err()
+    assert ba_core.glb.merge_material_extras(Option<std.json.Value>.Some(ba_core.j_parse("{\"x\":1,\"x\":2}")?), ba_core.j_parse("{}")?).is_err()
+    let dup_cases: [str; 2] = ["{\"x\":1,\"x\":2}", "{\"a\":{\"x\":1,\"x\":2}}"]
+    let di = 0u64
+    while di < 2u64 {
+        let dup_v = ba_core.j_parse(dup_cases[di])?
+        let path_dup = ba_core.path_join(dir.clone(), "bad_dup_${di}.glb")
+        let dup_notes = tgl_glb_notes_extras(dup_v)
+        let dup_entities = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.EntityNote>()
+        let dup_options = ba_core.glb.ExportOptions.default()
+        let dup_res = ba_core.glb.export_with(tgl_glb_scene(), path_dup, true, move dup_notes, move dup_entities, move dup_options)
+        match dup_res {
+            .Err(_) => {}
+            .Ok(_) => return .Err(ba_core.err("duplicate-key material extras must be rejected")),
+        }
+        di += 1u64
+    }
+    tgl_fdrop(dir)
+    .Ok(())
+}
 // ---------------------------------- tests ---------------------------------
+
+test "glb material extras round trip omits empty and rejects non-object" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_glb_material_extras()?
+    }
+}
 
 test "glb export writes conforming chunks geometry optics camera and light" {
     provide { std.sys.Host, ba_core.CoreOs } {

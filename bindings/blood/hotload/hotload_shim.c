@@ -1365,3 +1365,42 @@ BA_HIDDEN BaStatus ba_scene_liquid_ex(BaScene s, const char *preset, uint32_t ma
                                       const char *nested_export_dir) {
   BA_REQ_API(); return BA_TLS_HOST->scene_liquid_ex(s, preset, material, domain, look, emitters, emitter_count, obstacles, obstacle_count, options, window_keys, window_key_count, nested_parent_dir, nested_export_dir);
 }
+BA_HIDDEN BaStatus ba_scene_loft(BaScene s, const char *name,
+                                 const float *points, size_t total_points,
+                                 const uint32_t *ring_lengths, size_t ring_count,
+                                 uint32_t flags, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_loft(s, name, points, total_points, ring_lengths, ring_count, flags, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_tube_path(BaScene s, const char *name,
+                                      const float *path, size_t path_count,
+                                      float radius, const float *radii, uint32_t radius_stride,
+                                      uint32_t segments, const float *up,
+                                      uint32_t flags, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_tube_path(s, name, path, path_count, radius, radii, radius_stride, segments, up, flags, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_sweep_with(BaScene s, const char *name,
+                                       const float *profile, size_t profile_count,
+                                       const float *path, size_t path_count,
+                                       const float *scales, uint32_t scale_stride,
+                                       float twist_deg, const float *twists_deg,
+                                       const float *up, uint32_t flags, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_sweep_with(s, name, profile, profile_count, path, path_count, scales, scale_stride, twist_deg, twists_deg, up, flags, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_extrude_2d(BaScene s, const char *name,
+                                       const float *outline, size_t outline_count,
+                                       const float *holes, size_t total_hole_points,
+                                       const uint32_t *hole_lengths, size_t hole_count,
+                                       float z0, float depth, float bevel,
+                                       uint32_t bevel_segments, uint32_t flags,
+                                       uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_extrude_2d(s, name, outline, outline_count, holes, total_hole_points, hole_lengths, hole_count, z0, depth, bevel, bevel_segments, flags, out_id);
+}
+BA_HIDDEN BaStatus ba_material_set_extras_json(BaScene s, uint32_t mat_id,
+                                               const char *json, uint32_t merge) {
+  BA_REQ_API(); return BA_TLS_HOST->material_set_extras_json(s, mat_id, json, merge);
+}
+BA_HIDDEN BaStatus ba_material_get_extras_json(BaScene s, uint32_t mat_id,
+                                               uint8_t *out_buf, size_t cap,
+                                               size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->material_get_extras_json(s, mat_id, out_buf, cap, out_len);
+}

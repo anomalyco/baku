@@ -60,6 +60,16 @@ pub const BA_MAT_COAT_TINT: u32 = 103u32;
 pub const BA_MAT_SHEEN_TINT: u32 = 104u32;
 pub const BA_MAT_SUBSURFACE_RADIUS: u32 = 105u32;
 
+/// Loft flags for `ba_scene_loft`.
+pub const BA_LOFT_CAP_START: u32 = 1u32;
+pub const BA_LOFT_CAP_END: u32 = 2u32;
+pub const BA_LOFT_CLOSED: u32 = 4u32;
+/// Tube-path and sweep flags for `ba_scene_tube_path` and `ba_scene_sweep_with`.
+pub const BA_SWEEP_CAPS: u32 = 1u32;
+pub const BA_SWEEP_CLOSED: u32 = 2u32;
+/// Extrude flags for `ba_scene_extrude_2d`.
+pub const BA_EXTRUDE_CAPS: u32 = 1u32;
+
 /// Null object, material, collection, light or camera handle.
 pub const BA_INVALID_ID: u32 = 4294967295u32;
 
@@ -762,6 +772,12 @@ pub extern service Baku {
     fn material_get_float(scene: u64, mat_id: u32, param: u32, mut out_value: f32) -> i32 = "ba_material_get_float";
     fn material_set_color(scene: u64, mat_id: u32, param: u32, r: f32, g: f32, b: f32, a: f32) -> i32 = "ba_material_set_color";
     fn material_get_color(scene: u64, mat_id: u32, param: u32, @ptr mut out_rgba: [f32]) -> i32 = "ba_material_get_color";
+    fn scene_loft(scene: u64, name: std.ffi.CStr, @ptr points: [f32], total_points: std.ffi.CSize, @ptr ring_lengths: [u32], ring_count: std.ffi.CSize, flags: u32, mut out_id: u32) -> i32 = "ba_scene_loft";
+    fn scene_tube_path(scene: u64, name: std.ffi.CStr, @ptr path: [f32], path_count: std.ffi.CSize, radius: f32, @ptr radii: Option<[f32]>, radius_stride: u32, segments: u32, @ptr up: Option<[f32]>, flags: u32, mut out_id: u32) -> i32 = "ba_scene_tube_path";
+    fn scene_sweep_with(scene: u64, name: std.ffi.CStr, @ptr profile: [f32], profile_count: std.ffi.CSize, @ptr path: [f32], path_count: std.ffi.CSize, @ptr scales: Option<[f32]>, scale_stride: u32, twist_deg: f32, @ptr twists_deg: Option<[f32]>, @ptr up: Option<[f32]>, flags: u32, mut out_id: u32) -> i32 = "ba_scene_sweep_with";
+    fn scene_extrude_2d(scene: u64, name: std.ffi.CStr, @ptr outline: [f32], outline_count: std.ffi.CSize, @ptr holes: Option<[f32]>, total_hole_points: std.ffi.CSize, @ptr hole_lengths: Option<[u32]>, hole_count: std.ffi.CSize, z0: f32, depth: f32, bevel: f32, bevel_segments: u32, flags: u32, mut out_id: u32) -> i32 = "ba_scene_extrude_2d";
+    fn material_set_extras_json(scene: u64, mat_id: u32, json: std.ffi.CStr, merge: u32) -> i32 = "ba_material_set_extras_json";
+    fn material_get_extras_json(scene: u64, mat_id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_material_get_extras_json";
     fn light_find(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_light_find";
     fn light_name(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_light_name";
     fn light_as_object(scene: u64, id: u32, mut out_obj_id: u32) -> i32 = "ba_light_as_object";

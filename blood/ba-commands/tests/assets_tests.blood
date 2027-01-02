@@ -283,6 +283,398 @@ priv fn model_vert_count(m: ba_commands.assets.model.Model) -> u64 {
     ba_commands.assets.model.Model.vertex_count(m)
 }
 
+priv fn extras_rich_text() -> str {
+    let s: str = "{\"overdriveTint\":[1.8,0.35,0.1,1.0],\"nested\":{\"emitter\":\"cyan\",\"levels\":[1,2,3]},\"tags\":[\"a\",\"b\"],\"mixed\":[1,\"two\",true,null,{\"k\":\"v\"}],\"flag\":true,\"none\":null,\"escaped\":\"line\\nquote\\\"slash\\\\tab\\t\",\"nul\":\"a\\u0000b\",\"unicode\":\"h\\u00e9llo \\u2603\",\"pad\":\""
+    let chunk = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+    let i = 0u64
+    while i < 80u64 {
+        s.push(chunk)
+        i += 1u64
+    }
+    s.push("\"}")
+    s
+}
+
+priv fn json_material_named(mats_v: std.json.Value, name: str) -> std.json.Value {
+    let arr = ba_commands.jv.items(mats_v)
+    let i = 0u64
+    while i < arr.len() {
+        let m = arr[i].clone()
+        match ba_commands.jv.str_at(m.clone(), "name") {
+            .Some(n) => {
+                if n == name {
+                    return m
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    ba_commands.jv.null_v()
+}
+
+priv fn assert_material_extras_eq(mats_v: std.json.Value, name: str, want: std.json.Value) {
+    let m = json_material_named(mats_v, name)
+    assert ba_commands.jv.has(m.clone(), "extras")
+    let ex = ba_commands.jv.get_or_null(m, "extras")
+    assert ba_commands.jv.eq_val(ex.clone(), want.clone())
+    assert ba_commands.jv.encode_sorted(ex) == ba_commands.jv.encode_sorted(want)
+}
+
+priv fn assert_material_no_extras(mats_v: std.json.Value, name: str) {
+    let m = json_material_named(mats_v, name)
+    assert !ba_commands.jv.has(m, "extras")
+}
+
+priv fn parse_glb_root_must(b: [u8]) -> std.json.Value {
+    match ba_commands.assets.gltf.parse_glb(b) {
+        .Ok(pair) => pair.0
+        .Err(_) => {
+            assert false
+            ba_commands.jv.null_v()
+        }
+    }
+}
+
+priv fn raw_glb_with_json(json_text: str) -> Vec<u8> {
+    let jb = ba_commands.assets.fbx.str_to_bytes(json_text)
+    let jpad = (4u64 - (jb.len() % 4u64)) % 4u64
+    for _ in 0..jpad {
+        jb.push(0x20u8)
+    }
+    let total = 12u64 + 8u64 + jb.len()
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_raw(b"glTF")
+    w.put_u32_le(2u32)
+    w.put_u32_le(total.to_u32())
+    w.put_u32_le(jb.len().to_u32())
+    w.put_raw(b"JSON")
+    w.put_raw(jb.view_of())
+    w.into_vec()
+}
+
+priv fn parse_json_text_must(t: str) -> std.json.Value {
+    match ba_commands.jv.parse(t) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            ba_commands.jv.null_v()
+        }
+    }
+}
+
+priv fn engine_material_prop(mats: [ba_commands.dom.MaterialData], name: str, key: str) -> Option<std.json.Value> {
+    let i = 0u64
+    while i < mats.len() {
+        if mats[i].name == name {
+            return mats[i].idprops.get_cloned(key)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn material_mats_json(root: std.json.Value) -> std.json.Value {
+    ba_commands.jv.get_or_null(root, "materials")
+}
+priv fn assert_dom_material_extras(mats: [ba_commands.dom.MaterialData], rich: std.json.Value) {
+    let rv = match engine_material_prop(mats, "MatRich", ba_commands.assets.model.GLTF_EXTRAS_IDPROP) {
+        .Some(v) => v
+        .None => {
+            assert false
+            ba_commands.jv.null_v()
+        }
+    }
+    let rt = match rv {
+        .Str { value } => value.clone()
+        _ => {
+            assert false
+            "".clone()
+        }
+    }
+    assert rt.len() > 4096u64
+    assert rt == ba_commands.jv.encode_sorted(rich.clone())
+    let parsed = parse_json_text_must(rt)
+    assert ba_commands.jv.eq_val(parsed, rich)
+    assert engine_material_prop(mats, "MatEmpty", ba_commands.assets.model.GLTF_EXTRAS_IDPROP).is_none()
+    assert engine_material_prop(mats, "MatInternal", ba_commands.assets.model.GLTF_EXTRAS_IDPROP).is_none()
+    assert engine_material_prop(mats, "MatPlain", ba_commands.assets.model.GLTF_EXTRAS_IDPROP).is_none()
+}
+
+priv fn assert_export_material_extras(root: std.json.Value, rich: std.json.Value) {
+    let mats = material_mats_json(root)
+    assert ba_commands.jv.items(mats).len() == 4u64
+    assert !json_material_named(mats, "MatRich").is_null()
+    assert !json_material_named(mats, "MatEmpty").is_null()
+    assert !json_material_named(mats, "MatInternal").is_null()
+    assert !json_material_named(mats, "MatPlain").is_null()
+    assert_material_extras_eq(mats, "MatRich", rich)
+    assert_material_no_extras(mats, "MatEmpty")
+    assert_material_no_extras(mats, "MatInternal")
+    assert_material_no_extras(mats, "MatPlain")
+}
+
+priv fn add_cube_with_mat(mut eng: ba_commands.dom.NativeEngine, obj_name: str, mat_h: ba_commands.dom.Handle) {
+    let mh = match eng.create(ba_commands.dom.Kind.Mesh, "${obj_name}Mesh") {
+        .Ok(h) => h
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert eng.mesh_replace(mh, ba_commands.dom.MeshGeometry.make_cube(1.0f32)).is_ok()
+    let oh = match eng.create_object(obj_name, .Some(mh)) {
+        .Ok(h) => h
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert eng.append_material(oh, mat_h).is_ok()
+}
+
+test "material extras roundtrip through glb gltf export import and reexport" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("extras")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("x1", dir) else {
+            assert false
+            return
+        }
+        let obj_h = match ctx1.engine.find(ba_commands.dom.Kind.Object, "TestCube") {
+            .Ok(h) => h
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat_rich = match ctx1.engine.create(ba_commands.dom.Kind.Material, "MatRich") {
+            .Ok(h) => h
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat_empty = match ctx1.engine.create(ba_commands.dom.Kind.Material, "MatEmpty") {
+            .Ok(h) => h
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat_internal = match ctx1.engine.create(ba_commands.dom.Kind.Material, "MatInternal") {
+            .Ok(h) => h
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let rich_text = extras_rich_text()
+        let rich = parse_json_text_must(rich_text.clone())
+        assert ctx1.engine.idprop_set(mat_rich, ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v(rich_text)).is_ok()
+        assert ctx1.engine.idprop_set(mat_empty, ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v("{}")).is_ok()
+        assert ctx1.engine.idprop_set(mat_internal, "cycles", parse_json_text_must("{\"use_denoising\":true}")).is_ok()
+        assert ctx1.engine.idprop_set(mat_internal, "baku_fluid_graph", ba_commands.jv.str_v("graph")).is_ok()
+        assert ctx1.engine.idprop_set(mat_internal, "ba_actor_made", ba_commands.jv.bool_v(true)).is_ok()
+        assert ctx1.engine.idprop_set(mat_internal, "ba_actor_part", ba_commands.jv.str_v("Body")).is_ok()
+        let mat_plain = match ctx1.engine.create(ba_commands.dom.Kind.Material, "MatPlain") {
+            .Ok(h) => h
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert ctx1.engine.append_material(obj_h, mat_rich).is_ok()
+        add_cube_with_mat(mut ctx1.engine, "CubeEmpty", mat_empty)
+        add_cube_with_mat(mut ctx1.engine, "CubeInternal", mat_internal)
+        add_cube_with_mat(mut ctx1.engine, "CubePlain", mat_plain)
+
+        let glb_path = ba_commands.path.join(dir.clone(), "extras.glb")
+        let _ = must_dispatch(reg, "export.glb", path_only(glb_path.clone()), mut ctx1)
+        let glb_bytes = read_bytes_must(glb_path.clone())
+        assert ba_commands.assets.gltf.is_glb(glb_bytes.view_of())
+        let glb_root = parse_glb_root_must(glb_bytes.view_of())
+        assert_export_material_extras(glb_root.clone(), rich.clone())
+
+        let gltf_path = ba_commands.path.join(dir.clone(), "extras.gltf")
+        let _ = must_dispatch(reg, "asset.export", path_only(gltf_path.clone()), mut ctx1)
+        assert ba_commands.path.exists(gltf_path.clone())
+        assert ba_commands.path.exists(ba_commands.path.join(dir.clone(), "extras.bin"))
+        let gltf_root = parse_json_text_must(read_text_must(gltf_path.clone()))
+        assert_export_material_extras(gltf_root, rich.clone())
+
+        let .Some(ctx2) = empty_ctx("x2", dir.clone()) else {
+            assert false
+            return
+        }
+        let imp2 = must_dispatch(reg, "asset.import", path_only(glb_path.clone()), mut ctx2)
+        assert ba_commands.jv.i64_or(imp2, "loaded_count", 0i64) > 0i64
+        assert_dom_material_extras(ctx2.engine.doc.materials.view_of(), rich.clone())
+        let re_glb = ba_commands.path.join(dir.clone(), "reexport.glb")
+        let _ = must_dispatch(reg, "export.glb", path_only(re_glb.clone()), mut ctx2)
+        let re_glb_root = parse_glb_root_must(read_bytes_must(re_glb).view_of())
+        assert_export_material_extras(re_glb_root, rich.clone())
+
+        let .Some(ctx3) = empty_ctx("x3", dir.clone()) else {
+            assert false
+            return
+        }
+        let imp3 = must_dispatch(reg, "asset.import", path_only(gltf_path.clone()), mut ctx3)
+        assert ba_commands.jv.i64_or(imp3, "loaded_count", 0i64) > 0i64
+        assert_dom_material_extras(ctx3.engine.doc.materials.view_of(), rich.clone())
+        let re_gltf = ba_commands.path.join(dir.clone(), "reexport.gltf")
+        let _ = must_dispatch(reg, "asset.export", path_only(re_gltf.clone()), mut ctx3)
+        let re_gltf_root = parse_json_text_must(read_text_must(re_gltf))
+        assert_export_material_extras(re_gltf_root, rich)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "material extras malformed gltf2_extras rejected on glb export and import" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("extras-bad")
+        let reg = ba_commands.HandlerRegistry.new()
+        let bad_texts: [str; 3] = ["[]", "not json", "{\"x\":1,\"x\":2}"]
+        for i in 0u64..3u64 {
+            let .Some(ctx) = cube_ctx("bad${i}", dir.clone()) else {
+                assert false
+                return
+            }
+            let obj_h = match ctx.engine.find(ba_commands.dom.Kind.Object, "TestCube") {
+                .Ok(h) => h,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let mat_h = match ctx.engine.create(ba_commands.dom.Kind.Material, "BadMat") {
+                .Ok(h) => h,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert ctx.engine.append_material(obj_h, mat_h).is_ok()
+            assert ctx.engine.idprop_set(mat_h, ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v(bad_texts[i].clone())).is_ok()
+            let out = ba_commands.path.join(dir.clone(), "bad_${i}.glb")
+            assert dispatch_failed(reg, "export.glb", path_only(out), mut ctx)
+        }
+        let dup_json = "{\"asset\":{\"version\":\"2.0\"},\"materials\":[{\"name\":\"DupMat\",\"extras\":{\"x\":1,\"x\":2}}]}"
+        let dup_glb = raw_glb_with_json(dup_json)
+        let dup_path = ba_commands.path.join(dir.clone(), "dup.glb")
+        write_bytes_must(dup_path.clone(), dup_glb.view_of())
+        let .Some(ctx_imp) = empty_ctx("impdup", dir.clone()) else {
+            assert false
+            return
+        }
+        assert dispatch_failed(reg, "asset.import", path_only(dup_path), mut ctx_imp)
+
+        // Malformed gltf2_extras must NOT block unrelated non-glTF exports (e.g. STL).
+        let .Some(ctx_stl) = cube_ctx("stlbad", dir.clone()) else {
+            assert false
+            return
+        }
+        let stl_obj = match ctx_stl.engine.find(ba_commands.dom.Kind.Object, "TestCube") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let stl_mat = match ctx_stl.engine.create(ba_commands.dom.Kind.Material, "BadStlMat") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        assert ctx_stl.engine.append_material(stl_obj, stl_mat).is_ok()
+        assert ctx_stl.engine.idprop_set(stl_mat, ba_commands.assets.model.GLTF_EXTRAS_IDPROP.clone(), ba_commands.jv.str_v("[]")).is_ok()
+        let stl_path = ba_commands.path.join(dir.clone(), "ok.stl")
+        let _ = must_dispatch(reg, "asset.export", path_only(stl_path.clone()), mut ctx_stl)
+        assert ba_commands.path.exists(stl_path)
+
+        // Valid glTF 2.0 mesh asset with non-object material extras imports cleanly, skipping extras;
+        // the same mesh asset with duplicate-key object extras is rejected.
+        let .Some(ctx_src) = cube_ctx("arrsrc", dir.clone()) else {
+            assert false
+            return
+        }
+        let src_obj = match ctx_src.engine.find(ba_commands.dom.Kind.Object, "TestCube") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let src_mat = match ctx_src.engine.create(ba_commands.dom.Kind.Material, "Body") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        assert ctx_src.engine.append_material(src_obj, src_mat).is_ok()
+        let src_glb_path = ba_commands.path.join(dir.clone(), "src_body.glb")
+        let _ = must_dispatch(reg, "export.glb", path_only(src_glb_path.clone()), mut ctx_src)
+        let src_bytes = read_bytes_must(src_glb_path)
+        let .Ok(src_pair) = ba_commands.assets.gltf.parse_glb(src_bytes.view_of()) else {
+            assert false
+            return
+        }
+        let src_bin = src_pair.1 ?? Vec.new<u8>()
+        let arr_root = src_pair.0.clone()
+        let arr_mats = ba_commands.jv.items(ba_commands.jv.get_or_null(arr_root, "materials"))
+        assert arr_mats.len() == 1u64
+        let m0 = arr_mats[0u64].clone()
+        ba_commands.jv.set(mut m0, "extras", parse_json_text_must("[\"painted\",\"exterior\"]"))
+        let new_mats = ba_commands.jv.arr()
+        ba_commands.jv.push(mut new_mats, move m0)
+        ba_commands.jv.set(mut arr_root, "materials", move new_mats)
+        let .Ok(arr_glb) = ba_commands.assets.gltf.pack_glb(arr_root, src_bin.view_of()) else {
+            assert false
+            return
+        }
+        let arr_path = ba_commands.path.join(dir.clone(), "arr_extras.glb")
+        write_bytes_must(arr_path.clone(), arr_glb.view_of())
+        let .Some(ctx_arr) = empty_ctx("imparr", dir.clone()) else {
+            assert false
+            return
+        }
+        let imp_arr = must_dispatch(reg, "asset.import", path_only(arr_path), mut ctx_arr)
+        assert ba_commands.jv.i64_or(imp_arr, "loaded_count", 0i64) > 0i64
+        assert engine_material_prop(ctx_arr.engine.doc.materials.view_of(), "Body", ba_commands.assets.model.GLTF_EXTRAS_IDPROP).is_none()
+
+        let dup_root = src_pair.0.clone()
+        let dm0 = arr_mats[0u64].clone()
+        ba_commands.jv.set(mut dm0, "extras", parse_json_text_must("{\"x\":1,\"x\":2}"))
+        let dup_mats = ba_commands.jv.arr()
+        ba_commands.jv.push(mut dup_mats, move dm0)
+        ba_commands.jv.set(mut dup_root, "materials", move dup_mats)
+        let .Ok(dup_mesh_glb) = ba_commands.assets.gltf.pack_glb(dup_root, src_bin.view_of()) else {
+            assert false
+            return
+        }
+        let dup_mesh_path = ba_commands.path.join(dir.clone(), "dup_mesh.glb")
+        write_bytes_must(dup_mesh_path.clone(), dup_mesh_glb.view_of())
+        let .Some(ctx_dup_mesh) = empty_ctx("impdupm", dir.clone()) else {
+            assert false
+            return
+        }
+        assert dispatch_failed(reg, "asset.import", path_only(dup_mesh_path), mut ctx_dup_mesh)
+
+        // Direct assets.scene.build rejects invalid material extras and rolls back.
+        let .Some(ctx_bld) = empty_ctx("bldbad", dir.clone()) else {
+            assert false
+            return
+        }
+        let before_mats = ctx_bld.engine.doc.materials.len()
+        let bad_model = ba_commands.assets.model.Model.new()
+        let ok_m = ba_commands.assets.model.Material.default_mat("FirstOk")
+        let bad_m = ba_commands.assets.model.Material.default_mat("SecondDup")
+        bad_m.extras = .Some(parse_json_text_must("{\"x\":1,\"x\":2}"))
+        bad_model.materials.push(move ok_m)
+        bad_model.materials.push(move bad_m)
+        let bopts = ba_commands.assets.scene.BuildOptions {
+            merge_vertices: false,
+            merge_material_slots: false,
+            collection: .None,
+        }
+        assert ba_commands.assets.scene.build(mut ctx_bld.engine, bad_model, bopts).is_err()
+        assert ctx_bld.engine.doc.materials.len() == before_mats
+
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
 test "asset export glb roundtrip preserves geometry" {
     provide { ba_commands.svc.host.CmdEnv } {
         let dir = mk_tmp("glb")

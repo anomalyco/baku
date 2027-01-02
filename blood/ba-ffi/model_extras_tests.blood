@@ -1,0 +1,793 @@
+// SPDX-License-Identifier: MIT
+// Geometry, manifold, normals, material extras JSON and persistence tests for
+// loft, tube_path, sweep_with, extrude_2d and glTF extras FFI entrypoints.
+namespace ba_ffi
+
+priv fn met_near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn met_alloc_zero(size: u64) -> u64 needs { FfiOs } {
+    let n = if size == 0u64 { 1u64 } else { size }
+    FfiOs.alloc(n)
+}
+
+priv fn met_alloc_bytes(src: [u8]) -> u64 needs { FfiOs } {
+    let p = met_alloc_zero(src.len())
+    if src.len() > 0u64 {
+        FfiOs.copy_to_raw(p, src)
+    }
+    p
+}
+
+priv fn met_cstr(s: str) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    met_alloc_bytes(b.view_of())
+}
+
+priv fn met_alloc_f32(vals: [f32]) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for v in vals {
+        b.push_u32_le(std.f32.to_bits(v))
+    }
+    met_alloc_bytes(b.view_of())
+}
+
+priv fn met_alloc_u32(vals: [u32]) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for v in vals {
+        b.push_u32_le(v)
+    }
+    met_alloc_bytes(b.view_of())
+}
+
+priv fn met_read_bytes(addr: u64, len: u64) -> Vec<u8> needs { FfiOs } {
+    let out = Vec.filled<u8>(len, 0u8)
+    if len > 0u64 {
+        FfiOs.copy_from_raw(addr, mut out.slice_mut(0u64, len))
+    }
+    out
+}
+
+priv fn met_expect_status<T>(res: Result<T, FfiError>, want: BaStatus) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.status == want,
+    }
+}
+
+priv fn met_scene() -> u64 needs { FfiOs } fails { FfiError } {
+    let st = SceneState.new(.EngineOwned)
+    scene_insert(move st, SCENE_TAG_ENGINE_OWNED)?
+}
+
+priv fn met_document_scene() -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let out = met_alloc_zero(8u64)
+    defer FfiOs.free(out)
+    impl_ba_scene_new(out)?
+    raw_read_u64(out)
+}
+
+priv fn met_drop_scene(h: u64) needs { FfiOs } {
+    match (try table_remove<SceneState>(SLOT_SCENES, h)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn met_mesh_copy(h: u64, obj_id: u32) -> MeshData needs { FfiOs } fails { FfiError } {
+    let (idx, bid, st) = scene_take(h)?
+    let pair = try st.resolve_mesh_obj(obj_id)
+    let copy_res: Result<MeshData, FfiError> = match pair {
+        .Ok(p) => .Ok(st.meshes[p.1].clone()),
+        .Err(e) => .Err(e.clone()),
+    }
+    scene_put(idx, bid, move st)
+    match copy_res {
+        .Ok(m) => m,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn met_mesh_volume(m: MeshData) -> f64 {
+    let vol: f64 = 0.0f64
+    let tc = m.indices.len() / 3u64
+    for t in 0u64..tc {
+        let pa = m.positions[m.indices[t * 3u64].to_u64()]
+        let pb = m.positions[m.indices[t * 3u64 + 1u64].to_u64()]
+        let pc = m.positions[m.indices[t * 3u64 + 2u64].to_u64()]
+        let ax = pa[0u64].to_f64()
+        let ay = pa[1u64].to_f64()
+        let az = pa[2u64].to_f64()
+        let bx = pb[0u64].to_f64()
+        let by = pb[1u64].to_f64()
+        let bz = pb[2u64].to_f64()
+        let cx = pc[0u64].to_f64()
+        let cy = pc[1u64].to_f64()
+        let cz = pc[2u64].to_f64()
+        let qx = by * cz - bz * cy
+        let qy = bz * cx - bx * cz
+        let qz = bx * cy - by * cx
+        vol += (ax * qx + ay * qy + az * qz) / 6.0f64
+    }
+    vol
+}
+
+/// Number of undirected edges whose triangle incidence is not exactly 2.
+priv fn met_bad_edges(m: MeshData) -> u64 {
+    let keys = Vec.new<u64>()
+    let counts = Vec.new<u32>()
+    let tris = m.indices.len() / 3u64
+    for t in 0u64..tris {
+        let base = t * 3u64
+        let a = m.indices[base]
+        let b = m.indices[base + 1u64]
+        let c = m.indices[base + 2u64]
+        let pairs = [[a, b], [b, c], [c, a]]
+        for k in 0u64..3u64 {
+            let u = pairs[k][0u64]
+            let v = pairs[k][1u64]
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            let found = for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    counts[i] = counts[i] + 1u32
+                    break true
+                }
+            } else { false }
+            if !found {
+                keys.push(key)
+                counts.push(1u32)
+            }
+        }
+    }
+    let bad: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if counts[i] != 2u32 { bad += 1u64 }
+    }
+    bad
+}
+
+priv fn met_normals_finite(m: MeshData) -> bool {
+    if m.normals.len() != m.positions.len() { return false }
+    for n in m.normals {
+        if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+            return false
+        }
+    }
+    for p in m.positions {
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn met_bounds(m: MeshData) -> ([f32; 3], [f32; 3]) {
+    let lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let hi: [f32; 3] = [-std.f32.MAX, -std.f32.MAX, -std.f32.MAX]
+    for p in m.positions {
+        for k in 0u64..3u64 {
+            if p[k] < lo[k] { lo[k] = p[k] }
+            if p[k] > hi[k] { hi[k] = p[k] }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn met_loft_status(h: u64, name: str, pts: [f32], lens: [u32], total_points: u64, flags: u32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    let nm = met_cstr(name)
+    defer FfiOs.free(nm)
+    let pp = met_alloc_f32(pts)
+    defer FfiOs.free(pp)
+    let lp = met_alloc_u32(lens)
+    defer FfiOs.free(lp)
+    let res = try impl_ba_scene_loft(h, nm, pp, total_points, lp, lens.len(), flags, out)
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn met_loft(h: u64, name: str, pts: [f32], lens: [u32], total_points: u64, flags: u32) -> u32 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let out = met_alloc_zero(4u64)
+    defer FfiOs.free(out)
+    let st = met_loft_status(h, name, pts, lens, total_points, flags, out)
+    if st != BaStatus.Ok { fail err_invalid("loft failed") }
+    raw_read_u32(out)
+}
+
+priv fn met_tube_status(h: u64, name: str, path: [f32], path_count: u64, radius: f32, radii: u64, stride: u32, segments: u32, up: u64, flags: u32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    let nm = met_cstr(name)
+    defer FfiOs.free(nm)
+    let pp = met_alloc_f32(path)
+    defer FfiOs.free(pp)
+    let res = try impl_ba_scene_tube_path(h, nm, pp, path_count, radius, radii, stride, segments, up, flags, out)
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn met_tube(h: u64, name: str, path: [f32], path_count: u64, radius: f32, radii: u64, stride: u32, segments: u32, up: u64, flags: u32) -> u32 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let out = met_alloc_zero(4u64)
+    defer FfiOs.free(out)
+    let st = met_tube_status(h, name, path, path_count, radius, radii, stride, segments, up, flags, out)
+    if st != BaStatus.Ok { fail err_invalid("tube failed") }
+    raw_read_u32(out)
+}
+
+priv fn met_sweep_status(h: u64, name: str, profile: [f32], profile_count: u64, path: [f32], path_count: u64, scales: u64, scale_stride: u32, twist_deg: f32, twists: u64, up: u64, flags: u32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    let nm = met_cstr(name)
+    defer FfiOs.free(nm)
+    let prp = met_alloc_f32(profile)
+    defer FfiOs.free(prp)
+    let pp = met_alloc_f32(path)
+    defer FfiOs.free(pp)
+    let res = try impl_ba_scene_sweep_with(h, nm, prp, profile_count, pp, path_count, scales, scale_stride, twist_deg, twists, up, flags, out)
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn met_extrude_status(h: u64, name: str, outline: [f32], outline_count: u64, holes: u64, total_hole_points: u64, hole_lengths: u64, hole_count: u64, z0: f32, depth: f32, bevel: f32, bevel_segments: u32, flags: u32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    let nm = met_cstr(name)
+    defer FfiOs.free(nm)
+    let op = met_alloc_f32(outline)
+    defer FfiOs.free(op)
+    let res = try impl_ba_scene_extrude_2d(h, nm, op, outline_count, holes, total_hole_points, hole_lengths, hole_count, z0, depth, bevel, bevel_segments, flags, out)
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn met_set_extras(h: u64, mat_id: u32, json: str, merge: u32) -> BaStatus needs { FfiOs } {
+    let jp = met_cstr(json)
+    defer FfiOs.free(jp)
+    let res = try impl_ba_material_set_extras_json(h, mat_id, jp, merge)
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn met_get_extras(h: u64, mat_id: u32) -> str needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let lenp = met_alloc_zero(8u64)
+    defer FfiOs.free(lenp)
+    let probe: Result<(), FfiError> = try impl_ba_material_get_extras_json(h, mat_id, 0u64, 0u64, lenp)
+    let n = match probe {
+        .Ok(_) => raw_read_u64(lenp),
+        .Err(e) => if e.status == .BufferTooSmall { raw_read_u64(lenp) } else { fail e.clone() },
+    }
+    if n == 0u64 { return "" }
+    let buf = met_alloc_zero(n)
+    defer FfiOs.free(buf)
+    impl_ba_material_get_extras_json(h, mat_id, buf, n, lenp)?
+    let bytes = met_read_bytes(buf, n)
+    let s_res: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    match s_res {
+        .Ok(s) => s,
+        .Err(_) => fail err_invalid("extras JSON is not UTF-8"),
+    }
+}
+
+priv fn met_json_field(raw: str, key: str) -> Option<std.json.Value> {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(parsed) = parsed_opt else { return .None }
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                return .Some(values[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn met_json_str(raw: str, key: str) -> Option<str> {
+    match met_json_field(raw, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn met_json_bool(raw: str, key: str) -> Option<bool> {
+    match met_json_field(raw, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn met_json_num_text(raw: str, key: str) -> Option<str> {
+    match met_json_field(raw, key) {
+        .Some(.Number { value }) => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn met_add_material(h: u64, id: u32, name: str) -> () needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(h)?
+    st.materials.push(MaterialData.new(id, name))
+    scene_put(s_idx, s_bid, move st)
+}
+
+priv fn met_get_extras_status(h: u64, mat_id: u32) -> BaStatus needs { std.Unsafe, FfiOs } {
+    let lenp = met_alloc_zero(8u64)
+    defer FfiOs.free(lenp)
+    let res = try impl_ba_material_get_extras_json(h, mat_id, 0u64, 0u64, lenp)
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn met_set_stored_extras(h: u64, mat_id: u32, v: IdProp) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(h)?
+    let .Some(mi) = st.find_material_idx(mat_id) else {
+        scene_put(s_idx, s_bid, move st)
+        fail err_invalid("material index")
+    }
+    st.materials[mi].idprops.insert("gltf2_extras".clone(), v.clone())
+    scene_put(s_idx, s_bid, move st)
+}
+
+priv fn met_json_num_f64(item: std.json.Value) -> Option<f64> {
+    match item {
+        .Number { value } => {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            parsed
+        }
+        _ => .None,
+    }
+}
+
+priv fn met_pbr_valid() -> BaPbr {
+    BaPbr {
+        base_color: [0.8f32, 0.8f32, 0.8f32],
+        metallic: 0.0f32,
+        roughness: 0.5f32,
+        ior: 1.5f32,
+        specular: 0.5f32,
+        coat: 0.0f32,
+        coat_roughness: 0.03f32,
+        transmission: 0.0f32,
+        sss: 0.0f32,
+        aniso: 0.0f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+        emission_strength: 0.0f32,
+        volume_absorption_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_absorption_density: 0.0f32,
+        volume_scatter_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_scatter_density: 0.0f32,
+        volume_anisotropy: 0.0f32,
+        thin_wall: 0u32,
+        bump: 0.0f32,
+        noise_scale: 1.0f32,
+    }
+}
+
+test "loft capped closed apex and validation topology" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        let pts: Vec<f32> = [
+            -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+            -0.6, -0.6, 0.0, 0.6, -0.6, 0.0, 0.6, 0.6, 0.0, -0.6, 0.6, 0.0,
+            -0.3, -0.3, 1.0, 0.3, -0.3, 1.0, 0.3, 0.3, 1.0, -0.3, 0.3, 1.0,
+        ]
+        let lens: [u32; 3] = [4u32, 4u32, 4u32]
+        let id = met_loft(h, "CappedLoft", pts.view_of(), lens, 12u64, BA_LOFT_CAP_START | BA_LOFT_CAP_END)?
+        let m = met_mesh_copy(h, id)?
+        assert m.positions.len() == 12u64
+        assert m.indices.len() == 20u64 * 3u64
+        assert met_bad_edges(m) == 0u64
+        assert met_normals_finite(m)
+        let vol = met_mesh_volume(m)
+        assert vol > 0.0f64
+        let b = met_bounds(m)
+        assert met_near(b.0[2u64], -1.0f32, 1e-4f32) && met_near(b.1[2u64], 1.0f32, 1e-4f32)
+
+        let closed_id = met_loft(h, "ClosedLoft", pts.view_of(), lens, 12u64, BA_LOFT_CLOSED)?
+        let cm = met_mesh_copy(h, closed_id)?
+        assert cm.positions.len() == 12u64
+        assert cm.indices.len() == 24u64 * 3u64
+        assert met_bad_edges(cm) == 0u64
+        assert met_normals_finite(cm)
+        assert met_mesh_volume(cm) > 0.0f64
+
+        let apex_pts: Vec<f32> = [
+            -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+            0.0, 0.0, 1.0,
+        ]
+        let apex_lens: [u32; 2] = [4u32, 1u32]
+        let apex_id = met_loft(h, "ApexLoft", apex_pts.view_of(), apex_lens, 5u64, BA_LOFT_CAP_START | BA_LOFT_CAP_END)?
+        let am = met_mesh_copy(h, apex_id)?
+        assert am.positions.len() == 5u64
+        assert met_bad_edges(am) == 0u64
+        assert met_normals_finite(am)
+        assert met_mesh_volume(am) > 0.0f64
+
+        let out = met_alloc_zero(4u64)
+        defer FfiOs.free(out)
+        assert met_loft_status(h, "BadFlag", pts.view_of(), lens, 12u64, 8u32, out) == BaStatus.InvalidArgument
+        let bad_lens: [u32; 3] = [4u32, 4u32, 3u32]
+        assert met_loft_status(h, "BadSum", pts.view_of(), bad_lens, 12u64, 0u32, out) == BaStatus.InvalidArgument
+        let zero_lens: [u32; 3] = [4u32, 0u32, 8u32]
+        assert met_loft_status(h, "ZeroRing", pts.view_of(), zero_lens, 12u64, 0u32, out) == BaStatus.InvalidArgument
+        assert met_loft_status(h, "BadCount", pts.view_of(), lens, 11u64, 0u32, out) == BaStatus.InvalidArgument
+    }
+}
+
+test "tube_path uniform radii apex radii_xy up and validation" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        let path: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        let id = met_tube(h, "UniformTube", path, 2u64, 0.5f32, 0u64, 0u32, 8u32, 0u64, BA_SWEEP_CAPS)?
+        let m = met_mesh_copy(h, id)?
+        assert m.positions.len() == 16u64
+        assert m.indices.len() == 28u64 * 3u64
+        assert met_bad_edges(m) == 0u64
+        assert met_normals_finite(m)
+        let vol = met_mesh_volume(m)
+        assert vol > 0.0f64
+        let b = met_bounds(m)
+        assert met_near(b.0[2u64], 0.0f32, 1e-4f32) && met_near(b.1[2u64], 1.0f32, 1e-4f32)
+        assert b.1[0u64] - b.0[0u64] > 0.9f32
+
+        let path3: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0]
+        let radii: [f32; 3] = [0.5f32, 0.5f32, 0.0f32]
+        let rp = met_alloc_f32(radii)
+        defer FfiOs.free(rp)
+        let apex_id = met_tube(h, "ApexTube", path3, 3u64, 0.5f32, rp, 1u32, 8u32, 0u64, BA_SWEEP_CAPS)?
+        let am = met_mesh_copy(h, apex_id)?
+        assert am.positions.len() == 17u64
+        assert met_bad_edges(am) == 0u64
+        assert met_normals_finite(am)
+        assert met_mesh_volume(am) > 0.0f64
+        let ab = met_bounds(am)
+        assert met_near(ab.1[2u64], 2.0f32, 1e-4f32)
+
+        let path_x: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+        let radii_xy: [f32; 6] = [0.5f32, 0.2f32, 0.4f32, 0.3f32, 0.2f32, 0.1f32]
+        let rxp = met_alloc_f32(radii_xy)
+        defer FfiOs.free(rxp)
+        let up: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+        let upp = met_alloc_f32(up)
+        defer FfiOs.free(upp)
+        let xy_id = met_tube(h, "XYTube", path_x, 3u64, 0.5f32, rxp, 2u32, 6u32, upp, BA_SWEEP_CAPS)?
+        let xym = met_mesh_copy(h, xy_id)?
+        assert xym.positions.len() == 18u64
+        assert met_bad_edges(xym) == 0u64
+        assert met_normals_finite(xym)
+        assert met_mesh_volume(xym) > 0.0f64
+
+        let needle_path: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        let needle_radii: [f32; 2] = [0.0001f32, 0.0f32]
+        let nrp = met_alloc_f32(needle_radii)
+        defer FfiOs.free(nrp)
+        let needle_id = met_tube(h, "NeedleTube", needle_path, 2u64, 0.1f32, nrp, 1u32, 4u32, 0u64, BA_SWEEP_CAPS)?
+        let nm = met_mesh_copy(h, needle_id)?
+        assert nm.normals.len() == nm.positions.len()
+        let saw_apex_n = false
+        for i in 0u64..nm.normals.len() {
+            let n = nm.normals[i]
+            let len = std.f32.sqrt(n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64])
+            assert std.f32.abs(len - 1.0f32) < 1e-5f32
+            if nm.positions[i][2u64] == 1.0f32 {
+                saw_apex_n = true
+                assert n[2u64] > 0.999f32
+            }
+        }
+        assert saw_apex_n
+
+        let out = met_alloc_zero(4u64)
+        defer FfiOs.free(out)
+        assert met_tube_status(h, "BadStride", path, 2u64, 0.5f32, 0u64, 3u32, 8u32, 0u64, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+        assert met_tube_status(h, "BadFlags", path, 2u64, 0.5f32, 0u64, 0u32, 8u32, 0u64, 4u32, out) == BaStatus.InvalidArgument
+        assert met_tube_status(h, "NullRadii", path, 2u64, 0.5f32, 0u64, 1u32, 8u32, 0u64, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+        assert met_tube_status(h, "BadSegments", path, 2u64, 0.5f32, 0u64, 0u32, 2u32, 0u64, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+        let bad_up: [f32; 3] = [0.0f32, std.f32.NAN, 0.0f32]
+        let badp = met_alloc_f32(bad_up)
+        defer FfiOs.free(badp)
+        assert met_tube_status(h, "BadUp", path, 2u64, 0.5f32, 0u64, 0u32, 8u32, badp, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+    }
+}
+
+test "sweep_with scales twist up apex open caps and validation" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        let profile: [f32; 8] = [-0.5, -0.1, 0.5, -0.1, 0.5, 0.1, -0.5, 0.1]
+        let path: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0]
+        let scales: [f32; 6] = [1.0, 1.0, 0.5, 0.5, 0.0, 0.0]
+        let sp = met_alloc_f32(scales)
+        defer FfiOs.free(sp)
+        let twists: [f32; 3] = [0.0f32, 45.0f32, 90.0f32]
+        let tp = met_alloc_f32(twists)
+        defer FfiOs.free(tp)
+        let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+        let upp = met_alloc_f32(up)
+        defer FfiOs.free(upp)
+        let out = met_alloc_zero(4u64)
+        defer FfiOs.free(out)
+        assert met_sweep_status(h, "TaperSweep", profile, 4u64, path, 3u64, sp, 2u32, 0.0f32, tp, upp, BA_SWEEP_CAPS, out) == BaStatus.Ok
+        let id = raw_read_u32(out)
+        let m = met_mesh_copy(h, id)?
+        assert m.positions.len() == 9u64
+        assert met_bad_edges(m) == 0u64
+        assert met_normals_finite(m)
+        assert met_mesh_volume(m) > 0.0f64
+        let b = met_bounds(m)
+        assert met_near(b.1[2u64], 2.0f32, 1e-4f32)
+
+        let open_out = met_alloc_zero(4u64)
+        defer FfiOs.free(open_out)
+        let scales1: [f32; 3] = [1.0f32, 0.75f32, 0.5f32]
+        let s1p = met_alloc_f32(scales1)
+        defer FfiOs.free(s1p)
+        assert met_sweep_status(h, "OpenSweep", profile, 4u64, path, 3u64, s1p, 1u32, 30.0f32, 0u64, upp, 0u32, open_out) == BaStatus.Ok
+        let om = met_mesh_copy(h, raw_read_u32(open_out))?
+        assert om.positions.len() == 12u64
+        assert met_bad_edges(om) > 0u64
+        assert met_normals_finite(om)
+
+        assert met_sweep_status(h, "BadStride", profile, 4u64, path, 3u64, s1p, 3u32, 0.0f32, 0u64, upp, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+        assert met_sweep_status(h, "BothTwist", profile, 4u64, path, 3u64, s1p, 1u32, 30.0f32, tp, upp, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+        assert met_sweep_status(h, "BadFlags", profile, 4u64, path, 3u64, s1p, 1u32, 0.0f32, 0u64, upp, 8u32, out) == BaStatus.InvalidArgument
+    }
+}
+
+test "extrude_2d outline holes bevel null holes and validation" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        let outline: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+        let out = met_alloc_zero(4u64)
+        defer FfiOs.free(out)
+        assert met_extrude_status(h, "SolidSlab", outline, 4u64, 0u64, 0u64, 0u64, 0u64, 0.0f32, 0.5f32, 0.0f32, 1u32, BA_EXTRUDE_CAPS, out) == BaStatus.Ok
+        let slab = met_mesh_copy(h, raw_read_u32(out))?
+        assert slab.positions.len() == 8u64
+        assert slab.indices.len() == 12u64 * 3u64
+        assert met_bad_edges(slab) == 0u64
+        assert met_normals_finite(slab)
+        let vol = met_mesh_volume(slab)
+        assert std.f64.abs(vol - 2.0f64) < 1e-4f64
+        let b = met_bounds(slab)
+        assert met_near(b.0[2u64], 0.0f32, 1e-4f32) && met_near(b.1[2u64], 0.5f32, 1e-4f32)
+
+        let holes_flat: [f32; 16] = [
+            -0.6, -0.6, -0.2, -0.6, -0.2, -0.2, -0.6, -0.2,
+            0.2, 0.2, 0.6, 0.2, 0.6, 0.6, 0.2, 0.6,
+        ]
+        let hole_lens: [u32; 2] = [4u32, 4u32]
+        let hp = met_alloc_f32(holes_flat)
+        defer FfiOs.free(hp)
+        let lp = met_alloc_u32(hole_lens)
+        defer FfiOs.free(lp)
+        let bh = met_alloc_zero(4u64)
+        defer FfiOs.free(bh)
+        assert met_extrude_status(h, "HoledBevel", outline, 4u64, hp, 8u64, lp, 2u64, 0.0f32, 1.0f32, 0.05f32, 2u32, BA_EXTRUDE_CAPS, bh) == BaStatus.Ok
+        let hm = met_mesh_copy(h, raw_read_u32(bh))?
+        assert hm.positions.len() > 8u64
+        assert met_bad_edges(hm) == 0u64
+        assert met_normals_finite(hm)
+        let hv = met_mesh_volume(hm)
+        assert hv > 2.5f64 && hv < 3.68f64
+        let hb = met_bounds(hm)
+        assert hb.0[0u64] >= -1.001f32 && hb.1[0u64] <= 1.001f32
+        assert hb.0[2u64] >= -0.001f32 && hb.1[2u64] <= 1.001f32
+
+        assert met_extrude_status(h, "HoleNoCount", outline, 4u64, 0u64, 3u64, 0u64, 0u64, 0.0f32, 1.0f32, 0.0f32, 1u32, BA_EXTRUDE_CAPS, out) == BaStatus.InvalidArgument
+        let bad_lens: [u32; 2] = [4u32, 3u32]
+        let blp = met_alloc_u32(bad_lens)
+        defer FfiOs.free(blp)
+        assert met_extrude_status(h, "BadHoleSum", outline, 4u64, hp, 8u64, blp, 2u64, 0.0f32, 1.0f32, 0.0f32, 1u32, BA_EXTRUDE_CAPS, out) == BaStatus.InvalidArgument
+        assert met_extrude_status(h, "BadFlag", outline, 4u64, 0u64, 0u64, 0u64, 0u64, 0.0f32, 1.0f32, 0.0f32, 1u32, 2u32, out) == BaStatus.InvalidArgument
+        assert met_extrude_status(h, "BadBevel", outline, 4u64, 0u64, 0u64, 0u64, 0u64, 0.0f32, 1.0f32, -0.1f32, 1u32, BA_EXTRUDE_CAPS, out) == BaStatus.InvalidArgument
+        assert met_extrude_status(h, "BadSegs", outline, 4u64, 0u64, 0u64, 0u64, 0u64, 0.0f32, 1.0f32, 0.05f32, 0u32, BA_EXTRUDE_CAPS, out) == BaStatus.InvalidArgument
+    }
+}
+
+test "material extras merge replace clear buffer roundtrip and validation" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        met_add_material(h, 7u32, "ExtrasMat")?
+        assert met_get_extras(h, 7u32)? == "{}"
+
+        assert met_set_extras(h, 7u32, "{not json", 1u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "[1,2]", 1u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "42", 1u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "null", 1u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "{\"x\":1e999}", 1u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 99u32, "{\"a\":1}", 1u32) == BaStatus.InvalidArgument
+
+        assert met_set_extras(h, 7u32, "{\"a\":1,\"b\":\"x\"}", 1u32) == BaStatus.Ok
+        let first = met_get_extras(h, 7u32)?
+        assert met_json_num_text(first, "a") == .Some("1")
+        assert met_json_str(first, "b") == .Some("x")
+
+        assert met_set_extras(h, 7u32, "{\"b\":\"y\",\"c\":true}", 1u32) == BaStatus.Ok
+        let merged = met_get_extras(h, 7u32)?
+        assert met_json_num_text(merged, "a") == .Some("1")
+        assert met_json_str(merged, "b") == .Some("y")
+        assert met_json_bool(merged, "c") == .Some(true)
+
+        assert met_set_extras(h, 7u32, "{\"n\":2}", 0u32) == BaStatus.Ok
+        assert met_get_extras(h, 7u32)? == "{\"n\":2}"
+
+        // Two-call probe and exact cap errors.
+        let lenp = met_alloc_zero(8u64)
+        defer FfiOs.free(lenp)
+        let small = met_alloc_zero(2u64)
+        defer FfiOs.free(small)
+        met_expect_status(try impl_ba_material_get_extras_json(h, 7u32, small, 2u64, lenp), .BufferTooSmall)
+        assert raw_read_u64(lenp) == 7u64
+        let exact = met_alloc_zero(7u64)
+        defer FfiOs.free(exact)
+        impl_ba_material_get_extras_json(h, 7u32, exact, 7u64, lenp)?
+        assert raw_read_u64(lenp) == 7u64
+        let bytes = met_read_bytes(exact, 7u64)
+        let txt_res: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+        assert txt_res == .Ok("{\"n\":2}")
+
+        assert met_set_extras(h, 7u32, "{}", 0u32) == BaStatus.Ok
+        assert met_get_extras(h, 7u32)? == "{}"
+        let (si, sb, st) = scene_take(h)?
+        let mi = match st.find_material_idx(7u32) { .Some(i) => i, .None => 0u64 }
+        let absent = st.materials[mi].idprops.lookup("gltf2_extras").is_none()
+        scene_put(si, sb, move st)
+        assert absent
+
+        // Mat.update / ba_scene_set_pbr mutates PBR fields without dropping extras.
+        assert met_set_extras(h, 7u32, "{\"overdriveTint\":[0.25,0.5,0.75]}", 0u32) == BaStatus.Ok
+        let pbr_ptr = met_alloc_zero(112u64)
+        defer FfiOs.free(pbr_ptr)
+        write_BaPbr(pbr_ptr, met_pbr_valid())?
+        impl_ba_scene_set_pbr(h, 7u32, pbr_ptr)?
+        let after_pbr = met_get_extras(h, 7u32)?
+        match met_json_field(after_pbr, "overdriveTint") {
+            .Some(.List { items }) => {
+                assert items.len() == 3u64
+                assert met_json_num_f64(items[0u64].clone()) == .Some(0.25f64)
+                assert met_json_num_f64(items[1u64].clone()) == .Some(0.5f64)
+                assert met_json_num_f64(items[2u64].clone()) == .Some(0.75f64)
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "material extras reject malformed stored values duplicates and recover" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        met_add_material(h, 7u32, "ExtrasMat")?
+        let malformed_texts: [str; 2] = ["[]", "not json"]
+        for i in 0u64..2u64 {
+            met_set_stored_extras(h, 7u32, IdProp.Text { value: malformed_texts[i].clone() })?
+            assert met_get_extras_status(h, 7u32) == BaStatus.InvalidArgument
+            assert met_set_extras(h, 7u32, "{\"a\":1}", 1u32) == BaStatus.InvalidArgument
+            assert met_set_extras(h, 7u32, "{\"a\":1}", 0u32) == BaStatus.Ok
+            assert met_get_extras(h, 7u32)? == "{\"a\":1}"
+            met_set_stored_extras(h, 7u32, IdProp.Text { value: malformed_texts[i].clone() })?
+            assert met_set_extras(h, 7u32, "{}", 0u32) == BaStatus.Ok
+            assert met_get_extras(h, 7u32)? == "{}"
+        }
+        met_set_stored_extras(h, 7u32, IdProp.Int { value: 42i64 })?
+        assert met_get_extras_status(h, 7u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "{\"a\":1}", 1u32) == BaStatus.InvalidArgument
+        assert met_set_extras(h, 7u32, "{\"a\":1}", 0u32) == BaStatus.Ok
+        assert met_get_extras(h, 7u32)? == "{\"a\":1}"
+        met_set_stored_extras(h, 7u32, IdProp.Int { value: 42i64 })?
+        assert met_set_extras(h, 7u32, "{}", 0u32) == BaStatus.Ok
+        assert met_get_extras(h, 7u32)? == "{}"
+        let dup_cases: [str; 3] = ["{\"x\":1,\"x\":2}", "{\"a\":{\"x\":1,\"x\":2}}", "{\"a\":[{\"x\":1,\"x\":2}]}"]
+        for i in 0u64..3u64 {
+            assert met_set_extras(h, 7u32, dup_cases[i].clone(), 1u32) == BaStatus.InvalidArgument
+            assert met_set_extras(h, 7u32, dup_cases[i].clone(), 0u32) == BaStatus.InvalidArgument
+        }
+    }
+}
+
+test "shape preflight rejects huge segment counts cleanly" {
+    provide { std.Unsafe, FfiOs } {
+        let h = met_scene()?
+        defer met_drop_scene(h)
+        let out = met_alloc_zero(4u64)
+        defer FfiOs.free(out)
+        let path3: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0]
+        assert met_tube_status(h, "HugeTube", path3, 3u64, 0.5f32, 0u64, 0u32, 400000000u32, 0u64, BA_SWEEP_CAPS, out) == BaStatus.InvalidArgument
+        let outline: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+        assert met_extrude_status(h, "HugeBevel", outline, 4u64, 0u64, 0u64, 0u64, 0u64, 0.0f32, 1.0f32, 0.1f32, 500000000u32, BA_EXTRUDE_CAPS, out) == BaStatus.InvalidArgument
+    }
+}
+
+test "material extras persist through standalone blend save open" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, CoreBackend.Standalone } {
+        let td = std.test.TempDir.with_prefix("ba-model-extras")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let path = "${root}/extras.blend"
+        let h = met_document_scene()?
+        defer met_drop_scene(h)
+        met_add_material(h, 7u32, "ExtrasMat")?
+        assert met_set_extras(h, 7u32, "{\"overdriveTint\":[0.25,0.5,0.75],\"tag\":\"hero\"}", 0u32) == BaStatus.Ok
+        let saved = met_get_extras(h, 7u32)?
+        let path_p = met_cstr(path)
+        defer FfiOs.free(path_p)
+        impl_ba_scene_save_blend(h, path_p)?
+
+        let out = met_alloc_zero(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_open_blend(path_p, out)?
+        let h2 = raw_read_u64(out)
+        defer met_drop_scene(h2)
+        let opened = met_get_extras(h2, 7u32)?
+        assert opened == saved
+        assert met_json_str(opened, "tag") == .Some("hero")
+        let opened_tint_ok = match met_json_field(opened, "overdriveTint") {
+            .Some(.List { items }) => items.len() == 3u64,
+            _ => false,
+        }
+        assert opened_tint_ok
+    }
+}
+
+test "material extras invalid array and null idprops survive DOM conversion as rejected" {
+    provide { std.Unsafe, FfiOs } {
+        let eng = match ba_commands.dom.NativeEngine.new() {
+            .Ok(e) => e,
+            .Err(_) => { assert false; return }
+        }
+        let m_arr = match eng.create(ba_commands.dom.Kind.Material, "ArrMat") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let m_null = match eng.create(ba_commands.dom.Kind.Material, "NullMat") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let key = ba_commands.assets.model.GLTF_EXTRAS_IDPROP
+        let arr_v = match ba_commands.jv.parse("[1, 2]") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert eng.idprop_set(m_arr, key.clone(), arr_v).is_ok()
+        assert eng.idprop_set(m_null, key.clone(), ba_commands.jv.null_v()).is_ok()
+        let sc = scene_from_cmd_engine(eng)
+        let h = met_document_scene()?
+        defer met_drop_scene(h)
+        let (si, sb, _old) = scene_take(h)?
+        let arr_id = 0u32
+        let null_id = 0u32
+        for m in sc.materials {
+            if m.name == "ArrMat" { arr_id = m.id }
+            if m.name == "NullMat" { null_id = m.id }
+        }
+        scene_put(si, sb, move sc)
+        assert arr_id != 0u32 && null_id != 0u32
+        for mid in [arr_id, null_id] {
+            let get_res = try met_get_extras(h, mid)
+            assert get_res.is_err()
+            assert met_set_extras(h, mid, "{\"k\":1}", 1u32) == BaStatus.InvalidArgument
+            // Explicit replace/clear still recovers.
+            assert met_set_extras(h, mid, "{\"k\":1}", 0u32) == BaStatus.Ok
+            assert met_get_extras(h, mid)? == "{\"k\":1}"
+        }
+    }
+}

@@ -1,0 +1,2646 @@
+// Comprehensive geometry tests for ba_shape.model builders.
+namespace ba_shape.tests
+
+priv fn mt_near(a: f64, b: f64, tol: f64) {
+    assert std.f64.abs(a - b) < tol
+}
+
+priv fn mt_near32(a: f32, b: f32, tol: f32) {
+    assert std.f32.abs(a - b) < tol
+}
+
+priv fn mt_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn mt_check_tris(g: ba_shape.Geometry) {
+    assert !(g.positions.len() == 0u64)
+    assert !(g.indices.len() == 0u64)
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+    let n = g.positions.len()
+    for ti in 0u64..g.indices.len() {
+        let tri = g.indices[ti]
+        assert tri[0].to_u64() < n && tri[1].to_u64() < n && tri[2].to_u64() < n
+        assert tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0]
+        let a = ba_shape.dv3_from_arr(g.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(g.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(g.positions[tri[2].to_u64()])
+        let area2 = math.DVec3.length_sq(math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a)))
+        assert std.f64.is_finite(area2) && area2 > 0.0f64
+    }
+}
+
+priv fn mt_check_edges(g: ba_shape.Geometry, sealed: bool) -> u64 {
+    let counts: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    let balance: std.BTreeMap<u64, i64> = std.BTreeMap.new<u64, i64>()
+    for ti in 0u64..g.indices.len() {
+        let tri = g.indices[ti]
+        for k in 0u64..3u64 {
+            let a = tri[k]
+            let b = tri[(k + 1u64) % 3u64]
+            let key = mt_edge_key(a, b)
+            let old_c = counts.get_cloned(key)
+            match old_c {
+                .Some(n) => {
+                    let _ = counts.replace(key, n + 1u64)
+                }
+                .None => {
+                    let _ = counts.replace(key, 1u64)
+                }
+            }
+            let delta: i64 = if a < b { 1i64 } else { -1i64 }
+            let old_b = balance.get_cloned(key)
+            match old_b {
+                .Some(v) => {
+                    let _ = balance.replace(key, v + delta)
+                }
+                .None => {
+                    let _ = balance.replace(key, delta)
+                }
+            }
+        }
+    }
+    let keys = counts.keys_cloned()
+    for ki in 0u64..keys.len() {
+        let key = keys[ki]
+        let c = match counts.get_cloned(key) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let b = match balance.get_cloned(key) {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        if sealed {
+            assert c == 2u64
+            assert b == 0i64
+        } else {
+            assert c == 1u64 || c == 2u64
+            if c == 2u64 {
+                assert b == 0i64
+            } else {
+                assert b == 1i64 || b == -1i64
+            }
+        }
+    }
+    keys.len()
+}
+
+priv fn mt_vertex_normals(g: ba_shape.Geometry) -> Vec<math.DVec3> {
+    let n = g.positions.len()
+    let acc = Vec.with_capacity<math.DVec3>(n)
+    for i in 0u64..n {
+        acc.push(math.DVec3.ZERO)
+    }
+    for ti in 0u64..g.indices.len() {
+        let tri = g.indices[ti]
+        let p0 = ba_shape.dv3_from_arr(g.positions[tri[0].to_u64()])
+        let p1 = ba_shape.dv3_from_arr(g.positions[tri[1].to_u64()])
+        let p2 = ba_shape.dv3_from_arr(g.positions[tri[2].to_u64()])
+        let cr = math.DVec3.cross(math.DVec3.sub(p1, p0), math.DVec3.sub(p2, p0))
+        let clen = math.DVec3.length(cr)
+        assert std.f64.is_finite(clen) && clen > 0.0f64
+        let facen = math.DVec3.scale(cr, 1.0f64 / clen)
+        let pts: [math.DVec3; 3] = [p0, p1, p2]
+        let ids: [u32; 3] = [tri[0], tri[1], tri[2]]
+        for k in 0u64..3u64 {
+            let cur = pts[k]
+            let prev = pts[(k + 2u64) % 3u64]
+            let next = pts[(k + 1u64) % 3u64]
+            let e1 = math.DVec3.sub(prev, cur)
+            let e2 = math.DVec3.sub(next, cur)
+            let l1 = math.DVec3.length(e1)
+            let l2 = math.DVec3.length(e2)
+            assert std.f64.is_finite(l1) && std.f64.is_finite(l2) && l1 > 0.0f64 && l2 > 0.0f64
+            let ang = std.f64.atan2(
+                math.DVec3.length(math.DVec3.cross(e1, e2)),
+                math.DVec3.dot(e1, e2),
+            )
+            assert std.f64.is_finite(ang) && ang > 0.0f64
+            let vi = ids[k].to_u64()
+            acc[vi] = math.DVec3.add(acc[vi], math.DVec3.scale(facen, ang))
+        }
+    }
+    let out = Vec.with_capacity<math.DVec3>(n)
+    for i in 0u64..n {
+        let v = acc[i]
+        let len = math.DVec3.length(v)
+        assert std.f64.is_finite(len) && len > 0.0f64
+        let u = math.DVec3.scale(v, 1.0f64 / len)
+        let ul = math.DVec3.length(u)
+        assert std.f64.is_finite(ul) && std.f64.abs(ul - 1.0f64) < 1e-9f64
+        out.push(u)
+    }
+    out
+}
+
+priv fn mt_solid(g: ba_shape.Geometry, euler: i64, genus: i64) -> ba_shape.topology.TopologyReport fails { ba_shape.ShapeError } {
+    mt_check_tris(g)
+    let edges = mt_check_edges(g, true)
+    let normals = mt_vertex_normals(g)
+    assert normals.len() == g.positions.len()
+    let report = ba_shape.topology.inspect_geometry(g.clone())?
+    assert report.watertight
+    assert report.consistent_winding
+    assert report.boundary_edges == 0u64
+    assert report.non_manifold_edges == 0u64
+    assert report.degenerate_triangles == 0u64
+    assert report.duplicate_triangles == 0u64
+    assert report.components == 1u64
+    assert report.connected_components == 1u64
+    assert report.euler == euler
+    match report.genus {
+        .Some(gg) => assert gg == genus,
+        .None => assert false,
+    }
+    let vol = match report.signed_volume {
+        .Some(v) => v,
+        .None => {
+            assert false
+            0.0f64
+        }
+    }
+    assert std.f64.is_finite(vol) && vol > 0.0f64
+    assert report.edges == edges
+    assert report.vertices == g.positions.len()
+    report
+}
+
+priv fn mt_open(g: ba_shape.Geometry, expected_boundary: u64, expected_components: u64) -> ba_shape.topology.TopologyReport fails { ba_shape.ShapeError } {
+    mt_check_tris(g)
+    let edges = mt_check_edges(g, false)
+    let normals = mt_vertex_normals(g)
+    assert normals.len() == g.positions.len()
+    let report = ba_shape.topology.inspect_geometry(g.clone())?
+    assert !report.watertight
+    assert report.consistent_winding
+    assert report.boundary_edges == expected_boundary
+    assert report.non_manifold_edges == 0u64
+    assert report.degenerate_triangles == 0u64
+    assert report.components == expected_components
+    assert report.connected_components == expected_components
+    assert report.edges == edges
+    report
+}
+
+priv fn mt_bounds(g: ba_shape.Geometry) -> ([f64; 3], [f64; 3]) {
+    let lo: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        for k in 0u64..3u64 {
+            let v = p[k].to_f64()
+            lo[k] = std.f64.min(lo[k], v)
+            hi[k] = std.f64.max(hi[k], v)
+        }
+    }
+    (lo, hi)
+}
+
+priv fn mt_count_pos(g: ba_shape.Geometry, px: f32, py: f32, pz: f32, tol: f32) -> u64 {
+    let n = 0u64
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        if std.f32.abs(p[0] - px) <= tol && std.f32.abs(p[1] - py) <= tol && std.f32.abs(p[2] - pz) <= tol {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn mt_find_pos(g: ba_shape.Geometry, px: f32, py: f32, pz: f32, tol: f32) -> u64 {
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        if std.f32.abs(p[0] - px) <= tol && std.f32.abs(p[1] - py) <= tol && std.f32.abs(p[2] - pz) <= tol {
+            return i
+        }
+    }
+    assert false
+    0u64
+}
+
+priv fn mt_reject_geom(r: Result<ba_shape.Geometry, ba_shape.ShapeError>) {
+    match r {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            let msg = ba_shape.ShapeError.message(e)
+            assert msg.len() > 0u64
+        }
+    }
+}
+
+priv fn mt_reject_vec3(r: Result<Vec<[f32; 3]>, ba_shape.ShapeError>) {
+    match r {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            let msg = ba_shape.ShapeError.message(e)
+            assert msg.len() > 0u64
+        }
+    }
+}
+
+priv fn mt_reject_vec2(r: Result<Vec<[f32; 2]>, ba_shape.ShapeError>) {
+    match r {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            let msg = ba_shape.ShapeError.message(e)
+            assert msg.len() > 0u64
+        }
+    }
+}
+
+priv fn mt_polygon_area(r: f64, n: u64) -> f64 {
+    0.5f64 * n.to_f64() * r * r * std.f64.sin(std.f64.TAU / n.to_f64())
+}
+
+priv fn mt_square_ring(cx: f32, cy: f32, z: f32, h: f32) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(4u64)
+    out.push([cx - h, cy - h, z])
+    out.push([cx + h, cy - h, z])
+    out.push([cx + h, cy + h, z])
+    out.push([cx - h, cy + h, z])
+    out
+}
+
+priv fn mt_xy_square_ring(cx: f32, cy: f32, h: f32) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(4u64)
+    out.push([cx - h, cy - h])
+    out.push([cx + h, cy - h])
+    out.push([cx + h, cy + h])
+    out.push([cx - h, cy + h])
+    out
+}
+
+priv fn mt_f32s(xs: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn mt_v2s(xs: [[f32; 2]]) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn mt_circle_path(n: u64, r: f64, z: f32) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for k in 0u64..n {
+        let a = std.f64.TAU * k.to_f64() / n.to_f64()
+        let sc = std.f64.sin_cos(a)
+        out.push([(r * sc.1).to_f32(), (r * sc.0).to_f32(), z])
+    }
+    out
+}
+
+priv fn mt_circle_xz_path(angles: [f32]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(angles.len())
+    for i in 0u64..angles.len() {
+        let a = ba_shape.f64_to_rad(angles[i].to_f64())
+        let sc = std.f64.sin_cos(a)
+        out.push([sc.1.to_f32(), 0.0f32, sc.0.to_f32()])
+    }
+    out
+}
+
+priv fn mt_tube_ring_u(g: ba_shape.Geometry, center: [f32; 3], i: u64, segs: u64) -> math.DVec3 {
+    let pp = g.positions[i * segs]
+    let c = math.DVec3.new(center[0].to_f64(), center[1].to_f64(), center[2].to_f64())
+    let v = math.DVec3.sub(
+        math.DVec3.new(pp[0].to_f64(), pp[1].to_f64(), pp[2].to_f64()),
+        c,
+    )
+    let len = math.DVec3.length(v)
+    assert std.f64.is_finite(len) && len > 0.0f64
+    math.DVec3.scale(v, 1.0f64 / len)
+}
+
+priv fn mt_path_tangents(path: [[f32; 3]], closed: bool) -> Vec<math.DVec3> {
+    let n = path.len()
+    let out = Vec.with_capacity<math.DVec3>(n)
+    for i in 0u64..n {
+        let p = math.DVec3.new(path[i][0].to_f64(), path[i][1].to_f64(), path[i][2].to_f64())
+        let prev_i = if closed {
+            (i + n - 1u64) % n
+        } else if i == 0u64 {
+            0u64
+        } else {
+            i - 1u64
+        }
+        let next_i = if closed {
+            (i + 1u64) % n
+        } else if i == n - 1u64 {
+            n - 1u64
+        } else {
+            i + 1u64
+        }
+        let prev = math.DVec3.new(path[prev_i][0].to_f64(), path[prev_i][1].to_f64(), path[prev_i][2].to_f64())
+        let next = math.DVec3.new(path[next_i][0].to_f64(), path[next_i][1].to_f64(), path[next_i][2].to_f64())
+        let incoming = math.DVec3.sub(p, prev)
+        let outgoing = math.DVec3.sub(next, p)
+        let li = math.DVec3.length(incoming)
+        let lo = math.DVec3.length(outgoing)
+        let dir = if li == 0.0f64 {
+            math.DVec3.div(outgoing, math.DVec3.splat(lo))
+        } else if lo == 0.0f64 {
+            math.DVec3.div(incoming, math.DVec3.splat(li))
+        } else {
+            let d = math.DVec3.add(
+                math.DVec3.div(incoming, math.DVec3.splat(li)),
+                math.DVec3.div(outgoing, math.DVec3.splat(lo)),
+            )
+            let dl = math.DVec3.length(d)
+            math.DVec3.div(d, math.DVec3.splat(dl))
+        }
+        out.push(dir)
+    }
+    out
+}
+
+priv fn mt_transport_u(u: math.DVec3, from: math.DVec3, to: math.DVec3) -> math.DVec3 {
+    let raw_c = math.DVec3.dot(from, to)
+    let c = if raw_c > 1.0f64 {
+        1.0f64
+    } else if raw_c < -1.0f64 {
+        -1.0f64
+    } else {
+        raw_c
+    }
+    let rotated = if c > 1.0f64 - 1e-12f64 {
+        u
+    } else {
+        let axis = math.DVec3.cross(from, to)
+        let s = math.DVec3.length(axis)
+        if !(s > 1e-18f64) {
+            u
+        } else {
+            let k = math.DVec3.div(axis, math.DVec3.splat(s))
+            let term1 = math.DVec3.scale(u, c)
+            let term2 = math.DVec3.scale(math.DVec3.cross(k, u), s)
+            let kdotu = math.DVec3.dot(k, u)
+            let term3 = math.DVec3.scale(math.DVec3.scale(k, kdotu), 1.0f64 - c)
+            math.DVec3.add(math.DVec3.add(term1, term2), term3)
+        }
+    }
+    let p_raw = math.DVec3.sub(rotated, math.DVec3.scale(to, math.DVec3.dot(rotated, to)))
+    let plen = math.DVec3.length(p_raw)
+    if !(plen > 1e-12f64) {
+        u
+    } else {
+        math.DVec3.scale(p_raw, 1.0f64 / plen)
+    }
+}
+
+priv fn mt_adjacent_roll_deg(
+    u_from: math.DVec3,
+    t_from: math.DVec3,
+    u_to: math.DVec3,
+    t_to: math.DVec3,
+) -> f64 {
+    let u_tr = mt_transport_u(u_from, t_from, t_to)
+    let roll = std.f64.atan2(
+        math.DVec3.dot(t_to, math.DVec3.cross(u_tr, u_to)),
+        math.DVec3.dot(u_tr, u_to),
+    )
+    roll * 180.0f64 / std.f64.PI
+}
+
+priv fn mt_closed_tube_rolls(g: ba_shape.Geometry, path: [[f32; 3]], segs: u64) -> Vec<f64> {
+    let n = path.len()
+    let tangents = mt_path_tangents(path, true)
+    let us = Vec.with_capacity<math.DVec3>(n)
+    for i in 0u64..n {
+        us.push(mt_tube_ring_u(g, path[i], i, segs))
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let j = (i + 1u64) % n
+        out.push(mt_adjacent_roll_deg(us[i], tangents[i], us[j], tangents[j]))
+    }
+    out
+}
+
+priv fn mt_max_abs(v: [f64]) -> f64 {
+    let m = 0.0f64
+    for i in 0u64..v.len() {
+        let a = std.f64.abs(v[i])
+        if a > m {
+            m = a
+        }
+    }
+    m
+}
+
+priv fn mt_check_rolls_cyclic(base: [f64], rotated: [f64], rot: u64) {
+    let n = base.len()
+    assert rotated.len() == n
+    for k in 0u64..n {
+        let expected = base[(k + rot) % n]
+        assert std.f64.abs(rotated[k] - expected) < 1e-3f64
+    }
+}
+
+priv fn mt_rotate_path3(path: [[f32; 3]], rot: u64) -> Vec<[f32; 3]> {
+    let n = path.len()
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        out.push(path[(i + rot) % n])
+    }
+    out
+}
+
+priv fn mt_geom_near(a: ba_shape.Geometry, b: ba_shape.Geometry, tol: f32) {
+    assert a.positions.len() == b.positions.len()
+    assert a.indices.len() == b.indices.len()
+    for i in 0u64..a.positions.len() {
+        for k in 0u64..3u64 {
+            assert std.f32.abs(a.positions[i][k] - b.positions[i][k]) <= tol
+        }
+    }
+    for i in 0u64..a.indices.len() {
+        for k in 0u64..3u64 {
+            assert a.indices[i][k] == b.indices[i][k]
+        }
+    }
+}
+
+test "model tube uniform radius open closed and uncapped" {
+    let path: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    let g = ba_shape.model.tube(path, ba_shape.model.TubeOptions { radius: 1.0f32, segments: 12u64 })?
+    let r1 = mt_solid(g.clone(), 2i64, 0i64)?
+    assert g.positions.len() == 24u64
+    assert g.indices.len() == 44u64
+    let expected = mt_polygon_area(1.0f64, 12u64)
+    mt_near(r1.signed_volume ?? 0.0f64, expected, 1e-4f64)
+    let (lo, hi) = mt_bounds(g)
+    mt_near(lo[0], -1.0f64, 1e-5f64)
+    mt_near(hi[0], 1.0f64, 1e-5f64)
+    mt_near(lo[1], -1.0f64, 1e-5f64)
+    mt_near(hi[1], 1.0f64, 1e-5f64)
+    mt_near(lo[2], 0.0f64, 1e-5f64)
+    mt_near(hi[2], 1.0f64, 1e-5f64)
+
+    let g_open = ba_shape.model.tube(path, ba_shape.model.TubeOptions { radius: 1.0f32, segments: 12u64, caps: false })?
+    assert g_open.positions.len() == 24u64
+    assert g_open.indices.len() == 24u64
+    mt_open(g_open.clone(), 24u64, 1u64)?
+    let (lo2, hi2) = mt_bounds(g_open)
+    mt_near(lo2[2], 0.0f64, 1e-5f64)
+    mt_near(hi2[2], 1.0f64, 1e-5f64)
+
+    let loop_path = mt_circle_path(8u64, 2.0f64, 0.0f32)
+    let torus = ba_shape.model.tube(
+        loop_path.view_of(),
+        ba_shape.model.TubeOptions { radius: 0.4f32, segments: 10u64, closed: true },
+    )?
+    let rt = mt_solid(torus.clone(), 0i64, 1i64)?
+    assert torus.positions.len() == 80u64
+    assert torus.indices.len() == 160u64
+    let tv = rt.signed_volume ?? 0.0f64
+    assert tv > 5.0f64 && tv < 6.5f64
+}
+
+test "model tube per point radii pointed tips and shared apexes" {
+    let path3: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 2.0f32],
+    ]
+    let shaped = ba_shape.model.tube(
+        path3,
+        ba_shape.model.TubeOptions {
+            radii: mt_f32s([0.5f32, 1.0f32, 0.5f32]),
+            segments: 12u64,
+        },
+    )?
+    let rs = mt_solid(shaped.clone(), 2i64, 0i64)?
+    assert shaped.positions.len() == 36u64
+    assert shaped.indices.len() == 68u64
+    assert (rs.signed_volume ?? 0.0f64) > 0.0f64
+    let (lo, hi) = mt_bounds(shaped)
+    mt_near(lo[2], 0.0f64, 1e-5f64)
+    mt_near(hi[2], 2.0f64, 1e-5f64)
+    mt_near(hi[0], 1.0f64, 1e-5f64)
+    mt_near(lo[1], -1.0f64, 1e-5f64)
+
+    let horn = ba_shape.model.tube(
+        path3,
+        ba_shape.model.TubeOptions {
+            radii: mt_f32s([0.5f32, 0.4f32, 0.0f32]),
+            segments: 12u64,
+        },
+    )?
+    mt_solid(horn.clone(), 2i64, 0i64)?
+    assert horn.positions.len() == 25u64
+    assert horn.indices.len() == 46u64
+    assert mt_count_pos(horn.clone(), 0.0f32, 0.0f32, 2.0f32, 1e-5f32) == 1u64
+    let hv = mt_vertex_normals(horn.clone())
+    let hvi = mt_find_pos(horn.clone(), 0.0f32, 0.0f32, 2.0f32, 1e-5f32)
+    assert hv[hvi].z > 0.5f64
+
+    let start_horn = ba_shape.model.tube(
+        path3,
+        ba_shape.model.TubeOptions {
+            radii: mt_f32s([0.0f32, 0.4f32, 0.5f32]),
+            segments: 12u64,
+        },
+    )?
+    mt_solid(start_horn.clone(), 2i64, 0i64)?
+    assert start_horn.positions.len() == 25u64
+    assert mt_count_pos(start_horn.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+    let sv = mt_vertex_normals(start_horn.clone())
+    let svi = mt_find_pos(start_horn.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    assert sv[svi].z < -0.5f64
+
+    let spindle = ba_shape.model.tube(
+        path3,
+        ba_shape.model.TubeOptions {
+            radii: mt_f32s([0.0f32, 0.6f32, 0.0f32]),
+            segments: 8u64,
+            caps: false,
+        },
+    )?
+    mt_solid(spindle.clone(), 2i64, 0i64)?
+    assert spindle.positions.len() == 10u64
+    assert spindle.indices.len() == 16u64
+    assert mt_count_pos(spindle.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+    assert mt_count_pos(spindle.clone(), 0.0f32, 0.0f32, 2.0f32, 1e-5f32) == 1u64
+    let pv = mt_vertex_normals(spindle.clone())
+    let bvi = mt_find_pos(spindle.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    let tvi = mt_find_pos(spindle.clone(), 0.0f32, 0.0f32, 2.0f32, 1e-5f32)
+    assert pv[bvi].z < -0.5f64
+    assert pv[tvi].z > 0.5f64
+    let (slo, shi) = mt_bounds(spindle)
+    mt_near(slo[2], 0.0f64, 1e-5f64)
+    mt_near(shi[2], 2.0f64, 1e-5f64)
+    mt_near(shi[0], 0.6f64, 1e-4f64)
+}
+
+test "model tube radii_xy flattened ellipse and up frames" {
+    let hp: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let flat = ba_shape.model.tube(
+        hp,
+        ba_shape.model.TubeOptions {
+            radii_xy: mt_v2s([[2.0f32, 0.5f32], [2.0f32, 0.5f32]]),
+            segments: 12u64,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    mt_solid(flat.clone(), 2i64, 0i64)?
+    assert flat.positions.len() == 24u64
+    let (flo, fhi) = mt_bounds(flat.clone())
+    mt_near(flo[0], 0.0f64, 1e-5f64)
+    mt_near(fhi[0], 1.0f64, 1e-5f64)
+    mt_near(flo[1], -2.0f64, 1e-5f64)
+    mt_near(fhi[1], 2.0f64, 1e-5f64)
+    mt_near(flo[2], -0.5f64, 1e-5f64)
+    mt_near(fhi[2], 0.5f64, 1e-5f64)
+    assert mt_count_pos(flat.clone(), 0.0f32, 2.0f32, 0.0f32, 1e-4f32) == 1u64
+
+    let taper = ba_shape.model.tube(
+        hp,
+        ba_shape.model.TubeOptions {
+            radii_xy: mt_v2s([[2.0f32, 0.5f32], [0.0f32, 0.0f32]]),
+            segments: 8u64,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    mt_solid(taper.clone(), 2i64, 0i64)?
+    assert taper.positions.len() == 9u64
+    assert mt_count_pos(taper.clone(), 1.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+    let tn = mt_vertex_normals(taper.clone())
+    let tvi = mt_find_pos(taper.clone(), 1.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    assert tn[tvi].x > 0.5f64
+    let (tlo, thi) = mt_bounds(taper)
+    mt_near(tlo[1], -2.0f64, 1e-5f64)
+    mt_near(thi[1], 2.0f64, 1e-5f64)
+    mt_near(thi[2], 0.5f64, 1e-5f64)
+
+    let vp: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    let vert = ba_shape.model.tube(
+        vp,
+        ba_shape.model.TubeOptions {
+            radii_xy: mt_v2s([[2.0f32, 0.5f32], [2.0f32, 0.5f32]]),
+            segments: 8u64,
+            up: .Some([0.0f32, 1.0f32, 0.0f32]),
+        },
+    )?
+    mt_solid(vert.clone(), 2i64, 0i64)?
+    let (vlo, vhi) = mt_bounds(vert.clone())
+    mt_near(vlo[0], -2.0f64, 1e-5f64)
+    mt_near(vhi[0], 2.0f64, 1e-5f64)
+    mt_near(vlo[1], -0.5f64, 1e-5f64)
+    mt_near(vhi[1], 0.5f64, 1e-5f64)
+    assert mt_count_pos(vert, 2.0f32, 0.0f32, 0.0f32, 1e-4f32) == 1u64
+}
+
+test "model tube explicit up through grazing and collinear paths" {
+    let through_path = mt_circle_xz_path([-60.0f32, -30.0f32, 0.0f32, 30.0f32, 60.0f32])
+    let through = ba_shape.model.tube(
+        through_path.view_of(),
+        ba_shape.model.TubeOptions {
+            radius: 0.1f32,
+            segments: 12u64,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let rt = mt_solid(through.clone(), 2i64, 0i64)?
+    let tv = rt.signed_volume ?? 0.0f64
+    assert tv > 0.045f64 && tv < 0.08f64
+    for i in 0u64..5u64 {
+        let base = i * 12u64
+        let p = through.positions[base]
+        let center = through_path[i]
+        mt_near32(p[0], center[0], 1e-4f32)
+        mt_near32(p[2], center[2], 1e-4f32)
+        assert p[1].to_f64() > 0.09f64
+    }
+
+    let grazing_path = mt_circle_xz_path([-58.0f32, -28.0f32, 2.0f32, 32.0f32, 62.0f32])
+    let grazing = ba_shape.model.tube(
+        grazing_path.view_of(),
+        ba_shape.model.TubeOptions {
+            radius: 0.1f32,
+            segments: 12u64,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let rg = mt_solid(grazing.clone(), 2i64, 0i64)?
+    assert (rg.signed_volume ?? 0.0f64) > 0.04f64
+    for i in 0u64..5u64 {
+        let base = i * 12u64
+        let p = grazing.positions[base]
+        let center = grazing_path[i]
+        mt_near32(p[0], center[0], 1e-3f32)
+        mt_near32(p[2], center[2], 1e-3f32)
+        assert p[1].to_f64() > 0.09f64
+    }
+
+    let straight: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 2.0f32],
+    ]
+    let collinear = ba_shape.model.tube(
+        straight,
+        ba_shape.model.TubeOptions {
+            radius: 0.5f32,
+            segments: 8u64,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    mt_solid(collinear.clone(), 2i64, 0i64)?
+    let (clo, chi) = mt_bounds(collinear.clone())
+    mt_near(clo[0], -0.5f64, 1e-5f64)
+    mt_near(chi[0], 0.5f64, 1e-5f64)
+    mt_near(clo[1], -0.5f64, 1e-5f64)
+    mt_near(chi[1], 0.5f64, 1e-5f64)
+    mt_near(chi[2], 2.0f64, 1e-5f64)
+    assert mt_count_pos(collinear, 0.5f32, 0.0f32, 0.0f32, 1e-4f32) == 1u64
+
+    let loop_path = mt_circle_path(8u64, 2.0f64, 0.0f32)
+    let xy = Vec.filled<[f32; 2]>(8u64, [0.3f32, 0.5f32])
+    let loop_up = ba_shape.model.tube(
+        loop_path.view_of(),
+        ba_shape.model.TubeOptions {
+            radii_xy: xy,
+            segments: 12u64,
+            closed: true,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let rl = mt_solid(loop_up.clone(), 0i64, 1i64)?
+    assert (rl.signed_volume ?? 0.0f64) > 0.0f64
+    let (llo, lhi) = mt_bounds(loop_up)
+    mt_near(llo[2], -0.5f64, 1e-4f64)
+    mt_near(lhi[2], 0.5f64, 1e-4f64)
+    assert lhi[0] > 2.27f64 && lhi[0] < 2.33f64
+}
+
+test "model tube rejects invalid options" {
+    let path2: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    let path3: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 2.0f32],
+    ]
+    let loop4: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    mt_reject_geom(try ba_shape.model.tube(path2, ba_shape.model.TubeOptions { radius: -1.0f32, segments: 8u64 }))
+    mt_reject_geom(try ba_shape.model.tube(
+        path3,
+        ba_shape.model.TubeOptions { radii: mt_f32s([0.5f32, 0.0f32, 0.5f32]), segments: 8u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        loop4,
+        ba_shape.model.TubeOptions {
+            radii: mt_f32s([0.0f32, 1.0f32, 1.0f32, 1.0f32]),
+            segments: 8u64,
+            closed: true,
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        path2,
+        ba_shape.model.TubeOptions { radii: mt_f32s([0.0f32, 0.0f32]), segments: 8u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        path2,
+        ba_shape.model.TubeOptions {
+            radii_xy: mt_v2s([[1.0f32, 0.0f32], [1.0f32, 0.0f32]]),
+            segments: 8u64,
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        path2,
+        ba_shape.model.TubeOptions {
+            radii: mt_f32s([1.0f32, 1.0f32]),
+            radii_xy: mt_v2s([[1.0f32, 1.0f32], [1.0f32, 1.0f32]]),
+            segments: 8u64,
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        path3,
+        ba_shape.model.TubeOptions { radii: mt_f32s([1.0f32, 1.0f32]), segments: 8u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        path3,
+        ba_shape.model.TubeOptions { radii_xy: mt_v2s([[1.0f32, 1.0f32]]), segments: 8u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(path2, ba_shape.model.TubeOptions { radius: 1.0f32, segments: 2u64 }))
+    mt_reject_geom(try ba_shape.model.tube(path2, ba_shape.model.TubeOptions { radius: 1.0f32, segments: 4294967296u64 }))
+    mt_reject_geom(try ba_shape.model.tube(
+        path2,
+        ba_shape.model.TubeOptions {
+            radius: 1.0f32,
+            segments: 8u64,
+            up: .Some([0.0f32, 0.0f32, 0.0f32]),
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        path2,
+        ba_shape.model.TubeOptions {
+            radius: 1.0f32,
+            segments: 8u64,
+            up: .Some([std.f32.NAN, 0.0f32, 0.0f32]),
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        path2,
+        ba_shape.model.TubeOptions {
+            radius: 1.0f32,
+            segments: 8u64,
+            up: .Some([std.f32.INFINITY, 0.0f32, 0.0f32]),
+        },
+    ))
+}
+
+test "model sweep concave profile scales and twist" {
+    let l_prof = mt_v2s([
+        [0.0f32, 0.0f32],
+        [2.0f32, 0.0f32],
+        [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32],
+        [1.0f32, 2.0f32],
+        [0.0f32, 2.0f32],
+    ])
+    let path2: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 2.0f32]]
+    let g = ba_shape.model.sweep_with(l_prof, path2, ba_shape.model.SweepOptions {})?
+    let r = mt_solid(g.clone(), 2i64, 0i64)?
+    assert g.positions.len() == 12u64
+    assert g.indices.len() == 20u64
+    mt_near(r.signed_volume ?? 0.0f64, 6.0f64, 1e-4f64)
+    let (lo, hi) = mt_bounds(g)
+    mt_near(lo[0], 0.0f64, 1e-5f64)
+    mt_near(hi[0], 2.0f64, 1e-5f64)
+    mt_near(hi[1], 2.0f64, 1e-5f64)
+    mt_near(hi[2], 2.0f64, 1e-5f64)
+
+    let g2 = ba_shape.model.sweep_with(
+        l_prof,
+        path2,
+        ba_shape.model.SweepOptions { scales: mt_f32s([1.0f32, 0.5f32]) },
+    )?
+    let r2 = mt_solid(g2.clone(), 2i64, 0i64)?
+    mt_near(r2.signed_volume ?? 0.0f64, 3.5f64, 1e-4f64)
+    let (lo2, hi2) = mt_bounds(g2)
+    mt_near(lo2[0], 0.0f64, 1e-5f64)
+    mt_near(hi2[0], 2.0f64, 1e-5f64)
+    mt_near(hi2[1], 2.0f64, 1e-5f64)
+
+    let diamond = mt_v2s([
+        [0.0f32, 1.0f32],
+        [1.0f32, 0.0f32],
+        [0.0f32, -1.0f32],
+        [-1.0f32, 0.0f32],
+    ])
+    let hp: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let blade = ba_shape.model.sweep_with(
+        diamond,
+        hp,
+        ba_shape.model.SweepOptions {
+            scales_xy: mt_v2s([[1.0f32, 0.25f32], [1.0f32, 0.25f32]]),
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let rb = mt_solid(blade.clone(), 2i64, 0i64)?
+    mt_near(rb.signed_volume ?? 0.0f64, 0.5f64, 1e-4f64)
+    let (blo, bhi) = mt_bounds(blade)
+    mt_near(blo[0], 0.0f64, 1e-5f64)
+    mt_near(bhi[0], 1.0f64, 1e-5f64)
+    mt_near(blo[1], -1.0f64, 1e-5f64)
+    mt_near(bhi[1], 1.0f64, 1e-5f64)
+    mt_near(blo[2], -0.25f64, 1e-5f64)
+    mt_near(bhi[2], 0.25f64, 1e-5f64)
+
+    let tip = ba_shape.model.sweep_with(
+        diamond,
+        hp,
+        ba_shape.model.SweepOptions {
+            scales_xy: mt_v2s([[1.0f32, 0.25f32], [0.0f32, 0.0f32]]),
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    mt_solid(tip.clone(), 2i64, 0i64)?
+    assert tip.positions.len() == 5u64
+    assert mt_count_pos(tip.clone(), 1.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+    let tn = mt_vertex_normals(tip.clone())
+    let tvi = mt_find_pos(tip.clone(), 1.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    assert tn[tvi].x > 0.5f64
+
+    let wide = mt_v2s([
+        [-1.0f32, 0.0f32],
+        [0.0f32, -0.5f32],
+        [1.0f32, 0.0f32],
+        [0.0f32, 0.5f32],
+    ])
+    let zp: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    let twisted = ba_shape.model.sweep_with(
+        wide,
+        zp,
+        ba_shape.model.SweepOptions { twist_deg: 90.0f32 },
+    )?
+    mt_solid(twisted.clone(), 2i64, 0i64)?
+    assert twisted.positions.len() == 8u64
+    assert mt_count_pos(twisted.clone(), 0.0f32, 0.5f32, 0.0f32, 1e-4f32) == 1u64
+    assert mt_count_pos(twisted, -0.5f32, 0.0f32, 1.0f32, 1e-4f32) == 1u64
+
+    let loop_path = mt_circle_path(8u64, 1.0f64, 0.0f32)
+    let closed_twist = ba_shape.model.sweep_with(
+        diamond,
+        loop_path.view_of(),
+        ba_shape.model.SweepOptions {
+            scales: Vec.filled<f32>(8u64, 0.2f32),
+            twist_deg: 360.0f32,
+            closed: true,
+        },
+    )?
+    let rc = mt_solid(closed_twist.clone(), 0i64, 1i64)?
+    assert (rc.signed_volume ?? 0.0f64) > 0.0f64
+    let (clo, chi) = mt_bounds(closed_twist)
+    assert std.f64.abs(clo[2]) <= 0.21f64 && std.f64.abs(chi[2]) <= 0.21f64
+
+    let path3: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 2.0f32],
+    ]
+    let per_twist = ba_shape.model.sweep_with(
+        wide,
+        path3,
+        ba_shape.model.SweepOptions { twists_deg: mt_f32s([0.0f32, 90.0f32, 180.0f32]) },
+    )?
+    mt_solid(per_twist.clone(), 2i64, 0i64)?
+    assert mt_count_pos(per_twist.clone(), 0.0f32, 0.5f32, 0.0f32, 1e-4f32) == 1u64
+    assert mt_count_pos(per_twist.clone(), -0.5f32, 0.0f32, 1.0f32, 1e-4f32) == 1u64
+    assert mt_count_pos(per_twist, 0.0f32, -0.5f32, 2.0f32, 1e-4f32) == 1u64
+
+    let sq = mt_v2s([
+        [-1.0f32, -1.0f32],
+        [1.0f32, -1.0f32],
+        [1.0f32, 1.0f32],
+        [-1.0f32, 1.0f32],
+    ])
+    let open_sq = ba_shape.model.sweep_with(
+        sq,
+        path2,
+        ba_shape.model.SweepOptions { caps: false },
+    )?
+    mt_open(open_sq.clone(), 8u64, 1u64)?
+    for ti in 0u64..open_sq.indices.len() {
+        let tri = open_sq.indices[ti]
+        let a = ba_shape.dv3_from_arr(open_sq.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(open_sq.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(open_sq.positions[tri[2].to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        let cx = (a.x + b.x + c.x) / 3.0f64
+        let cy = (a.y + b.y + c.y) / 3.0f64
+        assert n.x * cx + n.y * cy > 0.0f64
+    }
+
+    let rect = mt_v2s([
+        [-1.0f32, -0.25f32],
+        [1.0f32, -0.25f32],
+        [1.0f32, 0.25f32],
+        [-1.0f32, 0.25f32],
+    ])
+    let upright = ba_shape.model.sweep_with(
+        rect,
+        hp,
+        ba_shape.model.SweepOptions { up: .Some([0.0f32, 0.0f32, 1.0f32]) },
+    )?
+    let ru = mt_solid(upright.clone(), 2i64, 0i64)?
+    mt_near(ru.signed_volume ?? 0.0f64, 1.0f64, 1e-4f64)
+    let (ulo, uhi) = mt_bounds(upright)
+    mt_near(ulo[1], -1.0f64, 1e-5f64)
+    mt_near(uhi[1], 1.0f64, 1e-5f64)
+    mt_near(ulo[2], -0.25f64, 1e-5f64)
+    mt_near(uhi[2], 0.25f64, 1e-5f64)
+
+    let spindle = ba_shape.model.sweep_with(
+        diamond,
+        path3,
+        ba_shape.model.SweepOptions {
+            scales_xy: mt_v2s([[0.0f32, 0.0f32], [1.0f32, 0.5f32], [0.0f32, 0.0f32]]),
+            caps: false,
+        },
+    )?
+    mt_solid(spindle.clone(), 2i64, 0i64)?
+    assert spindle.positions.len() == 6u64
+    assert spindle.indices.len() == 8u64
+    assert mt_count_pos(spindle.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+    assert mt_count_pos(spindle.clone(), 0.0f32, 0.0f32, 2.0f32, 1e-5f32) == 1u64
+    let spn = mt_vertex_normals(spindle.clone())
+    let sb = mt_find_pos(spindle.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    let st = mt_find_pos(spindle, 0.0f32, 0.0f32, 2.0f32, 1e-5f32)
+    assert spn[sb].z < -0.5f64
+    assert spn[st].z > 0.5f64
+
+    let start_tip = ba_shape.model.sweep_with(
+        diamond,
+        path3,
+        ba_shape.model.SweepOptions {
+            scales_xy: mt_v2s([[0.0f32, 0.0f32], [1.0f32, 0.5f32], [1.0f32, 0.5f32]]),
+        },
+    )?
+    mt_solid(start_tip.clone(), 2i64, 0i64)?
+    assert start_tip.positions.len() == 9u64
+    assert mt_count_pos(start_tip.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+    let stn = mt_vertex_normals(start_tip.clone())
+    let stvi = mt_find_pos(start_tip.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    assert stn[stvi].z < -0.5f64
+
+    let end_tip = ba_shape.model.sweep_with(
+        diamond,
+        path3,
+        ba_shape.model.SweepOptions {
+            scales_xy: mt_v2s([[1.0f32, 0.5f32], [1.0f32, 0.5f32], [0.0f32, 0.0f32]]),
+        },
+    )?
+    mt_solid(end_tip.clone(), 2i64, 0i64)?
+    assert end_tip.positions.len() == 9u64
+    assert mt_count_pos(end_tip.clone(), 0.0f32, 0.0f32, 2.0f32, 1e-5f32) == 1u64
+    let etn = mt_vertex_normals(end_tip.clone())
+    let etvi = mt_find_pos(end_tip, 0.0f32, 0.0f32, 2.0f32, 1e-5f32)
+    assert etn[etvi].z > 0.5f64
+}
+
+test "model sweep rejects invalid options" {
+    let l_prof = mt_v2s([
+        [0.0f32, 0.0f32],
+        [2.0f32, 0.0f32],
+        [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32],
+        [1.0f32, 2.0f32],
+        [0.0f32, 2.0f32],
+    ])
+    let path2: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    let path3: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 2.0f32],
+    ]
+    let loop4: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        path2,
+        ba_shape.model.SweepOptions {
+            scales: mt_f32s([1.0f32, 1.0f32]),
+            scales_xy: mt_v2s([[1.0f32, 1.0f32], [1.0f32, 1.0f32]]),
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        path2,
+        ba_shape.model.SweepOptions {
+            twist_deg: 30.0f32,
+            twists_deg: mt_f32s([0.0f32, 0.0f32]),
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        path2,
+        ba_shape.model.SweepOptions {
+            scales_xy: mt_v2s([[1.0f32, 0.0f32], [1.0f32, 1.0f32]]),
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        path3,
+        ba_shape.model.SweepOptions { scales: mt_f32s([1.0f32, 0.0f32, 1.0f32]) },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        loop4,
+        ba_shape.model.SweepOptions {
+            scales: mt_f32s([0.0f32, 1.0f32, 1.0f32, 1.0f32]),
+            closed: true,
+        },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        path2,
+        ba_shape.model.SweepOptions { scales: mt_f32s([1.0f32]) },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        path2,
+        ba_shape.model.SweepOptions { scales_xy: mt_v2s([[1.0f32, 1.0f32]]) },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        path2,
+        ba_shape.model.SweepOptions { twists_deg: mt_f32s([0.0f32]) },
+    ))
+    let bowtie = mt_v2s([
+        [0.0f32, 0.0f32],
+        [1.0f32, 1.0f32],
+        [1.0f32, 0.0f32],
+        [0.0f32, 1.0f32],
+    ])
+    mt_reject_geom(try ba_shape.model.sweep_with(bowtie, path2, ba_shape.model.SweepOptions {}))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        l_prof,
+        loop4,
+        ba_shape.model.SweepOptions { closed: true, twist_deg: 90.0f32 },
+    ))
+}
+
+test "model loft rings winding caps and closed loop" {
+    let rings = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+    rings.push(mt_square_ring(0.0f32, 0.0f32, 0.0f32, 0.5f32))
+    rings.push(mt_square_ring(0.0f32, 0.0f32, 1.0f32, 0.75f32))
+    rings.push(mt_square_ring(0.0f32, 0.0f32, 2.0f32, 0.4f32))
+    let vessel = ba_shape.model.loft(rings.view_of(), ba_shape.model.LoftOptions {})?
+    let rv = mt_solid(vessel.clone(), 2i64, 0i64)?
+    assert vessel.positions.len() == 12u64
+    assert vessel.indices.len() == 20u64
+    assert (rv.signed_volume ?? 0.0f64) > 0.0f64
+    let (vlo, vhi) = mt_bounds(vessel)
+    mt_near(vlo[0], -0.75f64, 1e-5f64)
+    mt_near(vhi[0], 0.75f64, 1e-5f64)
+    mt_near(vlo[2], 0.0f64, 1e-5f64)
+    mt_near(vhi[2], 2.0f64, 1e-5f64)
+
+    let rings_cw = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+    for i in 0u64..3u64 {
+        let ring = rings[i].clone()
+        ring.reverse()
+        rings_cw.push(ring)
+    }
+    let vessel_cw = ba_shape.model.loft(rings_cw.view_of(), ba_shape.model.LoftOptions {})?
+    let rvcw = mt_solid(vessel_cw.clone(), 2i64, 0i64)?
+    assert vessel_cw.positions.len() == 12u64
+    mt_near(rvcw.signed_volume ?? 0.0f64, rv.signed_volume ?? 0.0f64, 1e-3f64)
+
+    let open_loft = ba_shape.model.loft(rings.view_of(), ba_shape.model.LoftOptions { caps: false })?
+    mt_open(open_loft.clone(), 8u64, 1u64)?
+    assert open_loft.positions.len() == 12u64
+    assert open_loft.indices.len() == 16u64
+    for ti in 0u64..open_loft.indices.len() {
+        let tri = open_loft.indices[ti]
+        let a = ba_shape.dv3_from_arr(open_loft.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(open_loft.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(open_loft.positions[tri[2].to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        let cx = (a.x + b.x + c.x) / 3.0f64
+        let cy = (a.y + b.y + c.y) / 3.0f64
+        assert n.x * cx + n.y * cy > 0.0f64
+    }
+
+    let cup_opts = ba_shape.model.LoftOptions {
+        cap_start: .Some(true),
+        cap_end: .Some(false),
+    }
+    let cup = ba_shape.model.loft(rings.view_of(), cup_opts)?
+    mt_open(cup.clone(), 4u64, 1u64)?
+    assert cup.indices.len() == 18u64
+    for ti in 0u64..cup.indices.len() {
+        let tri = cup.indices[ti]
+        let a = ba_shape.dv3_from_arr(cup.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(cup.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(cup.positions[tri[2].to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        if a.z == 0.0f64 && b.z == 0.0f64 && c.z == 0.0f64 {
+            assert n.z < 0.0f64
+        } else {
+            let cx = (a.x + b.x + c.x) / 3.0f64
+            let cy = (a.y + b.y + c.y) / 3.0f64
+            assert n.x * cx + n.y * cy > 0.0f64
+        }
+    }
+    let cup_cw = ba_shape.model.loft(rings_cw.view_of(), cup_opts)?
+    mt_open(cup_cw.clone(), 4u64, 1u64)?
+    for ti in 0u64..cup_cw.indices.len() {
+        let tri = cup_cw.indices[ti]
+        let a = ba_shape.dv3_from_arr(cup_cw.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(cup_cw.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(cup_cw.positions[tri[2].to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        if a.z == 0.0f64 && b.z == 0.0f64 && c.z == 0.0f64 {
+            assert n.z < 0.0f64
+        } else {
+            let cx = (a.x + b.x + c.x) / 3.0f64
+            let cy = (a.y + b.y + c.y) / 3.0f64
+            assert n.x * cx + n.y * cy > 0.0f64
+        }
+    }
+
+    let loop_rings = Vec.with_capacity<Vec<[f32; 3]>>(8u64)
+    for k in 0u64..8u64 {
+        let th = std.f64.TAU * k.to_f64() / 8.0f64
+        let cth = std.f64.sin_cos(th)
+        let rx = cth.1
+        let ry = cth.0
+        let ring = Vec.with_capacity<[f32; 3]>(4u64)
+        for k2 in 0u64..4u64 {
+            let ph = std.f64.TAU * k2.to_f64() / 4.0f64
+            let cph = std.f64.sin_cos(ph)
+            let rr = 0.4f64 * cph.1
+            let zz = 0.4f64 * cph.0
+            ring.push([(2.0f64 * rx + rr * rx).to_f32(), (2.0f64 * ry + rr * ry).to_f32(), zz.to_f32()])
+        }
+        loop_rings.push(ring)
+    }
+    let handle = ba_shape.model.loft(loop_rings.view_of(), ba_shape.model.LoftOptions { closed: true })?
+    let rh = mt_solid(handle.clone(), 0i64, 1i64)?
+    assert handle.positions.len() == 32u64
+    assert handle.indices.len() == 64u64
+    assert (rh.signed_volume ?? 0.0f64) > 0.0f64
+    let (hlo, hhi) = mt_bounds(handle)
+    mt_near(hlo[2], -0.4f64, 1e-5f64)
+    mt_near(hhi[2], 0.4f64, 1e-5f64)
+    mt_near(hhi[0], 2.4f64, 1e-4f64)
+}
+
+test "model loft pointed rings and Value elliptical rings" {
+    let full_ring = mt_square_ring(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let apex0 = Vec.with_capacity<[f32; 3]>(1u64)
+    apex0.push([0.0f32, 0.0f32, 0.0f32])
+    let apex2 = Vec.with_capacity<[f32; 3]>(1u64)
+    apex2.push([0.0f32, 0.0f32, 2.0f32])
+
+    let start_rings = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    start_rings.push(apex0.clone())
+    start_rings.push(full_ring.clone())
+    let start_cone = ba_shape.model.loft(start_rings.view_of(), ba_shape.model.LoftOptions {})?
+    mt_solid(start_cone.clone(), 2i64, 0i64)?
+    assert start_cone.positions.len() == 5u64
+    assert mt_count_pos(start_cone.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+    let scn = mt_vertex_normals(start_cone.clone())
+    let sci = mt_find_pos(start_cone, 0.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    assert scn[sci].z < -0.5f64
+
+    let end_rings = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    end_rings.push(full_ring.clone())
+    end_rings.push(apex2.clone())
+    let end_cone = ba_shape.model.loft(end_rings.view_of(), ba_shape.model.LoftOptions {})?
+    mt_solid(end_cone.clone(), 2i64, 0i64)?
+    assert end_cone.positions.len() == 5u64
+    assert mt_count_pos(end_cone.clone(), 0.0f32, 0.0f32, 2.0f32, 1e-5f32) == 1u64
+    let ecn = mt_vertex_normals(end_cone.clone())
+    let eci = mt_find_pos(end_cone, 0.0f32, 0.0f32, 2.0f32, 1e-5f32)
+    assert ecn[eci].z > 0.5f64
+
+    let both_rings = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+    both_rings.push(apex0.clone())
+    both_rings.push(full_ring.clone())
+    both_rings.push(apex2.clone())
+    let bicone = ba_shape.model.loft(both_rings.view_of(), ba_shape.model.LoftOptions { caps: false })?
+    mt_solid(bicone.clone(), 2i64, 0i64)?
+    assert bicone.positions.len() == 6u64
+    assert bicone.indices.len() == 8u64
+    let bcn = mt_vertex_normals(bicone.clone())
+    let bci0 = mt_find_pos(bicone.clone(), 0.0f32, 0.0f32, 0.0f32, 1e-5f32)
+    let bci1 = mt_find_pos(bicone, 0.0f32, 0.0f32, 2.0f32, 1e-5f32)
+    assert bcn[bci0].z < -0.5f64
+    assert bcn[bci1].z > 0.5f64
+
+    let collapsed = Vec.with_capacity<[f32; 3]>(4u64)
+    for k in 0u64..4u64 {
+        collapsed.push([0.0f32, 0.0f32, 0.0f32])
+    }
+    let multi_rings = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    multi_rings.push(collapsed)
+    multi_rings.push(full_ring)
+    let multi_cone = ba_shape.model.loft(multi_rings.view_of(), ba_shape.model.LoftOptions {})?
+    mt_solid(multi_cone.clone(), 2i64, 0i64)?
+    assert multi_cone.positions.len() == 5u64
+    assert multi_cone.indices.len() == 6u64
+    assert mt_count_pos(multi_cone, 0.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+
+    let r0 = ba_shape.Value.obj()
+    r0.set("z", ba_shape.Value.float(0.0f64))
+    r0.set("rx", ba_shape.Value.float(0.5f64))
+    r0.set("ry", ba_shape.Value.float(0.25f64))
+    r0.set("n", ba_shape.Value.uint(12u64))
+    r0.set("cx", ba_shape.Value.float(0.5f64))
+    r0.set("cy", ba_shape.Value.float(-0.25f64))
+    let r1 = ba_shape.Value.obj()
+    r1.set("z", ba_shape.Value.float(1.0f64))
+    r1.set("rx", ba_shape.Value.float(0.7f64))
+    r1.set("ry", ba_shape.Value.float(0.35f64))
+    r1.set("n", ba_shape.Value.uint(12u64))
+    r1.set("cx", ba_shape.Value.float(0.5f64))
+    r1.set("cy", ba_shape.Value.float(-0.25f64))
+    let r2 = ba_shape.Value.obj()
+    r2.set("z", ba_shape.Value.float(2.0f64))
+    r2.set("rx", ba_shape.Value.float(0.0f64))
+    r2.set("ry", ba_shape.Value.float(0.0f64))
+    r2.set("n", ba_shape.Value.uint(12u64))
+    r2.set("cx", ba_shape.Value.float(0.5f64))
+    r2.set("cy", ba_shape.Value.float(-0.25f64))
+    let ring_vals = Vec.with_capacity<ba_shape.Value>(3u64)
+    ring_vals.push(r0)
+    ring_vals.push(r1)
+    ring_vals.push(r2)
+    let args: [ba_shape.Value] = [ba_shape.Value.arr(move ring_vals)]
+    let opts_val = ba_shape.Value.obj()
+    let ell = ba_shape.sweep.build("loft", args, opts_val)?
+    mt_solid(ell.clone(), 2i64, 0i64)?
+    assert ell.positions.len() == 25u64
+    assert mt_count_pos(ell.clone(), 0.5f32, -0.25f32, 2.0f32, 1e-4f32) == 1u64
+    let en = mt_vertex_normals(ell.clone())
+    let ei = mt_find_pos(ell.clone(), 0.5f32, -0.25f32, 2.0f32, 1e-4f32)
+    assert en[ei].z > 0.5f64
+    let (elo, ehi) = mt_bounds(ell)
+    mt_near(elo[0], -0.2f64, 1e-4f64)
+    mt_near(ehi[0], 1.2f64, 1e-4f64)
+    mt_near(elo[1], -0.6f64, 1e-4f64)
+    mt_near(ehi[1], 0.1f64, 1e-4f64)
+
+    let e0 = ba_shape.Value.obj()
+    e0.set("z", ba_shape.Value.float(0.0f64))
+    e0.set("rx", ba_shape.Value.float(1.0f64))
+    e0.set("ry", ba_shape.Value.float(1.0f64))
+    e0.set("n", ba_shape.Value.uint(12u64))
+    let e1 = ba_shape.Value.obj()
+    e1.set("z", ba_shape.Value.float(1.0f64))
+    e1.set("rx", ba_shape.Value.float(0.5f64))
+    e1.set("ry", ba_shape.Value.float(0.5f64))
+    e1.set("n", ba_shape.Value.uint(12u64))
+    let open_vals = Vec.with_capacity<ba_shape.Value>(2u64)
+    open_vals.push(e0)
+    open_vals.push(e1)
+    let open_args: [ba_shape.Value] = [ba_shape.Value.arr(move open_vals)]
+    let open_opts = ba_shape.Value.obj()
+    open_opts.set("caps", ba_shape.Value.bool(false))
+    let open_ell = ba_shape.sweep.build("loft", open_args, open_opts)?
+    mt_open(open_ell.clone(), 24u64, 1u64)?
+    assert open_ell.positions.len() == 24u64
+}
+
+test "model loft rejects invalid rings" {
+    let full4 = mt_square_ring(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let full5 = Vec.with_capacity<[f32; 3]>(5u64)
+    for k in 0u64..5u64 {
+        let a = std.f64.TAU * k.to_f64() / 5.0f64
+        let sc = std.f64.sin_cos(a)
+        full5.push([sc.1.to_f32(), sc.0.to_f32(), 1.0f32])
+    }
+    let mismatch = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    mismatch.push(full4.clone())
+    mismatch.push(full5)
+    mt_reject_geom(try ba_shape.model.loft(mismatch.view_of(), ba_shape.model.LoftOptions {}))
+
+    let apex = Vec.with_capacity<[f32; 3]>(1u64)
+    apex.push([0.0f32, 0.0f32, 1.0f32])
+    let interior = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+    interior.push(mt_square_ring(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    interior.push(apex.clone())
+    interior.push(mt_square_ring(0.0f32, 0.0f32, 2.0f32, 1.0f32))
+    mt_reject_geom(try ba_shape.model.loft(interior.view_of(), ba_shape.model.LoftOptions {}))
+
+    let closed_apex = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+    closed_apex.push(apex.clone())
+    closed_apex.push(mt_square_ring(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    closed_apex.push(mt_square_ring(0.0f32, 0.0f32, 1.0f32, 1.0f32))
+    mt_reject_geom(try ba_shape.model.loft(closed_apex.view_of(), ba_shape.model.LoftOptions { closed: true }))
+
+    let all_apex = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    all_apex.push(apex.clone())
+    all_apex.push(apex)
+    mt_reject_geom(try ba_shape.model.loft(all_apex.view_of(), ba_shape.model.LoftOptions {}))
+
+    let collinear = Vec.with_capacity<[f32; 3]>(3u64)
+    collinear.push([0.0f32, 0.0f32, 0.0f32])
+    collinear.push([1.0f32, 0.0f32, 0.0f32])
+    collinear.push([2.0f32, 0.0f32, 0.0f32])
+    let bad_ring = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    bad_ring.push(collinear)
+    bad_ring.push(mt_square_ring(0.0f32, 0.0f32, 1.0f32, 1.0f32))
+    mt_reject_geom(try ba_shape.model.loft(bad_ring.view_of(), ba_shape.model.LoftOptions {}))
+
+    let two_closed = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    two_closed.push(mt_square_ring(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    two_closed.push(mt_square_ring(0.0f32, 0.0f32, 1.0f32, 1.0f32))
+    mt_reject_geom(try ba_shape.model.loft(two_closed.view_of(), ba_shape.model.LoftOptions { closed: true }))
+
+    let empty_ring = Vec.with_capacity<[f32; 3]>(0u64)
+    let empty_rings = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    empty_rings.push(empty_ring)
+    empty_rings.push(mt_square_ring(0.0f32, 0.0f32, 1.0f32, 1.0f32))
+    mt_reject_geom(try ba_shape.model.loft(empty_rings.view_of(), ba_shape.model.LoftOptions {}))
+
+    let huge_ring = ba_shape.Value.obj()
+    huge_ring.set("z", ba_shape.Value.float(0.0f64))
+    huge_ring.set("rx", ba_shape.Value.float(1.0f64))
+    huge_ring.set("ry", ba_shape.Value.float(1.0f64))
+    huge_ring.set("n", ba_shape.Value.uint(4294967296u64))
+    let huge_vals = Vec.with_capacity<ba_shape.Value>(1u64)
+    huge_vals.push(huge_ring)
+    let huge_args: [ba_shape.Value] = [ba_shape.Value.arr(move huge_vals)]
+    mt_reject_geom(try ba_shape.sweep.build("loft", huge_args, ba_shape.Value.obj()))
+
+    let skew_ring = ba_shape.Value.obj()
+    skew_ring.set("z", ba_shape.Value.float(0.0f64))
+    skew_ring.set("rx", ba_shape.Value.float(1.0f64))
+    skew_ring.set("ry", ba_shape.Value.float(0.0f64))
+    skew_ring.set("n", ba_shape.Value.uint(4u64))
+    let skew_vals = Vec.with_capacity<ba_shape.Value>(1u64)
+    skew_vals.push(skew_ring)
+    let skew_args: [ba_shape.Value] = [ba_shape.Value.arr(move skew_vals)]
+    mt_reject_geom(try ba_shape.sweep.build("loft", skew_args, ba_shape.Value.obj()))
+}
+
+test "model spline 3d and 2d open closed and Value options" {
+    let pts3: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 1.0f32],
+        [3.0f32, 1.0f32, 1.0f32],
+    ]
+    let s3 = ba_shape.model.spline_3d(pts3, 8u64, false)?
+    assert s3.len() == 25u64
+    assert s3[0] == pts3[0]
+    assert s3[8] == pts3[1]
+    assert s3[16] == pts3[2]
+    assert s3[24] == pts3[3]
+    mt_near32(s3[12][0], 1.5f32, 1e-4f32)
+    mt_near32(s3[12][1], 0.5f32, 1e-4f32)
+    mt_near32(s3[12][2], 0.5f32, 1e-4f32)
+
+    let pts2: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [1.0f32, 1.0f32], [2.0f32, 0.0f32]]
+    let s2 = ba_shape.model.spline_2d(pts2, 4u64, false)?
+    assert s2.len() == 9u64
+    assert s2[0] == pts2[0]
+    assert s2[4] == pts2[1]
+    assert s2[8] == pts2[2]
+
+    let cp3: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 1.0f32],
+    ]
+    let c3 = ba_shape.model.spline_3d(cp3, 6u64, true)?
+    assert c3.len() == 24u64
+    for i in 0u64..4u64 {
+        assert c3[i * 6u64] == cp3[i]
+    }
+    assert c3[0] != c3[23]
+    let h3 = 1.0f64 / 6.0f64
+    let c3_after = math.DVec3.scale(
+        math.DVec3.sub(
+            math.DVec3.add(
+                math.DVec3.scale(ba_shape.dv3_from_arr(c3[0]), -3.0f64),
+                math.DVec3.scale(ba_shape.dv3_from_arr(c3[1]), 4.0f64),
+            ),
+            ba_shape.dv3_from_arr(c3[2]),
+        ),
+        1.0f64 / (2.0f64 * h3),
+    )
+    let c3_before = math.DVec3.scale(
+        math.DVec3.sub(
+            math.DVec3.add(
+                math.DVec3.scale(ba_shape.dv3_from_arr(c3[0]), 3.0f64),
+                ba_shape.dv3_from_arr(c3[22]),
+            ),
+            math.DVec3.scale(ba_shape.dv3_from_arr(c3[23]), 4.0f64),
+        ),
+        1.0f64 / (2.0f64 * h3),
+    )
+    let c3_la = math.DVec3.length(c3_after)
+    let c3_lb = math.DVec3.length(c3_before)
+    assert c3_la > 0.0f64 && c3_lb > 0.0f64
+    let c3_dot = math.DVec3.dot(c3_after, c3_before) / (c3_la * c3_lb)
+    assert c3_dot > 0.98f64
+
+    let cp3_dup = Vec.with_capacity<[f32; 3]>(5u64)
+    for i in 0u64..4u64 {
+        cp3_dup.push(cp3[i])
+    }
+    cp3_dup.push(cp3[0])
+    let c3d = ba_shape.model.spline_3d(cp3_dup.view_of(), 6u64, true)?
+    assert c3d.len() == 24u64
+    for i in 0u64..24u64 {
+        assert c3d[i] == c3[i]
+    }
+
+    let cp2: [[f32; 2]; 4] = [[1.0f32, 0.0f32], [0.0f32, 1.0f32], [-1.0f32, 0.0f32], [0.0f32, -1.0f32]]
+    let c2 = ba_shape.model.spline_2d(cp2, 5u64, true)?
+    assert c2.len() == 20u64
+    for i in 0u64..4u64 {
+        assert c2[i * 5u64] == cp2[i]
+    }
+    let h2 = 1.0f64 / 5.0f64
+    let c2p0 = math.DVec3.new(c2[0][0].to_f64(), c2[0][1].to_f64(), 0.0f64)
+    let c2p1 = math.DVec3.new(c2[1][0].to_f64(), c2[1][1].to_f64(), 0.0f64)
+    let c2p2 = math.DVec3.new(c2[2][0].to_f64(), c2[2][1].to_f64(), 0.0f64)
+    let c2p18 = math.DVec3.new(c2[18][0].to_f64(), c2[18][1].to_f64(), 0.0f64)
+    let c2p19 = math.DVec3.new(c2[19][0].to_f64(), c2[19][1].to_f64(), 0.0f64)
+    let c2_after = math.DVec3.scale(
+        math.DVec3.sub(
+            math.DVec3.add(math.DVec3.scale(c2p0, -3.0f64), math.DVec3.scale(c2p1, 4.0f64)),
+            c2p2,
+        ),
+        1.0f64 / (2.0f64 * h2),
+    )
+    let c2_before = math.DVec3.scale(
+        math.DVec3.sub(
+            math.DVec3.add(math.DVec3.scale(c2p0, 3.0f64), c2p18),
+            math.DVec3.scale(c2p19, 4.0f64),
+        ),
+        1.0f64 / (2.0f64 * h2),
+    )
+    let c2_la = math.DVec3.length(c2_after)
+    let c2_lb = math.DVec3.length(c2_before)
+    assert c2_la > 0.0f64 && c2_lb > 0.0f64
+    let c2_dot = math.DVec3.dot(c2_after, c2_before) / (c2_la * c2_lb)
+    assert c2_dot > 0.98f64
+
+    let cp2_dup = Vec.with_capacity<[f32; 2]>(5u64)
+    for i in 0u64..4u64 {
+        cp2_dup.push(cp2[i])
+    }
+    cp2_dup.push(cp2[0])
+    let c2d = ba_shape.model.spline_2d(cp2_dup.view_of(), 5u64, true)?
+    assert c2d.len() == 20u64
+    for i in 0u64..20u64 {
+        assert c2d[i] == c2[i]
+    }
+
+    let cp3_val = ba_shape.Value.vec3_list(cp3)
+    let v_args: [ba_shape.Value] = [cp3_val.clone(), ba_shape.Value.uint(6u64), ba_shape.Value.bool(true)]
+    let v_out = ba_shape.sweep.spline(v_args)?
+    assert ba_shape.Value.len(v_out) == 24u64
+    let vp0 = ba_shape.Value.at_or_null(v_out, 0u64)
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(vp0, 0u64)) ?? -9.0f64) == 1.0f64
+    let vp6 = ba_shape.Value.at_or_null(v_out, 6u64)
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(vp6, 1u64)) ?? -9.0f64) == 1.0f64
+    let opt_obj = ba_shape.Value.obj()
+    opt_obj.set("segments", ba_shape.Value.uint(6u64))
+    opt_obj.set("closed", ba_shape.Value.bool(true))
+    let v_args_obj: [ba_shape.Value] = [cp3_val.clone(), opt_obj]
+    let v_out2 = ba_shape.sweep.spline(v_args_obj)?
+    assert ba_shape.Value.len(v_out2) == 24u64
+    let vp2_6 = ba_shape.Value.at_or_null(v_out2, 6u64)
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(vp2_6, 1u64)) ?? -9.0f64) == 1.0f64
+
+    let pts2_val = ba_shape.Value.vec2_list(pts2)
+    let opt2 = ba_shape.Value.obj()
+    opt2.set("subdivs", ba_shape.Value.uint(3u64))
+    opt2.set("closed", ba_shape.Value.bool(false))
+    let v_args2: [ba_shape.Value] = [pts2_val.clone(), opt2]
+    let v2_out = ba_shape.sweep.spline(v_args2)?
+    assert ba_shape.Value.len(v2_out) == 7u64
+    let v2_last = ba_shape.Value.at_or_null(v2_out, 6u64)
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(v2_last, 0u64)) ?? -9.0f64) == 2.0f64
+    let v_args_def: [ba_shape.Value] = [pts2_val]
+    let v2_def = ba_shape.sweep.spline(v_args_def)?
+    assert ba_shape.Value.len(v2_def) == 17u64
+    let v2_first = ba_shape.Value.at_or_null(v2_def, 0u64)
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(v2_first, 0u64)) ?? -9.0f64) == 0.0f64
+}
+
+test "model spline rejects invalid input" {
+    let pts3: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+    ]
+    let pts2: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [1.0f32, 1.0f32], [2.0f32, 0.0f32]]
+    let one3: [[f32; 3]; 1] = [[0.0f32, 0.0f32, 0.0f32]]
+    let two3: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let dup_two: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    let nan3: [[f32; 3]; 2] = [[std.f32.NAN, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let inf3: [[f32; 3]; 2] = [[0.0f32, std.f32.INFINITY, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let nan2: [[f32; 2]; 2] = [[std.f32.NAN, 0.0f32], [1.0f32, 0.0f32]]
+    mt_reject_vec3(try ba_shape.model.spline_3d(pts3, 0u64, false))
+    mt_reject_vec2(try ba_shape.model.spline_2d(pts2, 0u64, false))
+    mt_reject_vec3(try ba_shape.model.spline_3d(one3, 4u64, false))
+    mt_reject_vec3(try ba_shape.model.spline_3d(two3, 4u64, true))
+    mt_reject_vec3(try ba_shape.model.spline_3d(dup_two, 4u64, true))
+    mt_reject_vec3(try ba_shape.model.spline_3d(nan3, 4u64, false))
+    mt_reject_vec3(try ba_shape.model.spline_3d(inf3, 4u64, false))
+    mt_reject_vec2(try ba_shape.model.spline_2d(nan2, 4u64, false))
+    mt_reject_vec3(try ba_shape.model.spline_3d(pts3, std.u64.MAX, false))
+    let pts_val = ba_shape.Value.vec3_list(pts3)
+    let bad_args: [ba_shape.Value] = [pts_val, ba_shape.Value.uint(0u64)]
+    match try ba_shape.sweep.spline(bad_args) {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+}
+
+test "model extrude concave z0 volume holes and bevels" {
+    let l_prof = mt_v2s([
+        [0.0f32, 0.0f32],
+        [2.0f32, 0.0f32],
+        [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32],
+        [1.0f32, 2.0f32],
+        [0.0f32, 2.0f32],
+    ])
+    let no_holes: [Vec<[f32; 2]>] = []
+    let l_solid = ba_shape.model.extrude_2d(
+        l_prof.view_of(),
+        no_holes,
+        0.5f32,
+        ba_shape.model.ExtrudeOptions { z0: 1.5f32 },
+    )?
+    let rl = mt_solid(l_solid.clone(), 2i64, 0i64)?
+    mt_near(rl.signed_volume ?? 0.0f64, 1.5f64, 1e-5f64)
+    assert l_solid.positions.len() == 12u64
+    assert l_solid.indices.len() == 20u64
+    let (llo, lhi) = mt_bounds(l_solid)
+    mt_near(llo[0], 0.0f64, 1e-5f64)
+    mt_near(lhi[0], 2.0f64, 1e-5f64)
+    mt_near(lhi[1], 2.0f64, 1e-5f64)
+    mt_near(llo[2], 1.5f64, 1e-5f64)
+    mt_near(lhi[2], 2.0f64, 1e-5f64)
+
+    let l_cw = l_prof.clone()
+    l_cw.reverse()
+    let l_solid_cw = ba_shape.model.extrude_2d(
+        l_cw.view_of(),
+        no_holes,
+        0.5f32,
+        ba_shape.model.ExtrudeOptions { z0: 1.5f32 },
+    )?
+    let rlc = mt_solid(l_solid_cw.clone(), 2i64, 0i64)?
+    mt_near(rlc.signed_volume ?? 0.0f64, 1.5f64, 1e-5f64)
+    let (lclo, lchi) = mt_bounds(l_solid_cw)
+    mt_near(lclo[0], 0.0f64, 1e-5f64)
+    mt_near(lchi[0], 2.0f64, 1e-5f64)
+    mt_near(lclo[2], 1.5f64, 1e-5f64)
+    mt_near(lchi[2], 2.0f64, 1e-5f64)
+
+    let sq = mt_xy_square_ring(0.0f32, 0.0f32, 1.0f32)
+    let open_walls = ba_shape.model.extrude_2d(
+        sq.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { caps: false },
+    )?
+    mt_open(open_walls.clone(), 8u64, 1u64)?
+    assert open_walls.positions.len() == 8u64
+    assert open_walls.indices.len() == 8u64
+    for ti in 0u64..open_walls.indices.len() {
+        let tri = open_walls.indices[ti]
+        let a = ba_shape.dv3_from_arr(open_walls.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(open_walls.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(open_walls.positions[tri[2].to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        let cx = (a.x + b.x + c.x) / 3.0f64
+        let cy = (a.y + b.y + c.y) / 3.0f64
+        assert n.x * cx + n.y * cy > 0.0f64
+    }
+
+    let outer4 = mt_xy_square_ring(2.0f32, 2.0f32, 2.0f32)
+    let hole1 = mt_xy_square_ring(2.0f32, 2.0f32, 1.0f32)
+    let holes1 = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+    holes1.push(hole1)
+    let plate1 = ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        holes1.view_of(),
+        1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    )?
+    let rp1 = mt_solid(plate1.clone(), 0i64, 1i64)?
+    mt_near(rp1.signed_volume ?? 0.0f64, 12.0f64, 1e-4f64)
+    assert plate1.positions.len() == 16u64
+    assert plate1.indices.len() == 32u64
+    let (p1lo, p1hi) = mt_bounds(plate1.clone())
+    mt_near(p1lo[0], 0.0f64, 1e-5f64)
+    mt_near(p1hi[0], 4.0f64, 1e-5f64)
+    mt_near(p1lo[1], 0.0f64, 1e-5f64)
+    mt_near(p1hi[1], 4.0f64, 1e-5f64)
+    mt_near(p1lo[2], 0.0f64, 1e-5f64)
+    mt_near(p1hi[2], 1.0f64, 1e-5f64)
+    for ti in 0u64..plate1.indices.len() {
+        let tri = plate1.indices[ti]
+        let a = ba_shape.dv3_from_arr(plate1.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(plate1.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(plate1.positions[tri[2].to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        if a.z == b.z && b.z == c.z {
+            if a.z == 0.0f64 {
+                assert n.z < 0.0f64
+            } else {
+                assert n.z > 0.0f64
+            }
+        } else {
+            let cx = (a.x + b.x + c.x) / 3.0f64
+            let cy = (a.y + b.y + c.y) / 3.0f64
+            if std.f64.abs(cx - 2.0f64) <= 1.0f64 + 1e-4f64 && std.f64.abs(cy - 2.0f64) <= 1.0f64 + 1e-4f64 {
+                assert n.x * (2.0f64 - cx) + n.y * (2.0f64 - cy) > 0.0f64
+            } else {
+                assert n.x * (cx - 2.0f64) + n.y * (cy - 2.0f64) > 0.0f64
+            }
+        }
+    }
+
+    let rect = mt_v2s([[0.0f32, 0.0f32], [6.0f32, 0.0f32], [6.0f32, 4.0f32], [0.0f32, 4.0f32]])
+    let holes3 = Vec.with_capacity<Vec<[f32; 2]>>(3u64)
+    holes3.push(mt_xy_square_ring(1.0f32, 1.5f32, 0.5f32))
+    holes3.push(mt_xy_square_ring(3.0f32, 1.5f32, 0.5f32))
+    holes3.push(mt_xy_square_ring(5.0f32, 1.5f32, 0.5f32))
+    let plate3 = ba_shape.model.extrude_2d(
+        rect.view_of(),
+        holes3.view_of(),
+        1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    )?
+    let rp3 = mt_solid(plate3.clone(), -4i64, 3i64)?
+    mt_near(rp3.signed_volume ?? 0.0f64, 21.0f64, 1e-4f64)
+    let (p3lo, p3hi) = mt_bounds(plate3.clone())
+    mt_near(p3lo[0], 0.0f64, 1e-5f64)
+    mt_near(p3hi[0], 6.0f64, 1e-5f64)
+    mt_near(p3lo[1], 0.0f64, 1e-5f64)
+    mt_near(p3hi[1], 4.0f64, 1e-5f64)
+    let hole_cxs: [f64; 3] = [1.0f64, 3.0f64, 5.0f64]
+    for ti in 0u64..plate3.indices.len() {
+        let tri = plate3.indices[ti]
+        let a = ba_shape.dv3_from_arr(plate3.positions[tri[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(plate3.positions[tri[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(plate3.positions[tri[2].to_u64()])
+        let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+        if !(a.z == b.z && b.z == c.z) {
+            let cx = (a.x + b.x + c.x) / 3.0f64
+            let cy = (a.y + b.y + c.y) / 3.0f64
+            let in_hole = false
+            let want_x = 0.0f64
+            let want_y = 0.0f64
+            for hi in 0u64..3u64 {
+                if !in_hole && std.f64.abs(cx - hole_cxs[hi]) <= 0.5f64 + 1e-4f64
+                    && std.f64.abs(cy - 1.5f64) <= 0.5f64 + 1e-4f64
+                {
+                    in_hole = true
+                    want_x = hole_cxs[hi] - cx
+                    want_y = 1.5f64 - cy
+                }
+            }
+            if !in_hole {
+                want_x = cx - 3.0f64
+                want_y = cy - 2.0f64
+            }
+            assert n.x * want_x + n.y * want_y > 0.0f64
+        }
+    }
+
+    let holes_bevel = Vec.with_capacity<Vec<[f32; 2]>>(2u64)
+    holes_bevel.push(mt_xy_square_ring(1.0f32, 2.0f32, 0.5f32))
+    holes_bevel.push(mt_xy_square_ring(3.0f32, 2.0f32, 0.5f32))
+    let bevel1 = ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        holes_bevel.view_of(),
+        1.5f32,
+        ba_shape.model.ExtrudeOptions { z0: 0.5f32, bevel: 0.2f32, bevel_segments: 1u64 },
+    )?
+    let rb1 = mt_solid(bevel1.clone(), -2i64, 2i64)?
+    let v1 = rb1.signed_volume ?? 0.0f64
+    assert v1 < 21.0f64 && v1 > 0.0f64
+    let (b1lo, b1hi) = mt_bounds(bevel1)
+    mt_near(b1lo[2], 0.5f64, 1e-5f64)
+    mt_near(b1hi[2], 2.0f64, 1e-5f64)
+    mt_near(b1lo[0], 0.0f64, 1e-5f64)
+    mt_near(b1hi[0], 4.0f64, 1e-5f64)
+    mt_near(b1lo[1], 0.0f64, 1e-5f64)
+    mt_near(b1hi[1], 4.0f64, 1e-5f64)
+    let bevel3 = ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        holes_bevel.view_of(),
+        1.5f32,
+        ba_shape.model.ExtrudeOptions { z0: 0.5f32, bevel: 0.2f32, bevel_segments: 3u64 },
+    )?
+    let rb3 = mt_solid(bevel3.clone(), -2i64, 2i64)?
+    let v3 = rb3.signed_volume ?? 0.0f64
+    assert v3 > v1 && v3 < 21.0f64
+    let (b3lo, b3hi) = mt_bounds(bevel3)
+    mt_near(b3lo[2], 0.5f64, 1e-5f64)
+    mt_near(b3hi[2], 2.0f64, 1e-5f64)
+    mt_near(b3lo[0], 0.0f64, 1e-5f64)
+    mt_near(b3hi[0], 4.0f64, 1e-5f64)
+}
+
+test "model extrude rejects invalid options and profiles" {
+    let outer4 = mt_xy_square_ring(2.0f32, 2.0f32, 2.0f32)
+    let no_holes: [Vec<[f32; 2]>] = []
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        0.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        -1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        std.f32.NAN,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { z0: std.f32.NAN },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { z0: 3.0e38f32 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { bevel: -0.1f32 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { bevel: 0.5f32, bevel_segments: 1u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { bevel: 0.6f32, bevel_segments: 1u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { bevel: 0.1f32, bevel_segments: 0u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions { bevel: std.f32.NAN },
+    ))
+    let big_holes = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+    big_holes.push(mt_xy_square_ring(2.0f32, 2.0f32, 0.5f32))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        big_holes.view_of(),
+        4.0f32,
+        ba_shape.model.ExtrudeOptions { bevel: 1.0f32, bevel_segments: 1u64 },
+    ))
+    let outside = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+    outside.push(mt_xy_square_ring(5.0f32, 2.0f32, 0.5f32))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        outside.view_of(),
+        1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+    let overlap = Vec.with_capacity<Vec<[f32; 2]>>(2u64)
+    overlap.push(mt_xy_square_ring(1.5f32, 2.0f32, 0.8f32))
+    overlap.push(mt_xy_square_ring(2.5f32, 2.0f32, 0.8f32))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        overlap.view_of(),
+        1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+    let nested = Vec.with_capacity<Vec<[f32; 2]>>(2u64)
+    nested.push(mt_xy_square_ring(2.0f32, 2.0f32, 1.5f32))
+    nested.push(mt_xy_square_ring(2.0f32, 2.0f32, 0.5f32))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outer4.view_of(),
+        nested.view_of(),
+        1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+    let bowtie = mt_v2s([
+        [0.0f32, 0.0f32],
+        [1.0f32, 1.0f32],
+        [1.0f32, 0.0f32],
+        [0.0f32, 1.0f32],
+    ])
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        bowtie.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+    let nan_poly = mt_v2s([
+        [0.0f32, 0.0f32],
+        [1.0f32, 0.0f32],
+        [std.f32.NAN, 1.0f32],
+    ])
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        nan_poly.view_of(),
+        no_holes,
+        1.0f32,
+        ba_shape.model.ExtrudeOptions {},
+    ))
+}
+
+test "model Value builders accept extended options" {
+    let path_v = ba_shape.Value.vec3_list([[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]])
+    let r_items = Vec.with_capacity<ba_shape.Value>(2u64)
+    r_items.push(ba_shape.Value.vec2([2.0f32, 0.5f32]))
+    r_items.push(ba_shape.Value.f32(0.5f32))
+    let tube_args: [ba_shape.Value] = [path_v.clone(), ba_shape.Value.arr(move r_items)]
+    let topts = ba_shape.Value.obj()
+    topts.set("up", ba_shape.Value.vec3([0.0f32, 0.0f32, 1.0f32]))
+    topts.set("segments", ba_shape.Value.uint(8u64))
+    let tg = ba_shape.sweep.build("tube", tube_args, topts)?
+    mt_solid(tg.clone(), 2i64, 0i64)?
+    assert tg.positions.len() == 16u64
+    let (tlo, thi) = mt_bounds(tg)
+    mt_near(tlo[0], 0.0f64, 1e-5f64)
+    mt_near(thi[0], 1.0f64, 1e-5f64)
+    mt_near(tlo[1], -2.0f64, 1e-5f64)
+    mt_near(thi[1], 2.0f64, 1e-5f64)
+    mt_near(tlo[2], -0.5f64, 1e-5f64)
+    mt_near(thi[2], 0.5f64, 1e-5f64)
+
+    let tube_args2: [ba_shape.Value] = [path_v.clone()]
+    let topts2 = ba_shape.Value.obj()
+    topts2.set("radiiXY", ba_shape.Value.vec2_list([[1.0f32, 0.5f32], [0.0f32, 0.0f32]]))
+    topts2.set("segs", ba_shape.Value.uint(6u64))
+    topts2.set("up", ba_shape.Value.vec3([0.0f32, 0.0f32, 1.0f32]))
+    let tg2 = ba_shape.sweep.build("tube", tube_args2, topts2)?
+    mt_solid(tg2.clone(), 2i64, 0i64)?
+    assert tg2.positions.len() == 7u64
+    assert mt_count_pos(tg2, 1.0f32, 0.0f32, 0.0f32, 1e-5f32) == 1u64
+
+    let conflict_items = Vec.with_capacity<ba_shape.Value>(2u64)
+    conflict_items.push(ba_shape.Value.f32(1.0f32))
+    conflict_items.push(ba_shape.Value.f32(1.0f32))
+    let tube_args3: [ba_shape.Value] = [path_v.clone(), ba_shape.Value.arr(move conflict_items)]
+    let topts3 = ba_shape.Value.obj()
+    topts3.set("radiiXY", ba_shape.Value.vec2_list([[1.0f32, 1.0f32], [1.0f32, 1.0f32]]))
+    mt_reject_geom(try ba_shape.sweep.build("tube", tube_args3, topts3))
+
+    let wide_v = ba_shape.Value.vec2_list([
+        [-1.0f32, 0.0f32],
+        [0.0f32, -0.5f32],
+        [1.0f32, 0.0f32],
+        [0.0f32, 0.5f32],
+    ])
+    let path3_v = ba_shape.Value.vec3_list([
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 2.0f32],
+    ])
+    let tw_items = Vec.with_capacity<ba_shape.Value>(3u64)
+    tw_items.push(ba_shape.Value.f32(0.0f32))
+    tw_items.push(ba_shape.Value.f32(90.0f32))
+    tw_items.push(ba_shape.Value.f32(180.0f32))
+    let sopts = ba_shape.Value.obj()
+    sopts.set("twistDeg", ba_shape.Value.arr(move tw_items))
+    let sargs: [ba_shape.Value] = [wide_v.clone(), path3_v]
+    let sg = ba_shape.sweep.build("sweep", sargs, sopts)?
+    mt_solid(sg.clone(), 2i64, 0i64)?
+    assert sg.positions.len() == 12u64
+    assert mt_count_pos(sg.clone(), -0.5f32, 0.0f32, 1.0f32, 1e-4f32) == 1u64
+    assert mt_count_pos(sg, 0.0f32, -0.5f32, 2.0f32, 1e-4f32) == 1u64
+
+    let diamond_v = ba_shape.Value.vec2_list([
+        [0.0f32, 1.0f32],
+        [1.0f32, 0.0f32],
+        [0.0f32, -1.0f32],
+        [-1.0f32, 0.0f32],
+    ])
+    let pair_items = Vec.with_capacity<ba_shape.Value>(2u64)
+    pair_items.push(ba_shape.Value.vec2([1.0f32, 0.25f32]))
+    pair_items.push(ba_shape.Value.vec2([1.0f32, 0.25f32]))
+    let sopts2 = ba_shape.Value.obj()
+    sopts2.set("scale", ba_shape.Value.arr(move pair_items))
+    sopts2.set("up", ba_shape.Value.vec3([0.0f32, 0.0f32, 1.0f32]))
+    let sargs2: [ba_shape.Value] = [diamond_v.clone(), path_v.clone()]
+    let sg2 = ba_shape.sweep.build("sweep", sargs2, sopts2)?
+    let rgs2 = mt_solid(sg2.clone(), 2i64, 0i64)?
+    mt_near(rgs2.signed_volume ?? 0.0f64, 0.5f64, 1e-4f64)
+    let (s2lo, s2hi) = mt_bounds(sg2)
+    mt_near(s2lo[1], -1.0f64, 1e-5f64)
+    mt_near(s2hi[1], 1.0f64, 1e-5f64)
+    mt_near(s2lo[2], -0.25f64, 1e-5f64)
+    mt_near(s2hi[2], 0.25f64, 1e-5f64)
+
+    let l_v = ba_shape.Value.vec2_list([
+        [0.0f32, 0.0f32],
+        [2.0f32, 0.0f32],
+        [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32],
+        [1.0f32, 2.0f32],
+        [0.0f32, 2.0f32],
+    ])
+    let pz = ba_shape.Value.vec3_list([[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 2.0f32]])
+    let scalar_items = Vec.with_capacity<ba_shape.Value>(2u64)
+    scalar_items.push(ba_shape.Value.f32(1.0f32))
+    scalar_items.push(ba_shape.Value.f32(0.5f32))
+    let sopts3 = ba_shape.Value.obj()
+    sopts3.set("scale", ba_shape.Value.arr(move scalar_items))
+    let sargs3: [ba_shape.Value] = [l_v, pz]
+    let sg3 = ba_shape.sweep.build("sweep", sargs3, sopts3)?
+    let rgs3 = mt_solid(sg3, 2i64, 0i64)?
+    mt_near(rgs3.signed_volume ?? 0.0f64, 3.5f64, 1e-4f64)
+
+    let outer = mt_xy_square_ring(2.0f32, 2.0f32, 2.0f32)
+    let hole = mt_xy_square_ring(2.0f32, 2.0f32, 0.5f32)
+    let outer_v = ba_shape.Value.vec2_list(outer.view_of())
+    let hole_v = ba_shape.Value.vec2_list(hole.view_of())
+    let hole_list = Vec.with_capacity<ba_shape.Value>(1u64)
+    hole_list.push(hole_v.clone())
+    let eopts = ba_shape.Value.obj()
+    eopts.set("holes", ba_shape.Value.arr(move hole_list))
+    eopts.set("caps", ba_shape.Value.bool(false))
+    let eargs: [ba_shape.Value] = [outer_v.clone(), ba_shape.Value.float(0.0f64), ba_shape.Value.float(1.5f64)]
+    let eg = ba_shape.extrude.build(eargs, eopts)?
+    mt_open(eg.clone(), 16u64, 2u64)?
+    assert eg.positions.len() == 16u64
+    assert eg.indices.len() == 16u64
+
+    let hole_list2 = Vec.with_capacity<ba_shape.Value>(1u64)
+    hole_list2.push(hole_v.clone())
+    let eopts2 = ba_shape.Value.obj()
+    eopts2.set("holes", ba_shape.Value.arr(move hole_list2))
+    eopts2.set("bevel", ba_shape.Value.float(0.1f64))
+    eopts2.set("bevelSegs", ba_shape.Value.uint(2u64))
+    eopts2.set("caps", ba_shape.Value.bool(true))
+    let eargs2: [ba_shape.Value] = [outer_v.clone(), ba_shape.Value.float(0.0f64), ba_shape.Value.float(1.5f64)]
+    let eg2 = ba_shape.extrude.build(eargs2, eopts2)?
+    let reg2 = mt_solid(eg2.clone(), 0i64, 1i64)?
+    let typed_holes = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+    typed_holes.push(hole)
+    let typed_bevel = ba_shape.model.extrude_2d(
+        outer.view_of(),
+        typed_holes.view_of(),
+        1.5f32,
+        ba_shape.model.ExtrudeOptions { z0: 0.0f32, bevel: 0.1f32, bevel_segments: 2u64 },
+    )?
+    let rtb = mt_solid(typed_bevel, 0i64, 1i64)?
+    mt_near(reg2.signed_volume ?? 0.0f64, rtb.signed_volume ?? 0.0f64, 1e-6f64)
+    let (e2lo, e2hi) = mt_bounds(eg2)
+    mt_near(e2lo[2], 0.0f64, 1e-5f64)
+    mt_near(e2hi[2], 1.5f64, 1e-5f64)
+    mt_near(e2lo[0], 0.0f64, 1e-5f64)
+    mt_near(e2hi[0], 4.0f64, 1e-5f64)
+}
+
+test "model extrude bevel follows quarter circle at multiple segments" {
+    let sq = mt_xy_square_ring(0.0f32, 0.0f32, 2.0f32)
+    let no_holes: [Vec<[f32; 2]>] = []
+    let seg_list: [u64; 2] = [3u64, 4u64]
+    let h = 2.0f64
+    let z0d = 0.0f64
+    let z1d = 1.0f64
+    let b = 0.2f32
+    let bd = b.to_f64()
+    for si in 0u64..2u64 {
+        let segs = seg_list[si]
+        let g = ba_shape.model.extrude_2d(
+            sq.view_of(),
+            no_holes,
+            1.0f32,
+            ba_shape.model.ExtrudeOptions { z0: 0.0f32, bevel: b, bevel_segments: segs },
+        )?
+        let _ = mt_solid(g.clone(), 2i64, 0i64)?
+        let layers = 2u64 * (segs + 1u64)
+        let stride = 4u64
+        assert g.positions.len() == layers * stride
+        let prev_z = 0.0f64
+        let prev_d = 0.0f64
+        for l in 0u64..layers {
+            let p = g.positions[l * stride]
+            let z = p[2].to_f64()
+            let d = p[0].to_f64() + h
+            if l > 0u64 {
+                assert z > prev_z
+            }
+            if l >= 1u64 && l <= segs {
+                assert d < prev_d
+            }
+            if l >= segs + 2u64 {
+                assert d > prev_d
+            }
+            let dz = if l <= segs {
+                z - (z0d + bd)
+            } else {
+                z - (z1d - bd)
+            }
+            let dist = std.f64.sqrt((bd - d) * (bd - d) + dz * dz)
+            mt_near(dist, bd, 1e-5f64)
+            prev_z = z
+            prev_d = d
+        }
+    }
+}
+
+test "model extrude bevel rejects overlapping contour and tiny widths" {
+    let no_holes: [Vec<[f32; 2]>] = []
+    let c_vals: [[f32; 2]; 12] = [
+        [0.0f32, 0.0f32],
+        [6.0f32, 0.0f32],
+        [6.0f32, 3.125f32],
+        [4.0f32, 3.125f32],
+        [4.0f32, 2.0f32],
+        [2.0f32, 2.0f32],
+        [2.0f32, 4.0f32],
+        [4.0f32, 4.0f32],
+        [4.0f32, 2.875f32],
+        [6.0f32, 2.875f32],
+        [6.0f32, 6.0f32],
+        [0.0f32, 6.0f32],
+    ]
+    let c_prof = mt_v2s(c_vals)
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        c_prof.view_of(),
+        no_holes,
+        2.0f32,
+        ba_shape.model.ExtrudeOptions { caps: false, bevel: 0.25f32, bevel_segments: 2u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        c_prof.view_of(),
+        no_holes,
+        2.0f32,
+        ba_shape.model.ExtrudeOptions { caps: true, bevel: 0.25f32, bevel_segments: 2u64 },
+    ))
+    let sq = mt_xy_square_ring(0.0f32, 0.0f32, 1.0f32)
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        sq.view_of(),
+        no_holes,
+        0.125f32,
+        ba_shape.model.ExtrudeOptions { bevel: 1e-8f32, bevel_segments: 1u64 },
+    ))
+}
+
+test "model sweep rejects conflicting duplicate path attributes" {
+    let dup_path: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    ]
+    mt_reject_geom(try ba_shape.model.tube(
+        dup_path,
+        ba_shape.model.TubeOptions { radii: mt_f32s([1.0f32, 1.0f32, 0.0f32]), segments: 8u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.tube(
+        dup_path,
+        ba_shape.model.TubeOptions { radii: mt_f32s([1.0f32, 0.0f32, 1.0f32]), segments: 8u64 },
+    ))
+    let cone = ba_shape.model.tube(
+        dup_path,
+        ba_shape.model.TubeOptions { radii: mt_f32s([1.0f32, 0.0f32, 0.0f32]), segments: 8u64 },
+    )?
+    let _ = mt_solid(cone.clone(), 2i64, 0i64)?
+
+    let tri_loop: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+    ]
+    mt_reject_geom(try ba_shape.model.tube(
+        tri_loop,
+        ba_shape.model.TubeOptions {
+            radii: mt_f32s([1.0f32, 1.0f32, 1.0f32, 0.0f32]),
+            segments: 8u64,
+            closed: true,
+        },
+    ))
+
+    let diamond = mt_v2s([
+        [0.0f32, 1.0f32],
+        [1.0f32, 0.0f32],
+        [0.0f32, -1.0f32],
+        [-1.0f32, 0.0f32],
+    ])
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        diamond,
+        dup_path,
+        ba_shape.model.SweepOptions { scales: mt_f32s([1.0f32, 1.0f32, 0.5f32]) },
+    ))
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        diamond,
+        dup_path,
+        ba_shape.model.SweepOptions { twists_deg: mt_f32s([0.0f32, 0.0f32, 45.0f32]) },
+    ))
+    let loop4: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    let loop5 = Vec.with_capacity<[f32; 3]>(5u64)
+    for i in 0u64..4u64 {
+        loop5.push(loop4[i])
+    }
+    loop5.push(loop4[0])
+    let ok_closed = ba_shape.model.sweep_with(
+        diamond,
+        loop5.view_of(),
+        ba_shape.model.SweepOptions {
+            scales: mt_f32s([0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32]),
+            twists_deg: mt_f32s([0.0f32, 0.0f32, 0.0f32, 0.0f32, 360.0f32]),
+            closed: true,
+        },
+    )?
+    let _ = mt_solid(ok_closed.clone(), 0i64, 1i64)?
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        diamond,
+        loop5.view_of(),
+        ba_shape.model.SweepOptions {
+            scales: mt_f32s([0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32]),
+            twists_deg: mt_f32s([0.0f32, 0.0f32, 0.0f32, 0.0f32, 45.0f32]),
+            closed: true,
+        },
+    ))
+}
+
+test "model closed tube explicit up seam rolls stay bounded and cyclic" {
+    let path_a = Vec.with_capacity<[f32; 3]>(4u64)
+    path_a.push([0.0f32, 0.0f32, 0.0f32])
+    path_a.push([1.0f32, 0.0f32, 1.0f32])
+    path_a.push([-1.0f32, 4.0f32, -3.0f32])
+    path_a.push([1.0f32, 0.0f32, -1.0f32])
+    let ga = ba_shape.model.tube(
+        path_a.view_of(),
+        ba_shape.model.TubeOptions {
+            radius: 0.05f32,
+            segments: 8u64,
+            closed: true,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let _ = mt_solid(ga.clone(), 0i64, 1i64)?
+    let rolls_a = mt_closed_tube_rolls(ga, path_a.view_of(), 8u64)
+    assert mt_max_abs(rolls_a.view_of()) < 65.0f64
+    for rot in 1u64..4u64 {
+        let rp = mt_rotate_path3(path_a.view_of(), rot)
+        let gr = ba_shape.model.tube(
+            rp.view_of(),
+            ba_shape.model.TubeOptions {
+                radius: 0.05f32,
+                segments: 8u64,
+                closed: true,
+                up: .Some([0.0f32, 0.0f32, 1.0f32]),
+            },
+        )?
+        let _ = mt_solid(gr.clone(), 0i64, 1i64)?
+        let rr = mt_closed_tube_rolls(gr, rp.view_of(), 8u64)
+        assert mt_max_abs(rr.view_of()) < 65.0f64
+        mt_check_rolls_cyclic(rolls_a.view_of(), rr.view_of(), rot)
+    }
+
+    let path_b = Vec.with_capacity<[f32; 3]>(4u64)
+    path_b.push([1.0f32, 0.0f32, 0.0f32])
+    path_b.push([0.0f32, 1.0f32, 0.0f32])
+    path_b.push([-1.0f32, 0.0f32, 0.0f32])
+    path_b.push([0.0f32, -1.0f32, 0.0f32])
+    let gb = ba_shape.model.tube(
+        path_b.view_of(),
+        ba_shape.model.TubeOptions {
+            radius: 0.05f32,
+            segments: 8u64,
+            closed: true,
+            up: .Some([4.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let _ = mt_solid(gb.clone(), 0i64, 1i64)?
+    let rolls_b = mt_closed_tube_rolls(gb, path_b.view_of(), 8u64)
+    assert mt_max_abs(rolls_b.view_of()) < 77.0f64
+    for rot in 1u64..4u64 {
+        let rp = mt_rotate_path3(path_b.view_of(), rot)
+        let gr = ba_shape.model.tube(
+            rp.view_of(),
+            ba_shape.model.TubeOptions {
+                radius: 0.05f32,
+                segments: 8u64,
+                closed: true,
+                up: .Some([4.0f32, 0.0f32, 1.0f32]),
+            },
+        )?
+        let _ = mt_solid(gr.clone(), 0i64, 1i64)?
+        let rr = mt_closed_tube_rolls(gr, rp.view_of(), 8u64)
+        assert mt_max_abs(rr.view_of()) < 77.0f64
+        mt_check_rolls_cyclic(rolls_b.view_of(), rr.view_of(), rot)
+    }
+
+    let circle = Vec.with_capacity<[f32; 3]>(16u64)
+    for k in 0u64..16u64 {
+        let a = std.f64.TAU * k.to_f64() / 16.0f64
+        let sc = std.f64.sin_cos(a)
+        circle.push([sc.1.to_f32(), 0.0f32, sc.0.to_f32()])
+    }
+    let gc = ba_shape.model.tube(
+        circle.view_of(),
+        ba_shape.model.TubeOptions {
+            radius: 0.1f32,
+            segments: 8u64,
+            closed: true,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let _ = mt_solid(gc.clone(), 0i64, 1i64)?
+    let rolls_c = mt_closed_tube_rolls(gc, circle.view_of(), 8u64)
+    assert mt_max_abs(rolls_c.view_of()) < 1e-3f64
+}
+
+test "model loft open winding with coplanar first rings" {
+    let hw: [f32; 3] = [0.5f32, 1.0f32, 1.0f32]
+    let zs: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    for wi in 0u64..2u64 {
+        let rings = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+        for i in 0u64..3u64 {
+            let ring = mt_square_ring(0.0f32, 0.0f32, zs[i], hw[i])
+            if wi == 1u64 {
+                ring.reverse()
+            }
+            rings.push(ring)
+        }
+        let g = ba_shape.model.loft(rings.view_of(), ba_shape.model.LoftOptions { caps: false })?
+        let _ = mt_open(g.clone(), 8u64, 1u64)?
+        let checked = 0u64
+        for ti in 0u64..g.indices.len() {
+            let tri = g.indices[ti]
+            let a = ba_shape.dv3_from_arr(g.positions[tri[0].to_u64()])
+            let b = ba_shape.dv3_from_arr(g.positions[tri[1].to_u64()])
+            let c = ba_shape.dv3_from_arr(g.positions[tri[2].to_u64()])
+            if a.z != b.z || b.z != c.z {
+                let n = math.DVec3.cross(math.DVec3.sub(b, a), math.DVec3.sub(c, a))
+                let mx = (a.x + b.x + c.x) / 3.0f64
+                let my = (a.y + b.y + c.y) / 3.0f64
+                assert n.x * mx + n.y * my > 0.0f64
+                checked += 1u64
+            }
+        }
+        assert checked > 0u64
+    }
+}
+
+test "model loft rejects coincident apexes and zero volume sealed shapes" {
+    let apex = Vec.with_capacity<[f32; 3]>(1u64)
+    apex.push([0.0f32, 0.0f32, 0.0f32])
+    let rings = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+    rings.push(apex.clone())
+    rings.push(mt_square_ring(0.0f32, 0.0f32, 1.0f32, 1.0f32))
+    rings.push(apex)
+    mt_reject_geom(try ba_shape.model.loft(rings.view_of(), ba_shape.model.LoftOptions {}))
+
+    let flat = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    flat.push(mt_square_ring(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    flat.push(mt_square_ring(0.0f32, 0.0f32, 0.0f32, 2.0f32))
+    mt_reject_geom(try ba_shape.model.loft(flat.view_of(), ba_shape.model.LoftOptions {}))
+}
+
+test "model loft Value ellipse rejects float32 collapse" {
+    let r0 = ba_shape.Value.obj()
+    r0.set("z", ba_shape.Value.float(0.0f64))
+    r0.set("rx", ba_shape.Value.float(32.0f64))
+    r0.set("ry", ba_shape.Value.float(32.0f64))
+    r0.set("n", ba_shape.Value.uint(4u64))
+    r0.set("cx", ba_shape.Value.float(100000000.0f64))
+    r0.set("cy", ba_shape.Value.float(100000000.0f64))
+    let r1 = ba_shape.Value.obj()
+    r1.set("z", ba_shape.Value.float(10.0f64))
+    r1.set("rx", ba_shape.Value.float(1.0f64))
+    r1.set("ry", ba_shape.Value.float(1.0f64))
+    r1.set("n", ba_shape.Value.uint(4u64))
+    r1.set("cx", ba_shape.Value.float(100000000.0f64))
+    r1.set("cy", ba_shape.Value.float(100000000.0f64))
+    let ring_vals = Vec.with_capacity<ba_shape.Value>(2u64)
+    ring_vals.push(r0)
+    ring_vals.push(r1)
+    let args: [ba_shape.Value] = [ba_shape.Value.arr(move ring_vals)]
+    mt_reject_geom(try ba_shape.sweep.build("loft", args, ba_shape.Value.obj()))
+}
+
+test "model sweep accepts tiny non-zero up vectors" {
+    let hp: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let base1 = ba_shape.model.tube(
+        hp,
+        ba_shape.model.TubeOptions {
+            radius: 0.5f32,
+            segments: 12u64,
+            up: .Some([1.0f32, 1.0f32, 1.0f32]),
+        },
+    )?
+    let small1 = ba_shape.model.tube(
+        hp,
+        ba_shape.model.TubeOptions {
+            radius: 0.5f32,
+            segments: 12u64,
+            up: .Some([1e-14f32, 1e-14f32, 1e-14f32]),
+        },
+    )?
+    mt_geom_near(base1, small1, 1e-5f32)
+
+    let base2 = ba_shape.model.tube(
+        hp,
+        ba_shape.model.TubeOptions {
+            radius: 0.5f32,
+            segments: 12u64,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    )?
+    let small2 = ba_shape.model.tube(
+        hp,
+        ba_shape.model.TubeOptions {
+            radius: 0.5f32,
+            segments: 12u64,
+            up: .Some([0.0f32, 0.0f32, 1e-30f32]),
+        },
+    )?
+    mt_geom_near(base2, small2, 1e-5f32)
+}
+
+priv fn mt_seg_tri_hit(p0: math.DVec3, p1: math.DVec3, a: math.DVec3, b: math.DVec3, c: math.DVec3) -> bool {
+    let d = math.DVec3.sub(p1, p0)
+    let e1 = math.DVec3.sub(b, a)
+    let e2 = math.DVec3.sub(c, a)
+    let h = math.DVec3.cross(d, e2)
+    let det = math.DVec3.dot(e1, h)
+    if std.f64.abs(det) < 1e-15f64 {
+        return false
+    }
+    let inv = 1.0f64 / det
+    let s = math.DVec3.sub(p0, a)
+    let u = inv * math.DVec3.dot(s, h)
+    if u < -1e-12f64 || u > 1.0f64 + 1e-12f64 {
+        return false
+    }
+    let q = math.DVec3.cross(s, e1)
+    let v = inv * math.DVec3.dot(d, q)
+    if v < -1e-12f64 || u + v > 1.0f64 + 1e-12f64 {
+        return false
+    }
+    let t = inv * math.DVec3.dot(e2, q)
+    t > 1e-12f64 && t < 1.0f64 - 1e-12f64
+}
+
+priv fn mt_tris_share_vert(t1: [u32; 3], t2: [u32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            if t1[i] == t2[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mt_count_disjoint_tri_hits(g: ba_shape.Geometry) -> u64 {
+    let hits = 0u64
+    let nt = g.indices.len()
+    for i in 0u64..nt {
+        let t1 = g.indices[i]
+        let a = ba_shape.dv3_from_arr(g.positions[t1[0].to_u64()])
+        let b = ba_shape.dv3_from_arr(g.positions[t1[1].to_u64()])
+        let c = ba_shape.dv3_from_arr(g.positions[t1[2].to_u64()])
+        for j in (i + 1u64)..nt {
+            let t2 = g.indices[j]
+            if mt_tris_share_vert(t1, t2) {
+                continue
+            }
+            let d = ba_shape.dv3_from_arr(g.positions[t2[0].to_u64()])
+            let e = ba_shape.dv3_from_arr(g.positions[t2[1].to_u64()])
+            let f = ba_shape.dv3_from_arr(g.positions[t2[2].to_u64()])
+            if mt_seg_tri_hit(a, b, d, e, f)
+                || mt_seg_tri_hit(b, c, d, e, f)
+                || mt_seg_tri_hit(c, a, d, e, f)
+                || mt_seg_tri_hit(d, e, a, b, c)
+                || mt_seg_tri_hit(e, f, a, b, c)
+                || mt_seg_tri_hit(f, d, a, b, c)
+            {
+                hits += 1u64
+            }
+        }
+    }
+    hits
+}
+
+test "model closed up tube falls back to transport without self-intersection" {
+    let path: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 2.0f32],
+        [1.0f32, 1.0f32, 2.0f32],
+        [2.0f32, 0.0f32, -2.0f32],
+    ]
+    let path_d: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 2.0f32, 1.0f32],
+        [1.0f32, 0.0f32, -1.0f32],
+    ]
+    let path_a: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 1.0f32],
+        [-1.0f32, 4.0f32, -3.0f32],
+        [1.0f32, 0.0f32, -1.0f32],
+    ]
+    let path_b: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    let cases: [([[f32; 3]; 4], [f32; 3]); 4] = [
+        (path, [0.0f32, 0.0f32, 1.0f32]),
+        (path_d, [0.0f32, 0.0f32, 1.0f32]),
+        (path_a, [0.0f32, 0.0f32, 1.0f32]),
+        (path_b, [4.0f32, 0.0f32, 1.0f32]),
+    ]
+    for item in cases {
+        for segs in [3u64, 4u64, 8u64] {
+            let g = ba_shape.model.tube(
+                item.0,
+                ba_shape.model.TubeOptions {
+                    radius: 0.0625f32,
+                    segments: segs,
+                    closed: true,
+                    up: .Some(item.1),
+                },
+            )?
+            let rep = ba_shape.topology.inspect_geometry(g)?
+            assert rep.watertight
+            assert rep.consistent_winding
+            assert rep.euler == 0i64
+            assert mt_count_disjoint_tri_hits(g) == 0u64
+        }
+    }
+    // Unresolvable 180-deg-per-span twist on a closed 3-sided loop must be rejected.
+    let tri_prof: [[f32; 2]; 3] = [[0.1f32, 0.0f32], [-0.05f32, 0.0866f32], [-0.05f32, -0.0866f32]]
+    let tri_path: [[f32; 3]; 3] = [[1.0f32, 0.0f32, 0.0f32], [-0.5f32, 0.866f32, 0.0f32], [-0.5f32, -0.866f32, 0.0f32]]
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        tri_prof,
+        tri_path,
+        ba_shape.model.SweepOptions {
+            twists_deg: [0.0f32, 180.0f32, 0.0f32],
+            closed: true,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    ))
+    // Coplanar quad fold-back across a shared diagonal on a tight chamfer corner.
+    let chamfer_path: [[f32; 3]; 5] = [
+        [10.0f32, 9.75f32, 0.0f32],
+        [9.75f32, 10.0f32, 0.0f32],
+        [0.0f32, 10.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [10.0f32, 0.0f32, 0.0f32],
+    ]
+    mt_reject_geom(try ba_shape.model.tube(
+        chamfer_path,
+        ba_shape.model.TubeOptions {
+            radius: 1.0f32,
+            segments: 3u64,
+            closed: true,
+            up: .Some([1.0f32, 0.0f32, 0.0f32]),
+        },
+    ))
+    let chamfer_ok = ba_shape.model.tube(
+        chamfer_path,
+        ba_shape.model.TubeOptions {
+            radius: 0.25f32,
+            segments: 3u64,
+            closed: true,
+            up: .Some([1.0f32, 0.0f32, 0.0f32]),
+        },
+    )?
+    let crep = ba_shape.topology.inspect_geometry(chamfer_ok)?
+    assert crep.watertight
+    assert crep.consistent_winding
+    assert crep.euler == 0i64
+    assert mt_count_disjoint_tri_hits(chamfer_ok) == 0u64
+}
+
+test "model extrude_2d rejects bevel that flattens one axis at float32 precision" {
+    let outline: [[f32; 2]; 4] = [
+        [16777216.0f32, 0.0f32],
+        [16777232.0f32, 0.0f32],
+        [16777232.0f32, 4.0f32],
+        [16777216.0f32, 4.0f32],
+    ]
+    let holes = Vec.new<Vec<[f32; 2]>>()
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outline,
+        holes.view_of(),
+        2.0f32,
+        ba_shape.model.ExtrudeOptions { caps: false, bevel: 0.25f32, bevel_segments: 1u64 },
+    ))
+    mt_reject_geom(try ba_shape.model.extrude_2d(
+        outline,
+        holes.view_of(),
+        2.0f32,
+        ba_shape.model.ExtrudeOptions { caps: true, bevel: 0.25f32, bevel_segments: 1u64 },
+    ))
+}
+
+test "model Value ellipse rejects radii that underflow float32 to zero" {
+    for bad_r in [1e-50f64, -1e-50f64] {
+        let r0 = ba_shape.Value.obj()
+        r0.set("z", ba_shape.Value.float(0.0f64))
+        r0.set("rx", ba_shape.Value.float(1.0f64))
+        r0.set("ry", ba_shape.Value.float(1.0f64))
+        r0.set("n", ba_shape.Value.uint(4u64))
+        let r1 = ba_shape.Value.obj()
+        r1.set("z", ba_shape.Value.float(1.0f64))
+        r1.set("rx", ba_shape.Value.float(bad_r))
+        r1.set("ry", ba_shape.Value.float(bad_r))
+        r1.set("n", ba_shape.Value.uint(4u64))
+        let ring_vals = Vec.with_capacity<ba_shape.Value>(2u64)
+        ring_vals.push(r0)
+        ring_vals.push(r1)
+        let args: [ba_shape.Value] = [ba_shape.Value.arr(move ring_vals)]
+        mt_reject_geom(try ba_shape.sweep.build("loft", args, ba_shape.Value.obj()))
+    }
+}
+
+test "model closed sweep rejects huge non-whole-turn twists via modulo 360" {
+    let prof: [[f32; 2]; 4] = [
+        [-0.1f32, -0.05f32],
+        [0.1f32, -0.05f32],
+        [0.1f32, 0.05f32],
+        [-0.1f32, 0.05f32],
+    ]
+    let path_dup: [[f32; 3]; 5] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+    ]
+    // 2^62 is exact in f32 and equals 184 deg mod 360.
+    let huge: f32 = 4611686018427387904.0f32
+    let tw: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, huge]
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        prof,
+        path_dup,
+        ba_shape.model.SweepOptions { twists_deg: tw, closed: true },
+    ))
+    let path4: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        prof,
+        path4,
+        ba_shape.model.SweepOptions { twist_deg: huge, closed: true },
+    ))
+}

@@ -113,6 +113,18 @@ priv fn t_dom_handle_in(hs: [ba_core.dom.Handle], h: ba_core.dom.Handle) -> bool
     false
 }
 
+
+priv fn t_dom_glb_json(raw: [u8]) -> Result<std.json.Value, ba_core.Error> {
+    assert raw.len() > 20u64
+    assert std.bytes.starts_with(raw, b"glTF")
+    assert ba_core.load_u32_le(raw, 4u64) == 2u32
+    let json_len = ba_core.load_u32_le(raw, 12u64).to_u64()
+    assert json_len % 4u64 == 0u64
+    assert 20u64 + json_len <= raw.len()
+    assert std.bytes.starts_with(raw[16u64..20u64], b"JSON")
+    ba_core.j_parse_bytes(raw[20u64..20u64 + json_len])
+}
+
 priv fn t_dom_parse_json(s: str) -> Result<std.json.Value, ba_core.dom.ShimError> {
     return ba_core.dom.lift_core(ba_core.j_parse(s))
 }
@@ -1275,6 +1287,155 @@ test "strip fluid trailer handles basim v1 v2 bafluid1 and leaves normal blend u
         assert t_dom_name(reopened, cube)? == "Cube"
         assert reopened.frame() == 1i32
         t_dom_cleanup(dir)
+    }
+}
+
+
+priv fn t_dom_blend_extras_loc(saved: [u8]) -> Result<(u64, u64, u64, u64, i64), ba_core.dom.ShimError> {
+    let owned = ba_core.dom.lift_blend(ba_blend.BlendOwned.parse(saved))?
+    let view = ba_blend.BlendOwned.as_view(owned)
+    let ids = ba_blend.Blend.ids(view, "MA")
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id.id_name() == "ExtrasMat" {
+            if id.follow("id.properties") is .Some(props) {
+                if props.ty == "IDProperty" && props.int("type") == 6i64 {
+                    let members = props.list("data.group")
+                    let mi = 0u64
+                    while mi < members.len() {
+                        let member = members[mi]
+                        if member.ty == "IDProperty" && member.string("name") == "gltf2_extras" {
+                            if member.field("len") is .Some(lf) {
+                                return .Ok((id.old, member.old, lf.offset, member.ptr("data.pointer"), member.int("len")))
+                            }
+                        }
+                        mi += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Err(ba_core.dom.ShimError.invalid("gltf2_extras IDProperty not found"))
+}
+
+test "material gltf2_extras malformed blend blocks rejected by glb export" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let eng = ba_core.dom.NativeEngine.new()?
+        let mat = eng.create(ba_core.dom.Kind.Material, "ExtrasMat")?
+        eng.idprop_set(mat, "gltf2_extras", ba_core.j_str("{\"a\":1}"))?
+        let saved = eng.exact_save()?
+        let loc = t_dom_blend_extras_loc(saved.view_of())?
+        let raw_len = loc.4.to_u64()
+        assert raw_len > 1u64
+
+        let owned_len = ba_core.dom.lift_blend(ba_blend.BlendOwned.parse(saved.view_of()))?
+        let len_patch: [u8; 4] = [3u8, 0u8, 0u8, 0u8]
+        match ba_blend.BlendOwned.patch_bytes_in(mut owned_len, loc.0, loc.1, loc.2, len_patch) {
+            .Ok(_) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let view_len = ba_blend.BlendOwned.as_view(owned_len)
+        assert ba_blend.glb_export_no_fs(view_len).is_err()
+
+        let owned_nul = ba_core.dom.lift_blend(ba_blend.BlendOwned.parse(saved.view_of()))?
+        let nul_patch: [u8; 1] = [65u8]
+        match ba_blend.BlendOwned.patch_bytes_in(mut owned_nul, loc.0, loc.3, raw_len - 1u64, nul_patch) {
+            .Ok(_) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let view_nul = ba_blend.BlendOwned.as_view(owned_nul)
+        assert ba_blend.glb_export_no_fs(view_nul).is_err()
+
+        let eng_dup = ba_core.dom.NativeEngine.new()?
+        let mat_dup = eng_dup.create(ba_core.dom.Kind.Material, "ExtrasMat")?
+        eng_dup.idprop_set(mat_dup, "gltf2_extras", ba_core.j_str("{\"x\":1,\"x\":2}"))?
+        let saved_dup = eng_dup.exact_save()?
+        let owned_dup = ba_core.dom.lift_blend(ba_blend.BlendOwned.parse(saved_dup.view_of()))?
+        let view_dup = ba_blend.BlendOwned.as_view(owned_dup)
+        assert ba_blend.glb_export_no_fs(view_dup).is_err()
+    }
+}
+
+test "material gltf2_extras idproperty survives exact blend roundtrip and glb export" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let eng = ba_core.dom.NativeEngine.new()?
+        let mat = eng.create(ba_core.dom.Kind.Material, "ExtrasMat")?
+        let payload = "{\"overdriveTint\":[1.8,0.35,0.1,1.0],\"nested\":{\"emitter\":\"cyan\",\"levels\":[1,2,3]},\"tags\":[\"a\",\"b\"],\"mixed\":[1,\"two\",true,null,{\"k\":\"v\"}],\"flag\":true,\"none\":null,\"escaped\":\"line\\nquote\\\"slash\\\\tab\\t\",\"nul\":\"a\\u0000b\",\"unicode\":\"h\\u00e9llo \\u2603\",\"pad\":\""
+        let chunk = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+        let pi = 0u64
+        while pi < 80u64 {
+            payload.push(chunk)
+            pi += 1u64
+        }
+        payload.push("\"}")
+        assert payload.len() > 4096u64
+        let parsed = ba_core.j_parse(payload.clone())?
+        eng.idprop_set(mat, "gltf2_extras", ba_core.j_str(payload.clone()))?
+        eng.idprop_set(mat, "cycles", ba_core.j_parse("{\"use_denoising\":true}")?)?
+        eng.idprop_set(mat, "baku_fluid_graph", ba_core.j_str("graph"))?
+        eng.idprop_set(mat, "ba_actor_made", ba_core.j_bool(true))?
+        eng.idprop_set(mat, "ba_actor_part", ba_core.j_str("Body"))?
+        let got = t_dom_json_str(eng.idprop_get(mat, "gltf2_extras")?)
+        assert got == payload
+        assert ba_core.j_eq(ba_core.j_parse(got)?, parsed)
+        assert t_dom_json_str(eng.idprop_get(mat, "baku_fluid_graph")?) == "graph"
+
+        let saved = eng.exact_save()?
+        let reopened = ba_core.dom.NativeEngine.from_bytes(saved.view_of())?
+        let mat2 = reopened.find(ba_core.dom.Kind.Material, "ExtrasMat")?
+        let got2 = t_dom_json_str(reopened.idprop_get(mat2, "gltf2_extras")?)
+        assert got2 == payload
+        assert ba_core.j_eq(ba_core.j_parse(got2)?, parsed)
+        assert t_dom_json_str(reopened.idprop_get(mat2, "ba_actor_part")?) == "Body"
+
+        let owned = ba_blend.BlendOwned.parse(saved.view_of())?
+        let view = ba_blend.BlendOwned.as_view(owned)
+        let glb = ba_blend.glb_export_no_fs(view)?
+        let root = t_dom_glb_json(glb.view_of())?
+        let mats = match ba_core.j_get(root.clone(), "materials") {
+            .Some(v) => v
+            .None => { assert false; ba_core.j_null() }
+        }
+        assert ba_core.j_as_vec(mats.clone()).len() == 1u64
+        let m0 = match ba_core.j_at(mats, 0u64) {
+            .Some(v) => v
+            .None => { assert false; ba_core.j_null() }
+        }
+        let ex = match ba_core.j_get(m0.clone(), "extras") {
+            .Some(v) => v
+            .None => ba_core.j_null()
+        }
+        assert ba_core.j_eq(ex, parsed)
+
+        reopened.idprop_remove(mat2, "gltf2_extras")?
+        assert reopened.idprop_get(mat2, "gltf2_extras").is_err()
+        let saved_removed = reopened.exact_save()?
+        let reopened2 = ba_core.dom.NativeEngine.from_bytes(saved_removed.view_of())?
+        let mat3 = reopened2.find(ba_core.dom.Kind.Material, "ExtrasMat")?
+        assert reopened2.idprop_get(mat3, "gltf2_extras").is_err()
+        assert t_dom_json_str(reopened2.idprop_get(mat3, "baku_fluid_graph")?) == "graph"
+        assert ba_core.j_eq(reopened2.idprop_get(mat3, "cycles")?, ba_core.j_parse("{\"use_denoising\":true}")?)
+        let owned2 = ba_blend.BlendOwned.parse(saved_removed.view_of())?
+        let view2 = ba_blend.BlendOwned.as_view(owned2)
+        let glb2 = ba_blend.glb_export_no_fs(view2)?
+        let root2 = t_dom_glb_json(glb2.view_of())?
+        let mats2 = match ba_core.j_get(root2.clone(), "materials") {
+            .Some(v) => v
+            .None => { assert false; ba_core.j_null() }
+        }
+        let m02 = match ba_core.j_at(mats2, 0u64) {
+            .Some(v) => v
+            .None => { assert false; ba_core.j_null() }
+        }
+        assert !ba_core.j_has(m02, "extras")
     }
 }
 

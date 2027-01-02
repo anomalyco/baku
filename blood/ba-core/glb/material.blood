@@ -2,6 +2,9 @@
 //! is representable here. Never export an arbitrary node from a mixed DAG.
 namespace ba_core.glb
 
+/// Canonical IDProperty name holding glTF material extras as a JSON object string.
+pub const GLTF_EXTRAS_IDPROP: str = "gltf2_extras"
+
 /// A KHR_texture_transform payload: only fields differing from identity are set.
 @derive(Eq)
 pub struct TextureTransform {
@@ -229,6 +232,111 @@ pub struct MaterialNote {
 
 pub fn MaterialNote.default() -> MaterialNote {
     MaterialNote {}
+}
+
+/// Recursively validate a glTF material extras JSON value: finite numbers,
+/// matching object key/value lengths and no duplicate keys in any object.
+priv fn glbmt_validate_extras_value(v: std.json.Value) -> Result<(), ba_core.Error> {
+    match v {
+        .Number { value } => {
+            let x = match ba_core.parse_f64(value.text) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(ba_core.err("glTF material extras contains an invalid JSON number | fix: pass finite JSON numbers")),
+            }
+            if !std.f64.is_finite(x) {
+                return .Err(ba_core.err("glTF material extras contains a non-finite JSON number | fix: pass finite JSON numbers"))
+            }
+            .Ok(())
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                glbmt_validate_extras_value(items[i].clone())?
+            }
+            .Ok(())
+        }
+        .Object { keys, values } => {
+            if keys.len() != values.len() {
+                return .Err(ba_core.err("glTF material extras JSON object is malformed | fix: pass a valid JSON object"))
+            }
+            let seen = std.BTreeMap.new<str, bool>()
+            for i in 0u64..keys.len() {
+                let k = keys[i].clone()
+                if seen.contains(k.clone()) {
+                    return .Err(ba_core.err("glTF material extras contains duplicate JSON key '${k}' | fix: keep each key once per JSON object"))
+                }
+                seen.insert(k.clone(), true)
+                glbmt_validate_extras_value(values[i].clone())?
+            }
+            .Ok(())
+        }
+        .Null => .Ok(())
+        .Bool { value: _ } => .Ok(())
+        .Str { value: _ } => .Ok(())
+    }
+}
+
+/// Parse the canonical gltf2_extras JSON string, requiring a JSON object.
+pub fn parse_material_extras(json: str) -> Result<std.json.Value, ba_core.Error> {
+    let parsed = ba_core.j_parse(json)?
+    if parsed is .Object { keys: _, values: _ } {
+        glbmt_validate_extras_value(parsed.clone())?
+        return .Ok(parsed)
+    }
+    .Err(ba_core.err("glTF material extras must be a JSON object | fix: store a JSON object string in ${GLTF_EXTRAS_IDPROP}"))
+}
+
+priv fn glbmt_non_empty_object(v: std.json.Value) -> Option<std.json.Value> {
+    if v.clone() is .Object { keys, values: _ } {
+        if keys.len() > 0u64 {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Extract a non-empty extras object from a material IDProperty value.
+pub fn material_extras_from_idprop(value: std.json.Value) -> Option<std.json.Value> {
+    match value.clone() {
+        .Str { value: s } => {
+            match parse_material_extras(s) {
+                .Ok(obj) => return glbmt_non_empty_object(obj)
+                .Err(_) => return .None
+            }
+        }
+        .Object { keys: _, values: _ } => return glbmt_non_empty_object(value)
+        _ => return .None
+    }
+}
+
+/// Merge top-level keys of a JSON object patch into an optional base extras object.
+pub fn merge_material_extras(
+    base: Option<std.json.Value>,
+    patch: std.json.Value,
+) -> Result<Option<std.json.Value>, ba_core.Error> {
+    match patch.clone() {
+        .Object { keys, values } => {
+            glbmt_validate_extras_value(patch.clone())?
+            let merged = ba_core.j_obj_empty()
+            match base {
+                .Some(b) => {
+                    if b.clone() is .Object { keys: _, values: _ } {
+                        glbmt_validate_extras_value(b.clone())?
+                        merged = b.clone()
+                    } else {
+                        return .Err(ba_core.err("glTF material extras base must be a JSON object | fix: store a JSON object string in ${GLTF_EXTRAS_IDPROP}"))
+                    }
+                }
+                .None => {}
+            }
+            let i = 0u64
+            while i < keys.len() {
+                ba_core.j_set(mut merged, keys[i].clone(), values[i].clone())
+                i += 1u64
+            }
+            return .Ok(glbmt_non_empty_object(merged))
+        }
+        _ => .Err(ba_core.err("glTF material extras patch must be a JSON object | fix: pass a JSON object"))
+    }
 }
 
 impl Show for MaterialNote {
@@ -1653,7 +1761,16 @@ pub fn Document.material(
         ba_core.j_set(mut material, "name", move ba_core.j_str(note.name))
     }
     match note.extras.clone() {
-        .Some(extras) => ba_core.j_set(mut material, "extras", move extras)
+        .Some(extras) => {
+            if extras is .Object { keys, values: _ } {
+                glbmt_validate_extras_value(extras.clone())?
+                if keys.len() > 0u64 {
+                    ba_core.j_set(mut material, "extras", move extras)
+                }
+            } else {
+                return .Err(ba_core.err("glTF material extras must be a JSON object | fix: store a JSON object"))
+            }
+        }
         .None => {}
     }
     if uv {

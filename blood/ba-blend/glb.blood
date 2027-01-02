@@ -806,7 +806,115 @@ priv fn glb_unit(v: f32, fallback: f32) -> f32 {
     return fallback
 }
 
-priv fn glb_material_value(mut doc: GlbDoc, images: [GlbLoadedImage], mut cache: Map<u64, Option<u64>>, material: Material) -> Result<(std.json.Value, bool), BlendError> {
+priv fn glb_validate_extras_value(v: std.json.Value) -> Result<(), BlendError> {
+    match v {
+        .Number { value } => {
+            let parsed_opt: Option<f64> = try {
+                .Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match parsed_opt {
+                .Some(x) => if !std.f64.is_finite(x) {
+                    return .Err(err_invalid("material gltf2_extras contains a non-finite JSON number"))
+                },
+                .None => return .Err(err_invalid("material gltf2_extras contains an invalid JSON number")),
+            }
+            .Ok(())
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                glb_validate_extras_value(items[i].clone())?
+            }
+            .Ok(())
+        }
+        .Object { keys, values } => {
+            if keys.len() != values.len() {
+                return .Err(err_invalid("material gltf2_extras JSON object is malformed"))
+            }
+            let seen = std.BTreeMap.new<str, bool>()
+            for i in 0u64..keys.len() {
+                let k = keys[i].clone()
+                if seen.contains(k.clone()) {
+                    return .Err(err_invalid("material gltf2_extras contains duplicate JSON key '${k}'"))
+                }
+                seen.insert(k.clone(), true)
+                glb_validate_extras_value(values[i].clone())?
+            }
+            .Ok(())
+        }
+        .Null => .Ok(())
+        .Bool { value: _ } => .Ok(())
+        .Str { value: _ } => .Ok(())
+    }
+}
+
+priv fn glb_material_extras(blend: Blend, material_old: u64) -> Result<Option<std.json.Value>, BlendError> {
+    let .Some(raw) = blend.get(material_old) else {
+        return .Ok(.None)
+    }
+    let .Some(props) = raw.follow("id.properties") else {
+        return .Ok(.None)
+    }
+    if props.ty != "IDProperty" || props.int("type") != 6i64 {
+        return .Ok(.None)
+    }
+    let members = props.list("data.group")
+    let i = 0u64
+    while i < members.len() {
+        let member = members[i]
+        if member.ty == "IDProperty" && member.string("name") == "gltf2_extras" {
+            if member.int("type") != 0i64 {
+                return .Err(err_invalid("material gltf2_extras must be a string IDProperty"))
+            }
+            if member.int("subtype") != 0i64 {
+                return .Err(err_invalid("material gltf2_extras must be a UTF-8 string IDProperty"))
+            }
+            let .Some(raw_bytes) = member.data_bytes("data.pointer") else {
+                return .Err(err_invalid("material gltf2_extras has no data block"))
+            }
+            let bytes = raw_bytes
+            let raw_len = member.int("len")
+            if raw_len <= 0i64 {
+                return .Err(err_invalid("material gltf2_extras has invalid empty or negative length"))
+            }
+            let len = raw_len.to_u64()
+            if len > bytes.len() {
+                return .Err(err_invalid("material gltf2_extras length exceeds data block"))
+            }
+            if bytes[len - 1u64] != 0u8 {
+                return .Err(err_invalid("material gltf2_extras is missing its NUL terminator"))
+            }
+            let bi = 0u64
+            while bi < len - 1u64 {
+                if bytes[bi] == 0u8 {
+                    return .Err(err_invalid("material gltf2_extras contains an embedded NUL byte"))
+                }
+                bi = bi + 1u64
+            }
+            let text = match (try std.text.from_utf8_slice(bytes[0u64..len - 1u64])) {
+                .Ok(s) => s
+                .Err(_) => return .Err(err_invalid("material gltf2_extras is not valid UTF-8")),
+            }
+            let parsed = match (try std.json.Value.parse(text)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(err_invalid("material gltf2_extras is not valid JSON")),
+            }
+            if parsed is .Object { keys, values: _ } {
+                glb_validate_extras_value(parsed.clone())?
+                if keys.len() > 0u64 {
+                    return .Ok(.Some(parsed))
+                }
+                return .Ok(.None)
+            }
+            return .Err(err_invalid("material gltf2_extras must be a JSON object"))
+        }
+        i = i + 1u64
+    }
+    .Ok(.None)
+}
+
+priv fn glb_material_value(mut doc: GlbDoc, images: [GlbLoadedImage], mut cache: Map<u64, Option<u64>>, blend: Blend, material: Material) -> Result<(std.json.Value, bool), BlendError> {
     let tree_opt = Material.nodetree(material)
     let base_color: [f32; 4] = material.base_color
     let metallic_raw: f32 = material.metallic
@@ -882,6 +990,10 @@ priv fn glb_material_value(mut doc: GlbDoc, images: [GlbLoadedImage], mut cache:
     } else if alpha_factor < 1.0f32 {
         value.push("alphaMode", glb_json_str("BLEND"))
     }
+    match glb_material_extras(blend, material.old)? {
+        .Some(extras) => value.push("extras", extras),
+        .None => {}
+    }
     return .Ok((value.finish(), has_base_tex || has_normal_tex))
 }
 
@@ -893,7 +1005,7 @@ priv fn glb_build_materials(mut doc: GlbDoc, blend: Blend, images: [GlbLoadedIma
     while i < mats.len() {
         let material = mats[i]
         let index = doc.materials.len()
-        let pair = glb_material_value(mut doc, images, mut cache, material)?
+        let pair = glb_material_value(mut doc, images, mut cache, blend, material)?
         std.buf.push(mut doc.materials, pair.0)
         doc.mat_tex.push(pair.1)
         out.insert(material.old, index)
