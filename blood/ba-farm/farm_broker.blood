@@ -49,7 +49,7 @@ pub struct BrokerState {
     pub sched: Scheduler, pub peers: Vec<BrokerPeer>, pub grants: Vec<CloudGrant>, pub permits: Vec<CloudPermit>,
     pub waiters: Vec<BrokerWaiter>, pub runs: Vec<BrokerRun>, pub cloud_summary: CloudStatusSummary, pub reason: Option<str>,
     pub stale_rejections: u64, pub cache_used_bytes: u64, pub cache_budget_bytes: u64, pub cache_chunks: u64,
-    pub cache_evictions: u64, pub revoked_peers: Vec<[u8; 32]>, pub changed_seq: u64, pub last_unix_s: u64 = 0u64, pub boot_gen: u64 = 0u64, pub home_persisting: Vec<(u64, u64)> = Vec.new<(u64, u64)>(), pub upload_pins: Vec<([u8; 32], u64, [u8; 32], u64)> = Vec.new<([u8; 32], u64, [u8; 32], u64)>(),
+    pub cache_evictions: u64, pub revoked_peers: Vec<[u8; 32]>, pub changed_seq: u64, pub last_unix_s: u64 = 0u64, pub boot_gen: u64 = 0u64, pub home_persisting: Vec<(u64, u64)> = Vec.new<(u64, u64)>(), pub upload_pins: std.Map<str, BrokerUploadSet> = std.Map.new<str, BrokerUploadSet>(),
 }
 pub struct BrokerTickOut {
     pub events: Vec<SchedEvent>, pub revoked_peers: Vec<[u8; 32]>, pub offline_peers: Vec<[u8; 32]>,

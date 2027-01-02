@@ -325,7 +325,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv, fd: i32) -> Resul
             let ur: Result<bool,FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
                 try { let v = trust_unhost_session(mut t, worker, session.clone())?; .Ok(v) } catch { e => .Err(e) } })
             if !(ur is .Ok(true)) { return (ur, Vec.new<u64>()) }
-            let res = broker_unhost_session_peer(mut st, session.clone(), worker_raw, now_mono_ms())
+            let res = broker_unhost_session_peer(mut st, session.clone(), worker_raw, now_mono_ms()); hm_upload_pin_prune_peer(mut st, s.cas, worker_raw)
             if res.1.len() > 0u64 { let _ = std.sync.Shared.with_mutex(s.cas, { mut c => { for m in res.1 { c.revoke_manifest_for_peer(worker_raw, m) }; true } }) }
             home_dispatch_sched_events(s.net, res.2.view_of())
             for jid in res.0.view_of() { let _ = broker_revoke_swarm_in_lock(st, s.net, s.auth, jid) }

@@ -148,7 +148,7 @@ priv fn ips_unpin(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, owner: st
 priv fn ips_cancel_cleanup(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, net: NetHandle, run_id: Id16, owner: str) -> () needs { std.sys.Clock, std.sys.Fs } {
     let now = now_mono_ms(); let evs = std.sync.Shared.with_mutex(broker, { mut st => {
-        let res1 = broker_cancel_run(mut st, run_id, now); let jid = 0u64
+        let res1 = broker_cancel_run(mut st, run_id, now); for ev in res1.1.view_of() { if ev is .DropLease { peer, .. } { hm_upload_pin_prune_peer(mut st, cas, peer) } }; let jid = 0u64
         for i in 0..st.runs.len() { if id16_eq(st.runs[i].run_id, run_id) { jid = st.runs[i].job_id } }
         if jid != 0u64 { let _ = broker_revoke_swarm_in_lock(st, net, auth, jid) }
         res1.1 } })

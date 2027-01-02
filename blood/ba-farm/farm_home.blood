@@ -204,6 +204,8 @@ priv fn hm_after_events(net: NetHandle, broker: view std.sync.Shared<std.sync.Mu
     events: Vec<SchedEvent>, now_ms: u64) {
     let _ = now_ms; home_dispatch_sched_events(net, events.view_of()); for i in 0..events.len() {
         match events[i] {
+            .DropLease { peer, .. } => { let _ = std.sync.Shared.with_mutex(broker, { mut st => { hm_upload_pin_prune_peer(mut st, cas, peer); true } }) },
+            .LeaseExpired { peer, .. } => { let _ = std.sync.Shared.with_mutex(broker, { mut st => { hm_upload_pin_prune_peer(mut st, cas, peer); true } }) },
             .JobDone { job_id } => hm_revoke_job_full(net, broker, cas, auth, job_id),
             .JobFailed { job_id, task_id: _ } => hm_revoke_job_full(net, broker, cas, auth, job_id),
             .JobCancelled { job_id, pre_dispatch: _ } => hm_revoke_job_full(net, broker, cas, auth, job_id), _ => {}, } } }
@@ -232,15 +234,15 @@ priv fn hm_complete_fail(net: NetHandle, broker: view std.sync.Shared<std.sync.M
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     paths: FarmPaths, pid: u32, peer: [u8; 32], task_id: u64, lease_token: u64, outputs: Vec<WireBlob>,
     run_id: [u8; 16], home_gen: u64, code: str, detail: str, now_ms: u64) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
-    let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id, lease_token, .Retryable, code.clone(), detail.clone(), now_ms) })
+    let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => { let r = broker_fail_task(mut st, peer, task_id, lease_token, .Retryable, code.clone(), detail.clone(), now_ms); hm_upload_pin_prune_peer(mut st, cas, peer); r } })
     let _ = fo; let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: 3u8, run_id, home_gen })
     let _ = outputs; hm_after_events(net, broker, cas, auth, evs, now_ms); home_publish_status_now(broker, paths, pid) }
 priv fn hm_complete_commit(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     paths: FarmPaths, pid: u32, peer: [u8; 32], task_id: u64, lease_token: u64, outputs: Vec<WireBlob>,
     meta: CompleteMeta, now_ms: u64) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
-    let (oc, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_complete_task(mut st, peer, task_id, lease_token,
-        hm_blobs(outputs.clone()), meta.clone(), now_ms) })
+    let brefs = hm_blobs(outputs.clone()); let (oc, evs) = std.sync.Shared.with_mutex(broker, { mut st => { let r = broker_complete_task(mut st, peer, task_id, lease_token,
+        brefs, meta.clone(), now_ms); hm_upload_pin_prune_peer(mut st, cas, peer); r } })
     let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: hm_outcome_tag(oc), run_id: meta.run_id.raw, home_gen: meta.home_gen })
     let _ = outputs; hm_after_events(net, broker, cas, auth, evs, now_ms); home_publish_status_now(broker, paths, pid) }
 priv fn hm_lease_active(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: [u8; 32], task_id: u64, lease_token: u64) -> bool {
@@ -296,9 +298,9 @@ priv fn hm_complete_core(net: NetHandle, broker: view std.sync.Shared<std.sync.M
                     .Ok(dig) => if !ct_eq_32(dig, meta.sha256) { journal_failed = true } else {
                         let commit = JournalCommit { peer, epoch: peer_epoch, lease_token, ordinal: info.ordinal,
                             frame: info.frame, sha256: meta.sha256, len: meta.output_len, format: fmt.clone() }
-                        let res = std.sync.Shared.with_mutex(broker, { mut st =>
-                            broker_commit_journal_atomic(mut st, mut j, commit, peer, task_id, lease_token,
-                                hm_blobs(outputs.clone()), meta.clone(), now_ms) })
+                        let brefs = hm_blobs(outputs.clone()); let res = std.sync.Shared.with_mutex(broker, { mut st =>
+                            let r = broker_commit_journal_atomic(mut st, mut j, commit, peer, task_id, lease_token,
+                                brefs, meta.clone(), now_ms); hm_upload_pin_prune_peer(mut st, cas, peer); r })
                         if res.0 == 0u8 { commit_tag = hm_outcome_tag(res.1); commit_evs = res.2 }
                         else if res.0 == 1u8 { not_active = true } else { journal_failed = true }
                     }, .Err(_) => { journal_failed = true },
@@ -328,14 +330,15 @@ priv fn hm_cloud_entry(move a: hm_CloudArg) -> ()
         NetHandle.close(move net); std.sync.Shared.release_atomic(move stop)
     } }
 priv fn hm_upload_ack_keep(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], sgen: u64,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], sgen: u64, lt: u64,
     digest: [u8; 32], owner: str, ack_ok: bool) -> bool {
+    if lt == 0u64 { return ack_ok }
     std.sync.Shared.with_mutex(broker, { mut st =>
-        if ack_ok && broker_peer_push_ok(st, peer, sgen) { return true }
-        if hm_upload_pin_take(mut st, peer, sgen, digest) && !hm_upload_pin_any(st, peer, digest) {
-            let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_chunk(digest, owner.clone()) })
-        }
-        false
+        let push_ok = broker_peer_push_ok(st, peer, sgen)
+        if ack_ok && push_ok && hm_peer_has_lease(st, peer, lt) { return true }
+        let tk = hm_upload_pin_take(mut st, peer, sgen, lt, digest)
+        if tk.0 && tk.1 { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_chunk(digest, owner.clone()) }) }
+        ack_ok && push_ok
     })
 }
 priv fn hm_push_stream_entry(move a: hm_PushStreamArg) -> () needs { std.sys.Fs, std.sys.Clock } {
@@ -502,15 +505,21 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                             .CompleteTask { task_id, lease_token, outputs, meta } => {
                                 let cm = match complete_meta_decode(meta.view_of()) {
                                     .Ok(v) => v, .Err(m) => {
-                                        hm_upload_pin_transfer(broker, cas, peer, conn_gen, outputs.view_of(), "".clone())
-                                        let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id, lease_token,
-                                            .Retryable, "invalid_meta".clone(), m, now_ms) })
+                                        let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => { let r = broker_fail_task(mut st, peer, task_id, lease_token,
+                                            .Retryable, "invalid_meta".clone(), m, now_ms); hm_upload_pin_prune_peer(mut st, cas, peer); r } })
                                         let _ = fo
                                         let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: 3u8, run_id: [0u8; 16], home_gen: 0u64 })
                                         hm_after_events(net, broker, cas, auth, evs, now_ms); let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid); continue }, }
                                 dirty = true; let cm_rid = cm.run_id; let cm_gen = cm.home_gen
-                                comp_seq = sat_add_u64(comp_seq, 1u64); let cown = "comp:${comp_seq}"
-                                hm_upload_pin_transfer(broker, cas, peer, conn_gen, outputs.view_of(), cown.clone())
+                                if outputs.len() > 1u64 {
+                                    let (atag, evs) = std.sync.Shared.with_mutex(broker, { mut st =>
+                                        let r = if cm_gen != 0u64 && cm_gen == st.boot_gen && broker_task_matches_run(st, task_id, cm_rid) {
+                                            (3u8, broker_fail_task(mut st, peer, task_id, lease_token, .Retryable, "corrupt_frame".clone(), "complete task carried multiple output blobs".clone(), now_ms).1)
+                                        } else { (2u8, Vec.new<SchedEvent>()) }; hm_upload_pin_prune_peer(mut st, cas, peer); r })
+                                    let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: atag, run_id: cm_rid.raw, home_gen: cm_gen })
+                                    hm_after_events(net, broker, cas, auth, evs, now_ms); let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid); continue }
+                                let cown = "".clone(); if outputs.len() == 1u64 { comp_seq = sat_add_u64(comp_seq, 1u64); cown = "comp:${comp_seq}"
+                                    hm_upload_pin_transfer_one(broker, cas, peer, conn_gen, task_id, lease_token, cm_rid, cm_gen, outputs[0].digest, cown.clone()) }
                                 let carg = hm_CompleteArg { net: NetHandle.share(net), broker: std.sync.Shared.share(broker),
                                     cas: std.sync.Shared.share(cas), auth: std.sync.Shared.share(auth), stop: std.sync.Shared.share(stop),
                                     paths: cfg.paths.clone(), pid: cfg.pid, journal_root: cfg.journal_root.clone(),
@@ -521,14 +530,14 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                     .Ok(t) => comp_threads.push_linear(move t),
                                     .Err(e) => { let std.sys.Thread.SpawnError { arg: b, .. } = move e; hm_release_complete_arg(move b)
                                         let (atag, evs) = std.sync.Shared.with_mutex(broker, { mut st =>
-                                            if cm_gen != 0u64 && cm_gen == st.boot_gen && broker_task_matches_run(st, task_id, cm_rid) {
+                                            let r = if cm_gen != 0u64 && cm_gen == st.boot_gen && broker_task_matches_run(st, task_id, cm_rid) {
                                                 (3u8, broker_fail_task(mut st, peer, task_id, lease_token, .Retryable, "complete_spawn".clone(), "cannot schedule complete processing".clone(), now_ms).1)
-                                            } else { (2u8, Vec.new<SchedEvent>()) } })
+                                            } else { (2u8, Vec.new<SchedEvent>()) }; hm_upload_pin_prune_peer(mut st, cas, peer); r })
                                         let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: atag, run_id: cm_rid.raw, home_gen: cm_gen })
                                         hm_after_events(net, broker, cas, auth, evs, now_ms) }, } },
                             .FailTask { task_id, lease_token, failure_tag, code, detail } => {
                                 let kind = hm_failure_kind(failure_tag)
-                                let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id, lease_token, kind, code, detail, now_ms) })
+                                let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => { let r = broker_fail_task(mut st, peer, task_id, lease_token, kind, code, detail, now_ms); hm_upload_pin_prune_peer(mut st, cas, peer); r } })
                                 if fo == .Requeued || fo == .StillRunningHedge || fo == .TaskFailed {
                                     let ex_jobs = broker_revoke_peer_task_cas(broker, cas, peer, task_id)
                                     for jid in ex_jobs.clone() { hm_revoke_swarm_job(net, broker, auth, jid) }
@@ -576,7 +585,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
             let cs = std.sync.Shared.with_mutex(cas, { c => c.stats() }); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
                 let budget = st.cache_budget_bytes; let stale = st.stale_rejections
                 broker_set_local_cache(mut st, cs.used_bytes, budget, cs.chunk_count, cs.evicted_chunks, stale); true })
-            let now_s = now_unix_s(); let tick = std.sync.Shared.with_mutex(broker, { mut st => broker_tick(mut st, now, now_s) })
+            let now_s = now_unix_s(); let tick = std.sync.Shared.with_mutex(broker, { mut st => { let t = broker_tick(mut st, now, now_s); hm_upload_pin_prune_all(mut st, cas); t } })
             hm_after_events(net, broker, cas, auth, tick.events.clone(), now)
             for i in 0..tick.swarm_revoke.len() { hm_revoke_swarm_job(net, broker, auth, tick.swarm_revoke[i]) }
             for i in 0..tick.jobs_done.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_done[i]) }
