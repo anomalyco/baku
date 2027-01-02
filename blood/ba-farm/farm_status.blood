@@ -106,7 +106,8 @@ priv fn st_write_row(mut w: JsonWriter, id: str, hostname: str, label: str, stat
     w.field_u64("cache_budget_bytes", cache_budget); w.field_u64("home_bytes_sent", home_bytes)
     w.field_u64("peer_bytes_transferred", peer_bytes); w.field_u64("cache_hit_bytes", hit_bytes)
     w.field_u64("input_bytes_sent", home_bytes); w.field_null("relay_peer_id"); w.field_u64("outbox_frames", outbox)
-    w.field_str("health_status", if health.len() > 0u64 { health.clone() } else { "unknown".clone() })
+    let hs = if health == "healthy" || health == "unhealthy" || health == "terminated" || health == "unknown" { health.clone() } else { "unknown".clone() }
+    w.field_str("health_status", hs)
     w.field_u64("grace_remaining_s", grace_s); w.field_u64("waiting", queue.len()); w.key("queue"); w.begin_arr()
     for i in 0..queue.len() { w.begin_obj(); w.field_u64("position", queue[i].0); w.field_str("session", queue[i].1.clone()); w.end_obj() }
     w.end_arr(); w.field_u64("stale_rejections", stale); w.field_opt_str("ineligibility", inelig.clone())
@@ -129,7 +130,7 @@ priv fn st_write_job(mut w: JsonWriter, r: BrokerRun, ji: Option<JobInspect>, ca
         let f = r.lanes[i].frames[k]; match last_opt { .None => last_opt = .Some(f), .Some(cur) => if f > cur { last_opt = .Some(f) } }
     } }
     w.begin_obj(); w.field_str("session", r.session_id.clone())
-    w.key("job"); if r.foreground { w.null() } else { match r.job_name.clone() { .Some(j) => w.str(j.clone()), .None => w.null() } }
+    w.key("job"); match r.job_name.clone() { .Some(j) => w.str(j.clone()), .None => w.null() }
     w.field_str("stage", stage); w.field_str("state", state_s)
     w.field_u64("verified", verified); w.field_u64("total", total); w.field_u64("in_flight", in_flight); w.field_u64("retries", retries)
     w.field_u64("stale_rejections", stale); w.field_u64("p2p_attempted", sat_add_u64(r.p2p_succeeded_total, r.p2p_fallbacks_total))
@@ -235,7 +236,7 @@ pub fn status_encode_worker(snap: WorkerStatusSnap, now_unix_ms: u64) -> str {
     w.key("cache"); w.begin_obj(); w.field_u64("used_bytes", snap.cache_used_bytes); w.field_u64("budget_bytes", snap.cache_budget_bytes)
     w.field_u64("chunks", snap.cache_chunks); w.field_u64("evictions", snap.cache_evictions); w.end_obj()
     w.key("workers"); w.begin_arr()
-    st_write_row(mut w, hex_32(snap.id), snap.hostname.clone(), snap.label.clone(), snap.state.clone(), snap.cycles.to_str(),
+    st_write_row(mut w, hex_32(snap.id), snap.hostname.clone(), gpu_os_label(), snap.state.clone(), snap.cycles.to_str(),
         "worker".clone(), snap.conn_info.clone(), snap.leased.clone(), snap.cache_used_bytes, snap.cache_budget_bytes,
         0u64, 0u64, 0u64, snap.outbox_frames, snap.health_status.clone(), 0u64, snap.reason.clone(),
         snap.ineligibility.clone(), snap.bsg1.clone(), snap.stale_rejections, snap.queue.clone())

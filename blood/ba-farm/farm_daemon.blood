@@ -355,12 +355,12 @@ priv fn dm_home_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> nee
     dm_validate_policy(policy.clone())?
     let rp = dm_role_paths(paths.clone(), .Home)?
     let admin_path = rp.0; let lock_path = rp.1; let primary = rp.2
+    let farm_enabled = try { config_get_farm_flag(paths.config_dir.clone())? } catch { e => return .Err(dm_perm(e)) }
+    if !flags.activate && !farm_enabled { return .Ok(0) }
     dm_make_dirs(paths.clone())?
     let lock_fd = dm_lock_acquire(lock_path)?
     let keep_lock = true; defer { if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd) } }
     let trust0 = dm_trust_open(paths.trust_dir.clone(), .Home)?
-    let farm_enabled = try { config_get_farm_flag(paths.config_dir.clone())? } catch { e => return .Err(dm_perm(e)) }
-    if !flags.activate && !farm_enabled { return .Ok(0) }
     if !flags.activate && !trust_has_any_active_peer_or_grant(trust0.clone()) {
         dm_maybe_disable_farm(paths.clone(), .Home)
         dm_eprintln("ba-daemon: farm home trust has no active grants; stopping")
@@ -451,12 +451,12 @@ priv fn dm_worker_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> n
     dm_validate_policy(policy.clone())?
     let rp = dm_role_paths(paths.clone(), .Worker)?
     let admin_path = rp.0; let lock_path = rp.1; let primary = rp.2
+    let farm_enabled = try { config_get_farm_flag(paths.config_dir.clone())? } catch { e => return .Err(dm_perm(e)) }
+    if !flags.activate && !farm_enabled { return .Ok(0) }
     dm_make_dirs(paths.clone())?
     let lock_fd = dm_lock_acquire(lock_path)?
     let keep_lock = true; defer { if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd) } }
     let trust0 = dm_trust_open(paths.trust_dir.clone(), .Worker)?
-    let farm_enabled = try { config_get_farm_flag(paths.config_dir.clone())? } catch { e => return .Err(dm_perm(e)) }
-    if !flags.activate && !farm_enabled { return .Ok(0) }
     let paired0 = trust_peers(trust0.clone()).len() > 0u64
     if !flags.activate && !paired0 {
         dm_maybe_disable_farm(paths.clone(), .Worker)
@@ -481,9 +481,9 @@ priv fn dm_worker_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> n
     let hostname = try { fos_hostname()? } catch { _ => "farm".clone() }
     let cycles: Device = if devices.len() > 0u64 { devices[0u64] } else { .Cpu }
     let snap0 = WorkerStatusSnap { id: self_id, epoch: epoch, pid: FarmOs.getpid(), state: "warming".clone(), reason: .None,
-        stale_rejections: 0u64, hostname: hostname.clone(), label: hostname.clone(), cycles: cycles, bsg1: bsg1.clone(),
+        stale_rejections: 0u64, hostname: hostname.clone(), label: gpu_os_label(), cycles: cycles, bsg1: bsg1.clone(),
         conn_info: ConnInfo.empty(), leased: Vec.new<i32>(), cache_used_bytes: 0u64, cache_budget_bytes: cas_setup.budget,
-        cache_chunks: 0u64, cache_evictions: 0u64, outbox_frames: 0u64, health_status: "ok".clone(),
+        cache_chunks: 0u64, cache_evictions: 0u64, outbox_frames: 0u64, health_status: "unknown".clone(),
         ineligibility: .None, waiting: 0u64, queue: Vec.new<(u64, str)>() }
     let snap_sh = std.sync.Shared.new_mutex(snap0)
     let rpc_sh = std.sync.Shared.new_mutex(WorkerCloudRpc.new())
@@ -535,10 +535,10 @@ priv fn dm_worker_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> n
         dma_worker_serve(srv)
     }
     dm_stop_set(stop_sh)
-    if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd); keep_lock = false }
     match move runner_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
     match move cf_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
     match move watch_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
+    if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd); keep_lock = false }
     if err is .Some(_) { match move pair_opt { .Some(p) => { if p.0 >= 0i32 { let _ = FarmOs.fd_close(p.0) } }, .None => () } }
     NetHandle.close(move nh)
     if !dm_home_broker_live(paths.clone()) { dm_unlink_quiet(paths.status_path()) }
@@ -623,9 +623,9 @@ priv fn dm_ephemeral_body(env: FarmEnv) -> Result<i32,FarmError> needs {
     let hostname = try { fos_hostname()? } catch { _ => "farm".clone() }
     let cycles: Device = if devices.len() > 0u64 { devices[0u64] } else { .Cpu }
     let snap0 = WorkerStatusSnap { id: self_id, epoch: now_s, pid: FarmOs.getpid(), state: "warming".clone(), reason: .None,
-        stale_rejections: 0u64, hostname: hostname.clone(), label: hostname.clone(), cycles: cycles, bsg1: bsg1.clone(),
+        stale_rejections: 0u64, hostname: hostname.clone(), label: gpu_os_label(), cycles: cycles, bsg1: bsg1.clone(),
         conn_info: ConnInfo.empty(), leased: Vec.new<i32>(), cache_used_bytes: 0u64, cache_budget_bytes: cas_setup.budget,
-        cache_chunks: 0u64, cache_evictions: 0u64, outbox_frames: 0u64, health_status: "ok".clone(),
+        cache_chunks: 0u64, cache_evictions: 0u64, outbox_frames: 0u64, health_status: "unknown".clone(),
         ineligibility: .None, waiting: 0u64, queue: Vec.new<(u64, str)>() }
     let snap_sh = std.sync.Shared.new_mutex(snap0)
     let rpc_sh = std.sync.Shared.new_mutex(WorkerCloudRpc.new())

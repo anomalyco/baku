@@ -324,6 +324,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         let host_res: Result<Option<TrustIssuedInvite>,FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
             try { let v = trust_host_session(mut t, worker, session.clone(), addr.clone(), 0u64)?; .Ok(v) } catch { e => .Err(e) } })
         let hosted = match host_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ba_supervisor.farm_generation_grant(s.paths.runtime_root.clone(), session.clone()) is .Err(_) { return .Err(farm_err(.Unavailable, "cannot grant session generation")) }
         let _ = std.sync.Shared.with_mutex(s.broker, { mut st => { dma_clear_revoked(mut st, worker_raw); true } })
         s.net.unrevoke_peer(worker_raw)
         let _ = try { config_set_farm_flag(s.paths.config_dir.clone(), true)?; true } catch { _ => false }
@@ -534,7 +535,10 @@ priv fn dma_worker_op(op: u8, payload: [u8], s: view dm_WorkerSrv) -> Result<dm_
             let stt = std.sync.Shared.with_mutex(s.snap, { sn => sn.state.clone() })
             if stt == "idle" || stt == "busy" || stt == "yielded" { accepted = true; break }
             let ex: Option<str> = std.sync.Shared.with_mutex(s.ctl, { c => if c.exit_gen == gen { Option.Some(c.exit_msg.clone()) } else { Option.None } })
-            match ex { .Some(m) => { failed = true; fail_msg = m }, .None => sleep_ms(20u64) }
+            match ex { .Some(m) => { failed = true; fail_msg = m }, .None => {
+                let rx: Option<str> = std.sync.Shared.with_mutex(s.snap, { sn => sn.reason.clone() })
+                match rx { .Some(m) => if m.len() > 0u64 { failed = true; fail_msg = m } else { sleep_ms(20u64) }, .None => sleep_ms(20u64) }
+            } }
         }
         if accepted {
             let pres: Result<(),FarmError> = std.sync.Shared.with_mutex(s.trust, { mut t =>
@@ -666,8 +670,8 @@ priv fn dma_worker_runner(move a: dm_WRunnerArg) needs {
             if ekind == 1u8 {
                 let home_hash = Hash32 { raw: req.home_addr.id.raw }
                 let _ = std.sync.Shared.with_mutex(a.trust, { mut t =>
-                    try { let v = trust_revoke_home(mut t, home_hash)?; true } catch { _ => false } })
-                dm_maybe_disable_farm(a.paths.clone(), .Worker)
+                    try { let _ = trust_revoke_home(mut t, home_hash)?; true } catch { _ => false } })
+                dm_maybe_disable_farm(a.paths.clone(), .Worker); dm_stop_set(a.stop)
             }
         },
         .None => {},

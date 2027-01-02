@@ -49,6 +49,17 @@ priv fn hm_now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 10000
 priv fn hm_flag_set(flag: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) }) }
 priv fn hm_mixed(p: FarmPolicy) -> bool { match p.mixed { .Some(v) => v, .None => false } }
+priv fn hm_os_label_from_abi(tag: str) -> str {
+    if std.text.starts_with(tag.clone(), "linux") { return "linux".clone() }
+    if std.text.starts_with(tag.clone(), "macos") { return "macos".clone() }
+    if std.text.starts_with(tag.clone(), "windows") { return "windows".clone() }
+    gpu_os_label()
+}
+priv fn hm_peer_label(policy: FarmPolicy, peer: [u8; 32], hostname: str, os_abi: str) -> str {
+    let pid = hex_32(peer)
+    for pair in policy.peer_names { if pair.1.len() > 0u64 && (pair.0 == pid || pair.0 == hostname) { return pair.1.clone() } }
+    hm_os_label_from_abi(os_abi)
+}
 priv fn hm_drop_tag(r: DropReason) -> u8 {
     match r { .Superseded => 0u8, .Cancelled => 1u8, .Expired => 2u8, .Revoked => 3u8, .Crashed => 4u8, .FatalFailure => 5u8 } }
 priv fn hm_wait_tag(r: WaitReason) -> u8 {
@@ -64,8 +75,9 @@ priv fn hm_upload_owner(peer: [u8; 32]) -> str { "upload:${hex_32(peer)}" }
 priv fn hm_run_pin_owner(run_id: Id16) -> str { "run:${run_id.to_hex()}" }
 priv fn hm_send(net: NetHandle, peer: [u8; 32], msg: ControlMsg) -> bool {
     net.send_control(peer, wire_encode_control(msg)) }
-priv fn hm_send_reject(net: NetHandle, home_id: [u8; 32], epoch: u64, peer: [u8; 32], code: str, reason: str) {
-    let msg = ControlMsg.HelloAck { accepted: false, home_id, epoch, code: code.clone(), reason: reason.clone(), meta: Vec.new<u8>() }; let _ = hm_send(net, peer, msg) }
+priv fn hm_send_reject(net: NetHandle, home_id: [u8; 32], epoch: u64, peer: [u8; 32], code: str, reason: str) needs { std.sys.Clock } {
+    let msg = ControlMsg.HelloAck { accepted: false, home_id, epoch, code: code.clone(), reason: reason.clone(), meta: Vec.new<u8>() }
+    let _ = hm_send(net, peer, msg); sleep_ms(30u64) }
 priv fn hm_reap_threads(mut v: Vec<std.sys.Thread<()>>) -> u64 {
     let old = std.mem.replace<Vec<std.sys.Thread<()>>>(mut v, Vec.new_linear<std.sys.Thread<()>>()); let n = 0u64
     old.drain_with { move t => if std.sys.Thread.is_finished(t) { std.sys.Thread.join(move t); n = n + 1u64 } else { v.push_linear(move t) } }; n }
@@ -125,7 +137,8 @@ priv fn hm_auth_hello(cfg: HomeCfg, trust: view std.sync.Shared<std.sync.Mutex<T
         is_cloud: false, invite_id: .None, expires_at_s: 0u64 }
     let tstate = std.sync.Shared.with_mutex(trust, { t => hm_trust_peer_state(t, peer) })
     let brev = std.sync.Shared.with_mutex(broker, { st => st.revoked_peers.contains(peer) })
-    if tstate == 2u8 || brev { out.revoked = true; out.code = "revoked".clone(); out.reason = "peer is revoked".clone(); return out }; if token.len() > 0u64 {
+    if token.len() == 0u64 && (tstate == 2u8 || brev) { out.revoked = true; out.code = "revoked".clone()
+        out.reason = "peer is revoked".clone(); return out }; if token.len() > 0u64 {
         if token.len() != 32u64 { out.code = "unauthorized".clone(); out.reason = "invalid invite token length".clone(); return out }
         let raw: [u8; 32] = [0u8; 32]; for i in 0..32u64 { raw[i] = token[i] }; if hm.ephemeral || hm.role_cloud || msg_is_cloud {
             out.is_cloud = true
@@ -251,7 +264,7 @@ pub fn home_broadcast_revoke(net: NetHandle, peer: [u8; 32], reason: str, events
     let now_ms = hm_now_ms(); let jobs = Vec.new<u64>(); for i in 0..revoked_jobs.len() { if !jobs.contains(revoked_jobs[i]) { jobs.push(revoked_jobs[i]) } }
     let (more_evs, more_jobs) = std.sync.Shared.with_mutex(broker, { mut st => broker_peer_revoke(mut st, peer, now_ms) })
     for i in 0..more_jobs.len() { if !jobs.contains(more_jobs[i]) { jobs.push(more_jobs[i]) } }
-    let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: reason.clone() }); sleep_ms(20u64); net.revoke_peer(peer)
+    let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: reason.clone() }); sleep_ms(20u64); net.disconnect_peer(peer)
     home_dispatch_sched_events(net, events); home_dispatch_sched_events(net, more_evs.view_of()); let owner = hm_upload_owner(peer)
     let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
     let _ = std.sync.Shared.with_mutex(auth, { mut a => a.revoke_peer(peer); true })
@@ -370,10 +383,9 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                     .PeerConnected { peer, conn_gen } => {
                         let now = hm_now_ms(); hm_sess_remove(mut sessions, peer); sessions.push(hm_Sess { peer, conn_gen, authed: false, is_cloud: false, epoch: 0u64,
                             last_rx_ms: now, last_ping_ms: now, ping_nonce: 0u64 })
-                        let tstate = std.sync.Shared.with_mutex(trust, { t => hm_trust_peer_state(t, peer) })
-                        let brev = std.sync.Shared.with_mutex(broker, { st => st.revoked_peers.contains(peer) }); if tstate == 2u8 || brev {
+                        let brev = std.sync.Shared.with_mutex(broker, { st => st.revoked_peers.contains(peer) }); if brev {
                             let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: "revoked".clone() })
-                            hm_revoke_full(net, peer, "revoked".clone(), broker, cas, auth, now); hm_sess_remove(mut sessions, peer); dirty = true } },
+                            sleep_ms(20u64); hm_revoke_full(net, peer, "revoked".clone(), broker, cas, auth, now); hm_sess_remove(mut sessions, peer); dirty = true } },
                     .PeerDisconnected { peer, conn_gen, reason: _ } => {
                         let sidx_opt = hm_sess_index(sessions, peer); match sidx_opt { .Some(sidx) => if sessions[sidx].conn_gen == conn_gen {
                             hm_sess_remove(mut sessions, peer); let now = hm_now_ms(); let lost = Vec.new<u64>(); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
@@ -398,7 +410,11 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                     let hm = match hello_meta_decode(meta) {
                                         .Ok(v) => v, .Err(m) => { hm_send_reject(net, cfg.home_id, cfg.epoch, peer, "protocol".clone(), m); net.disconnect_peer(peer); continue },
                                     }; if gpu_abi_compatible(cfg.bsg1.clone(), hm.bsg1.clone(), hm_mixed(cfg.policy.clone())) is .Err(why) {
-                                        let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_peer_set_ineligible(mut st, peer, Option.Some("abi_mismatch".clone())) })
+                                        let trusted = std.sync.Shared.with_mutex(trust, { t => hm_trust_peer_state(t, peer) == 1u8 })
+                                        let _ = std.sync.Shared.with_mutex(broker, { mut st => {
+                                            if trusted { let _ = broker_peer_set_ineligible(mut st, peer, Option.Some("abi_mismatch".clone())) }
+                                            else { broker_set_reason(mut st, Option.Some("abi_mismatch".clone())) }; true } })
+                                        home_publish_status_now(broker, cfg.paths.clone(), cfg.pid)
                                         hm_send_reject(net, cfg.home_id, cfg.epoch, peer, "abi_mismatch".clone(), why); net.disconnect_peer(peer); continue }
                                     let now_ms = hm_now_ms(); let now_s = now_unix_s()
                                     let aout = hm_auth_hello(cfg.clone(), trust, broker, peer, hm.clone(), invite_token.view_of(), is_cloud, now_ms, now_s); if !aout.ok {
@@ -407,7 +423,8 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                                 code: aout.code.clone(), reason: aout.reason.clone(), meta: Vec.new<u8>() })
                                             hm_revoke_full(net, peer, aout.reason.clone(), broker, cas, auth, now_ms); hm_sess_remove(mut sessions, peer); dirty = true
                                         } else { hm_send_reject(net, cfg.home_id, cfg.epoch, peer, aout.code, aout.reason); net.disconnect_peer(peer) }; continue }
-                                    let bp = BrokerPeer.new(peer, epoch, now_ms); bp.role_cloud = aout.is_cloud; bp.ephemeral = hm.ephemeral; bp.name = hm.peer_name.clone()
+                                    let bp = BrokerPeer.new(peer, epoch, now_ms); bp.role_cloud = aout.is_cloud; bp.ephemeral = hm.ephemeral
+                                    bp.name = hm_peer_label(cfg.policy.clone(), peer, hm.hostname.clone(), os_abi.clone())
                                     bp.hostname = hm.hostname.clone(); bp.bsg1 = hm.bsg1.clone(); bp.devices = hm.devices.clone()
                                     bp.gpu_arch = gpu_arch.clone(); bp.os_abi = os_abi.clone(); bp.cluster_id = cluster_id.clone()
                                     bp.routes = hm.routes.clone(); bp.cache_used = hm.cache_used; bp.cache_budget = hm.cache_budget
@@ -540,6 +557,15 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                 let rp = tick.revoked_peers[i]; hm_sess_remove(mut sessions, rp); hm_revoke_full(net, rp, "cloud_grant_expired".clone(), broker, cas, auth, now); dirty = true }
             if tick.revoked_peers.len() > 0u64 || tick.offline_peers.len() > 0u64 { dirty = true }; let hbms = cfg.heartbeat_ms
             if hbms > 0u64 {
+                let silence = hbms * 3u64; let alive = Vec.new<hm_Sess>(); let dropped = Vec.new<[u8; 32]>()
+                for i in 0..sessions.len() {
+                    if sessions[i].authed && now >= sat_add_u64(sessions[i].last_rx_ms, silence) { dropped.push(sessions[i].peer) }
+                    else { alive.push(sessions[i].clone()) } }
+                if dropped.len() > 0u64 {
+                    sessions = alive
+                    for i in 0..dropped.len() {
+                        let dp = dropped[i]; let _ = std.sync.Shared.with_mutex(broker, { mut st => { let _ = broker_peer_disconnect(mut st, dp, now); true } })
+                        net.disconnect_peer(dp); dirty = true } }
                 for i in 0..sessions.len() {
                     if sessions[i].authed && now >= sessions[i].last_ping_ms + hbms && now >= sessions[i].last_rx_ms + hbms {
                         sessions[i].ping_nonce += 1u64; let nonce = sessions[i].ping_nonce

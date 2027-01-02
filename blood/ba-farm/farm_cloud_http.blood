@@ -76,6 +76,22 @@ priv fn ch_host_ok(host: str, allow_example: bool) -> bool {
     let alpha = true; for i in 0..tld.len() { let b = tld.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { alpha = false } }
     if (!tld.starts_with("xn--") && !alpha) || ch_reserved_tld(tld.clone()) { return false }
     !(!allow_example && labels[labels.len() - 2u64] == "example" && (tld == "com" || tld == "net" || tld == "org")) }
+priv fn ch_host_strict(host: str) -> bool {
+    if host.len() == 0u64 || host.len() > 253u64 { return false }; let labels = std.text.split(host.clone(), "."); if labels.len() < 2u64 { return false }
+    for l in labels.view_of() { let n = l.len(); if n < 1u64 || n > 63u64 || l.byte(0u64) == '-' || l.byte(n - 1u64) == '-' { return false }
+        for i in 0..n { let b = l.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } } }
+    let tld = labels[labels.len() - 1u64].clone(); if tld.len() < 2u64 || ch_reserved_tld(tld.clone()) { return false }
+    let alpha = true; for i in 0..tld.len() { if !(tld.byte(i) >= 'a' && tld.byte(i) <= 'z') { alpha = false } }
+    if !alpha && !tld.starts_with("xn--") { return false }
+    let l2 = labels[labels.len() - 2u64];
+    if labels.len() == 2u64 && l2 == "example" && (tld == "com" || tld == "net" || tld == "org") { return false }; true }
+pub fn http_origin_host(origin: str) -> Option<str> {
+    if !origin.starts_with("https://") || !ch_raw_url_ok(origin.clone()) { return .None }
+    let auth = origin[8u64..origin.len()].clone(); if auth.len() == 0u64 { return .None }
+    let host = if auth.ends_with(":443") { auth[0u64..auth.len() - 4u64].clone() } else { auth.clone() }
+    if host.len() == 0u64 || host.contains(":") || host.contains("@") || host.contains("/") || host.contains("?") || host.contains("#") { return .None }
+    if !ch_host_strict(host.clone()) { return .None }; .Some(host) }
+pub fn http_origin_valid(origin: str) -> bool { http_origin_host(origin) is .Some(_) }
 priv fn ch_raw_url_ok(url: str) -> bool {
     for i in 0..url.len() { let b = url.byte(i); if b <= 0x20u8 || b == 0x7fu8 || b == 0x5cu8 { return false } }; true }
 priv fn ch_authority_has_at(url: str) -> bool {
@@ -118,8 +134,8 @@ priv fn ch_parse_target(url: str, policy: HttpPolicy, allow_example: bool) -> Re
     if scheme == "https" { is_https = true } else if scheme == "http" && is_ext { is_https = false } else { return .Err(if is_ext { ch_err(.Invalid,
         "unsupported extension URL scheme '${scheme}'") } else { ch_bad_origin() }) }
     let host = ch_strip_brackets(u.host.clone()); if host.len() == 0u64 { return .Err(if is_ext { ch_err(.Invalid, "extension URL has empty host") } else { ch_bad_origin() }) }
-    if !is_ext && !ch_host_ok(host.clone(), allow_example) { return .Err(ch_bad_origin()) }; let port = 0u16
-    if !is_ext { if u.port is .Some(_) { return .Err(ch_bad_origin()) }; port = 443u16 }
+    if !is_ext && !ch_host_strict(host.clone()) { return .Err(ch_bad_origin()) }; let port = 0u16
+    if !is_ext { if u.port is .Some(pv) { if pv != 443u16 { return .Err(ch_bad_origin()) } }; port = 443u16 }
     else if u.port is .Some(pv) { if pv == 0u16 { return .Err(ch_err(.Invalid, "port must be greater than zero in extension URL")) }; port = pv }
     else { port = if is_https { 443u16 } else { 80u16 } }
     let base_path = if u.path.len() == 0u64 { "/" } else { u.path.clone() }; let path = if u.query is .Some(q) { "${base_path}?${q}" } else { base_path }
@@ -133,18 +149,16 @@ priv fn ch_parse_target(url: str, policy: HttpPolicy, allow_example: bool) -> Re
             "SSRF blocked: extension URL host '${host}' is a cloud metadata endpoint")) } }
     .Ok(ch_Target { host: host, port: port, path: path, is_https: is_https }) }
 pub fn http_validate_origin(url: str) -> Result<(str, u16, str), FarmError> {
-    if url.len() == 0u64 || !ch_raw_url_ok(url.clone()) || !url.starts_with("https://")
-        || ch_authority_has_at(url.clone()) || ch_has_slash_after_scheme(url.clone()) { return .Err(ch_bad_origin()) }
-    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => .None }
-    let u = match parsed { .Some(v) => v, .None => return .Err(ch_bad_origin()) }
-    if u.scheme != "https" || u.userinfo.len() > 0u64 || u.port is .Some(_) || u.query is .Some(_)
-        || u.fragment is .Some(_) || !ch_host_ok(u.host.clone(), true) { return .Err(ch_bad_origin()) }
-    .Ok((u.host.clone(), 443u16, "https://${u.host}")) }
+    let .Some(host) = http_origin_host(url) else { return .Err(ch_bad_origin()) }; .Ok((host.clone(), 443u16, "https://${host}")) }
 pub fn http_mock_active(env: FarmEnv) -> bool { match env.mock_http { .Some(v) => v.len() > 0u64, .None => false } }
+priv fn ch_status_allowed(s: u16) -> bool {
+    (s >= 200u16 && s <= 299u16) || s == 400u16 || s == 403u16 || s == 404u16 || s == 408u16
+        || s == 409u16 || s == 410u16 || s == 422u16 || s == 429u16 || s == 503u16 }
 priv fn ch_path_norm(p: str) -> str {
     let n = p.len(); if n == 0u64 { return "" }; let end = n; while end > 1u64 && p.byte(end - 1u64) == '/' { end = end - 1u64 }
-    let out = ""; let prev = false
-    for i in 0..end { let b = p.byte(i); if b == '/' { if !prev { out.push_byte('/'); prev = true } } else { out.push_byte(b); prev = false } }; out }
+    let src = p[0u64..end].clone(); if !src.contains("/") { return src }; let lead = src.byte(0u64) == '/'; let out = ""; let first = true
+    for seg in std.text.split(src.clone(), "/") { if seg.len() == 0u64 { continue }; if !first { out.push("/") }; out.push(seg.clone()); first = false }
+    if lead { return "/${out}" }; out }
 priv fn ch_path_abs(p: str) -> bool {
     if p.len() == 0u64 { return false }; if p.byte(0) == '/' { return true }
     if p.len() >= 3u64 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\') { let b = p.byte(0); return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }; false }
@@ -504,7 +518,7 @@ priv fn ch_send_once(env: FarmEnv, policy: HttpPolicy, req: HttpRequest) -> Resu
     let conn = ch_open_conn(target, policy, connect_ms, mock_opt)?; let (conn2, ok) = ch_conn_write(move conn,
         wire, idle_ms); if !ok { ch_conn_close(move conn2); return .Err(ch_conn_err()) }
     let head_t = ch_read_head(move conn2, idle_ms)?; let conn3 = head_t.0; let head = head_t.1; let rest = head_t.2; let status = head.status
-    if !is_ext && status >= 300u16 && status <= 399u16 { ch_conn_close(move conn3); return .Err(ch_proto("provider rejected the request")) }
+    if !is_ext && !ch_status_allowed(status) { ch_conn_close(move conn3); return .Err(ch_proto("provider rejected the request")) }
     let hdrs = head.headers.clone(); let retry = head.retry_after; let loc = head.location.clone();
         let body = ch_collect_body(move conn3, rest, head.cl, head.chunked, head.no_body, idle_ms)?
     if (status == 429u16 || status == 503u16) && !ch_error_ok(body.view_of()) { return .Err(ch_proto("provider rejected the request")) }

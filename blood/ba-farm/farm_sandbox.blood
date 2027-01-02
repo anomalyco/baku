@@ -15,7 +15,7 @@ pub struct GpuSlotPoll {
     pub bypass: bool, pub has_reservation: bool, pub reason: str, pub position: u64,
     pub queued: u64, pub sleep_ms: u64,
 }
-priv struct sb_GpuInfo { pub cycles_worker_version: u32, pub ocio_hash: Hash32, pub gpus: Vec<(u8, str)> }
+priv struct sb_GpuInfo { pub cycles_worker_version: u32, pub ocio_hash: Hash32, pub worker_sha: [u8; 32], pub gpus: Vec<(u8, str)> }
 priv fn sb_io_err(what: str, e: std.sys.IoError) -> FarmError {
     farm_err_at(.Io, "${what}: ${e.kind.message()} (${e.path})", "farm sandbox", "check the path exists, is owned and writable")
 }
@@ -354,7 +354,7 @@ priv fn sb_gpu_parse_info(out: [u8]) -> Result<sb_GpuInfo, str> {
     let version = c.u8()?
     if version != 1u8 { return .Err("GPU probe info format version ${version.to_u64()} is not supported; expected 1") }
     let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?
-    let _ = c.u64_le()?; let _ = c.u64_le()?; let _ = c.bytes32()?; let _ = c.lp_str()?
+    let _ = c.u64_le()?; let _ = c.u64_le()?; let worker_sha = c.bytes32()?; let _ = c.lp_str()?
     let ocio_raw = c.bytes32()?
     let cycles_worker_version = c.u32_le()?
     let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.i32_le()?; let _ = c.lp_str()?
@@ -366,7 +366,7 @@ priv fn sb_gpu_parse_info(out: [u8]) -> Result<sb_GpuInfo, str> {
     let gpus = Vec.with_capacity<(u8, str)>(gpu_count)
     for _ in 0..gpu_count { let code = c.u8()?; let model = c.lp_str()?; gpus.push((code, model)) }
     c.finish()?
-    .Ok(sb_GpuInfo { cycles_worker_version: cycles_worker_version, ocio_hash: Hash32 { raw: ocio_raw }, gpus: gpus })
+    .Ok(sb_GpuInfo { cycles_worker_version: cycles_worker_version, ocio_hash: Hash32 { raw: ocio_raw }, worker_sha: worker_sha, gpus: gpus })
 }
 priv fn sb_env_gpu_off() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("BAKU_GPU") {
@@ -433,8 +433,12 @@ pub fn gpu_probe_local(policy: FarmPolicy, force_cpu: bool) -> Result<(Vec<Devic
     }
     let primary = devices[0u64]
     let gpu_arch = sb_gpu_arch_for(primary, info.gpus.clone())
+    let mixed = match policy.mixed { .Some(v) => v, .None => false }
+    let abi_buf = Vec.with_capacity<u8>(96u64)
+    abi_buf.push_bytes(b"baku/farm/bsg1/abi/1"); abi_buf.push_bytes(sb_BSG1_SCHEMA_HASH); abi_buf.push_bytes(info.worker_sha)
+    if mixed { abi_buf.push_bytes(b"mixed/1") } else { abi_buf.push_bytes(b"native/1") }
     let profile = Bsg1Profile {
-        bsg1_schema_hash: Hash32 { raw: sb_BSG1_SCHEMA_HASH },
+        bsg1_schema_hash: Hash32 { raw: sha256_bytes(abi_buf.view_of()) },
         cycles_worker_version: info.cycles_worker_version,
         ocio_hash: info.ocio_hash.clone(),
         gpu: sb_bsg1_backend(devices.clone()),
@@ -533,8 +537,11 @@ pub fn gpu_abi_compatible(home: Bsg1Profile, worker: Bsg1Profile, allow_mixed: b
     }
     .Ok(())
 }
+pub fn gpu_os_label() -> str {
+    match std.os.target() { .Linux => "linux".clone(), .MacOs => "macos".clone(), .Windows => "windows".clone(), .Wasm => "wasm".clone() }
+}
 pub fn gpu_host_abi_tag() -> str {
-    let os = match std.os.target() { .Linux => "linux", .MacOs => "macos", .Windows => "windows", .Wasm => "wasm" }
+    let os = gpu_os_label()
     let cpu = match std.os.host_cpu() { .X86_64 => "x86_64", .Aarch64 => "aarch64" }
     "${os}-${cpu}"
 }

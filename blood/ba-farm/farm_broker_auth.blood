@@ -394,7 +394,7 @@ pub fn broker_task_spec(spec: RunSpec, frame: i32, manifest_digest: [u8; 32], sc
     TaskSpec { kind: .RenderFrame { frame }, inputs, deps: Vec.new<u64>(), inherit_dep_outputs: false, idempotent: true,
         required_device: .Some(broker_device_kind(spec.recipe.device)),
         gpu_arch: if spec.recipe.device == .Cpu || cloud_only { "".clone() } else { home_gpu_arch.clone() }, os_abi: "".clone(),
-        allow_mixed_gpu: mixed, pinned_worker: pinned, cloud_only, local_only: false, max_retries: .None, allow_peers: allow_peers.clone() }
+        allow_mixed_gpu: mixed, pinned_worker: pinned, cloud_only, local_only: false, max_retries: .Some(4u64), allow_peers: allow_peers.clone() }
 }
 pub fn broker_bake_spec(manifest_digest: [u8; 32], scene_bytes: u64, pinned: [u8; 32], cloud_only: bool) -> TaskSpec {
     let inputs = Vec.new<BlobRef>(); inputs.push(BlobRef { digest: manifest_digest, size: scene_bytes })

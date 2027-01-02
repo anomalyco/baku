@@ -40,7 +40,8 @@ pub struct PodRecord {
     pub reserved_micro: u64, pub started_at_ms: u64, pub last_busy_ms: u64,
     pub next_retry_ms: u64, pub retry_count: u64, pub create_inflight: bool,
     pub terminate_inflight: bool, pub ambiguous_create: bool, pub recovered_orphan: bool,
-    pub peer_id: Option<[u8; 32]>, pub busy: bool, pub drain_sent: bool, pub revoke_sent: bool,
+    pub peer_id: Option<[u8; 32]>, pub busy: bool, pub drain_sent: bool, pub revoke_sent: bool, pub image: str = "",
+    pub keep_warm_until_s: u64 = 0u64,
 }
 @derive(std.Eq)
 pub struct CloudSummary {
@@ -195,8 +196,14 @@ pub fn CloudState.set_pod_meta(mut st: CloudState, tag: str, session: str, invit
         st.pods[i].session = session.clone()
         st.pods[i].invite = invite.clone()
         st.pods[i].keep_warm_s = keep_warm_s
+        st.pods[i].keep_warm_until_s = 0u64
     }
 }
+pub fn CloudState.set_pod_image(mut st: CloudState, tag: str, image: str) {
+    if fc_find_pod_index(st, tag) is .Some(i) { st.pods[i].image = image.clone() }
+}
+priv fn fc_new_tag(st: CloudState, seq: u64) -> str { "ba-${st.cfg.provider_id}-${std.text.fmt_hex_u64(seq, 16u64)}" }
+pub fn CloudState.at_last_preset(st: CloudState) -> bool { st.preset_idx + 1u64 >= st.cfg.presets.len() }
 priv fn fc_find_pod_index(st: CloudState, tag: str) -> Option<u64> { st.pods.find_index({ p => p.tag == tag }) }
 priv fn fc_emit_drain_pod(mut p: PodRecord, mut out: Vec<CloudAction>) {
     if p.peer_id is .Some(pid) && !p.drain_sent {
@@ -229,20 +236,19 @@ priv fn fc_settle_pod(mut st: CloudState, idx: u64, now_ms: u64) {
         let eff = fc_effective_rate(st.pods[idx].ceiling_rate_micro, st.pods[idx].actual_rate_micro)
         let ceil_charge = fc_charge_or_max(eff, secs)
         let rate = st.pods[idx].actual_rate_micro ?? st.pods[idx].ceiling_rate_micro
+        let act_charge = fc_charge_or_max(rate, secs)
+        let floor = st.pods[idx].provider_pod_id.len() == 0u64 || st.pods[idx].recovered_orphan || st.pods[idx].ambiguous_create
+        if floor {
+            if ceil_charge < st.pods[idx].reserved_micro { ceil_charge = st.pods[idx].reserved_micro }
+            if act_charge < st.pods[idx].reserved_micro { act_charge = st.pods[idx].reserved_micro }
+        }
         st.spent_ceiling_micro = fc_add_max(st.spent_ceiling_micro, ceil_charge)
-        st.spent_actual_micro = fc_add_max(st.spent_actual_micro, fc_charge_or_max(rate, secs))
+        st.spent_actual_micro = fc_add_max(st.spent_actual_micro, act_charge)
         st.pods[idx].state = .Terminated
     }
     st.pods[idx].reserved_micro = 0u64
 }
-priv fn fc_confirm_gone(mut st: CloudState, idx: u64, now_ms: u64) {
-    if st.pods[idx].state == .PendingCreate && st.pods[idx].ambiguous_create && !st.pods[idx].create_inflight {
-        st.pods[idx].state = .Terminated
-        st.pods[idx].reserved_micro = 0u64
-        return
-    }
-    fc_settle_pod(mut st, idx, now_ms)
-}
+priv fn fc_confirm_gone(mut st: CloudState, idx: u64, now_ms: u64) { fc_settle_pod(mut st, idx, now_ms) }
 priv fn fc_persist_now(mut st: CloudState, mut out: Vec<CloudAction>) {
     st.ledger_seq = fc_add_max(st.ledger_seq, 1u64)
     out.push(.PersistLedger { seq: st.ledger_seq })
@@ -300,7 +306,7 @@ pub fn CloudState.reconcile(mut st: CloudState, desired_slots: u64, mode: PoolMo
             let left = if mode == .KeepWarm { serving } else if serving > desired_slots { serving - desired_slots } else { 0u64 }
             if threshold > 0u64 && left > 0u64 {
                 for p in mut st.pods {
-                    if left > 0u64 && p.state == .Ready && !p.busy && now_ms >= p.last_busy_ms && now_ms - p.last_busy_ms >= threshold {
+                    if left > 0u64 && (p.state == .Ready || p.state == .Booting) && !p.busy && now_ms >= p.last_busy_ms && now_ms - p.last_busy_ms >= threshold {
                         p.state = .Draining
                         fc_emit_drain_pod(mut p, mut effects)
                         dirty = true
@@ -420,8 +426,8 @@ pub fn CloudState.on_provision_result(mut st: CloudState, tag: str, move res: Pr
                     let seq = st.next_pod_seq
                     st.next_pod_seq = fc_add_max(seq, 1u64)
                     let (pn, pc) = (st.pods[idx].preset.clone(), st.pods[idx].ceiling_rate_micro)
-                    let orphan_tag = "${tag}#late${seq}"
-                    st.pods.push(fc_make_orphan(orphan_tag, provider_pod_id, actual_rate_micro, pn, pc, now_ms))
+                    let orphan_tag = fc_new_tag(st.clone(), seq); let ls = st.pods[idx].session.clone()
+                    st.pods.push(fc_make_orphan(orphan_tag, provider_pod_id, actual_rate_micro, pn, pc, ls, now_ms))
                     fc_persist_now(mut st, mut out)
                 }
                 return out
@@ -497,10 +503,11 @@ pub fn CloudState.on_terminate_result(mut st: CloudState, tag: str, res: Termina
     fc_persist_now(mut st, mut out)
     out
 }
-priv fn fc_make_orphan(tag: str, pid: str, rate: Option<u64>, p0_name: str, p0_ceil: u64, now_ms: u64) -> PodRecord {
+priv fn fc_make_orphan(tag: str, pid: str, rate: Option<u64>, p0_name: str, p0_ceil: u64, sess: str, now_ms: u64) -> PodRecord {
+    let sfx = if tag.len() >= 16u64 { tag[tag.len() - 16u64..tag.len()].clone() } else { "0000000000000000".clone() }
     PodRecord {
         tag: tag.clone(), idempotency_key: "", provider_pod_id: pid.clone(), preset: p0_name.clone(),
-        session: "", invite: "", keep_warm_s: 0u64, observed_live: false, state: .Terminating,
+        session: sess.clone(), invite: "${sfx}${sfx}", keep_warm_s: 0u64, observed_live: false, state: .Terminating,
         ceiling_rate_micro: rate ?? p0_ceil, actual_rate_micro: rate, reserved_micro: 0u64,
         started_at_ms: now_ms, last_busy_ms: now_ms, next_retry_ms: now_ms, retry_count: 0u64,
         create_inflight: false, terminate_inflight: false, ambiguous_create: false,
@@ -521,7 +528,9 @@ pub fn CloudState.on_list_observed(mut st: CloudState, observed: Vec<ObservedPod
         let opid = observed[j].provider_pod_id.clone()
         let oalive = observed[j].alive
         let orate = observed[j].actual_rate_micro
-        if otag.starts_with(prefix) {
+        let sfx = if otag.starts_with(prefix) { otag[prefix.len()..otag.len()].clone() } else { "".clone() }
+        let own_tag = otag.starts_with(prefix) && is_lower_hex_exact(sfx, 16u64)
+        if own_tag {
             let by_pid = fc_find_by_pid(st, opid, st.pods.len())
             let found = if by_pid is .Some(_) { by_pid } else { fc_find_pod_index(st, otag) }
             if found is .Some(idx) {
@@ -535,8 +544,8 @@ pub fn CloudState.on_list_observed(mut st: CloudState, observed: Vec<ObservedPod
                     if !ep.is_empty() && !opid.is_empty() && ep != opid {
                         let seq = st.next_pod_seq
                         st.next_pod_seq = fc_add_max(seq, 1u64)
-                        let dtag = "${otag}#dup${seq}"
-                        st.pods.push(fc_make_orphan(dtag, opid, orate, p0_name, p0_ceil, now_ms))
+                        let dtag = fc_new_tag(st.clone(), seq); let ls = st.pods[idx].session.clone()
+                        st.pods.push(fc_make_orphan(dtag, opid, orate, p0_name, p0_ceil, ls, now_ms))
                         let dup_idx = st.pods.len() - 1u64
                         st.pods[dup_idx].observed_live = true
                         if orate is .Some(r) { st.pods[idx].actual_rate_micro = .Some(r) }
@@ -545,15 +554,17 @@ pub fn CloudState.on_list_observed(mut st: CloudState, observed: Vec<ObservedPod
                     } else if st.pods[idx].state == .PendingCreate {
                         if !opid.is_empty() { st.pods[idx].provider_pod_id = opid.clone() }
                         st.pods[idx].actual_rate_micro = orate
+                        let was_amb = st.pods[idx].ambiguous_create
                         st.pods[idx].create_inflight = false
                         st.pods[idx].ambiguous_create = false
-                        st.pods[idx].state = if st.last_mode == .Down { .Terminating } else { .Booting }
+                        if was_amb { st.pods[idx].recovered_orphan = true; st.pods[idx].state = .Terminating }
+                        else { st.pods[idx].state = if st.last_mode == .Down { .Terminating } else { .Booting } }
                         st.pods[idx].next_retry_ms = now_ms
                         if fc_rate_guard(mut st, idx, mut effects) { mutated = true }
                         mutated = true
                     } else if st.pods[idx].state == .Terminated {
-                        let old_tag = st.pods[idx].tag.clone()
-                        st.pods[idx] = fc_make_orphan(old_tag, opid, orate, p0_name, p0_ceil, now_ms)
+                        let old_tag = st.pods[idx].tag.clone(); let ls = st.pods[idx].session.clone()
+                        st.pods[idx] = fc_make_orphan(old_tag, opid, orate, p0_name, p0_ceil, ls, now_ms)
                         st.pods[idx].observed_live = true
                         let _ = fc_rate_guard(mut st, idx, mut effects)
                         mutated = true
@@ -574,7 +585,8 @@ pub fn CloudState.on_list_observed(mut st: CloudState, observed: Vec<ObservedPod
                     mutated = true
                 }
             } else if oalive {
-                st.pods.push(fc_make_orphan(otag, opid, orate, p0_name, p0_ceil, now_ms))
+                let ls = if st.pods.len() > 0u64 { st.pods[0u64].session.clone() } else { "recovered".clone() }
+                st.pods.push(fc_make_orphan(otag, opid, orate, p0_name, p0_ceil, ls, now_ms))
                 let last = st.pods.len() - 1u64
                 st.pods[last].observed_live = true
                 mutated = true
@@ -585,8 +597,7 @@ pub fn CloudState.on_list_observed(mut st: CloudState, observed: Vec<ObservedPod
         if !seen_alive[i] && st.pods[i].state != .Terminated {
             let s = st.pods[i].state
             if s == .PendingCreate && st.pods[i].ambiguous_create && !st.pods[i].create_inflight {
-                st.pods[i].state = .Terminated
-                st.pods[i].reserved_micro = 0u64
+                fc_settle_pod(mut st, i, now_ms)
                 mutated = true
             } else if s == .Terminating && !st.pods[i].terminate_inflight {
                 fc_settle_pod(mut st, i, now_ms)
@@ -619,10 +630,9 @@ pub fn CloudState.on_worker_signals(mut st: CloudState, signals: Vec<WorkerSigna
             if st.pods[i].state == .Booting && signals[j].alive {
                 st.pods[i].state = .Ready
                 st.pods[i].peer_id = .Some(signals[j].peer_id)
-                st.pods[i].last_busy_ms = now_ms
             }
             st.pods[i].busy = signals[j].busy
-            if signals[j].busy && now_ms >= st.pods[i].last_busy_ms { st.pods[i].last_busy_ms = now_ms }
+            if signals[j].busy && now_ms >= st.pods[i].last_busy_ms { st.pods[i].last_busy_ms = now_ms; st.pods[i].keep_warm_until_s = 0u64 }
         }
     }
 }

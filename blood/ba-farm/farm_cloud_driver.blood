@@ -21,6 +21,7 @@ priv struct cdv_Run {
     lease_tags: Vec<str>, lease_invites: Vec<str>, created_tags: Vec<str>, tried: Vec<(str, str)>,
     terminate_failures: Vec<str>, ambiguous_tag: str, ambiguous_reason: str, halted_reason: str,
     last_reason: str, cur_preset: str, created: u64, reused: u64, out_presets: Vec<str>, budget_blocked: bool,
+    max_usd_micro: Option<u64>,
 }
 priv struct cdv_AdminRes { code: i32, out: Vec<u8>, err: Vec<u8> }
 priv struct cdv_Probe { gone: bool, alive: bool, dead: bool }
@@ -163,9 +164,6 @@ priv fn cdv_lock_open(cloud_dir: str, name: str, create: bool, nb: bool) -> Resu
     let _ = FarmOs.fd_close(fd); if nb && rc == -2i32 { return .Ok(.None) }
     .Err(farm_err(.Conflict, "cloud lock is busy"))
 }
-priv fn cdv_use_free(cloud_dir: str, tag: str) -> bool needs { FarmOs } {
-    let opt = try { cdv_lock_open(cloud_dir, "${tag}.use", false, true)? } catch { _ => return false }; let .Some(fd) = opt else { return true }; cdv_lock_release(fd); true
-}
 priv fn cdv_use_claim(cloud_dir: str, tag: str) -> Result<Option<i32>, FarmError> needs { FarmOs } { cdv_lock_open(cloud_dir, "${tag}.use", true, true) }
 priv fn cdv_use_remove(cloud_dir: str, tag: str) needs { FarmOs } {
     let name = "${tag}.use"; let opt = try { cdv_lock_open(cloud_dir.clone(), name.clone(), false, true)? } catch { _ => return }; if opt is .None { return }
@@ -205,7 +203,6 @@ priv fn cdv_preset_lookup(cfg: ProviderConfig, name: str) -> Option<ProviderPres
 priv fn cdv_reserve_s(cfg: ProviderConfig) -> u64 {
     if cfg.limits.max_lifetime_s > 0u64 { return cfg.limits.max_lifetime_s }; if cfg.limits.idle_shutdown_s > 3600u64 { cfg.limits.idle_shutdown_s } else { 3600u64 }
 }
-priv fn cdv_worker_fail() -> FarmError { farm_err(.Unavailable, cdv_WORKER_FAIL) }
 priv fn cdv_region_err(name: str) -> FarmError { farm_err(.Invalid, "provider '${name}' does not support --cloud-region") }
 priv fn cdv_over(reason: str, req: u64, cap: u64) -> FarmError {
     farm_err(.OverBudget, "${reason}: $$${provider_format_usd(req)} required, $$${provider_format_usd(cap)} available")
@@ -243,14 +240,17 @@ priv fn cdv_region_resolve(env: FarmEnv, opts: PoolUpOpts) -> Result<str, FarmEr
             }
         }
     }
-    .Ok(std.text.trim(out).clone())
+    let rgn = std.text.trim(out).clone(); if rgn.len() > 0u64 && !provider_valid_region_spec(rgn.clone()) {
+        return .Err(farm_err(.Invalid, "invalid cloud region preference")) }; .Ok(rgn)
 }
 priv fn cdv_usable_count(cloud_dir: str, st: CloudState, session: str, presets: Vec<ProviderPreset>, limit: u64, now_s: u64) -> u64 needs { FarmOs } {
     let cnt = 0u64; if limit == 0u64 { return 0u64 }; for p in st.pods() {
         if cnt >= limit { break }; if p.state == .Terminated || p.state == .Terminating || p.session != session || p.provider_pod_id.len() == 0u64 { continue }
         if p.state == .PendingCreate && p.ambiguous_create { continue }; let has = false; for pr in presets.view_of() { if p.preset == pr.name { has = true } }
         if !has || p.keep_warm_s == 0u64 { continue }; let last_s = p.last_busy_ms / 1000u64
-        let until = sat_add_u64(if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }, p.keep_warm_s); if now_s >= until { continue }
+        let base_s = if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }
+        let until = if p.keep_warm_until_s > 0u64 { p.keep_warm_until_s } else { sat_add_u64(base_s, p.keep_warm_s) }
+        if now_s >= until { continue }
         if cdv_use_free(cloud_dir.clone(), p.tag.clone()) { cnt = cnt + 1u64 }
     }; cnt
 }
@@ -277,24 +277,6 @@ priv fn cdv_send(r: cdv_Run, call: ProviderHttpCall) -> Result<HttpResponse, Far
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
     let req = HttpRequest { method: call.method.clone(), url: call.url.clone(), headers: call.headers.clone(), body: call.body.clone(),
         api_key: r.api_key.clone(), connect_timeout_ms: .None, idle_timeout_ms: .None }; http_send(r.env.clone(), HttpPolicy.cloud(), req)
-}
-priv fn cdv_detail_val(v: std.json.Value) -> str {
-    if cdv_jstr(v.clone(), "detail") is .Some(s) { return s }; if cdv_jstr(v.clone(), "message") is .Some(s) { return s }; match v.get_view("error") {
-        .Some(n) => {
-            if std.json.Value.is_str(n) { return n.as_str() ?? "" }; let nv = n.to_owned()
-            if cdv_jstr(nv.clone(), "detail") is .Some(s) { return s }; if cdv_jstr(nv, "message") is .Some(s) { return s }; "".clone()
-        },
-        .None => "".clone(),
-    }
-}
-priv fn cdv_detail(body: [u8], secrets: Vec<str>) -> str {
-    let .Some(v) = cdv_json_parse(body) else { return "".clone() }; let raw = cdv_detail_val(v); let cleaned = ""
-    for c in std.text.chars(raw) { if c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32) { cleaned.push_byte(' ') } else { cleaned.push_char(c) } }
-    cdv_redact(std.text.join(std.text.split_whitespace(cleaned), " "), secrets)
-}
-priv fn cdv_resource_state(cfg: ProviderConfig, body: [u8]) -> Option<str> {
-    let .Some(v) = cdv_json_parse(body) else { return .None }; let .Some(n) = cdv_jptr(v, cfg.adapter.resource.state.clone()) else { return .None }
-    if std.json.Value.is_str(n) { return n.as_str() }; .None
 }
 priv fn cdv_probe(r: cdv_Run, id: str) -> Result<cdv_Probe, FarmError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
@@ -336,9 +318,6 @@ priv fn cdv_ensure_meta(mut r: cdv_Run, mut st: CloudState) {
         st.set_pod_meta(tag, r.session.clone(), "0000000000000000${suffix}", r.keep_warm_s)
     }
 }
-priv fn cdv_term_cause(status: u16) -> str {
-    if status == 500u16 || status == 502u16 || status == 503u16 { return "provider rejected the request" }; cdv_TERM_PENDING.clone()
-}
 priv fn cdv_append(mut queue: Vec<CloudAction>, acts: Vec<CloudAction>) { for a in acts { queue.push(a.clone()) } }
 priv fn cdv_reject(mut r: cdv_Run, mut st: CloudState, mut queue: Vec<CloudAction>, tag: str, msg: str) {
     let reason = cdv_redact(msg, r.secrets.clone()); r.halted_reason = reason.clone(); r.tried.push((r.cur_preset.clone(), reason.clone()))
@@ -347,7 +326,18 @@ priv fn cdv_reject(mut r: cdv_Run, mut st: CloudState, mut queue: Vec<CloudActio
 priv fn cdv_do_provision(mut r: cdv_Run, mut st: CloudState, tag: str, ikey: str, preset_name: str, mut queue: Vec<CloudAction>)
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio } {
     let .Some(preset) = cdv_preset_lookup(r.cfg.clone(), preset_name.clone()) else { cdv_reject(mut r, mut st, mut queue, tag, "unknown cloud preset '${preset_name}'"); return }
-    let quote_ok = true; let quote_reason = ""; let qcall = provider_build_quote(r.cfg.clone(), preset.clone(), r.region_name.clone()); if qcall is .Some(call) {
+    if r.max_usd_micro is .Some(cap) {
+        let unit = match cloud_charge_for_seconds(preset.ceiling_rate_micro, cdv_reserve_s(r.cfg.clone())) {
+            .Ok(v) => v, .Err(_) => { cdv_reject(mut r, mut st, mut queue, tag, "cloud reservation arithmetic overflow"); return },
+        }
+        if unit > cap {
+            let msg = "cloud reservation exceeds --max-usd: $${provider_format_usd(unit)} required, $${provider_format_usd(cap)} available"
+            r.last_reason = msg.clone(); r.tried.push((preset_name.clone(), msg))
+            let acts = st.on_provision_result(tag, .CapacityUnavailable, r.now_ms); cdv_append(mut queue, acts); return
+        }
+    }
+    let quote_ok = true; let quote_reason = ""; let qcall = provider_build_quote(r.cfg.clone(), preset.clone(), r.region_name.clone(), r.api_key.clone())
+    if qcall is .Some(call) {
         match cdv_send(r.clone(), call) {
             .Ok(resp) => match provider_parse_quote(r.cfg.clone(), preset.clone(), resp.status, resp.body.view_of()) {
                 .Ok(.Some(_rate)) => {},
@@ -364,23 +354,39 @@ priv fn cdv_do_provision(mut r: cdv_Run, mut st: CloudState, tag: str, ikey: str
     }; let invite_id = invite_pair.0.clone(); let token = invite_pair.1.clone(); r.secrets.push(token.clone())
     let claim = match cdv_use_claim(r.cloud_dir.clone(), tag.clone()) { .Ok(v) => v, .Err(e) => { cdv_reject(mut r, mut st, mut queue, tag, e.message); return } }
     let .Some(fd) = claim else { cdv_reject(mut r, mut st, mut queue, tag, "machine already reserved"); return }
-    r.use_fds.push(fd); st.set_pod_meta(tag.clone(), r.session.clone(), invite_id.clone(), r.keep_warm_s)
+    let img = if r.image.len() > 0u64 { r.image.clone() } else { r.cfg.image.clone() }
+    r.use_fds.push(fd); st.set_pod_meta(tag.clone(), r.session.clone(), invite_id.clone(), r.keep_warm_s); st.set_pod_image(tag.clone(), img.clone())
     match cdv_save(r.clone(), st.clone()) { .Ok(_) => {}, .Err(e) => { cdv_reject(mut r, mut st, mut queue, tag, e.message); return } }
-    let img = if r.image.len() > 0u64 { r.image.clone() } else { r.cfg.image.clone() }; let vmnt = if r.volume_id.len() > 0u64 && r.volume_mount.len() == 0u64 {
+    let vmnt = if r.volume_id.len() > 0u64 && r.volume_mount.len() == 0u64 {
         if preset.volume_mount.len() > 0u64 { preset.volume_mount.clone() } else { "/runpod-volume".clone() }
     } else { r.volume_mount.clone() }; let extra = Vec.new<(str, str)>()
-    if r.env.mock_env_name is .Some(mn) { if r.env.mock_http is .Some(mv) { extra.push((mn.clone(), mv.clone())) } }
+    let pref = if r.region_name.len() > 0u64 { r.region_name.clone() } else { preset.region_name.clone() }; let dc = Vec.new<str>()
+    if r.cfg.adapter.create.body.data_centers.len() > 0u64 && pref.len() > 0u64 { dc = cdv_resolve_dcs(r.clone(), preset.gpu.clone(), pref) }
+    let spec_rgn = if dc.len() > 0u64 { std.text.join(dc.clone(), ",") } else if r.region_name.len() > 0u64 { r.region_name.clone() } else { "".clone() }
     let spec = LaunchSpec { tag: tag.clone(), idempotency_key: ikey.clone(), preset: preset.clone(), image: img, join_token: token.clone(),
-        region_name: r.region_name.clone(), volume_id: r.volume_id.clone(), volume_mount: vmnt, env_extra: extra }
+        region_name: spec_rgn, volume_id: r.volume_id.clone(), volume_mount: vmnt, env_extra: extra }
     let call = match provider_build_create(r.cfg.clone(), spec, r.api_key.clone()) { .Ok(c) => c, .Err(e) => { cdv_reject(mut r, mut st, mut queue, tag, e.message); return } }
-    let resp = match cdv_send(r.clone(), call) {
-        .Ok(v) => v,
-        .Err(e) => {
-            let reason = cdv_redact(e.message, r.secrets.clone()); r.last_reason = reason.clone(); r.ambiguous_tag = tag.clone(); r.ambiguous_reason = reason.clone()
-            r.tried.push((preset_name.clone(), "create unconfirmed; reserved for reconciliation: ${reason}"))
-            let acts = st.on_provision_result(tag, .Ambiguous { status: 0u16 }, r.now_ms); cdv_append(mut queue, acts); return
-        },
-    }; match provider_parse_create(r.cfg.clone(), resp.status, resp.body.view_of(), r.secrets.clone()) {
+    let outcome: Option<ProvisionResult> = .None; let final_resp: Option<HttpResponse> = .None
+    let max_tries = if CloudState.at_last_preset(st.clone()) { 3u64 } else { 1u64 }; let tries = 1u64
+    while tries <= max_tries {
+        let resp = match cdv_send(r.clone(), call.clone()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                let reason = cdv_redact(e.message, r.secrets.clone()); r.last_reason = reason.clone(); r.ambiguous_tag = tag.clone(); r.ambiguous_reason = reason.clone()
+                r.tried.push((preset_name.clone(), "create unconfirmed; reserved for reconciliation: ${reason}"))
+                let acts = st.on_provision_result(tag, .Ambiguous { status: 0u16 }, r.now_ms); cdv_append(mut queue, acts); return
+            },
+        }
+        let parsed = provider_parse_create(r.cfg.clone(), resp.status, resp.body.view_of(), r.secrets.clone())
+        if parsed is .CapacityUnavailable {
+            let transient = resp.status == 400u16 || resp.status == 429u16 || resp.status == 503u16
+            if tries < max_tries && transient { tries = tries + 1u64; continue }
+        }
+        final_resp = .Some(resp); outcome = .Some(parsed); break
+    }
+    let .Some(resp) = final_resp else { return }
+    let .Some(parsed) = outcome else { return }
+    match parsed {
         .Created { provider_pod_id, actual_rate_micro } => {
             if provider_pod_id.len() == 0u64 {
                 let reason = if resp.body.len() > 0u64 && cdv_json_parse(resp.body.view_of()) is .None { "invalid provider JSON".clone() } else { "missing pod id".clone() }
@@ -483,20 +489,18 @@ priv fn cdv_pump(mut r: cdv_Run, mut st: CloudState, mut queue: Vec<CloudAction>
 priv fn cdv_wait_ready(mut r: cdv_Run, mut st: CloudState) -> Result<(), FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     while true {
-        let all_ready = true; for tag in r.lease_tags.clone() {
-            let .Some(pod) = cdv_find_pod(st.clone(), tag.clone()) else { continue }; if pod.invite.len() != 32u64 { all_ready = false; continue }
-            let state_s = match cdv_admin_inspect(r.clone(), pod.invite.clone()) { .Ok(v) => v, .Err(_) => "pending".clone() }
-            if state_s == "idle" || state_s == "busy" { continue }; all_ready = false; if state_s == "gone" {
-                if pod.provider_pod_id.len() > 0u64 {
-                    match cdv_probe(r.clone(), pod.provider_pod_id.clone()) {
-                        .Ok(pb) => if !pb.alive { return .Err(farm_err(.Unavailable, cdv_WORKER_FAIL)) },
-                        .Err(_) => return .Err(farm_err(.Unavailable, cdv_WORKER_FAIL)),
-                    }
-                } else { return .Err(farm_err(.Unavailable, cdv_WORKER_FAIL)) }; continue
-            }; if pod.provider_pod_id.len() > 0u64 {
-                match cdv_probe(r.clone(), pod.provider_pod_id.clone()) { .Ok(pb) => { if pb.dead || pb.gone { return .Err(cdv_worker_fail()) } }, .Err(_) => {} }
-            }
-        }; if all_ready { return .Ok(()) }; sleep_ms(100u64)
+        let ready = 0u64; let pending = 0u64; let dead = Vec.new<str>()
+        for tag in r.lease_tags.clone() {
+            let .Some(pod) = cdv_find_pod(st.clone(), tag.clone()) else { dead.push("${tag} (state=gone)"); continue }
+            if pod.invite.len() != 32u64 { pending = pending + 1u64; continue }
+            let state_s = match cdv_admin_inspect(r.clone(), pod.invite.clone()) { .Ok(v) => v, .Err(_) => "gone".clone() }
+            if state_s == "idle" { ready = ready + 1u64; continue }
+            if state_s == "pending" || state_s == "busy" || state_s == "reconnecting" || state_s == "warming" { pending = pending + 1u64; continue }
+            dead.push("${pod.invite} (state=${state_s})")
+        }
+        if pending > 0u64 { sleep_ms(100u64); continue }
+        if ready > 0u64 { return .Ok(()) }
+        let msg = std.text.join(dead, ", "); return .Err(farm_err(.Unavailable, "all cloud workers disappeared or became unavailable: ${msg}"))
     }
     .Ok(())
 }
@@ -523,7 +527,7 @@ priv fn cdv_reap_env(r: cdv_Run) -> Vec<str> {
     let out = Vec.new<str>(); for kv in r.env.vars {
         let k = kv.key.clone(); if k == "HOME" || k == "USERPROFILE" || k == "APPDATA" || k == "LOCALAPPDATA" || k == "SYSTEMROOT" || k == "SystemRoot" || k == "WINDIR"
             || k == "PATH" || k == "TEMP" || k == "TMP" || k == "TMPDIR" || k == "XDG_CONFIG_HOME" || k == "XDG_STATE_HOME"
-            || k == "BAKU_CONFIG" || k == "BAKU_GPU" || k == "BAKU_CYCLES_DEVICE" { out.push("${kv.key}=${kv.value}") }
+            || k == "BAKU_CONFIG" || k == "BAKU_GPU" || k == "BAKU_CYCLES_DEVICE" || k == "BAKU_RUNTIME_DIR" || k == "XDG_RUNTIME_DIR" { out.push("${kv.key}=${kv.value}") }
     }; out.push("BAKU_STATE_DIR=${r.state_dir}")
     out.push("${r.cfg.api_key_env}=${r.api_key}"); if r.env.mock_env_name is .Some(mn) { if r.env.mock_http is .Some(mv) { out.push("${mn}=${mv}") } }; out
 }
@@ -536,7 +540,7 @@ priv fn cdv_make_run(env: FarmEnv, rec: ProviderRecord, api_key: str, state_dir:
         use_fds: Vec.new<i32>(), lease_tags: Vec.new<str>(), lease_invites: Vec.new<str>(), created_tags: Vec.new<str>(),
         tried: Vec.new<(str, str)>(), terminate_failures: Vec.new<str>(), ambiguous_tag: "".clone(), ambiguous_reason: "".clone(),
         halted_reason: "".clone(), last_reason: "".clone(), cur_preset: "".clone(), created: 0u64, reused: 0u64,
-        out_presets: Vec.new<str>(), budget_blocked: false }
+        out_presets: Vec.new<str>(), budget_blocked: false, max_usd_micro: .None }
 }
 pub fn pool_estimate(env: FarmEnv, opts: PoolUpOpts) -> Result<str, FarmError> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let rec = cdv_require_provider(env.clone(), opts.provider.clone())?; let cfg = rec.config.clone()
@@ -581,6 +585,7 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
     if (opts.cloud_region.len() > 0u64 || rgn.len() > 0u64) && !cdv_region_support(cfg.clone()) { return .Err(cdv_region_err(opts.provider.clone())) }
     if opts.image.len() > 0u64 { r.image = opts.image.clone() }
     r.session = opts.session_id.clone(); r.keep_warm_s = kw; r.region_name = rgn; r.volume_id = opts.volume_id.clone(); r.volume_mount = opts.volume_mount.clone()
+    r.max_usd_micro = opts.max_usd_micro
     let sd = r.state_dir.clone(); let cdir = r.cloud_dir.clone(); let key = r.key; cdv_ensure_cloud_dir(cdir.clone())?
     let lock_opt = cdv_lock_open(cdir.clone(), "${r.name}.lock", true, false)?; let .Some(lock_fd) = lock_opt else { return .Err(farm_err(.Conflict, "cloud provider busy")) }
     defer { cdv_lock_release(lock_fd) }; let now_ms = now_unix_ms(); r.now_ms = now_ms; r.now_s = now_ms / 1000u64
@@ -589,9 +594,12 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
     let cands = Vec.new<PodRecord>(); let dead = Vec.new<str>(); for p in st0.pods() {
         if cands.len() >= opts.count { break }
         if p.state == .Terminated || p.state == .Terminating || p.session != opts.session_id || p.provider_pod_id.len() == 0u64 { continue }
+        let want_img = if r.image.len() > 0u64 { r.image.clone() } else { cfg.image.clone() }
+        if p.image.len() > 0u64 && p.image != want_img { continue }
         if p.state == .PendingCreate && p.ambiguous_create { continue }; let has = false; for pr in presets.view_of() { if p.preset == pr.name { has = true } }
         if !has || p.keep_warm_s == 0u64 { continue }; let last_s = p.last_busy_ms / 1000u64
-        let until = sat_add_u64(if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }, p.keep_warm_s)
+        let base_s = if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }
+        let until = if p.keep_warm_until_s > 0u64 { p.keep_warm_until_s } else { sat_add_u64(base_s, p.keep_warm_s) }
         if r.now_s >= until || !cdv_use_free(cdir.clone(), p.tag.clone()) { continue }
         let stt = match cdv_admin_inspect(r.clone(), p.invite.clone()) { .Ok(v) => v, .Err(_) => "gone".clone() }; if stt == "gone" { dead.push(p.tag.clone()); continue }
         if stt == "idle" || stt == "busy" || stt == "pending" || stt == "reconnecting" || stt == "warming" { cands.push(p.clone()) }
@@ -609,7 +617,11 @@ priv fn cdv_core(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv
         let actions = st.reconcile(desired_total, .Active, r.now_ms); if actions.len() == 0u64 { break }; cdv_pump(mut r, mut st, mut actions)?
         if r.halted_reason.len() > 0u64 || r.ambiguous_tag.len() > 0u64 || r.budget_blocked { break }
         if r.lease_tags.len() >= opts.count || st.summary().presets_exhausted { break }
-    }; if r.halted_reason.len() > 0u64 { return cdv_core_fail(mut r, mut st, farm_err(.Invalid, r.halted_reason.clone())) }; if r.ambiguous_tag.len() > 0u64 {
+    }; if r.halted_reason.len() > 0u64 {
+        let parts = Vec.new<str>(); for t in r.tried.view_of() { parts.push("${t.0}: ${t.1}") }
+        let msg = if parts.len() > 0u64 { std.text.join(parts, "; ") } else { r.halted_reason.clone() }
+        return cdv_core_fail(mut r, mut st, farm_err(.Invalid, msg))
+    }; if r.ambiguous_tag.len() > 0u64 {
         let amb = r.ambiguous_tag.clone(); let listed = cdv_fetch_list_tag(r.clone(), amb.clone()); if listed is .Ok(_) {
             let obs_v = match listed { .Ok(v) => v, .Err(_) => Vec.new<ObservedPod>() }; for o in obs_v {
                 if o.tag == amb && o.alive {

@@ -513,7 +513,21 @@ priv fn ad_worker_identity(paths: FarmPaths) -> (Hash32, bool) needs { FarmOs, s
             let (id_hex, paired) = v; if is_lower_hex_exact(id_hex.clone(), 64u64) { let raw = hex_decode_32(id_hex)
                 if raw is .Ok(vals) { return (Hash32 { raw: vals }, paired) } } } }
     }
-    let dir = trust_role_dir(paths.trust_dir.clone(), .Worker)?; let opened = trust_open(dir, .Worker)?
+    let ro_res: Result<TrustStore, FarmError> = try trust_open_readonly(paths.trust_dir.clone(), .Worker)
+    match ro_res {
+        .Ok(opened) => { let id = trust_id(opened.clone()); let paired = trust_peers(opened.clone()).len() > 0u64; trust_close(opened); return (id, paired) },
+        .Err(_) => {},
+    }
+    let opened = match try trust_open(paths.trust_dir.clone(), .Worker) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == .Conflict {
+                let ro = trust_open_readonly(paths.trust_dir.clone(), .Worker)?;
+                let id = trust_id(ro.clone()); let paired = trust_peers(ro.clone()).len() > 0u64; trust_close(ro); return (id, paired)
+            }
+            fail e
+        },
+    }
     let id = trust_id(opened.clone()); let paired = trust_peers(opened.clone()).len() > 0u64; trust_close(opened); (id, paired)
 }
 priv fn ad_local_revoke(paths: FarmPaths, role: Role, id_text: str) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {

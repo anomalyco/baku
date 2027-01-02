@@ -24,9 +24,10 @@ pub struct ProviderResource { pub id: str, pub tag: str, pub state: str, pub r#n
 pub struct ProviderAdapter { pub origin: str, pub auth: ProviderAuth, pub quote: ProviderQuote, pub create: ProviderCreate,
     pub list: ProviderList, pub status: str, pub terminate: ProviderTerminate, pub resource: ProviderResource }
 pub struct ProviderPreset { pub name: str, pub gpu: str, pub vram_gb: u32, pub disk_gb: u32, pub ceiling_rate_micro: u64,
-    pub region_name: str, pub cloud: str, pub volume_id: str, pub volume_mount: str }
+    pub region_name: str, pub cloud: str, pub volume_id: str, pub volume_mount: str, pub max_usd_raw: str = "" }
 pub struct ProviderLimits { pub max_instances: u64, pub max_usd_per_hour_micro: u64, pub max_total_usd_micro: u64,
-    pub funding_cap_usd_micro: u64, pub idle_shutdown_s: u64, pub max_lifetime_s: u64 }
+    pub funding_cap_usd_micro: u64, pub idle_shutdown_s: u64, pub max_lifetime_s: u64,
+    pub max_usd_per_hour_raw: str = "", pub max_total_usd_raw: str = "" }
 pub struct ProviderConfig { pub name: str, pub api_key_env: str, pub r#namespace: str, pub image: str,
     pub adapter: ProviderAdapter, pub presets: Vec<ProviderPreset>, pub default_presets: Vec<str>, pub limits: ProviderLimits }
 pub struct ProviderRecord { pub config: ProviderConfig, pub project: str }
@@ -163,23 +164,15 @@ pub fn provider_valid_key_name(s: str) -> bool {
     for i in 0..s.len() { let b = s.byte(i); if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return false } }
     true
 }
-pub fn provider_valid_origin(origin: str) -> bool {
-    if !origin.starts_with("https://") { return false }
-    let auth = origin[8u64..origin.len()].clone(); if auth.len() == 0u64 { return false }
-    let host = if auth.ends_with(":443") { auth[0u64..auth.len() - 4u64].clone() } else { auth.clone() }
-    if host.len() > 253u64 || host.len() == 0u64 || !std.text.contains(host.clone(), ".") { return false }
-    for label in std.text.split(host.clone(), ".") {
-        if label.len() < 1u64 || label.len() > 63u64 { return false }
-        for i in 0..label.len() { let b = label.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false } }
-    }
-    let tld = std.text.ascii_lower_str(host[cp_index_byte_last(host.clone(), '.').to_u64() + 1u64..host.len()].clone())
-    if tld.len() < 2u64 || tld.byte(0u64) < 'a' || tld.byte(0u64) > 'z' { return false }
-    if std.text.contains("|alt|arpa|corp|example|home|internal|intranet|invalid|lan|local|localdomain|localhost|onion|private|test|", "|${tld}|") { return false }
-    true
-}
+pub fn provider_valid_origin(origin: str) -> bool { http_origin_valid(origin) }
 priv fn cp_ident(s: str) -> bool {
     if s.len() < 1u64 || s.len() > 128u64 { return false }
     for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false } }
+    true
+}
+priv fn cp_name_ok(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 40u64 || s.byte(0u64) < 'a' || s.byte(0u64) > 'z' { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
     true
 }
 priv fn cp_ptr_ok(s: str) -> bool {
@@ -194,7 +187,10 @@ priv fn cp_ptr_ok(s: str) -> bool {
 }
 priv fn cp_mount_ok(s: str) -> bool {
     if s.len() < 2u64 || s.len() > 128u64 || s.byte(0u64) != '/' || s.ends_with("/") || std.text.contains(s.clone(), "//") { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '/' || b == '-') { return false } }
     let segs = std.text.split(s[1u64..s.len()].clone(), "/"); if segs.len() == 0u64 { return false }
+    for seg in segs { if seg.len() == 0u64 || seg == "." || seg == ".." { return false } }
     let f = segs[0u64]; return f == "runpod-volume" || (std.text.contains("|workspace|mnt|vol|volumes|cache|shared|", "|${f}|") && segs.len() >= 2u64)
 }
 priv fn cp_checks_ok(checks: Vec<(str, ProviderConst)>) -> bool {
@@ -274,18 +270,26 @@ pub fn provider_validate(cfg: ProviderConfig) -> Result<(), FarmError> {
     for d in cfg.default_presets.clone() { let found = false;
     for p in cfg.presets.clone() { if p.name == d { found = true } };
     if !found { return .Err(cp_err(.Invalid, "default_presets references unknown preset '${d}'")) } }
-    cp_adapter_validate(cfg.adapter.clone())?; let a = cfg.adapter; let b = a.create.body
+    cp_adapter_validate(cfg.adapter.clone())?; let ad = cfg.adapter.clone(); let body = ad.create.body
     for p in cfg.presets.clone() {
-        if p.name.len() < 1u64 || p.name.len() > 40u64 || p.gpu.len() < 1u64 || p.gpu.len() > 128u64 || p.vram_gb < 1u32 || p.vram_gb > 2048u32 || p.disk_gb > 16384u32
+        if !cp_name_ok(p.name.clone()) || p.gpu.len() < 1u64 || p.gpu.len() > 128u64 || p.vram_gb < 1u32 || p.vram_gb > 2048u32 || p.disk_gb > 16384u32
             || p.ceiling_rate_micro == 0u64 { return .Err(cp_err(.Invalid, "invalid machine preset")) }
-        for i in 0..p.gpu.len() { let c = p.gpu.byte(i);
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0'
-            && c <= '9') || c == ' ' || c == '.' || c == '-' || c == '_') { return .Err(cp_err(.Invalid, "invalid machine preset")) } }
-        if (p.volume_id.len() > 0u64 || p.volume_mount.len() > 0u64)
-            && (p.volume_id.len() == 0u64 || b.volume_id.len() == 0u64) { return .Err(cp_err(.Invalid, "provider does not support shared volume_id or --volume-id is missing")) }
-        if p.volume_id.len() > 0u64 && !cp_ident(p.volume_id.clone()) { return .Err(cp_err(.Invalid, "invalid shared volume_id")) }
-        if (p.volume_id.len() > 0u64 || p.volume_mount.len() > 0u64)
-            && !cp_mount_ok(p.volume_mount.clone()) { return .Err(cp_err(.Invalid, "invalid or missing shared volume_mount path")) }
+        for i in 0..p.gpu.len() { let c = p.gpu.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == ' ' || c == '.' || c == '-' || c == '_') { return .Err(cp_err(.Invalid, "invalid machine preset")) } }
+        if ad.resource.r#namespace.len() > 0u64 && cfg.r#namespace.len() == 0u64 { return .Err(cp_err(.Invalid, "provider requires --namespace")) }
+        let region_ok = if body.region_name.len() > 0u64 { p.region_name.len() > 0u64 && cp_ident(p.region_name.clone()) }
+            else if body.data_centers.len() > 0u64 { p.region_name.len() == 0u64 || provider_valid_region_spec(p.region_name.clone()) }
+            else { p.region_name.len() == 0u64 }
+        let cloud_ok = (body.cloud.len() > 0u64) == (p.cloud.len() > 0u64)
+        let disk_ok = (body.disk_gb.len() > 0u64) == (p.disk_gb > 0u32)
+        let fixed_ok = if ad.quote.fixed_cloud.len() > 0u64 { ad.quote.fixed_cloud == p.cloud } else { true }
+        if !region_ok || !cloud_ok || !disk_ok || !fixed_ok || (p.cloud.len() > 0u64 && !cp_label(p.cloud.clone())) {
+            return .Err(cp_err(.Invalid, "preset does not match provider placement or disk policy")) }
+        if p.volume_id.len() > 0u64 || p.volume_mount.len() > 0u64 {
+            if p.volume_id.len() == 0u64 || body.volume_id.len() == 0u64 { return .Err(cp_err(.Invalid, "provider does not support shared volume_id or --volume-id is missing")) }
+            if !cp_ident(p.volume_id.clone()) { return .Err(cp_err(.Invalid, "invalid shared volume_id")) }
+            if !cp_mount_ok(p.volume_mount.clone()) { return .Err(cp_err(.Invalid, "invalid or missing shared volume_mount path")) }
+        }
     }
     .Ok(())
 }
@@ -366,7 +370,7 @@ priv fn cp_build_call(method: str, cfg: ProviderConfig, path: str, api_key: str)
     ProviderHttpCall { method: method.clone(), url: "${cfg.adapter.origin}${path}", headers: hs, body: Vec.new<u8>() }
 }
 pub fn provider_auth_headers(cfg: ProviderConfig, api_key: str) -> Result<Vec<(str, str)>, FarmError> { cp_auth_headers(cfg, api_key) }
-pub fn provider_build_quote(cfg: ProviderConfig, preset: ProviderPreset, cloud_region: str) -> Option<ProviderHttpCall> {
+pub fn provider_build_quote(cfg: ProviderConfig, preset: ProviderPreset, cloud_region: str, api_key: str) -> Option<ProviderHttpCall> {
     let rgn = if cloud_region.len() > 0u64 { cloud_region.clone() } else { preset.region_name.clone() }
     let sl = Vec.new<(str, str)>();
     sl.push(("{namespace}", cfg.r#namespace.clone()));
@@ -374,7 +378,7 @@ pub fn provider_build_quote(cfg: ProviderConfig, preset: ProviderPreset, cloud_r
     sl.push(("{cloud}", preset.cloud.clone()));
     sl.push(("{region}", rgn))
     let path = match cp_route(cfg.adapter.quote.path.clone(), sl) { .Ok(p) => p, .Err(_) => return .None }
-    .Some(cp_build_call("GET", cfg, path, ""))
+    .Some(cp_build_call("GET", cfg, path, api_key))
 }
 pub fn provider_build_create(cfg: ProviderConfig, spec: LaunchSpec, api_key: str) -> Result<ProviderHttpCall, FarmError> {
     let body = cfg.adapter.create.body; let preset = spec.preset; let img = if spec.image.len() > 0u64 { spec.image.clone() } else { cfg.image.clone() }
@@ -608,10 +612,11 @@ priv fn cp_is_capacity(status: u16, detail: Option<str>) -> bool {
     let low = std.text.ascii_lower_str(d)
     let bad = ["fund", "balance", "credit", "billing", "payment"]
     for k in bad { if std.text.contains(low.clone(), k.clone()) { return false } }
-    let cap = ["stock", "capacity", "supply", "no available", "no instances", "no machines", "does not have the resources",
-        "try a different machine", "not enough", "insufficient", "no resources", "unavailable", "no longer any instances"]
+    let cap = ["does not have the resources to deploy", "does not have the resources", "try a different machine", "no longer any instances available",
+        "no longer any instances", "no available", "no instances", "no machines", "not available", "not enough resources", "not enough free",
+        "out of stock", "capacity", "supply", "insufficient"]
     for k in cap { if std.text.contains(low.clone(), k.clone()) { return true } }
-    false
+    status == 400u16 && std.text.contains(low.clone(), "unavailable")
 }
 pub fn provider_parse_create(cfg: ProviderConfig, status: u16, body: [u8], secrets: Vec<str>) -> ProvisionResult {
     if status >= 200u16 && status <= 299u16 {

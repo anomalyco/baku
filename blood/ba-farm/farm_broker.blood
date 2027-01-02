@@ -106,13 +106,13 @@ priv fn bk_clear_producer(mut st: BrokerState, peer: [u8; 32]) -> Vec<u64> {
     }; jobs }
 pub fn BrokerState.new(home_id: [u8; 32], seed: [u8; 32], epoch: u64, policy: FarmPolicy, paths: FarmPaths,
   bsg1: Bsg1Profile, home_devices: Vec<Device>, home_gpu_arch: str, now_ms: u64) -> BrokerState {
-    let cache_budget = match policy.cache_budget_gb { .Some(gb) => if gb > 17179869184u64 { std.u64.MAX } else { gb * 1073741824u64 }, .None => 0u64 }
+    let cache_budget = match policy.cache_budget_gb { .Some(gb) => if gb > std.u64.MAX / 1073741824u64 { std.u64.MAX } else { gb * 1073741824u64 }, .None => 0u64 }
     let cluster = match policy.cluster_id { .Some(c) => c.clone(), .None => "".clone() }
     let devs = Vec.new<Device>()
     if home_devices.len() == 0u64 { devs.push(.Cpu) } else { for i in 0..home_devices.len() { devs.push(home_devices[i]) } }
     let kinds = Vec.new<DeviceKind>(); for i in 0..devs.len() { kinds.push(broker_device_kind(devs[i])) }
     let sched = Scheduler.new(SchedConfig { lease_window_ms: .Some(DEFAULT_LEASE_MS), max_hedges_per_task: .None,
-        hedge_min_age_ms: DEFAULT_HEDGE_MIN_AGE_MS, hedge_require_warm_or_staging: true })
+        hedge_min_age_ms: 5000u64, hedge_require_warm_or_staging: true })
     let _ = sched.register_worker(home_id, WorkerCaps { os_abi: "".clone(), gpu_arch: home_gpu_arch.clone(), devices: kinds,
         is_cloud: false, is_home: true, cluster_id: cluster.clone(), slots: 1u64 }, now_ms)
     BrokerState { home_id, seed, epoch, policy: policy.clone(), paths: paths.clone(), bsg1: bsg1.clone(), home_devices: devs, home_gpu_arch: home_gpu_arch.clone(),
@@ -212,7 +212,9 @@ pub fn broker_peer_set_conn_info(mut st: BrokerState, peer_id: [u8; 32], ci: Con
 pub fn broker_peer_set_status(mut st: BrokerState, peer_id: [u8; 32], yielded: bool, outbox_frames: u64,
   health_status: str, routes: Vec<Route>) -> bool {
     let .Some(pi) = bk_peer_index(st, peer_id) else { return false }
-    st.peers[pi].outbox_frames = outbox_frames; if health_status.len() > 0u64 { st.peers[pi].health_status = health_status.clone() }
+    st.peers[pi].outbox_frames = outbox_frames
+    if health_status == "healthy" || health_status == "unhealthy" || health_status == "terminated" || health_status == "unknown" {
+        st.peers[pi].health_status = health_status.clone() }
     st.peers[pi].routes = routes.clone(); st.sched.set_worker_yield(peer_id, yielded); true
 }
 pub fn broker_peer_set_cache(mut st: BrokerState, peer_id: [u8; 32], eviction_gen: u64, warm_blobs: Vec<[u8; 32]>) -> bool {
@@ -302,6 +304,7 @@ pub fn broker_start_render(mut st: BrokerState, run_id: Id16, spec: RunSpec, man
             .Err(r) => return .Err(r),
         }
     }
+    if pinned is .Some(_) { skip_home = true }
     let mixed = match st.policy.mixed { .Some(v) => v, .None => false }; let allow_cloud = cloud_only_eff || consume_id is .Some(_)
     let eligible = broker_allowed_peers(st, pool, allow_cloud, skip_home, spec.recipe.device, scene_bytes, pinned)
     let non_home = 0u64; for i in 0..eligible.len() { if eligible[i] != st.home_id { non_home = non_home + 1u64 } }

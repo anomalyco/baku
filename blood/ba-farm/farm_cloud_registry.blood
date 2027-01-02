@@ -12,6 +12,11 @@ priv fn cr_valid_name(s: str) -> bool {
     for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
     true
 }
+priv fn cr_valid_label(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 128u64 || s == "." || s == ".." { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { return false } }
+    true
+}
 priv const cr_MAX_CONFIG: u64 = 131072u64
 priv fn cr_err(msg: str) -> FarmError { farm_err(.Invalid, msg) }
 priv fn cr_field(v: std.json.Value, key: str) -> Option<std.json.Value> { match v.get_view(key) { .Some(z) => .Some(z.to_owned()), .None => .None } }
@@ -144,6 +149,7 @@ priv fn cr_parse_adapter(v: std.json.Value) -> Result<ProviderAdapter, FarmError
     .Ok(ProviderAdapter { origin: origin, auth: auth, quote: quote, create: create, list: list, status: cr_req_str(v, "status")?, terminate: terminate, resource: resource })
 }
 priv fn cr_parse_config(v: std.json.Value, name: str, project: str) -> Result<ProviderRecord, FarmError> {
+    if project.len() > 0u64 && !cr_valid_label(project.clone()) { return .Err(cr_err("invalid --funding-project identifier")) }
     if !cr_keys_ok(v.clone(), "|version|adapter|presets|default_presets|limits|namespace|api_key_env|image|funding_cap_usd|") { return .Err(cr_err("invalid provider JSON")) }
     if cr_u64(v.clone(), "version")? != 1u64 { return .Err(cr_err("unsupported provider version or preset count")) }
     let pn = cr_field(v.clone(), "presets") ?? return .Err(cr_err("invalid provider JSON"))
@@ -154,17 +160,19 @@ priv fn cr_parse_config(v: std.json.Value, name: str, project: str) -> Result<Pr
         let pv = cr_obj_val(pn.clone(), i) ?? return .Err(cr_err("invalid provider JSON"))
         let vram = cr_u64(pv.clone(), "vram_gb")?; let disk = cr_u64(pv.clone(), "disk_gb")?
         if vram > 4294967295u64 || disk > 4294967295u64 { return .Err(cr_err("invalid provider JSON")) }
-        let rate = provider_parse_usd_micro(cr_req_str(pv.clone(), "max_usd_per_hour")?)?
+        let rate_s = cr_req_str(pv.clone(), "max_usd_per_hour")?; let rate = provider_parse_usd_micro(rate_s.clone())?
         presets.push(ProviderPreset { name: pname, gpu: cr_req_str(pv.clone(), "gpu")?, vram_gb: vram.to_u32(), disk_gb: disk.to_u32(),
             ceiling_rate_micro: rate, region_name: cr_str(pv.clone(), "region") ?? "", cloud: cr_str(pv.clone(), "cloud") ?? "",
-            volume_id: cr_str(pv.clone(), "volume_id") ?? "", volume_mount: cr_str(pv, "volume_mount") ?? "" })
+            volume_id: cr_str(pv.clone(), "volume_id") ?? "", volume_mount: cr_str(pv, "volume_mount") ?? "", max_usd_raw: rate_s })
     }
     let defaults = cr_arr_str(v.clone(), "default_presets")?; let ln = cr_field(v.clone(), "limits") ?? return .Err(cr_err("invalid provider JSON"))
     if !cr_keys_ok(ln.clone(), "|max_instances|max_usd_per_hour|max_total_usd|idle_shutdown_s|max_lifetime_s|") { return .Err(cr_err("invalid provider JSON")) }
-    let max_total = provider_parse_usd_micro(cr_req_str(ln.clone(), "max_total_usd")?)?; let hourly = provider_parse_usd_micro(cr_req_str(ln.clone(), "max_usd_per_hour")?)?
+    let total_s = cr_req_str(ln.clone(), "max_total_usd")?; let hourly_s = cr_req_str(ln.clone(), "max_usd_per_hour")?
+    let max_total = provider_parse_usd_micro(total_s.clone())?; let hourly = provider_parse_usd_micro(hourly_s.clone())?
     let cap_s = cr_str(v.clone(), "funding_cap_usd") ?? ""; let cap = if cap_s.len() > 0u64 { provider_parse_usd_micro(cap_s)? } else { 0u64 }
     let limits = ProviderLimits { max_instances: cr_u64(ln.clone(), "max_instances")?, max_usd_per_hour_micro: hourly,
-        max_total_usd_micro: max_total, funding_cap_usd_micro: cap, idle_shutdown_s: cr_u64(ln.clone(), "idle_shutdown_s")?, max_lifetime_s: cr_u64(ln, "max_lifetime_s")? }
+        max_total_usd_micro: max_total, funding_cap_usd_micro: cap, idle_shutdown_s: cr_u64(ln.clone(), "idle_shutdown_s")?, max_lifetime_s: cr_u64(ln, "max_lifetime_s")?,
+        max_usd_per_hour_raw: hourly_s, max_total_usd_raw: total_s }
     let an = cr_field(v.clone(), "adapter") ?? return .Err(cr_err("invalid provider JSON")); let adapter = cr_parse_adapter(an)?
     let cfg = ProviderConfig { name: name.clone(), api_key_env: cr_str(v.clone(), "api_key_env") ?? "", r#namespace: cr_str(v.clone(), "namespace") ?? "",
         image: cr_str(v.clone(), "image") ?? "", adapter: adapter, presets: presets, default_presets: defaults, limits: limits }
@@ -348,6 +356,7 @@ priv fn cr_no_cred(env: FarmEnv, cfg: ProviderConfig, project: str) -> Result<()
 }
 pub fn reg_save(env: FarmEnv, name: str, rec: ProviderRecord) -> Result<(), FarmError> needs { FarmOs, std.sys.Fs } {
     if !cr_valid_name(name.clone()) { return .Err(cr_err("use a lowercase provider name with letters, numbers and hyphens")) }
+    if rec.project.len() > 0u64 && !cr_valid_label(rec.project.clone()) { return .Err(cr_err("invalid --funding-project identifier")) }
     provider_validate(rec.config.clone())?; cr_no_cred(env.clone(), rec.config.clone(), rec.project.clone())?
     let dir = cr_ensure_providers(env)?; let cj = cr_config_json(rec.config.clone()); let w = JsonWriter.new(); w.begin_obj(); w.key("config"); w.raw(cj)
     if rec.project.len() > 0u64 { w.field_str("project", rec.project) }
@@ -432,10 +441,26 @@ priv fn cr_write_cfg_tail(mut w: JsonWriter, cfg: ProviderConfig) {
     w.key("default_presets"); w.begin_arr(); for d in cfg.default_presets { w.str(d) }; w.end_arr()
     w.key("presets"); cr_write_presets(mut w, cfg)
 }
+priv fn cr_usd_show(raw: str, micro: u64) -> str { if raw.len() > 0u64 { raw } else { cr_minimal(micro) } }
+priv fn cr_write_presets_show(mut w: JsonWriter, cfg: ProviderConfig) {
+    w.begin_obj()
+    for p in cfg.presets.clone() { w.key(p.name.clone()); w.begin_obj(); w.field_str("gpu", p.gpu); w.field_u64("vram_gb", p.vram_gb.to_u64())
+        w.field_u64("disk_gb", p.disk_gb.to_u64())
+        if p.region_name.len() > 0u64 { w.field_str("region", p.region_name) }; if p.cloud.len() > 0u64 { w.field_str("cloud", p.cloud) }
+        w.field_str("max_usd_per_hour", cr_usd_show(p.max_usd_raw, p.ceiling_rate_micro))
+        if p.volume_id.len() > 0u64 { w.field_str("volume_id", p.volume_id) }; if p.volume_mount.len() > 0u64 { w.field_str("volume_mount", p.volume_mount) }; w.end_obj() }
+    w.end_obj()
+}
 pub fn provider_show_json(name: str, cfg: ProviderConfig, project: str) -> str {
     let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider", name); w.field_str("origin", cfg.adapter.origin)
     w.field_str("image", cfg.image); w.field_str("namespace", cfg.r#namespace); w.field_str("funding_project", project)
-    w.field_str("funding_cap_usd", cr_minimal(cfg.limits.funding_cap_usd_micro)); cr_write_cfg_tail(mut w, cfg); w.end_obj(); JsonWriter.finish(move w)
+    w.field_str("funding_cap_usd", cr_minimal(cfg.limits.funding_cap_usd_micro))
+    let lim = cfg.limits; w.key("limits"); w.begin_obj(); w.field_u64("max_instances", lim.max_instances)
+    w.field_str("max_usd_per_hour", cr_usd_show(lim.max_usd_per_hour_raw, lim.max_usd_per_hour_micro))
+    w.field_str("max_total_usd", cr_usd_show(lim.max_total_usd_raw, lim.max_total_usd_micro))
+    w.field_u64("idle_shutdown_s", lim.idle_shutdown_s); w.field_u64("max_lifetime_s", lim.max_lifetime_s); w.end_obj()
+    w.key("default_presets"); w.begin_arr(); for d in cfg.default_presets { w.str(d) }; w.end_arr()
+    w.key("presets"); cr_write_presets_show(mut w, cfg); w.end_obj(); JsonWriter.finish(move w)
 }
 pub fn provider_list_json(records: Vec<ProviderRecord>) -> str {
     let names = Vec.new<str>(); for r in records { names.push(r.config.name.clone()) }
