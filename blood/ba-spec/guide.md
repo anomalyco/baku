@@ -141,16 +141,16 @@ Blood API
   Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,n),
     s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
     s.rounded_box(name,x,y,z,radius,segs), s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed),
-    s.sweep(name,xy,xyz), s.loft(name,rings: [Vec<f32>],opts: LoftOptions),
-    s.tube_path(name,path: [f32],opts: TubeOptions),
-    s.sweep_with(name,profile: [f32],path: [f32],opts: SweepOptions),
-    s.extrude_2d(name,outline: [f32],holes: [Vec<f32>],depth: f32,opts: ExtrudeOptions);
+    s.sweep(name,xy,xyz), s.loft(name,rings: [Vec<f32>],opts: baku.LoftOptions),
+    s.tube_path(name,path: [f32],opts: baku.TubeOptions),
+    s.sweep_with(name,profile: [f32],path: [f32],opts: baku.SweepOptions),
+    s.extrude_2d(name,outline: [f32],holes: [Vec<f32>],depth: f32,opts: baku.ExtrudeOptions);
     baku.spline(pts: [f32],segments: u32,closed: bool)?, baku.spline_2d(pts: [f32],segments: u32,closed: bool)?, baku.ellipse_ring(z: f32,rx: f32,ry: f32,segments: u32)?
     (packed floats; 0 radius/scale or a 1-point end ring makes a shared pointed apex; s.tube stays the hollow cylinder).
-    Option fields: LoftOptions{caps: bool=true,cap_start: Option<bool>=.None,cap_end: Option<bool>=.None,closed: bool=false};
-    TubeOptions{radius: f32=0.08,radii: Vec<f32>=[],radii_xy: Vec<f32>=[],segments: u32=24u32,caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
-    SweepOptions{scales: Vec<f32>=[],scales_xy: Vec<f32>=[],twist_deg: f32=0.0,twists_deg: Vec<f32>=[],caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
-    ExtrudeOptions{z0: f32=0.0,caps: bool=true,bevel: f32=0.0,bevel_segments: u32=1u32}.
+    Option fields: baku.LoftOptions{caps: bool=true,cap_start: Option<bool>=.None,cap_end: Option<bool>=.None,closed: bool=false};
+    baku.TubeOptions{radius: f32=0.08,radii: Vec<f32>=[],radii_xy: Vec<f32>=[],segments: u32=24u32,caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+    baku.SweepOptions{scales: Vec<f32>=[],scales_xy: Vec<f32>=[],twist_deg: f32=0.0,twists_deg: Vec<f32>=[],caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+    baku.ExtrudeOptions{z0: f32=0.0,caps: bool=true,bevel: f32=0.0,bevel_segments: u32=1u32}.
     Transforms: o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz),
     o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz), o.on(target), o.place_on(target), o.align_to(...).
     Modeling/LOD: o.bevel(width,segs), o.subdivide(cuts,smoothness), o.solidify(thickness,offset),
@@ -498,15 +498,15 @@ shape
   let low = body.decimate(0.35)?.remesh(0.01)?.merge_by_distance(0.0002)?.recalc_normals(false)?
   body.join([low])?.apply_modifiers()?; body.poly_count()?; body.mesh_counts()?; body.bounds()?
   Primitives: s.box, s.plane, s.sphere, s.cylinder, s.cone, s.tube, s.rounded_box, s.mesh,
-  s.lathe, s.sweep; s.loft(name,rings: [Vec<f32>],opts: LoftOptions),
-  s.tube_path(name,path: [f32],opts: TubeOptions),
-  s.sweep_with(name,profile: [f32],path: [f32],opts: SweepOptions),
-  s.extrude_2d(name,outline: [f32],holes: [Vec<f32>],depth: f32,opts: ExtrudeOptions);
+  s.lathe, s.sweep; s.loft(name,rings: [Vec<f32>],opts: baku.LoftOptions),
+  s.tube_path(name,path: [f32],opts: baku.TubeOptions),
+  s.sweep_with(name,profile: [f32],path: [f32],opts: baku.SweepOptions),
+  s.extrude_2d(name,outline: [f32],holes: [Vec<f32>],depth: f32,opts: baku.ExtrudeOptions);
   baku.spline(pts: [f32],segments: u32,closed: bool)?, baku.spline_2d(pts: [f32],segments: u32,closed: bool)?, baku.ellipse_ring(z: f32,rx: f32,ry: f32,segments: u32)?.
-  Option fields: LoftOptions{caps: bool=true,cap_start: Option<bool>=.None,cap_end: Option<bool>=.None,closed: bool=false};
-  TubeOptions{radius: f32=0.08,radii: Vec<f32>=[],radii_xy: Vec<f32>=[],segments: u32=24u32,caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
-  SweepOptions{scales: Vec<f32>=[],scales_xy: Vec<f32>=[],twist_deg: f32=0.0,twists_deg: Vec<f32>=[],caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
-  ExtrudeOptions{z0: f32=0.0,caps: bool=true,bevel: f32=0.0,bevel_segments: u32=1u32}.
+  Option fields: baku.LoftOptions{caps: bool=true,cap_start: Option<bool>=.None,cap_end: Option<bool>=.None,closed: bool=false};
+  baku.TubeOptions{radius: f32=0.08,radii: Vec<f32>=[],radii_xy: Vec<f32>=[],segments: u32=24u32,caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+  baku.SweepOptions{scales: Vec<f32>=[],scales_xy: Vec<f32>=[],twist_deg: f32=0.0,twists_deg: Vec<f32>=[],caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+  baku.ExtrudeOptions{z0: f32=0.0,caps: bool=true,bevel: f32=0.0,bevel_segments: u32=1u32}.
   transforms o.at, o.rot, o.scale, o.move_by, o.rotate_by, o.on, o.place_on,
   o.align_to. CSG o.boolean("difference"|"union"|"intersect", cutter), o.boolean_op, o.bevel,
   o.subdivide, o.solidify, o.subsurf, o.mirror, o.array, o.smooth, o.flat, o.remesh, o.decimate.
