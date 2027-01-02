@@ -4259,3 +4259,245 @@ test "dynamics hair raw input unknown flag rejection" {
         assert size_err.status == .InvalidArgument
     }
 }
+
+test "soft_skin raw validation and capsule axis fallback" {
+    provide { std.Unsafe, FfiOs } {
+        impl_ba_soft_skin_raw(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)?
+
+        let points = FfiOs.alloc(24u64)
+        defer FfiOs.free(points)
+        let cons = FfiOs.alloc(72u64)
+        defer FfiOs.free(cons)
+        let faces = FfiOs.alloc(12u64)
+        defer FfiOs.free(faces)
+        let caps = FfiOs.alloc(32u64)
+        defer FfiOs.free(caps)
+
+        let fixed = BaSoftConstraint {
+            delta: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            plane: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            r#region: 0u32,
+        }
+        write_BaSoftConstraint_unchecked(cons, fixed)
+        write_BaSoftConstraint_unchecked(cons + 36u64, fixed)
+        actor_armature_sim_tests_put_u32s(faces, [0u32, 1u32, 2u32])
+
+        // Out-of-range face index must fail as InvalidArgument without touching points.
+        actor_armature_sim_tests_put_f32s(points, [
+            1.25f32, -2.5f32, 3.75f32,
+            4.5f32, -5.25f32, 6.125f32,
+        ])
+        let before = Vec.with_capacity<u32>(6u64)
+        for i in 0u64..6u64 {
+            before.push(raw_read_u32(points + i * 4u64))
+        }
+        let .Err(face_err) = try impl_ba_soft_skin_raw(points, 2u64, faces, 1u64, cons, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert face_err.status == .InvalidArgument
+        assert face_err.message == "skin face index"
+        for i in 0u64..6u64 {
+            assert raw_read_u32(points + i * 4u64) == before[i]
+        }
+
+        // A NaN vertex must fail as InvalidArgument and leave bit patterns intact.
+        raw_write_u32(points, 0x7fc00001u32)
+        actor_armature_sim_tests_put_f32s(points + 4u64, [1.5f32, -2.25f32])
+        let nan_before = Vec.with_capacity<u32>(3u64)
+        for i in 0u64..3u64 {
+            nan_before.push(raw_read_u32(points + i * 4u64))
+        }
+        let .Err(nan_err) = try impl_ba_soft_skin_raw(points, 1u64, faces, 0u64, cons, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert nan_err.status == .InvalidArgument
+        assert nan_err.message == "invalid embedded skin"
+        for i in 0u64..3u64 {
+            assert raw_read_u32(points + i * 4u64) == nan_before[i]
+        }
+
+        // Degenerate capsule axis fallback: a free vertex exactly on the axis is
+        // pushed to the capsule radius for both x and y axes.
+        let free = BaSoftConstraint {
+            delta: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            plane: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            r#region: 1u32,
+        }
+        write_BaSoftConstraint_unchecked(cons, free)
+        actor_armature_sim_tests_put_f32s(points, [0.0f32, 0.0f32, 0.0f32])
+        write_BaSoftCapsule_unchecked(caps, BaSoftCapsule {
+            a: [-0.1f32, 0.0f32, 0.0f32],
+            radius: 0.02f32,
+            b: [0.1f32, 0.0f32, 0.0f32],
+            r#region: 0u32,
+        })
+        impl_ba_soft_skin_raw(points, 1u64, faces, 0u64, cons, caps, 1u64)?
+        let x = raw_read_f32(points)
+        let y = raw_read_f32(points + 4u64)
+        let z = raw_read_f32(points + 8u64)
+        assert std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)
+        let cx = std.f32.clamp(x, -0.1f32, 0.1f32)
+        let dx = x - cx
+        let xdist = std.f32.sqrt(dx * dx + y * y + z * z)
+        assert std.f32.abs(xdist - 0.02f32) < 1e-5f32
+
+        actor_armature_sim_tests_put_f32s(points, [0.0f32, 0.0f32, 0.0f32])
+        write_BaSoftCapsule_unchecked(caps, BaSoftCapsule {
+            a: [0.0f32, -0.1f32, 0.0f32],
+            radius: 0.02f32,
+            b: [0.0f32, 0.1f32, 0.0f32],
+            r#region: 0u32,
+        })
+        impl_ba_soft_skin_raw(points, 1u64, faces, 0u64, cons, caps, 1u64)?
+        let px = raw_read_f32(points)
+        let py = raw_read_f32(points + 4u64)
+        let pz = raw_read_f32(points + 8u64)
+        assert std.f32.is_finite(px) && std.f32.is_finite(py) && std.f32.is_finite(pz)
+        let cy = std.f32.clamp(py, -0.1f32, 0.1f32)
+        let dy = py - cy
+        let ydist = std.f32.sqrt(px * px + dy * dy + pz * pz)
+        assert std.f32.abs(ydist - 0.02f32) < 1e-5f32
+    }
+}
+
+test "soft_skin raw projection preserves triangle orientation" {
+    provide { std.Unsafe, FfiOs } {
+        let points = FfiOs.alloc(48u64)
+        defer FfiOs.free(points)
+        let cons = FfiOs.alloc(144u64)
+        defer FfiOs.free(cons)
+        let faces = FfiOs.alloc(36u64)
+        defer FfiOs.free(faces)
+
+        // Single triangle: free corner pushed across the fixed opposite edge.
+        let tri_rest: [[f32; 3]; 3] = [
+            [0.0f32, 0.0f32, 0.0f32],
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+        ]
+        let tri_flat = Vec.with_capacity<f32>(9u64)
+        for i in 0u64..3u64 {
+            tri_flat.push(tri_rest[i][0u64])
+            tri_flat.push(tri_rest[i][1u64])
+            tri_flat.push(tri_rest[i][2u64])
+        }
+        actor_armature_sim_tests_put_f32s(points, tri_flat.view_of())
+        write_BaSoftConstraint_unchecked(cons, BaSoftConstraint {
+            delta: [2.0f32, 2.0f32, 0.0f32, 1.0f32],
+            plane: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            r#region: 1u32,
+        })
+        let tri_fixed = BaSoftConstraint {
+            delta: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            plane: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            r#region: 0u32,
+        }
+        write_BaSoftConstraint_unchecked(cons + 36u64, tri_fixed)
+        write_BaSoftConstraint_unchecked(cons + 72u64, tri_fixed)
+        actor_armature_sim_tests_put_u32s(faces, [0u32, 1u32, 2u32])
+
+        impl_ba_soft_skin_raw(points, 3u64, faces, 1u64, cons, 0u64, 0u64)?
+        for i in 0u64..9u64 {
+            assert std.f32.is_finite(raw_read_f32(points + i * 4u64))
+        }
+        for i in 1u64..3u64 {
+            for j in 0u64..3u64 {
+                assert raw_read_u32(points + i * 12u64 + j * 4u64) == std.f32.to_bits(tri_rest[i][j])
+            }
+        }
+        let p0 = [raw_read_f32(points), raw_read_f32(points + 4u64), raw_read_f32(points + 8u64)]
+        let p1 = [raw_read_f32(points + 12u64), raw_read_f32(points + 16u64), raw_read_f32(points + 20u64)]
+        let p2 = [raw_read_f32(points + 24u64), raw_read_f32(points + 28u64), raw_read_f32(points + 32u64)]
+        assert p0[0u64] > 0.1f32 && p0[1u64] > 0.1f32
+        let bx = (tri_rest[1u64][0u64] - tri_rest[0u64][0u64]) * (tri_rest[2u64][1u64] - tri_rest[0u64][1u64])
+            - (tri_rest[1u64][1u64] - tri_rest[0u64][1u64]) * (tri_rest[2u64][0u64] - tri_rest[0u64][0u64])
+        let ax = (p1[0u64] - p0[0u64]) * (p2[1u64] - p0[1u64])
+            - (p1[1u64] - p0[1u64]) * (p2[0u64] - p0[0u64])
+        assert bx * ax > 0.0f32
+
+        // Four-vertex, three-triangle patch with fixed rim and inverting free vertex.
+        let patch_rest: [[f32; 3]; 4] = [
+            [0.0f32, 0.0f32, 0.0f32],
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.25f32, 0.25f32, 0.0f32],
+        ]
+        let patch_flat = Vec.with_capacity<f32>(12u64)
+        for i in 0u64..4u64 {
+            patch_flat.push(patch_rest[i][0u64])
+            patch_flat.push(patch_rest[i][1u64])
+            patch_flat.push(patch_rest[i][2u64])
+        }
+        actor_armature_sim_tests_put_f32s(points, patch_flat.view_of())
+        write_BaSoftConstraint_unchecked(cons, tri_fixed)
+        write_BaSoftConstraint_unchecked(cons + 36u64, tri_fixed)
+        write_BaSoftConstraint_unchecked(cons + 72u64, tri_fixed)
+        write_BaSoftConstraint_unchecked(cons + 108u64, BaSoftConstraint {
+            delta: [-1.0f32, 2.0f32, 0.0f32, 1.0f32],
+            plane: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            r#region: 1u32,
+        })
+        actor_armature_sim_tests_put_u32s(faces, [
+            0u32, 1u32, 3u32,
+            1u32, 2u32, 3u32,
+            2u32, 0u32, 3u32,
+        ])
+
+        impl_ba_soft_skin_raw(points, 4u64, faces, 3u64, cons, 0u64, 0u64)?
+        for i in 0u64..12u64 {
+            assert std.f32.is_finite(raw_read_f32(points + i * 4u64))
+        }
+        for i in 0u64..3u64 {
+            for j in 0u64..3u64 {
+                assert raw_read_u32(points + i * 12u64 + j * 4u64) == std.f32.to_bits(patch_rest[i][j])
+            }
+        }
+        let pm3 = [
+            raw_read_f32(points + 36u64),
+            raw_read_f32(points + 40u64),
+            raw_read_f32(points + 44u64),
+        ]
+        let pm3dx = pm3[0u64] - patch_rest[3u64][0u64]
+        let pm3dy = pm3[1u64] - patch_rest[3u64][1u64]
+        let pm3dz = pm3[2u64] - patch_rest[3u64][2u64]
+        assert std.f32.sqrt(pm3dx * pm3dx + pm3dy * pm3dy + pm3dz * pm3dz) > 0.05f32
+        let tris: [[u32; 3]; 3] = [
+            [0u32, 1u32, 3u32],
+            [1u32, 2u32, 3u32],
+            [2u32, 0u32, 3u32],
+        ]
+        for ti in 0u64..3u64 {
+            let ia = tris[ti][0u64].to_u64()
+            let ib = tris[ti][1u64].to_u64()
+            let ic = tris[ti][2u64].to_u64()
+            let r0 = patch_rest[ia]
+            let r1 = patch_rest[ib]
+            let r2 = patch_rest[ic]
+            let rux = r1[0u64] - r0[0u64]
+            let ruy = r1[1u64] - r0[1u64]
+            let ruz = r1[2u64] - r0[2u64]
+            let rvx = r2[0u64] - r0[0u64]
+            let rvy = r2[1u64] - r0[1u64]
+            let rvz = r2[2u64] - r0[2u64]
+            let rnx = ruy * rvz - ruz * rvy
+            let rny = ruz * rvx - rux * rvz
+            let rnz = rux * rvy - ruy * rvx
+            let m0 = [raw_read_f32(points + ia * 12u64), raw_read_f32(points + ia * 12u64 + 4u64), raw_read_f32(points + ia * 12u64 + 8u64)]
+            let m1 = [raw_read_f32(points + ib * 12u64), raw_read_f32(points + ib * 12u64 + 4u64), raw_read_f32(points + ib * 12u64 + 8u64)]
+            let m2 = [raw_read_f32(points + ic * 12u64), raw_read_f32(points + ic * 12u64 + 4u64), raw_read_f32(points + ic * 12u64 + 8u64)]
+            let mux = m1[0u64] - m0[0u64]
+            let muy = m1[1u64] - m0[1u64]
+            let muz = m1[2u64] - m0[2u64]
+            let mvx = m2[0u64] - m0[0u64]
+            let mvy = m2[1u64] - m0[1u64]
+            let mvz = m2[2u64] - m0[2u64]
+            let mnx = muy * mvz - muz * mvy
+            let mny = muz * mvx - mux * mvz
+            let mnz = mux * mvy - muy * mvx
+            let dot = mnx * rnx + mny * rny + mnz * rnz
+            assert dot > 0.0f32
+        }
+    }
+}

@@ -1,0 +1,3430 @@
+namespace ba_cloth_gpu
+
+// Adversarial behavioral tests for softbody skin projection. Every helper,
+// struct and constant is prefixed sst_ for namespace isolation from sibling
+// test files.
+
+priv struct sst_Metrics {
+    priv active: u64
+    priv inverted: u64
+    priv min_kept: f64
+    priv swept_vol: f64
+    priv all_finite: bool
+    priv max_fixed_err: f64
+    priv max_disp: f64
+    priv posed_inverted: u64
+    priv posed_min_kept: f64
+}
+
+priv fn sst_constraint(
+    delta: [f32; 3],
+    mobility: f32,
+    plane: [f32; 4],
+    r#region: u32,
+) -> ba_cloth_gpu.softbody.skin.Constraint {
+    ba_cloth_gpu.softbody.skin.Constraint {
+        delta: [delta[0u64], delta[1u64], delta[2u64], mobility],
+        plane: plane,
+        r#region: r#region,
+    }
+}
+
+priv fn sst_fixed() -> ba_cloth_gpu.softbody.skin.Constraint {
+    sst_constraint([0.0f32, 0.0f32, 0.0f32], 0.0f32, [0.0f32; 4], 0u32)
+}
+
+priv fn sst_d3(p: [f32; 3]) -> [f64; 3] {
+    [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]
+}
+
+priv fn sst_delta3(c: ba_cloth_gpu.softbody.skin.Constraint) -> [f64; 3] {
+    [c.delta[0u64].to_f64(), c.delta[1u64].to_f64(), c.delta[2u64].to_f64()]
+}
+
+priv fn sst_is_free(c: ba_cloth_gpu.softbody.skin.Constraint) -> bool {
+    c.r#region != 0u32 && c.delta[3u64] > 0.0f32
+}
+
+priv fn sst_face_active(
+    constraints: [ba_cloth_gpu.softbody.skin.Constraint],
+    f: [u32; 3],
+) -> bool {
+    sst_is_free(constraints[f[0u64].to_u64()])
+        || sst_is_free(constraints[f[1u64].to_u64()])
+        || sst_is_free(constraints[f[2u64].to_u64()])
+}
+
+priv fn sst_measure(
+    rest: [[f32; 3]],
+    solved: [[f32; 3]],
+    faces: [[u32; 3]],
+    constraints: [ba_cloth_gpu.softbody.skin.Constraint],
+) -> sst_Metrics {
+    let all_finite = true
+    let max_fixed_err = 0.0f64
+    let max_disp = 0.0f64
+    let vi = 0u64
+    while vi < rest.len() {
+        let rr = [rest[vi][0u64], rest[vi][1u64], rest[vi][2u64]]
+        let ss = [solved[vi][0u64], solved[vi][1u64], solved[vi][2u64]]
+        if !ba_cloth_gpu.v3_is_finite(rr) || !ba_cloth_gpu.v3_is_finite(ss) {
+            all_finite = false
+        }
+        let rd = sst_d3(rr)
+        let sd = sst_d3(ss)
+        let dd = ba_cloth_gpu.d3_sub(sd, rd)
+        let dl = ba_cloth_gpu.d3_len(dd)
+        if std.f64.is_finite(dl) && dl > max_disp {
+            max_disp = dl
+        }
+        let c = constraints[vi]
+        if c.r#region == 0u32 || c.delta[3u64] == 0.0f32 {
+            let err = ba_cloth_gpu.d3_len(dd)
+            if std.f64.is_finite(err) && err > max_fixed_err {
+                max_fixed_err = err
+            }
+        }
+        vi = vi + 1u64
+    }
+
+    let active = 0u64
+    let inverted = 0u64
+    let posed_inverted = 0u64
+    let min_kept = std.f64.INFINITY
+    let posed_min_kept = std.f64.INFINITY
+    let swept_vol = 0.0f64
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        if sst_face_active(constraints, f) {
+            let ii = f[0u64].to_u64()
+            let jj = f[1u64].to_u64()
+            let kk = f[2u64].to_u64()
+            let ri = sst_d3(rest[ii])
+            let rj = sst_d3(rest[jj])
+            let rk = sst_d3(rest[kk])
+            let si = sst_d3(solved[ii])
+            let sj = sst_d3(solved[jj])
+            let sk = sst_d3(solved[kk])
+            let pi = if sst_is_free(constraints[ii]) { ba_cloth_gpu.d3_add(ri, sst_delta3(constraints[ii])) } else { ri }
+            let pj = if sst_is_free(constraints[jj]) { ba_cloth_gpu.d3_add(rj, sst_delta3(constraints[jj])) } else { rj }
+            let pk = if sst_is_free(constraints[kk]) { ba_cloth_gpu.d3_add(rk, sst_delta3(constraints[kk])) } else { rk }
+
+            let x = ba_cloth_gpu.d3_sub(rj, ri)
+            let y = ba_cloth_gpu.d3_sub(rk, ri)
+            let z = ba_cloth_gpu.d3_sub(rk, rj)
+            let u = ba_cloth_gpu.d3_sub(sj, si)
+            let v = ba_cloth_gpu.d3_sub(sk, si)
+            let n0 = ba_cloth_gpu.d3_cross(x, y)
+            let n_mid = ba_cloth_gpu.d3_cross(
+                ba_cloth_gpu.d3_add(x, u),
+                ba_cloth_gpu.d3_add(y, v),
+            )
+            let uv = ba_cloth_gpu.d3_cross(u, v)
+            let area = ba_cloth_gpu.d3_scale(
+                ba_cloth_gpu.d3_add(ba_cloth_gpu.d3_add(n0, n_mid), uv),
+                1.0f64 / 36.0f64,
+            )
+            let di = ba_cloth_gpu.d3_sub(si, ri)
+            let dj = ba_cloth_gpu.d3_sub(sj, rj)
+            let dk = ba_cloth_gpu.d3_sub(sk, rk)
+            let dsum = ba_cloth_gpu.d3_add(ba_cloth_gpu.d3_add(di, dj), dk)
+            swept_vol += ba_cloth_gpu.d3_dot(area, dsum)
+
+            // Compare the solved triangle against the input posed reference
+            // surface `rest` (not the unprojected `rest + delta` target).
+            let lx2 = ba_cloth_gpu.d3_len2(x)
+            let ly2 = ba_cloth_gpu.d3_len2(y)
+            let lz2 = ba_cloth_gpu.d3_len2(z)
+            let n02 = ba_cloth_gpu.d3_len2(n0)
+            let m01 = lx2 * ly2
+            let m02 = lx2 * lz2
+            let m12 = ly2 * lz2
+            let denom = std.f64.max(m01, std.f64.max(m02, m12))
+            if denom > 0.0f64 && n02 > 1.0e-12f64 * denom {
+                active += 1u64
+                let dp = ba_cloth_gpu.d3_dot(uv, n0)
+                if dp <= 0.0f64 {
+                    inverted += 1u64
+                }
+                let kept = dp / n02
+                if kept < min_kept {
+                    min_kept = kept
+                }
+                // Also record how many triangles the raw `rest + delta` input
+                // would invert prior to contact and volume-return projection.
+                let nr = ba_cloth_gpu.d3_cross(
+                    ba_cloth_gpu.d3_sub(pj, pi),
+                    ba_cloth_gpu.d3_sub(pk, pi),
+                )
+                let dpr = ba_cloth_gpu.d3_dot(nr, n0)
+                if dpr <= 0.0f64 {
+                    posed_inverted += 1u64
+                }
+                let keptr = dpr / n02
+                if keptr < posed_min_kept {
+                    posed_min_kept = keptr
+                }
+            }
+        }
+        fi = fi + 1u64
+    }
+    sst_Metrics {
+        active: active
+        inverted: inverted
+        min_kept: min_kept
+        swept_vol: swept_vol
+        all_finite: all_finite
+        max_fixed_err: max_fixed_err
+        max_disp: max_disp
+        posed_inverted: posed_inverted
+        posed_min_kept: posed_min_kept
+    }
+}
+
+priv fn sst_closed_volume(points: [[f32; 3]], faces: [[u32; 3]]) -> f64 {
+    let vol = 0.0f64
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        let p0 = sst_d3(points[f[0u64].to_u64()])
+        let p1 = sst_d3(points[f[1u64].to_u64()])
+        let p2 = sst_d3(points[f[2u64].to_u64()])
+        vol += ba_cloth_gpu.d3_dot(p0, ba_cloth_gpu.d3_cross(p1, p2)) / 6.0f64
+        fi = fi + 1u64
+    }
+    vol
+}
+
+priv fn sst_cluster_coord(s: f64, half: f32, power: f64) -> f32 {
+    let a = std.f64.abs(s)
+    let mag = half.to_f64() * std.f64.pow(a, power)
+    if s < 0.0f64 { (-mag).to_f32() } else { mag.to_f32() }
+}
+
+priv fn sst_build_crease_rest(
+    nx: u64,
+    ny: u64,
+    half_width: f32,
+    half_len: f32,
+    power: f64,
+    tan_alpha: f32,
+    scale: f32,
+    wave_amp: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(nx * ny)
+    let iy = 0u64
+    while iy < ny {
+        let sy = -1.0f64 + 2.0f64 * iy.to_f64() / (ny - 1u64).to_f64()
+        let y = (half_len.to_f64() * sy).to_f32()
+        let ix = 0u64
+        while ix < nx {
+            let sx = -1.0f64 + 2.0f64 * ix.to_f64() / (nx - 1u64).to_f64()
+            let x = sst_cluster_coord(sx, half_width, power)
+            let ax = std.f32.abs(x)
+            let wave = if wave_amp != 0.0f32 {
+                wave_amp * std.f32.sin(std.f32.PI * sy.to_f32())
+            } else {
+                0.0f32
+            }
+            let z = ax * tan_alpha + wave
+            rest.push([x * scale, y * scale, z * scale])
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>((nx - 1u64) * (ny - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < ny {
+        let fx = 0u64
+        while fx + 1u64 < nx {
+            let a = (fy * nx + fx).to_u32()
+            let b = (a.to_u64() + 1u64).to_u32()
+            let c = (a.to_u64() + nx).to_u32()
+            let d = (c.to_u64() + 1u64).to_u32()
+            faces.push([a, b, c])
+            faces.push([b, d, c])
+            fx = fx + 1u64
+        }
+        fy = fy + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_check(ok: bool, label: str) -> bool needs { std.sys.Stdio } {
+    if !ok {
+        std.sys.Stdio.eprintln("SST CHECK FAILED: ${label}")
+    }
+    ok
+}
+
+priv fn sst_max_plane_penetration(
+    points: [[f32; 3]],
+    constraints: [ba_cloth_gpu.softbody.skin.Constraint],
+) -> f64 {
+    let max_pen = 0.0f64
+    let i = 0u64
+    while i < points.len() {
+        let c = constraints[i]
+        if sst_is_free(c) {
+            let n = sst_d3([c.plane[0u64], c.plane[1u64], c.plane[2u64]])
+            let n2 = ba_cloth_gpu.d3_len2(n)
+            if n2 > 0.0f64 {
+                let len = std.f64.sqrt(n2)
+                let p = sst_d3(points[i])
+                let pen = (c.plane[3u64].to_f64() - ba_cloth_gpu.d3_dot(n, p)) / len
+                if pen > max_pen {
+                    max_pen = pen
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    max_pen
+}
+
+priv fn sst_build_strip_rest(
+    nlen: u64,
+    nwidth: u64,
+    spacing: f32,
+    arch: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(nlen * nwidth)
+    let half = ((nlen - 1u64).to_f32() * spacing) * 0.5f32
+    let iy = 0u64
+    while iy < nwidth {
+        let y = (iy.to_f32() - (nwidth - 1u64).to_f32() * 0.5f32) * spacing
+        let ix = 0u64
+        while ix < nlen {
+            let x = (ix.to_f32() - (nlen - 1u64).to_f32() * 0.5f32) * spacing
+            let u = x / half
+            let z = arch * (1.0f32 - u * u)
+            rest.push([x, y, z])
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>((nlen - 1u64) * (nwidth - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < nwidth {
+        let fx = 0u64
+        while fx + 1u64 < nlen {
+            let a = (fy * nlen + fx).to_u32()
+            let b = (a.to_u64() + 1u64).to_u32()
+            let c = (a.to_u64() + nlen).to_u32()
+            let d = (c.to_u64() + 1u64).to_u32()
+            faces.push([a, b, c])
+            faces.push([b, d, c])
+            fx = fx + 1u64
+        }
+        fy = fy + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_build_underside_rest(
+    nx: u64,
+    ny: u64,
+    radius: f32,
+    half_len: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(nx * ny)
+    let iy = 0u64
+    while iy < ny {
+        let y = -half_len + 2.0f32 * half_len * iy.to_f32() / (ny - 1u64).to_f32()
+        let ix = 0u64
+        while ix < nx {
+            let deg = -80.0f32 + 160.0f32 * ix.to_f32() / (nx - 1u64).to_f32()
+            let phi = deg * 0.017453292f32
+            let x = radius * std.f32.sin(phi)
+            let z = radius * (1.0f32 - std.f32.cos(phi))
+            rest.push([x, y, z])
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>((nx - 1u64) * (ny - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < ny {
+        let fx = 0u64
+        while fx + 1u64 < nx {
+            let a = (fy * nx + fx).to_u32()
+            let b = (a.to_u64() + 1u64).to_u32()
+            let c = (a.to_u64() + nx).to_u32()
+            let d = (c.to_u64() + 1u64).to_u32()
+            faces.push([a, c, b])
+            faces.push([b, c, d])
+            fx = fx + 1u64
+        }
+        fy = fy + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_case_a1() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let nx = 25u64
+    let ny = 11u64
+    let built = sst_build_crease_rest(
+        nx,
+        ny,
+        0.10f32,
+        0.020f32,
+        1.8f64,
+        0.700f32,
+        1.0f32,
+        0.0f32,
+    )
+    let rest = built.0
+    let faces = built.1
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else {
+                let ux = p[0u64] / 0.10f32
+                let uy = p[1u64] / 0.020f32
+                let m = 0.25f32 + 0.75f32 * (1.0f32 - ux * ux) * (1.0f32 - uy * uy)
+                let d = if p[0u64] < 0.0f32 {
+                    [0.0f32, 0.012f32, 0.010f32]
+                } else if p[0u64] > 0.0f32 {
+                    [0.0f32, -0.012f32, 0.010f32]
+                } else {
+                    [0.0f32, 0.0f32, 0.010f32]
+                }
+                constraints.push(sst_constraint(d, m, [0.0f32; 4], 1u32))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let flank_sum_target = 0.0f64
+    let flank_sum_got = 0.0f64
+    let flank_peak_target = 0.0f64
+    let flank_peak_got = 0.0f64
+    let flank_count = 0u64
+    let vi = 0u64
+    while vi < rest.len() {
+        let p = rest[vi]
+        let rim = p[0u64] < -0.05f32 || p[0u64] > 0.05f32
+        let c = constraints[vi]
+        if sst_is_free(c) && rim {
+            let want = sst_delta3(c)
+            let got = ba_cloth_gpu.d3_sub(sst_d3(solved[vi]), sst_d3(p))
+            let tl = ba_cloth_gpu.d3_len(want)
+            let gl = ba_cloth_gpu.d3_len(got)
+            flank_sum_target += tl
+            flank_sum_got += gl
+            if tl > flank_peak_target { flank_peak_target = tl }
+            if gl > flank_peak_got { flank_peak_got = gl }
+            flank_count += 1u64
+        }
+        vi = vi + 1u64
+    }
+    let flank_mean_ratio = if flank_sum_target > 0.0f64 { flank_sum_got / flank_sum_target } else { 0.0f64 }
+    let flank_peak_ratio = if flank_peak_target > 0.0f64 { flank_peak_got / flank_peak_target } else { 0.0f64 }
+    std.sys.Stdio.eprintln("SST a1: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} posed_inverted=${m.posed_inverted} posed_min_kept=${m.posed_min_kept} flank_count=${flank_count} flank_mean_ratio=${flank_mean_ratio} flank_peak_ratio=${flank_peak_ratio}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "a1 active") { ok = false }
+    if !sst_check(m.all_finite, "a1 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "a1 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "a1 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "a1 min_kept") { ok = false }
+    if !sst_check(std.f64.abs(m.swept_vol) < 1.0e-6f64, "a1 swept_vol") { ok = false }
+    if !sst_check(flank_mean_ratio >= 0.5f64 && flank_peak_ratio >= 0.5f64, "a1 bulk retained") { ok = false }
+    ok
+}
+
+priv fn sst_case_a2() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let nx = 25u64
+    let ny = 11u64
+    let built = sst_build_crease_rest(
+        nx,
+        ny,
+        0.10f32,
+        0.020f32,
+        1.8f64,
+        0.700f32,
+        1.0f32,
+        0.0f32,
+    )
+    let rest = built.0
+    let faces = built.1
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else {
+                let ux = p[0u64] / 0.10f32
+                let uy = p[1u64] / 0.020f32
+                let m = 0.25f32 + 0.75f32 * (1.0f32 - ux * ux) * (1.0f32 - uy * uy)
+                if p[0u64] == 0.0f32 {
+                    constraints.push(sst_constraint(
+                        [0.0f32, 0.0f32, 0.010f32],
+                        1.0e-5f32,
+                        [0.0f32; 4],
+                        1u32,
+                    ))
+                } else if p[0u64] < 0.0f32 {
+                    constraints.push(sst_constraint(
+                        [0.0f32, 0.010f32, 0.006f32],
+                        m,
+                        [0.0f32; 4],
+                        1u32,
+                    ))
+                } else {
+                    constraints.push(sst_constraint(
+                        [0.0f32, -0.010f32, 0.006f32],
+                        m,
+                        [0.0f32; 4],
+                        2u32,
+                    ))
+                }
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST a2: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} posed_inverted=${m.posed_inverted} posed_min_kept=${m.posed_min_kept}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "a2 active") { ok = false }
+    if !sst_check(m.all_finite, "a2 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "a2 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "a2 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "a2 min_kept") { ok = false }
+    ok
+}
+
+priv fn sst_case_a3() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let nlen = 130u64
+    let nwidth = 3u64
+    let built = sst_build_strip_rest(nlen, nwidth, 0.001f32, 0.020f32)
+    let rest = built.0
+    let faces = built.1
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < nwidth {
+        let ix = 0u64
+        while ix < nlen {
+            let idx = iy * nlen + ix
+            let p = rest[idx]
+            let fixed_end = ix == 0u64 || ix + 1u64 == nlen
+            if fixed_end {
+                constraints.push(sst_fixed())
+            } else {
+                let dx = if p[0u64] < 0.0f32 { 0.015f32 } else { -0.015f32 }
+                constraints.push(sst_constraint(
+                    [dx, 0.0f32, 0.0f32],
+                    1.0f32,
+                    [0.0f32; 4],
+                    1u32,
+                ))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST a3: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} posed_inverted=${m.posed_inverted} posed_min_kept=${m.posed_min_kept}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "a3 active") { ok = false }
+    if !sst_check(m.all_finite, "a3 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "a3 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "a3 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "a3 min_kept") { ok = false }
+    ok
+}
+
+priv fn sst_case_a4() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let nx = 25u64
+    let ny = 11u64
+    let built = sst_build_underside_rest(nx, ny, 0.05f32, 0.04f32)
+    let rest = built.0
+    let faces = built.1
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else {
+                let ux = p[0u64] / 0.05f32
+                let uy = p[1u64] / 0.04f32
+                let m = 0.3f32 + 0.7f32 * (1.0f32 - ux * ux) * (1.0f32 - uy * uy)
+                let taper = (1.0f32 - uy * uy)
+                let w = 0.022f32 * taper * (1.0f32 - 0.5f32 * ux * ux)
+                let plane = [0.0f32, 0.0f32, 1.0f32, w]
+                // Lateral pinch across the pressed underside plus downward push into the tapered plane.
+                let sgn = if ux >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                let dx = -0.010f32 * sgn * taper * (1.0f32 - std.f32.abs(ux))
+                constraints.push(sst_constraint(
+                    [dx, 0.0f32, -0.015f32 * taper],
+                    m,
+                    plane,
+                    1u32,
+                ))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let pen = sst_max_plane_penetration(solved.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST a4: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} plane_pen=${pen} posed_inverted=${m.posed_inverted} posed_min_kept=${m.posed_min_kept}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "a4 active") { ok = false }
+    if !sst_check(m.all_finite, "a4 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "a4 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "a4 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.0f64, "a4 min_kept") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "a4 plane") { ok = false }
+    ok
+}
+
+test "softbody skin: bent crease crowded triangles resist inversion" {
+    provide { std.sys.SystemStdio } {
+        let ok = sst_case_a1()?
+        if !sst_case_a2()? { ok = false }
+        if !sst_case_a3()? { ok = false }
+        if !sst_case_a4()? { ok = false }
+        assert ok
+    }
+}
+
+
+priv fn sst_build_dimple_open(
+    nx: u64,
+    ny: u64,
+    half: f32,
+    power: f64,
+    radius: f32,
+    depth: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(nx * ny)
+    let iy = 0u64
+    while iy < ny {
+        let sy = -1.0f64 + 2.0f64 * iy.to_f64() / (ny - 1u64).to_f64()
+        let y = sst_cluster_coord(sy, half, power)
+        let ix = 0u64
+        while ix < nx {
+            let sx = -1.0f64 + 2.0f64 * ix.to_f64() / (nx - 1u64).to_f64()
+            let x = sst_cluster_coord(sx, half, power)
+            let r = std.f32.sqrt(x * x + y * y)
+            let z = if r < radius {
+                let q = 1.0f32 - (r / radius) * (r / radius)
+                -depth * q * q
+            } else {
+                0.0f32
+            }
+            rest.push([x, y, z])
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>((nx - 1u64) * (ny - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < ny {
+        let fx = 0u64
+        while fx + 1u64 < nx {
+            let a = (fy * nx + fx).to_u32()
+            let b = (a.to_u64() + 1u64).to_u32()
+            let c = (a.to_u64() + nx).to_u32()
+            let d = (c.to_u64() + 1u64).to_u32()
+            faces.push([a, b, c])
+            faces.push([b, d, c])
+            fx = fx + 1u64
+        }
+        fy = fy + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_vertex_normal_d3(
+    rest: [[f32; 3]],
+    faces: [[u32; 3]],
+    idx: u64,
+) -> [f64; 3] {
+    let n = [0.0f64, 0.0f64, 0.0f64]
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        if f[0u64].to_u64() == idx || f[1u64].to_u64() == idx || f[2u64].to_u64() == idx {
+            let p0 = sst_d3(rest[f[0u64].to_u64()])
+            let p1 = sst_d3(rest[f[1u64].to_u64()])
+            let p2 = sst_d3(rest[f[2u64].to_u64()])
+            let c = ba_cloth_gpu.d3_cross(
+                ba_cloth_gpu.d3_sub(p1, p0),
+                ba_cloth_gpu.d3_sub(p2, p0),
+            )
+            n = ba_cloth_gpu.d3_add(n, c)
+        }
+        fi = fi + 1u64
+    }
+    ba_cloth_gpu.d3_norm_or(n, [0.0f64, 0.0f64, 1.0f64])
+}
+
+priv fn sst_case_b() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let nx = 33u64
+    let ny = 33u64
+    let half = 0.15f32
+    let power = 2.2f64
+    let radius = 0.005f32
+    let depth = 0.009f32
+    let built = sst_build_dimple_open(nx, ny, half, power, radius, depth)
+    let rest = built.0
+    let faces = built.1
+    let split_y = 0.015f32
+    let compress = 0.020f32
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else if p[1u64] > split_y {
+                let plane = [0.0f32, 0.0f32, -1.0f32, compress]
+                constraints.push(sst_constraint(
+                    [0.0f32, 0.0f32, -compress],
+                    1.0f32,
+                    plane,
+                    1u32,
+                ))
+            } else {
+                constraints.push(sst_constraint(
+                    [0.0f32, 0.0f32, 0.0f32],
+                    1.0f32,
+                    [0.0f32; 4],
+                    1u32,
+                ))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+
+    let dimple_faces = Vec.with_capacity<[u32; 3]>(faces.len())
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        let p0 = rest[f[0u64].to_u64()]
+        let p1 = rest[f[1u64].to_u64()]
+        let p2 = rest[f[2u64].to_u64()]
+        let r0 = std.f32.sqrt(p0[0u64] * p0[0u64] + p0[1u64] * p0[1u64])
+        let r1 = std.f32.sqrt(p1[0u64] * p1[0u64] + p1[1u64] * p1[1u64])
+        let r2 = std.f32.sqrt(p2[0u64] * p2[0u64] + p2[1u64] * p2[1u64])
+        if r0 <= 0.006f32 && r1 <= 0.006f32 && r2 <= 0.006f32 {
+            dimple_faces.push(f)
+        }
+        fi = fi + 1u64
+    }
+    let dm = sst_measure(rest.view_of(), solved.view_of(), dimple_faces.view_of(), constraints.view_of())
+
+    let wall_dots = Vec.new<f64>()
+    let gaps = Vec.new<f64>()
+    let center_ix = 16u64
+    let pair_off = 1u64
+    while pair_off <= 4u64 {
+        let iy2 = 12u64
+        while iy2 <= 20u64 {
+            let li = iy2 * nx + (center_ix - pair_off)
+            let ri = iy2 * nx + (center_ix + pair_off)
+            let pl = rest[li]
+            let pr = rest[ri]
+            if pl[0u64] < 0.0f32 && pr[0u64] > 0.0f32 {
+                let rl = std.f32.sqrt(pl[0u64] * pl[0u64] + pl[1u64] * pl[1u64])
+                if rl <= 0.0055f32 {
+                    let nl = sst_vertex_normal_d3(rest.view_of(), faces.view_of(), li)
+                    let nr = sst_vertex_normal_d3(rest.view_of(), faces.view_of(), ri)
+                    wall_dots.push(ba_cloth_gpu.d3_dot(nl, nr))
+                    let gap = solved[ri][0u64].to_f64() - solved[li][0u64].to_f64()
+                    gaps.push(gap)
+                }
+            }
+            iy2 = iy2 + 1u64
+        }
+        pair_off = pair_off + 1u64
+    }
+    let min_wall_dot = 1.0f64
+    let wi = 0u64
+    while wi < wall_dots.len() {
+        if wall_dots[wi] < min_wall_dot {
+            min_wall_dot = wall_dots[wi]
+        }
+        wi = wi + 1u64
+    }
+    let min_wall_gap = std.f64.INFINITY
+    let gi = 0u64
+    while gi < gaps.len() {
+        if gaps[gi] < min_wall_gap {
+            min_wall_gap = gaps[gi]
+        }
+        gi = gi + 1u64
+    }
+    let bulge_sum = 0.0f64
+    let bulge_max = 0.0f64
+    let bulge_n = 0u64
+    let bi = 0u64
+    while bi < rest.len() {
+        let p = rest[bi]
+        let c = constraints[bi]
+        if sst_is_free(c) && p[1u64] <= 0.0f32 {
+            let r = std.f32.sqrt(p[0u64] * p[0u64] + p[1u64] * p[1u64])
+            if r > 0.006f32 && r < 0.05f32 {
+                let dz = solved[bi][2u64].to_f64() - p[2u64].to_f64()
+                bulge_sum += dz
+                if dz > bulge_max {
+                    bulge_max = dz
+                }
+                bulge_n += 1u64
+            }
+        }
+        bi = bi + 1u64
+    }
+    let bulge_mean = if bulge_n > 0u64 { bulge_sum / bulge_n.to_f64() } else { 0.0f64 }
+    let pen = sst_max_plane_penetration(solved.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST b: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} dimple_active=${dm.active} dimple_inverted=${dm.inverted} dimple_min_kept=${dm.min_kept} dimple_posed_inv=${dm.posed_inverted} min_wall_dot=${min_wall_dot} min_wall_gap=${min_wall_gap} bulge_mean=${bulge_mean} bulge_max=${bulge_max} plane_pen=${pen}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "b active") { ok = false }
+    if !sst_check(dm.active > 0u64, "b dimple active") { ok = false }
+    if !sst_check(dm.posed_inverted == 0u64, "b dimple delta alone") { ok = false }
+    if !sst_check(min_wall_dot < -0.5f64, "b opposing wall normals") { ok = false }
+    if !sst_check(m.all_finite, "b finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "b fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "b inverted") { ok = false }
+    if !sst_check(dm.inverted == 0u64, "b dimple inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "b min_kept") { ok = false }
+    if !sst_check(min_wall_gap > 0.0f64, "b wall crossing") { ok = false }
+    if !sst_check(std.f64.abs(m.swept_vol) < 1.0e-6f64, "b swept_vol") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "b plane") { ok = false }
+    if !sst_check(bulge_mean > 0.005f64 && bulge_max > 0.005f64, "b bulge") { ok = false }
+    ok
+}
+
+test "softbody skin: concave opposing-normal dimple resists volume-return inversion" {
+    provide { std.sys.SystemStdio } {
+        let ok = sst_case_b()?
+        assert ok
+    }
+}
+
+priv fn sst_min_capsule_clearance(
+    points: [[f32; 3]],
+    constraints: [ba_cloth_gpu.softbody.skin.Constraint],
+    capsules: [ba_cloth_gpu.softbody.skin.Capsule],
+) -> f64 {
+    let min_clear = std.f64.INFINITY
+    let i = 0u64
+    while i < points.len() {
+        let c = constraints[i]
+        if sst_is_free(c) {
+            let p = sst_d3(points[i])
+            let k = 0u64
+            while k < capsules.len() {
+                let cap = capsules[k]
+                if cap.r#region == 0u32 || cap.r#region == c.r#region {
+                    let a = sst_d3([cap.a[0u64], cap.a[1u64], cap.a[2u64]])
+                    let b = sst_d3([cap.b[0u64], cap.b[1u64], cap.b[2u64]])
+                    let ab = ba_cloth_gpu.d3_sub(b, a)
+                    let ab2 = ba_cloth_gpu.d3_len2(ab)
+                    let t = if ab2 > 0.0f64 {
+                        std.f64.clamp(
+                            ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(p, a), ab) / ab2,
+                            0.0f64,
+                            1.0f64,
+                        )
+                    } else {
+                        0.0f64
+                    }
+                    let origin = ba_cloth_gpu.d3_add(a, ba_cloth_gpu.d3_scale(ab, t))
+                    let dist = ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_sub(p, origin))
+                    let clear = dist - cap.radius.to_f64()
+                    if clear < min_clear {
+                        min_clear = clear
+                    }
+                }
+                k = k + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    min_clear
+}
+
+priv fn sst_build_closed_cushion(
+    n_theta: u64,
+    n_phi: u64,
+    a: f32,
+    b: f32,
+    c: f32,
+    power: f64,
+    dimple_radius: f32,
+    dimple_depth: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(1u64 + (n_phi - 1u64) * n_theta + 1u64)
+    rest.push([0.0f32, 0.0f32, c])
+    let top = [0.0f64, 0.0f64, c.to_f64()]
+    let ring = 1u64
+    while ring < n_phi {
+        let theta = std.f64.PI * std.f64.pow(ring.to_f64() / n_phi.to_f64(), power)
+        let st = std.f64.sin(theta)
+        let ct = std.f64.cos(theta)
+        let j = 0u64
+        while j < n_theta {
+            let phi = 2.0f64 * std.f64.PI * j.to_f64() / n_theta.to_f64()
+            let px = a.to_f64() * st * std.f64.cos(phi)
+            let py = b.to_f64() * st * std.f64.sin(phi)
+            let pz = c.to_f64() * ct
+            let ddx = px - top[0u64]
+            let ddy = py - top[1u64]
+            let ddz = pz - top[2u64]
+            let d = std.f64.sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+            let q2 = if d < dimple_radius.to_f64() {
+                let s = 1.0f64 - (d / dimple_radius.to_f64()) * (d / dimple_radius.to_f64())
+                s * s
+            } else {
+                0.0f64
+            }
+            let grad = [
+                px / (a.to_f64() * a.to_f64()),
+                py / (b.to_f64() * b.to_f64()),
+                pz / (c.to_f64() * c.to_f64()),
+            ]
+            let glen = std.f64.sqrt(
+                ba_cloth_gpu.d3_dot(grad, grad) + 1.0e-30f64,
+            )
+            let push = dimple_depth.to_f64() * q2 / glen
+            let carved = [
+                px - grad[0u64] * push,
+                py - grad[1u64] * push,
+                pz - grad[2u64] * push,
+            ]
+            rest.push([
+                carved[0u64].to_f32(),
+                carved[1u64].to_f32(),
+                carved[2u64].to_f32(),
+            ])
+            j = j + 1u64
+        }
+        ring = ring + 1u64
+    }
+    rest.push([0.0f32, 0.0f32, -c])
+
+    let south = rest.len() - 1u64
+    let faces = Vec.with_capacity<[u32; 3]>(n_theta * (2u64 * n_phi - 2u64))
+    let j0 = 0u64
+    while j0 < n_theta {
+        let jn = (j0 + 1u64) % n_theta
+        let r0 = (1u64 + j0).to_u32()
+        let rn = (1u64 + jn).to_u32()
+        faces.push([0u32, r0, rn])
+        j0 = j0 + 1u64
+    }
+    let rA = 1u64
+    while rA + 1u64 < n_phi {
+        let ja = 0u64
+        while ja < n_theta {
+            let jb = (ja + 1u64) % n_theta
+            let a_idx = (1u64 + (rA - 1u64) * n_theta + ja).to_u32()
+            let b_idx = (1u64 + (rA - 1u64) * n_theta + jb).to_u32()
+            let c_idx = (1u64 + rA * n_theta + ja).to_u32()
+            let d_idx = (1u64 + rA * n_theta + jb).to_u32()
+            faces.push([a_idx, c_idx, b_idx])
+            faces.push([b_idx, c_idx, d_idx])
+            ja = ja + 1u64
+        }
+        rA = rA + 1u64
+    }
+    let last_base = 1u64 + (n_phi - 2u64) * n_theta
+    let jb0 = 0u64
+    while jb0 < n_theta {
+        let jbn = (jb0 + 1u64) % n_theta
+        let l0 = (last_base + jb0).to_u32()
+        let ln = (last_base + jbn).to_u32()
+        faces.push([south.to_u32(), ln, l0])
+        jb0 = jb0 + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_case_c1() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let built = sst_build_closed_cushion(
+        40u64,
+        28u64,
+        0.12f32,
+        0.10f32,
+        0.07f32,
+        1.8f64,
+        0.012f32,
+        0.018f32,
+    )
+    let rest = built.0
+    let faces = built.1
+    let rest_vol = sst_closed_volume(rest.view_of(), faces.view_of())
+    let plane_w = -0.0175f32
+    let plane = [0.0f32, 0.0f32, 1.0f32, plane_w]
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let i = 0u64
+    while i < rest.len() {
+        constraints.push(sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, plane, 1u32))
+        i = i + 1u64
+    }
+    let caps = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(1u64)
+    caps.push(ba_cloth_gpu.softbody.skin.Capsule {
+        a: [0.13f32, -0.08f32, 0.03f32],
+        radius: 0.035f32,
+        b: [0.13f32, 0.08f32, 0.03f32],
+        r#region: 1u32,
+    })
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let solved_vol = sst_closed_volume(solved.view_of(), faces.view_of())
+    let dv = solved_vol - rest_vol
+    let rel = if std.f64.abs(rest_vol) > 0.0f64 {
+        std.f64.abs(dv) / std.f64.abs(rest_vol)
+    } else {
+        0.0f64
+    }
+    let pen = sst_max_plane_penetration(solved.view_of(), constraints.view_of())
+    let clear = sst_min_capsule_clearance(solved.view_of(), constraints.view_of(), caps.view_of())
+    let out_sum = 0.0f64
+    let out_max = 0.0f64
+    let out_n = 0u64
+    let bi = 0u64
+    while bi < rest.len() {
+        let p = rest[bi]
+        let dx = p[0u64] - 0.0f32
+        let dy = p[1u64] - 0.0f32
+        let dz = p[2u64] - 0.0f32
+        let rad = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let top_d = std.f32.sqrt(p[0u64] * p[0u64] + p[1u64] * p[1u64] + (p[2u64] - 0.07f32) * (p[2u64] - 0.07f32))
+        if p[2u64] > 0.015f32 && p[0u64] < 0.055f32 && top_d > 0.025f32 && rad > 0.0f32 {
+            let nx = dx / rad
+            let ny = dy / rad
+            let nz = dz / rad
+            let sx = solved[bi][0u64] - p[0u64]
+            let sy = solved[bi][1u64] - p[1u64]
+            let sz = solved[bi][2u64] - p[2u64]
+            let out = (sx * nx + sy * ny + sz * nz).to_f64()
+            out_sum += out
+            if out > out_max {
+                out_max = out
+            }
+            out_n += 1u64
+        }
+        bi = bi + 1u64
+    }
+    let out_mean = if out_n > 0u64 { out_sum / out_n.to_f64() } else { 0.0f64 }
+    std.sys.Stdio.eprintln("SST c1: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} rest_vol=${rest_vol} solved_vol=${solved_vol} dV=${dv} rel=${rel} plane_pen=${pen} cap_clear=${clear} out_mean=${out_mean} out_max=${out_max} out_n=${out_n}")
+    let ok = true
+    if !sst_check(rest_vol > 0.0f64, "c1 rest volume positive") { ok = false }
+    if !sst_check(m.active > 0u64, "c1 active") { ok = false }
+    if !sst_check(m.all_finite, "c1 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "c1 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.0f64, "c1 min_kept") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "c1 plane") { ok = false }
+    if !sst_check(clear >= -1.0e-4f64, "c1 capsule") { ok = false }
+    if !sst_check(std.f64.abs(dv) < 1.0e-5f64, "c1 dV") { ok = false }
+    if !sst_check(rel < 0.005f64, "c1 rel") { ok = false }
+    if !sst_check(out_mean > 0.001f64 && out_max > 0.001f64, "c1 bulge") { ok = false }
+    ok
+}
+
+priv fn sst_build_ridge_rest(
+    nx: u64,
+    ny: u64,
+    half_width: f32,
+    half_len: f32,
+    power: f64,
+    height: f32,
+    slope: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(nx * ny)
+    let base = height / slope
+    let iy = 0u64
+    while iy < ny {
+        let sy = -1.0f64 + 2.0f64 * iy.to_f64() / (ny - 1u64).to_f64()
+        let y = (half_len.to_f64() * sy).to_f32()
+        let ix = 0u64
+        while ix < nx {
+            let sx = -1.0f64 + 2.0f64 * ix.to_f64() / (nx - 1u64).to_f64()
+            let x = sst_cluster_coord(sx, half_width, power)
+            let ax = std.f32.abs(x)
+            let z = if ax < base { height - slope * ax } else { 0.0f32 }
+            rest.push([x, y, z])
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>((nx - 1u64) * (ny - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < ny {
+        let fx = 0u64
+        while fx + 1u64 < nx {
+            let a = (fy * nx + fx).to_u32()
+            let b = (a.to_u64() + 1u64).to_u32()
+            let c = (a.to_u64() + nx).to_u32()
+            let d = (c.to_u64() + 1u64).to_u32()
+            faces.push([a, b, c])
+            faces.push([b, d, c])
+            fx = fx + 1u64
+        }
+        fy = fy + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_case_c2() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let nx = 41u64
+    let ny = 9u64
+    let built = sst_build_ridge_rest(
+        nx,
+        ny,
+        0.05f32,
+        0.02f32,
+        1.6f64,
+        0.012f32,
+        3.732f32,
+    )
+    let rest = built.0
+    let faces = built.1
+    let constraints2 = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints2.push(sst_fixed())
+            } else if p[0u64] > 0.020f32 {
+                constraints2.push(sst_constraint(
+                    [0.0f32, 0.0f32, 0.030f32],
+                    1.0f32,
+                    [0.0f32, 0.0f32, 1.0f32, 0.020f32],
+                    1u32,
+                ))
+            } else {
+                constraints2.push(sst_constraint(
+                    [0.0f32, 0.0f32, 0.0f32],
+                    1.0f32,
+                    [0.0f32; 4],
+                    1u32,
+                ))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints2.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints2.view_of())
+    let min_gap = std.f64.INFINITY
+    let center_ix = 20u64
+    let off = 1u64
+    while off <= 4u64 {
+        let ry = 1u64
+        while ry + 1u64 < ny {
+            let li = ry * nx + (center_ix - off)
+            let ri = ry * nx + (center_ix + off)
+            let pl = rest[li]
+            let pr = rest[ri]
+            if pl[0u64] < 0.0f32 && pr[0u64] > 0.0f32 {
+                let gap = solved[ri][0u64].to_f64() - solved[li][0u64].to_f64()
+                if gap < min_gap {
+                    min_gap = gap
+                }
+            }
+            ry = ry + 1u64
+        }
+        off = off + 1u64
+    }
+    std.sys.Stdio.eprintln("SST c2: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} min_ridge_gap=${min_gap} posed_inverted=${m.posed_inverted}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "c2 active") { ok = false }
+    if !sst_check(m.all_finite, "c2 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "c2 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "c2 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "c2 min_kept") { ok = false }
+    if !sst_check(std.f64.abs(m.swept_vol) < 1.0e-6f64, "c2 swept_vol") { ok = false }
+    if !sst_check(min_gap > 0.0f64, "c2 ridge crossing") { ok = false }
+    ok
+}
+
+priv fn sst_case_c3() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Open curved cylinder (fixed end rings, 360-degree wrap) with a sharp
+    // narrow concave dimple on its top (+z) and its bottom (-z) flattened by
+    // a horizontal plane. A single crowded dimple must NOT flatten the
+    // pressure-return normal field of the whole open region: both the -x and
+    // +x flanks must still bulge radially outward!
+    let n_theta = 48u64
+    let n_y = 21u64
+    let rad = 0.08f32
+    let half_y = 0.12f32
+    let dimple_r = 0.008f32
+    let dimple_d = 0.012f32
+    let rest = Vec.with_capacity<[f32; 3]>(n_theta * n_y)
+    let iy = 0u64
+    while iy < n_y {
+        let sy = -1.0f64 + 2.0f64 * iy.to_f64() / (n_y - 1u64).to_f64()
+        let y = sst_cluster_coord(sy, half_y, 1.8f64)
+        let it = 0u64
+        while it < n_theta {
+            // Cluster angular samples mildly near theta = 0 (top, +z).
+            let st = -1.0f64 + 2.0f64 * it.to_f64() / n_theta.to_f64()
+            let th = (std.f64.PI * (0.25f64 * st + 0.75f64 * st * st * st)).to_f32()
+            let sx = std.f32.sin(th)
+            let cz = std.f32.cos(th)
+            let arc = rad * th
+            let dist = std.f32.sqrt(arc * arc + y * y)
+            let r_here = if dist < dimple_r {
+                let u = 1.0f32 - (dist / dimple_r) * (dist / dimple_r)
+                rad - dimple_d * u * u
+            } else {
+                rad
+            }
+            rest.push([r_here * sx, y, r_here * cz])
+            it = it + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>(n_theta * (n_y - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < n_y {
+        let ft = 0u64
+        while ft < n_theta {
+            let ftn = (ft + 1u64) % n_theta
+            let a = (fy * n_theta + ft).to_u32()
+            let b = (fy * n_theta + ftn).to_u32()
+            let c = ((fy + 1u64) * n_theta + ft).to_u32()
+            let d = ((fy + 1u64) * n_theta + ftn).to_u32()
+            // Outward normal: at th=0, b-a is +x, c-a is +y, (b-a)x(c-a) = +z.
+            faces.push([a, b, c])
+            faces.push([b, d, c])
+            ft = ft + 1u64
+        }
+        fy = fy + 1u64
+    }
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let cy = 0u64
+    while cy < n_y {
+        let ct = 0u64
+        while ct < n_theta {
+            let idx = cy * n_theta + ct
+            let p = rest[idx]
+            if cy == 0u64 || cy + 1u64 == n_y {
+                constraints.push(sst_fixed())
+            } else {
+                let uy = p[1u64] / half_y
+                let taper = 1.0f32 - uy * uy
+                let w = -rad + 0.032f32 * taper
+                let mob = 0.2f32 + 0.8f32 * taper
+                constraints.push(sst_constraint([0.0f32, 0.0f32, 0.0f32], mob, [0.0f32, 0.0f32, 1.0f32, w], 1u32))
+            }
+            ct = ct + 1u64
+        }
+        cy = cy + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), constraints.view_of(), no_caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let pen = sst_max_plane_penetration(solved.view_of(), constraints.view_of())
+    let left_sum = 0.0f64
+    let left_n = 0u64
+    let right_sum = 0.0f64
+    let right_n = 0u64
+    let vi = 0u64
+    while vi < rest.len() {
+        let p = rest[vi]
+        if std.f32.abs(p[1u64]) < 0.04f32 && std.f32.abs(p[2u64]) < 0.03f32 {
+            let dx = solved[vi][0u64].to_f64() - p[0u64].to_f64()
+            if p[0u64] < -0.06f32 {
+                left_sum += dx
+                left_n += 1u64
+            } else if p[0u64] > 0.06f32 {
+                right_sum += dx
+                right_n += 1u64
+            }
+        }
+        vi = vi + 1u64
+    }
+    let left_dx = if left_n > 0u64 { left_sum / left_n.to_f64() } else { 0.0f64 }
+    let right_dx = if right_n > 0u64 { right_sum / right_n.to_f64() } else { 0.0f64 }
+    std.sys.Stdio.eprintln("SST c3: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} plane_pen=${pen} left_dx=${left_dx} right_dx=${right_dx} left_n=${left_n} right_n=${right_n}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "c3 active") { ok = false }
+    if !sst_check(m.all_finite, "c3 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "c3 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "c3 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "c3 min_kept") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "c3 plane") { ok = false }
+    if !sst_check(std.f64.abs(m.swept_vol) < 1.0e-6f64, "c3 swept_vol") { ok = false }
+    if !sst_check(left_n > 0u64 && right_n > 0u64, "c3 flank samples") { ok = false }
+    if !sst_check(left_dx < -0.002f64 && right_dx > 0.002f64, "c3 radial flank bulge") { ok = false }
+    if !sst_check(std.f64.abs(left_dx + right_dx) < 0.001f64, "c3 radial symmetry") { ok = false }
+    ok
+}
+
+test "softbody skin: high-compression volume-return push and inward ridge" {
+    provide { std.sys.SystemStdio } {
+        let ok = sst_case_c1()?
+        if !sst_case_c2()? { ok = false }
+        if !sst_case_c3()? { ok = false }
+        assert ok
+    }
+}
+
+
+
+priv fn sst_prefix_loads(
+    all: [[f32; 4]],
+    n_cells: u64,
+    stride: u64,
+    count: u64,
+) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(n_cells * count)
+    let i = 0u64
+    while i < n_cells {
+        let k = 0u64
+        while k < count {
+            out.push(all[i * stride + k])
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sst_bits_equal(a: [f32; 3], b: [f32; 3]) -> bool {
+    std.f32.to_bits(a[0u64]) == std.f32.to_bits(b[0u64])
+        && std.f32.to_bits(a[1u64]) == std.f32.to_bits(b[1u64])
+        && std.f32.to_bits(a[2u64]) == std.f32.to_bits(b[2u64])
+}
+
+priv fn sst_build_dome_rest(
+    nx: u64,
+    ny: u64,
+    half: f32,
+    height: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(nx * ny)
+    let iy = 0u64
+    while iy < ny {
+        let uy = -1.0f32 + 2.0f32 * iy.to_f32() / (ny - 1u64).to_f32()
+        let y = half * uy
+        let ix = 0u64
+        while ix < nx {
+            let ux = -1.0f32 + 2.0f32 * ix.to_f32() / (nx - 1u64).to_f32()
+            let x = half * ux
+            let z = height * std.f32.cos(std.f32.HALF_PI * ux) * std.f32.cos(std.f32.HALF_PI * uy)
+            rest.push([x, y, z])
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>((nx - 1u64) * (ny - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < ny {
+        let fx = 0u64
+        while fx + 1u64 < nx {
+            let a = (fy * nx + fx).to_u32()
+            let b = (a.to_u64() + 1u64).to_u32()
+            let c = (a.to_u64() + nx).to_u32()
+            let d = (c.to_u64() + 1u64).to_u32()
+            faces.push([a, b, c])
+            faces.push([b, d, c])
+            fx = fx + 1u64
+        }
+        fy = fy + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_bell(ux: f32, uy: f32) -> f32 {
+    let bx = 1.0f32 - ux * ux
+    let by = 1.0f32 - uy * uy
+    let p = bx * by
+    if p > 0.0f32 { p } else { 0.0f32 }
+}
+
+priv fn sst_gentle_layer() -> ba_cloth_gpu.softbody.layer.Layer {
+    ba_cloth_gpu.softbody.layer.Layer {
+        material: [0.03f32, 750.0f32, 920.0f32, 0.30f32],
+        envelope: [0.5f32, 0.5f32, 1.5f32, 3.0f32],
+        reference: [0.0f32, 0.0f32, -9.81f32, 0.0f32],
+        support: [0.0f32, 0.0f32, 0.0f32, std.f32.MAX],
+    }
+}
+
+priv fn sst_dome_constraints(
+    rest: [[f32; 3]],
+    nx: u64,
+    ny: u64,
+    half: f32,
+    resp: ba_cloth_gpu.softbody.layer.Response,
+) -> Vec<ba_cloth_gpu.softbody.skin.Constraint> {
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else {
+                let ux = p[0u64] / half
+                let uy = p[1u64] / half
+                let b = sst_bell(ux, uy)
+                let m = 0.25f32 + 0.75f32 * b
+                constraints.push(sst_constraint(
+                    [resp.motion[0u64] * b, resp.motion[1u64] * b, resp.motion[2u64] * b],
+                    m,
+                    [0.0f32; 4],
+                    1u32,
+                ))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    constraints
+}
+
+priv fn sst_flat_tangent_constraints(
+    rest: [[f32; 3]],
+    nx: u64,
+    ny: u64,
+    half: f32,
+    resp: ba_cloth_gpu.softbody.layer.Response,
+) -> Vec<ba_cloth_gpu.softbody.skin.Constraint> {
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else {
+                let ux = p[0u64] / half
+                let uy = p[1u64] / half
+                let b = sst_bell(ux, uy)
+                let m = 0.25f32 + 0.75f32 * b
+                constraints.push(sst_constraint(
+                    [resp.motion[0u64] * b, resp.motion[1u64] * b, 0.0f32],
+                    m,
+                    [0.0f32; 4],
+                    1u32,
+                ))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    constraints
+}
+
+priv fn sst_case_d1() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error, ba_cloth_gpu.softbody.layer.LayerError } {
+    let dt = 1.0f32 / 60.0f32
+    let frames = 12u64
+    let nx = 17u64
+    let ny = 17u64
+    let half = 0.10f32
+    let dome_built = sst_build_dome_rest(nx, ny, half, 0.020f32)
+    let dome_rest = dome_built.0
+    let dome_faces = dome_built.1
+    let flat_built = sst_build_dome_rest(nx, ny, half, 0.0f32)
+    let flat_rest = flat_built.0
+    let flat_faces = flat_built.1
+    let cell = sst_gentle_layer()
+    let cells: Vec<ba_cloth_gpu.softbody.layer.Layer> = [cell]
+    let history = Vec.with_capacity<[f32; 4]>(frames)
+    history.push([0.0f32, 0.0f32, -9.81f32, 0.0f32])
+    let k = 1u64
+    while k < frames {
+        let load = if k == 1u64 {
+            [8.0f32, 0.0f32, -9.81f32 + 30.0f32, dt]
+        } else {
+            [0.0f32, 0.0f32, -9.81f32, dt]
+        }
+        history.push(load)
+        k = k + 1u64
+    }
+    let responses = Vec.with_capacity<ba_cloth_gpu.softbody.layer.Response>(frames)
+    let f0 = 0u64
+    while f0 < frames {
+        let prefix = sst_prefix_loads(history.view_of(), 1u64, frames, f0 + 1u64)
+        let out = ba_cloth_gpu.softbody.layer.solve_checked_cpu(
+            cells.view_of(),
+            prefix.view_of(),
+        )?
+        responses.push(out[0u64])
+        f0 = f0 + 1u64
+    }
+
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let dome_out = Vec.with_capacity<[f32; 3]>(frames * dome_rest.len())
+    let worst_inverted = 0u64
+    let worst_min_kept = 1.0e30f64
+    let worst_swept = 0.0f64
+    let peak_disp = 0.0f64
+    let flat_peak_target = 0.0f64
+    let flat_peak_actual = 0.0f64
+    let center_idx = 8u64 * nx + 8u64
+    let center_z_max = 0.0f64
+    let center_z_min = 0.0f64
+    let center_peak_abs = 0.0f64
+    let center_last_abs = 0.0f64
+    let center_prev_z = 0.0f64
+    let center_sign_changes = 0u64
+    let all_ok = true
+    let f = 0u64
+    while f < frames {
+        let resp = responses[f]
+        let dcs = sst_dome_constraints(dome_rest.view_of(), nx, ny, half, resp)
+        let solved = ba_cloth_gpu.softbody.skin.project(
+            dome_rest.view_of(),
+            dome_faces.view_of(),
+            dcs.view_of(),
+            no_caps.view_of(),
+        )?
+        let m = sst_measure(dome_rest.view_of(), solved.view_of(), dome_faces.view_of(), dcs.view_of())
+        std.sys.Stdio.eprintln("SST d1 frame=${f} active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} all_finite=${m.all_finite}")
+        if m.inverted > worst_inverted { worst_inverted = m.inverted }
+        if m.min_kept < worst_min_kept { worst_min_kept = m.min_kept }
+        let av = std.f64.abs(m.swept_vol)
+        if av > worst_swept { worst_swept = av }
+        if m.max_disp > peak_disp { peak_disp = m.max_disp }
+        if !sst_check(m.inverted == 0u64, "d1 frame inverted") { all_ok = false }
+        if m.inverted != 0u64 { all_ok = false }
+        if !(m.min_kept >= 0.5f64) { all_ok = false }
+        if !m.all_finite { all_ok = false }
+        if !(std.f64.abs(m.swept_vol) < 1.0e-6f64) { all_ok = false }
+
+        let c = dome_rest[center_idx]
+        let s = solved[center_idx]
+        let dz = s[2u64].to_f64() - c[2u64].to_f64()
+        if dz > center_z_max { center_z_max = dz }
+        if dz < center_z_min { center_z_min = dz }
+        if std.f64.abs(dz) > center_peak_abs { center_peak_abs = std.f64.abs(dz) }
+        if f > 0u64 && ((center_prev_z > 1.0e-7f64 && dz < -1.0e-7f64) || (center_prev_z < -1.0e-7f64 && dz > 1.0e-7f64)) {
+            center_sign_changes += 1u64
+        }
+        center_prev_z = dz
+        if f + 1u64 == frames { center_last_abs = std.f64.abs(dz) }
+
+        let fi_constraints = sst_flat_tangent_constraints(flat_rest.view_of(), nx, ny, half, resp)
+        let flat_solved = ba_cloth_gpu.softbody.skin.project(
+            flat_rest.view_of(),
+            flat_faces.view_of(),
+            fi_constraints.view_of(),
+            no_caps.view_of(),
+        )?
+        let fm = sst_measure(flat_rest.view_of(), flat_solved.view_of(), flat_faces.view_of(), fi_constraints.view_of())
+        let target = std.f64.abs(resp.motion[0u64].to_f64())
+        let actual = std.f64.abs(flat_solved[center_idx][0u64].to_f64() - flat_rest[center_idx][0u64].to_f64())
+        if target > flat_peak_target { flat_peak_target = target }
+        if actual > flat_peak_actual { flat_peak_actual = actual }
+        if !sst_check(fm.inverted == 0u64 && fm.all_finite && std.f64.abs(fm.swept_vol) < 1.0e-6f64, "d1 flat invariants") { all_ok = false }
+        let vi = 0u64
+        while vi < solved.len() {
+            dome_out.push(solved[vi])
+            vi = vi + 1u64
+        }
+        f = f + 1u64
+    }
+    let tangent_rel = if flat_peak_target > 0.0f64 {
+        std.f64.abs(flat_peak_actual - flat_peak_target) / flat_peak_target
+    } else {
+        0.0f64
+    }
+    std.sys.Stdio.eprintln("SST d1 summary: frames=${frames} worst_inverted=${worst_inverted} worst_min_kept=${worst_min_kept} worst_abs_swept=${worst_swept} peak_disp=${peak_disp} flat_peak_target=${flat_peak_target} flat_peak_actual=${flat_peak_actual} tangent_rel=${tangent_rel} center_z_max=${center_z_max} center_z_min=${center_z_min} center_peak_abs=${center_peak_abs} center_last_abs=${center_last_abs} center_sign_changes=${center_sign_changes}")
+    if !sst_check(worst_inverted == 0u64, "d1 worst inverted") { all_ok = false }
+    if !sst_check(worst_min_kept >= 0.5f64, "d1 min kept") { all_ok = false }
+    if !sst_check(worst_swept < 1.0e-6f64, "d1 swept") { all_ok = false }
+    if !sst_check(tangent_rel <= 0.01f64, "d1 tangential match") { all_ok = false }
+    if !sst_check(center_peak_abs > 0.001f64, "d1 center moves") { all_ok = false }
+    if !sst_check(center_sign_changes >= 1u64, "d1 center oscillates") { all_ok = false }
+    if !sst_check(center_last_abs < center_peak_abs, "d1 center decays") { all_ok = false }
+
+    let rev_idx = frames
+    while rev_idx > 0u64 {
+        rev_idx = rev_idx - 1u64
+        let prefix = sst_prefix_loads(history.view_of(), 1u64, frames, rev_idx + 1u64)
+        let out = ba_cloth_gpu.softbody.layer.solve_checked_cpu(cells.view_of(), prefix.view_of())?
+        let dcs = sst_dome_constraints(dome_rest.view_of(), nx, ny, half, out[0u64])
+        let solved = ba_cloth_gpu.softbody.skin.project(
+            dome_rest.view_of(),
+            dome_faces.view_of(),
+            dcs.view_of(),
+            no_caps.view_of(),
+        )?
+        let base = rev_idx * dome_rest.len()
+        let vi2 = 0u64
+        while vi2 < solved.len() {
+            if !sst_bits_equal(solved[vi2], dome_out[base + vi2]) {
+                all_ok = false
+                std.sys.Stdio.eprintln("SST d1 reverse mismatch frame=${rev_idx} vertex=${vi2}")
+                break
+            }
+            vi2 = vi2 + 1u64
+        }
+    }
+    if !sst_check(all_ok, "d1 all") { return false }
+    true
+}
+
+priv fn sst_build_creased_dimple_rest(
+    nx: u64,
+    ny: u64,
+    half_width: f32,
+    half_len: f32,
+    power: f64,
+    tan_alpha: f32,
+    radius: f32,
+    depth: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rest = Vec.with_capacity<[f32; 3]>(nx * ny)
+    let iy = 0u64
+    while iy < ny {
+        let sy = -1.0f64 + 2.0f64 * iy.to_f64() / (ny - 1u64).to_f64()
+        let y = (half_len.to_f64() * sy).to_f32()
+        let ix = 0u64
+        while ix < nx {
+            let sx = -1.0f64 + 2.0f64 * ix.to_f64() / (nx - 1u64).to_f64()
+            let x = sst_cluster_coord(sx, half_width, power)
+            let r = std.f32.sqrt(x * x + y * y)
+            let carve = if r < radius {
+                let q = 1.0f32 - (r / radius) * (r / radius)
+                depth * q * q
+            } else {
+                0.0f32
+            }
+            let z = std.f32.abs(x) * tan_alpha - carve
+            rest.push([x, y, z])
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>((nx - 1u64) * (ny - 1u64) * 2u64)
+    let fy = 0u64
+    while fy + 1u64 < ny {
+        let fx = 0u64
+        while fx + 1u64 < nx {
+            let a = (fy * nx + fx).to_u32()
+            let b = (a.to_u64() + 1u64).to_u32()
+            let c = (a.to_u64() + nx).to_u32()
+            let d = (c.to_u64() + 1u64).to_u32()
+            faces.push([a, b, c])
+            faces.push([b, d, c])
+            fx = fx + 1u64
+        }
+        fy = fy + 1u64
+    }
+    (rest, faces)
+}
+
+priv fn sst_creased_dimple_constraints(
+    rest: [[f32; 3]],
+    nx: u64,
+    ny: u64,
+    half_width: f32,
+    half_len: f32,
+    resp: ba_cloth_gpu.softbody.layer.Response,
+) -> Vec<ba_cloth_gpu.softbody.skin.Constraint> {
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else {
+                let ux = p[0u64] / half_width
+                let uy = p[1u64] / half_len
+                let b = sst_bell(ux, uy)
+                let m = 0.3f32 + 0.7f32 * b
+                constraints.push(sst_constraint(
+                    [resp.motion[0u64] * b, resp.motion[1u64] * b, resp.motion[2u64] * b],
+                    m,
+                    [0.0f32; 4],
+                    1u32,
+                ))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    constraints
+}
+
+priv fn sst_strong_layer() -> ba_cloth_gpu.softbody.layer.Layer {
+    ba_cloth_gpu.softbody.layer.Layer {
+        material: [0.03f32, 750.0f32, 920.0f32, 0.12f32],
+        envelope: [0.5f32, 0.5f32, 1.5f32, 3.0f32],
+        reference: [0.0f32, 0.0f32, -9.81f32, 0.0f32],
+        support: [0.0f32, 0.0f32, 0.0f32, std.f32.MAX],
+    }
+}
+
+priv fn sst_case_d2() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error, ba_cloth_gpu.softbody.layer.LayerError } {
+    let dt = 1.0f32 / 60.0f32
+    let frames = 12u64
+    let nx = 25u64
+    let ny = 25u64
+    let half_width = 0.10f32
+    let half_len = 0.04f32
+    let built = sst_build_creased_dimple_rest(
+        nx,
+        ny,
+        half_width,
+        half_len,
+        1.8f64,
+        0.577f32,
+        0.006f32,
+        0.009f32,
+    )
+    let rest = built.0
+    let faces = built.1
+    let cell = sst_strong_layer()
+    let cells: Vec<ba_cloth_gpu.softbody.layer.Layer> = [cell]
+    let history = Vec.with_capacity<[f32; 4]>(frames)
+    history.push([0.0f32, 0.0f32, -9.81f32, 0.0f32])
+    let k = 1u64
+    while k < frames {
+        let load = if k == 1u64 {
+            [20.0f32, 0.0f32, -9.81f32 + 80.0f32, dt]
+        } else {
+            [0.0f32, 0.0f32, -9.81f32, dt]
+        }
+        history.push(load)
+        k = k + 1u64
+    }
+    let responses = Vec.with_capacity<ba_cloth_gpu.softbody.layer.Response>(frames)
+    let f0 = 0u64
+    while f0 < frames {
+        let prefix = sst_prefix_loads(history.view_of(), 1u64, frames, f0 + 1u64)
+        let out = ba_cloth_gpu.softbody.layer.solve_checked_cpu(
+            cells.view_of(),
+            prefix.view_of(),
+        )?
+        responses.push(out[0u64])
+        f0 = f0 + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let out_flat = Vec.with_capacity<[f32; 3]>(frames * rest.len())
+    let worst_inverted = 0u64
+    let worst_min_kept = 1.0e30f64
+    let worst_swept = 0.0f64
+    let peak_disp = 0.0f64
+    let last_disp = 0.0f64
+    let all_ok = true
+    let f = 0u64
+    while f < frames {
+        let dcs = sst_creased_dimple_constraints(
+            rest.view_of(),
+            nx,
+            ny,
+            half_width,
+            half_len,
+            responses[f],
+        )
+        let solved = ba_cloth_gpu.softbody.skin.project(
+            rest.view_of(),
+            faces.view_of(),
+            dcs.view_of(),
+            no_caps.view_of(),
+        )?
+        let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), dcs.view_of())
+        std.sys.Stdio.eprintln("SST d2 frame=${f} active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} all_finite=${m.all_finite} resp_z=${responses[f].motion[2u64]} resp_x=${responses[f].motion[0u64]}")
+        if m.inverted > worst_inverted { worst_inverted = m.inverted }
+        if m.min_kept < worst_min_kept { worst_min_kept = m.min_kept }
+        let av = std.f64.abs(m.swept_vol)
+        if av > worst_swept { worst_swept = av }
+        if m.max_disp > peak_disp { peak_disp = m.max_disp }
+        if f + 1u64 == frames { last_disp = m.max_disp }
+        if m.inverted != 0u64 { all_ok = false }
+        if !(m.min_kept > 0.05f64) { all_ok = false }
+        if !m.all_finite { all_ok = false }
+        if !(std.f64.abs(m.swept_vol) < 1.0e-6f64) { all_ok = false }
+        let vi = 0u64
+        while vi < solved.len() {
+            out_flat.push(solved[vi])
+            vi = vi + 1u64
+        }
+        f = f + 1u64
+    }
+    std.sys.Stdio.eprintln("SST d2 summary: frames=${frames} worst_inverted=${worst_inverted} worst_min_kept=${worst_min_kept} worst_abs_swept=${worst_swept} peak_disp=${peak_disp} last_disp=${last_disp}")
+    if !sst_check(worst_inverted == 0u64, "d2 inverted") { all_ok = false }
+    if !sst_check(worst_min_kept > 0.05f64, "d2 min_kept") { all_ok = false }
+    if !sst_check(worst_swept < 1.0e-6f64, "d2 swept") { all_ok = false }
+    if !sst_check(peak_disp > 0.005f64, "d2 peak bulk motion") { all_ok = false }
+    if !sst_check(last_disp > 0.001f64, "d2 motion not damped to zero") { all_ok = false }
+
+    let rev_idx = frames
+    while rev_idx > 0u64 {
+        rev_idx = rev_idx - 1u64
+        let prefix = sst_prefix_loads(history.view_of(), 1u64, frames, rev_idx + 1u64)
+        let out = ba_cloth_gpu.softbody.layer.solve_checked_cpu(cells.view_of(), prefix.view_of())?
+        let dcs = sst_creased_dimple_constraints(
+            rest.view_of(),
+            nx,
+            ny,
+            half_width,
+            half_len,
+            out[0u64],
+        )
+        let solved = ba_cloth_gpu.softbody.skin.project(
+            rest.view_of(),
+            faces.view_of(),
+            dcs.view_of(),
+            no_caps.view_of(),
+        )?
+        let base = rev_idx * rest.len()
+        let vi2 = 0u64
+        while vi2 < solved.len() {
+            if !sst_bits_equal(solved[vi2], out_flat[base + vi2]) {
+                all_ok = false
+                std.sys.Stdio.eprintln("SST d2 reverse mismatch frame=${rev_idx} vertex=${vi2}")
+                break
+            }
+            vi2 = vi2 + 1u64
+        }
+    }
+    if !sst_check(all_ok, "d2 all") { return false }
+    true
+}
+
+test "softbody skin: free-oscillating patch preserves healthy motion and stays uninverted" {
+    provide { std.sys.SystemStdio } {
+        let ok = sst_case_d1()?
+        if !sst_case_d2()? { ok = false }
+        assert ok
+    }
+}
+
+priv fn sst_a1_rest_scaled(scale: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    sst_build_crease_rest(
+        25u64,
+        11u64,
+        0.10f32,
+        0.020f32,
+        1.8f64,
+        0.700f32,
+        scale,
+        0.0f32,
+    )
+}
+
+priv fn sst_a1_constraints_scaled(
+    rest: [[f32; 3]],
+    nx: u64,
+    ny: u64,
+    scale: f32,
+    extreme_z: f32,
+) -> Vec<ba_cloth_gpu.softbody.skin.Constraint> {
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let iy = 0u64
+    while iy < ny {
+        let ix = 0u64
+        while ix < nx {
+            let idx = iy * nx + ix
+            let p = rest[idx]
+            let rim = ix == 0u64 || ix + 1u64 == nx || iy == 0u64 || iy + 1u64 == ny
+            if rim {
+                constraints.push(sst_fixed())
+            } else {
+                let ux = p[0u64] / (0.10f32 * scale)
+                let uy = p[1u64] / (0.020f32 * scale)
+                let m = 0.25f32 + 0.75f32 * (1.0f32 - ux * ux) * (1.0f32 - uy * uy)
+                let zv = if extreme_z != 0.0f32 {
+                    if p[0u64] < 0.0f32 { extreme_z } else if p[0u64] > 0.0f32 { -extreme_z } else { 0.0f32 }
+                } else {
+                    0.010f32 * scale
+                }
+                let dy = if extreme_z != 0.0f32 {
+                    0.0f32
+                } else if p[0u64] < 0.0f32 {
+                    0.012f32 * scale
+                } else if p[0u64] > 0.0f32 {
+                    -0.012f32 * scale
+                } else {
+                    0.0f32
+                }
+                let d = [0.0f32, dy, zv]
+                constraints.push(sst_constraint(d, m, [0.0f32; 4], 1u32))
+            }
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    constraints
+}
+
+priv fn sst_case_e1() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let built = sst_build_closed_cushion(
+        40u64,
+        28u64,
+        0.12f32,
+        0.10f32,
+        0.07f32,
+        1.8f64,
+        0.012f32,
+        0.018f32,
+    )
+    let rest = built.0
+    let faces = built.1
+    let delta = [0.05f32, -0.03f32, 0.02f32]
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(rest.len())
+    let i = 0u64
+    while i < rest.len() {
+        constraints.push(sst_constraint(delta, 1.0f32, [0.0f32; 4], 1u32))
+        i = i + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let max_trans_err = 0.0f64
+    let vi = 0u64
+    while vi < rest.len() {
+        let want = [
+            rest[vi][0u64] + delta[0u64],
+            rest[vi][1u64] + delta[1u64],
+            rest[vi][2u64] + delta[2u64],
+        ]
+        let err = ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_sub(sst_d3(solved[vi]), sst_d3(want)))
+        if err > max_trans_err {
+            max_trans_err = err
+        }
+        vi = vi + 1u64
+    }
+    std.sys.Stdio.eprintln("SST e1: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} max_trans_err=${max_trans_err}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "e1 active") { ok = false }
+    if !sst_check(m.all_finite, "e1 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "e1 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.9999f64, "e1 min_kept") { ok = false }
+    if !sst_check(max_trans_err <= 1.0e-5f64, "e1 translation") { ok = false }
+    if !sst_check(std.f64.abs(m.swept_vol) < 1.0e-9f64, "e1 swept_vol") { ok = false }
+    ok
+}
+
+priv fn sst_e2_one(scale: f32, label: str) -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let built = sst_a1_rest_scaled(scale)
+    let rest = built.0
+    let faces = built.1
+    let constraints = sst_a1_constraints_scaled(rest.view_of(), 25u64, 11u64, scale, 0.0f32)
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST ${label}: scale=${scale} active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "${label} active") { ok = false }
+    if !sst_check(m.all_finite, "${label} finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "${label} fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "${label} inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "${label} min_kept") { ok = false }
+    ok
+}
+
+priv fn sst_case_e2() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let ok0 = sst_e2_one(1.0e-3f32, "e2 tiny")?
+    let ok1 = sst_e2_one(1.0e2f32, "e2 large")?
+    ok0 && ok1
+}
+
+priv fn sst_case_e3() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let built = sst_a1_rest_scaled(1.0f32)
+    let rest = built.0
+    let faces = built.1
+    let constraints = sst_a1_constraints_scaled(rest.view_of(), 25u64, 11u64, 1.0f32, 100.0f32)
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST e3 extreme: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "e3 active") { ok = false }
+    if !sst_check(m.all_finite, "e3 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "e3 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "e3 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "e3 min_kept") { ok = false }
+
+    let closed = sst_build_closed_cushion(
+        40u64,
+        28u64,
+        0.12f32,
+        0.10f32,
+        0.07f32,
+        1.8f64,
+        0.012f32,
+        0.018f32,
+    )
+    let cre = closed.0
+    let cfaces = closed.1
+    let cd = [50.0f32, 0.0f32, 0.0f32]
+    let cconstraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(cre.len())
+    let ci = 0u64
+    while ci < cre.len() {
+        cconstraints.push(sst_constraint(cd, 1.0f32, [0.0f32; 4], 1u32))
+        ci = ci + 1u64
+    }
+    let csolved = ba_cloth_gpu.softbody.skin.project(
+        cre.view_of(),
+        cfaces.view_of(),
+        cconstraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let cm = sst_measure(cre.view_of(), csolved.view_of(), cfaces.view_of(), cconstraints.view_of())
+    let rest_centroid = [0.0f64, 0.0f64, 0.0f64]
+    let solved_centroid = [0.0f64, 0.0f64, 0.0f64]
+    let k = 0u64
+    while k < cre.len() {
+        rest_centroid[0u64] += cre[k][0u64].to_f64()
+        rest_centroid[1u64] += cre[k][1u64].to_f64()
+        rest_centroid[2u64] += cre[k][2u64].to_f64()
+        solved_centroid[0u64] += csolved[k][0u64].to_f64()
+        solved_centroid[1u64] += csolved[k][1u64].to_f64()
+        solved_centroid[2u64] += csolved[k][2u64].to_f64()
+        k = k + 1u64
+    }
+    let inv_n = 1.0f64 / cre.len().to_f64()
+    let centroid_shift = [
+        (solved_centroid[0u64] - rest_centroid[0u64]) * inv_n - 50.0f64,
+        (solved_centroid[1u64] - rest_centroid[1u64]) * inv_n,
+        (solved_centroid[2u64] - rest_centroid[2u64]) * inv_n,
+    ]
+    let centroid_err = ba_cloth_gpu.d3_len(centroid_shift)
+    std.sys.Stdio.eprintln("SST e3 common: active=${cm.active} inverted=${cm.inverted} min_kept=${cm.min_kept} swept_vol=${cm.swept_vol} max_disp=${cm.max_disp} max_fixed_err=${cm.max_fixed_err} all_finite=${cm.all_finite} centroid_err=${centroid_err}")
+    if !sst_check(cm.active > 0u64, "e3 common active") { ok = false }
+    if !sst_check(cm.all_finite, "e3 common finite") { ok = false }
+    if !sst_check(cm.inverted == 0u64, "e3 common inverted") { ok = false }
+    if !sst_check(cm.min_kept > 0.05f64, "e3 common min_kept") { ok = false }
+    if !sst_check(centroid_err <= 1.0e-3f64, "e3 centroid") { ok = false }
+
+    // All-free flat patch with large common-mode [50, 0, 0] plus a zero-mean
+    // inverting in-plane squeeze: un-inversion must preserve the centroid.
+    let fnx = 9u64
+    let fny = 5u64
+    let frest = Vec.with_capacity<[f32; 3]>(fnx * fny)
+    let fcons = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(fnx * fny)
+    let fiy = 0u64
+    while fiy < fny {
+        let fy = (fiy.to_f32() - 2.0f32) * 0.01f32
+        let fix = 0u64
+        while fix < fnx {
+            let fx = (fix.to_f32() - 4.0f32) * 0.01f32
+            frest.push([fx, fy, 0.0f32])
+            let sq = if fix < 4u64 { 0.04f32 } else if fix > 4u64 { -0.04f32 } else { 0.0f32 }
+            fcons.push(sst_constraint([50.0f32 + sq, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32))
+            fix = fix + 1u64
+        }
+        fiy = fiy + 1u64
+    }
+    let ffaces = Vec.with_capacity<[u32; 3]>((fnx - 1u64) * (fny - 1u64) * 2u64)
+    let qy = 0u64
+    while qy + 1u64 < fny {
+        let qx = 0u64
+        while qx + 1u64 < fnx {
+            let a = (qy * fnx + qx).to_u32()
+            let b = a + 1u32
+            let c = a + fnx.to_u32()
+            let d = c + 1u32
+            ffaces.push([a, b, c])
+            ffaces.push([b, d, c])
+            qx = qx + 1u64
+        }
+        qy = qy + 1u64
+    }
+    let fsolved = ba_cloth_gpu.softbody.skin.project(
+        frest.view_of(),
+        ffaces.view_of(),
+        fcons.view_of(),
+        no_caps.view_of(),
+    )?
+    let fm = sst_measure(frest.view_of(), fsolved.view_of(), ffaces.view_of(), fcons.view_of())
+    let fc = [0.0f64, 0.0f64, 0.0f64]
+    let fk = 0u64
+    while fk < frest.len() {
+        fc[0u64] += fsolved[fk][0u64].to_f64() - frest[fk][0u64].to_f64()
+        fc[1u64] += fsolved[fk][1u64].to_f64() - frest[fk][1u64].to_f64()
+        fc[2u64] += fsolved[fk][2u64].to_f64() - frest[fk][2u64].to_f64()
+        fk = fk + 1u64
+    }
+    let finv = 1.0f64 / frest.len().to_f64()
+    let fc_err = ba_cloth_gpu.d3_len([fc[0u64] * finv - 50.0f64, fc[1u64] * finv, fc[2u64] * finv])
+    std.sys.Stdio.eprintln("SST e3 common_inv: active=${fm.active} inverted=${fm.inverted} min_kept=${fm.min_kept} swept_vol=${fm.swept_vol} max_disp=${fm.max_disp} all_finite=${fm.all_finite} centroid_err=${fc_err}")
+    if !sst_check(fm.active > 0u64, "e3 common_inv active") { ok = false }
+    if !sst_check(fm.all_finite, "e3 common_inv finite") { ok = false }
+    if !sst_check(fm.inverted == 0u64, "e3 common_inv inverted") { ok = false }
+    if !sst_check(fm.min_kept > 0.05f64, "e3 common_inv min_kept") { ok = false }
+    if !sst_check(fc_err <= 1.0e-3f64, "e3 common_inv centroid") { ok = false }
+    ok
+}
+
+priv fn sst_case_e4() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let built = sst_a1_rest_scaled(1.0f32)
+    let rest = built.0
+    let faces_base = built.1
+    let faces = faces_base.clone()
+    let nx = 25u64
+    let ix_col = 6u64
+    let f_a = (4u64 * nx + ix_col).to_u32()
+    let f_b = (5u64 * nx + ix_col).to_u32()
+    let f_c = (6u64 * nx + ix_col).to_u32()
+    faces.push([f_a, f_b, f_c])
+    let constraints = sst_a1_constraints_scaled(rest.view_of(), 25u64, 11u64, 1.0f32, 0.0f32)
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let poses_ok = true
+    let vi = 0u64
+    while vi < solved.len() {
+        if !ba_cloth_gpu.v3_is_finite(solved[vi]) {
+            poses_ok = false
+        }
+        vi = vi + 1u64
+    }
+    std.sys.Stdio.eprintln("SST e4: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} finite_points=${poses_ok} faces=${faces.len()}")
+    let ok = true
+    if !sst_check(m.active == 478u64, "e4 active") { ok = false }
+    if !sst_check(poses_ok && m.all_finite, "e4 finite") { ok = false }
+    if !sst_check(m.max_fixed_err == 0.0f64, "e4 fixed err") { ok = false }
+    if !sst_check(m.inverted == 0u64, "e4 inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "e4 min_kept") { ok = false }
+    ok
+}
+
+priv fn sst_case_e5() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let built = sst_a1_rest_scaled(1.0f32)
+    let rest = built.0
+    let faces = built.1
+    let constraints = sst_a1_constraints_scaled(rest.view_of(), 25u64, 11u64, 1.0f32, 0.0f32)
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let projected = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let in_place = rest.clone()
+    ba_cloth_gpu.softbody.skin.project_in_place(
+        mut in_place.view_of_mut(),
+        faces.view_of(),
+        constraints.view_of(),
+        no_caps.view_of(),
+    )?
+    let same_bits = true
+    let vi = 0u64
+    while vi < in_place.len() {
+        if !sst_bits_equal(in_place[vi], projected[vi]) {
+            same_bits = false
+            break
+        }
+        vi = vi + 1u64
+    }
+    let bad_faces: Vec<[u32; 3]> = [[0u32, 1u32, 999999u32]]
+    let untouched = rest.clone()
+    let failed = try {
+        let _ = ba_cloth_gpu.softbody.skin.project_in_place(
+            mut untouched.view_of_mut(),
+            bad_faces.view_of(),
+            constraints.view_of(),
+            no_caps.view_of(),
+        )?
+        false
+    } catch {
+        ba_cloth_gpu.Error { .. } => true
+    }
+    let untouched_ok = true
+    let ui = 0u64
+    while ui < rest.len() {
+        if !sst_bits_equal(untouched[ui], rest[ui]) {
+            untouched_ok = false
+            break
+        }
+        ui = ui + 1u64
+    }
+    std.sys.Stdio.eprintln("SST e5: same_bits=${same_bits} failed=${failed} untouched_ok=${untouched_ok}")
+    let ok = true
+    if !sst_check(same_bits, "e5 in place bits") { ok = false }
+    if !sst_check(failed, "e5 error path") { ok = false }
+    if !sst_check(untouched_ok, "e5 untouched on error") { ok = false }
+    ok
+}
+
+priv fn sst_e6_one(
+    rest: [[f32; 3]],
+    faces: [[u32; 3]],
+    constraints: [[f32; 3]],
+    label: str,
+) -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let cv = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(constraints.len())
+    let i = 0u64
+    while i < constraints.len() {
+        cv.push(sst_constraint(constraints[i], 1.0f32, [0.0f32; 4], 1u32))
+        i = i + 1u64
+    }
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest,
+        faces,
+        cv.view_of(),
+        no_caps.view_of(),
+    )?
+    let m = sst_measure(rest, solved.view_of(), faces, cv.view_of())
+    std.sys.Stdio.eprintln("SST ${label}: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} max_fixed_err=${m.max_fixed_err} all_finite=${m.all_finite} posed_inverted=${m.posed_inverted}")
+    let ok = true
+    if !sst_check(m.active > 0u64, "${label} active") { ok = false }
+    if !sst_check(m.all_finite, "${label} finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "${label} inverted") { ok = false }
+    if !sst_check(m.min_kept > 0.05f64, "${label} min_kept") { ok = false }
+    ok
+}
+
+priv fn sst_case_e6() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest_swap: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.01f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.01f32, 0.0f32],
+    ]
+    let faces: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    let swap_delta: [[f32; 3]; 3] = [
+        [0.01f32, 0.0f32, 0.0f32],
+        [-0.01f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    let ok0 = sst_e6_one(rest_swap, faces, swap_delta, "e6 swap")?
+    let flip_delta: [[f32; 3]; 3] = [
+        [0.02f32, 0.01f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    let ok1 = sst_e6_one(rest_swap, faces, flip_delta, "e6 onecorner")?
+    let rotate_delta: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -0.02f32, 0.0f32],
+    ]
+    let ok2 = sst_e6_one(rest_swap, faces, rotate_delta, "e6 rotate_flip")?
+    ok0 && ok1 && ok2
+}
+
+test "softbody skin: common-mode translation, scale invariance, and extreme shift" {
+    provide { std.sys.SystemStdio } {
+        let ok = try { sst_case_e1()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("SST e1 error: ${e.message}")
+                false
+            }
+        }
+        let ok2 = try { sst_case_e2()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("SST e2 error: ${e.message}")
+                false
+            }
+        }
+        if !ok2 { ok = false }
+        let ok3 = try { sst_case_e3()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("SST e3 error: ${e.message}")
+                false
+            }
+        }
+        if !ok3 { ok = false }
+        let ok4 = try { sst_case_e4()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("SST e4 error: ${e.message}")
+                false
+            }
+        }
+        if !ok4 { ok = false }
+        let ok5 = try { sst_case_e5()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("SST e5 error: ${e.message}")
+                false
+            }
+        }
+        if !ok5 { ok = false }
+        let ok6 = try { sst_case_e6()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("SST e6 error: ${e.message}")
+                false
+            }
+        }
+        if !ok6 { ok = false }
+        assert ok
+    }
+}
+
+// Shared checked layer/skin helpers used by the GPU parity suite.
+
+priv fn sst_layer_solve_cpu_checked(
+    cells: [ba_cloth_gpu.softbody.layer.Layer],
+    loads: [[f32; 4]],
+    label: str,
+) -> Vec<ba_cloth_gpu.softbody.layer.Response> needs { std.sys.Stdio } {
+    let out: Vec<ba_cloth_gpu.softbody.layer.Response> = try {
+        ba_cloth_gpu.softbody.layer.solve_checked_cpu(cells, loads)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("${label} CPU layer solve failed: ${e}")
+            assert false
+            Vec.new<ba_cloth_gpu.softbody.layer.Response>()
+        }
+    }
+    out
+}
+
+priv fn sst_layer_solve_gpu_checked(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    cells: [ba_cloth_gpu.softbody.layer.Layer],
+    loads: [[f32; 4]],
+    label: str,
+) -> Vec<ba_cloth_gpu.softbody.layer.Response> needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let out: Vec<ba_cloth_gpu.softbody.layer.Response> = try {
+        ba_cloth_gpu.softbody.layer.solve_checked_mode_with(
+            mut runner,
+            mut cache,
+            cells,
+            loads,
+            ba_cloth_gpu.softbody.layer.BA_SOFT_REQUIRE_GPU,
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("${label} require_gpu layer solve failed: ${e}")
+            assert false
+            Vec.new<ba_cloth_gpu.softbody.layer.Response>()
+        }
+    }
+    out
+}
+
+priv fn sst_project_checked(
+    rest: [[f32; 3]],
+    faces: [[u32; 3]],
+    constraints: [ba_cloth_gpu.softbody.skin.Constraint],
+    capsules: [ba_cloth_gpu.softbody.skin.Capsule],
+    label: str,
+) -> Vec<[f32; 3]> needs { std.sys.Stdio } {
+    let out: Vec<[f32; 3]> = try {
+        ba_cloth_gpu.softbody.skin.project(rest, faces, constraints, capsules)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("${label} skin project failed: ${e.message}")
+            assert false
+            Vec.new<[f32; 3]>()
+        }
+    }
+    out
+}
+
+priv fn sst_max_skin_diff(a: [[f32; 3]], b: [[f32; 3]]) -> f64 {
+    let max_d = 0.0f64
+    let i = 0u64
+    while i < a.len() {
+        let pa = sst_d3(a[i])
+        let pb = sst_d3(b[i])
+        let d = ba_cloth_gpu.d3_dist(pa, pb)
+        if d > max_d {
+            max_d = d
+        }
+        i = i + 1u64
+    }
+    max_d
+}
+
+priv fn sst_same_skin_bits(a: [[f32; 3]], b: [[f32; 3]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if !sst_bits_equal(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sst_gpu_layer_cells() -> Vec<ba_cloth_gpu.softbody.layer.Layer> {
+    let cells = Vec.with_capacity<ba_cloth_gpu.softbody.layer.Layer>(2u64)
+    cells.push(ba_cloth_gpu.softbody.layer.Layer {
+        material: [0.03f32, 750.0f32, 920.0f32, 0.32f32],
+        envelope: [0.5f32, 0.5f32, 1.5f32, 3.0f32],
+        reference: [0.0f32, 0.0f32, -9.81f32, 0.0f32],
+        support: [0.0f32, 0.0f32, 0.0f32, std.f32.MAX],
+    })
+    cells.push(ba_cloth_gpu.softbody.layer.Layer {
+        material: [0.03f32, 760.0f32, 930.0f32, 0.28f32],
+        envelope: [0.6f32, 0.6f32, 1.4f32, 3.0f32],
+        reference: [0.0f32, 0.0f32, -9.81f32, 0.0f32],
+        support: [0.0f32, 0.0f32, 0.0f32, std.f32.MAX],
+    })
+    cells
+}
+
+priv fn sst_gpu_layer_loads(n_cells: u64, stride: u64) -> Vec<[f32; 4]> {
+    let dt = 1.0f32 / 60.0f32
+    let loads = Vec.with_capacity<[f32; 4]>(n_cells * stride)
+    let i = 0u64
+    while i < n_cells {
+        let k = 0u64
+        while k < stride {
+            let row = if k == 0u64 {
+                [0.0f32, 0.0f32, -9.81f32, 0.0f32]
+            } else {
+                let phase = std.f32.TAU * k.to_f32() / stride.to_f32()
+                if i == 0u64 {
+                    [
+                        5.0f32 * std.f32.sin(phase),
+                        2.0f32 * std.f32.cos(phase),
+                        -9.81f32 + 14.0f32 * std.f32.sin(phase),
+                        dt,
+                    ]
+                } else {
+                    [
+                        16.0f32 * std.f32.sin(phase),
+                        4.0f32 * std.f32.cos(phase),
+                        -9.81f32 + 26.0f32 * std.f32.sin(phase + 0.4f32),
+                        dt,
+                    ]
+                }
+            }
+            loads.push(row)
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    loads
+}
+
+
+// ---------------------------------------------------------------------------
+// Exact analytical contact, precision, and scaling regressions.
+// ---------------------------------------------------------------------------
+
+priv fn sst_capsule(
+    a: [f32; 3],
+    radius: f32,
+    b: [f32; 3],
+    r#region: u32,
+) -> ba_cloth_gpu.softbody.skin.Capsule {
+    ba_cloth_gpu.softbody.skin.Capsule {
+        a: a
+        radius: radius
+        b: b
+        r#region: r#region
+    }
+}
+
+priv fn sst_r1() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(3u64)
+    rest.push([-1.0f32, 0.0f32, 0.0f32])
+    rest.push([1.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(1u64)
+    faces.push([0u32, 1u32, 2u32])
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(3u64)
+    constraints.push(sst_fixed())
+    constraints.push(sst_fixed())
+    constraints.push(sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32))
+    let caps = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(1u64)
+    caps.push(sst_capsule([0.0f32, 1.25f32, -1.0f32], 1.5f32, [0.0f32, 1.25f32, 1.0f32], 1u32))
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let clear = sst_min_capsule_clearance(solved.view_of(), constraints.view_of(), caps.view_of())
+    let fixed_ok = sst_bits_equal(solved[0u64], rest[0u64])
+        && sst_bits_equal(solved[1u64], rest[1u64])
+    std.sys.Stdio.eprintln("SST r1: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} max_disp=${m.max_disp} clear=${clear} finite=${m.all_finite} fixed_ok=${fixed_ok}")
+    let ok = true
+    if !sst_check(m.all_finite, "r1 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r1 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.05f64, "r1 min_kept") { ok = false }
+    if !sst_check(clear >= -1.0e-5f64, "r1 capsule") { ok = false }
+    if !sst_check(fixed_ok, "r1 fixed") { ok = false }
+    ok
+}
+
+priv fn sst_r2() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(3u64)
+    rest.push([-1.0f32, 0.0f32, 0.0f32])
+    rest.push([1.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(1u64)
+    faces.push([0u32, 1u32, 2u32])
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(3u64)
+    constraints.push(sst_fixed())
+    constraints.push(sst_fixed())
+    constraints.push(sst_constraint(
+        [0.0f32, -2.0f32, 0.0f32],
+        1.0f32,
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        1u32,
+    ))
+    let caps = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(1u64)
+    caps.push(sst_capsule(
+        [0.125f32, 0.25f32, -1.0f32],
+        0.375f32,
+        [0.125f32, 0.25f32, 1.0f32],
+        1u32,
+    ))
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let clear = sst_min_capsule_clearance(solved.view_of(), constraints.view_of(), caps.view_of())
+    let pen = sst_max_plane_penetration(solved.view_of(), constraints.view_of())
+    let cx = solved[2u64][0u64].to_f64()
+    let fixed_ok = sst_bits_equal(solved[0u64], rest[0u64])
+        && sst_bits_equal(solved[1u64], rest[1u64])
+    std.sys.Stdio.eprintln("SST r2: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} max_disp=${m.max_disp} cx=${cx} plane_pen=${pen} clear=${clear} finite=${m.all_finite} fixed_ok=${fixed_ok}")
+    let ok = true
+    if !sst_check(m.all_finite, "r2 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r2 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.05f64, "r2 min_kept") { ok = false }
+    if !sst_check(cx >= -1.0e-5f64, "r2 plane x") { ok = false }
+    if !sst_check(clear >= -1.0e-5f64, "r2 capsule") { ok = false }
+    if !sst_check(fixed_ok, "r2 fixed") { ok = false }
+    ok
+}
+
+priv fn sst_r3() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(3u64)
+    rest.push([0.0f32, 0.0f32, 0.0f32])
+    rest.push([1.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(1u64)
+    faces.push([0u32, 1u32, 2u32])
+    let delta = [67108864.0f32, 0.0f32, 0.0f32]
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(3u64)
+    let i = 0u64
+    while i < 3u64 {
+        constraints.push(sst_constraint(delta, 1.0f32, [0.0f32; 4], 1u32))
+        i = i + 1u64
+    }
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let sx = solved[0u64][0u64]
+    std.sys.Stdio.eprintln("SST r3: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} max_disp=${m.max_disp} sx=${sx} finite=${m.all_finite}")
+    let ok = true
+    if !sst_check(m.all_finite, "r3 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r3 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.10f64, "r3 min_kept") { ok = false }
+    if !sst_check(sx > 1.0e6f32, "r3 retained translation") { ok = false }
+    ok
+}
+
+priv fn sst_r4_project_point(
+    p0: [f32; 3],
+    caps: [ba_cloth_gpu.softbody.skin.Capsule],
+) -> [f32; 3] fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(1u64)
+    rest.push(p0)
+    let faces = Vec.new<[u32; 3]>()
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(1u64)
+    constraints.push(sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32))
+    let out = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps,
+    )?
+    out[0u64]
+}
+
+priv fn sst_r4() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let count = 65536u64
+    let rest = Vec.with_capacity<[f32; 3]>(count)
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(count)
+    let i = 0u64
+    while i < count {
+        rest.push([0.0f32, 0.0f32, 0.0f32])
+        let reg = if i == 0u64 { 65536u32 } else { 0u32 }
+        constraints.push(sst_constraint([0.0f32, 0.0f32, 0.0f32], 0.0f32, [0.0f32; 4], reg))
+        i = i + 1u64
+    }
+    let faces = Vec.new<[u32; 3]>()
+    let caps = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(count)
+    i = 0u64
+    while i < count {
+        caps.push(sst_capsule([0.0f32, 0.0f32, 0.0f32], 0.1f32, [0.0f32, 0.0f32, 1.0f32], 0u32))
+        i = i + 1u64
+    }
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let overflow_finite = true
+    let overflow_unchanged = true
+    i = 0u64
+    while i < solved.len() {
+        if !ba_cloth_gpu.v3_is_finite(solved[i]) {
+            overflow_finite = false
+        }
+        if !sst_bits_equal(solved[i], rest[i]) {
+            overflow_unchanged = false
+        }
+        i = i + 1u64
+    }
+    let overflow_len_ok = solved.len() == count
+
+    let p0 = [0.0f32, 0.0f32, 0.0f32]
+    let cap_wild = sst_capsule([0.2f32, 0.0f32, -1.0f32], 0.5f32, [0.2f32, 0.0f32, 1.0f32], 0u32)
+    let cap_reg = sst_capsule([-0.4f32, 0.1f32, -1.0f32], 0.45f32, [-0.4f32, 0.1f32, 1.0f32], 1u32)
+    let one_wild = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(1u64)
+    one_wild.push(cap_wild)
+    let one_reg = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(1u64)
+    one_reg.push(cap_reg)
+    let both_wr = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(2u64)
+    both_wr.push(cap_wild)
+    both_wr.push(cap_reg)
+    let both_rw = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(2u64)
+    both_rw.push(cap_reg)
+    both_rw.push(cap_wild)
+
+    // Both overlapping capsules (wildcard + region-specific) must be satisfied
+    // simultaneously in either caller order, and wildcard+region ordering must
+    // match the equivalent all-region-1 caller-ordered list bit-for-bit.
+    let cap_wild_as_reg = sst_capsule([0.2f32, 0.0f32, -1.0f32], 0.5f32, [0.2f32, 0.0f32, 1.0f32], 1u32)
+    let ref_wr_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = [cap_wild_as_reg, cap_reg]
+    let ref_rw_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = [cap_reg, cap_wild_as_reg]
+    let comb_wr = sst_r4_project_point(p0, both_wr.view_of())?
+    let comb_rw = sst_r4_project_point(p0, both_rw.view_of())?
+    let ref_wr = sst_r4_project_point(p0, ref_wr_caps.view_of())?
+    let ref_rw = sst_r4_project_point(p0, ref_rw_caps.view_of())?
+    let one_cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+    ]
+    let wr_pts: Vec<[f32; 3]> = [comb_wr]
+    let rw_pts: Vec<[f32; 3]> = [comb_rw]
+    let clear_wr = sst_min_capsule_clearance(wr_pts.view_of(), one_cons.view_of(), both_wr.view_of())
+    let clear_rw = sst_min_capsule_clearance(rw_pts.view_of(), one_cons.view_of(), both_rw.view_of())
+    let same_wr = sst_bits_equal(comb_wr, ref_wr)
+    let same_rw = sst_bits_equal(comb_rw, ref_rw)
+    let _ = one_wild.len() + one_reg.len()
+    let order_finite = ba_cloth_gpu.v3_is_finite(comb_wr) && ba_cloth_gpu.v3_is_finite(comb_rw)
+    std.sys.Stdio.eprintln("SST r4: overflow_len_ok=${overflow_len_ok} overflow_finite=${overflow_finite} overflow_unchanged=${overflow_unchanged} clear_wr=${clear_wr} clear_rw=${clear_rw} same_wr=${same_wr} same_rw=${same_rw} order_finite=${order_finite}")
+    let ok = true
+    if !sst_check(overflow_len_ok, "r4 overflow len") { ok = false }
+    if !sst_check(overflow_finite && overflow_unchanged, "r4 overflow unchanged") { ok = false }
+    if !sst_check(order_finite, "r4 order finite") { ok = false }
+    if !sst_check(clear_wr >= -1.0e-5f64, "r4 wild+region both clear") { ok = false }
+    if !sst_check(clear_rw >= -1.0e-5f64, "r4 region+wild both clear") { ok = false }
+    if !sst_check(same_wr && same_rw, "r4 merge preserves caller order") { ok = false }
+    ok
+}
+
+priv fn sst_r5() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(6u64)
+    rest.push([0.0f32, 0.0f32, 0.0f32])
+    rest.push([1.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 1.0f32, 0.0f32])
+    rest.push([10.0f32, 0.0f32, 0.0f32])
+    rest.push([11.0f32, 0.0f32, 0.0f32])
+    rest.push([10.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(2u64)
+    faces.push([0u32, 1u32, 2u32])
+    faces.push([3u32, 4u32, 5u32])
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(6u64)
+    constraints.push(sst_fixed())
+    constraints.push(sst_fixed())
+    constraints.push(sst_constraint(
+        [0.0f32, 0.0f32, 255.0f32 / 256.0f32],
+        1.0f32,
+        [0.0f32, -1.0f32, 1.0f32, -1.0f32 / 256.0f32],
+        1u32,
+    ))
+    let tri1_plane = [0.0f32, 0.0f32, 1.0f32, -677.0f32 / 2048.0f32]
+    let tri1_delta = [0.0f32, 0.0f32, -677.0f32 / 2048.0f32]
+    constraints.push(sst_constraint(tri1_delta, 1.0f32, tri1_plane, 1u32))
+    constraints.push(sst_constraint(tri1_delta, 1.0f32, tri1_plane, 1u32))
+    constraints.push(sst_constraint(tri1_delta, 1.0f32, tri1_plane, 1u32))
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let pen = sst_max_plane_penetration(solved.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST r5: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} plane_pen=${pen} max_disp=${m.max_disp} finite=${m.all_finite}")
+    let ok = true
+    if !sst_check(m.all_finite, "r5 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r5 inverted") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "r5 plane") { ok = false }
+    if !sst_check(std.f64.abs(m.swept_vol) < 0.0005f64, "r5 swept_vol") { ok = false }
+    ok
+}
+
+priv fn sst_r6() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(3u64)
+    rest.push([0.0f32, 0.0f32, 0.0f32])
+    rest.push([2.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 3.0f32, 0.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(1u64)
+    faces.push([0u32, 1u32, 2u32])
+    let tiny = std.f32.from_bits(0x33800000u32)
+    let c1 = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(3u64)
+    let c2 = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(3u64)
+    let i = 0u64
+    while i < 3u64 {
+        c1.push(sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, [0.0f32, 0.0f32, 1.0f32, 0.0f32], 1u32))
+        c2.push(sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, [0.0f32, 0.0f32, tiny, 0.0f32], 1u32))
+        i = i + 1u64
+    }
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let sa = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), c1.view_of(), caps.view_of())?
+    let sb = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), c2.view_of(), caps.view_of())?
+    let zmax_a = 0.0f64
+    let zmax_b = 0.0f64
+    let max_diff = 0.0f64
+    i = 0u64
+    while i < 3u64 {
+        let za = std.f64.abs(sa[i][2u64].to_f64())
+        let zb = std.f64.abs(sb[i][2u64].to_f64())
+        if za > zmax_a { zmax_a = za }
+        if zb > zmax_b { zmax_b = zb }
+        let dd = ba_cloth_gpu.d3_dist(sst_d3(sa[i]), sst_d3(sb[i]))
+        if dd > max_diff { max_diff = dd }
+        i = i + 1u64
+    }
+    std.sys.Stdio.eprintln("SST r6: zmax_a=${zmax_a} zmax_b=${zmax_b} max_diff=${max_diff}")
+    let ok = true
+    if !sst_check(zmax_a < 1.0e-4f64 && zmax_b < 1.0e-4f64, "r6 plane z") { ok = false }
+    if !sst_check(max_diff < 1.0e-5f64, "r6 scale invariant plane") { ok = false }
+    ok
+}
+
+priv fn sst_r7() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(3u64)
+    rest.push([0.0f32, 0.0f32, 0.0f32])
+    rest.push([1.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(1u64)
+    faces.push([0u32, 1u32, 2u32])
+    let huge = std.f32.from_bits(0x5b800000u32)
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(3u64)
+    constraints.push(sst_fixed())
+    constraints.push(sst_constraint([huge, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32))
+    constraints.push(sst_constraint([0.0f32, -12.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32))
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let fixed_ok = sst_bits_equal(solved[0u64], rest[0u64])
+    std.sys.Stdio.eprintln("SST r7: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} max_disp=${m.max_disp} finite=${m.all_finite} fixed_ok=${fixed_ok}")
+    let ok = true
+    if !sst_check(m.all_finite, "r7 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r7 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.05f64, "r7 min_kept") { ok = false }
+    if !sst_check(fixed_ok, "r7 fixed") { ok = false }
+    ok
+}
+
+priv fn sst_r8() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(16u64)
+    rest.push([0.0f32, 0.0f32, 0.0f32])
+    rest.push([1.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 1.0f32, 0.0f32])
+    rest.push([0.0f32, 0.0f32, 1.0f32])
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(16u64)
+    constraints.push(sst_fixed())
+    constraints.push(sst_fixed())
+    let small = [0.0f32, 0.01f32, 0.01f32]
+    constraints.push(sst_constraint(small, 1.0f32, [0.0f32; 4], 1u32))
+    constraints.push(sst_constraint(small, 1.0f32, [0.0f32; 4], 1u32))
+    let k = 0u64
+    while k < 12u64 {
+        let theta = std.f32.TAU * k.to_f32() / 12.0f32
+        rest.push([0.5f32, std.f32.cos(theta), std.f32.sin(theta)])
+        constraints.push(sst_constraint(small, 1.0f32, [0.0f32; 4], 1u32))
+        k = k + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>(4012u64)
+    k = 0u64
+    while k < 2000u64 {
+        faces.push([0u32, 1u32, 2u32])
+        k = k + 1u64
+    }
+    k = 0u64
+    while k < 2000u64 {
+        faces.push([1u32, 0u32, 3u32])
+        k = k + 1u64
+    }
+    k = 0u64
+    while k < 12u64 {
+        faces.push([0u32, 1u32, (4u64 + k).to_u32()])
+        k = k + 1u64
+    }
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    std.sys.Stdio.eprintln("SST r8: faces=${faces.len()} active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} max_disp=${m.max_disp} finite=${m.all_finite}")
+    let ok = true
+    if !sst_check(faces.len() == 4012u64, "r8 face count") { ok = false }
+    if !sst_check(m.all_finite, "r8 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r8 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.05f64, "r8 min_kept") { ok = false }
+    ok
+}
+
+priv fn sst_r9() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(9u64)
+    rest.push([0.0f32, 0.0f32, -1.0f32])
+    rest.push([0.0f32, 1.0f32, -1.0f32])
+    rest.push([1.0f32, 0.0f32, -1.0f32])
+    rest.push([0.0f32, 0.0f32, 1.0f32])
+    rest.push([1.0f32, 0.0f32, 1.0f32])
+    rest.push([0.0f32, 1.0f32, 1.0f32])
+    rest.push([0.0f32, 0.0f32, 4.0f32])
+    rest.push([1.0f32, 0.0f32, 4.0f32])
+    rest.push([0.0f32, 1.0f32, 4.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(3u64)
+    faces.push([0u32, 1u32, 2u32])
+    faces.push([3u32, 4u32, 5u32])
+    faces.push([6u32, 7u32, 8u32])
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(9u64)
+    let i = 0u64
+    while i < 6u64 {
+        constraints.push(sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32))
+        i = i + 1u64
+    }
+    while i < 9u64 {
+        constraints.push(sst_constraint([0.0f32, 0.0f32, 6.0f32], 1.0f32, [0.0f32; 4], 1u32))
+        i = i + 1u64
+    }
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), constraints.view_of())
+    let min_gap = std.f64.INFINITY
+    i = 0u64
+    while i < 3u64 {
+        let gap = solved[3u64 + i][2u64].to_f64() - solved[i][2u64].to_f64()
+        if gap < min_gap { min_gap = gap }
+        i = i + 1u64
+    }
+    std.sys.Stdio.eprintln("SST r9: active=${m.active} inverted=${m.inverted} min_kept=${m.min_kept} swept_vol=${m.swept_vol} max_disp=${m.max_disp} min_gap=${min_gap} finite=${m.all_finite}")
+    let ok = true
+    if !sst_check(m.all_finite, "r9 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r9 inverted") { ok = false }
+    if !sst_check(min_gap > 0.1f64, "r9 lower below upper") { ok = false }
+    ok
+}
+
+priv fn sst_face_kept_vs_rest(
+    rest: [[f32; 3]],
+    solved: [[f32; 3]],
+    face: [u32; 3],
+) -> f64 {
+    let i = face[0u64].to_u64()
+    let j = face[1u64].to_u64()
+    let k = face[2u64].to_u64()
+    let ri = sst_d3(rest[i])
+    let rj = sst_d3(rest[j])
+    let rk = sst_d3(rest[k])
+    let n0 = ba_cloth_gpu.d3_cross(
+        ba_cloth_gpu.d3_sub(rj, ri),
+        ba_cloth_gpu.d3_sub(rk, ri),
+    )
+    let nn = ba_cloth_gpu.d3_len2(n0)
+    if !(nn > 0.0f64) {
+        return 1.0f64
+    }
+    let si = sst_d3(solved[i])
+    let sj = sst_d3(solved[j])
+    let sk = sst_d3(solved[k])
+    let ns = ba_cloth_gpu.d3_cross(
+        ba_cloth_gpu.d3_sub(sj, si),
+        ba_cloth_gpu.d3_sub(sk, si),
+    )
+    ba_cloth_gpu.d3_dot(ns, n0) / nn
+}
+
+priv fn sst_r10_solve(dy: f32) -> (f64, bool) fails { ba_cloth_gpu.Error } {
+    let rest = Vec.with_capacity<[f32; 3]>(3u64)
+    rest.push([-1.0f32, 0.0f32, 0.0f32])
+    rest.push([1.0f32, 0.0f32, 0.0f32])
+    rest.push([0.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<[u32; 3]>(1u64)
+    faces.push([0u32, 1u32, 2u32])
+    let constraints = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(3u64)
+    constraints.push(sst_fixed())
+    constraints.push(sst_fixed())
+    constraints.push(sst_constraint([0.0f32, dy, 0.0f32], 1.0f32, [0.0f32; 4], 1u32))
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(
+        rest.view_of(),
+        faces.view_of(),
+        constraints.view_of(),
+        caps.view_of(),
+    )?
+    let finite = ba_cloth_gpu.v3_is_finite(solved[0u64])
+        && ba_cloth_gpu.v3_is_finite(solved[1u64])
+        && ba_cloth_gpu.v3_is_finite(solved[2u64])
+    let kept = sst_face_kept_vs_rest(rest.view_of(), solved.view_of(), [0u32, 1u32, 2u32])
+    (kept, finite)
+}
+
+priv fn sst_r10() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    let bits_a = std.f32.to_bits(-0.52338308f32)
+    let dy_a = std.f32.from_bits(bits_a)
+    let dy_b = std.f32.from_bits(bits_a - 1u32)
+    let dy_gap = dy_b - dy_a
+    let adjacent_ok = dy_a < dy_b && dy_gap < 1.0e-6f32 && dy_gap > 0.0f32
+    let ra = sst_r10_solve(dy_a)?
+    let rb = sst_r10_solve(dy_b)?
+    let k_a = ra.0
+    let k_b = rb.0
+    let finite = ra.1 && rb.1
+    let max_jump = 0.0f64
+    let prev_k = 0.0f64
+    let have_prev = false
+    let step = 0u64
+    while step <= 200u64 {
+        let dy = -0.55f32 + step.to_f32() * 0.0003f32
+        let res = sst_r10_solve(dy)?
+        if !res.1 {
+            finite = false
+        }
+        if have_prev {
+            let jump = std.f64.abs(res.0 - prev_k)
+            if jump > max_jump {
+                max_jump = jump
+            }
+        }
+        prev_k = res.0
+        have_prev = true
+        step = step + 1u64
+    }
+    let ab_diff = std.f64.abs(k_a - k_b)
+    std.sys.Stdio.eprintln("SST r10: dy_a=${dy_a} dy_b=${dy_b} dy_gap=${dy_gap} K_a=${k_a} K_b=${k_b} K_ab_diff=${ab_diff} max_jump=${max_jump} finite=${finite}")
+    let ok = true
+    if !sst_check(adjacent_ok, "r10 adjacent floats") { ok = false }
+    if !sst_check(max_jump < 0.0006f64, "r10 easing continuity") { ok = false }
+    if !sst_check(ab_diff < 1.0e-4f64, "r10 adjacent K") { ok = false }
+    if !sst_check(finite, "r10 finite") { ok = false }
+    ok
+}
+
+priv fn sst_r11() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Equivalent scaled planes (0,0,1,1) vs (0,0,15,15) must both block
+    // downward pressure cleanly at z = 1 without mixed-precision leakage.
+    let rest: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let pa = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let pb = [0.0f32, 0.0f32, 15.0f32, 15.0f32]
+    let ca: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, pa, 1u32),
+        sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, pa, 1u32),
+        sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, pa, 1u32),
+    ]
+    let cb: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, pb, 1u32),
+        sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, pb, 1u32),
+        sst_constraint([0.0f32, 0.0f32, 1.0f32], 1.0f32, pb, 1u32),
+    ]
+    let sa = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), ca.view_of(), caps.view_of())?
+    let sb = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cb.view_of(), caps.view_of())?
+    let diff = sst_max_skin_diff(sa.view_of(), sb.view_of())
+    let pen_b = sst_max_plane_penetration(sb.view_of(), cb.view_of())
+    std.sys.Stdio.eprintln("SST r11: za=${sa[0u64][2u64]} zb=${sb[0u64][2u64]} diff=${diff} pen_b=${pen_b}")
+    let ok = true
+    if !sst_check(diff <= 1.0e-6f64, "r11 scaled plane equivalence") { ok = false }
+    if !sst_check(pen_b <= 1.0e-6f64, "r11 scaled plane penetration") { ok = false }
+    if !sst_check(std.f32.abs(sb[0u64][2u64] - 1.0f32) <= 1.0e-5f32, "r11 stays at z=1") { ok = false }
+    ok
+}
+
+priv fn sst_r12() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Huge all-free translation (2^26) while touching a non-restricting plane z >= 0.
+    let rest: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let pl = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let d = [67108864.0f32, 0.0f32, 0.0f32]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint(d, 1.0f32, pl, 1u32),
+        sst_constraint(d, 1.0f32, pl, 1u32),
+        sst_constraint(d, 1.0f32, pl, 1u32),
+    ]
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let pen = sst_max_plane_penetration(solved.view_of(), cons.view_of())
+    let sx = solved[0u64][0u64]
+    std.sys.Stdio.eprintln("SST r12: inverted=${m.inverted} min_kept=${m.min_kept} sx=${sx} pen=${pen} finite=${m.all_finite}")
+    let ok = true
+    if !sst_check(m.all_finite, "r12 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r12 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.10f64, "r12 min_kept") { ok = false }
+    if !sst_check(sx > 1.0e6f32, "r12 retained translation") { ok = false }
+    if !sst_check(pen <= 1.0e-6f64, "r12 plane") { ok = false }
+    ok
+}
+
+priv fn sst_r13() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Multi-capsule overlapping wall blocking the central capsule's arc points.
+    let rest: Vec<[f32; 3]> = [
+        [-4.0f32, 0.0f32, 0.0f32],
+        [4.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_fixed(),
+        sst_fixed(),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = [
+        sst_capsule([0.0f32, 1.25f32, -4.0f32], 1.5f32, [0.0f32, 1.25f32, 4.0f32], 1u32),
+        sst_capsule([1.0f32, 1.0f32, -4.0f32], 1.5f32, [1.0f32, 1.0f32, 4.0f32], 1u32),
+        sst_capsule([-1.0f32, 1.0f32, -4.0f32], 1.5f32, [-1.0f32, 1.0f32, 4.0f32], 1u32),
+    ]
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let clear = sst_min_capsule_clearance(solved.view_of(), cons.view_of(), caps.view_of())
+    let fixed_ok = sst_bits_equal(solved[0u64], rest[0u64]) && sst_bits_equal(solved[1u64], rest[1u64])
+    std.sys.Stdio.eprintln("SST r13: inverted=${m.inverted} min_kept=${m.min_kept} clear=${clear} c=(${solved[2u64][0u64]},${solved[2u64][1u64]},${solved[2u64][2u64]}) fixed_ok=${fixed_ok}")
+    let ok = true
+    if !sst_check(m.all_finite, "r13 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r13 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.05f64, "r13 min_kept") { ok = false }
+    if !sst_check(clear >= -1.0e-5f64, "r13 all capsules clear") { ok = false }
+    if !sst_check(fixed_ok, "r13 fixed") { ok = false }
+    ok
+}
+
+priv fn sst_r14() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Combined plane + capsule on initial transfer when K stays healthy (> 0.5).
+    let rest: Vec<[f32; 3]> = [
+        [-1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_fixed(),
+        sst_fixed(),
+        sst_constraint([0.0f32, -0.25f32, 0.0f32], 1.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32], 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = [
+        sst_capsule([0.125f32, 0.625f32, -1.0f32], 0.25f32, [0.125f32, 0.625f32, 1.0f32], 1u32),
+    ]
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let pen = sst_max_plane_penetration(solved.view_of(), cons.view_of())
+    let clear = sst_min_capsule_clearance(solved.view_of(), cons.view_of(), caps.view_of())
+    std.sys.Stdio.eprintln("SST r14: inverted=${m.inverted} min_kept=${m.min_kept} cx=${solved[2u64][0u64]} cy=${solved[2u64][1u64]} pen=${pen} clear=${clear}")
+    let ok = true
+    if !sst_check(m.all_finite, "r14 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r14 inverted") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "r14 plane") { ok = false }
+    if !sst_check(clear >= -1.0e-5f64, "r14 capsule") { ok = false }
+    ok
+}
+
+priv fn sst_r15() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Stationary (plane-blocked) opposing upper surface must not be crossed by lower.
+    let rest: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 1.0f32, -1.0f32],
+        [1.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 1.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 4.0f32],
+        [1.0f32, 0.0f32, 4.0f32],
+        [0.0f32, 1.0f32, 4.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32], [3u32, 4u32, 5u32], [6u32, 7u32, 8u32]]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32, 0.0f32, 1.0f32, 1.0f32], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32, 0.0f32, 1.0f32, 1.0f32], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32, 0.0f32, 1.0f32, 1.0f32], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let max_lo = std.f32.max(solved[0u64][2u64], std.f32.max(solved[1u64][2u64], solved[2u64][2u64]))
+    let min_hi = std.f32.min(solved[3u64][2u64], std.f32.min(solved[4u64][2u64], solved[5u64][2u64]))
+    let gap = (min_hi - max_lo).to_f64()
+    std.sys.Stdio.eprintln("SST r15: inverted=${m.inverted} swept_vol=${m.swept_vol} max_lo=${max_lo} min_hi=${min_hi} gap=${gap}")
+    let ok = true
+    if !sst_check(m.all_finite, "r15 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r15 inverted") { ok = false }
+    if !sst_check(gap > 0.1f64, "r15 no crossing stationary wall") { ok = false }
+    ok
+}
+
+priv fn sst_r16() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Tangential translation (+1024 in X) must not inflate z >= 0 plane tolerance.
+    let dz = 1.0f32 / 1024.0f32
+    let pl = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let ra: Vec<[f32; 3]> = [[0.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32], [0.0f32, 3.0f32, 0.0f32]]
+    let rb: Vec<[f32; 3]> = [[1024.0f32, 0.0f32, 0.0f32], [1026.0f32, 0.0f32, 0.0f32], [1024.0f32, 3.0f32, 0.0f32]]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint([0.0f32, 0.0f32, dz], 1.0f32, pl, 1u32),
+        sst_constraint([0.0f32, 0.0f32, dz], 1.0f32, pl, 1u32),
+        sst_constraint([0.0f32, 0.0f32, dz], 1.0f32, pl, 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let sa = ba_cloth_gpu.softbody.skin.project(ra.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let sb = ba_cloth_gpu.softbody.skin.project(rb.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let za = std.f32.abs(sa[0u64][2u64])
+    let zb = std.f32.abs(sb[0u64][2u64])
+    std.sys.Stdio.eprintln("SST r16: za=${za} zb=${zb}")
+    let ok = true
+    if !sst_check(za < 1.0e-5f32 && zb < 1.0e-5f32, "r16 tangential invariance") { ok = false }
+    if !sst_check(std.f32.abs(za - zb) < 1.0e-6f32, "r16 matches origin") { ok = false }
+    ok
+}
+
+priv fn sst_r17() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Antiparallel plane + capsule 2-cycle fixed point on initial transfer.
+    let rest: Vec<[f32; 3]> = [
+        [-1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_fixed(),
+        sst_fixed(),
+        sst_constraint([0.0f32, -0.375f32, 0.0f32], 1.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32], 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = [
+        sst_capsule([0.125f32, 0.625f32, -1.0f32], 0.25f32, [0.125f32, 0.625f32, 1.0f32], 1u32),
+    ]
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let pen = sst_max_plane_penetration(solved.view_of(), cons.view_of())
+    let clear = sst_min_capsule_clearance(solved.view_of(), cons.view_of(), caps.view_of())
+    std.sys.Stdio.eprintln("SST r17: inverted=${m.inverted} min_kept=${m.min_kept} cx=${solved[2u64][0u64]} cy=${solved[2u64][1u64]} pen=${pen} clear=${clear}")
+    let ok = true
+    if !sst_check(m.all_finite, "r17 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r17 inverted") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "r17 plane") { ok = false }
+    if !sst_check(clear >= -1.0e-5f64, "r17 capsule") { ok = false }
+    ok
+}
+
+priv fn sst_r18() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Rank-0 collapsed triangle (both free corners pushed onto fixed A by capsules).
+    let rest: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_fixed(),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = [
+        sst_capsule([1.25f32, 0.0f32, -1.0f32], 1.25f32, [1.25f32, 0.0f32, 1.0f32], 1u32),
+        sst_capsule([0.0f32, 1.25f32, -1.0f32], 1.25f32, [0.0f32, 1.25f32, 1.0f32], 1u32),
+    ]
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let clear = sst_min_capsule_clearance(solved.view_of(), cons.view_of(), caps.view_of())
+    let fixed_ok = sst_bits_equal(solved[0u64], rest[0u64])
+    std.sys.Stdio.eprintln("SST r18: inverted=${m.inverted} min_kept=${m.min_kept} clear=${clear} b=(${solved[1u64][0u64]},${solved[1u64][1u64]}) c=(${solved[2u64][0u64]},${solved[2u64][1u64]}) fixed_ok=${fixed_ok}")
+    let ok = true
+    if !sst_check(m.all_finite, "r18 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r18 inverted") { ok = false }
+    if !sst_check(m.min_kept >= 0.05f64, "r18 min_kept") { ok = false }
+    if !sst_check(clear >= -1.0e-5f64, "r18 capsules clear") { ok = false }
+    if !sst_check(fixed_ok, "r18 fixed") { ok = false }
+    ok
+}
+
+priv fn sst_r19() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Stationary plane-blocked opposing surface in a second region with nonzero
+    // opposite-sign regional residual must still not be crossed.
+    let rest: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 1.0f32, -1.0f32],
+        [1.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 0.0f32, 1.25f32],
+        [1.0f32, 0.0f32, 1.25f32],
+        [0.0f32, 1.0f32, 1.25f32],
+        [0.0f32, 0.0f32, 4.0f32],
+        [1.0f32, 0.0f32, 4.0f32],
+        [0.0f32, 1.0f32, 4.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32], [3u32, 4u32, 5u32], [6u32, 7u32, 8u32]]
+    let up_pl = [0.0f32, 0.0f32, -1.0f32, -1.0f32]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, -0.25f32], 1.0f32, up_pl, 2u32),
+        sst_constraint([0.0f32, 0.0f32, -0.25f32], 1.0f32, up_pl, 2u32),
+        sst_constraint([0.0f32, 0.0f32, -0.25f32], 1.0f32, up_pl, 2u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let max_lo = std.f32.max(solved[0u64][2u64], std.f32.max(solved[1u64][2u64], solved[2u64][2u64]))
+    let min_hi = std.f32.min(solved[3u64][2u64], std.f32.min(solved[4u64][2u64], solved[5u64][2u64]))
+    let gap = (min_hi - max_lo).to_f64()
+    std.sys.Stdio.eprintln("SST r19: inverted=${m.inverted} max_lo=${max_lo} min_hi=${min_hi} gap=${gap}")
+    let ok = true
+    if !sst_check(m.all_finite, "r19 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r19 inverted") { ok = false }
+    if !sst_check(gap > 0.1f64, "r19 no crossing cross-region stationary wall") { ok = false }
+    ok
+}
+
+priv fn sst_r20() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Oblique plane (3,0,4,0) translated tangentially by (1024,0,-768) with
+    // exact f32 normal displacement 5/4096 (well above 1 f32 ULP of the plane).
+    let pl = [3.0f32, 0.0f32, 4.0f32, 0.0f32]
+    let d = [3.0f32 / 4096.0f32, 0.0f32, 4.0f32 / 4096.0f32]
+    let ra: Vec<[f32; 3]> = [[0.0f32, 0.0f32, 0.0f32], [4.0f32, 0.0f32, -3.0f32], [0.0f32, 6.0f32, 0.0f32]]
+    let rb: Vec<[f32; 3]> = [[1024.0f32, 0.0f32, -768.0f32], [1028.0f32, 0.0f32, -771.0f32], [1024.0f32, 6.0f32, -768.0f32]]
+    let faces: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint(d, 1.0f32, pl, 1u32),
+        sst_constraint(d, 1.0f32, pl, 1u32),
+        sst_constraint(d, 1.0f32, pl, 1u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let sa = ba_cloth_gpu.softbody.skin.project(ra.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let sb = ba_cloth_gpu.softbody.skin.project(rb.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let ga = (3.0f64 * sa[0u64][0u64].to_f64() + 4.0f64 * sa[0u64][2u64].to_f64()) / 5.0f64
+    let gb = (3.0f64 * sb[0u64][0u64].to_f64() + 4.0f64 * sb[0u64][2u64].to_f64()) / 5.0f64
+    std.sys.Stdio.eprintln("SST r20: ga=${ga} gb=${gb}")
+    let ok = true
+    if !sst_check(std.f64.abs(ga) < 1.0e-4f64, "r20 origin returned") { ok = false }
+    if !sst_check(std.f64.abs(gb) < 2.0e-4f64, "r20 translated returned") { ok = false }
+    ok
+}
+
+priv fn sst_r21() -> bool needs { std.sys.Stdio } fails { ba_cloth_gpu.Error } {
+    // Oblique stationary plane-blocked opposing surface in region 2 (with a
+    // second region-2 driver producing nonzero opposite-sign pressure) must
+    // not leak an f32-rounded tangential step or be crossed by region 1.
+    let rest: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 1.0f32, -1.0f32],
+        [1.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 0.0f32, 1.25f32],
+        [0.5f32, 0.0f32, 0.875f32],
+        [0.0f32, 0.75f32, 1.25f32],
+        [0.0f32, 0.0f32, 4.0f32],
+        [1.0f32, 0.0f32, 4.0f32],
+        [0.0f32, 1.0f32, 4.0f32],
+        [0.0f32, 0.0f32, 20.0f32],
+        [0.5f32, 0.0f32, 20.0f32],
+        [0.0f32, 0.75f32, 20.0f32],
+    ]
+    let faces: Vec<[u32; 3]> = [
+        [0u32, 1u32, 2u32],
+        [3u32, 4u32, 5u32],
+        [6u32, 7u32, 8u32],
+        [9u32, 10u32, 11u32],
+    ]
+    let up_pl = [-3.0f32, 0.0f32, -4.0f32, -4.0f32]
+    let cons: Vec<ba_cloth_gpu.softbody.skin.Constraint> = [
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, -0.25f32], 1.0f32, up_pl, 2u32),
+        sst_constraint([0.0f32, 0.0f32, -0.25f32], 1.0f32, up_pl, 2u32),
+        sst_constraint([0.0f32, 0.0f32, -0.25f32], 1.0f32, up_pl, 2u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, 4.5f32], 1.0f32, [0.0f32; 4], 1u32),
+        sst_constraint([0.0f32, 0.0f32, -1.0f32], 1.0f32, [0.0f32; 4], 2u32),
+        sst_constraint([0.0f32, 0.0f32, -1.0f32], 1.0f32, [0.0f32; 4], 2u32),
+        sst_constraint([0.0f32, 0.0f32, -1.0f32], 1.0f32, [0.0f32; 4], 2u32),
+    ]
+    let caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let solved = ba_cloth_gpu.softbody.skin.project(rest.view_of(), faces.view_of(), cons.view_of(), caps.view_of())?
+    let m = sst_measure(rest.view_of(), solved.view_of(), faces.view_of(), cons.view_of())
+    let max_lo = std.f32.max(solved[0u64][2u64], std.f32.max(solved[1u64][2u64], solved[2u64][2u64]))
+    let min_hi = std.f32.min(solved[3u64][2u64], std.f32.min(solved[4u64][2u64], solved[5u64][2u64]))
+    let gap = (min_hi - max_lo).to_f64()
+    let pen = sst_max_plane_penetration(solved.view_of(), cons.view_of())
+    std.sys.Stdio.eprintln("SST r21: inverted=${m.inverted} max_lo=${max_lo} min_hi=${min_hi} gap=${gap} pen=${pen}")
+    let ok = true
+    if !sst_check(m.all_finite, "r21 finite") { ok = false }
+    if !sst_check(m.inverted == 0u64, "r21 inverted") { ok = false }
+    if !sst_check(gap > 0.1f64, "r21 no crossing oblique stationary wall") { ok = false }
+    if !sst_check(pen <= 1.0e-5f64, "r21 plane") { ok = false }
+    ok
+}
+
+test "softbody skin: analytical contact, precision, and scaling regressions" {
+    provide { std.sys.SystemStdio } {
+        let ok = sst_r1()?
+        if !sst_r2()? { ok = false }
+        if !sst_r3()? { ok = false }
+        if !sst_r4()? { ok = false }
+        if !sst_r5()? { ok = false }
+        if !sst_r6()? { ok = false }
+        if !sst_r7()? { ok = false }
+        if !sst_r8()? { ok = false }
+        if !sst_r9()? { ok = false }
+        if !sst_r10()? { ok = false }
+        if !sst_r11()? { ok = false }
+        if !sst_r12()? { ok = false }
+        if !sst_r13()? { ok = false }
+        if !sst_r14()? { ok = false }
+        if !sst_r15()? { ok = false }
+        if !sst_r16()? { ok = false }
+        if !sst_r17()? { ok = false }
+        if !sst_r18()? { ok = false }
+        if !sst_r19()? { ok = false }
+        if !sst_r20()? { ok = false }
+        if !sst_r21()? { ok = false }
+        assert ok
+    }
+}

@@ -2069,3 +2069,247 @@ test "gpu vulkan win: softbody layer solve_checked_mode_with BA_SOFT_REQUIRE_GPU
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Softbody layer-driven skin projection parity and non-inversion.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_softbody_layer_skin_suite() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let stride = 12u64
+    let cells = sst_gpu_layer_cells()
+    let loads = sst_gpu_layer_loads(cells.len(), stride)
+    let dome_b = sst_build_dome_rest(17u64, 17u64, 0.10f32, 0.020f32)
+    let dome_rest = dome_b.0
+    let dome_faces = dome_b.1
+    let creased_b = sst_build_creased_dimple_rest(
+        25u64,
+        25u64,
+        0.10f32,
+        0.04f32,
+        1.8f64,
+        0.577f32,
+        0.006f32,
+        0.009f32,
+    )
+    let creased_rest = creased_b.0
+    let creased_faces = creased_b.1
+    let no_caps: Vec<ba_cloth_gpu.softbody.skin.Capsule> = []
+    let worst_inverted = 0u64
+    let worst_min_kept = 1.0e30f64
+    let worst_swept = 0.0f64
+    let peak_disp = 0.0f64
+    let max_diff = 0.0f64
+    let all_finite = true
+    let deterministic = true
+    let f = 0u64
+    while f < stride {
+        let prefix = sst_prefix_loads(loads.view_of(), cells.len(), stride, f + 1u64)
+        let cpu_out = sst_layer_solve_cpu_checked(cells.view_of(), prefix.view_of(), "skin frame")
+        let gpu_a = sst_layer_solve_gpu_checked(
+            mut runner,
+            mut cache,
+            cells.view_of(),
+            prefix.view_of(),
+            "skin frame a",
+        )
+        let gpu_b = sst_layer_solve_gpu_checked(
+            mut runner,
+            mut cache,
+            cells.view_of(),
+            prefix.view_of(),
+            "skin frame b",
+        )
+        cgt_check(cpu_out.len() == cells.len(), "layer skin cpu response count")
+        cgt_check(gpu_a.len() == cells.len(), "layer skin gpu response count")
+        cgt_check(gpu_b.len() == cells.len(), "layer skin gpu repeat response count")
+
+        let dome_dcs_gpu_a = sst_dome_constraints(dome_rest.view_of(), 17u64, 17u64, 0.10f32, gpu_a[0u64])
+        let dome_dcs_gpu_b = sst_dome_constraints(dome_rest.view_of(), 17u64, 17u64, 0.10f32, gpu_b[0u64])
+        let dome_dcs_cpu = sst_dome_constraints(dome_rest.view_of(), 17u64, 17u64, 0.10f32, cpu_out[0u64])
+        let creased_dcs_gpu_a = sst_creased_dimple_constraints(
+            creased_rest.view_of(),
+            25u64,
+            25u64,
+            0.10f32,
+            0.04f32,
+            gpu_a[1u64],
+        )
+        let creased_dcs_gpu_b = sst_creased_dimple_constraints(
+            creased_rest.view_of(),
+            25u64,
+            25u64,
+            0.10f32,
+            0.04f32,
+            gpu_b[1u64],
+        )
+        let creased_dcs_cpu = sst_creased_dimple_constraints(
+            creased_rest.view_of(),
+            25u64,
+            25u64,
+            0.10f32,
+            0.04f32,
+            cpu_out[1u64],
+        )
+        let dome_gpu_a = sst_project_checked(
+            dome_rest.view_of(),
+            dome_faces.view_of(),
+            dome_dcs_gpu_a.view_of(),
+            no_caps.view_of(),
+            "dome gpu a",
+        )
+        let dome_gpu_b = sst_project_checked(
+            dome_rest.view_of(),
+            dome_faces.view_of(),
+            dome_dcs_gpu_b.view_of(),
+            no_caps.view_of(),
+            "dome gpu b",
+        )
+        let dome_cpu = sst_project_checked(
+            dome_rest.view_of(),
+            dome_faces.view_of(),
+            dome_dcs_cpu.view_of(),
+            no_caps.view_of(),
+            "dome cpu",
+        )
+        let creased_gpu_a = sst_project_checked(
+            creased_rest.view_of(),
+            creased_faces.view_of(),
+            creased_dcs_gpu_a.view_of(),
+            no_caps.view_of(),
+            "creased gpu a",
+        )
+        let creased_gpu_b = sst_project_checked(
+            creased_rest.view_of(),
+            creased_faces.view_of(),
+            creased_dcs_gpu_b.view_of(),
+            no_caps.view_of(),
+            "creased gpu b",
+        )
+        let creased_cpu = sst_project_checked(
+            creased_rest.view_of(),
+            creased_faces.view_of(),
+            creased_dcs_cpu.view_of(),
+            no_caps.view_of(),
+            "creased cpu",
+        )
+        let dome_m_gpu = sst_measure(dome_rest.view_of(), dome_gpu_a.view_of(), dome_faces.view_of(), dome_dcs_gpu_a.view_of())
+        let creased_m_gpu = sst_measure(
+            creased_rest.view_of(),
+            creased_gpu_a.view_of(),
+            creased_faces.view_of(),
+            creased_dcs_gpu_a.view_of(),
+        )
+        let dome_m_cpu = sst_measure(dome_rest.view_of(), dome_cpu.view_of(), dome_faces.view_of(), dome_dcs_cpu.view_of())
+        let creased_m_cpu = sst_measure(
+            creased_rest.view_of(),
+            creased_cpu.view_of(),
+            creased_faces.view_of(),
+            creased_dcs_cpu.view_of(),
+        )
+        let frame_inv = dome_m_gpu.inverted + creased_m_gpu.inverted + dome_m_cpu.inverted + creased_m_cpu.inverted
+        if frame_inv > worst_inverted { worst_inverted = frame_inv }
+        let ms = [dome_m_gpu.min_kept, creased_m_gpu.min_kept, dome_m_cpu.min_kept, creased_m_cpu.min_kept]
+        let mi = 0u64
+        while mi < 4u64 {
+            if ms[mi] < worst_min_kept { worst_min_kept = ms[mi] }
+            mi = mi + 1u64
+        }
+        let sws = [
+            std.f64.abs(dome_m_gpu.swept_vol),
+            std.f64.abs(creased_m_gpu.swept_vol),
+            std.f64.abs(dome_m_cpu.swept_vol),
+            std.f64.abs(creased_m_cpu.swept_vol),
+        ]
+        let si = 0u64
+        while si < 4u64 {
+            if sws[si] > worst_swept { worst_swept = sws[si] }
+            si = si + 1u64
+        }
+        let disps = [dome_m_gpu.max_disp, creased_m_gpu.max_disp, dome_m_cpu.max_disp, creased_m_cpu.max_disp]
+        let di = 0u64
+        while di < 4u64 {
+            if disps[di] > peak_disp { peak_disp = disps[di] }
+            di = di + 1u64
+        }
+        if !(dome_m_gpu.all_finite
+            && creased_m_gpu.all_finite
+            && dome_m_cpu.all_finite
+            && creased_m_cpu.all_finite)
+        {
+            all_finite = false
+        }
+        if !sst_same_skin_bits(dome_gpu_a.view_of(), dome_gpu_b.view_of()) {
+            deterministic = false
+        }
+        if !sst_same_skin_bits(creased_gpu_a.view_of(), creased_gpu_b.view_of()) {
+            deterministic = false
+        }
+        let dd = sst_max_skin_diff(dome_gpu_a.view_of(), dome_cpu.view_of())
+        let cd = sst_max_skin_diff(creased_gpu_a.view_of(), creased_cpu.view_of())
+        if dd > max_diff { max_diff = dd }
+        if cd > max_diff { max_diff = cd }
+        std.sys.Stdio.eprintln("SST gpu skin frame=${f} inverted=${frame_inv} min_kept=${worst_min_kept} swept_vol=${worst_swept} max_disp=${peak_disp} gpu_cpu_diff=${max_diff} finite=${all_finite} det=${deterministic}")
+        f = f + 1u64
+    }
+    std.sys.Stdio.eprintln("SST gpu skin summary: frames=${stride} worst_inverted=${worst_inverted} worst_min_kept=${worst_min_kept} worst_abs_swept=${worst_swept} peak_disp=${peak_disp} max_gpu_cpu_diff=${max_diff} all_finite=${all_finite} deterministic=${deterministic}")
+    cgt_check(all_finite, "softbody layer-driven skin non-finite")
+    cgt_check(deterministic, "softbody layer-driven skin GPU repeat mismatch")
+    cgt_check(worst_inverted == 0u64, "softbody layer-driven skin inverted triangles")
+    cgt_check(worst_min_kept > 0.05f64, "softbody layer-driven skin min kept area")
+    cgt_check(peak_disp > 0.001f64, "softbody layer-driven skin nontrivial motion")
+    cgt_check(worst_swept < 1.0e-6f64, "softbody layer-driven skin swept volume")
+    cgt_check(max_diff < 1.0e-4f64, "softbody layer-driven skin GPU/CPU mismatch")
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: softbody layer-driven skin projection stays non-inverted and matches cpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        cgt_softbody_layer_skin_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: softbody layer-driven skin projection stays non-inverted and matches cpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_softbody_layer_skin_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: softbody layer-driven skin projection stays non-inverted and matches cpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_softbody_layer_skin_suite()
+        }
+    }
+}

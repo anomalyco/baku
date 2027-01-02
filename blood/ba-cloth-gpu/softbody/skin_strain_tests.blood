@@ -1,0 +1,33 @@
+namespace ba_cloth_gpu.softbody.skin
+
+// Direct numerical tests for the private quadratic step-fraction solver.
+
+test "softbody skin: safe_step_fraction avoids cancellation and overflow" {
+    let s56 = std.f64.from_bits(0x4370000000000000u64)
+    // Exact positive root of 0.75 + 2^56 * t - 12 * 2^56 * t^2 = 0 is ~1/12.
+    let t_cancel = sbs_safe_step_fraction(1.0f64, s56, -12.0f64 * s56, 0.25f64)
+    assert std.f64.is_finite(t_cancel)
+    assert std.f64.abs(t_cancel - 1.0f64 / 12.0f64) < 1.0e-14f64
+
+    // Huge finite coefficients whose unscaled square would overflow f64.
+    let t_huge_neg = sbs_safe_step_fraction(1.0f64, 1.0e200f64, -1.2e201f64, 0.25f64)
+    assert std.f64.is_finite(t_huge_neg)
+    assert std.f64.abs(t_huge_neg - 1.0f64 / 12.0f64) < 1.0e-14f64
+
+    let t_huge_pos = sbs_safe_step_fraction(1.0f64, -1.0e200f64, 1.0e200f64, 0.25f64)
+    assert std.f64.is_finite(t_huge_pos)
+    assert t_huge_pos >= 0.0f64 && t_huge_pos < 1.0e-150f64
+
+    // Pass-through dip (c2 > 0, c1 < 0, q(0) > 0, q(1) > 0, q(0.5) < 0).
+    // q(t) = 0.75 - 4*t + 4*t^2 = 0 at t = 0.25 and t = 0.75.
+    let t_dip = sbs_safe_step_fraction(1.0f64, -4.0f64, 4.0f64, 0.25f64)
+    assert std.f64.abs(t_dip - 0.25f64) < 1.0e-14f64
+
+    // Already at/below floor: allow improving step, block worsening step,
+    // and return 1.0 when -c1/c2 overflows positively.
+    assert sbs_safe_step_fraction(0.25f64, -0.1f64, 0.0f64, 0.25f64) == 0.0f64
+    assert sbs_safe_step_fraction(0.25f64, 0.0f64, -0.1f64, 0.25f64) == 0.0f64
+    assert std.f64.abs(sbs_safe_step_fraction(0.25f64, 1.0f64, -2.0f64, 0.25f64) - 0.5f64) < 1.0e-14f64
+    assert sbs_safe_step_fraction(0.25f64, 1.0e300f64, -1.0e-300f64, 0.25f64) == 1.0f64
+    assert sbs_safe_step_fraction(std.f64.NAN, 0.0f64, 0.0f64, 0.25f64) == 0.0f64
+}
