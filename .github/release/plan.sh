@@ -6,8 +6,8 @@
 #          job pushes and deletes a throwaway tag.
 #   dev    a dispatch from dev: 0.0.0-dev-<run number> on the release service's dev channel
 #          (reruns add .<attempt>).
-#   stable a dispatch from dev: the latest vX.Y.Z tag bumped by BUMP (or Cargo.toml's
-#          [workspace.package] version before the first tag), published to the release service
+#   stable a dispatch from dev: the latest vX.Y.Z tag bumped by BUMP (or blood/ba/package.blood's
+#          version before the first tag), published to the release service
 #          and mirrored to GitHub Releases. Tags never trigger releases; the last job tags
 #          v<version> after everything published.
 #
@@ -19,9 +19,10 @@
 [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = dev ] || die "Releases run from dev, not $REF_TYPE $REF_NAME."
 [ "$EVENT" = workflow_dispatch ] || die "Releases are dispatched by hand, not run on $EVENT."
 
-base=$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 } p && /^version = "/ { gsub(/^version = "|"$/, ""); print; exit }' Cargo.toml)
+[ -f blood/ba/package.blood ] || die "Missing blood/ba/package.blood."
+base=$(sed -nE '/^[[:space:]]*version[[:space:]]*:[[:space:]]*"/{s/^[[:space:]]*version[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p;q;}' blood/ba/package.blood)
 semver='^[0-9]+\.[0-9]+\.[0-9]+$'
-[[ "$base" =~ $semver ]] || die "Cargo.toml's [workspace.package] version must be X.Y.Z, not '$base'."
+[[ "$base" =~ $semver ]] || die "blood/ba/package.blood's version must be X.Y.Z, not '$base'."
 
 # A failed lookup stops the run: read as "no tags", a stable release would fall back to $base.
 tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref') || die "Could not list the tags."

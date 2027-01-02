@@ -4,9 +4,8 @@
 # timestamp, notarizes both together and writes the signed archives into <out dir> (Darkline's and
 # Hex's sign-macos.sh, for a prefix of executables and libraries instead of an app):
 #
-#   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli), bin/ba-daemon
-#                                        (anomaly.baku.daemon, entitlements.plist),
-#                                        lib/libba_ffi.dylib (anomaly.baku.ffi), the
+#   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli, entitlements.plist;
+#                                        unified CLI + `ba daemon serve`), the
 #                                        standalone Cycles worker lib/cycles/ba-cycles-worker
 #                                        (anomaly.baku.cycles, entitlements.plist) and
 #                                        every Mach-O library under lib/; notarized, not stapled (bare
@@ -37,18 +36,20 @@ mkdir -p "$out"
 tar -xJf "$build/$archive" -C "$work"
 root="$work/$prefix"
 [ "$(cd "$work" && ls)" = "$prefix" ] || die "$archive must hold exactly $prefix/."
-[ -f "$root/bin/$CLI" ] && [ -f "$root/bin/$CLI-daemon" ] || die "$archive lacks bin/$CLI or bin/$CLI-daemon."
+[ -f "$root/bin/$CLI" ] || die "$archive lacks bin/$CLI."
+[ ! -e "$root/bin/$CLI-daemon" ] && [ ! -L "$root/bin/$CLI-daemon" ] ||
+  die "$archive must not contain bin/$CLI-daemon (daemon is unified into bin/$CLI)."
 
 sign() {
   codesign --force --timestamp --options runtime --keychain "$RELEASE_KEYCHAIN" --sign "$RELEASE_SIGNING_IDENTITY" "$@"
 }
 
-# Every Mach-O file: thin arm64, inside bin/ or lib/. The executables are the two in bin/ and
+# Every Mach-O file: thin arm64, inside bin/ or lib/. The executables are bin/ba and
 # the Cycles worker.
 (cd "$root" && find . -type f -print0 | xargs -0 file | sed -n 's|^\./\([^:]*\): *Mach-O.*|\1|p' | LC_ALL=C sort) > "$work/macho"
 [ -s "$work/macho" ] || die "$archive holds no Mach-O files."
 while IFS= read -r file; do
-  case "$file" in bin/"$CLI" | bin/"$CLI-daemon" | lib/*) ;; *) die "Unexpected code in $archive: $file" ;; esac
+  case "$file" in bin/"$CLI" | lib/*) ;; *) die "Unexpected code in $archive: $file" ;; esac
   [ "$(lipo -archs "$root/$file")" = arm64 ] || die "$file is not a thin arm64 Mach-O."
   if [ "${file#lib/}" = "$file" ]; then continue; fi
   # The one executable under lib/ is the Cycles worker, by exact path.
@@ -56,24 +57,23 @@ while IFS= read -r file; do
     *executable*) [ "$file" = "$WORKER" ] || die "Unexpected executable in lib/: $file" ;;
   esac
 done < "$work/macho"
-grep -qxF "$FFI" "$work/macho" || die "$archive lacks $FFI."
-[[ "$(file -b "$root/$FFI")" = "Mach-O 64-bit dynamically linked shared library arm64"* ]] ||
-  die "Expected a thin arm64 dylib at $FFI."
+if grep -qxF "$FFI" "$work/macho" || [ -e "$root/$FFI" ] || [ -L "$root/$FFI" ]; then
+  die "$archive must not contain $FFI (shipped in the SDK archive only)."
+fi
 grep -qxF "$WORKER" "$work/macho" || die "$archive lacks $WORKER."
 echo "Signing $(wc -l < "$work/macho" | tr -d ' ') Mach-O files."
 
-# Libraries first, then the executables that load them. bin/ba loads lib/libba_ffi.dylib signed
-# with the same Team ID, so hardened-runtime library validation allows it without entitlements.
+# Libraries first, then the executables that load them. bin/ba links blood/ba-daemon and
+# blood/ba-ffi statically; the remaining libraries under lib/ are signed with the same Team ID.
 while IFS= read -r file; do
   case "$file" in
-    lib/*) [ "$file" = "$WORKER" ] || [ "$file" = "$FFI" ] || sign "$root/$file" > /dev/null ;;
+    lib/*) [ "$file" = "$WORKER" ] || sign "$root/$file" > /dev/null ;;
   esac
 done < "$work/macho"
-sign --identifier "$ID.ffi" "$root/$FFI"
-# The worker compiles OSL shaders with LLVM, as ba-daemon does.
+# bin/ba runs `ba daemon serve` (which dlopens user-compiled Blood plugins and extensions),
+# and the worker compiles OSL shaders with LLVM, so both carry entitlements.plist.
 sign --identifier "$ID.cycles" --entitlements "$release/entitlements.plist" "$root/$WORKER"
-sign --identifier "$ID.daemon" --entitlements "$release/entitlements.plist" "$root/bin/$CLI-daemon"
-sign --identifier "$ID.cli" "$root/bin/$CLI"
+sign --identifier "$ID.cli" --entitlements "$release/entitlements.plist" "$root/bin/$CLI"
 while IFS= read -r file; do
   codesign --verify --strict "$root/$file" || die "$file does not verify."
 done < "$work/macho"
@@ -86,7 +86,7 @@ sdk="$work/sdk/$sdk_prefix"
 mkdir "$work/sdk" "$work/notarize"
 tar -xJf "$build/$sdk_archive" -C "$work/sdk"
 [ "$(ls -A "$work/sdk")" = "$sdk_prefix" ] && [ -d "$sdk" ] && [ ! -L "$sdk" ] || die "Invalid SDK prefix."
-# Exactly seven regular files and lib/cycles, with no links, devices or extra payload.
+# Exactly nine regular files and lib/cycles, with no links, devices or extra payload.
 (cd "$sdk" && find . ! -type d -print0) > "$work/sdk-files"
 count=0
 : > "$work/sdk-macho"
@@ -118,14 +118,15 @@ while IFS= read -r -d '' file; do
       [ "$(lipo -archs "$path")" = arm64 ] || die "$file is not a thin arm64 Mach-O."
       printf '%s\n' "${file#./}" >> "$work/sdk-macho"
       continue ;;
-    ./LICENSE | ./include/baku.h | ./lib/pkgconfig/baku.pc | \
+    ./LICENSE | ./THIRD_PARTY_NOTICES.md | ./LICENSE-DejaVu.txt | \
+    ./include/baku.h | ./lib/pkgconfig/baku.pc | \
     ./bindings/blood/baku.blood | ./bindings/blood/package.blood | ./bindings/blood/smoke.blood)
       [[ "$(file -b "$path")" == *text* ]] || die "Unexpected code in $sdk_archive: $file" ;;
     *) die "Unexpected file in $sdk_archive: $file" ;;
   esac
   count=$((count + 1))
 done < "$work/sdk-files"
-[ "$count" = 7 ] || die "Incomplete SDK."
+[ "$count" = 9 ] || die "Incomplete SDK."
 dylib="$sdk/lib/libba_ffi.dylib"
 [[ "$(file -b "$dylib")" = "Mach-O 64-bit dynamically linked shared library arm64"* ]] &&
   [ "$(lipo -archs "$dylib")" = arm64 ] || die "Expected a thin arm64 SDK dylib."

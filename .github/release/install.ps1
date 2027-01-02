@@ -1,4 +1,4 @@
-# install.ps1 - installs @NAME@ (@CLI@, @CLI@-daemon and the standalone Cycles worker) on Windows x64 from
+# install.ps1 - installs @NAME@ (@CLI@ and the standalone Cycles worker) on Windows x64 from
 # Anomaly's release service.
 #
 #   irm @SERVICE@/cli/stable/install-ps1 | iex
@@ -32,7 +32,7 @@
 # still running the previous version keeps its files: the previous version stays until the next
 # install, which removes it.
 #
-# On Windows Baku's state folder is %LOCALAPPDATA%\@APP@ too (crates/ba-protocol's platform.rs),
+# On Windows Baku's state folder is %LOCALAPPDATA%\@APP@ too (blood/ba-protocol),
 # beside versions\, so uninstall removes only versions\, current, install.json and the link and
 # leaves anything else in there alone.
 #
@@ -169,8 +169,7 @@ param(
 
         function Test-VersionDir([string]$Dir) {
             $bin = Join-Path $Dir 'bin'
-            return (Test-Path -LiteralPath (Join-Path $bin "$cli.exe") -PathType Leaf) -and
-                (Test-Path -LiteralPath (Join-Path $bin "$cli-daemon.exe") -PathType Leaf)
+            return (Test-Path -LiteralPath (Join-Path $bin "$cli.exe") -PathType Leaf)
         }
 
         # ssh-keygen -Y verify (OpenSSH 8.1 or later) over SHA256SUMS.sshsig: 'ok', 'bad', or
@@ -531,10 +530,8 @@ param(
                 if ($candidates.Count -eq 1) { $package = $candidates[0].FullName }
             }
             if (-not $package) { Fail "$archive is not a $name $platform build: it has no bin\$cli.exe" }
-            foreach ($file in @("$cli.exe", "$cli-daemon.exe")) {
-                if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $package 'bin') $file) -PathType Leaf)) {
-                    Fail "$archive is not a $name $platform build: bin\$file is missing"
-                }
+            if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $package 'bin') "$cli.exe") -PathType Leaf)) {
+                Fail "$archive is not a $name $platform build: bin\$cli.exe is missing"
             }
             if (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $package 'lib') 'cycles') 'ba-cycles-worker.exe') -PathType Leaf)) {
                 Fail "$archive is not a $name $platform build: lib\cycles\ba-cycles-worker.exe is missing"

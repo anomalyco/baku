@@ -22,7 +22,7 @@ posix() {
 }
 
 # The product's names. APP is its folder on Anomaly's release service (registry/baku.json in
-# anomalyco/release), CLI the executable on PATH (crates/ba-cli/Cargo.toml's [[bin]]).
+# anomalyco/release), CLI the executable on PATH (built from blood/ba/package.blood).
 # shellcheck disable=SC2034 # Used by the scripts that source this.
 NAME=Baku
 # shellcheck disable=SC2034

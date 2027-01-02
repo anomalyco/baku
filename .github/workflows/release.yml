@@ -1,6 +1,6 @@
 name: Release
 
-# Builds Baku (ba, ba-daemon, the baku-lib SDK and the standalone Cycles worker) for Linux x64,
+# Builds Baku (the unified ba binary, the baku-lib SDK and the standalone Cycles worker) for Linux x64,
 # macOS arm64 and Windows x64 from one exact commit of dev, signs it in the isolated release
 # environment using AWS Secrets Manager over GitHub OIDC (role/github/baku-release,
 # anomalyco/secrets) and Azure Artifact Signing (Windows), publishes it to Anomaly's release
@@ -58,8 +58,6 @@ defaults:
     shell: bash
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
   # The CLI and the SDK carry the standalone Cycles worker (tools/ci-build-native.sh,
   # tools/ci-build-native.ps1), and the release tools fail without it.
   BAKU_BUNDLE_CYCLES: "1"
@@ -84,7 +82,7 @@ jobs:
           ref: ${{ github.sha }}
           sparse-checkout: |
             /.github/release/
-            /Cargo.toml
+            /blood/ba/package.blood
             /changelog/
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -131,10 +129,6 @@ jobs:
       # The build stamps the commit (ba --version) with git, which refuses a checkout another
       # user owns.
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - &rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: 1.100.1
       - name: Build the native bundle
         run: |
           source /opt/rh/gcc-toolset-14/enable
@@ -147,8 +141,8 @@ jobs:
       - name: Build and pack
         run: |
           source /opt/rh/gcc-toolset-14/enable
-          BLOOD=/opt/blood/blood CARGO_BUILD_JOBS=$(nproc) tools/release-build.sh /opt/dist
-          tools/release-build-lib.sh /opt/dist
+          BLOOD=/opt/blood/blood tools/release-build.sh /opt/dist
+          BA_BLOOD_BIN=/opt/blood/blood BLOOD_FROZEN=1 tools/release-build-lib.sh /opt/dist
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -176,7 +170,6 @@ jobs:
         run: |
           brew install --quiet ninja git-lfs cmake openssl@3 zstd
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-      - *rust
       - name: Build the native bundle
         run: |
           start=$(date +%s)
@@ -187,8 +180,8 @@ jobs:
         run: bash tools/ci-install-blood.sh "$RUNNER_TEMP/blood"
       - name: Build and pack
         run: |
-          BLOOD="$RUNNER_TEMP/blood/blood" CARGO_BUILD_JOBS=$(sysctl -n hw.ncpu) tools/release-build.sh "$RUNNER_TEMP/dist"
-          tools/release-build-lib.sh "$RUNNER_TEMP/dist"
+          BLOOD="$RUNNER_TEMP/blood/blood" tools/release-build.sh "$RUNNER_TEMP/dist"
+          BA_BLOOD_BIN="$RUNNER_TEMP/blood/blood" BLOOD_FROZEN=1 tools/release-build-lib.sh "$RUNNER_TEMP/dist"
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -197,7 +190,7 @@ jobs:
 
   # x64 MSVC (VS 2022) with Ninja, as tools/ci-build-native.ps1 and tools/release-build.ps1 build
   # it (tools/windows.md). The stage goes to sign-windows unsigned, and pack-windows zips it once
-  # ba.exe, ba-daemon.exe, ba_media.dll, ba_ffi.dll and ba-cycles-worker.exe are signed.
+  # ba.exe, ba_media.dll, ba-cycles-worker.exe and the SDK's ba_ffi.dll are signed.
   build-windows-x64:
     name: Build Windows x64
     needs: plan
@@ -222,7 +215,6 @@ jobs:
         run: |
           . .\tools\msvc.ps1
           if ($env:VCToolsVersion -notlike '14.*') { throw "Expected MSVC 14.x" }
-      - *rust
       - name: Build the native bundle
         shell: pwsh
         run: |
@@ -230,13 +222,19 @@ jobs:
           .\tools\ci-build-native.ps1 -Prefix $env:BAKU_NATIVE_DIR -Jobs ([Environment]::ProcessorCount)
           if ($LASTEXITCODE) { throw "ci-build-native.ps1 failed ($LASTEXITCODE)" }
           "Native bundle built in $([int]((Get-Date) - $start).TotalSeconds) s." | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
-      # The sources and build tree: free the disk for the Rust build.
+      # The sources and build tree: free the disk for the Blood build.
       - name: Free the disk
         shell: pwsh
         run: Remove-Item -Recurse -Force $env:BA_CI_SRC -ErrorAction SilentlyContinue
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          .\tools\ci-install-blood.ps1 "$env:RUNNER_TEMP\blood" -GitHubEnv
+          if ($LASTEXITCODE) { throw "ci-install-blood.ps1 failed ($LASTEXITCODE)" }
       - name: Build and stage
         shell: pwsh
         run: |
+          $env:BLOOD_FROZEN = '1'
           .\tools\release-build.ps1 C:\out -StageOnly
           if ($LASTEXITCODE) { throw "release-build.ps1 failed ($LASTEXITCODE)" }
           .\tools\release-build-lib.ps1 C:\out -StageOnly
@@ -391,7 +389,7 @@ jobs:
         with:
           pattern: build-windows-x64-stage
           digests: build-windows-x64-stage=${{ needs.build-windows-x64.outputs.digest }}
-      # Only the five files Baku builds; the vendors' DLLs keep their own signatures.
+      # Only the four files Baku builds; the vendors' DLLs keep their own signatures.
       # The CLI and the SDK ship the same worker: one signed file goes back into both.
       - name: Gather the files to sign
         if: steps.credentials.outputs.available == 'true'
@@ -399,7 +397,10 @@ jobs:
           temp=$(cygpath -u "$RUNNER_TEMP")
           bin="$temp/in/build-windows-x64-stage/baku-$RELEASE_VERSION-windows-x64/bin"
           mkdir -p "$temp/work"
-          cp "$bin/ba.exe" "$bin/ba-daemon.exe" "$temp/work/"
+          [ ! -e "$bin/ba-daemon.exe" ] && [ ! -e "$bin/ba_ffi.dll" ] && [ ! -e "$bin/../lib/ba_ffi.dll.lib" ] || {
+            echo "::error::CLI stage must not contain ba-daemon.exe, ba_ffi.dll or ba_ffi.dll.lib"; exit 1
+          }
+          cp "$bin/ba.exe" "$temp/work/"
           cp "$bin/../lib/edit/ba_media.dll" "$temp/work/"
           sdk="$temp/in/build-windows-x64-stage/baku-lib-$RELEASE_VERSION-windows-x64"
           cp "$sdk/bin/ba_ffi.dll" "$temp/work/"
@@ -477,27 +478,43 @@ jobs:
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$prefix.tar.xz" -C "$check"
           sdk="baku-lib-$RELEASE_VERSION-darwin-arm64"
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$sdk.tar.xz" -C "$check"
-          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$prefix/lib/libba_ffi.dylib" \
+          if [ -n "$(find "$check/$prefix" \( -name 'libba_ffi*' -o -name 'ba-daemon*' \) -print)" ]; then
+            echo "::error::CLI archive must not contain libba_ffi or ba-daemon"; exit 1
+          fi
+          [ "$(ls -A "$check/$prefix/bin")" = "ba" ] || {
+            echo "::error::CLI bin/ must contain only ba"; exit 1
+          }
+          for doc in "$prefix/LICENSE" "$prefix/THIRD_PARTY_NOTICES.md" \
+            "$sdk/LICENSE" "$sdk/THIRD_PARTY_NOTICES.md" "$sdk/LICENSE-DejaVu.txt" "$sdk/include/baku.h"; do
+            [ -s "$check/$doc" ] || { echo "::error::Missing or empty $doc"; exit 1; }
+          done
+          for file in "$prefix/bin/ba" \
             "$prefix/lib/cycles/ba-cycles-worker" "$prefix/lib/edit/libba_media.dylib" \
             "$sdk/lib/libba_ffi.dylib" "$sdk/lib/cycles/ba-cycles-worker"; do
             codesign --verify --strict --verbose=2 "$check/$file"
             spctl --assess --type open --context context:primary-signature --verbose=2 "$check/$file"
             codesign -dv --verbose=2 "$check/$file" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer|Runtime)' | tee -a "$GITHUB_STEP_SUMMARY"
           done
-          [ "$(otool -D "$check/$prefix/lib/libba_ffi.dylib" | tail -n 1)" = "@rpath/libba_ffi.dylib" ]
-          for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$prefix/lib/libba_ffi.dylib"; do
-            deps=$(otool -L "$check/$file" | tail -n +2 | awk '{ print $1 }')
-            while IFS= read -r dep; do
-              case "$dep" in
-                /usr/lib/* | /System/* | @rpath/* | @loader_path/* | @executable_path/*) ;;
-                *) echo "::error::$file links unexpected path: $dep"; exit 1 ;;
-              esac
-            done <<< "$deps"
-          done
+          [ "$(otool -D "$check/$sdk/lib/libba_ffi.dylib" | tail -n 1)" = "@rpath/libba_ffi.dylib" ]
+          deps=$(otool -L "$check/$prefix/bin/ba" | tail -n +2 | awk '{ print $1 }')
+          while IFS= read -r dep; do
+            case "$dep" in
+              *libba_ffi*) echo "::error::$prefix/bin/ba must not dynamically link libba_ffi: $dep"; exit 1 ;;
+              /usr/lib/* | /System/* | @rpath/* | @loader_path/* | @executable_path/*) ;;
+              *) echo "::error::$prefix/bin/ba links unexpected path: $dep"; exit 1 ;;
+            esac
+          done <<< "$deps"
+          deps=$(otool -L "$check/$sdk/lib/libba_ffi.dylib" | tail -n +2 | awk '{ print $1 }')
+          while IFS= read -r dep; do
+            case "$dep" in
+              /usr/lib/* | /System/* | @rpath/libba_ffi.dylib) ;;
+              *) echo "::error::$sdk/lib/libba_ffi.dylib links unexpected path: $dep"; exit 1 ;;
+            esac
+          done <<< "$deps"
           env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
-          daemon_help=$(env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$check/$prefix/bin/ba-daemon" --help)
+          daemon_help=$(env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$check/$prefix/bin/ba" daemon serve --help)
           daemon_line=$(printf '%s\n' "$daemon_help" | sed -n '1p')
-          [ "$daemon_line" = "ba-daemon $RELEASE_VERSION" ] || { echo "::error::ba-daemon --help started with '$daemon_line'"; exit 1; }
+          [ "$daemon_line" = "ba-daemon $RELEASE_VERSION" ] || { echo "::error::ba daemon serve --help started with '$daemon_line'"; exit 1; }
           echo "$daemon_line" | tee -a "$GITHUB_STEP_SUMMARY"
           for worker in "$prefix" "$sdk"; do
             "$check/$worker/lib/cycles/ba-cycles-worker" --version --features | tee -a "$GITHUB_STEP_SUMMARY"
@@ -540,9 +557,7 @@ jobs:
             Move-Item "$env:RUNNER_TEMP\in\build-windows-x64-stage\$prefix" "C:\out\stage\$prefix"
           }
           if ($env:SIGNED -eq 'true') {
-            foreach ($file in 'ba.exe', 'ba-daemon.exe') {
-              Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\$file" "C:\out\stage\$name\bin\$file"
-            }
+            Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba.exe" "C:\out\stage\$name\bin\ba.exe"
             Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_media.dll" "C:\out\stage\$name\lib\edit\ba_media.dll"
             Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_ffi.dll" "C:\out\stage\$sdk\bin\ba_ffi.dll"
             foreach ($prefix in $name, $sdk) {
@@ -565,8 +580,19 @@ jobs:
           Expand-Archive -LiteralPath "C:\dist\baku-lib-$env:RELEASE_VERSION-windows-x64.zip" -DestinationPath $sdk
           # The zip holds the install's tree at its root, as install.ps1 unpacks it.
           $bin = Join-Path $check bin
+          $strayFfi = @(Get-ChildItem -LiteralPath $check -Recurse -Force | Where-Object {
+            $_.Name -like 'ba_ffi.*' -or $_.Name -like 'libba_ffi*' -or $_.Name -eq 'ba-daemon' -or $_.Name -like 'ba-daemon.*'
+          })
+          if ($strayFfi.Count -gt 0) { throw "CLI zip must not contain ba_ffi or ba-daemon: $($strayFfi.FullName -join ', ')" }
+          foreach ($doc in (Join-Path $check 'LICENSE'), (Join-Path $check 'THIRD_PARTY_NOTICES.md'),
+            (Join-Path $sdk 'LICENSE'), (Join-Path $sdk 'THIRD_PARTY_NOTICES.md'),
+            (Join-Path $sdk 'LICENSE-DejaVu.txt'), (Join-Path $sdk 'include\baku.h'),
+            (Join-Path $sdk 'lib\ba_ffi.dll.lib')) {
+            $item = Get-Item -LiteralPath $doc -ErrorAction SilentlyContinue
+            if (-not $item -or $item.Length -eq 0) { throw "Missing or empty $doc" }
+          }
           if ($env:SIGNED -eq 'true') {
-            $files = foreach ($file in 'ba.exe', 'ba-daemon.exe') { Get-Item -LiteralPath (Join-Path $bin $file) -ErrorAction Stop }
+            $files = @(Get-Item -LiteralPath (Join-Path $bin 'ba.exe') -ErrorAction Stop)
             $files += Get-Item -LiteralPath (Join-Path $check 'lib\edit\ba_media.dll') -ErrorAction Stop
             $files += Get-Item -LiteralPath (Join-Path $sdk 'bin\ba_ffi.dll') -ErrorAction Stop
             foreach ($root in $check, $sdk) {
@@ -584,6 +610,8 @@ jobs:
           $version = & (Join-Path $bin 'ba.exe') --version
           if ($LASTEXITCODE -or $version -notlike "ba $env:RELEASE_VERSION *") { throw "ba --version says '$version'" }
           $version | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          $daemonLine = ((& (Join-Path $bin 'ba.exe') daemon serve --help | Out-String).Trim() -split "`r?`n")[0]
+          if ($LASTEXITCODE -or $daemonLine -ne "ba-daemon $env:RELEASE_VERSION") { throw "ba daemon serve --help says '$daemonLine'" }
       - id: upload
         uses: ./.github/release/upload
         with:
