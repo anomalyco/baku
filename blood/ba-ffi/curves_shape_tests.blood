@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+// `ba_scene_curves_shape` reaches the `cycles_curves` group that the renderer reads.
+namespace ba_ffi
+
+priv fn cst_drop_scene(h: u64) needs { FfiOs } {
+    match (try table_remove<SceneState>(SLOT_SCENES, h)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn cst_copy(h: u64) -> SceneState needs { FfiOs } fails { FfiError } {
+    let (idx, bid, st) = scene_take(h)?
+    let copy = st.clone()
+    scene_put(idx, bid, move st)
+    copy
+}
+
+/// `(shape, subdivisions)` as the render bridge reads them from saved `.blend` bytes.
+priv fn cst_saved(st: SceneState) -> (u8, f32) needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } fails { FfiError } {
+    let bytes = lc_save_blend_bytes(st, false)?
+    let owned = match ba_blend.BlendOwned.parse(bytes.view_of()) {
+        .Ok(b) => b,
+        .Err(e) => fail err_engine(ba_blend.BlendError.format(e)),
+    }
+    let blend = ba_blend.BlendOwned.as_view(owned)
+    let shape = ba_core.blend_bridge.hair_shape.shape(blend)
+    let scenes = blend.ids("SC")
+    if scenes.is_empty() { fail err_engine("saved file has no scene") }
+    let group = ba_core.blend_bridge.light_settings.properties(scenes[0u64], "cycles_curves")
+    let subdivisions = ba_core.blend_bridge.light_settings.number(group, "subdivisions").unwrap_or(-1.0f32)
+    (shape, subdivisions)
+}
+
+priv fn cst_reopen(st: SceneState) -> SceneState needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } fails { FfiError } {
+    let bytes = lc_save_blend_bytes(st, false)?
+    match ba_host.cmd_engine_from_blend_bytes(bytes.view_of(), "", false) {
+        .Ok(e) => {
+            let out = scene_from_cmd_engine(e)
+            out.edited = true
+            out
+        },
+        .Err(msg) => fail err_engine(msg),
+    }
+}
+
+test "curves shape is saved as the cycles_curves group the renderer reads" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs, FfiOs } {
+        let h = scene_insert(SceneState.new(.EngineOwned), SCENE_TAG_ENGINE_OWNED)?
+        defer cst_drop_scene(h)
+        let unset = cst_copy(h)?
+        unset.edited = true
+        let before = cst_saved(unset)?
+        assert before.0 == 0u8 && before.1 == -1.0f32
+
+        impl_ba_scene_curves_shape(h, 1u32, 5u32)?
+        let thick = cst_saved(cst_copy(h)?)?
+        assert thick.0 == 1u8
+        assert thick.1 == 5.0f32
+
+        impl_ba_scene_curves_shape(h, 2u32, 0u32)?
+        let linear = cst_saved(cst_copy(h)?)?
+        assert linear.0 == 2u8
+        assert linear.1 == 0.0f32
+    }
+}
+
+test "curves shape survives reopening and resaving a blend" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs, FfiOs } {
+        let h = scene_insert(SceneState.new(.EngineOwned), SCENE_TAG_ENGINE_OWNED)?
+        defer cst_drop_scene(h)
+        impl_ba_scene_curves_shape(h, 1u32, 7u32)?
+        let reopened = cst_reopen(cst_copy(h)?)?
+        let kept = cst_saved(reopened)?
+        assert kept.0 == 1u8
+        assert kept.1 == 7.0f32
+
+        let h2 = scene_insert(move reopened, SCENE_TAG_ENGINE_OWNED)?
+        defer cst_drop_scene(h2)
+        impl_ba_scene_curves_shape(h2, 0u32, 3u32)?
+        let changed = cst_saved(cst_reopen(cst_copy(h2)?)?)?
+        assert changed.0 == 0u8
+        assert changed.1 == 3.0f32
+    }
+}
