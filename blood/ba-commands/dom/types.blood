@@ -2478,6 +2478,7 @@ pub struct NativeEngine {
     pub file_gen: u64
     pub doc_gen: u64
     pub authored_rev_val: u64
+    pub restore_epoch: u64
     pub snap_rev: u64
     pub eval_dirty: bool
     pub defer_depth: u32
@@ -2507,6 +2508,7 @@ pub fn NativeEngine.empty() -> NativeEngine {
         file_gen: 0u64,
         doc_gen: 0u64,
         authored_rev_val: 0u64,
+        restore_epoch: 0u64,
         snap_rev: 0u64,
         eval_dirty: false,
         defer_depth: 0u32,

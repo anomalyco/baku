@@ -1228,6 +1228,7 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
     }
     fn warm_render_cycles(
         owner_key: u64,
+        worker: str,
         desc: Vec<u8>,
         arena: Vec<u8>,
         width: u32,
@@ -1243,7 +1244,8 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
             .Ok(d) => d,
             .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
         }
-        let bin_res: Result<str, FfiError> = try resolve_worker(.None)
+        let explicit: Option<str> = if worker.is_empty() { .None } else { .Some(worker.clone()) }
+        let bin_res: Result<str, FfiError> = try resolve_worker(explicit)
         let binary = match bin_res {
             .Ok(b) => b,
             .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),

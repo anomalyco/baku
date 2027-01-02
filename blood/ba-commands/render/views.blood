@@ -1918,6 +1918,10 @@ priv fn restore_doc_snapshot(
     mut eng: ba_commands.dom.NativeEngine,
     snap: DocSnapshot,
 ) {
+    let diverged = eng.doc_gen != snap.doc_gen || eng.authored_rev_val != snap.authored_rev
+    if diverged {
+        eng.restore_epoch = std.u64.saturating_add(eng.restore_epoch, 1u64)
+    }
     eng.doc = snap.doc.clone()
     eng.doc_gen = snap.doc_gen
     eng.authored_rev_val = snap.authored_rev
@@ -2039,10 +2043,12 @@ pub fn capture(
             return .Err(not_found_msg("No scene camera to capture"))
         }
     }
+    let epoch_before = eng.restore_epoch
     let snap = doc_snapshot(eng)
     ba_commands.dom.apply_animation_at_frame(mut eng, frame, 0.0f32)
     let res = capture_named_after_anim(eng, frame, cam_name, width, height, aspect)
     restore_doc_snapshot(mut eng, snap)
+    eng.restore_epoch = epoch_before
     res
 }
 

@@ -2546,6 +2546,10 @@ pub fn NativeEngine.checkpoint(e: NativeEngine) -> Checkpoint {
 }
 
 pub fn NativeEngine.restore(mut e: NativeEngine, cp: Checkpoint) -> Result<(), ShimError> {
+    let diverged = e.doc_gen != cp.doc_generation || e.authored_rev_val != cp.authored_rev
+    if diverged {
+        e.restore_epoch = std.u64.saturating_add(e.restore_epoch, 1u64)
+    }
     e.doc = cp.doc.clone()
     e.file_path_val = cp.file_path.clone()
     e.file_gen = cp.file_generation

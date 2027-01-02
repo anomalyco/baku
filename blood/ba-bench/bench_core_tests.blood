@@ -666,3 +666,300 @@ test "contact_sheet_workbench_respects_animated_frames" {
         assert !bytes_eq(ba.view_of(), bb.view_of())
     }
 }
+
+
+priv fn bct_add_cube_and_camera(mut e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    let .Ok(mh) = e.create(.Mesh, "${name}Mesh") else { return false }
+    let geom = ba_commands.dom.MeshGeometry.make_cube(1.0f32)
+    match e.mesh_replace(mh, geom) {
+        .Ok(_) => {}
+        .Err(_) => { return false }
+    }
+    let .Ok(_) = e.create_object(name, .Some(mh)) else { return false }
+    let .Ok(ch) = e.create(.Camera, "CamData") else { return false }
+    let .Ok(cam_obj) = e.create_object("Camera", .Some(ch)) else { return false }
+    let .Ok(cam_data) = e.object_data_by_handle(cam_obj) else { return false }
+    cam_data.location = [0.0f32, -5.0f32, 0.0f32]
+    cam_data.rotation_euler = [1.5707964f32, 0.0f32, 0.0f32]
+    match e.set_object_data(move cam_data) {
+        .Ok(_) => {}
+        .Err(_) => { return false }
+    }
+    match e.rna_set_str("scene.camera", "Camera") {
+        .Ok(_) => {}
+        .Err(_) => { return false }
+    }
+    true
+}
+
+test "contact_sheet_single_view_cache_respects_camera_pose" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba_bench_sheet_view")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let eng = BenchEngine.init_default(false)?
+        defer { eng.close() }
+        let _build = build_toy_scene(mut eng)?
+        let sheet_a = path_join(out, "view_a.png")
+        let va = j_obj()
+        j_set(mut va, "location", j_f64_vec([5.8, -5.8, 4.2]))
+        j_set(mut va, "target", j_f64_vec([0.0, 0.0, 0.0]))
+        j_set(mut va, "lens", j_f64(50.0))
+        let views_a = j_arr()
+        j_push(mut views_a, va)
+        let pa = j_obj()
+        j_set(mut pa, "path", j_str(sheet_a))
+        j_set(mut pa, "preset", j_str("workbench"))
+        j_set(mut pa, "detail", j_bool(true))
+        j_set(mut pa, "views", views_a)
+        j_set(mut pa, "tile_width", j_i64(160i64))
+        j_set(mut pa, "tile_height", j_i64(90i64))
+        j_set(mut pa, "samples", j_i64(2i64))
+        let ra = eng.dispatch("render.contact_sheet", pa)?
+        assert (j_u64_at(ra, "width") ?? 0u64) > 0u64
+        let sheet_b = path_join(out, "view_b.png")
+        let vb = j_obj()
+        j_set(mut vb, "location", j_f64_vec([-5.8, 5.8, 4.2]))
+        j_set(mut vb, "target", j_f64_vec([0.0, 0.0, 0.0]))
+        j_set(mut vb, "lens", j_f64(50.0))
+        let views_b = j_arr()
+        j_push(mut views_b, vb)
+        let pb = j_obj()
+        j_set(mut pb, "path", j_str(sheet_b))
+        j_set(mut pb, "preset", j_str("workbench"))
+        j_set(mut pb, "detail", j_bool(true))
+        j_set(mut pb, "views", views_b)
+        j_set(mut pb, "tile_width", j_i64(160i64))
+        j_set(mut pb, "tile_height", j_i64(90i64))
+        j_set(mut pb, "samples", j_i64(2i64))
+        let rb = eng.dispatch("render.contact_sheet", pb)?
+        assert (j_u64_at(rb, "width") ?? 0u64) > 0u64
+        assert fs_is_file(sheet_a)
+        assert fs_is_file(sheet_b)
+        let ba = fs_read(sheet_a)?
+        let bb = fs_read(sheet_b)?
+        assert !bytes_eq(ba.view_of(), bb.view_of())
+    }
+}
+
+test "render_cache_isolates_recreated_document_with_same_counters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba_bench_sheet_aba")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let .Ok(ctx) = ba_commands.make_context("aba", out, false) else {
+            assert false
+            return
+        }
+        assert bct_add_cube_and_camera(mut ctx.engine, "Cube")
+        let handle = match ba_host.core_slot_alloc(false) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        ctx.engine.backend_handle = handle
+        let cp = ctx.engine.checkpoint()
+        let ov = ba_commands.render.abi.RenderOverrides {
+            preset: "workbench",
+            engine: "BLENDER_WORKBENCH",
+            device: "CPU",
+            width: 64u32,
+            height: 48u32,
+            percentage: 100i32,
+            samples: 1u32,
+            frame: 1i32,
+            subframe: 0.0f32,
+            camera: Option.None,
+            file_format: "PNG",
+            film_transparent: Option.None,
+            denoise: Option.None,
+            denoiser: Option.None,
+            passes: Vec.new<str>(),
+            border: Option.None,
+            crop_to_border: false,
+            bloom: Option.None,
+            tile_size: Option.None,
+            view_matrix: Option.None,
+            proj_matrix: Option.None,
+        }
+        let .Ok(cube_h) = ctx.engine.find(.Object, "Cube") else {
+            assert false
+            ba_host.core_slot_free(handle)
+            return
+        }
+        let .Ok(obj_a) = ctx.engine.object_data_by_handle(cube_h) else {
+            assert false
+            ba_host.core_slot_free(handle)
+            return
+        }
+        obj_a.location = [-1.2f32, 0.0f32, 0.0f32]
+        match ctx.engine.set_object_data(move obj_a) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        let frame_a = match ba_commands.render.abi.native_render_one(mut ctx, ov, out) {
+            .Ok(f) => f,
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        match ctx.engine.restore(cp) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        let .Ok(cube_h2) = ctx.engine.find(.Object, "Cube") else {
+            assert false
+            ba_host.core_slot_free(handle)
+            return
+        }
+        let .Ok(obj_b) = ctx.engine.object_data_by_handle(cube_h2) else {
+            assert false
+            ba_host.core_slot_free(handle)
+            return
+        }
+        obj_b.location = [1.2f32, 0.0f32, 0.0f32]
+        match ctx.engine.set_object_data(move obj_b) {
+            .Ok(_) => {}
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        let frame_b = match ba_commands.render.abi.native_render_one(mut ctx, ov, out) {
+            .Ok(f) => f,
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        ba_host.core_slot_free(handle)
+        assert frame_a.output.rgba.len() == frame_b.output.rgba.len()
+        assert frame_a.output.rgba.len() > 0u64
+        assert !ba_commands.jv.bytes_eq(frame_a.output.rgba.view_of(), frame_b.output.rgba.view_of())
+    }
+}
+
+test "contact_sheet_scene_preset_renders_workbench_scene_engine" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba_bench_sheet_scene_wb")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let eng = BenchEngine.init_default(false)?
+        defer { eng.close() }
+        let _build = build_toy_scene(mut eng)?
+        eng.set_render_engine(WORKBENCH)?
+        let frame_path = path_join(out, "frame.png")
+        let pf = j_obj()
+        j_set(mut pf, "path", j_str(frame_path))
+        j_set(mut pf, "preset", j_str("workbench"))
+        j_set(mut pf, "frame", j_i64(1i64))
+        j_set(mut pf, "width", j_i64(160i64))
+        j_set(mut pf, "height", j_i64(90i64))
+        j_set(mut pf, "samples", j_i64(2i64))
+        j_set(mut pf, "attach", j_str("none"))
+        let rf = eng.dispatch("render.frame", pf)?
+        assert (j_u64_at(rf, "bytes") ?? 0u64) > 0u64
+        let sheet_path = path_join(out, "sheet_scene.png")
+        let ps = j_obj()
+        j_set(mut ps, "path", j_str(sheet_path))
+        j_set(mut ps, "preset", j_str("scene"))
+        j_set(mut ps, "frames", j_i64_vec([1i64]))
+        j_set(mut ps, "tile_width", j_i64(160i64))
+        j_set(mut ps, "tile_height", j_i64(90i64))
+        j_set(mut ps, "samples", j_i64(2i64))
+        j_set(mut ps, "gutter", j_i64(0i64))
+        j_set(mut ps, "title", j_str(""))
+        j_set(mut ps, "label_position", j_str("none"))
+        j_set(mut ps, "detail", j_bool(true))
+        let rs = eng.dispatch("render.contact_sheet", ps)?
+        assert (j_str_at(rs, "engine") ?? "") == "BLENDER_WORKBENCH"
+        assert (j_u64_at(rs, "width") ?? 0u64) == 160u64
+        assert (j_u64_at(rs, "height") ?? 0u64) == 90u64
+        let fb = fs_read(frame_path)?
+        let sb = fs_read(sheet_path)?
+        let img_f = match ba_commands.codec.img.decode_png_rgba8(fb.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        let img_s = match ba_commands.codec.img.decode_png_rgba8(sb.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert img_f.width == img_s.width && img_f.height == img_s.height
+        assert ba_commands.jv.bytes_eq(img_f.data.view_of(), img_s.data.view_of())
+    }
+}
+
+test "core_slot_free_closes_displaced_and_freed_engines" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        let handle = match ba_host.core_slot_alloc(false) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let .Some(take_a) = ba_host.core_slot_take(handle) else {
+            assert false
+            return
+        }
+        let ce_a = take_a.0
+        let dg_a = take_a.1
+        let ar_a = take_a.2
+        let re_a = take_a.3
+        let dir_a = match ce_a.tempdir_session() {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert fs_is_dir(dir_a)
+        ba_host.core_slot_put(handle, move ce_a, dg_a, ar_a, re_a)
+        let handle2 = match ba_host.core_slot_alloc(false) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        let .Some(take_b) = ba_host.core_slot_take(handle2) else {
+            assert false
+            ba_host.core_slot_free(handle)
+            return
+        }
+        let ce_b = take_b.0
+        let dg_b = take_b.1
+        let ar_b = take_b.2
+        let re_b = take_b.3
+        let dir_b = match ce_b.tempdir_session() {
+            .Ok(d) => d,
+            .Err(_) => { assert false; ba_host.core_slot_free(handle); return }
+        }
+        assert fs_is_dir(dir_b)
+        ba_host.core_slot_put(handle, move ce_b, dg_b, ar_b, re_b)
+        assert !fs_is_dir(dir_a)
+        assert fs_is_dir(dir_b)
+        ba_host.core_slot_free(handle2)
+        ba_host.core_slot_free(handle)
+        assert !fs_is_dir(dir_b)
+    }
+}
+
+test "render_frame_cycles_uses_shared_warm_worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        match ba_commands.svc.core.CoreSvc.discover_cycles_worker() {
+            .Ok(_) => {}
+            .Err(_) => { return }
+        }
+        let td = std.r#test.TempDir.with_prefix("ba_bench_warm_cycles")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let eng = BenchEngine.init_default(false)?
+        defer { eng.close() }
+        let _build = build_toy_scene(mut eng)?
+        let before = ba_commands.svc.host.PluginSvc.warm_render_ms_total()
+        let img_path = path_join(out, "cycles.png")
+        let p = j_obj()
+        j_set(mut p, "path", j_str(img_path))
+        j_set(mut p, "preset", j_str("scene"))
+        j_set(mut p, "engine", j_str("CYCLES"))
+        j_set(mut p, "device", j_str("CPU"))
+        j_set(mut p, "frame", j_i64(1i64))
+        j_set(mut p, "width", j_i64(16i64))
+        j_set(mut p, "height", j_i64(16i64))
+        j_set(mut p, "samples", j_i64(1i64))
+        j_set(mut p, "attach", j_str("none"))
+        let r = eng.dispatch("render.frame", p)?
+        assert (j_u64_at(r, "bytes") ?? 0u64) > 0u64
+        let after = ba_commands.svc.host.PluginSvc.warm_render_ms_total()
+        assert fs_is_file(img_path)
+        assert after > before
+    }
+}

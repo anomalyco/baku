@@ -605,7 +605,7 @@ priv fn eb_configure_cache(
     (mut_root, .None)
 }
 
-priv fn eb_dispose_box(move eb: eb_Box) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+priv fn eb_dispose_box(move eb: eb_Box) needs { HostOs, ba_core.CoreOs, std.sys.Fs, ba_commands.svc.host.CmdEnv } {
     ba_commands.svc.host.PluginSvc.release_warm_cycles()
     core_slot_free(eb.engine.backend_handle)
     match eb.permit {
@@ -675,7 +675,7 @@ pub fn direct_abi_info_bytes() -> Vec<u8> {
     out
 }
 
-pub fn eng_new(opts_bsl: [u8]) -> Result<(u64, Vec<u8>), str> needs { HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } {
+pub fn eng_new(opts_bsl: [u8]) -> Result<(u64, Vec<u8>), str> needs { HostOs, ba_core.CoreOs, std.sys.Fs, ba_commands.svc.host.CmdEnv } {
     let opts = eb_parse_opts(opts_bsl)?
     ba_host.perf_ring_config(opts.runtime_root, opts.session_id)
 
@@ -985,7 +985,7 @@ pub fn eng_new(opts_bsl: [u8]) -> Result<(u64, Vec<u8>), str> needs { HostOs, ba
     .Ok((id, out))
 }
 
-pub fn eng_free(eng: u64) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+pub fn eng_free(eng: u64) needs { HostOs, ba_core.CoreOs, std.sys.Fs, ba_commands.svc.host.CmdEnv } {
     if eng == 0u64 {
         return
     }

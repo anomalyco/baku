@@ -313,7 +313,19 @@ priv struct dtc_SlotRec {
     pub box_id: u64
     pub doc_gen: u64
     pub authored_rev: u64
+    pub restore_epoch: u64
     pub active: bool
+}
+
+priv fn dtc_close_box(box_id: u64) needs { ba_core.CoreOs, std.sys.Fs } {
+    if box_id == 0u64 { return }
+    match std.hot.try_box_into_inner<dtc_EngineMirror>(box_id) {
+        .Some(m) => {
+            let ce = dtc_mirror_to_engine(move m)
+            ba_core.dom.NativeEngine.close(mut ce)
+        }
+        .None => {}
+    }
 }
 
 priv struct dtc_SlotDir {
@@ -541,6 +553,7 @@ pub fn core_slot_alloc(gpu: bool) -> Result<u64, str> needs { HostOs, ba_core.Co
                     box_id: box_id
                     doc_gen: std.u64.MAX
                     authored_rev: std.u64.MAX
+                    restore_epoch: std.u64.MAX
                     active: true
                 }
                 return .Ok(handle)
@@ -554,6 +567,7 @@ pub fn core_slot_alloc(gpu: bool) -> Result<u64, str> needs { HostOs, ba_core.Co
             box_id: box_id
             doc_gen: std.u64.MAX
             authored_rev: std.u64.MAX
+            restore_epoch: std.u64.MAX
             active: true
         })
         .Ok(handle)
@@ -561,39 +575,43 @@ pub fn core_slot_alloc(gpu: bool) -> Result<u64, str> needs { HostOs, ba_core.Co
     match out {
         .Ok(inner) => inner
         .Err(e) => {
-            let _ = std.hot.try_box_drop<dtc_EngineMirror>(box_id)
+            dtc_close_box(box_id)
             .Err(e)
         }
     }
 }
 
-pub fn core_slot_free(handle: u64) needs { HostOs } {
+pub fn core_slot_free(handle: u64) needs { HostOs, ba_core.CoreOs, std.sys.Fs } {
     if handle == 0u64 { return }
-    let _ = dtc_dir_with<()>({ mut dir =>
+    let box_res = dtc_dir_with<u64>({ mut dir =>
         let i = 0u64
         while i < dir.entries.len() {
             let rec = dir.entries[i]
             if rec.active && rec.handle == handle {
-                if rec.box_id != 0u64 {
-                    let _ = std.hot.try_box_drop<dtc_EngineMirror>(rec.box_id)
-                }
+                let old_box = rec.box_id
                 dir.entries[i] = dtc_SlotRec {
                     handle: rec.handle
                     box_id: 0u64
                     doc_gen: 0u64
                     authored_rev: 0u64
+                    restore_epoch: 0u64
                     active: false
                 }
-                break
+                return old_box
             }
             i += 1u64
         }
+        0u64
     })
+    match box_res {
+        .Ok(box_id) => dtc_close_box(box_id),
+        .Err(_) => {}
+    }
 }
 
-pub fn core_slot_take(handle: u64) -> Option<(ba_core.dom.NativeEngine, u64, u64)> needs { HostOs } {
+pub fn core_slot_take(handle: u64) -> Option<(ba_core.dom.NativeEngine, u64, u64, u64)> needs { HostOs } {
     if handle == 0u64 { return .None }
-    let found = dtc_dir_with<Option<(u64, u64, u64)>>({ mut dir =>
+    let found = dtc_dir_with<Option<(u64, u64, u64, u64)>>({ mut dir =>
         let i = 0u64
         while i < dir.entries.len() {
             let rec = dir.entries[i]
@@ -604,20 +622,21 @@ pub fn core_slot_take(handle: u64) -> Option<(ba_core.dom.NativeEngine, u64, u64
                     box_id: 0u64
                     doc_gen: rec.doc_gen
                     authored_rev: rec.authored_rev
+                    restore_epoch: rec.restore_epoch
                     active: true
                 }
-                return .Some((rec.box_id, rec.doc_gen, rec.authored_rev))
+                return .Some((rec.box_id, rec.doc_gen, rec.authored_rev, rec.restore_epoch))
             }
             i += 1u64
         }
         .None
     })
     match found {
-        .Ok(tri) => match tri {
+        .Ok(quad) => match quad {
             .Some(pair) => {
-                let (box_id, dg, ar) = pair
+                let (box_id, dg, ar, re) = pair
                 match std.hot.try_box_into_inner<dtc_EngineMirror>(box_id) {
-                    .Some(m) => .Some((dtc_mirror_to_engine(move m), dg, ar))
+                    .Some(m) => .Some((dtc_mirror_to_engine(move m), dg, ar, re))
                     .None => .None
                 }
             }
@@ -627,29 +646,28 @@ pub fn core_slot_take(handle: u64) -> Option<(ba_core.dom.NativeEngine, u64, u64
     }
 }
 
-pub fn core_slot_put(handle: u64, move ce: ba_core.dom.NativeEngine, doc_gen: u64, authored_rev: u64) needs { HostOs } {
+pub fn core_slot_put(handle: u64, move ce: ba_core.dom.NativeEngine, doc_gen: u64, authored_rev: u64, restore_epoch: u64) needs { HostOs, ba_core.CoreOs, std.sys.Fs } {
     if handle == 0u64 { return }
     let mirror = dtc_engine_to_mirror(move ce)
     let box_id = match std.hot.try_box_new_shared<dtc_EngineMirror>(move mirror) {
         .Ok(v) => v
         .Err(_) => return
     }
-    let out = dtc_dir_with<Result<(), str>>({ mut dir =>
+    let out = dtc_dir_with<Result<u64, str>>({ mut dir =>
         let i = 0u64
         while i < dir.entries.len() {
             let rec = dir.entries[i]
             if rec.active && rec.handle == handle {
-                if rec.box_id != 0u64 {
-                    let _ = std.hot.try_box_drop<dtc_EngineMirror>(rec.box_id)
-                }
+                let displaced = rec.box_id
                 dir.entries[i] = dtc_SlotRec {
                     handle: rec.handle
                     box_id: box_id
                     doc_gen: doc_gen
                     authored_rev: authored_rev
+                    restore_epoch: restore_epoch
                     active: true
                 }
-                return .Ok(())
+                return .Ok(displaced)
             }
             i += 1u64
         }
@@ -658,20 +676,64 @@ pub fn core_slot_put(handle: u64, move ce: ba_core.dom.NativeEngine, doc_gen: u6
             box_id: box_id
             doc_gen: doc_gen
             authored_rev: authored_rev
+            restore_epoch: restore_epoch
             active: true
         })
-        .Ok(())
+        .Ok(0u64)
     })
     match out {
         .Ok(inner) => match inner {
-            .Ok(_) => {}
+            .Ok(displaced) => {
+                if displaced != 0u64 && displaced != box_id {
+                    dtc_close_box(displaced)
+                }
+            }
             .Err(_) => {
-                let _ = std.hot.try_box_drop<dtc_EngineMirror>(box_id)
+                dtc_close_box(box_id)
             }
         }
         .Err(_) => {
-            let _ = std.hot.try_box_drop<dtc_EngineMirror>(box_id)
+            dtc_close_box(box_id)
         }
+    }
+}
+
+pub fn core_slot_release_gpu_all() needs { HostOs, ba_core.CoreOs, std.sys.Fs } {
+    let taken = dtc_dir_with<Vec<(u64, u64, u64, u64, u64)>>({ mut dir =>
+        let out = Vec.new<(u64, u64, u64, u64, u64)>()
+        let i = 0u64
+        while i < dir.entries.len() {
+            let rec = dir.entries[i]
+            if rec.active && rec.box_id != 0u64 {
+                out.push((rec.handle, rec.box_id, rec.doc_gen, rec.authored_rev, rec.restore_epoch))
+                dir.entries[i] = dtc_SlotRec {
+                    handle: rec.handle
+                    box_id: 0u64
+                    doc_gen: rec.doc_gen
+                    authored_rev: rec.authored_rev
+                    restore_epoch: rec.restore_epoch
+                    active: true
+                }
+            }
+            i += 1u64
+        }
+        out
+    })
+    match taken {
+        .Ok(items) => {
+            for item in items {
+                let (handle, box_id, dg, ar, re) = item
+                match std.hot.try_box_into_inner<dtc_EngineMirror>(box_id) {
+                    .Some(m) => {
+                        let ce = dtc_mirror_to_engine(move m)
+                        let _ = ce.gpu_release()
+                        core_slot_put(handle, move ce, dg, ar, re)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Err(_) => {}
     }
 }
 
@@ -4935,8 +4997,8 @@ pub fn core_slot_take_synced(e: ba_commands.dom.NativeEngine) -> Result<(u64, ba
     if handle != 0u64 {
         match core_slot_take(handle) {
             .Some(taken) => {
-                let (old_ce, dg, ar) = taken
-                if dg == e.doc_gen && ar == e.authored_rev_val {
+                let (old_ce, dg, ar, re) = taken
+                if dg == e.doc_gen && ar == e.authored_rev_val && re == e.restore_epoch {
                     old_ce.gpu = e.gpu_on
                     let _ = old_ce.set_denoise_use_gpu_override(e.denoise_use_gpu_override)
                     if ba_core.dom.NativeEngine.file_path(old_ce) != e.file_path_val {
@@ -4948,7 +5010,7 @@ pub fn core_slot_take_synced(e: ba_commands.dom.NativeEngine) -> Result<(u64, ba
                 let new_ce = match core_engine_from_cmd(e) {
                     .Ok(v) => v
                     .Err(msg) => {
-                        core_slot_put(handle, move old_ce, dg, ar)
+                        core_slot_put(handle, move old_ce, dg, ar, re)
                         return .Err(msg)
                     }
                 }

@@ -1144,3 +1144,67 @@ test "metal_watchdog_detects_and_backs_off" {
         match rlast { .Some(_) => assert false, .None => () }
     }
 }
+
+
+test "sheet shot cache key separates render devices" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("shotkey")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let k_cpu = ba_commands.render.sheet.shot_cache_key(
+            ctx.engine,
+            1i32,
+            .None,
+            .None,
+            64u32,
+            48u32,
+            2i32,
+            .Some("BLENDER_WORKBENCH"),
+            1i32,
+            "workbench",
+            "CPU",
+        )
+        let k_cpu_lower = ba_commands.render.sheet.shot_cache_key(
+            ctx.engine,
+            1i32,
+            .None,
+            .None,
+            64u32,
+            48u32,
+            2i32,
+            .Some("BLENDER_WORKBENCH"),
+            1i32,
+            "workbench",
+            "cpu",
+        )
+        let k_gpu = ba_commands.render.sheet.shot_cache_key(
+            ctx.engine,
+            1i32,
+            .None,
+            .None,
+            64u32,
+            48u32,
+            2i32,
+            .Some("BLENDER_WORKBENCH"),
+            1i32,
+            "workbench",
+            "GPU",
+        )
+        let k_gpu_lower = ba_commands.render.sheet.shot_cache_key(
+            ctx.engine,
+            1i32,
+            .None,
+            .None,
+            64u32,
+            48u32,
+            2i32,
+            .Some("BLENDER_WORKBENCH"),
+            1i32,
+            "workbench",
+            "gpu",
+        )
+        assert k_cpu == k_cpu_lower
+        assert k_gpu == k_gpu_lower
+        assert k_cpu != k_gpu
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}

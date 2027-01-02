@@ -79,7 +79,7 @@ pub layer MockPluginOk: ba_commands.svc.host.PluginSvc {
     fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
         .Ok(false)
     }
-    fn warm_render_cycles(_owner_key: u64, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
+    fn warm_render_cycles(_owner_key: u64, _worker: str, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
         .Err(ba_commands.jv.err_internal("warm render unsupported in mock plugin"))
     }
     fn warm_worker_pid(_owner_key: u64) -> Option<u32> {
@@ -103,7 +103,7 @@ pub layer MockPluginFail: ba_commands.svc.host.PluginSvc {
     fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
         .Ok(false)
     }
-    fn warm_render_cycles(_owner_key: u64, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
+    fn warm_render_cycles(_owner_key: u64, _worker: str, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
         .Err(ba_commands.jv.err_internal("warm render unsupported in mock plugin"))
     }
     fn warm_worker_pid(_owner_key: u64) -> Option<u32> {
@@ -144,7 +144,7 @@ pub layer MockPluginWarm: ba_commands.svc.host.PluginSvc needs { std.sys.Fs, std
     fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
         .Ok(false)
     }
-    fn warm_render_cycles(_owner_key: u64, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
+    fn warm_render_cycles(_owner_key: u64, _worker: str, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
         .Err(ba_commands.jv.err_internal("warm render unsupported in mock plugin"))
     }
     fn warm_worker_pid(_owner_key: u64) -> Option<u32> {
@@ -1258,6 +1258,70 @@ test "gpu settings state queue admission and workers that fit" {
         let w_lo = ba_commands.engine_os.workers_that_fit(64u64, 2000u64, 1000u64, 3000u64)
         assert w_hi >= w_lo
         assert w_hi > 0u64
+        cleanup(tmp)
+    }
+}
+
+
+test "checkpoint restore bumps restore epoch only when document diverged" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("epoch")
+        let .Ok(ctx) = ba_commands.make_context("epoch", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        assert create_cube_obj(mut ctx, "Cube", 1.0f32)
+        let .Ok(cam_data) = ctx.engine.create(.Camera, "CamData") else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let .Ok(_) = ctx.engine.create_object("Camera", .Some(cam_data)) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let cp = ctx.engine.checkpoint()
+        let epoch0 = ctx.engine.restore_epoch
+        match ctx.engine.restore(cp) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch0
+        match ctx.engine.frame_set_subframe(7i32, 0.0f32) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        match ctx.engine.restore(cp) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch0 + 1u64
+        assert ctx.engine.frame() == cp.doc.scenes[0u64].frame_current
+        let epoch1 = ctx.engine.restore_epoch
+        match ba_commands.render.views.capture(
+            mut ctx.engine,
+            1i32,
+            .Some("Camera"),
+            .None,
+            [32u32, 24u32],
+        ) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch1
+        let cp2 = ctx.engine.checkpoint()
+        let dg = ctx.engine.doc_gen
+        let ar = ctx.engine.authored_rev_val
+        assert create_cube_obj(mut ctx, "Other", 1.0f32)
+        match ctx.engine.restore(cp2) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch1 + 1u64
+        assert ctx.engine.doc_gen == dg
+        assert ctx.engine.authored_rev_val == ar
         cleanup(tmp)
     }
 }

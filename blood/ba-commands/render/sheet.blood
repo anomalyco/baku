@@ -2305,7 +2305,7 @@ priv fn render_one_sheet_tile(
     .Ok((img, meta))
 }
 
-priv fn shot_cache_key(
+pub fn shot_cache_key(
     e: ba_commands.dom.NativeEngine,
     frame: i32,
     shot_idx: Option<u64>,
@@ -2316,6 +2316,7 @@ priv fn shot_cache_key(
     engine: Option<str>,
     simplify: i32,
     mode: str,
+    device: str,
 ) -> u64 needs { std.sys.Fs } {
     let stamp = ba_commands.shots.external_stamp(e)
     let h0 = ba_commands.jv.fnv1a64_u64(14695981039346656037u64, stamp)
@@ -2336,7 +2337,8 @@ priv fn shot_cache_key(
         .None => ba_commands.jv.fnv1a64_str(h6, "scene"),
     }
     let h8 = ba_commands.jv.fnv1a64_u64(h7, simplify.to_i64().to_u64())
-    ba_commands.jv.fnv1a64_str(h8, mode)
+    let h9 = ba_commands.jv.fnv1a64_str(h8, mode)
+    ba_commands.jv.fnv1a64_str(h9, ba_commands.jv.upper(device))
 }
 
 priv fn isolate_requested(params: std.json.Value) -> bool {
@@ -2412,6 +2414,15 @@ priv fn isolate_target_list(params: std.json.Value) -> Vec<str> {
     }
 }
 
+priv fn sheet_touch_engine(mut e: ba_commands.dom.NativeEngine) {
+    e.doc_gen = std.u64.saturating_add(e.doc_gen, 1u64)
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
+    e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+    e.eval_dirty = true
+    e.cached_snap = .None
+    e.cached_save_rev = 0u64
+}
+
 priv fn handle_scene_sheet(
     mut ctx: ba_commands.state.CommandContext,
     params: std.json.Value,
@@ -2431,6 +2442,7 @@ priv fn handle_scene_sheet(
         ) {
             .Ok(g) => {
                 guard_opt = .Some(g)
+                sheet_touch_engine(mut ctx.engine)
             }
             .Err(e) => return .Err(e),
         }
@@ -2444,6 +2456,7 @@ priv fn handle_scene_sheet(
     match guard_opt {
         .Some(g) => {
             ba_commands.render.isolate.restore(mut ctx.engine, g)
+            sheet_touch_engine(mut ctx.engine)
         }
         .None => {}
     }
@@ -2521,7 +2534,7 @@ priv fn scene_sheet_go(
     let engine_opt: Option<str> = .None
     let simplify: i32 = -1i32
     if mode == "scene" {
-        engine_opt = .None
+        engine_opt = .Some(scene_engine.clone())
         simplify = -1i32
     } else {
         if !ba_commands.render.core.is_preview_preset(mode) {
@@ -2842,6 +2855,7 @@ priv fn scene_sheet_go(
                 engine_opt.clone(),
                 simplify,
                 mode,
+                device_req,
             ))
         } else {
             .None

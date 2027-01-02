@@ -843,7 +843,11 @@ priv fn render_body(
     cam_source: str,
     auto_camera: bool,
 ) -> Result<RenderedFrame, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let keep_doc_gen = ctx.engine.doc_gen
+    let keep_authored_rev = ctx.engine.authored_rev_val
     shim_res(move ctx.engine.frame_set_subframe(ov.frame, ov.subframe), "frame")?
+    ctx.engine.doc_gen = keep_doc_gen
+    ctx.engine.authored_rev_val = keep_authored_rev
     let raw_w = if ov.width > 0u32 { ov.width } else { 1920u32 }
     let raw_h = if ov.height > 0u32 { ov.height } else { 1080u32 }
     let w = scale_dim(raw_w, ov.percentage)
