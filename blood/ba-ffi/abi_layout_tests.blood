@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Exhaustive C11 ABI layout verification for all 102 baku.h structs and all 352 BaHostApi slots.
+// Exhaustive C11 ABI layout verification for all 102 baku.h structs and all 356 BaHostApi slots.
 namespace ba_ffi
 
 test "abi layout structs batch 1" {
@@ -1250,10 +1250,10 @@ test "abi layout structs batch 3" {
     assert std.mem.offset_of<BaBoneDef>("roll") == 36u64
 }
 
-test "abi layout BaHostApi all 352 slots" {
-    assert std.mem.size_of<BaHostApi>() == 2824u64
+test "abi layout BaHostApi all 356 slots" {
+    assert std.mem.size_of<BaHostApi>() == 2856u64
     assert std.mem.align_of<BaHostApi>() == 8u64
-    assert std.mem.size_of<BaHostApi>() == 8u64 + 352u64 * 8u64
+    assert std.mem.size_of<BaHostApi>() == 8u64 + 356u64 * 8u64
     assert BA_HOST_ABI_VERSION == 3u32
     assert std.mem.size_of<BaLiquidOptions>() == 92u64
     assert BA_LIQUID_HAS_CLOSING_ITERS == 128u32
@@ -1631,5 +1631,9 @@ test "abi layout BaHostApi all 352 slots" {
     assert std.mem.offset_of<BaHostApi>("scene_extrude_2d") == 2800u64
     assert std.mem.offset_of<BaHostApi>("material_set_extras_json") == 2808u64
     assert std.mem.offset_of<BaHostApi>("material_get_extras_json") == 2816u64
+    assert std.mem.offset_of<BaHostApi>("curves_read") == 2824u64
+    assert std.mem.offset_of<BaHostApi>("mesh_vertex_group_names") == 2832u64
+    assert std.mem.offset_of<BaHostApi>("mesh_read_vertex_group") == 2840u64
+    assert std.mem.offset_of<BaHostApi>("mesh_read_attribute") == 2848u64
 }
 

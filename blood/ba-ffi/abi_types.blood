@@ -91,9 +91,9 @@ pub const BA_SWEEP_CLOSED: u32 = 2u32
 pub const BA_EXTRUDE_CAPS: u32 = 1u32
 
 /// Number of function-pointer slots in `BaHostApi` (excluding the 8-byte header).
-pub const BA_HOST_API_SLOT_COUNT: u64 = 352u64
-/// Exact byte size of `BaHostApi` on 64-bit targets: 8 + 352 * 8 = 2824.
-pub const BA_HOST_API_SIZE: u64 = 2824u64
+pub const BA_HOST_API_SLOT_COUNT: u64 = 356u64
+/// Exact byte size of `BaHostApi` on 64-bit targets: 8 + 356 * 8 = 2856.
+pub const BA_HOST_API_SIZE: u64 = 2856u64
 /// Bitmask of all valid `BaLiquidOptions.flags` bits (through bit 8).
 pub const BA_LIQUID_KNOWN_FLAGS: u32 = 511u32
 
@@ -1833,7 +1833,7 @@ pub struct BaBoneDef {
     pub roll: f32
 }
 
-/// Exact `BaHostApi` v3 layout: 8-byte header + 352 function-pointer slots (2824 bytes, align 8).
+/// Exact `BaHostApi` v3 layout: 8-byte header + 356 function-pointer slots (2856 bytes, align 8).
 @repr(C)
 pub struct BaHostApi {
     pub abi_version: u32
@@ -2190,6 +2190,10 @@ pub struct BaHostApi {
     pub scene_extrude_2d: u64
     pub material_set_extras_json: u64
     pub material_get_extras_json: u64
+    pub curves_read: u64
+    pub mesh_vertex_group_names: u64
+    pub mesh_read_vertex_group: u64
+    pub mesh_read_attribute: u64
 }
 
 pub fn BaBytes.empty() -> BaBytes {

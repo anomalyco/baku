@@ -1115,3 +1115,44 @@ test "material glTF extras typed setters merge remove clear parse and hollow tub
         s.lint()?
     }
 }
+test "curves vertex groups and attributes read back" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let hemp = s.material("Hemp", Pbr {})?
+        let rope = s.curves("Rope", hemp, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 2.0], [0.5, 0.25, 0.5, 0.25, 0.125], [0u32, 2u32, 5u32])?
+        let _ = rope.curves_attribute("age", .Strand, 1u32, [3.0, 4.0])?
+        let c = rope.read_curves()?
+        assert c.positions.len() == 15u64 && c.positions[14u64] == 2.0
+        assert c.radii.len() == 5u64 && c.radii[4u64] == 0.125
+        assert c.offsets.len() == 3u64 && c.offsets[1u64] == 2u32 && c.offsets[2u64] == 5u32
+        let age = rope.read_curves_attribute("age")?
+        assert age.domain is .Strand && age.width == 1u32 && age.values[1u64] == 4.0
+
+        let xyz: Vec<f32> = []
+        let weights: Vec<f32> = []
+        let idx: Vec<u32> = []
+        for i in 0u64..24u64 {
+            xyz.push(i.to_f32())
+            xyz.push((i % 2u64).to_f32())
+            xyz.push(0.0)
+            weights.push(if i < 12u64 { 1.0 } else { 0.5 })
+            idx.push(i.to_u32())
+        }
+        let flag = s.mesh("Flag", xyz.view_of(), idx.view_of())?
+        assert flag.vertex_groups()?.len() == 0u64
+        let _ = flag.vertex_group("Pin", weights.view_of())?
+        let _ = flag.attribute("wet", .Point, 1u32, weights.view_of())?
+        let names = flag.vertex_groups()?
+        assert names.len() == 1u64 && names[0u64] == "Pin"
+        let pin = flag.read_vertex_group("Pin")?
+        assert pin.len() == 24u64 && pin[0u64] == 1.0 && pin[23u64] == 0.5
+        let wet = flag.read_attribute("wet")?
+        assert wet.domain is .Point && wet.width == 1u32 && wet.values.len() == 24u64 && wet.values[23u64] == 0.5
+
+        let missing = try { let _ = flag.read_vertex_group("Nope")?; BA_OK } catch { BaError { status } => status }
+        assert missing == BA_INVALID_ARGUMENT
+        let wrong = try { let _ = flag.read_curves()?; BA_OK } catch { BaError { status } => status }
+        assert wrong == BA_INVALID_ARGUMENT
+    }
+}

@@ -778,6 +778,10 @@ pub extern service Baku {
     fn scene_extrude_2d(scene: u64, name: std.ffi.CStr, @ptr outline: [f32], outline_count: std.ffi.CSize, @ptr holes: Option<[f32]>, total_hole_points: std.ffi.CSize, @ptr hole_lengths: Option<[u32]>, hole_count: std.ffi.CSize, z0: f32, depth: f32, bevel: f32, bevel_segments: u32, flags: u32, mut out_id: u32) -> i32 = "ba_scene_extrude_2d";
     fn material_set_extras_json(scene: u64, mat_id: u32, json: std.ffi.CStr, merge: u32) -> i32 = "ba_material_set_extras_json";
     fn material_get_extras_json(scene: u64, mat_id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_material_get_extras_json";
+    fn curves_read(scene: u64, id: u32, @ptr mut xyz: Option<[f32]>, @ptr mut radii: Option<[f32]>, @ptr mut offsets: Option<[u32]>, mut count: u64, mut strands: u64) -> i32 = "ba_curves_read";
+    fn mesh_vertex_group_names(scene: u64, id: u32, mut out: [u8], mut out_len: u64) -> i32 = "ba_mesh_vertex_group_names";
+    fn mesh_read_vertex_group(scene: u64, id: u32, name: std.ffi.CStr, mut out_weights: [f32], mut out_len: u64) -> i32 = "ba_mesh_read_vertex_group";
+    fn mesh_read_attribute(scene: u64, id: u32, name: std.ffi.CStr, mut domain: u32, mut width: u32, mut out_values: [f32], mut out_floats: u64) -> i32 = "ba_mesh_read_attribute";
     fn light_find(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_light_find";
     fn light_name(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_light_name";
     fn light_as_object(scene: u64, id: u32, mut out_obj_id: u32) -> i32 = "ba_light_as_object";

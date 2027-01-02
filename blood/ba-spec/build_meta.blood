@@ -11,7 +11,7 @@ pub const BUILD_COMMIT_TIME: str = ""
 pub const FARM_COMMIT: str = "unknown"
 
 pub const HOST_ABI_VERSION: u32 = 3u32
-pub const HOST_API_STRUCT_SIZE: u32 = 2824u32
+pub const HOST_API_STRUCT_SIZE: u32 = 2856u32
 
 pub fn version_line() -> str {
     "ba ${BUILD_VERSION} (${BUILD_COMMIT} ${BUILD_DATE})\n"

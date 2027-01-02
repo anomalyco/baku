@@ -866,6 +866,102 @@ priv fn mesh_data(o: Obj, evaluated: u32) -> MeshData needs { Baku } fails { BaE
     MeshData { info: info[0], positions, uvs, face_offsets, corner_points, face_materials, face_flat, triangles, triangle_faces, sharp_edges }
 }
 
+/// The strands of a curves object in its own space, laid out as `Scene.curves` takes them.
+pub struct CurvesData {
+    /// x, y, z per point.
+    pub positions: Vec<f32>
+    pub radii: Vec<f32>
+    /// Strand `i` has the points `offsets[i]` to `offsets[i + 1]`.
+    pub offsets: Vec<u32>
+}
+/// Read the strands of a curves object as they are stored.
+pub fn Obj.read_curves(o: Obj) -> CurvesData needs { Baku } fails { BaError } {
+    let p: Option<[f32]> = .None
+    let r: Option<[f32]> = .None
+    let f: Option<[u32]> = .None
+    let count = 0u64
+    let strands = 0u64
+    expect_ok(Baku.curves_read(o.scene.handle, o.id, mut p, mut r, mut f, mut count, mut strands))?
+    let positions: Vec<f32> = Vec.filled(count * 3u64, 0.0f32)
+    let radii: Vec<f32> = Vec.filled(count, 0.0f32)
+    let offsets: Vec<u32> = Vec.filled(strands + 1u64, 0u32)
+    p = .Some { value: std.Vec.view_of_mut(mut positions) }
+    r = .Some { value: std.Vec.view_of_mut(mut radii) }
+    f = .Some { value: std.Vec.view_of_mut(mut offsets) }
+    expect_ok(Baku.curves_read(o.scene.handle, o.id, mut p, mut r, mut f, mut count, mut strands))?
+    CurvesData { positions, radii, offsets }
+}
+
+/// Names of the vertex groups of a mesh.
+pub fn Obj.vertex_groups(o: Obj) -> Vec<str> needs { Baku } fails { BaError } {
+    fetch_nul_list { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.mesh_vertex_group_names(o.scene.handle, o.id, mut view, mut n)
+    } }?
+}
+
+/// One weight per vertex, 0 where the group has none.
+pub fn Obj.read_vertex_group(o: Obj, name: str) -> Vec<f32> needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        let nm = cstr(name)?
+        let buf: Vec<f32> = Vec.filled(16u64, 0.0f32)
+        let n = 0u64
+        let st = Baku.mesh_read_vertex_group(o.scene.handle, o.id, nm, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0.0f32)
+            expect_ok(Baku.mesh_read_vertex_group(o.scene.handle, o.id, nm, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+        buf.truncate(n)
+        buf
+    }
+}
+
+/// An attribute read back: `width` floats per element of its domain.
+pub struct AttrData {
+    pub domain: Domain
+    pub width: u32
+    pub values: Vec<f32>
+}
+/// An attribute of a curves object read back.
+pub struct CurvesAttrData {
+    pub domain: CurveDomain
+    pub width: u32
+    pub values: Vec<f32>
+}
+priv fn attr_data(o: Obj, name: str) -> (u32, u32, Vec<f32>) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        let nm = cstr(name)?
+        let buf: Vec<f32> = Vec.filled(16u64, 0.0f32)
+        let n = 0u64
+        let d = 0u32
+        let w = 0u32
+        let st = Baku.mesh_read_attribute(o.scene.handle, o.id, nm, mut d, mut w, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0.0f32)
+            expect_ok(Baku.mesh_read_attribute(o.scene.handle, o.id, nm, mut d, mut w, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+        buf.truncate(n)
+        (d, w, buf)
+    }
+}
+/// Read any named attribute of a mesh or point cloud. Integers read as numbers,
+/// colors as linear RGBA.
+pub fn Obj.read_attribute(o: Obj, name: str) -> AttrData needs { Baku } fails { BaError } {
+    let (d, width, values) = attr_data(o, name)?
+    let domain: Domain = match d { 0u32 => .Point, 1u32 => .Corner, 2u32 => .Face, _ => .Edge }
+    AttrData { domain, width, values }
+}
+/// Read a named attribute of a curves object.
+pub fn Obj.read_curves_attribute(o: Obj, name: str) -> CurvesAttrData needs { Baku } fails { BaError } {
+    let (d, width, values) = attr_data(o, name)?
+    let domain: CurveDomain = if d == 0u32 { .Point } else { .Strand }
+    CurvesAttrData { domain, width, values }
+}
+
 /// Remove an object from this scene.
 pub fn Scene.object_remove(s: Scene, o: Obj) needs { Baku } fails { BaError } {
     same(s, o.scene)?
