@@ -2245,7 +2245,7 @@ priv fn render_one_sheet_tile(
                     samples,
                     engine.clone(),
                     simplify,
-                    camera.clone(),
+                    .Some(vc.object_name.clone()),
                 )
                 let img = match img_res {
                     .Ok(i) => i,
