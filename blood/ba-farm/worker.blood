@@ -1468,7 +1468,7 @@ pub fn worker_link_flush_tx_nb(mut link: WorkerLink) -> bool needs { FarmTranspo
             },
             .Ok(.None) => {
                 let now = worker_now_ms()
-                if link.tx_since_ms > 0u64 && now.saturating_sub(link.tx_since_ms) > WRITER_TIMEOUT_MS {
+                if link.tx_since_ms > 0u64 && now.saturating_sub(link.tx_since_ms) >= WRITER_TIMEOUT_MS {
                     worker_link_close_control(link.conn)
                     return false
                 }
@@ -1536,10 +1536,17 @@ priv fn worker_link_reply_ping_nb(mut link: WorkerLink, m: WorkerMsg) -> bool ne
     worker_link_send_heartbeat_nb(mut link, pong)
 }
 
-pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs { FarmTransport } fails { FarmError } {
+pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     while link.tx_off < link.tx_buf.len() {
+        let now = worker_now_ms()
+        let elapsed = if link.tx_since_ms > 0u64 { now.saturating_sub(link.tx_since_ms) } else { 0u64 }
+        if elapsed >= WRITER_TIMEOUT_MS {
+            worker_link_close_control(link.conn)
+            fail farm_err(.Timeout, "timed out draining queued control heartbeat")
+        }
+        let rem_ms = WRITER_TIMEOUT_MS - elapsed
         let total = link.tx_buf.len()
-        let n = try { FarmTransport.write(link.stream, link.tx_buf[link.tx_off..total], WRITER_TIMEOUT_MS.to_i64())? } catch {
+        let n = try { FarmTransport.write(link.stream, link.tx_buf[link.tx_off..total], rem_ms.to_i64())? } catch {
             TransportError { kind, code, message } => {
                 worker_link_close_control(link.conn)
                 fail worker_tp_conv(kind, code, message)
@@ -1550,6 +1557,7 @@ pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs {
             fail farm_err(.Closed, "peer stopped accepting stream bytes")
         }
         link.tx_off = link.tx_off + n
+        link.tx_since_ms = worker_now_ms()
     }
     if link.tx_buf.len() > 0u64 {
         link.tx_buf = Vec.new<u8>()
@@ -1561,7 +1569,7 @@ pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs {
     link.send_seq = link.send_seq + 1u64
 }
 
-pub fn worker_link_send_msg(mut link: WorkerLink, m: WorkerMsg) -> () needs { FarmTransport } fails { FarmError } {
+pub fn worker_link_send_msg(mut link: WorkerLink, m: WorkerMsg) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let body = worker_msg_body(m)
     worker_link_send(mut link, m.tag, body)?
 }
@@ -1740,7 +1748,13 @@ pub fn worker_link_send_ping(mut link: WorkerLink, active: Vec<Id16>) -> () need
     worker_link_send_msg(mut link, ping)?
 }
 
-pub fn worker_link_reply_ping(mut link: WorkerLink, m: WorkerMsg) -> () needs { FarmTransport } fails { FarmError } {
+pub fn worker_link_reply_ping(mut link: WorkerLink, m: WorkerMsg) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    if link.session_active {
+        if !worker_link_reply_ping_nb(mut link, m) {
+            fail farm_err(.Closed, "home control stream write failed")
+        }
+        return
+    }
     let pong = WorkerMsg { tag: 7u8, n1: m.n1, ids: m.ids.clone(), ..m.clone() }
     worker_link_send_msg(mut link, pong)?
 }
@@ -1784,7 +1798,7 @@ pub fn worker_link_poll_actionable(mut link: WorkerLink) -> u8 needs { FarmTrans
     }
 }
 
-pub fn worker_link_pump_ping(mut link: WorkerLink, m: WorkerMsg) -> () needs { FarmTransport } fails { FarmError } {
+pub fn worker_link_pump_ping(mut link: WorkerLink, m: WorkerMsg) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     if m.tag == 6u8 {
         worker_link_reply_ping(mut link, m)?
     }
@@ -1890,7 +1904,7 @@ pub fn worker_cache_root(cache: view std.sync.Shared<std.sync.Mutex<CasState>>) 
     cache.with_mutex { mut st => st.root.clone() }
 }
 
-pub fn worker_send_cache_report(mut link: WorkerLink, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, offer: Id16) -> () needs { FarmOs, FarmTransport } fails { FarmError } {
+pub fn worker_send_cache_report(mut link: WorkerLink, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, offer: Id16) -> () needs { FarmOs, FarmTransport, std.sys.Clock } fails { FarmError } {
     if !link.metered { return }
     let st = cas_stats(cache)?
     let cm = WorkerMsg { tag: 34u8, offer: offer, n1: st.used_bytes, n2: st.budget_bytes, n3: st.evictions, ..WorkerMsg.empty() }
@@ -2003,7 +2017,6 @@ pub fn worker_bulk_send_single(mut link: WorkerLink, w: WorkerState, mut ss: Wor
 priv fn worker_accept_stream_keepalive(mut link: WorkerLink, mode: u32,
     timeout_ms: u64) -> (u64, bool) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let last_io = worker_now_ms()
-    let next_ping = last_io + HEARTBEAT_MS
     loop {
         let now = worker_now_ms()
         if worker_conn_closed(link.conn) {
@@ -2012,14 +2025,17 @@ priv fn worker_accept_stream_keepalive(mut link: WorkerLink, mode: u32,
         if now.saturating_sub(last_io) > timeout_ms {
             fail farm_err(.Timeout, "timed out waiting for a bulk stream")
         }
-        if now >= next_ping {
-            let active = Vec.new<Id16>()
-            worker_link_send_ping(mut link, active)?
-            link.last_ping_ms = now
-            next_ping = now + HEARTBEAT_MS
+        if !worker_link_flush_tx_nb(mut link) {
+            fail farm_err(.Closed, "home control stream write failed")
         }
+        if now >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+            if !worker_link_send_ping_nb(mut link) {
+                fail farm_err(.Closed, "home control stream write failed")
+            }
+        }
+        let slice_ms: i64 = if link.tx_off < link.tx_buf.len() { 250i64 } else { HEARTBEAT_MS.to_i64() }
         let res: Result<Option<(u64, bool)>, TransportError> = try {
-            let acc = FarmTransport.accept_stream(link.conn, mode, HEARTBEAT_MS.to_i64())?
+            let acc = FarmTransport.accept_stream(link.conn, mode, slice_ms)?
             .Ok(.Some((acc.0, acc.1)))
         } catch {
             TransportError { kind, code, message } => {
@@ -2040,12 +2056,6 @@ priv fn worker_accept_stream_keepalive(mut link: WorkerLink, mode: u32,
                 if now2.saturating_sub(last_io) > timeout_ms {
                     fail farm_err(.Timeout, "timed out waiting for a bulk stream")
                 }
-                if now2 >= next_ping {
-                    let active = Vec.new<Id16>()
-                    worker_link_send_ping(mut link, active)?
-                    link.last_ping_ms = now2
-                    next_ping = now2 + HEARTBEAT_MS
-                }
                 continue
             },
             .Err(e) => {
@@ -2061,7 +2071,6 @@ priv fn worker_bulk_read_keepalive(mut link: WorkerLink, stream: u64, len: u64,
     let buf = Vec.filled<u8>(len, 0u8)
     let done: u64 = 0u64
     let last_io = worker_now_ms()
-    let next_ping = last_io + HEARTBEAT_MS
     while done < len {
         let now = worker_now_ms()
         if worker_conn_closed(link.conn) {
@@ -2070,14 +2079,17 @@ priv fn worker_bulk_read_keepalive(mut link: WorkerLink, stream: u64, len: u64,
         if now.saturating_sub(last_io) > idle_ms {
             fail farm_err(.Timeout, "bulk transfer idle timeout")
         }
-        if now >= next_ping {
-            let active = Vec.new<Id16>()
-            worker_link_send_ping(mut link, active)?
-            link.last_ping_ms = now
-            next_ping = now + HEARTBEAT_MS
+        if !worker_link_flush_tx_nb(mut link) {
+            fail farm_err(.Closed, "home control stream write failed")
         }
+        if now >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+            if !worker_link_send_ping_nb(mut link) {
+                fail farm_err(.Closed, "home control stream write failed")
+            }
+        }
+        let slice_ms: i64 = if link.tx_off < link.tx_buf.len() { 250i64 } else { HEARTBEAT_MS.to_i64() }
         let res: Result<Option<u64>, TransportError> = try {
-            let n = FarmTransport.read(stream, mut buf[done..len], HEARTBEAT_MS.to_i64())?
+            let n = FarmTransport.read(stream, mut buf[done..len], slice_ms)?
             if n == 0u64 { .Ok(.Some(0u64)) } else { .Ok(.Some(n)) }
         } catch {
             TransportError { kind, code, message } => {
@@ -2101,12 +2113,6 @@ priv fn worker_bulk_read_keepalive(mut link: WorkerLink, stream: u64, len: u64,
                 let now2 = worker_now_ms()
                 if now2.saturating_sub(last_io) > idle_ms {
                     fail farm_err(.Timeout, "bulk transfer idle timeout")
-                }
-                if now2 >= next_ping {
-                    let active = Vec.new<Id16>()
-                    worker_link_send_ping(mut link, active)?
-                    link.last_ping_ms = now2
-                    next_ping = now2 + HEARTBEAT_MS
                 }
                 continue
             },
@@ -2546,7 +2552,7 @@ pub fn worker_diag_fields(detail: str) -> (Option<u32>, Option<u32>) needs {} {
     (d_exit, d_sig)
 }
 
-pub fn worker_send_failed(mut link: WorkerLink, attempt: Id16, reason: u8, detail: str) -> () needs { FarmTransport } fails { FarmError } {
+pub fn worker_send_failed(mut link: WorkerLink, attempt: Id16, reason: u8, detail: str) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let m = WorkerMsg.empty()
     if detail.len() == 0u64 {
         let failed = WorkerMsg { tag: 23u8, attempt: attempt, reason: reason, has_diag: false, ..m }
@@ -2571,11 +2577,10 @@ pub fn worker_expect_release(mut link: WorkerLink, w: WorkerState, mut ss: Worke
         if worker_conn_closed(link.conn) { fail farm_err(.Closed, "home connection closed while waiting for release") }
         let pre = worker_now_ms()
         if pre >= deadline { fail farm_err(.Timeout, "release deadline exceeded") }
-        if pre >= link.last_ping_ms + HEARTBEAT_MS {
-            let active = Vec.new<Id16>()
-            let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
-            if !sent { fail farm_err(.Closed, "home connection closed while waiting for release") }
-            link.last_ping_ms = pre
+        if pre >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+            if !worker_link_send_ping_nb(mut link) {
+                fail farm_err(.Closed, "home connection closed while waiting for release")
+            }
         }
         let r = worker_link_recv(mut link, 250i64)?
         let now = worker_now_ms()
@@ -3274,7 +3279,7 @@ pub fn worker_stage_cleanup(fd: i32, path: str) needs { FarmOs, std.sys.Fs } {
     worker_fs_remove(path)
 }
 
-pub fn worker_stage_fail(mut link: WorkerLink, offer: Id16, detail: str) -> () needs { FarmTransport } fails { FarmError } {
+pub fn worker_stage_fail(mut link: WorkerLink, offer: Id16, detail: str) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     worker_send_failed(mut link, offer, Reason.code(.Failed), detail)?
 }
 
@@ -4223,11 +4228,8 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
             worker_accept_poll_inner(mut link, w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone(), true)
             if worker_conn_closed(link.conn) { return 1 }
             let pre = worker_now_ms()
-            if pre >= link.last_ping_ms + HEARTBEAT_MS {
-                let active = Vec.new<Id16>()
-                let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
-                if !sent { return 1 }
-                link.last_ping_ms = pre
+            if pre >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+                if !worker_link_send_ping_nb(mut link) { return 1 }
             }
             let wait: i64 = if pre >= deadline {
                 0i64
@@ -4790,21 +4792,15 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
     if now > link.last_recv_ms + 9000u64 {
         return 2u8
     }
-    if now >= link.last_ping_ms + HEARTBEAT_MS {
-        let active = Vec.new<Id16>()
-        let sent = try {
-            worker_link_send_ping(mut link, active)?
-            if !child_stopped {
-                let prog = WorkerMsg { tag: 18u8, attempt: attempt, kind: 0u8, num: ordinal, n1: now.saturating_sub(started_ms), ..WorkerMsg.empty() }
-                worker_link_send_msg(mut link, prog)?
-            }
-            link.last_ping_ms = worker_now_ms()
-            true
-        } catch {
-            FarmError { .. } => false,
-        }
-        if !sent {
+    if now >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+        if !worker_link_send_ping_nb(mut link) {
             return 2u8
+        }
+        if !child_stopped && link.tx_off >= link.tx_buf.len() {
+            let prog = WorkerMsg { tag: 18u8, attempt: attempt, kind: 0u8, num: ordinal, n1: now.saturating_sub(started_ms), ..WorkerMsg.empty() }
+            if !worker_link_send_heartbeat_nb(mut link, prog) {
+                return 2u8
+            }
         }
     }
     let .Some(m) = msg_opt else {
@@ -4909,10 +4905,10 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
         if now > link.last_recv_ms + 9000u64 {
             fail farm_err(.Timeout, "home connection timed out during offer")
         }
-        if now >= link.last_ping_ms + HEARTBEAT_MS {
-            let active = Vec.new<Id16>()
-            worker_link_send_ping(mut link, active)?
-            link.last_ping_ms = now
+        if now >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+            if !worker_link_send_ping_nb(mut link) {
+                fail farm_err(.Closed, "home control stream write failed")
+            }
         }
         if maybe_msg is .None {
             if worker_conn_closed(link.conn) {
@@ -5210,11 +5206,10 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
             if worker_conn_closed(link.conn) { fail farm_err(.Closed, "connection closed during outbox flush") }
             let pre = worker_now_ms()
             if pre >= deadline { fail farm_err(.Timeout, "flush feedback deadline exceeded") }
-            if pre >= link.last_ping_ms + HEARTBEAT_MS {
-                let active = Vec.new<Id16>()
-                let sent = try { worker_link_send_ping(mut link, active)?; true } catch { FarmError { .. } => false }
-                if !sent { fail farm_err(.Closed, "connection closed during outbox flush") }
-                link.last_ping_ms = pre
+            if pre >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+                if !worker_link_send_ping_nb(mut link) {
+                    fail farm_err(.Closed, "connection closed during outbox flush")
+                }
             }
             let left = deadline - pre
             let wait: i64 = if left > 250u64 { 250i64 } else { left.to_i64() }
@@ -6237,10 +6232,10 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
         if now > link.last_recv_ms + 9000u64 {
             fail farm_err(.Timeout, "home connection timed out")
         }
-        if now >= link.last_ping_ms + HEARTBEAT_MS {
-            let active = Vec.new<Id16>()
-            worker_link_send_ping(mut link, active)?
-            link.last_ping_ms = now
+        if now >= link.last_ping_ms.saturating_add(HEARTBEAT_MS) {
+            if !worker_link_send_ping_nb(mut link) {
+                fail farm_err(.Closed, "home control stream write failed")
+            }
         }
         if maybe is .None {
             if worker_conn_closed(link.conn) {
