@@ -32,7 +32,8 @@ pub struct ProviderConfig { pub name: str, pub api_key_env: str, pub r#namespace
     pub adapter: ProviderAdapter, pub presets: Vec<ProviderPreset>, pub default_presets: Vec<str>, pub limits: ProviderLimits }
 pub struct ProviderRecord { pub config: ProviderConfig, pub project: str }
 pub struct LaunchSpec { pub tag: str, pub idempotency_key: str, pub preset: ProviderPreset, pub image: str, pub join_token: str,
-    pub region_name: str, pub volume_id: str, pub volume_mount: str, pub env_extra: Vec<(str, str)> }
+    pub region_name: str, pub volume_id: str, pub volume_mount: str, pub env_extra: Vec<(str, str)>,
+    pub expires_at_s: u64 = 0u64, pub now_s: u64 = 0u64 }
 pub fn provider_kind_from_name(name: str) -> Option<ProviderKind> {
     match name { "runpod" => .Some(.Runpod), "shadeform" => .Some(.Shadeform), "huggingface" => .Some(.Huggingface), "custom" => .Some(.Custom), _ => .None }
 }
@@ -398,7 +399,21 @@ pub fn provider_build_create(cfg: ProviderConfig, spec: LaunchSpec, api_key: str
         for pair in body.volume_constants.clone() { cp_jb_const(mut b, pair.0.clone(), pair.1)? }
     }
     for pair in body.constants.clone() { cp_jb_const(mut b, pair.0.clone(), pair.1)? }
-    match body.expiry.clone() { .Rfc3339(_) => {}, .Unix(_) => {}, .SingleAttempt { attempts, .. } => { cp_jb_u64(mut b, attempts, 1u64)? } }
+    let rem: Option<u64> = if spec.expires_at_s > 0u64 && spec.expires_at_s > spec.now_s { .Some(spec.expires_at_s - spec.now_s) } else { .None }
+    match body.expiry.clone() {
+        .Rfc3339(p) => { if rem is .Some(_) { cp_jb_str(mut b, p, cp_format_rfc3339(spec.expires_at_s)?)? } },
+        .Unix(p) => { if rem is .Some(_) { cp_jb_u64(mut b, p, spec.expires_at_s)? } },
+        .SingleAttempt { attempts, schedule_s, runtime_s } => {
+            cp_jb_u64(mut b, attempts, 1u64)?; if rem is .Some(rv) {
+                if rv <= 5u64 { return .Err(cp_err(.Invalid, "insufficient time left to schedule job")) }
+                let queue = rv / 3u64
+                if queue < 5u64 { queue = 5u64 }
+                if queue > 120u64 { queue = 120u64 }
+                cp_jb_u64(mut b, schedule_s, queue)?
+                cp_jb_u64(mut b, runtime_s, rv - queue)?
+            }
+        },
+    }
     match body.budget.clone() {
         .Some(.Usd(p)) => { let v = cp_reserve_micro(cfg.clone(), preset.ceiling_rate_micro)?; cp_jb_str(mut b, p, provider_format_usd(v))? },
         .Some(.MicroUsd(p)) => { let v = cp_reserve_micro(cfg.clone(), preset.ceiling_rate_micro)?; cp_jb_u64(mut b, p, v)? }, .None => {},

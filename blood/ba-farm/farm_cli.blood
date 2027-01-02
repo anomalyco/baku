@@ -622,8 +622,10 @@ priv fn cf_farm_up(env: FarmEnv, g: cf_Globals, args: Vec<str>) -> Result<str, F
         std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.Tls } {
     let pair = cf_split_args(args, false, false)?; let f = pair.0; let _r = cf_flags_take(mut f, "--require-extensions"); let _b = cf_flags_take(mut f, "--bake-actors")
     let raw_exts = f.ext.clone(); let sel = cf_selection_from_flags(mut f, "")?; cf_check_region_env(env.clone(), sel.clone())?
-    for spec in raw_exts { let es = cf_ext_parse_source(spec.clone())?; let _ = ext_reg_add(env.clone(), es.id, es.source, es.target)? }
+    let parsed_exts = Vec.new<ExtSource>()
+    for spec in raw_exts { parsed_exts.push(cf_ext_parse_source(spec.clone())?) }
     let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), sel.dry_run); if sel.dry_run { return pool_estimate(env, opts) }
+    for es in parsed_exts { let _ = ext_reg_add(env.clone(), es.id, es.source, es.target)? }
     let res = pool_up(env, opts)?; .Ok(res.json) }
 priv fn cf_farm_control(env: FarmEnv, verb: str, args: Vec<str>) -> Result<str, FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random,

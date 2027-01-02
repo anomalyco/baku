@@ -356,8 +356,10 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
         if a == "--" { break }
         if a == "-h" || a == "--help" { cf_print_text(cf_help_farm()); return 0 }
     }; let pair = match cf_split_args(args.clone(), true, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
-    let f = pair.0; let tokens = pair.1; let invite_opt = cf_flags_take(mut f, "--invite"); let cloud_only = false; let sel = cfr_sel_new(); if invite_opt is .Some(_) {
-        cloud_only = cf_flags_take(mut f, "--cloud-only").is_some(); let _force = cf_flags_take(mut f, "--force-cloud"); let _dry = cf_flags_take(mut f, "--dry-run")
+    let f = pair.0; let tokens = pair.1; let invite_opt = cf_flags_take(mut f, "--invite"); let cloud_only = false; let sel = cfr_sel_new(); let manual_dry = false
+    if invite_opt is .Some(_) {
+        cloud_only = cf_flags_take(mut f, "--cloud-only").is_some(); let _force = cf_flags_take(mut f, "--force-cloud")
+        let dr = cf_flags_take(mut f, "--dry-run"); manual_dry = dr.is_some()
         match cf_flags_finish(f.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }
     } else {
         if cf_flags_contains(f.clone(), "--cloud-only") && !cf_flags_contains(f.clone(), "--provider") {
@@ -368,7 +370,7 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
     let manual_raw = match invite_opt { .Some(v) => v, .None => "" }; let manual_count = if has_manual { std.text.split(manual_raw.clone(), ",").len() } else { 0u64 }
     let scan = match cfr_scan_tokens(tokens.clone(), cloud_only, has_manual, manual_count, sel.count) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     if !has_manual { match cf_check_region_env(env.clone(), sel.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) } }
-    if has_manual && sel.dry_run { return cf_farm_fail(farm_err(.Invalid, "--dry-run requires --provider NAME; see ba farm --help"), pretty) }
+    if has_manual && manual_dry { return cf_farm_fail(farm_err(.Invalid, "--dry-run requires --provider NAME; see ba farm --help"), pretty) }
     if !has_manual && sel.dry_run {
         let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
         return match pool_estimate(env.clone(), opts) { .Ok(js) => { cf_print_json(js, pretty); 0 }, .Err(e) => cf_farm_fail(e, pretty) }
@@ -389,8 +391,10 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
         .Ok(_) => {}, .Err(t) => return cfr_err_tuple(t, pretty),
     }
     let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
+    let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
     defer { if lease_provider.len() > 0u64 {
-        match pool_release_use(env.clone(), lease_provider.clone(), g.session.clone(), lease_kw) {
+        pool_unhold_tags(hold_fds.clone())
+        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw) {
             .Ok(_) => {}, .Err(e) => cf_write_err("warning: cloud cleanup failed: ${e.message}\n") }
     } }; if has_manual {
         ids_raw = manual_raw.clone()
@@ -399,7 +403,8 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
     } else {
         let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), false)
         let up = match pool_up(env.clone(), opts) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }; lease_provider = sel.provider.clone()
-        lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }; ids_raw = std.text.join(up.invites.clone(), ",")
+        lease_tags = up.tags.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
+        ids_raw = std.text.join(up.invites.clone(), ","); hold_fds = pool_hold_tags(env.clone(), lease_tags.clone())
         permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     }
     if cmd == "render.frame" { ba_protocol.json_obj_set(mut params_v, "farm", .Bool { value: true }) }
@@ -436,10 +441,10 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
         || cf_flags_has(f.clone(), "--volume-mount") || cf_flags_has(f.clone(), "--keep-warm")
         || cf_flags_has(f.clone(), "--max-usd") || cf_flags_has(f.clone(), "--count")
         || cf_flags_has(f.clone(), "--preset") || cf_flags_has(f.clone(), "--image"); let invite_opt = cf_flags_take(mut f, "--invite")
-    let cloud_only = false; let sel = cfr_sel_new(); if has_cloud {
+    let cloud_only = false; let sel = cfr_sel_new(); let manual_dry = false; if has_cloud {
         if invite_opt is .Some(_) {
             cloud_only = cf_flags_take(mut f, "--cloud-only").is_some(); let _force = cf_flags_take(mut f, "--force-cloud")
-            let _dry = cf_flags_take(mut f, "--dry-run")
+            let dr = cf_flags_take(mut f, "--dry-run"); manual_dry = dr.is_some()
             match cf_flags_finish(f.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) }
         } else {
             if cf_flags_contains(f.clone(), "--cloud-only") && !cf_flags_contains(f.clone(), "--provider") {
@@ -449,6 +454,7 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
             }; let s = match cf_selection_from_flags(mut f, "1") { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
             sel = s.clone(); cloud_only = s.cloud_only }
     }; let has_manual = invite_opt.is_some(); let manual_raw = match invite_opt { .Some(v) => v, .None => "" }
+    if has_manual && manual_dry { return cf_farm_fail(farm_err(.Invalid, "--dry-run requires --provider NAME; see ba farm --help"), pretty) }
     if has_cloud && !has_manual { match cf_check_region_env(env.clone(), sel.clone()) { .Ok(_) => {}, .Err(e) => return cf_farm_fail(e, pretty) } }
     let opts = match cfr_parse_run(rest.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     let remote_worker = match opts.worker.clone() { .Some(w) => w != "home" && w != "local", .None => false }
@@ -497,8 +503,10 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     let packed = match cfr_pack_bundle(env.clone(), opts.clone(), opts.script.clone(), inline_code, work_cwd, asset_root, bundle_path.clone(), spec) {
         .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
     let bundle_bytes = packed.0; let input_files = packed.1; let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
+    let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
     defer { if lease_provider.len() > 0u64 {
-        match pool_release_use(env.clone(), lease_provider.clone(), g.session.clone(), lease_kw) {
+        pool_unhold_tags(hold_fds.clone())
+        match pool_release_tags(env.clone(), lease_provider.clone(), g.session.clone(), lease_tags.clone(), lease_kw) {
             .Ok(_) => {}, .Err(e) => cf_write_err("warning: cloud cleanup failed: ${e.message}\n") }
     } }; if has_cloud {
         if has_manual {
@@ -507,13 +515,16 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
             permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, true) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
         } else {
             let initial = if cloud_only && wants_render && sel.count > 1u64 { 1u64 } else { sel.count }
-            let mid_kw = match sel.keep_warm_s { .Some(k) => if k > 0u64 { k } else { 0u64 }, .None => if initial < sel.count { 300u64 } else { 0u64 } }
+            let rec_opt: Option<ProviderRecord> = match cdv_load_provider(env.clone(), sel.provider.clone()) { .Ok(v) => v, .Err(_) => Option.None }
+            let idle_s = match rec_opt { .Some(rec) => rec.config.limits.idle_shutdown_s, .None => 0u64 }
+            let mid_kw = match sel.keep_warm_s { .Some(k) => if k > 0u64 { k } else { 0u64 }, .None => if initial < sel.count { idle_s } else { 0u64 } }
             let sel_i = sel.clone(); sel_i.count = initial; let opts1 = cf_opts_from_sel(sel_i, g.session.clone(), false); opts1.keep_warm_s = mid_kw
             let up1 = match pool_up(env.clone(), opts1) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) }
-            lease_provider = sel.provider.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
+            lease_provider = sel.provider.clone(); lease_tags = up1.tags.clone(); lease_kw = match sel.keep_warm_s { .Some(k) => k, .None => 0u64 }
             ids_raw = std.text.join(up1.invites.clone(), ","); if initial < sel.count {
                 let extra_n = sel.count - initial
                 let sel2 = sel.clone(); sel2.count = sel.count; let opts2 = cf_opts_from_sel(sel2, g.session.clone(), false); opts2.keep_warm_s = mid_kw
+                if sel.max_usd_micro is .Some(cap) { opts2.max_usd_micro = .Some(sat_sub_u64(cap, up1.reserved_new_micro)) }
                 match pool_up(env.clone(), opts2) {
                     .Ok(up2) => {
                         let added = 0u64; for inv in up2.invites.clone() { if !cf_vec_has(up1.invites.clone(), inv.clone()) { added = added + 1u64 } }
@@ -525,12 +536,14 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
                             cf_write_err("warning: cloud scale-out added ${added}/${extra_n} extra worker(s); rendering on ${up1.invites.len() + added} worker(s)\n")
                         }
                         ids_raw = cfr_union_ids(up1.invites.clone(), up2.invites.clone())
+                        let lt = up1.tags.clone(); for t in up2.tags.clone() { if !lt.contains(t.clone()) { lt.push(t.clone()) } }; lease_tags = lt
                     },
                     .Err(e) => {
                         cf_write_err("warning: cloud scale-out failed for ${extra_n} extra worker(s) (${e.message}); continuing render on ${up1.invites.len()} ready worker(s)\n")
                     },
                 }
-            }; permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) } }
+            }; hold_fds = pool_hold_tags(env.clone(), lease_tags.clone())
+            permit = match cf_mint_permit(env.clone(), g.clone(), ids_raw.clone(), cloud_only, false) { .Ok(v) => v, .Err(e) => return cf_farm_fail(e, pretty) } }
     }; let root_rt = ba_supervisor.resolve_runtime_root(if g.runtime_root.len() > 0u64 { Option.Some(g.runtime_root.clone()) } else { Option.None })
     let obs = match ba_supervisor.session_observe_socket(root_rt, session_id.clone()) { .Ok(v) => v, .Err(e) => return cf_farm_fail(farm_err(.Unavailable, e), pretty) }
     let worker_sel = match opts.worker.clone() { .Some(w) => w, .None => "".clone() }

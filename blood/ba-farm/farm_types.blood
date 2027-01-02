@@ -641,4 +641,3 @@ pub fn FarmPaths.for_role(p: FarmPaths, role: Role, dual: bool) -> FarmPaths {
         providers_dir: p.providers_dir.clone(),
     }
 }
-

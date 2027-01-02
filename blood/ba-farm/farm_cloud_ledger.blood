@@ -170,12 +170,17 @@ priv fn cl_u64_req(v: std.json.Value, key: str) -> Result<u64, FarmError> {
 priv fn cl_bool_req(v: std.json.Value, key: str) -> Result<bool, FarmError> {
     let n = cl_field(v, key) ?? return .Err(cl_corrupt()); if !std.json.Value.is_bool(n) { return .Err(cl_corrupt()) }; .Ok(n.as_bool() ?? false)
 }
-priv fn cl_parse_ledger(payload: [u8], provider: str) -> Result<(str, u64, u64, Vec<cl_Row>), FarmError> {
+priv fn cl_parse_ledger(payload: [u8], provider: str) -> Result<(str, u64, u64, u64, Vec<cl_Row>), FarmError> {
     let chk: Option<std.json.Cursor> = match json_parse_strict_doc(payload) { .Ok(c) => .Some(c), .Err(_) => .None }
     if chk is .None { return .Err(cl_corrupt()) }
     let root = std.json.decode_value_bytes(payload, 64u64) catch { std.json.Bad { .. } => return .Err(cl_corrupt()) }
-    if !cl_keys_ok(root.clone(), "|provider_id|spent_micro|instances|updated_at|") || root.len() != 4u64 { return .Err(cl_corrupt()) }
+    let allowed = "|provider_id|spent_micro|spent_actual_micro|instances|updated_at|"
+    if !cl_keys_ok(root.clone(), allowed) || (root.len() != 4u64 && root.len() != 5u64) { return .Err(cl_corrupt()) }
     let pid = cl_str_req(root.clone(), "provider_id")?; let spent = cl_u64_req(root.clone(), "spent_micro")?; let upd = cl_u64_req(root.clone(), "updated_at")?
+    let actual = match cl_field(root.clone(), "spent_actual_micro") {
+        .Some(n) => if std.json.Value.is_number(n) { n.as_u64() ?? return .Err(cl_corrupt()) } else { return .Err(cl_corrupt()) },
+        .None => spent,
+    }
     let inst = cl_field(root, "instances") ?? return .Err(cl_corrupt())
     if !std.json.Value.is_array(inst) { return .Err(cl_corrupt()) }
     let rows = Vec.new<cl_Row>()
@@ -202,7 +207,7 @@ priv fn cl_parse_ledger(payload: [u8], provider: str) -> Result<(str, u64, u64, 
             expires_at: cl_u64_req(row.clone(), "expires_at")?, retiring: cl_bool_req(row.clone(), "retiring")?, reserved_micro: cl_u64_req(row.clone(), "reserved_micro")?,
         })
     }
-    .Ok((pid, spent, upd, rows))
+    .Ok((pid, spent, actual, upd, rows))
 }
 priv fn cl_validate(pid: str, spent: u64, upd: u64, rows: Vec<cl_Row>) -> Result<(), FarmError> {
     if !is_lower_hex_exact(pid.clone(), 12u64) { return .Err(cl_corrupt()) }
@@ -227,20 +232,20 @@ priv fn cl_validate(pid: str, spent: u64, upd: u64, rows: Vec<cl_Row>) -> Result
     }
     .Ok(())
 }
-priv fn cl_load_checked(dirfd: i32, provider: str) -> Result<Option<(str, u64, u64, Vec<cl_Row>)>, FarmError> needs { FarmOs } {
+priv fn cl_load_checked(dirfd: i32, provider: str) -> Result<Option<(str, u64, u64, u64, Vec<cl_Row>)>, FarmError> needs { FarmOs } {
     let opt = cl_read_at(dirfd, "ledger-${provider}.bin")?
     let .Some(data) = opt else { return .Ok(.None) }
     if data.len() < 32u64 { return .Err(cl_corrupt()) }
     let plen = data.len() - 32u64; let payload = data[0u64..plen].to_vec(); let stored = data[plen..data.len()].to_vec()
     let digest = cl_ledger_mac(provider.clone(), payload.view_of())
     if !ct_eq_bytes(digest, stored) { return .Err(cl_corrupt()) }
-    let parsed = cl_parse_ledger(payload.view_of(), provider.clone())?; let (pid, spent, upd, rows) = parsed; cl_validate(pid.clone(), spent, upd, rows.clone())?
+    let parsed = cl_parse_ledger(payload.view_of(), provider.clone())?; let (pid, spent, actual, upd, rows) = parsed; cl_validate(pid.clone(), spent, upd, rows.clone())?
     let anchor = cl_anchor_read(dirfd, provider.clone())?
     if anchor is .Some(av) {
         if av.0 != pid && (av.1 > 0u64 || spent > 0u64) { return .Err(cl_corrupt()) }
         if spent < av.1 { return .Err(cl_corrupt()) }
     }
-    .Ok(.Some((pid, spent, upd, rows)))
+    .Ok(.Some((pid, spent, actual, upd, rows)))
 }
 priv fn cl_ms(secs: u64) -> u64 { if secs > std.u64.MAX / 1000u64 { std.u64.MAX } else { secs * 1000u64 } }
 priv fn cl_cloud_config(cfg: ProviderConfig, pid: str) -> Result<CloudConfig, FarmError> {
@@ -289,7 +294,7 @@ priv fn cl_pod_to_row(p: PodRecord) -> Result<cl_Row, FarmError> {
     let floor = match cloud_charge_for_seconds(rate, secs) { .Ok(v) => v, .Err(_) => return .Err(cl_corrupt()) }
     let reserved = if p.reserved_micro > floor { p.reserved_micro } else { floor }
     let id: Option<str> = if p.provider_pod_id.len() > 0u64 { .Some(p.provider_pod_id.clone()) } else { .None }
-    let retiring = p.state == .Terminating || (p.state == .PendingCreate && p.ambiguous_create)
+    let retiring = p.state == .Terminating || p.state == .Draining || (p.state == .PendingCreate && p.ambiguous_create)
     .Ok(cl_Row { tag: p.tag.clone(), invite: p.invite.clone(), id: id, observed_live: p.observed_live, recovered: p.recovered_orphan,
         preset: p.preset.clone(), session: p.session.clone(), image: p.image.clone(), rate_micro: rate, actual_rate_micro: p.actual_rate_micro,
         started_at: started, last_active: ka, keep_warm_s: p.keep_warm_s, keep_warm_until: until, expires_at: 0u64,
@@ -305,8 +310,9 @@ priv fn cl_render_row(mut w: JsonWriter, r: cl_Row) {
     w.field_u64("keep_warm_until", r.keep_warm_until); w.field_u64("expires_at", r.expires_at); w.field_bool("retiring", r.retiring)
     w.field_u64("reserved_micro", r.reserved_micro); w.end_obj()
 }
-priv fn cl_render_ledger(pid: str, spent: u64, upd: u64, rows: Vec<cl_Row>) -> str {
-    let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider_id", pid); w.field_u64("spent_micro", spent); w.key("instances"); w.begin_arr()
+priv fn cl_render_ledger(pid: str, spent: u64, actual: u64, upd: u64, rows: Vec<cl_Row>) -> str {
+    let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider_id", pid); w.field_u64("spent_micro", spent)
+    w.field_u64("spent_actual_micro", actual); w.key("instances"); w.begin_arr()
     for r in rows { cl_render_row(mut w, r) }; w.end_arr(); w.field_u64("updated_at", upd); w.end_obj(); JsonWriter.finish(move w)
 }
 priv fn cl_deleted_err(provider: str) -> FarmError {
@@ -331,9 +337,9 @@ pub fn ledger_load(state_dir: str, provider_name: str, cfg: ProviderConfig, key:
         let pid = ledger_provider_id_for(provider_name.clone()); let cc = cl_cloud_config(cfg, pid)?
         return match CloudState.new(cc, 0u64) { .Ok(st) => .Ok(st), .Err(_) => .Err(cl_corrupt()) }
     }
-    let (pid, spent, upd, rows) = loaded ?? return .Err(cl_corrupt()); let cc = cl_cloud_config(cfg, pid)?
+    let (pid, spent, actual, upd, rows) = loaded ?? return .Err(cl_corrupt()); let cc = cl_cloud_config(cfg, pid)?
     let pods = Vec.new<PodRecord>(); for r in rows.clone() { pods.push(cl_row_to_pod(r)) }
-    match CloudState.from_parts(cc, spent, spent, cl_next_seq(rows), pods, 0u64) {
+    match CloudState.from_parts(cc, spent, actual, cl_next_seq(rows), pods, 0u64) {
         .Ok(st) => .Ok(st), .Err(_) => .Err(cl_corrupt()),
     }
 }
@@ -353,9 +359,14 @@ pub fn ledger_save(state_dir: str, provider_name: str, st: CloudState, key: [u8;
         if p.state == .Terminated { continue }
         let row = cl_pod_to_row(p)?
         row.expires_at = if max_life_s > 0u64 { sat_add_u64(row.started_at, max_life_s) } else { 0u64 }
+        if max_life_s > 0u64 && p.recovered_orphan {
+            row.reserved_micro = match cloud_charge_for_seconds(row.rate_micro, max_life_s) { .Ok(v) => v, .Err(_) => return .Err(cl_corrupt()) }
+            if row.keep_warm_s > max_life_s { row.keep_warm_s = max_life_s }
+        }
         rows.push(row)
     }
-    cl_validate(pid.clone(), spent, now_s, rows.clone())?; let payload = cl_render_ledger(pid.clone(), spent, now_s, rows); let pb = std.bytes.of_str(payload.clone())
+    let actual = sum.spent_actual_micro
+    cl_validate(pid.clone(), spent, now_s, rows.clone())?; let payload = cl_render_ledger(pid.clone(), spent, actual, now_s, rows); let pb = std.bytes.of_str(payload.clone())
     let digest = cl_ledger_mac(provider_name.clone(), pb.view_of()); let data = Vec.with_capacity<u8>(pb.len() + 32u64); data.push_bytes(pb.view_of()); data.push_bytes(digest)
     cl_write_atomic(dfd, "ledger-${provider_name}.bin", data.view_of())?
     cl_anchor_write(dfd, provider_name.clone(), pid, spent)
@@ -367,7 +378,7 @@ pub fn ledger_load_summary_readonly(state_dir: str, provider_name: str, key: [u8
     let dfd = dir_opt ?? return .Err(cl_corrupt()); defer { let _ = FarmOs.fd_close(dfd) }
     let loaded = cl_load_checked(dfd, provider_name.clone())?
     if loaded is .None { let anch = cl_anchor_read(dfd, provider_name.clone())?; if anch is .Some(_) { return .Err(cl_deleted_err(provider_name.clone())) }; return .Ok(.None) }
-    let (pid, spent, _upd, rows) = loaded ?? return .Err(cl_corrupt()); let _ = pid
+    let (pid, spent, actual, _upd, rows) = loaded ?? return .Err(cl_corrupt()); let _ = pid
     let live = rows.len(); let term = 0u64; let pend = 0u64; let reserved = 0u64; let hc = 0u64; let ha = 0u64
     for r in rows {
         if r.retiring { term = term + 1u64 }; if r.id is .None { pend = pend + 1u64 }
@@ -375,7 +386,7 @@ pub fn ledger_load_summary_readonly(state_dir: str, provider_name: str, key: [u8
         hc = sat_add_u64(hc, if act > r.rate_micro { act } else { r.rate_micro })
     }
     .Ok(.Some(CloudSummary { live_pods: live, ready_pods: 0u64, draining_pods: 0u64, terminating_pods: term, pending_pods: pend,
-        spent_ceiling_micro: spent, spent_actual_micro: spent, reserved_micro: reserved, hourly_ceiling_micro: hc, hourly_actual_micro: ha,
+        spent_ceiling_micro: spent, spent_actual_micro: actual, reserved_micro: reserved, hourly_ceiling_micro: hc, hourly_actual_micro: ha,
         ledger_seq: 0u64, halted: false, presets_exhausted: false }))
 }
 pub fn ledger_file_read(dir: str, name: str) -> Result<Option<Vec<u8>>, FarmError> needs { FarmOs } {

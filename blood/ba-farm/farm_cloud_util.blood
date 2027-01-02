@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+priv fn cp_pad_u64(v: u64, width: u64) -> str {
+    let digits = "${v}"
+    if digits.len() >= width { return digits }
+    let out = ""
+    let i = 0u64
+    while digits.len() + i < width { out.push_byte(48u8); i = i + 1u64 }
+    out.push(digits.clone())
+    out
+}
+pub fn cp_format_rfc3339(unix: u64) -> Result<str, FarmError> {
+    if unix > 253402300799u64 { return .Err(farm_err(.Invalid, "invalid provider lease")) }
+    let days = unix / 86400u64
+    let rem = unix % 86400u64
+    let d = std.time.civil_from_days(days.to_i64())
+    let hh = rem / 3600u64
+    let mm = (rem % 3600u64) / 60u64
+    let ss = rem % 60u64
+    let year = d.year.to_u64()
+    let mon = d.month.to_u64()
+    let day = d.day.to_u64()
+    let y = cp_pad_u64(year, 4u64)
+    let mo = cp_pad_u64(mon, 2u64)
+    let da = cp_pad_u64(day, 2u64)
+    let h = cp_pad_u64(hh, 2u64)
+    let mi = cp_pad_u64(mm, 2u64)
+    let s = cp_pad_u64(ss, 2u64)
+    .Ok("${y}-${mo}-${da}T${h}:${mi}:${s}Z")
+}
+priv fn cdv_redact(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone(); for s in secrets { if s.len() > 0u64 && out.contains(s.clone()) { out = out.replace(s.clone(), "[redacted]") } }; out
+}
+priv fn cdv_redact_err(e: FarmError, secrets: Vec<str>) -> FarmError {
+    farm_err_at(e.kind, cdv_redact(e.message, secrets.clone()), e.where_at, cdv_redact(e.fix, secrets))
+}
+priv fn cdv_secrets1(k: str) -> Vec<str> { let v = Vec.new<str>(); v.push(k.clone()); v }
+priv fn cdv_trim_b(bytes: [u8]) -> str { std.text.trim(std.text.from_utf8_lossy(bytes)).clone() }
+priv fn cdv_env_val(env: FarmEnv, key: str) -> Option<str> {
+    let v = env.get(key) ?? return .None; let t = std.text.trim(v).clone(); if t.len() == 0u64 { return .None }; .Some(t)
+}
+priv fn cdv_valid_id(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 64u64 { return false }; let f = s.byte(0u64); if !((f >= 'a' && f <= 'z') || (f >= 'A' && f <= 'Z') || (f >= '0' && f <= '9')) { return false }
+    for i in 1..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') { return false } }
+    true
+}
+priv fn cdv_has_secret(text: str, secrets: [str]) -> bool {
+    for s in secrets { if s.len() > 0u64 && text.contains(s.clone()) { return true } }
+    false
+}
+priv fn cdv_check_obs_one(o: ObservedPod, secrets: [str]) -> Result<ObservedPod, FarmError> {
+    if cdv_has_secret(o.provider_pod_id.clone(), secrets) || cdv_has_secret(o.tag.clone(), secrets) {
+        return .Err(farm_err(.Protocol, "invalid provider id"))
+    }
+    .Ok(o.clone())
+}
+priv fn cdv_check_obs(obs: Vec<ObservedPod>, secrets: [str]) -> Result<Vec<ObservedPod>, FarmError> {
+    for i in 0..obs.len() { let _ = cdv_check_obs_one(obs[i].clone(), secrets)? }
+    .Ok(obs.clone())
+}

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 namespace ba_farm
 priv fn cdo_render_rows(mut w: JsonWriter, st: CloudState) {
+    let life_s = st.max_lifetime_ms() / 1000u64
     for p in st.pods() {
         if p.state == .Terminated { continue }; let started = p.started_at_ms / 1000u64; let last = p.last_busy_ms / 1000u64
         let ka = if last < started { started } else { last }; let retiring = p.state == .Terminating || (p.state == .PendingCreate && p.ambiguous_create)
+        let exp = if life_s > 0u64 { sat_add_u64(started, life_s) } else { 0u64 }
         w.begin_obj(); w.field_str("tag", p.tag.clone()); w.field_str("invite", p.invite.clone())
         if p.provider_pod_id.len() > 0u64 { w.field_str("id", p.provider_pod_id.clone()) } else { w.field_null("id") }
         w.field_bool("observed_live", p.observed_live); w.field_bool("recovered", p.recovered_orphan)
@@ -11,13 +13,15 @@ priv fn cdo_render_rows(mut w: JsonWriter, st: CloudState) {
         if p.image.len() > 0u64 { w.field_str("image", p.image.clone()) }; w.field_u64("rate_micro", p.ceiling_rate_micro)
         if p.actual_rate_micro is .Some(ar) { w.field_u64("actual_rate_micro", ar) }
         w.field_u64("started_at", started); w.field_u64("last_active", ka); w.field_u64("keep_warm_s", p.keep_warm_s)
-        w.field_u64("keep_warm_until", sat_add_u64(ka, p.keep_warm_s)); w.field_u64("expires_at", 0u64)
+        w.field_u64("keep_warm_until", sat_add_u64(ka, p.keep_warm_s)); w.field_u64("expires_at", exp)
         w.field_bool("retiring", retiring); w.field_u64("reserved_micro", p.reserved_micro); w.end_obj()
     }
 }
 priv fn cdo_control_json(r: cdv_Run, st: CloudState) -> str {
     let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider", r.name.clone()); w.field_null("cloud_summary")
-    w.key("instances"); w.begin_arr(); cdo_render_rows(mut w, st.clone()); w.end_arr(); let sum = st.summary(); w.field_u64("spent_micro", sum.spent_ceiling_micro)
+    w.key("instances"); w.begin_arr(); cdo_render_rows(mut w, st.clone()); w.end_arr(); let sum = st.summary()
+    w.field_u64("spent_micro", sum.spent_ceiling_micro); w.field_u64("spent_actual_micro", sum.spent_actual_micro)
+    w.field_u64("hourly_actual_micro", sum.hourly_actual_micro)
     w.key("limits"); w.begin_obj(); w.field_u64("max_instances", r.cfg.limits.max_instances)
     w.field_str("max_usd_per_hour", provider_format_usd(r.cfg.limits.max_usd_per_hour_micro)); w.field_str("max_total_usd", provider_format_usd(r.cfg.limits.max_total_usd_micro))
     w.field_u64("idle_shutdown_s", r.cfg.limits.idle_shutdown_s); w.field_u64("max_lifetime_s", r.cfg.limits.max_lifetime_s); w.end_obj(); w.end_obj(); JsonWriter.finish(move w)
@@ -71,7 +75,7 @@ priv fn cdo_reconcile_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provi
     let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
     let now_ms = r.now_ms; st.on_crash_recovery(now_ms)
     if st.is_zero_pods() { cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", Vec.new<str>()); return .Ok(cdo_control_json(r, st)) }
-    let gone = Vec.new<str>(); let expired = Vec.new<str>(); let blocked = Vec.new<str>()
+    let gone = Vec.new<str>(); let expired = Vec.new<str>(); let blocked = Vec.new<str>(); let live_probe = Vec.new<(str, str, Option<u64>)>()
     for p in st.pods() {
         if p.state == .Terminated { continue }
         if p.provider_pod_id.len() > 0u64 && p.invite.len() == 32u64 {
@@ -79,7 +83,10 @@ priv fn cdo_reconcile_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provi
         }
         if p.provider_pod_id.len() > 0u64 {
             match cdv_probe(r.clone(), p.provider_pod_id.clone()) {
-                .Ok(pb) => { if pb.gone || pb.dead { gone.push(p.tag.clone()) } },
+                .Ok(pb) => {
+                    if pb.gone || pb.dead { gone.push(p.tag.clone()) }
+                    else if pb.alive { live_probe.push((p.provider_pod_id.clone(), p.tag.clone(), p.actual_rate_micro)) }
+                },
                 .Err(e) => { let msg = cdv_redact(e.message, r.secrets.clone())
                     r.terminate_failures.push("cloud termination still pending for ${p.tag}: provider status failed: ${msg}; run ba farm reconcile"); blocked.push(p.tag.clone()) },
             }
@@ -97,7 +104,12 @@ priv fn cdo_reconcile_one(env: FarmEnv, rec: ProviderRecord, api_key: str, provi
             fails.push("cloud termination still pending for ${p.tag}: provider list failed: ${msg}; run ba farm reconcile") } }
         let _ = cdv_save(r.clone(), st.clone()); return .Err(farm_err(.Conflict, cdv_redact(std.text.join(fails, "; "), r.secrets.clone())))
     }
-    let obs = match obs_res { .Ok(v) => v, .Err(_) => Vec.new<ObservedPod>() }; let acts = st.on_list_observed(obs, now_ms)
+    let obs = match obs_res { .Ok(v) => v, .Err(_) => Vec.new<ObservedPod>() }
+    for lp in live_probe.clone() {
+        let present = false; for o in obs.view_of() { if o.provider_pod_id == lp.0 { present = true } }
+        if !present { obs.push(ObservedPod { provider_pod_id: lp.0.clone(), tag: lp.1.clone(), alive: true, actual_rate_micro: lp.2 }) }
+    }
+    let acts = st.on_list_observed(obs, now_ms)
     let q = Vec.new<CloudAction>(); cdv_append(mut q, acts); cdv_pump(mut r, mut st, mut q)?; let rs = Vec.new<str>(); for p in st.pods() {
         if p.state == .Terminated { continue }; let t = p.tag.clone(); let term = p.state == .Terminating || p.recovered_orphan || (p.state == .PendingCreate && p.ambiguous_create)
         if (term || gone.contains(t.clone()) || expired.contains(t.clone())) && !rs.contains(t.clone()) { rs.push(t) }
@@ -147,6 +159,34 @@ pub fn pool_summary_readonly(env: FarmEnv) -> PoolAggSummary needs { FarmOs, std
         if rec.config.limits.max_usd_per_hour_micro > 0u64 { hc = true; hd = sat_add_u64(hd, sat_sub_u64(rec.config.limits.max_usd_per_hour_micro, sm.hourly_ceiling_micro)) }
     }; PoolAggSummary { active_pods: a, hourly_micro: h, spent_micro: s, spent_actual_micro: sa, reserved_micro: rs, headroom_micro: if hc { .Some(hd) } else { .None } }
 }
+pub fn pool_hold_tags(env: FarmEnv, tags: Vec<str>) -> Vec<i32> needs { FarmOs, std.sys.Fs } {
+    let out = Vec.new<i32>()
+    let sd = match cdv_state_dir(env) { .Ok(v) => v, .Err(_) => return out }
+    let cdir = cdv_cloud_dir(sd)
+    for tag in tags {
+        let opt: Option<i32> = match cdv_use_claim(cdir.clone(), tag.clone()) { .Ok(v) => v, .Err(_) => Option.None }
+        if opt is .Some(fd) { out.push(fd) }
+    }
+    out
+}
+pub fn pool_unhold_tags(fds: Vec<i32>) needs { FarmOs } { for fd in fds { cdv_lock_release(fd) } }
+pub fn pool_release_tags(env: FarmEnv, provider: str, session_id: str, tags: Vec<str>, keep_warm_s: u64) -> Result<(), FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let rec = cdv_require_provider(env.clone(), provider.clone())?
+    let api_key = match reg_resolve_api_key(env.clone(), rec.config.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (r, st, lock_fd) = cdo_open_locked(env.clone(), rec.clone(), api_key)?; let cdir = r.cloud_dir.clone(); defer { cdv_lock_release(lock_fd) }
+    r.session = session_id.clone(); r.keep_warm_s = keep_warm_s; r.now_ms = now_unix_ms(); r.now_s = r.now_ms / 1000u64
+    for tag in tags.clone() {
+        if keep_warm_s == 0u64 { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } else {
+            if cdv_find_pod(st.clone(), tag.clone()) is .Some(pod) {
+                if pod.state != .Terminated { st.set_pod_meta(tag.clone(), session_id.clone(), pod.invite.clone(), keep_warm_s) }
+            }
+            cdv_use_remove(cdir.clone(), tag.clone())
+        }
+    }; let _ = cdv_save(r.clone(), st.clone()); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
+    if r.terminate_failures.len() > 0u64 { return .Err(farm_err(.Conflict, cdv_redact(std.text.join(r.terminate_failures.clone(), "; "), r.secrets.clone()))) }
+    .Ok(())
+}
 pub fn pool_release_use(env: FarmEnv, provider: str, session_id: str, keep_warm_s: u64) -> Result<(), FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let rec = cdv_require_provider(env.clone(), provider.clone())?
@@ -175,13 +215,24 @@ pub fn pool_reap(env: FarmEnv, provider: str) -> i32
         let .Some(lfd) = lock_opt else { sleep_ms(100u64); continue }; let now_ms = now_unix_ms(); r.now_ms = now_ms; r.now_s = now_ms / 1000u64
         let st = match ledger_load(sd.clone(), provider.clone(), r.cfg.clone(), key) { .Ok(v) => v, .Err(_) => { cdv_lock_release(lfd); return 1i32 } }
         if st.is_zero_pods() { cdv_lock_release(lfd); return 0i32 }; st.on_crash_recovery(now_ms); let sigs = Vec.new<WorkerSignal>(); let zp: [u8; 32] = [0u8; 32]
+        let kw_expired = Vec.new<str>()
         for p in st.pods() {
             if p.state == .Terminated { continue }
             let stt = if p.invite.len() == 32u64 { match cdv_admin_inspect(r.clone(), p.invite.clone()) { .Ok(v) => v, .Err(_) => "reconnecting".clone() } } else { "gone".clone() }
             let life_ms = st.max_lifetime_ms(); let expired_life = life_ms > 0u64 && now_ms >= p.started_at_ms && now_ms - p.started_at_ms >= life_ms
-            let alive = stt != "gone" && !expired_life; let busy = !expired_life && (stt == "busy" || (alive && !cdv_use_free(cdir.clone(), p.tag.clone())))
+            let use_free = cdv_use_free(cdir.clone(), p.tag.clone())
+            let alive = stt != "gone" && !expired_life; let busy = !expired_life && (stt == "busy" || (alive && !use_free))
+            if p.provider_pod_id.len() > 0u64 && p.keep_warm_s > 0u64 {
+                let last_s = p.last_busy_ms / 1000u64
+                let base_s = if last_s > p.started_at_ms / 1000u64 { last_s } else { p.started_at_ms / 1000u64 }
+                let until = if p.keep_warm_until_s > 0u64 { p.keep_warm_until_s } else { sat_add_u64(base_s, p.keep_warm_s) }
+                if r.now_s >= until && !busy && use_free { kw_expired.push(p.tag.clone()) }
+            }
             sigs.push(WorkerSignal { tag: p.tag.clone(), peer_id: zp, busy: busy, alive: alive })
         }; st.on_worker_signals(sigs, now_ms); let acts = st.reconcile(0u64, .Active, now_ms); let _ = cdv_pump(mut r, mut st, mut acts)
+        for tag in kw_expired.clone() {
+            if cdv_find_pod(st.clone(), tag.clone()) is .Some(p) { if p.state != .Terminated { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) } }
+        }
         let _ = cdv_save(r.clone(), st.clone()); let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active)
         let empty = st.is_zero_pods(); cdv_lock_release(lfd); if empty { return 0i32 }; sleep_ms(500u64)
     }; 0i32
@@ -200,7 +251,7 @@ priv fn cdo_lease_dispatch(env: FarmEnv, opts: PoolUpOpts) -> Result<(), FarmErr
 }
 priv fn cdo_lease_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r: cdv_Run) -> Result<(), FarmError>
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
-    let kw = opts.keep_warm_s; let cdir = r.cloud_dir.clone(); let st = cdv_core(env.clone(), opts.clone(), rec, mut r, .Some(kw))?
+    let kw = opts.keep_warm_s; let cdir = r.cloud_dir.clone(); let _ = cdv_core(env.clone(), opts.clone(), rec, mut r, .Some(kw))?;
     let img = if opts.image.len() > 0u64 { opts.image.clone() } else { r.cfg.image.clone() }
     let ids = std.text.join(r.lease_invites.clone(), ","); let line = "READY ${img} ${r.reused} ${ids}\n"
     let wrote = try { std.sys.Stdio.write_out(std.bytes.of_str(line))?; true } catch { _ => false }
@@ -210,11 +261,16 @@ priv fn cdo_lease_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r
         if n == 0u64 { break }; if !got { let v = bytes.view_of(); if v.len() > 0u64 { first = v[0u64]; got = true; break } }
     }; let committed = got && first == 49u8; cdv_release_use_fds(mut r); let retire = Vec.new<str>(); if !committed { for t in r.created_tags.clone() { retire.push(t.clone()) } }
     else if kw == 0u64 { for t in r.lease_tags.clone() { retire.push(t.clone()) } }
-    else {
+    let lock_opt = cdv_lock_open(cdir.clone(), "${r.name}.lock", true, false)?
+    let .Some(lfd) = lock_opt else { return .Err(farm_err(.Conflict, "cloud provider busy")) }; defer { cdv_lock_release(lfd) }
+    let st_res = ledger_load(r.state_dir.clone(), r.name.clone(), r.cfg.clone(), r.key)
+    let st = match st_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if committed && kw > 0u64 {
         for tag in r.lease_tags.clone() { if cdv_find_pod(st.clone(), tag.clone()) is .Some(pod) { st.set_pod_meta(tag.clone(), opts.session_id.clone(), pod.invite.clone(), kw) } }
-        let _ = cdv_save(r.clone(), st.clone()); cdv_spawn_reaper(r.clone())
-    }; for tag in retire { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) }
+    }
+    for tag in retire { let _ = cdo_retire_tag(mut r, mut st, tag.clone()) }
     let active = cdv_active_tags(st.clone()); cdv_prune_uses(cdir.clone(), "${st.tag_prefix()}", active); let _ = cdv_save(r.clone(), st.clone())
+    if committed && kw > 0u64 { cdv_spawn_reaper(r.clone()) }
     if r.terminate_failures.len() > 0u64 { return .Err(farm_err(.Conflict, cdv_redact(std.text.join(r.terminate_failures.clone(), "; "), r.secrets.clone()))) }
     .Ok(())
 }

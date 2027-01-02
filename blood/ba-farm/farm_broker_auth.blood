@@ -498,12 +498,15 @@ pub fn broker_admit_late_peer(mut st: BrokerState, peer: [u8; 32], sessions: Vec
     }
     admitted
 }
-pub fn broker_fail_eff_kind(mut st: BrokerState, peer: [u8; 32], task_id: u64, kind: FailureKind, code: str) -> FailureKind {
+pub fn broker_fail_eff_kind(mut st: BrokerState, peer: [u8; 32], task_id: u64, lease_token: u64, kind: FailureKind, code: str) -> FailureKind {
     let ri_opt: Option<u64> = .None
     for i in 0..st.runs.len() { if st.runs[i].task_ids.contains(task_id) { ri_opt = .Some(i); break } }
     let .Some(ri) = ri_opt else { return kind }
     if st.runs[ri].pinned_peer is .Some(_) && (kind == .Sigkill || kind == .Oom) { return .Fatal }
     if code == "cycles_render_failed" && kind == .Retryable {
+        let leases = st.sched.worker_active_leases(peer); let active = false
+        for i in 0..leases.len() { if leases[i].1 == task_id && leases[i].2 == lease_token { active = true } }
+        if !active { return kind }
         let kept = Vec.new<[u8; 32]>()
         for i in 0..st.runs[ri].allowed_peers.len() {
             let p = st.runs[ri].allowed_peers[i]
@@ -558,7 +561,7 @@ pub fn broker_ordered_routes(st: BrokerState, run: BrokerRun, peer_hints: Vec<[u
     let first = Vec.new<PeerRouteHint>(); let rest = Vec.new<PeerRouteHint>()
     for i in 0..st.peers.len() {
         let p = st.peers[i].clone(); if !p.connected || p.ineligibility is .Some(_) { continue }
-        if run.allowed_peers.len() == 0u64 || run.allowed_peers.contains(p.id) || peer_hints.contains(p.id) {
+        if run.allowed_peers.contains(p.id) || peer_hints.contains(p.id) {
             let h = PeerRouteHint { peer_id: p.id, epoch: p.epoch, cluster_id: p.cluster_id.clone(), routes: p.routes.clone() }
             let is_prod = match run.swarm_producer { .Some(pr) => pr == p.id, .None => false }
             if is_prod { first.push(h) } else { rest.push(h) }
@@ -566,4 +569,93 @@ pub fn broker_ordered_routes(st: BrokerState, run: BrokerRun, peer_hints: Vec<[u
     }
     for i in 0..rest.len() { first.push(rest[i].clone()) }
     first
+}
+pub fn broker_unrevoke_peer(mut st: BrokerState, peer: [u8; 32]) {
+    st.revoked_peers.retain { p => !ct_eq_32(p, peer) }
+    st.sched.unrevoke_worker(peer)
+    st.changed_seq = st.changed_seq + 1u64
+}
+pub fn broker_peer_push_ok(st: BrokerState, peer: [u8; 32]) -> bool {
+    if st.revoked_peers.contains(peer) { return false }
+    match bka_find_peer(st, peer) { .Some(pi) => st.peers[pi].connected && st.peers[pi].hello_ok, .None => false }
+}
+pub fn broker_peer_set_hello_ok(mut st: BrokerState, peer: [u8; 32], ok: bool) {
+    if bka_find_peer(st, peer) is .Some(pi) { st.peers[pi].hello_ok = ok }
+}
+pub fn broker_run_allowed_peers(st: BrokerState, job_id: u64) -> Vec<[u8; 32]> {
+    for i in 0..st.runs.len() { if st.runs[i].job_id == job_id { return st.runs[i].allowed_peers.clone() } }
+    Vec.new<[u8; 32]>()
+}
+priv fn bka_run_manifests(r: BrokerRun) -> Vec<[u8; 32]> {
+    let out = Vec.new<[u8; 32]>()
+    if !ct_eq_32(r.manifest_digest, ZERO_HASH32.raw) { out.push(r.manifest_digest) }
+    if ext_staged_decode(r.ext_extra.view_of()) is .Ok(items) {
+        for it in items { if it.in_cas && !out.contains(it.manifest_digest) { out.push(it.manifest_digest) } }
+    }
+    out
+}
+priv fn bka_peer_still_needs_manifest(st: BrokerState, peer: [u8; 32], md: [u8; 32], skip_run: Id16) -> bool {
+    for i in 0..st.runs.len() {
+        let r = st.runs[i].clone()
+        if id16_eq(r.run_id, skip_run) || r.job_id == 0u64 { continue }
+        if r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { continue }
+        if !r.allowed_peers.contains(peer) { continue }
+        if bka_run_manifests(r).contains(md) { return true }
+    }
+    false
+}
+pub fn broker_revoke_run_cas(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, run_id: Id16) {
+    let drops = std.sync.Shared.with_mutex(broker, { st =>
+        let out = Vec.new<([u8; 32], [u8; 32])>()
+        for i in 0..st.runs.len() {
+            if !id16_eq(st.runs[i].run_id, run_id) { continue }
+            let r = st.runs[i].clone(); let ms = bka_run_manifests(r.clone())
+            for pi in 0..r.allowed_peers.len() {
+                let p = r.allowed_peers[pi]; if p == st.home_id { continue }
+                for mi in 0..ms.len() {
+                    if !bka_peer_still_needs_manifest(st, p, ms[mi], run_id) { out.push((p, ms[mi])) }
+                }
+            }
+        }
+        out })
+    if drops.len() == 0u64 { return }
+    let _ = std.sync.Shared.with_mutex(cas, { mut c =>
+        for i in 0..drops.len() { c.revoke_manifest_for_peer(drops[i].0, drops[i].1) }; true })
+}
+pub fn broker_unhost_session_peer(mut st: BrokerState, session: str, peer: [u8; 32]) -> (Vec<u64>, Vec<[u8; 32]>) {
+    let jobs = Vec.new<u64>(); let cands = Vec.new<[u8; 32]>()
+    for i in 0..st.runs.len() {
+        let r = st.runs[i].clone()
+        if r.job_id == 0u64 || r.session_id != session { continue }
+        if r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { continue }
+        if r.allowed_peers.contains(peer) {
+            st.runs[i].allowed_peers.retain { p => p != peer }
+            st.sched.deny_peer_on_job(r.job_id, peer)
+            if st.runs[i].swarm_producer is .Some(pr) && pr == peer { st.runs[i].swarm_producer = .None }
+            if !jobs.contains(r.job_id) { jobs.push(r.job_id) }
+            let ms = bka_run_manifests(r)
+            for mi in 0..ms.len() { if !cands.contains(ms[mi]) { cands.push(ms[mi]) } }
+        }
+    }
+    let drops = Vec.new<[u8; 32]>(); let z = Id16 { raw: [0u8; 16] }
+    for mi in 0..cands.len() { if !bka_peer_still_needs_manifest(st, peer, cands[mi], z) { drops.push(cands[mi]) } }
+    if jobs.len() > 0u64 { st.changed_seq = st.changed_seq + 1u64 }
+    (jobs, drops)
+}
+pub fn broker_reissue_swarm_grants(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, jobs: [u64]) {
+    for ji in 0..jobs.len() {
+        let jid = jobs[ji]
+        let g = std.sync.Shared.with_mutex(broker, { mut st =>
+            let live = false
+            for i in 0..st.runs.len() { if st.runs[i].job_id == jid {
+                let sg = st.runs[i].stage.clone(); live = sg != "complete" && sg != "failed" && sg != "cancelled" } }
+            if live { broker_build_swarm_grant(mut st, jid) } else { Option.None } })
+        if g is .Some(t) {
+            let _ = std.sync.Shared.with_mutex(auth, { mut a => a.apply_grant(t.2.view_of()) })
+            let frame = wire_encode_control(ControlMsg.SwarmGrant { job_id: jid, issued: t.0, manifest: t.1, body: t.2 })
+            for pi in 0..t.3.len() { let _ = net.send_control(t.3[pi], frame.clone()) }
+        }
+    }
 }

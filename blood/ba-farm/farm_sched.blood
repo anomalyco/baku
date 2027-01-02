@@ -54,7 +54,7 @@ priv struct sc_WorkerRec {
 priv struct sc_TaskRec {
     task_id: u64, job_id: u64, alive: bool, kind: TaskKind, inputs: Vec<BlobRef>, deps: Vec<u64>, inherit_dep_outputs: bool, idempotent: bool,
     required_device: Option<DeviceKind>, gpu_arch: str, os_abi: str, allow_mixed_gpu: bool, pinned_worker: Option<[u8; 32]>, cloud_only: bool,
-    local_only: bool, max_retries: Option<u64>, allow_peers: Vec<[u8; 32]>, state: sc_TaskState, retries: u64, attempts_issued: u64,
+    local_only: bool, max_retries: Option<u64>, allow_peers: Vec<[u8; 32]>, restricted: bool, state: sc_TaskState, retries: u64, attempts_issued: u64,
     outputs: Vec<BlobRef>, winning_token: Option<u64>, winning_peer: Option<[u8; 32]>, leases: Vec<sc_Lease>, retired_hedges: Vec<sc_RetiredHedge>,
 }
 priv struct sc_JobRec {
@@ -95,7 +95,7 @@ priv fn sc_deps_done(s: Scheduler, ti: u64) -> bool {
 priv fn sc_kind_rank(k: TaskKind) -> u64 { match k { .BuildExt => 0u64, .Bake => 1u64, .RenderFrame { .. } => 2u64 } }
 priv fn sc_initial_progress() -> TaskProgress { TaskProgress { phase: .Staging, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 0u64 } }
 priv fn sc_worker_eligible(s: Scheduler, wi: u64, ti: u64) -> bool {
-    let allowed = s.tasks[ti].allow_peers.len() == 0u64 || s.tasks[ti].allow_peers.contains(s.workers[wi].peer)
+    let allowed = (!s.tasks[ti].restricted && s.tasks[ti].allow_peers.len() == 0u64) || s.tasks[ti].allow_peers.contains(s.workers[wi].peer)
     allowed && !(s.tasks[ti].cloud_only && !s.workers[wi].caps.is_cloud) && !(s.tasks[ti].local_only && s.workers[wi].caps.is_cloud)
         && !(s.tasks[ti].pinned_worker is .Some(p) && p != s.workers[wi].peer) && !(s.tasks[ti].os_abi.len() > 0u64 && s.tasks[ti].os_abi != s.workers[wi].caps.os_abi)
         && !(s.tasks[ti].required_device is .Some(d) && !sc_devices_has(s.workers[wi].caps.devices, d))
@@ -375,7 +375,7 @@ pub fn Scheduler.submit_job(mut s: Scheduler, session_id: str, priority: u64, mo
             task_id: tid, job_id: job_id, alive: true, kind: specs[i].kind, state: state, idempotent: specs[i].idempotent,
             inputs: specs[i].inputs.clone(), deps: deps, inherit_dep_outputs: specs[i].inherit_dep_outputs, required_device: specs[i].required_device,
             max_retries: specs[i].max_retries, gpu_arch: specs[i].gpu_arch.clone(), os_abi: specs[i].os_abi.clone(), allow_mixed_gpu: specs[i].allow_mixed_gpu,
-            pinned_worker: specs[i].pinned_worker, cloud_only: specs[i].cloud_only, local_only: specs[i].local_only, allow_peers: specs[i].allow_peers.clone(),
+            pinned_worker: specs[i].pinned_worker, cloud_only: specs[i].cloud_only, local_only: specs[i].local_only, allow_peers: specs[i].allow_peers.clone(), restricted: specs[i].allow_peers.len() > 0u64,
             retries: 0u64, attempts_issued: 0u64, outputs: Vec.new<BlobRef>(), winning_token: .None, winning_peer: .None,
             leases: Vec.new<sc_Lease>(), retired_hedges: Vec.new<sc_RetiredHedge>(),
         })
@@ -676,5 +676,5 @@ pub fn Scheduler.check_invariants(s: Scheduler) -> Result<(), str> {
 pub fn Scheduler.allow_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
     for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id && !s.tasks[i].allow_peers.contains(peer) { s.tasks[i].allow_peers.push(peer) } } }
 pub fn Scheduler.deny_peer_on_job(mut s: Scheduler, job_id: u64, peer: [u8; 32]) {
-    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id { s.tasks[i].allow_peers.retain { p => p != peer } } } }
+    for i in 0..s.tasks.len() { if s.tasks[i].alive && s.tasks[i].job_id == job_id { s.tasks[i].restricted = true; s.tasks[i].allow_peers.retain { p => p != peer } } } }
 pub fn Scheduler.unrevoke_worker(mut s: Scheduler, peer: [u8; 32]) { if sc_find_worker(s, peer) is .Some(i) { s.workers[i].revoked = false } }

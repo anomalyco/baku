@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+priv struct wk_CfArg { priv listen_fd: i32, priv cap: [u8; 32], priv sock_path: str, priv cap_path: str,
+    priv rpc: std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>> }
+
+priv fn wk_read_exact_fd(fd: i32, n: u64) -> Result<Vec<u8>, FarmError> needs { FarmOs } {
+    let out = Vec.filled(n, 0u8); let off = 0u64
+    while off < n {
+        let got: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut out[off..n], -1i32, mut got)
+        if rc != 0i32 { return .Err(farm_err(.Io, "cloud forward socket read failed: ${fos_reason(rc)}")) }
+        if got == 0u64 { return .Err(farm_err(.Closed, "cloud forward socket closed early")) }
+        off = off + got
+    }
+    .Ok(out)
+}
+priv fn wk_cf_read_req(fd: i32, expected_cap: [u8; 32]) -> Result<(u8, u32, Vec<u8>), FarmError> needs { FarmOs } {
+    if !uds_check_peer_same_user(fd) { return .Err(farm_err(.Auth, "wrong peer on cloud forward socket")) }
+    let cap = wk_read_exact_fd(fd, 32u64)?
+    if !cap_verify(expected_cap, cap.view_of()) { return .Err(farm_err(.Auth, "invalid cloud forward capability")) }
+    let (tag, rid, raw) = admin_frame_read(fd, -1i32)?
+    if tag != 1u8 { return .Err(farm_err(.Protocol, "unexpected cloud forward request tag")) }
+    if raw.len() < 1u64 { return .Err(farm_err(.Protocol, "empty cloud forward request")) }
+    let body = if raw.len() > 1u64 { raw[1u64..raw.len()].to_vec() } else { Vec.new<u8>() }
+    .Ok((raw[0u8], rid, body))
+}
+priv fn wk_cf_handle(fd: i32, cap: [u8; 32], rpc: view std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) needs { FarmOs, std.sys.Clock } {
+    let req = match wk_cf_read_req(fd, cap) { .Ok(v) => v, .Err(_) => return }
+    let op = if req.0 == ADMIN_OP_CLOUD_PROVIDERS { 1u8 } else { req.0 }
+    let sub_id = std.sync.Shared.with_mutex(rpc, { mut r => r.submit(op, req.2.view_of()) })
+    let reply: Option<Vec<u8>> = .None
+    while !wk_flag(stop) {
+        let got = std.sync.Shared.with_mutex(rpc, { mut r => r.poll_reply(sub_id) })
+        match got { .Some(b) => { reply = .Some(b); break }, .None => sleep_ms(20u64) }
+    }
+    match reply {
+        .Some(b) => { let _ = admin_server_write_ok(fd, req.1, b.view_of()) },
+        .None => { let _ = admin_server_write_err(fd, req.1, farm_err(.Closed, "cloud forward stopped")) },
+    }
+}
+priv fn wk_cf_entry(move a: wk_CfArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let wk_CfArg { listen_fd: lfd, cap, sock_path, cap_path, rpc, stop } = move a
+    while !wk_flag(stop) {
+        let cfd = FarmOs.unix_accept(lfd, 100i32)
+        if cfd < 0i32 { continue }
+        wk_cf_handle(cfd, cap, rpc, stop); let _ = FarmOs.fd_close(cfd)
+    }
+    let _ = FarmOs.fd_close(lfd); uds_unlink_quiet(sock_path, cap_path)
+    std.sync.Shared.release_mutex(move rpc); std.sync.Shared.release_atomic(move stop)
+}
+pub fn worker_spawn_cloud_forward(sock_path: str, cap_path: str,
+    rpc: std.sync.Shared<std.sync.Mutex<WorkerCloudRpc>>, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    -> Result<std.sys.Thread<()>, FarmError>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Random } {
+    let pair = uds_listen_private(sock_path.clone(), cap_path.clone())?
+    let arg = wk_CfArg { listen_fd: pair.0, cap: pair.1, sock_path: sock_path.clone(), cap_path: cap_path.clone(),
+        rpc: std.sync.Shared.share(rpc), stop: std.sync.Shared.share(stop) }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: Option.Some("farm-cloud-forward".clone()),
+        stack_bytes: Option.None }, wk_cf_entry) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: a, error } = move e; let _ = error
+            let wk_CfArg { listen_fd: lfd, cap: _cap, sock_path: sp, cap_path: cp, rpc: r, stop: st } = move a
+            let _ = FarmOs.fd_close(lfd); uds_unlink_quiet(sp, cp)
+            std.sync.Shared.release_mutex(move r); std.sync.Shared.release_atomic(move st)
+            .Err(farm_err(.Unavailable, "failed to spawn cloud forward server"))
+        },
+    }
+}
+priv fn wk_outbox_meta(e: OutboxEntry) -> CompleteMeta {
+    CompleteMeta { sha256: e.sha256, output_len: e.len, render_ms: 0u64, stage_ms: 0u64,
+        home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64,
+        p2p_fallbacks: 0u64, device_used: .Cpu, width: 0u32, height: 0u32, format: "".clone(),
+        warnings: Vec.new<str>(), remote_result: Vec.new<u8>(), out_manifest: .None, out_scene_bytes: 0u64,
+        run_id: e.run_id, home_gen: 0u64 }
+}
+priv fn wk_outbox_sent(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>, task_id: u64, lease_token: u64) -> bool {
+    std.sync.Shared.with_mutex(slot, { s => {
+        let found = false
+        for i in 0..s.sent_outbox.len() { let p = s.sent_outbox[i]; if p.0 == task_id && p.1 == lease_token { found = true } }
+        found } })
+}
+priv fn wk_outbox_mark_sent(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>, task_id: u64, lease_token: u64) {
+    let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.sent_outbox.push((task_id, lease_token)); true } })
+}
+priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let entries = Outbox.list(outbox)
+    for i in 0..entries.len() {
+        if wk_flag(stop) { break }
+        let e = entries[i].clone()
+        if wk_outbox_sent(slot, e.task_id, e.lease_token) { continue }
+        let path = Outbox.data_path(outbox, e.clone())
+        let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+        let .Some(data) = data_opt else { continue }
+        match swarm_push_bytes(net, home_id, data.view_of(), stop) {
+            .Ok(digest) => {
+                let meta = match Outbox.meta_bytes(outbox, e.clone()) {
+                    .Some(raw) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m, .Err(_) => wk_outbox_meta(e.clone()) },
+                    .None => wk_outbox_meta(e.clone()),
+                }
+                let outputs = Vec.new<WireBlob>(); outputs.push(WireBlob { digest: digest, size: e.len })
+                wk_push_post(slot, wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: outputs, meta: meta })
+                wk_outbox_mark_sent(slot, e.task_id, e.lease_token)
+            },
+            .Err(_) => { break },
+        }
+    }
+}

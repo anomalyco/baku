@@ -6,43 +6,33 @@ namespace ba_farm
 // on short-lived threads so the control loop never carries bulk I/O.
 pub struct HomeCfg {
     pub env: FarmEnv, pub paths: FarmPaths, pub policy: FarmPolicy, pub home_id: [u8; 32],
-    pub seed: [u8; 32], pub epoch: u64, pub bsg1: Bsg1Profile, pub pid: u32,
-    pub heartbeat_ms: u64, pub lease_window_ms: u64, pub journal_root: str, }
+    pub seed: [u8; 32], pub epoch: u64, pub bsg1: Bsg1Profile, pub pid: u32, pub heartbeat_ms: u64, pub lease_window_ms: u64, pub journal_root: str, }
 priv const hm_WAIT_DRAIN: u8 = 5u8
 priv const hm_DROP_UNKNOWN: u8 = 6u8
 priv struct hm_Sess {
-    priv peer: [u8; 32], priv conn_gen: u64, priv authed: bool, priv is_cloud: bool, priv epoch: u64,
-    priv last_rx_ms: u64, priv last_ping_ms: u64, priv ping_nonce: u64, }
+    priv peer: [u8; 32], priv conn_gen: u64, priv authed: bool, priv is_cloud: bool, priv epoch: u64, priv last_rx_ms: u64, priv last_ping_ms: u64, priv ping_nonce: u64, }
 priv struct hm_RunInfo {
     priv run_id: Id16, priv manifest: [u8; 32], priv recipe_hash: [u8; 32], priv ordinal: u32,
-    priv frame: i32, priv width: u32, priv height: u32, priv format: str, priv is_remote_run: bool, }
+    priv frame: i32, priv width: u32, priv height: u32, priv format: str, priv is_remote_run: bool, priv home_gen: u64, }
 priv struct hm_AuthOut {
-    priv ok: bool, priv revoked: bool, priv code: str, priv reason: str,
-    priv is_cloud: bool, priv invite_id: Option<Id16>, priv expires_at_s: u64, }
+    priv ok: bool, priv revoked: bool, priv code: str, priv reason: str, priv is_cloud: bool, priv invite_id: Option<Id16>, priv expires_at_s: u64, }
 priv struct hm_JobRev {
     priv job_id: u64, priv issued: u64, priv run_id: Option<Id16>, priv targets: Vec<[u8; 32]>, }
 priv struct hm_CtrlArg {
-    priv cfg: HomeCfg, priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>,
-    priv trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
-    priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
-    priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    priv cfg: HomeCfg, priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, priv trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
+    priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>, priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     priv net: NetHandle, priv stop: std.sync.Shared<std.sync.Atomic<bool>>, }
 priv struct hm_PushArg {
-    priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>,
-    priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
+    priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
     priv net: NetHandle, priv stop: std.sync.Shared<std.sync.Atomic<bool>>, }
-priv struct hm_PushStreamArg {
-    priv net: NetHandle, priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
-    priv stop: std.sync.Shared<std.sync.Atomic<bool>>, priv sid: u64, priv peer: [u8; 32], }
+priv struct hm_PushStreamArg { priv net: NetHandle, priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>, priv sid: u64, priv peer: [u8; 32], }
 priv struct hm_CloudArg {
-    priv env: FarmEnv, priv op: u8, priv body: Vec<u8>, priv net: NetHandle,
-    priv peer: [u8; 32], priv req_id: u64, priv stop: std.sync.Shared<std.sync.Atomic<bool>>, }
+    priv env: FarmEnv, priv op: u8, priv body: Vec<u8>, priv net: NetHandle, priv peer: [u8; 32], priv req_id: u64, priv stop: std.sync.Shared<std.sync.Atomic<bool>>, }
 priv struct hm_CompleteArg {
-    priv net: NetHandle, priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>,
-    priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
-    priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
-    priv stop: std.sync.Shared<std.sync.Atomic<bool>>, priv paths: FarmPaths, priv pid: u32,
-    priv journal_root: str, priv peer: [u8; 32], priv peer_epoch: u64,
+    priv net: NetHandle, priv broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
+    priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>, priv paths: FarmPaths, priv pid: u32,
+    priv journal_root: str, priv jlock: std.sync.Shared<std.sync.Mutex<bool>>, priv peer: [u8; 32], priv peer_epoch: u64,
     priv task_id: u64, priv lease_token: u64, priv outputs: Vec<WireBlob>, priv meta: CompleteMeta, }
 
 priv fn hm_now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000u64 }
@@ -85,13 +75,13 @@ priv fn hm_release_cloud_arg(move a: hm_CloudArg) {
     let hm_CloudArg { env: _, op: _, body: _, net, peer: _, req_id: _, stop } = move a
     NetHandle.close(move net); std.sync.Shared.release_atomic(move stop) }
 priv fn hm_release_push_stream(move a: hm_PushStreamArg) {
-    let hm_PushStreamArg { net, cas, stop, sid: _, peer: _ } = move a
-    NetHandle.close(move net); std.sync.Shared.release_mutex(move cas); std.sync.Shared.release_atomic(move stop) }
+    let hm_PushStreamArg { net, broker, cas, stop, sid: _, peer: _ } = move a
+    NetHandle.close(move net); std.sync.Shared.release_mutex(move broker); std.sync.Shared.release_mutex(move cas); std.sync.Shared.release_atomic(move stop) }
 priv fn hm_release_complete_arg(move a: hm_CompleteArg) {
-    let hm_CompleteArg { net, broker, cas, auth, stop, paths: _, pid: _, journal_root: _, peer: _,
+    let hm_CompleteArg { net, broker, cas, auth, stop, paths: _, pid: _, journal_root: _, jlock, peer: _,
         peer_epoch: _, task_id: _, lease_token: _, outputs: _, meta: _ } = move a
     NetHandle.close(move net); std.sync.Shared.release_mutex(move broker); std.sync.Shared.release_mutex(move cas)
-    std.sync.Shared.release_mutex(move auth); std.sync.Shared.release_atomic(move stop) }
+    std.sync.Shared.release_mutex(move auth); std.sync.Shared.release_atomic(move stop); std.sync.Shared.release_mutex(move jlock) }
 priv fn hm_trust_peer_state(t: TrustStore, peer: [u8; 32]) -> u8 {
     let path = farm_path_join(t.dir.clone(), TR_STATE_FILE)
     let raw = try { ti_state_parse(t.state_bytes.view_of(), path, t.role, t.id)? } catch { _ => return 0u8 }; for p in raw.peers {
@@ -155,7 +145,7 @@ priv fn hm_auth_hello(cfg: HomeCfg, trust: view std.sync.Shared<std.sync.Mutex<T
                     out.code = "unauthorized".clone(); out.reason = e.message; return out }, } }
         out.is_cloud = false; out.invite_id = .Some(hm.invite_id)
         let tres = std.sync.Shared.with_mutex(trust, { mut t => hm_redeem_lan(mut t, Hash32 { raw: peer }, hm.invite_id, raw) }); match tres {
-            .Ok(_) => { out.ok = true; out.code = "".clone(); out.reason = "".clone(); return out },
+            .Ok(_) => { let _ = std.sync.Shared.with_mutex(broker, { mut st => { broker_unrevoke_peer(mut st, peer); true } }); out.ok = true; out.code = "".clone(); out.reason = "".clone(); return out },
             .Err(e) => { if e.kind == .Timeout { out.code = "invite_expired".clone() } else if e.kind == .NotFound { out.code = "invite_invalid".clone() }
                 out.reason = e.message; return out }, } }
     let cloud = std.sync.Shared.with_mutex(broker, { st => hm_cloud_bound_info(st, peer, now_ms, now_s) })
@@ -172,8 +162,7 @@ priv fn hm_sess_index(sessions: Vec<hm_Sess>, peer: [u8; 32]) -> Option<u64> {
     for i in 0..sessions.len() { if ct_eq_32(sessions[i].peer, peer) { return .Some(i) } }; .None }
 priv fn hm_sess_remove(mut sessions: Vec<hm_Sess>, peer: [u8; 32]) {
     let kept = Vec.new<hm_Sess>(); for i in 0..sessions.len() { if !ct_eq_32(sessions[i].peer, peer) { kept.push(sessions[i].clone()) } }; sessions = kept }
-priv fn hm_cas_allow(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32],
-    manifest: [u8; 32], extra: [u8]) needs { std.sys.Fs } {
+priv fn hm_cas_allow(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], manifest: [u8; 32], extra: [u8]) needs { std.sys.Fs } {
     let _ = std.sync.Shared.with_mutex(cas, { mut c => c.allow_manifest(peer, manifest) }); match ext_staged_decode(extra) {
         .Ok(items) => for it in items { if it.in_cas { let md = it.manifest_digest
             let _ = std.sync.Shared.with_mutex(cas, { mut c => c.allow_manifest(peer, md) }) } }, .Err(_) => {}, } }
@@ -182,7 +171,7 @@ priv fn hm_sync_cas_for_peer(broker: view std.sync.Shared<std.sync.Mutex<BrokerS
     let items = std.sync.Shared.with_mutex(broker, { st =>
         let out = Vec.new<([u8; 32], Vec<u8>)>(); for i in 0..st.runs.len() {
             let r = st.runs[i].clone(); if r.job_id == 0u64 || r.stage == "complete" || r.stage == "failed" || r.stage == "cancelled" { continue }
-            if r.allowed_peers.len() == 0u64 || r.allowed_peers.contains(peer) { out.push((r.manifest_digest, r.ext_extra.clone())) }
+            if r.allowed_peers.contains(peer) { out.push((r.manifest_digest, r.ext_extra.clone())) }
         }; out })
     for i in 0..items.len() { hm_cas_allow(cas, peer, items[i].0, items[i].1.view_of()) } }
 priv fn hm_send_active_grants(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -205,7 +194,7 @@ priv fn hm_task_run_info(st: BrokerState, task_id: u64) -> Option<hm_RunInfo> {
             let dims = st.runs[i].spec.recipe.dimensions(); let w = match dims { .Some(p) => p.0, .None => 0u32 }; let h = match dims { .Some(p) => p.1, .None => 0u32 }
             let spec_bytes = cb_encode_run_spec(st.runs[i].spec.clone()); return .Some(hm_RunInfo { run_id: st.runs[i].run_id, manifest: st.runs[i].manifest_digest,
                 recipe_hash: sha256_bytes(spec_bytes.view_of()), ordinal: ord, frame, width: w, height: h,
-                format: st.runs[i].file_format.clone(), is_remote_run: st.runs[i].is_remote_run }) }
+                format: st.runs[i].file_format.clone(), is_remote_run: st.runs[i].is_remote_run, home_gen: st.boot_gen }) }
     }; .None }
 priv fn hm_blobs(outputs: Vec<WireBlob>) -> Vec<BlobRef> {
     let out = Vec.new<BlobRef>(); for i in 0..outputs.len() { out.push(BlobRef { digest: outputs[i].digest, size: outputs[i].size }) }; out }
@@ -234,7 +223,7 @@ priv fn hm_revoke_swarm_job(net: NetHandle, broker: view std.sync.Shared<std.syn
 priv fn hm_revoke_job_full(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, job_id: u64) {
     let rev = hm_job_revoke_prepare(broker, auth, job_id); hm_broadcast_swarm_revoke(net, rev)
-    match rev.run_id { .Some(rid) => { let o1 = hm_run_pin_owner(rid); let o2 = rid.to_hex()
+    match rev.run_id { .Some(rid) => { broker_revoke_run_cas(broker, cas, rid); let o1 = hm_run_pin_owner(rid); let o2 = rid.to_hex()
         let _ = std.sync.Shared.with_mutex(cas, { mut c => let _ = c.unpin_owner(o1.clone()); let _ = c.unpin_owner(o2.clone()); true }) }, .None => {} } }
 priv fn hm_after_events(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
@@ -269,13 +258,12 @@ pub fn home_broadcast_revoke(net: NetHandle, peer: [u8; 32], reason: str, events
     home_dispatch_sched_events(net, events); home_dispatch_sched_events(net, more_evs.view_of()); let owner = hm_upload_owner(peer)
     let _ = std.sync.Shared.with_mutex(cas, { mut c => c.revoke_peer(peer); let _ = c.unpin_owner(owner.clone()); true })
     let _ = std.sync.Shared.with_mutex(auth, { mut a => a.revoke_peer(peer); true })
-    for i in 0..jobs.len() { let rev = hm_job_revoke_prepare(broker, auth, jobs[i]); hm_broadcast_swarm_revoke(net, rev) } }
+    for i in 0..jobs.len() { let rev = hm_job_revoke_prepare(broker, auth, jobs[i]); hm_broadcast_swarm_revoke(net, rev) }; broker_reissue_swarm_grants(net, broker, auth, jobs.view_of()) }
 priv fn hm_complete_fail(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
     paths: FarmPaths, pid: u32, peer: [u8; 32], task_id: u64, lease_token: u64, outputs: Vec<WireBlob>,
     code: str, detail: str, now_ms: u64) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
-    let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id, lease_token,
-        .Retryable, code.clone(), detail.clone(), now_ms) })
+    let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id, lease_token, .Retryable, code.clone(), detail.clone(), now_ms) })
     let _ = fo; let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: 3u8 })
     hm_unpin_uploads(cas, outputs, peer); hm_after_events(net, broker, cas, auth, evs, now_ms); home_publish_status_now(broker, paths, pid) }
 priv fn hm_complete_commit(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -286,14 +274,25 @@ priv fn hm_complete_commit(net: NetHandle, broker: view std.sync.Shared<std.sync
         hm_blobs(outputs.clone()), meta.clone(), now_ms) })
     let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: hm_outcome_tag(oc) })
     hm_unpin_uploads(cas, outputs, peer); hm_after_events(net, broker, cas, auth, evs, now_ms); home_publish_status_now(broker, paths, pid) }
+priv fn hm_lease_active(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: [u8; 32], task_id: u64, lease_token: u64) -> bool {
+    let leases = std.sync.Shared.with_mutex(broker, { st => st.sched.worker_active_leases(peer) })
+    for i in 0..leases.len() { if leases[i].1 == task_id && leases[i].2 == lease_token { return true } }
+    false }
 priv fn hm_complete_core(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
-    paths: FarmPaths, pid: u32, journal_root: str, peer: [u8; 32], peer_epoch: u64,
-    task_id: u64, lease_token: u64, outputs: Vec<WireBlob>, meta: CompleteMeta) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    paths: FarmPaths, pid: u32, journal_root: str, jlock: view std.sync.Shared<std.sync.Mutex<bool>>,
+    peer: [u8; 32], peer_epoch: u64, task_id: u64, lease_token: u64, outputs: Vec<WireBlob>, meta: CompleteMeta)
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } {
     let now_ms = hm_now_ms(); let info_opt = std.sync.Shared.with_mutex(broker, { st => hm_task_run_info(st.clone(), task_id) })
     let .Some(info) = info_opt else {
         hm_complete_commit(net, broker, cas, auth, paths, pid, peer, task_id, lease_token, outputs, meta, now_ms); return }
+    if id16_is_zero(meta.run_id) || !id16_eq(meta.run_id, info.run_id) || meta.home_gen == 0u64 || meta.home_gen != info.home_gen {
+        let _ = std.sync.Shared.with_mutex(broker, { mut st => { st.stale_rejections = st.stale_rejections + 1u64; st.changed_seq = st.changed_seq + 1u64; true } })
+        let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: 2u8 })
+        hm_unpin_uploads(cas, outputs, peer); home_publish_status_now(broker, paths, pid); return }
     if info.is_remote_run {
+        hm_complete_commit(net, broker, cas, auth, paths, pid, peer, task_id, lease_token, outputs, meta, now_ms); return }
+    if !hm_lease_active(broker, peer, task_id, lease_token) {
         hm_complete_commit(net, broker, cas, auth, paths, pid, peer, task_id, lease_token, outputs, meta, now_ms); return }
     let fail_code = "".clone(); let fail_detail = "".clone(); let bytes = Vec.new<u8>()
     if outputs.len() == 0u64 { fail_code = "corrupt_frame".clone(); fail_detail = "complete task carried no output blob".clone() }
@@ -319,27 +318,47 @@ priv fn hm_complete_core(net: NetHandle, broker: view std.sync.Shared<std.sync.M
             .Err(e) => { fail_code = "corrupt_frame".clone(); fail_detail = e.message }, } }
     if fail_code.len() > 0u64 {
         hm_complete_fail(net, broker, cas, auth, paths, pid, peer, task_id, lease_token, outputs, fail_code, fail_detail, now_ms); return }
-    let hdr = JournalHeader { run_id: info.run_id, generation: info.run_id, manifest: info.manifest, recipe_hash: info.recipe_hash }; let journal_ok = true
-    match RunJournal.open_or_create(journal_root.clone(), hdr) {
-        .Ok(j) => {
-            match j.prepare_blob(bytes.view_of()) {
-                .Ok(dig) => {
-                    if !ct_eq_32(dig, meta.sha256) { journal_ok = false } else {
+    let journal_failed = false; let not_active = false; let commit_tag = 0u8; let commit_evs = Vec.new<SchedEvent>()
+    std.sync.Shared.with_mutex(jlock, { g => { let _ = g
+        if !hm_lease_active(broker, peer, task_id, lease_token) { not_active = true } else {
+            let hdr = JournalHeader { run_id: info.run_id, generation: info.run_id, manifest: info.manifest, recipe_hash: info.recipe_hash }
+            let j_ok = true
+            match RunJournal.open_or_create(journal_root.clone(), hdr) {
+                .Ok(j) => match j.prepare_blob(bytes.view_of()) {
+                    .Ok(dig) => if !ct_eq_32(dig, meta.sha256) { j_ok = false } else {
                         let commit = JournalCommit { peer, epoch: peer_epoch, lease_token, ordinal: info.ordinal,
                             frame: info.frame, sha256: meta.sha256, len: meta.output_len, format: fmt.clone() }
-                        match j.append_commit(commit) { .Ok(_) => {}, .Err(e) => { if e.kind != .Conflict { journal_ok = false } } } }
-                }, .Err(_) => { journal_ok = false }, }
-        }, .Err(_) => { journal_ok = false }, }
-    if !journal_ok {
+                        match j.append_commit(commit) {
+                            .Ok(_) => {},
+                            .Err(e) => if e.kind == .Conflict {
+                                let ok = false; match j.replay() { .Ok(pair) => { let cs = pair.1
+                                        for i in 0..cs.len() { if cs[i].ordinal == info.ordinal && ct_eq_32(cs[i].sha256, meta.sha256)
+                                            && cs[i].len == meta.output_len { ok = true } } }, .Err(_) => {} }
+                                if !ok { j_ok = false }
+                            } else { j_ok = false },
+                        }
+                    }, .Err(_) => { j_ok = false },
+                }, .Err(_) => { j_ok = false },
+            }
+            if j_ok {
+                let (oc, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_complete_task(mut st, peer, task_id, lease_token,
+                    hm_blobs(outputs.clone()), meta.clone(), now_ms) })
+                commit_tag = hm_outcome_tag(oc); commit_evs = evs
+            } else { journal_failed = true }
+        }; true } })
+    if journal_failed {
         hm_complete_fail(net, broker, cas, auth, paths, pid, peer, task_id, lease_token, outputs,
             "journal_failed".clone(), "cannot durably commit rendered frame".clone(), now_ms); return }
-    hm_complete_commit(net, broker, cas, auth, paths, pid, peer, task_id, lease_token, outputs, meta, now_ms) }
+    if not_active {
+        hm_complete_commit(net, broker, cas, auth, paths, pid, peer, task_id, lease_token, outputs, meta, now_ms); return }
+    let _ = hm_send(net, peer, ControlMsg.CompleteAck { task_id, lease_token, outcome_tag: commit_tag })
+    hm_unpin_uploads(cas, outputs, peer); hm_after_events(net, broker, cas, auth, commit_evs, now_ms); home_publish_status_now(broker, paths, pid) }
 priv fn hm_complete_entry(move a: hm_CompleteArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } {
-    let hm_CompleteArg { net, broker, cas, auth, stop, paths, pid, journal_root, peer, peer_epoch,
+    let hm_CompleteArg { net, broker, cas, auth, stop, paths, pid, journal_root, jlock, peer, peer_epoch,
         task_id, lease_token, outputs, meta } = move a
-    hm_complete_core(net, broker, cas, auth, paths.clone(), pid, journal_root, peer, peer_epoch, task_id, lease_token, outputs, meta)
+    hm_complete_core(net, broker, cas, auth, paths.clone(), pid, journal_root, jlock, peer, peer_epoch, task_id, lease_token, outputs, meta)
     NetHandle.close(move net); std.sync.Shared.release_mutex(move broker); std.sync.Shared.release_mutex(move cas)
-    std.sync.Shared.release_mutex(move auth); std.sync.Shared.release_atomic(move stop) }
+    std.sync.Shared.release_mutex(move auth); std.sync.Shared.release_atomic(move stop); std.sync.Shared.release_mutex(move jlock) }
 priv fn hm_cloud_entry(move a: hm_CloudArg) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns,
         std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
@@ -349,19 +368,17 @@ priv fn hm_cloud_entry(move a: hm_CloudArg) -> ()
         NetHandle.close(move net); std.sync.Shared.release_atomic(move stop)
     } }
 priv fn hm_push_stream_entry(move a: hm_PushStreamArg) -> () needs { std.sys.Fs, std.sys.Clock } {
-    let hm_PushStreamArg { net, cas, stop, sid, peer } = move a
-    let owner = hm_upload_owner(peer); let _ = swarm_recv_push_once(net, sid, peer, cas, owner, stop)
-    NetHandle.close(move net); std.sync.Shared.release_mutex(move cas); std.sync.Shared.release_atomic(move stop) }
+    let hm_PushStreamArg { net, broker, cas, stop, sid, peer } = move a; let owner = hm_upload_owner(peer); let _ = swarm_recv_push_once(net, sid, peer, cas, owner.clone(), stop)
+    if !std.sync.Shared.with_mutex(broker, { st => broker_peer_push_ok(st, peer) }) { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner(owner.clone()) }) }
+    NetHandle.close(move net); std.sync.Shared.release_mutex(move broker); std.sync.Shared.release_mutex(move cas); std.sync.Shared.release_atomic(move stop) }
 priv fn hm_push_entry(move a: hm_PushArg) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
     let hm_PushArg { broker, cas, net, stop } = move a; let threads = Vec.new_linear<std.sys.Thread<()>>(); loop {
         if hm_flag_set(stop) { break }; let _ = hm_reap_threads(mut threads); match net.accept_stream(.BlobPush, 100u64) {
             .Some(pair) => {
                 let sid = pair.0; let peer = pair.1
-                let allowed = std.sync.Shared.with_mutex(broker, { st =>
-                    let ok = false
-                    for i in 0..st.peers.len() { if ct_eq_32(st.peers[i].id, peer) { ok = st.peers[i].connected } }; if st.revoked_peers.contains(peer) { ok = false }; ok })
+                let allowed = std.sync.Shared.with_mutex(broker, { st => broker_peer_push_ok(st, peer) })
                 if !allowed { net.stream_reset(sid) } else {
-                    let sub = hm_PushStreamArg { net: NetHandle.share(net), cas: std.sync.Shared.share(cas),
+                    let sub = hm_PushStreamArg { net: NetHandle.share(net), broker: std.sync.Shared.share(broker), cas: std.sync.Shared.share(cas),
                         stop: std.sync.Shared.share(stop), sid, peer }
                     match std.sys.Thread.spawn(move sub, std.sys.Thread.Options { name: .Some("farm-home-push-stream".clone()) },
                         { move b => hm_push_stream_entry(move b) }) {
@@ -375,6 +392,9 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
         std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let hm_CtrlArg { cfg, broker, trust, cas, auth, net, stop } = move a
     provide { tls.Unaudited } {
+    let rb = rand_bytes_16(); let bg0 = std.bytes.load_u64_le(rb, 0u64); let bgen = if bg0 == 0u64 { 1u64 } else { bg0 }
+    let _ = std.sync.Shared.with_mutex(broker, { mut st => { st.boot_gen = bgen; true } })
+    let jlock = std.sync.Shared.new_mutex(false)
     let sessions = Vec.new<hm_Sess>(); let cloud_threads = Vec.new_linear<std.sys.Thread<()>>(); let comp_threads = Vec.new_linear<std.sys.Thread<()>>()
     let last_maint = 0u64; let last_status = 0u64; let last_cloud = 0u64; let dirty = false
     loop {
@@ -384,12 +404,13 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                     .PeerConnected { peer, conn_gen } => {
                         let now = hm_now_ms(); hm_sess_remove(mut sessions, peer); sessions.push(hm_Sess { peer, conn_gen, authed: false, is_cloud: false, epoch: 0u64,
                             last_rx_ms: now, last_ping_ms: now, ping_nonce: 0u64 })
-                        let brev = std.sync.Shared.with_mutex(broker, { st => st.revoked_peers.contains(peer) }); if brev {
+                        let brev = std.sync.Shared.with_mutex(broker, { st => st.revoked_peers.contains(peer) })
+                        let pend = brev && std.sync.Shared.with_mutex(trust, { t => trust_has_pending_lan_invite(t, Hash32 { raw: peer }) }); if brev && !pend {
                             let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: "revoked".clone() })
                             sleep_ms(20u64); hm_revoke_full(net, peer, "revoked".clone(), broker, cas, auth, now); hm_sess_remove(mut sessions, peer); dirty = true } },
                     .PeerDisconnected { peer, conn_gen, reason } => {
                         let sidx_opt = hm_sess_index(sessions, peer); match sidx_opt { .Some(sidx) => if sessions[sidx].conn_gen == conn_gen {
-                            hm_sess_remove(mut sessions, peer); if reason == "connection replaced by peer" { continue }; let now = hm_now_ms(); let lost = Vec.new<u64>(); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+                            hm_sess_remove(mut sessions, peer); if reason == "connection replaced by peer" { let _ = std.sync.Shared.with_mutex(broker, { mut st => { broker_peer_set_hello_ok(mut st, peer, false); true } }); continue }; let now = hm_now_ms(); let lost = Vec.new<u64>(); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
                                 for i in 0..st.runs.len() {
                                     match st.runs[i].swarm_producer {
                                         .Some(p) => if ct_eq_32(p, peer) && st.runs[i].job_id != 0u64 && !lost.contains(st.runs[i].job_id) { lost.push(st.runs[i].job_id) },
@@ -424,6 +445,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                                 code: aout.code.clone(), reason: aout.reason.clone(), meta: Vec.new<u8>() })
                                             hm_revoke_full(net, peer, aout.reason.clone(), broker, cas, auth, now_ms); hm_sess_remove(mut sessions, peer); dirty = true
                                         } else { hm_send_reject(net, cfg.home_id, cfg.epoch, peer, aout.code, aout.reason); net.disconnect_peer(peer) }; continue }
+                                    if !aout.is_cloud && invite_token.len() > 0u64 { let _ = std.sync.Shared.with_mutex(auth, { mut a => { a.unrevoke_peer(peer); true } }) }
                                     let bp = BrokerPeer.new(peer, epoch, now_ms); bp.role_cloud = aout.is_cloud; bp.ephemeral = hm.ephemeral
                                     bp.name = hm_peer_label(cfg.policy.clone(), peer, hm.hostname.clone(), os_abi.clone())
                                     bp.hostname = hm.hostname.clone(); bp.bsg1 = hm.bsg1.clone(); bp.devices = hm.devices.clone()
@@ -464,7 +486,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                     let grants = std.sync.Shared.with_mutex(trust, { t => trust_peer_grants(t, Hash32 { raw: peer }) }); let la = net.local_addr()
                                     let ackm = HelloAckMeta { routes: la.routes.clone(), bsg1: cfg.bsg1.clone(),
                                         lease_window_ms: cfg.lease_window_ms, heartbeat_ms: cfg.heartbeat_ms,
-                                        expires_at_s: aout.expires_at_s, grant_ids: grants }
+                                        expires_at_s: aout.expires_at_s, grant_ids: grants, home_gen: bgen }
                                     let _ = hm_send(net, peer, ControlMsg.HelloAck { accepted: true, home_id: cfg.home_id, epoch: cfg.epoch,
                                         code: "".clone(), reason: "".clone(), meta: hello_ack_meta_encode(ackm) })
                                     if aout.is_cloud { broker_refresh_cloud_summary(broker, cfg.env.clone()) }
@@ -498,7 +520,13 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                                 let _ = std.sync.Shared.with_mutex(broker, { mut st => { broker_add_desc_bytes(mut st, job_id, pl_len); true } })
                                                 let assigned = ControlMsg.TaskAssigned { req_id, job_id, task_id, kind_tag: kp.0, frame: kp.1,
                                                     lease_token, attempt, is_hedge, inputs: blobs, peer_hints, payload: pl_bytes }
-                                                let _ = hm_send(net, peer, assigned); dirty = true
+                                                if !hm_send(net, peer, assigned) {
+                                                    let (fo2, evs2) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id,
+                                                        lease_token, .PrepLost, "send_failed".clone(), "failed to send task assignment".clone(), now_ms) })
+                                                    let _ = fo2; hm_after_events(net, broker, cas, auth, evs2, now_ms)
+                                                    let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 })
+                                                    let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid); dirty = true
+                                                } else { dirty = true }
                                             }, .None => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 }) }, } },
                                     .Wait { reason } => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_wait_tag(reason) }) },
                                     .Drain => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_WAIT_DRAIN }) },
@@ -521,7 +549,8 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                 dirty = true
                                 let carg = hm_CompleteArg { net: NetHandle.share(net), broker: std.sync.Shared.share(broker),
                                     cas: std.sync.Shared.share(cas), auth: std.sync.Shared.share(auth), stop: std.sync.Shared.share(stop),
-                                    paths: cfg.paths.clone(), pid: cfg.pid, journal_root: cfg.journal_root.clone(), peer,
+                                    paths: cfg.paths.clone(), pid: cfg.pid, journal_root: cfg.journal_root.clone(),
+                                    jlock: std.sync.Shared.share(jlock), peer,
                                     peer_epoch: sessions[sidx].epoch, task_id, lease_token, outputs, meta: cm }
                                 match std.sys.Thread.spawn(move carg, std.sys.Thread.Options { name: .Some("farm-home-complete".clone()) },
                                     { move b => hm_complete_entry(move b) }) {
@@ -615,6 +644,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
             if dirty || last_status == 0u64 || now >= last_status + 1000u64 {
                 last_status = now; dirty = false; let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid) } } }
     cloud_threads.drain_with { move t => std.sys.Thread.join(move t) }; comp_threads.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sync.Shared.release_mutex(move jlock)
     NetHandle.close(move net); std.sync.Shared.release_mutex(move broker); std.sync.Shared.release_mutex(move trust)
     std.sync.Shared.release_mutex(move cas); std.sync.Shared.release_mutex(move auth); std.sync.Shared.release_atomic(move stop) } }
 pub fn home_spawn(cfg: HomeCfg, broker: std.sync.Shared<std.sync.Mutex<BrokerState>>,

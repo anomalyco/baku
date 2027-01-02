@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Pure helpers for control-frame segmentation and incremental BFW2 frame decode.
+
+pub fn net_ctrl_slice(move frame: Vec<u8>) -> std.VecDeque<Vec<u8>> {
+    let out = std.VecDeque.new<Vec<u8>>()
+    let total = frame.len()
+    if total <= WIRE_DEFAULT_SLICE { out.push_back(move frame); return out }
+    let off = 0u64
+    while off < total {
+        let rem = total - off
+        let n = if rem < WIRE_DEFAULT_SLICE { rem } else { WIRE_DEFAULT_SLICE }
+        out.push_back(frame.view_of()[off..off + n].to_vec())
+        off += n
+    }
+    out
+}
+
+pub fn net_ctrl_decode_push(move buf: Vec<u8>, move bytes: Vec<u8>) -> (std.VecDeque<RawFrame>, bool, Vec<u8>) {
+    buf.push_bytes(bytes.view_of())
+    let frames = std.VecDeque.new<RawFrame>()
+    let ok = true
+    let off = 0u64
+    let keep = true
+    while keep {
+        let view = buf.view_of()
+        if off >= view.len() { break }
+        let dec = wire_try_decode_frame(view[off..view.len()])
+        match dec {
+            .Ok(.Some(frame)) => {
+                if frame.header.stream_kind != .Control { ok = false; keep = false }
+                else { let n = frame.consumed; off += n; frames.push_back(move frame) }
+            }
+            .Ok(.None) => keep = false,
+            .Err(_) => { ok = false; keep = false }
+        }
+    }
+    if !ok { return (std.VecDeque.new<RawFrame>(), false, Vec.new<u8>()) }
+    if off == 0u64 { return (frames, true, move buf) }
+    let rest: Vec<u8> = buf.view_of()[off..buf.len()].to_vec()
+    (frames, true, rest)
+}
+
+pub fn net_tx_new() -> TxScheduler needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    match TxScheduler.new(TxConfig { slice_bytes: WIRE_DEFAULT_SLICE, conn_tx_budget: 4194304u64, control_reserve: WIRE_DEFAULT_CTRL_RESERVE }) {
+        .Ok(t) => t
+        .Err(_) => net_tx_new()
+    } }
+
+pub fn net_local_v4s(loopback: bool) -> Vec<[u8;
+    4]> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let out = Vec.new<[u8; 4]>(); if loopback { out.push([127u8, 0u8, 0u8, 1u8]); return out }
+    let la_opt: Option<Vec<std.sys.Ipv4Addr>> = try { .Some(std.sys.Net.local_addrs()?) } catch { _ => .None }
+    let la = match move la_opt { .Some(v) => v, .None => Vec.new<std.sys.Ipv4Addr>() }
+    for ip in la { let o = ip.octets();
+        let ok = !(o[0] == 0u8 || o[0] == 127u8 || o[0] >= 224u8 || (o[0] == 169u8 && o[1] == 254u8) || (o[0] == 255u8 && o[1] == 255u8 && o[2] == 255u8 && o[3] == 255u8));
+            if ok { let dup = false; for e in out { if e[0] == o[0] && e[1] == o[1] && e[2] == o[2] && e[3] == o[3] { dup = true } }; if !dup { out.push(o) } } }
+    out
+}
+
+pub fn net_local_routes(policy: FarmPolicy, port: u16, local_v4: Vec<[u8;
+    4]>, relay_authed: bool, relay_url: str, srflx: Option<p2p_core.SocketAddr>) -> Vec<Route> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
+        std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let out = Vec.new<Route>(); if policy.loopback { if port != 0u16 { out.push(Route.Ipv4 { octets: [127u8, 0u8, 0u8, 1u8], port: port }) }; return out }
+    if policy.relay && relay_authed && relay_url.len() > 0u64 { out.push(Route.Relay { url: relay_url.clone() }) }
+    if !policy.relay_only && port != 0u16 {
+        for o in local_v4 { if nd_policy_permits(policy, p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: o }, port: port }) { let dup = false;
+            for r in out { if r is .Ipv4 { octets: ro, port: rp } { if rp == port && ro[0] == o[0] && ro[1] == o[1] && ro[2] == o[2] && ro[3] == o[3] { dup = true } } };
+                if !dup { out.push(Route.Ipv4 { octets: o, port: port }) } } }
+        if srflx is .Some(sa) && nd_policy_permits(policy, sa) { match sa.ip { .V4 { octets } => { let dup = false;
+            for r in out { if r is .Ipv4 { octets: ro,
+                port: rp } { if rp == sa.port && ro[0] == octets[0] && ro[1] == octets[1] && ro[2] == octets[2] && ro[3] == octets[3] { dup = true } } };
+                    if !dup { out.push(Route.Ipv4 { octets, port: sa.port }) } }, .V6 { octets } => out.push(Route.Ipv6 { octets, port: sa.port }) } } }
+    out
+}

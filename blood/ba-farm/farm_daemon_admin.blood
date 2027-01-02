@@ -129,12 +129,6 @@ priv fn dma_drop_grant(mut st: BrokerState, id: Id16) {
     for g in st.grants { if !id16_eq(g.invite_id, id) { kept.push(g.clone()) } }
     st.grants = kept
 }
-priv fn dma_clear_revoked(mut st: BrokerState, peer: [u8; 32]) {
-    let kept = Vec.new<[u8; 32]>()
-    for p in st.revoked_peers { if !ct_eq_32(p, peer) { kept.push(p) } }
-    st.revoked_peers = kept; st.sched.unrevoke_worker(peer)
-    st.changed_seq = st.changed_seq + 1u64
-}
 priv fn dma_home_active(s: view dm_HomeSrv) -> bool {
     let tactive = std.sync.Shared.with_mutex(s.trust, { t => trust_has_any_active_peer_or_grant(t.clone()) })
     if tactive { return true }
@@ -142,23 +136,23 @@ priv fn dma_home_active(s: view dm_HomeSrv) -> bool {
         for g in st.grants { if !g.revoked { return true } }
         false } })
 }
-priv fn dma_wait_relay(s: view dm_HomeSrv) -> Result<EndpointAddr,FarmError> needs { std.sys.Clock } {
+priv fn dma_wait_relay(s: view dm_HomeSrv, fd: i32) -> Result<EndpointAddr,FarmError> needs { std.sys.Clock, std.sys.Poll, FarmOs } {
     if s.policy.loopback {
         let a = s.net.local_addr()
         if !dm_has_cloud_route(a.clone(), true) { return .Err(farm_err(.Unavailable, "no cloud route available")) }
         return .Ok(a)
     }
-    let deadline = now_mono_ms() + 30000u64
+    if !s.policy.relay { return .Err(farm_err(.Unavailable, "no cloud route available")) }
     let ready = false
     while !ready {
         let a = s.net.local_addr()
-        if s.policy.relay && s.net.relay_authed() && dm_has_cloud_route(a, false) { ready = true; break }
+        if s.net.relay_authed() && dm_has_cloud_route(a, false) { ready = true; break }
         match s.net.relay_fatal_err() {
             .Some(err) => return .Err(farm_err(.Invalid, "invalid route policy: relay failed: ${err}")),
             .None => {},
         }
         if dm_stop_get(s.stop) { break }
-        if now_mono_ms() >= deadline { break }
+        if fd >= 0i32 && FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32) > 0i32 { return .Err(farm_err(.Cancelled, "client disconnected while waiting for relay")) }
         let _ = s.net.wait_relay_ready(s.stop, .Some(100u64))
     }
     match s.net.relay_fatal_err() {
@@ -168,15 +162,6 @@ priv fn dma_wait_relay(s: view dm_HomeSrv) -> Result<EndpointAddr,FarmError> nee
     let a = s.net.local_addr()
     if !dm_has_cloud_route(a.clone(), s.policy.loopback) { return .Err(farm_err(.Unavailable, "no cloud route available")) }
     .Ok(a)
-}
-priv fn dm_cleanup_tmp_ephemeral(base: str) needs { std.sys.Fs, FarmOs } {
-    let entries = try { std.sys.Fs.list(base.clone())? } catch { _ => return }
-    for e in entries {
-        let n = e.name.clone()
-        if std.text.starts_with(n.clone(), "ba-remote-run-") || std.text.starts_with(n.clone(), "blood-publish-") || std.text.starts_with(n.clone(), "ba-ephemeral-") {
-            dm_remove_tree_quiet(farm_path_join(base.clone(), n))
-        }
-    }
 }
 priv fn dm_home_broker_live(paths: FarmPaths) -> bool needs { FarmOs } {
     let base = paths.trust_dir.clone()
@@ -228,7 +213,7 @@ priv fn dma_gen_scope(raw: Vec<u8>) -> Result<Hash32,FarmError> {
     let out: [u8; 32] = [0u8; 32]; for i in 0..16u64 { out[i] = raw[i] }
     .Ok(Hash32 { raw: out })
 }
-priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Reply,FarmError> needs {
+priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv, fd: i32) -> Result<dm_Reply,FarmError> needs {
     FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
     std.sys.TlsRoots, tls.Tls, FarmHost, ba_supervisor.SupOs
 } {
@@ -240,7 +225,7 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
         match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(dm_reject("invalid invitation request")) }
         if !dm_session_ok(session.clone()) { return .Err(dm_reject("invalid session ID")) }
         if loopback != s.policy.loopback { return .Err(dm_reject("home broker loopback policy mismatch (broker loopback=${s.policy.loopback}, requested=${loopback})")) }
-        let addr = dma_wait_relay(s)?; let now = now_unix_s()
+        let addr = dma_wait_relay(s, fd)?; let now = now_unix_s()
         let redeem_by = if lifetime == 0u64 || lifetime >= 300u64 { now + 300u64 } else { now + lifetime }
         let expires = if lifetime == 0u64 { 0u64 } else { now + lifetime }
         let id = Id16 { raw: rand_bytes_16() }; let nonce = Hash32 { raw: rand_bytes_32() }
@@ -324,8 +309,8 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
             try { let v = trust_host_session(mut t, worker, session.clone(), addr.clone(), 0u64)?; .Ok(v) } catch { e => .Err(e) } })
         let hosted = match host_res { .Ok(v) => v, .Err(e) => return .Err(e) }
         if ba_supervisor.farm_generation_grant(s.paths.runtime_root.clone(), session.clone()) is .Err(_) { return .Err(farm_err(.Unavailable, "cannot grant session generation")) }
-        let _ = std.sync.Shared.with_mutex(s.broker, { mut st => { dma_clear_revoked(mut st, worker_raw); true } })
-        let _ = std.sync.Shared.with_mutex(s.auth, { mut a => { a.unrevoke_peer(worker_raw); true } }); s.net.unrevoke_peer(worker_raw)
+        // Keep broker/sched/swarm revocation active until the worker redeems its fresh LAN invite in Hello.
+        s.net.unrevoke_peer(worker_raw)
         let _ = try { config_set_farm_flag(s.paths.config_dir.clone(), true)?; true } catch { _ => false }
         home_publish_status_now(s.broker, s.paths.clone(), s.pid)
         match hosted {
@@ -350,6 +335,10 @@ priv fn dma_home_op(op: u8, payload: [u8], s: view dm_HomeSrv) -> Result<dm_Repl
             try { let v = trust_unhost_session(mut t, worker, session.clone())?; .Ok(v) } catch { e => .Err(e) } })
         let removed = match uns { .Ok(v) => v, .Err(e) => return .Err(e) }
         if !removed { return .Err(dm_reject("worker ${worker_hex} is not hosted for session '${session}'")) }
+        let (uh_jobs, uh_ms) = std.sync.Shared.with_mutex(s.broker, { mut st => broker_unhost_session_peer(mut st, session.clone(), worker_raw) })
+        if uh_ms.len() > 0u64 { let _ = std.sync.Shared.with_mutex(s.cas, { mut c => { for m in uh_ms { c.revoke_manifest_for_peer(worker_raw, m) }; true } }) }
+        for jid in uh_jobs.clone() { hm_revoke_swarm_job(s.net, s.broker, s.auth, jid) }
+        if uh_jobs.len() > 0u64 { broker_reissue_swarm_grants(s.net, s.broker, s.auth, uh_jobs.view_of()) }
         let still = std.sync.Shared.with_mutex(s.trust, { t => trust_peer_grants(t.clone(), worker).len() > 0u64 })
         if !still { dma_disconnect_quiet(s, worker_raw, now_mono_ms()) } else {
             let _ = std.sync.Shared.with_mutex(s.broker, { mut st => { st.changed_seq = st.changed_seq + 1u64; true } })
@@ -462,7 +451,7 @@ priv fn dma_home_serve(move s: dm_HomeSrv) needs {
         if fd < 0i32 { continue }
         if !uds_check_peer_same_user(fd) { let _ = FarmOs.fd_close(fd); continue }
         let req = match admin_server_read_req(fd, s.admin_cap, 10000i32) { .Ok(v) => v, .Err(_) => { let _ = FarmOs.fd_close(fd); continue } }
-        let res = dma_home_op(req.0, req.2.view_of(), s)
+        let res = dma_home_op(req.0, req.2.view_of(), s, fd)
         match res {
             .Ok(reply) => { dma_reply_fd(fd, reply, req.1); let _ = FarmOs.fd_close(fd); if reply.stop_after { stop_after = true } },
             .Err(e) => { let _ = admin_server_write_err(fd, req.1, e); let _ = FarmOs.fd_close(fd) },
@@ -475,7 +464,7 @@ priv fn dma_home_serve(move s: dm_HomeSrv) needs {
         if uds_check_peer_same_user(qfd) {
             match admin_server_read_req(qfd, s.admin_cap, 10000i32) {
                 .Ok(req) => {
-                    let res = dma_home_op(req.0, req.2.view_of(), s)
+                    let res = dma_home_op(req.0, req.2.view_of(), s, qfd)
                     match res { .Ok(reply) => dma_reply_fd(qfd, reply, req.1), .Err(e) => { let _ = admin_server_write_err(qfd, req.1, e) } }
                 }, .Err(_) => {},
             }

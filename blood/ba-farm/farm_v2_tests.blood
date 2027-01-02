@@ -5255,3 +5255,88 @@ test "new_features_cas_ranges_repair_and_balink_strict" {
         }
     }
 }
+
+test "rv1_complete_replay_cross_restart_rejected" {
+    provide { std.sys.Host } {
+        let home_id = vt_dg(9101)
+        let home_seed = vt_dg(9102)
+        let paths = FarmPaths.new("/nonexistent/rv1/rt".clone(), "/nonexistent/rv1/st".clone(), "/nonexistent/rv1/cfg".clone())
+        let policy = FarmPolicy.default()
+        let bsg1 = Bsg1Profile { bsg1_schema_hash: Hash32 { raw: [0u8; 32] }, cycles_worker_version: 1u32,
+            ocio_hash: Hash32 { raw: [0u8; 32] }, gpu: "CPU".clone() }
+        let st1 = BrokerState.new(home_id, home_seed, 1u64, policy.clone(), paths.clone(), bsg1.clone(), Vec.new<Device>(), "CPU".clone(), 100_000u64)
+        st1.boot_gen = 111u64
+        let run1 = Id16 { raw: [1u8; 16] }
+        let f1 = Vec.new<i32>()
+        f1.push(0i32)
+        let recipe = Recipe { product: .Sequence, device: .Cpu, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
+        let spec1 = RunSpec { worker: .None, calibration: .Default, session: "rv1-s".clone(), job: .Some("rv1-j1".clone()),
+            recipe: recipe, frames: f1, chunk_size: 16u32, extensions: ExtSpec.empty() }
+        let r1 = broker_start_render(mut st1, run1, spec1, vt_dg(9103), 2048u64, "png".clone(), Vec.new<u8>(),
+            Vec.new<[u8; 32]>(), false, false, .None, false, .None, 100_010u64)
+        match r1 { .Ok(_) => {}, .Err(_) => assert false }
+        let c1 = broker_claim_for_home(mut st1, run1, 100_011u64)
+        let pl1: Option<TaskPayload> = c1.1
+        let tid1 = 0u64
+        let tok1 = 0u64
+        match c1.0 {
+            .Assigned { job_id: _, task_id, kind: _, lease_token, attempt: _, inputs: _, peer_hints: _, is_hedge: _ } => {
+                tid1 = task_id
+                tok1 = lease_token
+            },
+            _ => assert false,
+        }
+        assert tid1 == 1u64
+        assert tok1 == 1u64
+        let .Some(p1) = pl1 else { assert false; return }
+        assert p1.run_id == run1
+        assert p1.home_gen == 111u64
+        let meta1 = CompleteMeta { sha256: vt_dg(9110), output_len: 8u64, render_ms: 3u64, stage_ms: 1u64,
+            home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64, p2p_fallbacks: 0u64,
+            device_used: .Cpu, width: 64u32, height: 64u32, format: "png".clone(), warnings: Vec.new<str>(),
+            remote_result: Vec.new<u8>(), out_manifest: .None, out_scene_bytes: 0u64,
+            run_id: p1.run_id, home_gen: p1.home_gen }
+        let comp1 = broker_complete_task(mut st1, home_id, tid1, tok1, Vec.new<BlobRef>(), meta1.clone(), 100_012u64)
+        assert comp1.0 == .Accepted
+        let st2 = BrokerState.new(home_id, home_seed, 2u64, policy, paths, bsg1, Vec.new<Device>(), "CPU".clone(), 200_000u64)
+        st2.boot_gen = 222u64
+        let run2 = Id16 { raw: [2u8; 16] }
+        let f2 = Vec.new<i32>()
+        f2.push(0i32)
+        let spec2 = RunSpec { worker: .None, calibration: .Default, session: "rv1-s".clone(), job: .Some("rv1-j2".clone()),
+            recipe: recipe, frames: f2, chunk_size: 16u32, extensions: ExtSpec.empty() }
+        let r2 = broker_start_render(mut st2, run2, spec2, vt_dg(9104), 2048u64, "png".clone(), Vec.new<u8>(),
+            Vec.new<[u8; 32]>(), false, false, .None, false, .None, 200_010u64)
+        match r2 { .Ok(_) => {}, .Err(_) => assert false }
+        let c2 = broker_claim_for_home(mut st2, run2, 200_011u64)
+        let pl2: Option<TaskPayload> = c2.1
+        let tid2 = 0u64
+        let tok2 = 0u64
+        match c2.0 {
+            .Assigned { job_id: _, task_id, kind: _, lease_token, attempt: _, inputs: _, peer_hints: _, is_hedge: _ } => {
+                tid2 = task_id
+                tok2 = lease_token
+            },
+            _ => assert false,
+        }
+        assert tid2 == 1u64
+        assert tok2 == 1u64
+        let replay = broker_complete_task(mut st2, home_id, tid2, tok2, Vec.new<BlobRef>(), meta1, 200_012u64)
+        assert replay.0 == .Stale
+        assert replay.1.len() == 0u64
+        assert st2.stale_rejections == 1u64
+        assert st2.runs[0u64].stage != "complete"
+        assert st2.sched.worker_active_leases(home_id).len() == 1u64
+        let .Some(p2) = pl2 else { assert false; return }
+        assert p2.run_id == run2
+        assert p2.home_gen == 222u64
+        let meta2 = CompleteMeta { sha256: vt_dg(9111), output_len: 9u64, render_ms: 4u64, stage_ms: 1u64,
+            home_bytes: 0u64, peer_bytes: 0u64, cache_hit_bytes: 0u64, p2p_succeeded: 0u64, p2p_fallbacks: 0u64,
+            device_used: .Cpu, width: 64u32, height: 64u32, format: "png".clone(), warnings: Vec.new<str>(),
+            remote_result: Vec.new<u8>(), out_manifest: .None, out_scene_bytes: 0u64,
+            run_id: p2.run_id, home_gen: p2.home_gen }
+        let comp2 = broker_complete_task(mut st2, home_id, tid2, tok2, Vec.new<BlobRef>(), meta2, 200_013u64)
+        assert comp2.0 == .Accepted
+        assert st2.runs[0u64].stage == "publishing"
+    }
+}

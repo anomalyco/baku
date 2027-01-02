@@ -464,7 +464,7 @@ test "manifest_composed_balink_basim_and_shared_cas" {
         let sdir = farm_path_join(shared_root.clone(), shex[0u64..2u64].clone())
         let spath = farm_path_join(sdir.clone(), "${shex}.chunk")
         assert std.sys.Fs.exists(spath.clone())?
-        
+
         let wrongBig = std.hash.blake3(std.bytes.of_str("other").view_of())
         match shared_cas_put(shared_root.clone(), wrongBig, sdata.view_of()) {
             .Err(e) => assert e.kind == .Corrupt,
@@ -1863,5 +1863,67 @@ test "daemon_argv_single_binary" {
         assert argv2[3u64] == "--farm-worker"
         assert argv2[4u64] == "--ephemeral"
         for i in 0..argv2.len() { assert !std.text.contains(argv2[i].clone(), legacy_marker.clone()) }
+    }
+}
+
+test "net_loopback_control_large_frame_segmented" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, tls.awslc.Sys, tls.Unaudited } {
+        let seedA = nt_seed(51u8)
+        let seedB = nt_seed(52u8)
+        let netA = nt_start_net(seedA)?
+        defer FarmNet.stop(move netA)
+        let netB = nt_start_net(seedB)?
+        defer FarmNet.stop(move netB)
+        let hA = FarmNet.handle(netA)
+        defer NetHandle.close(move hA)
+        let hB = FarmNet.handle(netB)
+        defer NetHandle.close(move hB)
+        let idA = hA.peer_id()
+        let idB = hB.peer_id()
+        let addrB = FarmNet.local_addr(netB)
+        hA.dial(addrB.clone())
+        assert nt_wait_connected(hA, idB, 5000u64)
+        assert nt_wait_connected(hB, idA, 5000u64)
+        assert nt_wait_peer_connected_event(hA, idB, 5000u64)
+        assert nt_wait_peer_connected_event(hB, idA, 5000u64)
+        let digests = Vec.new<[u8; 32]>()
+        let i: u64 = 0u64
+        while i < 4096u64 {
+            let d: [u8; 32] = [0u8; 32]
+            d[0] = i.to_u8()
+            d[1] = (i >> 8u64).to_u8()
+            d[2] = 0xA5u8
+            d[3] = 0x5Au8
+            digests.push(d)
+            i += 1u64
+        }
+        let frame = wire_encode_control(ControlMsg.CacheReport { eviction_gen: 7u64, used_bytes: 123u64, budget_bytes: 456u64, digests: digests })
+        assert frame.len() > 131072u64
+        assert frame.len() > p2p_endpoint.ME_MAX_FRAME_BYTES * 2u64
+        assert hA.send_control(idB, frame)
+        let mb_opt = nt_wait_control_msg(hB, idA, 10000u64)
+        match mb_opt {
+            .Some(mb) => { match mb {
+                .CacheReport { eviction_gen, used_bytes, budget_bytes, digests: got } => {
+                    assert eviction_gen == 7u64
+                    assert used_bytes == 123u64
+                    assert budget_bytes == 456u64
+                    assert got.len() == 4096u64
+                    let j: u64 = 0u64
+                    while j < 4096u64 {
+                        let e = got[j]
+                        assert e[0] == j.to_u8()
+                        assert e[1] == (j >> 8u64).to_u8()
+                        assert e[2] == 0xA5u8
+                        assert e[3] == 0x5Au8
+                        let k: u64 = 4u64
+                        while k < 32u64 { assert e[k] == 0u8; k += 1u64 }
+                        j += 1u64
+                    }
+                },
+                _ => assert false,
+            } },
+            .None => { assert false },
+        }
     }
 }

@@ -9,20 +9,21 @@ pub struct HelloMeta {
 }
 pub struct HelloAckMeta {
     pub routes: Vec<Route>, pub bsg1: Bsg1Profile, pub lease_window_ms: u64, pub heartbeat_ms: u64,
-    pub expires_at_s: u64, pub grant_ids: Vec<Id16>,
+    pub expires_at_s: u64, pub grant_ids: Vec<Id16>, pub home_gen: u64 = 0u64,
 }
 pub struct PeerRouteHint { pub peer_id: [u8; 32], pub epoch: u64, pub cluster_id: str, pub routes: Vec<Route> }
 pub struct TaskPayload {
     pub run_id: Id16, pub session_id: str, pub ordinal: u32, pub recipe: Recipe, pub unit: Unit,
     pub ext_spec: ExtSpec, pub remote_spec: Option<RemoteRunSpec>, pub manifest_digest: [u8; 32],
     pub scene_bytes: u64, pub is_remote_only: bool, pub is_gateway: bool, pub file_format: str,
-    pub peer_routes: Vec<PeerRouteHint>, pub swarm_grant: Vec<u8>, pub extra: Vec<u8>,
+    pub peer_routes: Vec<PeerRouteHint>, pub swarm_grant: Vec<u8>, pub extra: Vec<u8>, pub home_gen: u64 = 0u64,
 }
 pub struct CompleteMeta {
     pub sha256: [u8; 32], pub output_len: u64, pub render_ms: u64, pub stage_ms: u64, pub home_bytes: u64,
     pub peer_bytes: u64, pub cache_hit_bytes: u64, pub p2p_succeeded: u64, pub p2p_fallbacks: u64,
     pub device_used: Device, pub width: u32, pub height: u32, pub format: str, pub warnings: Vec<str>,
     pub remote_result: Vec<u8>, pub out_manifest: Option<[u8; 32]>, pub out_scene_bytes: u64,
+    pub run_id: Id16 = Id16 { raw: [0u8; 16] }, pub home_gen: u64 = 0u64,
 }
 pub struct SwarmRosterEntry { pub peer_id: [u8; 32], pub epoch: u64, pub cluster_id: str, pub routes: Vec<Route> }
 pub struct SwarmGrantBody {
@@ -113,7 +114,7 @@ pub fn hello_ack_meta_encode(m: HelloAckMeta) -> Vec<u8> {
     routes_encode(mut w, m.routes.view_of()); wm_bsg1_put(mut w, m.bsg1)
     w.u64_le(m.lease_window_ms); w.u64_le(m.heartbeat_ms); w.u64_le(m.expires_at_s); w.var_u64(m.grant_ids.len())
     for i in 0..m.grant_ids.len() { w.bytes16(m.grant_ids[i].raw) }
-    w.finish()
+    w.u64_le(m.home_gen); w.finish()
 }
 pub fn hello_ack_meta_decode(bytes: [u8]) -> Result<HelloAckMeta, str> {
     let c = BinCur.new(bytes)
@@ -122,8 +123,9 @@ pub fn hello_ack_meta_decode(bytes: [u8]) -> Result<HelloAckMeta, str> {
     if gn > c.remaining() / 16u64 { return .Err("truncated grant_ids") }
     let grant_ids = Vec.with_capacity<Id16>(gn)
     for _ in 0..gn { grant_ids.push(Id16 { raw: c.bytes16()? }) }
+    let home_gen = c.u64_le()?
     c.finish()?
-    .Ok(HelloAckMeta { routes, bsg1, lease_window_ms, heartbeat_ms, expires_at_s, grant_ids })
+    .Ok(HelloAckMeta { routes, bsg1, lease_window_ms, heartbeat_ms, expires_at_s, grant_ids, home_gen })
 }
 
 priv fn wm_hint_put(mut w: BinWriter, h: PeerRouteHint) { w.bytes32(h.peer_id); w.u64_le(h.epoch); w.var_str(h.cluster_id); routes_encode(mut w, h.routes.view_of()) }
@@ -141,7 +143,7 @@ pub fn task_payload_encode(p: TaskPayload) -> Vec<u8> {
     w.bytes32(p.manifest_digest); w.u64_le(p.scene_bytes); w.bool(p.is_remote_only); w.bool(p.is_gateway); w.var_str(p.file_format)
     w.var_u64(p.peer_routes.len())
     for i in 0..p.peer_routes.len() { wm_hint_put(mut w, p.peer_routes[i]) }
-    w.var_bytes(p.swarm_grant); w.var_bytes(p.extra); w.finish()
+    w.var_bytes(p.swarm_grant); w.var_bytes(p.extra); w.u64_le(p.home_gen); w.finish()
 }
 pub fn task_payload_decode(bytes: [u8]) -> Result<TaskPayload, str> {
     let c = BinCur.new(bytes)
@@ -159,10 +161,10 @@ pub fn task_payload_decode(bytes: [u8]) -> Result<TaskPayload, str> {
     if pn > c.remaining() / 42u64 { return .Err("truncated peer route hints") }
     let peer_routes = Vec.with_capacity<PeerRouteHint>(pn)
     for _ in 0..pn { peer_routes.push(wm_hint_get(mut c)?) }
-    let swarm_grant = c.var_bytes()?; let extra = c.var_bytes()?
+    let swarm_grant = c.var_bytes()?; let extra = c.var_bytes()?; let home_gen = c.u64_le()?
     c.finish()?
     .Ok(TaskPayload { run_id, session_id, ordinal, recipe, unit, ext_spec, remote_spec, manifest_digest,
-        scene_bytes, is_remote_only, is_gateway, file_format, peer_routes, swarm_grant, extra })
+        scene_bytes, is_remote_only, is_gateway, file_format, peer_routes, swarm_grant, extra, home_gen })
 }
 
 pub fn complete_meta_encode(m: CompleteMeta) -> Vec<u8> {
@@ -171,7 +173,8 @@ pub fn complete_meta_encode(m: CompleteMeta) -> Vec<u8> {
     w.u64_le(m.peer_bytes); w.u64_le(m.cache_hit_bytes); w.u64_le(m.p2p_succeeded); w.u64_le(m.p2p_fallbacks); w.u8(m.device_used.to_u8())
     w.u32_le(m.width); w.u32_le(m.height); w.var_str(m.format); w.var_u64(m.warnings.len())
     for i in 0..m.warnings.len() { w.var_str(m.warnings[i]) }
-    w.var_bytes(m.remote_result); wm_opt_b32_put(mut w, m.out_manifest); w.u64_le(m.out_scene_bytes); w.finish()
+    w.var_bytes(m.remote_result); wm_opt_b32_put(mut w, m.out_manifest); w.u64_le(m.out_scene_bytes)
+    w.bytes16(m.run_id.raw); w.u64_le(m.home_gen); w.finish()
 }
 pub fn complete_meta_decode(bytes: [u8]) -> Result<CompleteMeta, str> {
     let c = BinCur.new(bytes)
@@ -184,10 +187,11 @@ pub fn complete_meta_decode(bytes: [u8]) -> Result<CompleteMeta, str> {
     let warnings = Vec.with_capacity<str>(wn)
     for _ in 0..wn { warnings.push(c.var_str()?) }
     let remote_result = c.var_bytes()?; let out_manifest = wm_opt_b32_get(mut c)?; let out_scene_bytes = c.u64_le()?
+    let run_id = Id16 { raw: c.bytes16()? }; let home_gen = c.u64_le()?
     c.finish()?
     .Ok(CompleteMeta { sha256, output_len, render_ms, stage_ms, home_bytes, peer_bytes, cache_hit_bytes,
         p2p_succeeded, p2p_fallbacks, device_used, width, height, format, warnings, remote_result,
-        out_manifest, out_scene_bytes })
+        out_manifest, out_scene_bytes, run_id, home_gen })
 }
 
 priv fn wm_roster_put(mut w: BinWriter, r: SwarmRosterEntry) { w.bytes32(r.peer_id); w.u64_le(r.epoch); w.var_str(r.cluster_id); routes_encode(mut w, r.routes.view_of()) }

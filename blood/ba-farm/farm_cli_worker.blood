@@ -25,7 +25,7 @@ priv fn cw_usage() -> str {
     s.push("  ba worker revoke <id>              revoke an invite or remove every grant to that worker\n\n")
     s.push("A worker or home id is 64 hex characters; an invite id is 32. Never put a ticket in argv or logs.\n")
     s.push("Cloud invites require relay enabled in farm-policy.json (or loopback in an isolated test).\n")
-    s.push("The ba-daemon installed beside this ba performs the operation, in this runtime folder\n")
+    s.push("This ba executable runs the daemon (ba daemon serve) for the operation, in this runtime folder\n")
     s.push("(--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).\n")
     s }
 
@@ -147,9 +147,9 @@ priv fn cw_capture_ok(env: FarmEnv, g: cf_Globals, args: Vec<str>, what: str) ->
     let out = cw_capture(env, g, args, .None, false)?
     if out.code == 0i32 && out.sig == 0i32 { return .Ok(out) }
     let raw_detail = std.text.trim(std.text.from_utf8_lossy(out.err.view_of())).clone()
-    let status = if out.sig == 0i32 { "ba-daemon exit ${out.code}" } else { "ba-daemon was terminated" }
+    let status = if out.sig == 0i32 { "ba daemon exit ${out.code}" } else { "ba daemon was terminated" }
     let message = if raw_detail.len() == 0u64 { "${what} failed (${status})" } else { "${what} failed (${status}): ${raw_detail}" }
-    .Err(cw_daemon_err(message, "Check the daemon log; ba worker runs the installed ba-daemon beside ba, in this runtime folder.")) }
+    .Err(cw_daemon_err(message, "Check the daemon log; ba worker runs ba daemon serve from this ba executable, in this runtime folder.")) }
 priv fn cw_daemon_raw_argv(env: FarmEnv, args: Vec<str>) -> Result<Vec<str>, FarmError> needs { FarmOs, std.sys.Fs } {
     let full = Vec.with_capacity<str>(args.len()); for a in args { full.push(a.clone()) }
     if env.self_exe.len() > 0u64 { return .Ok(farm_daemon_argv_for(env.self_exe.clone(), full)) }
@@ -161,29 +161,29 @@ priv fn cw_handoff(env: FarmEnv, g: cf_Globals, args: Vec<str>, ticket: Option<s
     let child_env = cf_admin_env(env.clone(), cw_runtime_override(env.clone(), g.clone()), false); let has_ticket = ticket.is_some()
     let opts = FosSpawnOpts { exact_env: true, pipe_stdin: has_ticket, null_stdin: !has_ticket, close_extra_fds: true }
     let child = try { fos_spawn(argv, child_env, "", opts)? } catch {
-        FosError { msg, .. } => return .Err(cw_conn_err("cannot run ba-daemon: ${msg}",
-            "Install ba-daemon in the same folder as ba: ba worker never searches PATH or the working directory."))
+        FosError { msg, .. } => return .Err(cw_conn_err("cannot run ba daemon serve: ${msg}",
+            "Use a complete ba executable: ba worker runs ba daemon serve from itself and never searches PATH or the working directory."))
     }
     if ticket is .Some(t) { let bytes = std.bytes.of_str("${t}\n"); let _ = try { let _ = fos_write_all(child.in_fd, bytes, -1i32)?; true } catch { _ => false }
         let _ = FarmOs.fd_close(child.in_fd)
-    }; let exit_v = try { fos_wait_pid(child.pid, -1i32)? } catch { FosError { msg, .. } => return .Err(cw_conn_err("cannot wait for ba-daemon: ${msg}", "")) }
+    }; let exit_v = try { fos_wait_pid(child.pid, -1i32)? } catch { FosError { msg, .. } => return .Err(cw_conn_err("cannot wait for ba daemon: ${msg}", "")) }
     if exit_v is .Some(ex) { if ex.sig != 0i32 { return .Ok(1i32) }; return .Ok(ex.code) }
     .Ok(1i32) }
 priv fn cw_worker_id(env: FarmEnv, g: cf_Globals) -> Result<(str, bool), FarmError> needs { FarmOs, std.sys.Env, std.sys.Fs } {
-    let cap = cw_capture_ok(env, g, cw_single_arg("id"), "ba-daemon --farm-admin id")?
+    let cap = cw_capture_ok(env, g, cw_single_arg("id"), "ba daemon serve --farm-admin id")?
     let text = try { std.text.from_utf8_slice(cap.out.view_of())? } catch {
-        std.Malformed { .. } => return .Err(cw_daemon_err("ba-daemon did not report a worker id",
-            "Install a ba-daemon that matches this ba: it must support '--farm-admin id'."))
+        std.Malformed { .. } => return .Err(cw_daemon_err("ba daemon did not report a worker id",
+            "Run a matching ba executable: ba daemon serve must support '--farm-admin id'."))
     }
     let words = std.text.split_whitespace(text.clone()); let hex = if words.len() > 0u64 { words[0u64].clone() } else { "" }; let paired = false
     if words.len() > 1u64 {
         if words[1u64] == "paired" { paired = true } else {
-            return .Err(cw_daemon_err("ba-daemon did not report a worker id",
-                "Install a ba-daemon that matches this ba: it must support '--farm-admin id'."))
+            return .Err(cw_daemon_err("ba daemon did not report a worker id",
+                "Run a matching ba executable: ba daemon serve must support '--farm-admin id'."))
         }
     }
     if words.len() > 2u64 || hex.len() != 64u64 || !cw_is_hex_any(hex.clone()) {
-        return .Err(cw_daemon_err("ba-daemon did not report a worker id", "Install a ba-daemon that matches this ba: it must support '--farm-admin id'.")) }
+        return .Err(cw_daemon_err("ba daemon did not report a worker id", "Run a matching ba executable: ba daemon serve must support '--farm-admin id'.")) }
     .Ok((std.text.ascii_lower_str(hex), paired)) }
 
 priv fn cw_disposable_allowed(name: str) -> bool {
@@ -230,8 +230,8 @@ priv fn cw_ephemeral(env: FarmEnv, g: cf_Globals) -> Result<i32, FarmError>
     let child_env = cw_disposable_env(env.clone(), cw_runtime_override(env.clone(), g.clone()))
     let opts = FosSpawnOpts { exact_env: true, pipe_stdin: true, null_stdout: true, pipe_stderr: true, close_extra_fds: true }
     let child = try { fos_spawn(argv, child_env, "", opts)? } catch {
-        FosError { msg, .. } => return .Err(cw_conn_err("cannot run ba-daemon: ${msg}",
-            "Install ba-daemon in the same folder as ba: ba worker never searches PATH or the working directory."))
+        FosError { msg, .. } => return .Err(cw_conn_err("cannot run ba daemon serve: ${msg}",
+            "Use a complete ba executable: ba worker runs ba daemon serve from itself and never searches PATH or the working directory."))
     }
     let sent = try { let _ = fos_write_all(child.in_fd, std.bytes.of_str("${ticket}\n"), -1i32)?; true } catch { _ => false }
     if !sent { let _ = try { let _ = fos_kill_pg(child.pid, 9i32)?; true } catch { _ => false } }
@@ -298,19 +298,19 @@ priv fn cw_host(env: FarmEnv, g: cf_Globals, session: str, worker: Hash32) -> Re
     msg.push("embedded texts, unused datablocks and source-path strings. This named render grant survives session shutdown until ")
     msg.push("unhost or revoke. Grant only machines you control, and keep separate sessions for separate trust groups.")
     std.sys.Stdio.eprintln(msg)
-    let cap = cw_capture_ok(env, g, cw_three_args("host".clone(), session.clone(), worker_hex.clone()), "ba-daemon --farm-admin host")?
+    let cap = cw_capture_ok(env, g, cw_three_args("host".clone(), session.clone(), worker_hex.clone()), "ba daemon serve --farm-admin host")?
     cf_write_out(std.text.from_utf8_lossy(cap.out.view_of())); cf_write_err(std.text.from_utf8_lossy(cap.err.view_of())); if cap.out.len() == 0u64 {
         std.sys.Stdio.eprintln("[ba] ${worker_hex} was already trusted for session '${session}': no ticket to hand over.") }
     .Ok(0i32) }
 priv fn cw_unhost(env: FarmEnv, g: cf_Globals, session: str, worker: Hash32) -> Result<i32, FarmError>
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, FarmOs, FarmHost, ba_supervisor.SupOs } {
     let worker_hex = hex_32(worker.raw)
-    let _ = cw_capture_ok(env, g, cw_three_args("unhost".clone(), session.clone(), worker_hex.clone()), "ba-daemon --farm-admin unhost")?
+    let _ = cw_capture_ok(env, g, cw_three_args("unhost".clone(), session.clone(), worker_hex.clone()), "ba daemon serve --farm-admin unhost")?
     cf_write_out("unhosted ${worker_hex} from ${session}\n".clone())
     .Ok(0i32) }
 priv fn cw_revoke_with(env: FarmEnv, g: cf_Globals, id: str) -> Result<i32, FarmError>
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, FarmOs, FarmHost, ba_supervisor.SupOs } {
-    let _ = cw_capture_ok(env, g, cw_two_args("revoke".clone(), id.clone()), "ba-daemon --farm-admin revoke")?
+    let _ = cw_capture_ok(env, g, cw_two_args("revoke".clone(), id.clone()), "ba daemon serve --farm-admin revoke")?
     cf_write_out("revoked ${id}\n".clone())
     .Ok(0i32) }
 pub fn cworker_run(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32

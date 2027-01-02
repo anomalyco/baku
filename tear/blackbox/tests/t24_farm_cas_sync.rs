@@ -2113,8 +2113,8 @@ fn write_noise_png(path: &Path, dim: u32) -> u64 {
 }
 
 fn worker_has_staged_chunk(sb: &Sandbox) -> bool {
-    let (manifests, chunks) = cas_layout_counts(&sb.state_dir.join("farm/cache"));
-    manifests + chunks > 0
+    let (_, chunks) = cas_layout_counts(&sb.state_dir.join("farm/cache"));
+    chunks > 0
 }
 
 fn wait_child_exit(

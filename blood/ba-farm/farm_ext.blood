@@ -16,6 +16,7 @@ priv fn ex_err(kind: FarmErrKind, msg: str) -> FarmError { farm_err(kind, msg) }
 priv fn ex_err_at(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError { farm_err_at(kind, msg, where_at, fix) }
 priv fn ex_zero32() -> [u8; 32] { [0u8; 32] }
 priv fn ex_opt_str_eq(a: Option<str>, b: Option<str>) -> bool { match a { .Some(av) => match b { .Some(bv) => av == bv, .None => false }, .None => b is .None } }
+priv fn ex_src_target_ok(tgt: Option<str>, host_tgt: str, want_none: bool) -> bool { match tgt { .Some(t) => !want_none && t == host_tgt, .None => want_none } }
 priv fn ex_is_ready_dir(dir: str) -> bool needs { std.sys.Fs } { ef_is_file(farm_path_join(dir.clone(), ".ready")) && ef_is_file(farm_path_join(dir.clone(), "extension.toml")) }
 pub fn ext_safe_id(id: str) -> Result<str, FarmError> {
     if id.len() == 0u64 { return .Err(ex_err(.Invalid, "extension id must not be empty")) }
@@ -271,15 +272,30 @@ pub fn ext_resolve_sources(env: FarmEnv, spec: ExtSpec, script_parent: Option<st
         .Some(p) => { let t = std.text.trim(p.clone()); if t.len() > 0u64 && !ex_temp_root(t.clone()) { .Some(t) } else { .None } },
         .None => .None,
     }
+    let host_tgt = gpu_host_abi_tag()
     for ri in 0u64..spec.required.len() {
         let req = spec.required[ri].clone(); let id = ext_safe_id(req.id.clone())?; let tried = Vec.new<str>(); let found: Option<ExtResolved> = .None
-        for si in 0u64..spec.sources.len() {
-            if found is .Some(_) { break }; let src = spec.sources[si].clone(); if src.id != id { continue }
-            match ex_candidate(req.clone(), src.clone(), mut tried) { .Ok(.Some(v)) => found = .Some(v), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)) }
+        for pass in 0u64..2u64 {
+            let want_none = pass == 1u64
+            for si in 0u64..spec.sources.len() {
+                if found is .Some(_) { break }
+                let src = spec.sources[si].clone()
+                if src.id != id || !ex_src_target_ok(src.target.clone(), host_tgt.clone(), want_none) { continue }
+                match ex_candidate(req.clone(), src.clone(), mut tried) {
+                    .Ok(.Some(v)) => found = .Some(v), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
+                }
+            }
         }
-        for ci in 0u64..configured.len() {
-            if found is .Some(_) { break }; let src = configured[ci].clone(); if src.id != id { continue }
-            match ex_candidate(req.clone(), src.clone(), mut tried) { .Ok(.Some(v)) => found = .Some(v), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)) }
+        for pass in 0u64..2u64 {
+            let want_none = pass == 1u64
+            for ci in 0u64..configured.len() {
+                if found is .Some(_) { break }
+                let src = configured[ci].clone()
+                if src.id != id || !ex_src_target_ok(src.target.clone(), host_tgt.clone(), want_none) { continue }
+                match ex_candidate(req.clone(), src.clone(), mut tried) {
+                    .Ok(.Some(v)) => found = .Some(v), .Ok(.None) => {}, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)),
+                }
+            }
         }
         for di in 0u64..env_dirs.len() {
             if found is .Some(_) { break }; let root_opt = ex_find_discovered_root(env_dirs[di].clone(), id.clone())
@@ -476,23 +492,29 @@ pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)]
         .Some(v) => { let t = std.text.trim(v); t == "1" || std.text.eq_ignore_ascii_case(t.clone(), "true") },
         .None => false,
     }
-    ef_ensure_dir(cache_dir.clone())?; let out = Vec.new<str>()
+    ef_ensure_dir(cache_dir.clone())?; let out = Vec.new<str>(); let host_tgt = gpu_host_abi_tag()
     for ri in 0u64..spec.required.len() {
         if ef_cancelled(cancel) { return .Err(ex_err(.Cancelled, "extension preparation cancelled")) }
         let req = spec.required[ri].clone(); let id = ext_safe_id(req.id.clone())?; let staged_path: Option<str> = .None
         for pi in 0u64..staged_blobs.len() { if staged_blobs[pi].0 == id { staged_path = .Some(staged_blobs[pi].1.clone()) } }
-        let cleanup_path = ""; let archive_opt: Option<str> = .None
+        let cleanup_path = ""; let archive_opt: Option<str> = .None; let expected_b3: Option<[u8; 32]> = .None
         match staged_path {
             .Some(p) => archive_opt = .Some(p.clone()),
             .None => {
                 let src_opt: Option<ExtSource> = .None
-                for si in 0u64..spec.sources.len() {
-                    let cand = spec.sources[si].clone(); if cand.id == id && ext_is_url(cand.source.clone()) { src_opt = .Some(cand.clone()) }
+                for pass in 0u64..2u64 {
+                    let want_none = pass == 1u64
+                    if src_opt is .Some(_) { break }
+                    for si in 0u64..spec.sources.len() {
+                        if src_opt is .Some(_) { break }
+                        let cand = spec.sources[si].clone(); if cand.id != id || !ext_is_url(cand.source.clone()) { continue }
+                        if ex_src_target_ok(cand.target.clone(), host_tgt.clone(), want_none) { src_opt = .Some(cand.clone()) }
+                    }
                 }
                 match src_opt {
                     .Some(src) => {
                         let bdir = farm_path_join(cache_dir.clone(), "url-blobs")
-                        let _ = ef_ensure_dir(bdir.clone())
+                        ef_ensure_dir(bdir.clone())?
                         let exp = ex_prov_integrity(req.clone())
                         let has_pin = match ext_parse_url_integrity(src.source.clone()) {
                             .Ok(sp) => sp.1.blake3 is .Some(_) || sp.1.sha256 is .Some(_) || exp.blake3 is .Some(_) || exp.sha256 is .Some(_),
@@ -511,7 +533,7 @@ pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)]
                                             && (match sp.1.sha256 { .Some(p) => ct_eq_32(sha256_bytes(raw.view_of()), p), .None => true }),
                                         .Err(_) => false,
                                     }
-                                    b_ok && s_ok && u_ok
+                                    if b_ok && s_ok && u_ok { expected_b3 = .Some(std.hash.blake3(raw.view_of())); true } else { false }
                                 },
                                 .None => false,
                             }
@@ -522,6 +544,7 @@ pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)]
                             let tmp = match tmp_res { .Ok(v) => v, .Err(e) => return .Err(ex_wrap_missing(id.clone(), e)) }
                             match ext_fetch_url_to_file(src.source.clone(), exp, tmp.clone(), loop_ok) {
                                 .Ok(info) => {
+                                    expected_b3 = .Some(info.1)
                                     let key = if pin_key.len() == 64u64 { pin_key } else { hex_32(info.1) }
                                     let dst = farm_path_join(bdir, "${key}.baext")
                                     ef_remove_quiet(dst.clone())
@@ -539,7 +562,7 @@ pub fn ext_prepare_all(cache_dir: str, spec: ExtSpec, staged_blobs: [(str, str)]
             },
         }
         let archive = match archive_opt { .Some(v) => v, .None => return .Err(ex_err(.MissingExt, "missing_extension: extension '${id}' archive missing")) }
-        let inst_res = ext_install_from_archive(cache_dir.clone(), id.clone(), .None, archive.clone()); if cleanup_path.len() > 0u64 { ef_remove_quiet(cleanup_path.clone()) }
+        let inst_res = ext_install_from_archive(cache_dir.clone(), id.clone(), expected_b3, archive.clone()); if cleanup_path.len() > 0u64 { ef_remove_quiet(cleanup_path.clone()) }
         let ext_dir = match inst_res {
             .Ok(v) => v,
             .Err(e) => { if e.kind is .Cancelled { return .Err(e) }; return .Err(ex_wrap_missing(id.clone(), e)) },

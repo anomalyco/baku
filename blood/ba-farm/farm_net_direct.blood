@@ -317,9 +317,9 @@ pub fn nd_dispatch_filtered(mut ep: p2p_endpoint.Endpoint, move entry_in: p2p_en
 
 pub fn nd_create_entry(mut ep: p2p_endpoint.Endpoint, remote: [u8; 32], is_init: bool, now_ns: u64) -> Result<p2p_core.ConnId, str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
-    let reserved = p2p_endpoint.me_store_reserve_id(mut ep.store); let (idx, id) = match reserved { .Ok(pair) => pair, .Err(_) => return .Err("connection store full") }
     let conn_seed = p2p_endpoint.me_rand_bytes_32() catch { _ => return .Err("random source unavailable") }
     let ice_mat = p2p_endpoint.me_rand_bytes_32() catch { _ => return .Err("random source unavailable") }
+    let reserved = p2p_endpoint.me_store_reserve_id(mut ep.store); let (idx, id) = match reserved { .Ok(pair) => pair, .Err(_) => return .Err("connection store full") }
     let ufrag = p2p_core.mc_hex_encode(ice_mat[0..8]); let pwd = p2p_core.mc_hex_encode(ice_mat[8..24]); let tie = std.bytes.load_u64_le(ice_mat, 24u64)
     let cfg = p2p_conn.mn_config(id, ep.seed, is_init, ufrag, pwd, tie); let co = p2p_endpoint.me_clone_conn_opts(ep.conn_opts)
     cfg.max_tx_bytes = co.max_tx_bytes; cfg.max_rx_bytes = co.max_rx_bytes; cfg.max_stream_tx_bytes = co.max_stream_tx_bytes

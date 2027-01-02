@@ -3504,10 +3504,14 @@ fn p_bb_26_06_cycles_crash_89_and_oom_resilience() {
         "{prop}: single exit89 lane partition mismatch: {job_single}"
     );
     verify_partition(&job_single, frames.len() as u64, prop);
+    assert!(
+        !fault_file(&w1.node.sb, "cycles-exit89-count").exists(),
+        "{prop}: single exit89 fault was not consumed"
+    );
     assert_eq!(
         fault_node_cycles_count(&w1.node.sb),
-        w1_single + 1,
-        "{prop}: single exit89 must be consumed once and restarted in place"
+        2,
+        "{prop}: single exit89 must restart the retained warm Cycles worker once"
     );
     wait_worker_idle_empty(home, &w1.wid, Duration::from_secs(30), prop);
     wait_worker_idle_empty(home, &w2.wid, Duration::from_secs(30), prop);
