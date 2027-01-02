@@ -125,6 +125,44 @@ fn render_frame_png(
     read_image(&path).unwrap_or_else(|e| panic!("{prop}: decode {}: {e:#}", path.display()))
 }
 
+fn render_views(
+    sb: &Sandbox,
+    script: &str,
+    views: &str,
+    columns: Option<&str>,
+    file: &str,
+    prop: &str,
+) -> ImageStats {
+    let mut args = vec![
+        "run",
+        script,
+        "--session",
+        "views",
+        "--reset",
+        "--preset",
+        "workbench",
+        "--device",
+        "CPU",
+        "--size",
+        "64x64",
+        "--views",
+        views,
+    ];
+    if let Some(cols) = columns {
+        args.push("--columns");
+        args.push(cols);
+    }
+    args.push("--render");
+    args.push(file);
+    let out = sb.ba(&args).expect("views run");
+    let env = ok_result(&out, prop);
+    let sheet = &env["artifacts"]["contact_sheet"];
+    assert_eq!(sheet["is_blank"], false, "{prop}: {views} {sheet}");
+    let path = PathBuf::from(sheet["path"].as_str().expect("sheet path"));
+    assert!(path.is_file(), "{prop}: missing sheet for {views}");
+    read_image(&path).expect("decode contact sheet")
+}
+
 fn image_diff_ok(a: &ImageStats, b: &ImageStats, prop: &str) -> ImageDiff {
     image_diff(a, b).unwrap_or_else(|e| panic!("{prop}: image diff failed: {e:#}"))
 }
@@ -3046,6 +3084,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 #[test]
 fn p_bb_05_24_views_default_columns_and_override() {
     const PROP: &str = "P-BB-05-24";
+    const SCRIPT: &str = "views_scene.blood";
     let sb = Sandbox::new("t05-views").expect("sandbox");
     let script = r#"use baku;
 
@@ -3057,42 +3096,10 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     s.shot(baku.Shot { frame: 0u32, name: "ViewsCam", camera: baku.camera(40.0).at(0.0, -5.0, 2.0).look_at(0.0, 0.0, 0.5) })?
 }
 "#;
-    sb.write_file("views_scene.blood", script)
-        .expect("write views script");
+    sb.write_file(SCRIPT, script).expect("write views script");
 
-    let render_views = |views: &str, columns: Option<&str>, file: &str| -> ImageStats {
-        let mut args = vec![
-            "run",
-            "views_scene.blood",
-            "--session",
-            "views",
-            "--reset",
-            "--preset",
-            "workbench",
-            "--device",
-            "CPU",
-            "--size",
-            "64x64",
-            "--views",
-            views,
-        ];
-        if let Some(cols) = columns {
-            args.push("--columns");
-            args.push(cols);
-        }
-        args.push("--render");
-        args.push(file);
-        let out = sb.ba(&args).expect("views run");
-        let env = ok_result(&out, PROP);
-        let sheet = &env["artifacts"]["contact_sheet"];
-        assert_eq!(sheet["is_blank"], false, "{PROP}: {views} {sheet}");
-        let path = PathBuf::from(sheet["path"].as_str().expect("sheet path"));
-        assert!(path.is_file(), "{PROP}: missing sheet for {views}");
-        read_image(&path).expect("decode contact sheet")
-    };
-
-    let auto4 = render_views("four_angles", None, "auto4.png");
-    let exp4 = render_views("four_angles", Some("2"), "exp4.png");
+    let auto4 = render_views(&sb, SCRIPT, "four_angles", None, "auto4.png", PROP);
+    let exp4 = render_views(&sb, SCRIPT, "four_angles", Some("2"), "exp4.png", PROP);
     assert!(
         auto4.width >= 128 && auto4.height >= 128,
         "{PROP}: four_angles default grid too small: {}x{}",
@@ -3105,7 +3112,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         "{PROP}: four_angles default columns must match --columns 2"
     );
 
-    let wide4 = render_views("four_angles", Some("4"), "wide4.png");
+    let wide4 = render_views(&sb, SCRIPT, "four_angles", Some("4"), "wide4.png", PROP);
     assert!(
         wide4.width > auto4.width && wide4.height < auto4.height,
         "{PROP}: --columns 4 not honored: auto {}x{}, wide {}x{}",
@@ -3115,21 +3122,63 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         wide4.height
     );
 
-    let auto6 = render_views("six_angles", None, "auto6.png");
-    let exp6 = render_views("six_angles", Some("3"), "exp6.png");
+    let auto6 = render_views(&sb, SCRIPT, "six_angles", None, "auto6.png", PROP);
+    let exp6 = render_views(&sb, SCRIPT, "six_angles", Some("3"), "exp6.png", PROP);
     assert_eq!(
         (auto6.width, auto6.height),
         (exp6.width, exp6.height),
         "{PROP}: six_angles default columns must match --columns 3"
     );
 
-    let auto3 = render_views("ortho3", None, "auto3.png");
-    let exp3 = render_views("ortho3", Some("2"), "exp3.png");
+    let auto3 = render_views(&sb, SCRIPT, "ortho3", None, "auto3.png", PROP);
+    let exp3 = render_views(&sb, SCRIPT, "ortho3", Some("2"), "exp3.png", PROP);
     assert_eq!(
         (auto3.width, auto3.height),
         (exp3.width, exp3.height),
         "{PROP}: ortho3 default columns must match --columns 2"
     );
+}
+
+/// P-BB-05-25: `ba run --views` frames the scene with its own cameras, so a saved
+/// shot must not change the four_angles, six_angles or ortho3 sheets.
+#[test]
+fn p_bb_05_25_views_ignore_saved_shot() {
+    const PROP: &str = "P-BB-05-25";
+    const SCENE: &str = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.1, 0.14)?
+    let mat = s.material("ViewsMat", baku.pbr(0.8, 0.25, 0.1, 0.05, 0.4))?
+    let _ = s.box("ViewsBox", 1.2, 1.0, 0.8)?.at(0.0, 0.0, 0.5)?.mat(mat)?
+    let _ = s.light(baku.point(350.0, 0.2).at(2.0, -2.5, 3.0))?
+"#;
+    const SAVED_SHOT: &str = r#"    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "ViewsCam",
+        camera: baku.camera(40.0).at(0.0, -5.0, 2.0).look_at(0.0, 0.0, 0.5),
+    })?
+"#;
+    let sb = Sandbox::new("t05-views-shot").expect("sandbox");
+
+    let script_no_shot = format!("{SCENE}}}\n");
+    let script_with_shot = format!("{SCENE}{SAVED_SHOT}}}\n");
+
+    sb.write_file("no_shot.blood", &script_no_shot).expect("write script without shot");
+    sb.write_file("with_shot.blood", &script_with_shot).expect("write script with shot");
+
+    for views in ["four_angles", "six_angles", "ortho3"] {
+        let no_shot_file = format!("{views}_no_shot.png");
+        let with_shot_file = format!("{views}_with_shot.png");
+
+        let no_shot = render_views(&sb, "no_shot.blood", views, None, &no_shot_file, PROP);
+        let with_shot = render_views(&sb, "with_shot.blood", views, None, &with_shot_file, PROP);
+
+        let difference = image_diff_ok(&no_shot, &with_shot, PROP);
+        assert_eq!(
+            difference.max_err, 0,
+            "{PROP}: saved shot changed the {views} sheet: {difference:?}"
+        );
+    }
 }
 
 /// P-BB-05-23: GPU workbench render through a warm Blood session stays non-blank,
