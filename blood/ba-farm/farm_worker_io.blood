@@ -173,6 +173,11 @@ priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
 
 pub struct BrokerUploadSet { pub peer: [u8; 32], pub sgen: u64, pub lease_token: u64, pub counts: std.Map<str, u64> }
 
+priv fn hm_cloud_peer_expired(st: BrokerState, peer: [u8; 32], now_s: u64) -> bool {
+    let .Some(pi) = bk_peer_index(st, peer) else { return false }
+    if !st.peers[pi].role_cloud { return false }
+    match st.peers[pi].invite_id { .Some(iid) => !bka_grant_bound_live(st, iid, now_s), .None => true }
+}
 priv fn wk_bump_conn(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>) {
     let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.conn_seq = sat_add_u64(s.conn_seq, 1u64); true } })
 }

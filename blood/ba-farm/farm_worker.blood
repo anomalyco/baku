@@ -180,9 +180,8 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                 for ai in 0..acked.len() {
                     let ap = acked[ai]
                     let removed = match Outbox.remove_by_ack_run(mut outbox, ap.0, ap.1, ap.2, ap.3) { .Ok(n) => n, .Err(_) => 0u64 }
-                    if removed > 0u64 { wk_slot_outbox(slot, outbox.count())
-                        let _ = std.sync.Shared.with_mutex(slot, { mut s => {
-                            s.sent_outbox.retain { q => !(q.0 == ap.0 && q.1 == ap.1) }; true } }) }
+                    if removed > 0u64 { let cnt = outbox.count(); let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+                        s.outbox_frames = cnt; s.sent_outbox.retain { q => !(q.0 == ap.0 && q.1 == ap.1) }; true } }) }
                 }
                 wk_sync_outbox_gen(outbox, slot)
                 let do_flush = std.sync.Shared.with_mutex(slot, { mut s => { let v = s.flush_req; s.flush_req = false; v } })
@@ -633,7 +632,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                 let _ = net.send_control(home_id, wire_encode_control(ControlMsg.Heartbeat { task_id: a.task_id,
                     lease_token: a.lease_token, phase_tag: wk_phase_tag(pr.phase), bytes_done: pr.bytes_done,
                     bytes_total: pr.bytes_total, units_done: pr.units_done, units_total: pr.units_total })) }, .None => () } } }
-        let ob_ok = std.sync.Shared.with_mutex(slot, { s => s.outbox_ready && s.old_ob_checked_gen == home_boot_gen && s.old_ob_count == 0u64 })
+        let ob_ok = std.sync.Shared.with_mutex(slot, { s => s.outbox_ready && s.old_ob_checked_gen == home_boot_gen && s.old_ob_count == 0u64 && s.outbox_frames == 0u64 })
         if authed && ob_ok && active is .None && !claim_inflight && !yielded && now >= next_claim_ms && net.is_connected(home_id) {
             claim_inflight = true; claim_req = next_req_id; next_req_id = sat_add_u64(next_req_id, 1u64)
             if !net.send_control(home_id, wire_encode_control(ControlMsg.ClaimTask { req_id: claim_req })) {

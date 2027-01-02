@@ -2125,5 +2125,9 @@ test "ack_run_rpc_cancel_grant_and_permit_guards" {
         assert nd_answered_stale(dp, 5_000_001_000u64)
         dp.answered = false; assert !nd_answered_stale(dp, 9_000_000_000u64)
         dp.answered = true; dp.state = 3u8; assert !nd_answered_stale(dp, 9_000_000_000u64)
+        // 10. hm_cloud_peer_expired blocks expired/draining cloud peers immediately (before the 200ms tick).
+        assert !hm_cloud_peer_expired(st, p_yld, 499u64)
+        assert hm_cloud_peer_expired(st, p_yld, 500u64)
+        assert hm_cloud_peer_expired(st, p_seed, 252u64)
     }
 }

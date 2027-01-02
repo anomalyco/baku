@@ -372,6 +372,62 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
     let sessions = Vec.new<hm_Sess>(); let cloud_threads = Vec.new_linear<std.sys.Thread<()>>(); let comp_threads = Vec.new_linear<std.sys.Thread<()>>(); let comp_seq = 0u64
     let last_maint = 0u64; let last_status = 0u64; let last_cloud = 0u64; let dirty = false
     loop {
+        if hm_flag_set(stop) { break }
+        let now = hm_now_ms(); if last_maint == 0u64 || now >= last_maint + 200u64 {
+            last_maint = now
+            let _ = hm_reap_threads(mut cloud_threads); let _ = hm_reap_threads(mut comp_threads); let infos = net.all_conn_info()
+            for ii in 0..infos.len() { if hm_sess_index(sessions, infos[ii].0) is .Some(si) && sessions[si].authed {
+                let rxb = sat_add_u64(infos[ii].1.bytes_rx_direct, infos[ii].1.bytes_rx_relay)
+                if rxb > sessions[si].last_rx_bytes { sessions[si].last_rx_bytes = rxb; sessions[si].last_rx_ms = now }
+                else if rxb < sessions[si].last_rx_bytes { sessions[si].last_rx_bytes = rxb } } }
+            let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+                for i in 0..infos.len() { let _ = broker_peer_set_conn_info(mut st, infos[i].0, infos[i].1.clone()) }; true })
+            let cs = std.sync.Shared.with_mutex(cas, { c => c.stats() }); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+                let budget = st.cache_budget_bytes; let stale = st.stale_rejections
+                broker_set_local_cache(mut st, cs.used_bytes, budget, cs.chunk_count, cs.evicted_chunks, stale); true })
+            let now_s = now_unix_s(); let tick = std.sync.Shared.with_mutex(broker, { mut st => { let t = broker_tick(mut st, now, now_s); hm_upload_pin_prune_all(mut st, cas); t } })
+            hm_after_events(net, broker, cas, auth, tick.events.clone(), now)
+            for i in 0..tick.swarm_revoke.len() { hm_revoke_swarm_job(net, broker, auth, tick.swarm_revoke[i]) }
+            for i in 0..tick.jobs_done.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_done[i]) }
+            for i in 0..tick.jobs_failed.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_failed[i].0) }; for i in 0..tick.revoked_peers.len() {
+                let rp = tick.revoked_peers[i]; hm_sess_remove(mut sessions, rp); hm_revoke_full(net, rp, "cloud_grant_expired".clone(), broker, cas, auth, now); dirty = true }
+            for i in 0..tick.offline_peers.len() { let op = tick.offline_peers[i]; let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+                let live = match bk_peer_index(st, op) { .Some(pi) => st.peers[pi].connected, .None => false }
+                if !live { hm_upload_pin_clear(mut st, cas, op) }; true }) }
+            if tick.revoked_peers.len() > 0u64 || tick.offline_peers.len() > 0u64 { dirty = true }; let hbms = cfg.heartbeat_ms
+            if hbms > 0u64 {
+                let silence = hbms * 3u64; let alive = Vec.new<hm_Sess>(); let dropped = Vec.new<[u8; 32]>()
+                for i in 0..sessions.len() {
+                    if sessions[i].authed && now >= sat_add_u64(sessions[i].last_rx_ms, silence) { dropped.push(sessions[i].peer) }
+                    else { alive.push(sessions[i].clone()) } }
+                if dropped.len() > 0u64 {
+                    sessions = alive
+                    for i in 0..dropped.len() {
+                        let dp = dropped[i]; let _ = std.sync.Shared.with_mutex(broker, { mut st => { let _ = broker_peer_disconnect(mut st, dp, now); true } })
+                        net.disconnect_peer(dp); dirty = true } }
+                let authed_ps = Vec.new<[u8; 32]>()
+                for i in 0..sessions.len() { if sessions[i].authed { authed_ps.push(sessions[i].peer) } }
+                let orphan_n = std.sync.Shared.with_mutex(broker, { mut st =>
+                    let sp = Vec.new<[u8; 32]>()
+                    for i in 0..st.peers.len() { let p = st.peers[i].clone()
+                        if p.connected && !authed_ps.contains(p.id) && now >= sat_add_u64(p.last_rx_ms, silence) { sp.push(p.id) } }
+                    for i in 0..sp.len() { let _ = broker_peer_disconnect(mut st, sp[i], now) }
+                    sp.len() })
+                if orphan_n > 0u64 { dirty = true }
+                for i in 0..sessions.len() {
+                    if sessions[i].authed && now >= sessions[i].last_ping_ms + hbms && now >= sessions[i].last_rx_ms + hbms {
+                        sessions[i].ping_nonce += 1u64; let nonce = sessions[i].ping_nonce
+                        sessions[i].last_ping_ms = now; let p = sessions[i].peer
+                        let _ = hm_send(net, p, ControlMsg.Ping { nonce }) } } }
+            if last_cloud == 0u64 || now >= last_cloud + 200u64 {
+                last_cloud = now; let agg = pool_summary_readonly(cfg.env.clone()); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
+                    let pj = st.cloud_summary.providers_json.clone()
+                    broker_set_cloud_summary(mut st, CloudStatusSummary { active_pods: agg.active_pods, hourly_micro: agg.hourly_micro,
+                        spent_micro: agg.spent_micro, spent_actual_micro: agg.spent_actual_micro, reserved_micro: agg.reserved_micro,
+                        headroom_micro: agg.headroom_micro, providers_json: pj }); true })
+                dirty = true }
+            if dirty || last_status == 0u64 || now >= last_status + 1000u64 {
+                last_status = now; dirty = false; let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid) } }
         if hm_flag_set(stop) { break }; match net.recv_control(100u64) {
             .Some(ev) => {
                 match ev {
@@ -474,7 +530,11 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                         let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_peer_rx_touch(mut st, peer, now_ms) }); sessions[sidx].last_rx_ms = now_ms
                         match msg {
                             .ClaimTask { req_id } => {
-                                let (outcome, payload) = std.sync.Shared.with_mutex(broker, { mut st => broker_claim_for_peer(mut st, peer, now_ms) }); match outcome {
+                                let now_cs = now_unix_s(); let (outcome, payload, cexp) = std.sync.Shared.with_mutex(broker, { mut st =>
+                                    if now_cs > st.last_unix_s { st.last_unix_s = now_cs }
+                                    if hm_cloud_peer_expired(st, peer, now_cs) { (ClaimOutcome.Drain, Option<TaskPayload>.None, true) }
+                                    else { let cp = broker_claim_for_peer(mut st, peer, now_ms); (cp.0, cp.1, false) } })
+                                if cexp { last_maint = 0u64 }; match outcome {
                                     .Assigned { job_id, task_id, kind, lease_token, attempt, inputs, peer_hints, is_hedge } => {
                                         match payload {
                                             .Some(pl) => {
@@ -572,62 +632,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                 net.disconnect_peer(peer) },
                             _ => {}, } },
                     .RelayReady { authed: _, url: _ } => {}, }
-            }, .None => {}, }
-        let now = hm_now_ms(); if last_maint == 0u64 || now >= last_maint + 200u64 {
-            last_maint = now
-            let _ = hm_reap_threads(mut cloud_threads); let _ = hm_reap_threads(mut comp_threads); let infos = net.all_conn_info()
-            for ii in 0..infos.len() { if hm_sess_index(sessions, infos[ii].0) is .Some(si) && sessions[si].authed {
-                let rxb = sat_add_u64(infos[ii].1.bytes_rx_direct, infos[ii].1.bytes_rx_relay)
-                if rxb > sessions[si].last_rx_bytes { sessions[si].last_rx_bytes = rxb; sessions[si].last_rx_ms = now }
-                else if rxb < sessions[si].last_rx_bytes { sessions[si].last_rx_bytes = rxb } } }
-            let _ = std.sync.Shared.with_mutex(broker, { mut st =>
-                for i in 0..infos.len() { let _ = broker_peer_set_conn_info(mut st, infos[i].0, infos[i].1.clone()) }; true })
-            let cs = std.sync.Shared.with_mutex(cas, { c => c.stats() }); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
-                let budget = st.cache_budget_bytes; let stale = st.stale_rejections
-                broker_set_local_cache(mut st, cs.used_bytes, budget, cs.chunk_count, cs.evicted_chunks, stale); true })
-            let now_s = now_unix_s(); let tick = std.sync.Shared.with_mutex(broker, { mut st => { let t = broker_tick(mut st, now, now_s); hm_upload_pin_prune_all(mut st, cas); t } })
-            hm_after_events(net, broker, cas, auth, tick.events.clone(), now)
-            for i in 0..tick.swarm_revoke.len() { hm_revoke_swarm_job(net, broker, auth, tick.swarm_revoke[i]) }
-            for i in 0..tick.jobs_done.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_done[i]) }
-            for i in 0..tick.jobs_failed.len() { hm_revoke_job_full(net, broker, cas, auth, tick.jobs_failed[i].0) }; for i in 0..tick.revoked_peers.len() {
-                let rp = tick.revoked_peers[i]; hm_sess_remove(mut sessions, rp); hm_revoke_full(net, rp, "cloud_grant_expired".clone(), broker, cas, auth, now); dirty = true }
-            for i in 0..tick.offline_peers.len() { let op = tick.offline_peers[i]; let _ = std.sync.Shared.with_mutex(broker, { mut st =>
-                let live = match bk_peer_index(st, op) { .Some(pi) => st.peers[pi].connected, .None => false }
-                if !live { hm_upload_pin_clear(mut st, cas, op) }; true }) }
-            if tick.revoked_peers.len() > 0u64 || tick.offline_peers.len() > 0u64 { dirty = true }; let hbms = cfg.heartbeat_ms
-            if hbms > 0u64 {
-                let silence = hbms * 3u64; let alive = Vec.new<hm_Sess>(); let dropped = Vec.new<[u8; 32]>()
-                for i in 0..sessions.len() {
-                    if sessions[i].authed && now >= sat_add_u64(sessions[i].last_rx_ms, silence) { dropped.push(sessions[i].peer) }
-                    else { alive.push(sessions[i].clone()) } }
-                if dropped.len() > 0u64 {
-                    sessions = alive
-                    for i in 0..dropped.len() {
-                        let dp = dropped[i]; let _ = std.sync.Shared.with_mutex(broker, { mut st => { let _ = broker_peer_disconnect(mut st, dp, now); true } })
-                        net.disconnect_peer(dp); dirty = true } }
-                let authed_ps = Vec.new<[u8; 32]>()
-                for i in 0..sessions.len() { if sessions[i].authed { authed_ps.push(sessions[i].peer) } }
-                let orphan_n = std.sync.Shared.with_mutex(broker, { mut st =>
-                    let sp = Vec.new<[u8; 32]>()
-                    for i in 0..st.peers.len() { let p = st.peers[i].clone()
-                        if p.connected && !authed_ps.contains(p.id) && now >= sat_add_u64(p.last_rx_ms, silence) { sp.push(p.id) } }
-                    for i in 0..sp.len() { let _ = broker_peer_disconnect(mut st, sp[i], now) }
-                    sp.len() })
-                if orphan_n > 0u64 { dirty = true }
-                for i in 0..sessions.len() {
-                    if sessions[i].authed && now >= sessions[i].last_ping_ms + hbms && now >= sessions[i].last_rx_ms + hbms {
-                        sessions[i].ping_nonce += 1u64; let nonce = sessions[i].ping_nonce
-                        sessions[i].last_ping_ms = now; let p = sessions[i].peer
-                        let _ = hm_send(net, p, ControlMsg.Ping { nonce }) } } }
-            if last_cloud == 0u64 || now >= last_cloud + 200u64 {
-                last_cloud = now; let agg = pool_summary_readonly(cfg.env.clone()); let _ = std.sync.Shared.with_mutex(broker, { mut st =>
-                    let pj = st.cloud_summary.providers_json.clone()
-                    broker_set_cloud_summary(mut st, CloudStatusSummary { active_pods: agg.active_pods, hourly_micro: agg.hourly_micro,
-                        spent_micro: agg.spent_micro, spent_actual_micro: agg.spent_actual_micro, reserved_micro: agg.reserved_micro,
-                        headroom_micro: agg.headroom_micro, providers_json: pj }); true })
-                dirty = true }
-            if dirty || last_status == 0u64 || now >= last_status + 1000u64 {
-                last_status = now; dirty = false; let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid) } } }
+            }, .None => {}, } }
     cloud_threads.drain_with { move t => std.sys.Thread.join(move t) }; comp_threads.drain_with { move t => std.sys.Thread.join(move t) }
     std.sync.Shared.release_mutex(move jlock)
     NetHandle.close(move net); std.sync.Shared.release_mutex(move broker); std.sync.Shared.release_mutex(move trust)
