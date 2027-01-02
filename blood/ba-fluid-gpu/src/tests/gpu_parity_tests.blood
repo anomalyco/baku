@@ -3306,9 +3306,17 @@ priv fn gp_run_unbounded_mesher_growth() needs { graphics.gpu.Gpu, std.sys.Stdio
         let ref_t = ref_mesh.triangle_count()
         assert ref_v > 32u64 && ref_t > 64u64
 
+        ctx.free_buf(mesher.out_vertices)
+        ctx.free_buf(mesher.out_indices)
+        mesher.out_vertices = ctx.alloc_buf(mesher.scope, "out_vertices", 32u64 * 32u64)?
+        mesher.out_indices = ctx.alloc_buf(mesher.scope, "out_indices", 64u64 * 12u64)?
         mesher.max_vertices = 32u64
         mesher.max_triangles = 64u64
+        let old_v_bytes = mesher.out_vertices.bytes
+        let old_i_bytes = mesher.out_indices.bytes
         let grown_mesh = mesher.extract_from_particles(mut ctx, particles.view_of())?
+        assert mesher.out_vertices.bytes > old_v_bytes
+        assert mesher.out_indices.bytes > old_i_bytes
         assert mesher.max_vertices >= ref_v
         assert mesher.max_triangles >= ref_t
         assert !grown_mesh.vertex_overflow && !grown_mesh.triangle_overflow

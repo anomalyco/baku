@@ -985,6 +985,30 @@ pub fn build_liquid_spray_graph(l: BeerLambertLook) -> MaterialGraph {
     }
 }
 
+pub fn apply_liquid_foam_tint(
+    mut s: SceneState,
+    spray_mat_id: u32,
+    preset: LiquidPreset,
+    look: Option<BaLiquidLook>,
+    tint: [f32; 3],
+) fails { FfiError } {
+    let .Some(mi) = s.find_material_idx(spray_mat_id) else {
+        fail err_invalid("material index")
+    }
+    let l = match look {
+        .Some(raw) => resolve_liquid_look(raw, preset)?,
+        .None => liquid_material_preset(preset),
+    }
+    let graph = if optics_is_blood_look(l) {
+        optics_pbr_layer_graph(tint, 0.0f32, 0.02f32, l.ior, l.specular, 1.0f32, 0.015f32, 0.92f32, 0.0f32, 1u32, l)
+    } else {
+        let thin_wall = if l.clear_fraction < 1.0f32 { 1u32 } else { 0u32 }
+        optics_pbr_layer_graph(tint, l.metallic, 0.032f32, l.ior, l.specular, 0.32f32, 0.026f32, 0.995f32, 0.0f32, thin_wall, l)
+    }
+    s.materials[mi].base_color = [tint[0u64], tint[1u64], tint[2u64], 1.0f32]
+    s.materials[mi].graph = graph
+}
+
 pub fn build_liquid_wetting_graph(l: BeerLambertLook) -> MaterialGraph {
     let g = if optics_is_blood_look(l) {
         let stain = if l.name == "thick_blood" {

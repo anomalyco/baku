@@ -3439,6 +3439,15 @@ test "liquid BaLiquidOptionsV2 dispatch validation and config hash" {
         write_BaLiquidOptionsV2(opts, hg)?
         let shg = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
         assert !bytes_eq(hbase, shg.config_hash)
+        let hg_inactive = BaLiquidOptionsV2.standard()
+        hg_inactive.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY
+        hg_inactive.gravity = [0.0f32, 0.0f32, -1.5f32]
+        hg_inactive.foam_tint = [0.25f32, 0.5f32, 0.75f32]
+        hg_inactive.flip_ratio = 0.42f32
+        hg_inactive.mesh_iso_level = 0.9f32
+        write_BaLiquidOptionsV2(opts, hg_inactive)?
+        let shg_inactive = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts)?
+        assert bytes_eq(shg.config_hash, shg_inactive.config_hash)
 
         let hf = BaLiquidOptionsV2.standard()
         hf.flags_v2 = BA_LIQUID_V2_HAS_FLIP_RATIO
@@ -3942,3 +3951,584 @@ test "liquid ls_build_liquid_collider sphere capsule and obstacle validation" {
     }
 }
 
+// ---------------------------------------------------------------------------
+// liquid V2 options, scene/sim-spec round-trip, analytic colliders and overlay
+// ---------------------------------------------------------------------------
+
+priv fn fluid_liquid_snow_tests_v2_eq(a: BaLiquidOptionsV2, b: BaLiquidOptionsV2) -> bool {
+    if a.base.abi_size != b.base.abi_size { return false }
+    if a.base.version != b.base.version { return false }
+    if a.base.flags != b.base.flags { return false }
+    if a.base.boundary_closed_mask != b.base.boundary_closed_mask { return false }
+    for i in 0u64..3u64 {
+        if !fluid_liquid_snow_tests_bits_eq(a.base.origin[i], b.base.origin[i]) { return false }
+        if !fluid_liquid_snow_tests_bits_eq(a.base.window_anchor_offset[i], b.base.window_anchor_offset[i]) { return false }
+        if !fluid_liquid_snow_tests_bits_eq(a.gravity[i], b.gravity[i]) { return false }
+        if !fluid_liquid_snow_tests_bits_eq(a.foam_tint[i], b.foam_tint[i]) { return false }
+    }
+    for i in 0u64..4u64 {
+        if !fluid_liquid_snow_tests_bits_eq(a.base.rotation_xyzw[i], b.base.rotation_xyzw[i]) { return false }
+    }
+    if a.base.sparse_ghost_bricks != b.base.sparse_ghost_bricks { return false }
+    if a.base.sparse_sleep_frames != b.base.sparse_sleep_frames { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.base.sparse_sleep_speed, b.base.sparse_sleep_speed) { return false }
+    if a.base.window_sponge_cells != b.base.window_sponge_cells { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.base.window_sponge_strength, b.base.window_sponge_strength) { return false }
+    if a.base.nested_band_cells != b.base.nested_band_cells { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.base.nested_relax_rate, b.base.nested_relax_rate) { return false }
+    if a.base.nested_ppc != b.base.nested_ppc { return false }
+    if a.base.reserved != b.base.reserved { return false }
+    if a.flags_v2 != b.flags_v2 { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.flip_ratio, b.flip_ratio) { return false }
+    if a.pressure_iters != b.pressure_iters { return false }
+    if a.max_substeps != b.max_substeps { return false }
+    if a.narrow_band != b.narrow_band { return false }
+    if a.preroll != b.preroll { return false }
+    if a.mesh_flags != b.mesh_flags { return false }
+    if a.mesh_surface_scale != b.mesh_surface_scale { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.mesh_anisotropic_kr, b.mesh_anisotropic_kr) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.mesh_particle_radius_voxels, b.mesh_particle_radius_voxels) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.mesh_iso_level, b.mesh_iso_level) { return false }
+    if a.mesh_sdf_smoothing_iters != b.mesh_sdf_smoothing_iters { return false }
+    if a.mesh_closing_iters != b.mesh_closing_iters { return false }
+    if a.mesh_taubin_iters != b.mesh_taubin_iters { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.mesh_simplify_error_voxels, b.mesh_simplify_error_voxels) { return false }
+    if a.mesh_max_vertices != b.mesh_max_vertices { return false }
+    if a.mesh_max_triangles != b.mesh_max_triangles { return false }
+    if a.foam_enabled != b.foam_enabled { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_trapped_air_rate, b.foam_trapped_air_rate) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_nucleation_rate, b.foam_nucleation_rate) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_crest_threshold, b.foam_crest_threshold) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_edge_affinity, b.foam_edge_affinity) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_edge_shear_threshold, b.foam_edge_shear_threshold) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_vorticity_threshold, b.foam_vorticity_threshold) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_clumping, b.foam_clumping) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_dissolve_rate_s, b.foam_dissolve_rate_s) { return false }
+    if !fluid_liquid_snow_tests_bits_eq(a.foam_bubble_radius_mm, b.foam_bubble_radius_mm) { return false }
+    true
+}
+
+priv fn fluid_liquid_snow_tests_has_lqv2(bytes: [u8]) -> bool {
+    if bytes.len() < 68u64 { return false }
+    let i = 64u64
+    while i + 4u64 <= bytes.len() {
+        if bytes[i] == 76u8 && bytes[i + 1u64] == 81u8
+            && bytes[i + 2u64] == 86u8 && bytes[i + 3u64] == 50u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fluid_liquid_snow_tests_overlay_scene(smooth: bool) -> SceneState {
+    let st = SceneState.new(.EngineOwned)
+    st.materials.push(MaterialData.new(1u32, "Water"))
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let normals = Vec.new<[f32; 3]>()
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    let indices = Vec.new<u32>()
+    indices.push(0u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    let liquid_mesh = FluidMesh {
+        positions: positions,
+        normals: normals,
+        velocities: Vec.new<[f32; 3]>(),
+        indices: indices,
+    }
+    let surface = CachedJetSurface {
+        liquid: liquid_mesh,
+        spray: Option<FluidMesh>.None,
+        wetting_mesh: Option<FluidMesh>.None,
+        wetting_mask: Vec.new<f32>(),
+        spheres: Vec.new<BallisticSphere>(),
+    }
+    let frames = Map.new<u32, CachedJetSurface>()
+    frames.insert(7u32, surface)
+    let v2 = BaLiquidOptionsV2.standard()
+    v2.flags_v2 = BA_LIQUID_V2_HAS_MESHING
+    v2.mesh_flags = BA_LIQUID_MESH_ENABLED
+    if smooth {
+        v2.mesh_flags = v2.mesh_flags | BA_LIQUID_MESH_SMOOTH_NORMALS
+    }
+    let src = LiquidSource {
+        id: 1u32,
+        kind: "jet",
+        preset: "water",
+        material: 1u32,
+        spray_material: 1u32,
+        fps: 24.0f32,
+        fps_base: 1.0f32,
+        cache_dir: Option<str>.None,
+        config_hash: [1u8; 32],
+        options: BaLiquidOptions.standard(),
+        closing_iters: Option<u32>.None,
+        cull_interior_cavities: false,
+        frames: frames,
+        mixed: false,
+        has_foam: false,
+        options_v2: Option<BaLiquidOptionsV2>.Some(v2),
+    }
+    st.liquids.push(src)
+    st
+}
+
+test "liquid V2 options scene sim specs round-trip analytic colliders and overlay normals" {
+    let env = std.sys.EnvMap.empty()
+    provide { std.Unsafe, FfiOs, std.sys.Env.Fixed(move env) } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let domain = FfiOs.alloc(140u64)
+        defer FfiOs.free(domain)
+        write_BaLiquidDomain(domain, fluid_liquid_snow_tests_liquid_domain())?
+        let look = FfiOs.alloc(76u64)
+        defer FfiOs.free(look)
+        write_BaLiquidLook(look, fluid_liquid_snow_tests_liquid_look())?
+        let emitters = FfiOs.alloc(88u64)
+        defer FfiOs.free(emitters)
+        write_BaEmitter(emitters, fluid_liquid_snow_tests_liquid_emitter())?
+        let obs = FfiOs.alloc(96u64)
+        defer FfiOs.free(obs)
+        let cap_ob = BaObstacle {
+            scene: 0u64,
+            id: std.f32.to_bits(0.095f32),
+            sticky: BA_OBSTACLE_CAPSULE,
+            center: [0.1f32, 0.2f32, 0.3f32],
+            half_extents: [0.4f32, 0.5f32, 0.6f32],
+            adhesion: 2.5f32,
+            friction: 0.35f32,
+        }
+        let sph_ob = BaObstacle {
+            scene: 0u64,
+            id: 0u32,
+            sticky: BA_OBSTACLE_SPHERE | BA_OBSTACLE_STICKY,
+            center: [-0.2f32, 0.4f32, 0.6f32],
+            half_extents: [0.095f32, 0.0f32, 0.0f32],
+            adhesion: 1.5f32,
+            friction: 0.25f32,
+        }
+        write_BaObstacle(obs, cap_ob)?
+        write_BaObstacle(obs + 48u64, sph_ob)?
+        let keys = FfiOs.alloc(32u64)
+        defer FfiOs.free(keys)
+        write_BaWindowKey(keys, BaWindowKey { frame: 0i32, center: [0.0f32, 0.0f32, 0.0f32] })?
+        write_BaWindowKey(keys + 16u64, BaWindowKey { frame: 12i32, center: [0.5f32, 0.0f32, 0.25f32] })?
+        let opts_buf = FfiOs.alloc(224u64)
+        defer FfiOs.free(opts_buf)
+        let v2 = BaLiquidOptionsV2.standard()
+        v2.base.flags = BA_LIQUID_WINDOW_ENABLED | BA_LIQUID_NESTED_ENABLED
+        v2.base.window_anchor_offset = [0.0f32, 0.0f32, 0.0f32]
+        v2.base.window_sponge_cells = 4u32
+        v2.base.window_sponge_strength = 0.35f32
+        v2.base.nested_band_cells = 5u32
+        v2.base.nested_relax_rate = 0.55f32
+        v2.base.nested_ppc = 6u32
+        v2.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY | BA_LIQUID_V2_HAS_FLIP_RATIO
+            | BA_LIQUID_V2_HAS_PRESSURE_ITERS | BA_LIQUID_V2_HAS_MAX_SUBSTEPS
+            | BA_LIQUID_V2_HAS_NARROW_BAND | BA_LIQUID_V2_HAS_PREROLL
+            | BA_LIQUID_V2_HAS_MESHING | BA_LIQUID_V2_HAS_FOAM
+        v2.gravity = [0.25f32, -0.5f32, -9.5f32]
+        v2.flip_ratio = 0.98f32
+        v2.pressure_iters = 32u32
+        v2.max_substeps = 16u32
+        v2.narrow_band = 1u32
+        v2.preroll = 10u32
+        v2.mesh_flags = BA_LIQUID_MESH_ENABLED | BA_LIQUID_MESH_CULL_INTERIOR_CAVITIES
+        v2.mesh_surface_scale = 1u32
+        v2.mesh_anisotropic_kr = 2.5f32
+        v2.mesh_particle_radius_voxels = 1.4f32
+        v2.mesh_iso_level = 0.52f32
+        v2.mesh_sdf_smoothing_iters = 3u32
+        v2.mesh_closing_iters = 2u32
+        v2.mesh_taubin_iters = 1u32
+        v2.mesh_simplify_error_voxels = 0.05f32
+        v2.mesh_max_vertices = 123456u32
+        v2.mesh_max_triangles = 234567u32
+        v2.foam_enabled = 1u32
+        v2.foam_tint = [0.2f32, 0.7f32, 0.9f32]
+        v2.foam_trapped_air_rate = 12.0f32
+        v2.foam_nucleation_rate = 4.0f32
+        v2.foam_crest_threshold = 0.45f32
+        v2.foam_edge_affinity = 2.5f32
+        v2.foam_edge_shear_threshold = 0.6f32
+        v2.foam_vorticity_threshold = 44.0f32
+        v2.foam_clumping = 0.35f32
+        v2.foam_dissolve_rate_s = 1.25f32
+        v2.foam_bubble_radius_mm = 0.75f32
+        v2.validate()?
+        write_BaLiquidOptionsV2(opts_buf, v2)?
+        let preset_c = fluid_liquid_snow_tests_alloc_cstr("water")
+        defer FfiOs.free(preset_c)
+        let parent_c = fluid_liquid_snow_tests_alloc_cstr("/nested/parent")
+        defer FfiOs.free(parent_c)
+        let export_c = fluid_liquid_snow_tests_alloc_cstr("/nested/export")
+        defer FfiOs.free(export_c)
+        impl_ba_scene_liquid_ex(
+            scene,
+            preset_c,
+            BA_NATIVE_OPTICS,
+            domain,
+            look,
+            emitters,
+            1u64,
+            obs,
+            2u64,
+            opts_buf,
+            keys,
+            2u64,
+            parent_c,
+            export_c,
+        )?
+        let (si, sb, st) = scene_take(scene)?
+        let _ = si
+        let _ = sb
+        assert st.liquids.len() == 1u64
+        let src0 = st.liquids[0u64].clone()
+        let orig_hash = src0.config_hash
+        let .Some(orig_v2) = src0.options_v2.clone() else { fail err_invalid("missing options v2") }
+        let .Some(orig_spec) = src0.spec.clone() else { fail err_invalid("missing liquid spec") }
+
+        let raw = standalone_encode_scene(st, false)?
+        let packed = standalone_encode_scene(st, true)?
+        assert fluid_liquid_snow_tests_has_lqv2(raw)
+        let dec_raw = standalone_decode_scene_or_fail(raw.view_of(), false)?
+        let dec_z = standalone_decode_scene_or_fail(packed.view_of(), false)?
+        assert dec_raw.liquids.len() == 1u64 && dec_z.liquids.len() == 1u64
+        let .Some(dec_raw_v2) = dec_raw.liquids[0u64].options_v2.clone() else { fail err_invalid("decoded raw missing options v2") }
+        let .Some(dec_z_v2) = dec_z.liquids[0u64].options_v2.clone() else { fail err_invalid("decoded zstd missing options v2") }
+        assert fluid_liquid_snow_tests_v2_eq(dec_raw_v2, orig_v2)
+        assert fluid_liquid_snow_tests_v2_eq(dec_z_v2, orig_v2)
+
+        let scene_plain = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene_plain)
+        impl_ba_scene_liquid_ex(
+            scene_plain,
+            preset_c,
+            BA_NATIVE_OPTICS,
+            domain,
+            look,
+            emitters,
+            1u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+        )?
+        let (psi, psb, pst) = scene_take(scene_plain)?
+        let _ = psi
+        let _ = psb
+        let plain_raw = standalone_encode_scene(pst, false)?
+        assert !fluid_liquid_snow_tests_has_lqv2(plain_raw)
+        let plain_dec = standalone_decode_scene_or_fail(plain_raw.view_of(), false)?
+        assert plain_dec.liquids.len() == 1u64
+        assert plain_dec.liquids[0u64].options_v2 is .None
+
+        let specs_opt = sim_specs_encode_scene(st)
+        let specs = match specs_opt {
+            .Some(b) => b,
+            .None => fail err_invalid("sim_specs_encode_scene returned none"),
+        }
+        assert specs.len() >= 10u64
+        assert specs[9u64] == 50u8
+        let eng = ba_commands.dom.NativeEngine.empty()
+        match apply_scene_to_cmd_engine(st, mut eng) {
+            .Ok(_) => {},
+            .Err(msg) => fail err_engine(msg),
+        }
+        sim_specs_store_engine(mut eng, Option<Vec<u8>>.Some(specs.clone()))
+        let specs_read_opt = sim_specs_read_engine(eng)
+        let specs_read = match specs_read_opt {
+            .Some(b) => b,
+            .None => fail err_invalid("missing stored sim specs"),
+        }
+        assert specs_read.len() == specs.len()
+        for i in 0u64..specs.len() {
+            assert specs_read[i] == specs[i]
+        }
+        let st_back = scene_from_cmd_engine(eng)
+        assert st_back.liquids.len() == 1u64
+        st_back.liquids[0u64].spec = Option<LiquidSpec>.None
+        st_back.liquids[0u64].options_v2 = Option<BaLiquidOptionsV2>.None
+        sim_specs_apply_scene(mut st_back, specs_read.view_of())
+        assert bytes_eq(st_back.liquids[0u64].config_hash, orig_hash)
+        let src_back = st_back.liquids[0u64].clone()
+        let .Some(back_v2) = src_back.options_v2.clone() else { fail err_invalid("round-trip missing options v2") }
+        assert fluid_liquid_snow_tests_v2_eq(back_v2, orig_v2)
+        let .Some(spec_back) = src_back.spec.clone() else { fail err_invalid("round-trip missing spec") }
+        assert spec_back.obstacles.len() == orig_spec.obstacles.len()
+        assert spec_back.obstacles.len() == 2u64
+        assert spec_back.obstacles[0u64].scene == 0u64
+        assert spec_back.obstacles[0u64].id == std.f32.to_bits(0.095f32)
+        assert spec_back.obstacles[0u64].sticky == BA_OBSTACLE_CAPSULE
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.obstacles[0u64].center[0u64], 0.1f32)
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.obstacles[0u64].half_extents[2u64], 0.6f32)
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.obstacles[0u64].adhesion, 2.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.obstacles[0u64].friction, 0.35f32)
+        assert spec_back.obstacles[1u64].sticky == (BA_OBSTACLE_SPHERE | BA_OBSTACLE_STICKY)
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.obstacles[1u64].center[0u64], -0.2f32)
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.obstacles[1u64].half_extents[0u64], 0.095f32)
+        assert spec_back.window_keys.len() == 2u64
+        assert spec_back.window_keys[0u64].frame == 0i32
+        assert spec_back.window_keys[1u64].frame == 12i32
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.window_keys[1u64].center[0u64], 0.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(spec_back.window_keys[1u64].center[2u64], 0.25f32)
+        match spec_back.nested_parent_dir {
+            .Some(p) => assert p == "/nested/parent",
+            .None => assert false,
+        }
+        match spec_back.nested_export_dir {
+            .Some(p) => assert p == "/nested/export",
+            .None => assert false,
+        }
+        let (d_back, pre_back) = ls_build_liquid_domain(src_back.clone())?
+        assert pre_back == 10u32
+        assert fluid_liquid_snow_tests_bits_eq(d_back.gravity[0u64], 0.25f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.gravity[1u64], -0.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.gravity[2u64], -9.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.flip_ratio, 0.98f32)
+        assert d_back.liquid.pressure_iters == 32u32
+        assert d_back.max_substeps == 16u32
+        assert d_back.liquid.narrow_band is .Some(true)
+        assert d_back.meshing.enabled == true
+        assert d_back.meshing.anisotropic == false
+        assert d_back.meshing.cull_interior_cavities == true
+        assert d_back.meshing.smooth_normals == false
+        assert d_back.meshing.fragment_droplets == false
+        assert d_back.meshing.surface_scale == 1u32
+        assert fluid_liquid_snow_tests_bits_eq(d_back.meshing.anisotropic_kr, 2.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.meshing.particle_radius_voxels, 1.4f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.meshing.iso_level, 0.52f32)
+        assert d_back.meshing.sdf_smoothing_iters == 3u32
+        assert d_back.meshing.closing_iters == 2u32
+        assert d_back.meshing.taubin_iters == 1u32
+        assert fluid_liquid_snow_tests_bits_eq(d_back.meshing.simplify_error_voxels, 0.05f32)
+        assert d_back.meshing.max_vertices == 123456u32
+        assert d_back.meshing.max_triangles == 234567u32
+        assert d_back.liquid.foam.enabled == true
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.tint[0u64], 0.2f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.tint[1u64], 0.7f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.tint[2u64], 0.9f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.trapped_air_rate, 12.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.nucleation_rate, 4.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.crest_threshold, 0.45f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.edge_affinity, 2.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.edge_shear_threshold, 0.6f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.vorticity_threshold, 44.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.clumping, 0.35f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.dissolve_rate_s, 1.25f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.liquid.foam.bubble_radius_mm, 0.75f32)
+        assert d_back.window.enabled == true
+        assert d_back.window.keyframes.len() == 2u64
+        assert d_back.window.keyframes[1u64].frame == 12i32
+        assert fluid_liquid_snow_tests_bits_eq(d_back.window.keyframes[1u64].center[0u64], 0.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(d_back.window.keyframes[1u64].center[2u64], 0.25f32)
+        assert d_back.nested.enabled == true
+        assert d_back.nested.band_cells == 5u32
+        assert fluid_liquid_snow_tests_bits_eq(d_back.nested.relax_rate, 0.55f32)
+        assert d_back.nested.particles_per_cell == 6u32
+        match d_back.nested.parent_dir {
+            .Some(p) => assert p == "/nested/parent",
+            .None => assert false,
+        }
+        match d_back.nested.export_dir {
+            .Some(p) => assert p == "/nested/export",
+            .None => assert false,
+        }
+        let cap_col = ls_build_liquid_collider(0u64, spec_back.obstacles[0u64])?
+        match cap_col.shape {
+            .Capsule { a, b, radius } => {
+                assert fluid_liquid_snow_tests_bits_eq(a[0u64], 0.1f32)
+                assert fluid_liquid_snow_tests_bits_eq(b[2u64], 0.6f32)
+                assert std.f32.to_bits(radius) == std.f32.to_bits(0.095f32)
+            },
+            _ => assert false,
+        }
+        let cap_shape_ok = try {
+            cap_col.shape.validate()?
+            true
+        } catch {
+            e => fail err_engine(e.message())
+        }
+        assert cap_shape_ok
+        let sph_col = ls_build_liquid_collider(1u64, spec_back.obstacles[1u64])?
+        match sph_col.shape {
+            .Sphere { radius, .. } => {
+                assert std.f32.to_bits(radius) == std.f32.to_bits(0.095f32)
+            },
+            _ => assert false,
+        }
+        let sph_shape_ok = try {
+            sph_col.shape.validate()?
+            true
+        } catch {
+            e => fail err_engine(e.message())
+        }
+        assert sph_shape_ok
+        let .Some(spray_idx) = st_back.find_material_idx(src_back.spray_material) else {
+            fail err_invalid("missing spray material")
+        }
+        assert fluid_liquid_snow_tests_bits_eq(st_back.materials[spray_idx].base_color[0u64], 0.2f32)
+        assert fluid_liquid_snow_tests_bits_eq(st_back.materials[spray_idx].base_color[1u64], 0.7f32)
+        assert fluid_liquid_snow_tests_bits_eq(st_back.materials[spray_idx].base_color[2u64], 0.9f32)
+        assert st_back.materials[spray_idx].base_color[3u64] == 1.0f32
+
+        // Inactive V2 fields must not perturb config_hash.
+        let scene_hash = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene_hash)
+        let h_a = BaLiquidOptionsV2.standard()
+        h_a.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY
+        h_a.gravity = [0.0f32, 0.0f32, -2.0f32]
+        write_BaLiquidOptionsV2(opts_buf, h_a)?
+        let sa = fluid_liquid_snow_tests_run_scene_liquid_ex(scene_hash, domain, look, emitters, 0u64, 0u64, opts_buf)?
+        let h_b = BaLiquidOptionsV2.standard()
+        h_b.flags_v2 = BA_LIQUID_V2_HAS_GRAVITY
+        h_b.gravity = [0.0f32, 0.0f32, -2.0f32]
+        h_b.foam_tint = [0.25f32, 0.5f32, 0.75f32]
+        h_b.flip_ratio = 0.42f32
+        h_b.mesh_iso_level = 0.9f32
+        write_BaLiquidOptionsV2(opts_buf, h_b)?
+        let sb_src = fluid_liquid_snow_tests_run_scene_liquid_ex(scene_hash, domain, look, emitters, 0u64, 0u64, opts_buf)?
+        assert bytes_eq(sa.config_hash, sb_src.config_hash)
+
+        // lc_aux_remap_refs must not remap analytic capsule/sphere radius bits.
+        let remap_st = SceneState.new(.EngineOwned)
+        let remap_liq = fluid_liquid_snow_tests_base_liquid()
+        let remap_obstacles = Vec.new<BaObstacle>()
+        remap_obstacles.push(BaObstacle {
+            scene: 0u64,
+            id: std.f32.to_bits(0.095f32),
+            sticky: BA_OBSTACLE_CAPSULE,
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.0f32, 0.0f32, 1.0f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        })
+        remap_obstacles.push(BaObstacle {
+            scene: 0u64,
+            id: std.f32.to_bits(0.12f32),
+            sticky: BA_OBSTACLE_SPHERE,
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.12f32, 0.0f32, 0.0f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        })
+        remap_liq.spec = Option<LiquidSpec>.Some(LiquidSpec {
+            domain: Option<BaLiquidDomain>.None,
+            jet: Option<BaJet>.None,
+            rain: Option<BaRain>.None,
+            weather: Option<BaWeather>.None,
+            look: Option<BaLiquidLook>.None,
+            emitters: Vec.new<BaEmitter>(),
+            obstacles: remap_obstacles,
+            window_keys: Vec.new<BaWindowKey>(),
+            nested_parent_dir: Option<str>.None,
+            nested_export_dir: Option<str>.None,
+            coupling: Option<BaSnowLiquidCoupling>.None,
+        })
+        remap_st.liquids.push(remap_liq)
+        let obj_map = std.BTreeMap.new<u32, u32>()
+        let _ = obj_map.insert(std.f32.to_bits(0.095f32), 900u32)
+        let _ = obj_map.insert(std.f32.to_bits(0.12f32), 901u32)
+        lc_aux_remap_refs(
+            mut remap_st,
+            obj_map,
+            std.BTreeMap.new<u32, u32>(),
+            std.BTreeMap.new<u32, u32>(),
+            std.BTreeMap.new<u32, u32>(),
+            std.BTreeMap.new<u32, u32>(),
+        )
+        let .Some(remapped_sp) = remap_st.liquids[0u64].spec.clone() else { fail err_invalid("missing remapped spec") }
+        assert remapped_sp.obstacles[0u64].id == std.f32.to_bits(0.095f32)
+        assert remapped_sp.obstacles[1u64].id == std.f32.to_bits(0.12f32)
+
+        // Overlay sync honors meshing smooth_normals.
+        let flat_st = fluid_liquid_snow_tests_overlay_scene(false)
+        let flat_did = engine_materialize_overlay(mut flat_st, 7u32)?
+        assert flat_did
+        let .Some(flat_oi) = flat_st.find_object_by_name("Fluid.0.Liquid") else { fail err_invalid("missing flat liquid object") }
+        let .Some(flat_did_mesh) = flat_st.objects[flat_oi].data_id else { fail err_invalid("missing flat mesh id") }
+        let .Some(flat_mi) = flat_st.find_mesh_idx(flat_did_mesh) else { fail err_invalid("missing flat mesh") }
+        let flat_m = flat_st.meshes[flat_mi]
+        assert flat_m.sharp_faces.len() == 1u64
+        assert flat_m.sharp_faces[0u64] == true
+        assert flat_m.find_attr("custom_normal") is .None
+        assert flat_m.normals.is_empty()
+        let smooth_st = fluid_liquid_snow_tests_overlay_scene(true)
+        let smooth_did = engine_materialize_overlay(mut smooth_st, 7u32)?
+        assert smooth_did
+        let .Some(smooth_oi) = smooth_st.find_object_by_name("Fluid.0.Liquid") else { fail err_invalid("missing smooth liquid object") }
+        let .Some(smooth_did_mesh) = smooth_st.objects[smooth_oi].data_id else { fail err_invalid("missing smooth mesh id") }
+        let .Some(smooth_mi) = smooth_st.find_mesh_idx(smooth_did_mesh) else { fail err_invalid("missing smooth mesh") }
+        let smooth_m = smooth_st.meshes[smooth_mi]
+        assert smooth_m.sharp_faces.len() == 1u64
+        assert smooth_m.sharp_faces[0u64] == false
+        assert smooth_m.find_attr("custom_normal") is .Some(_)
+        assert smooth_m.normals.len() == 3u64
+    }
+}
+
+test "liquid sparse rejects explicit foam splash and accepts defaults" {
+    let env = std.sys.EnvMap.empty()
+    provide { std.Unsafe, FfiOs, std.sys.Env.Fixed(move env) } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let domain = FfiOs.alloc(140u64)
+        defer FfiOs.free(domain)
+        write_BaLiquidDomain(domain, fluid_liquid_snow_tests_liquid_domain())?
+        let look = FfiOs.alloc(76u64)
+        defer FfiOs.free(look)
+        write_BaLiquidLook(look, fluid_liquid_snow_tests_liquid_look())?
+        let emitters = FfiOs.alloc(88u64)
+        defer FfiOs.free(emitters)
+        write_BaEmitter(emitters, fluid_liquid_snow_tests_liquid_emitter())?
+        let opts_v1 = FfiOs.alloc(92u64)
+        defer FfiOs.free(opts_v1)
+        let opts_v2 = FfiOs.alloc(224u64)
+        defer FfiOs.free(opts_v2)
+
+        let v2_foam_on = BaLiquidOptionsV2.standard()
+        v2_foam_on.base.flags = BA_LIQUID_SPARSE_ENABLED
+        v2_foam_on.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+        v2_foam_on.foam_enabled = 1u32
+        write_BaLiquidOptionsV2(opts_v2, v2_foam_on)?
+        assert fluid_liquid_snow_tests_liquid_ex_invalid(scene, domain, look, emitters, opts_v2)
+
+        let v1_sparse = BaLiquidOptions.standard()
+        v1_sparse.flags = BA_LIQUID_SPARSE_ENABLED
+        write_BaLiquidOptions(opts_v1, v1_sparse)?
+        let splash_domain = fluid_liquid_snow_tests_liquid_domain()
+        splash_domain.grid = [12u32, 12u32, 12u32]
+        splash_domain.custom_splash = 1u32
+        splash_domain.splash_enabled = 1u32
+        write_BaLiquidDomain(domain, splash_domain)?
+        assert fluid_liquid_snow_tests_liquid_ex_invalid(scene, domain, look, emitters, opts_v1)
+
+        write_BaLiquidDomain(domain, fluid_liquid_snow_tests_liquid_domain())?
+        let v2_foam_off = BaLiquidOptionsV2.standard()
+        v2_foam_off.base.flags = BA_LIQUID_SPARSE_ENABLED
+        v2_foam_off.flags_v2 = BA_LIQUID_V2_HAS_FOAM
+        v2_foam_off.foam_enabled = 0u32
+        write_BaLiquidOptionsV2(opts_v2, v2_foam_off)?
+        let off_src = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts_v2)?
+        assert (off_src.options.flags & BA_LIQUID_SPARSE_ENABLED) != 0u32
+        assert off_src.has_foam == false
+        let .Some(off_v2) = off_src.options_v2.clone() else { fail err_invalid("missing sparse foam-off v2") }
+        assert off_v2.foam_enabled == 0u32
+
+        let v2_default = BaLiquidOptionsV2.standard()
+        v2_default.base.flags = BA_LIQUID_SPARSE_ENABLED
+        write_BaLiquidOptionsV2(opts_v2, v2_default)?
+        let def_src = fluid_liquid_snow_tests_run_scene_liquid_ex(scene, domain, look, emitters, 0u64, 0u64, opts_v2)?
+        assert (def_src.options.flags & BA_LIQUID_SPARSE_ENABLED) != 0u32
+        assert def_src.options_v2 is .Some(_)
+    }
+}

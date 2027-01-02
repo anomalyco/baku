@@ -1015,6 +1015,74 @@ priv fn scene_core_reader.read_liquid_options(mut r: scene_core_reader, what: st
     }
 }
 
+priv fn scene_core_push_liquid_options_v2(mut b: std.bytes.Bytes, v: BaLiquidOptionsV2) {
+    scene_core_push_liquid_options(mut b, v.base)
+    b.push_u32_le(v.flags_v2)
+    scene_core_push_f32_3(mut b, v.gravity)
+    bin_push_f32(mut b, v.flip_ratio)
+    b.push_u32_le(v.pressure_iters)
+    b.push_u32_le(v.max_substeps)
+    b.push_u32_le(v.narrow_band)
+    b.push_u32_le(v.preroll)
+    b.push_u32_le(v.mesh_flags)
+    b.push_u32_le(v.mesh_surface_scale)
+    bin_push_f32(mut b, v.mesh_anisotropic_kr)
+    bin_push_f32(mut b, v.mesh_particle_radius_voxels)
+    bin_push_f32(mut b, v.mesh_iso_level)
+    b.push_u32_le(v.mesh_sdf_smoothing_iters)
+    b.push_u32_le(v.mesh_closing_iters)
+    b.push_u32_le(v.mesh_taubin_iters)
+    bin_push_f32(mut b, v.mesh_simplify_error_voxels)
+    b.push_u32_le(v.mesh_max_vertices)
+    b.push_u32_le(v.mesh_max_triangles)
+    b.push_u32_le(v.foam_enabled)
+    scene_core_push_f32_3(mut b, v.foam_tint)
+    bin_push_f32(mut b, v.foam_trapped_air_rate)
+    bin_push_f32(mut b, v.foam_nucleation_rate)
+    bin_push_f32(mut b, v.foam_crest_threshold)
+    bin_push_f32(mut b, v.foam_edge_affinity)
+    bin_push_f32(mut b, v.foam_edge_shear_threshold)
+    bin_push_f32(mut b, v.foam_vorticity_threshold)
+    bin_push_f32(mut b, v.foam_clumping)
+    bin_push_f32(mut b, v.foam_dissolve_rate_s)
+    bin_push_f32(mut b, v.foam_bubble_radius_mm)
+}
+
+priv fn scene_core_reader.read_liquid_options_v2(mut r: scene_core_reader, what: str) -> BaLiquidOptionsV2 fails { FfiError } {
+    BaLiquidOptionsV2 {
+        base: r.read_liquid_options(what)?,
+        flags_v2: r.read_u32(what)?,
+        gravity: r.read_f32_3(what)?,
+        flip_ratio: r.read_f32(what)?,
+        pressure_iters: r.read_u32(what)?,
+        max_substeps: r.read_u32(what)?,
+        narrow_band: r.read_u32(what)?,
+        preroll: r.read_u32(what)?,
+        mesh_flags: r.read_u32(what)?,
+        mesh_surface_scale: r.read_u32(what)?,
+        mesh_anisotropic_kr: r.read_f32(what)?,
+        mesh_particle_radius_voxels: r.read_f32(what)?,
+        mesh_iso_level: r.read_f32(what)?,
+        mesh_sdf_smoothing_iters: r.read_u32(what)?,
+        mesh_closing_iters: r.read_u32(what)?,
+        mesh_taubin_iters: r.read_u32(what)?,
+        mesh_simplify_error_voxels: r.read_f32(what)?,
+        mesh_max_vertices: r.read_u32(what)?,
+        mesh_max_triangles: r.read_u32(what)?,
+        foam_enabled: r.read_u32(what)?,
+        foam_tint: r.read_f32_3(what)?,
+        foam_trapped_air_rate: r.read_f32(what)?,
+        foam_nucleation_rate: r.read_f32(what)?,
+        foam_crest_threshold: r.read_f32(what)?,
+        foam_edge_affinity: r.read_f32(what)?,
+        foam_edge_shear_threshold: r.read_f32(what)?,
+        foam_vorticity_threshold: r.read_f32(what)?,
+        foam_clumping: r.read_f32(what)?,
+        foam_dissolve_rate_s: r.read_f32(what)?,
+        foam_bubble_radius_mm: r.read_f32(what)?,
+    }
+}
+
 priv fn scene_core_push_snow_material(mut b: std.bytes.Bytes, v: BaSnowMaterial) {
     bin_push_f32(mut b, v.density)
     bin_push_f32(mut b, v.youngs)
@@ -3350,6 +3418,23 @@ priv fn scene_core_encode_payload(scene: SceneState) -> Vec<u8> fails { FfiError
     b.push_u32_le(scene.next_obj_id)
     b.push_u32_le(scene.next_mat_id)
     b.push_u32_le(scene.next_img_id)
+    let v2_count = 0u64
+    for i in 0u64..scene.liquids.len() {
+        if scene.liquids[i].options_v2 is .Some(_) { v2_count += 1u64 }
+    }
+    if v2_count > 0u64 {
+        b.push_str("LQV2")
+        scene_core_push_len(mut b, v2_count)?
+        for i in 0u64..scene.liquids.len() {
+            match scene.liquids[i].options_v2.clone() {
+                .Some(v2) => {
+                    b.push_u32_le(i.to_u32())
+                    scene_core_push_liquid_options_v2(mut b, v2)
+                },
+                .None => {},
+            }
+        }
+    }
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -3444,6 +3529,25 @@ priv fn scene_core_decode_payload(payload: Vec<u8>, is_engine: bool) -> SceneSta
     let next_obj_id = r.read_u32("scene")?
     let next_mat_id = r.read_u32("scene")?
     let next_img_id = r.read_u32("scene")?
+    if r.remaining() > 0u64 {
+        if r.remaining() < 4u64 { fail err_invalid("trailing bytes in scene payload") }
+        let t0 = r.read_u8("scene liquid options v2")?
+        let t1 = r.read_u8("scene liquid options v2")?
+        let t2 = r.read_u8("scene liquid options v2")?
+        let t3 = r.read_u8("scene liquid options v2")?
+        if t0 != 76u8 || t1 != 81u8 || t2 != 86u8 || t3 != 50u8 {
+            fail err_invalid("trailing bytes in scene payload")
+        }
+        let n_v2 = r.read_count("scene liquid options v2")?
+        if n_v2 > r.remaining() / 228u64 { fail err_invalid("truncated scene liquid options v2") }
+        for _ in 0u64..n_v2 {
+            let idx = r.read_u32("scene liquid options v2")?.to_u64()
+            if idx >= liquids.len() { fail err_invalid("scene liquid options v2 index out of range") }
+            let v2 = r.read_liquid_options_v2("scene liquid options v2")?
+            v2.validate()?
+            liquids[idx].options_v2 = .Some(v2)
+        }
+    }
     r.finished("scene payload")?
     let mode: SceneMode = if is_engine { .EngineOwned } else { .Document }
     let st = SceneState.new(mode)

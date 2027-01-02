@@ -626,6 +626,25 @@ test "cpu parity config: unbounded meshing budgets, recipe round-trip and plan_m
         _ => ?
     }
     assert wrap
+
+    let dbl_delta = ba_fluid_gpu.mesher.plan_mesh_reserved_delta(
+        16777216u64,
+        12582912u64,
+        524288u64,
+        1048576u64,
+        33554432u64,
+        25165824u64,
+    )
+    assert dbl_delta == 58720256u64
+    let planned_zero = ba_fluid_gpu.mesher.plan_mesh_reserved_delta(
+        16777216u64,
+        12582912u64,
+        1000000u64,
+        2000000u64,
+        20000000u64,
+        20000000u64,
+    )
+    assert planned_zero == 0u64
 }
 
 test "cpu parity recipe: aliases, flat and nested overlays, meshing flags and JSON round-trip" {

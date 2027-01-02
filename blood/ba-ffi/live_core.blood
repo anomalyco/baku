@@ -6520,7 +6520,10 @@ priv fn lc_aux_remap_refs(mut st: SceneState, obj_map: std.BTreeMap<u32, u32>, m
                 let mut_sp = sp0.clone()
                 for oi in 0u64..mut_sp.obstacles.len() {
                     let mut_ob = mut_sp.obstacles[oi].clone()
-                    mut_ob.id = lc_aux_remap_obj_ref(obj_map.clone(), mesh_map.clone(), mut_ob.id)
+                    let ob_kind = mut_ob.sticky & BA_OBSTACLE_KIND_MASK
+                    if mut_ob.scene != 0u64 && ob_kind != BA_OBSTACLE_SPHERE && ob_kind != BA_OBSTACLE_CAPSULE {
+                        mut_ob.id = lc_aux_remap_obj_ref(obj_map.clone(), mesh_map.clone(), mut_ob.id)
+                    }
                     mut_sp.obstacles[oi] = mut_ob
                 }
                 for ei in 0u64..mut_sp.emitters.len() {
@@ -11018,9 +11021,12 @@ priv fn lc_restore_link_ids(st: SceneState, old: SceneState) -> SceneState {
                 let mut_sp = sp0.clone()
                 for oi in 0u64..mut_sp.obstacles.len() {
                     let mut_ob = mut_sp.obstacles[oi].clone()
-                    match obj_tmp.get_cloned(mut_ob.id) {
-                        .Some(nid) => mut_ob.id = nid,
-                        .None => match data_tmp.get_cloned(mut_ob.id) { .Some(nid) => mut_ob.id = nid, .None => {} },
+                    let ob_kind = mut_ob.sticky & BA_OBSTACLE_KIND_MASK
+                    if mut_ob.scene != 0u64 && ob_kind != BA_OBSTACLE_SPHERE && ob_kind != BA_OBSTACLE_CAPSULE {
+                        match obj_tmp.get_cloned(mut_ob.id) {
+                            .Some(nid) => mut_ob.id = nid,
+                            .None => match data_tmp.get_cloned(mut_ob.id) { .Some(nid) => mut_ob.id = nid, .None => {} },
+                        }
                     }
                     mut_sp.obstacles[oi] = mut_ob
                 }

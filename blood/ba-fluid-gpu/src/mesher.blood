@@ -1768,6 +1768,29 @@ pub fn plan_mesh_growth(
     )
 }
 
+/// Additional reserved bytes (output buffers + matching peak readback staging)
+/// required to grow the mesh outputs beyond what was already planned/reserved.
+pub fn plan_mesh_reserved_delta(
+    old_v_alloc: u64,
+    old_i_alloc: u64,
+    planned_v: u64,
+    planned_t: u64,
+    new_v_bytes: u64,
+    new_i_bytes: u64,
+) -> u64 {
+    let base_v = ba_fluid_gpu.max_u64(
+        old_v_alloc,
+        ba_fluid_gpu.max_u64(planned_v, DROP_WINDOW).saturating_mul(VERTEX_STRIDE),
+    )
+    let base_i = ba_fluid_gpu.max_u64(
+        old_i_alloc,
+        planned_t.saturating_mul(3u64).saturating_mul(INDEX_STRIDE),
+    )
+    let extra_out = new_v_bytes.saturating_sub(base_v)
+        .saturating_add(new_i_bytes.saturating_sub(base_i))
+    extra_out.saturating_mul(2u64)
+}
+
 priv fn run_gpu_pipeline(
     mut m: GpuMesher,
     mut ctx: ba_fluid_gpu.GpuContext,
@@ -2052,26 +2075,40 @@ priv fn run_gpu_pipeline(
     )?
     if (next_v > m.max_vertices || next_t > m.max_triangles) && !m.config.memory_budget.is_auto() {
         let budget = m.config.memory_budget.max_vram_bytes
-        let live_base = m.vram_bytes()
+        let scfg = m.config.clone()
+        scfg.meshing.enabled = false
+        let solver_other = scfg.estimate_vram_bytes()
         let v_slots = ba_fluid_gpu.max_u64(next_v, DROP_WINDOW)
         let cand_v = size_mul(v_slots, VERTEX_STRIDE, "vertex buffer")?
         let cand_i_elems = size_mul(next_t, 3u64, "index buffer")?
         let cand_i = size_mul(cand_i_elems, INDEX_STRIDE, "index buffer")?
-        let cand_live = live_base
-            .saturating_add(cand_v.saturating_sub(m.out_vertices.bytes))
-            .saturating_add(cand_i.saturating_sub(m.out_indices.bytes))
-        if cand_live > budget {
+        let cand_delta = plan_mesh_reserved_delta(
+            m.out_vertices.bytes,
+            m.out_indices.bytes,
+            m.config.meshing.planned_vertices(),
+            m.config.meshing.planned_triangles(),
+            cand_v,
+            cand_i,
+        )
+        let cand_domain = solver_other.saturating_add(m.reserved_bytes).saturating_add(cand_delta)
+        if cand_delta > 0u64 && cand_domain > budget {
             let exact_v = if need_v > m.max_vertices { ba_fluid_gpu.min_u64(next_v, need_v) } else { next_v }
             let exact_t = if need_t > m.max_triangles { ba_fluid_gpu.min_u64(next_t, need_t) } else { next_t }
             let exact_v_slots = ba_fluid_gpu.max_u64(exact_v, DROP_WINDOW)
             let exact_v_bytes = size_mul(exact_v_slots, VERTEX_STRIDE, "vertex buffer")?
             let exact_i_elems = size_mul(exact_t, 3u64, "index buffer")?
             let exact_i_bytes = size_mul(exact_i_elems, INDEX_STRIDE, "index buffer")?
-            let exact_live = live_base
-                .saturating_add(exact_v_bytes.saturating_sub(m.out_vertices.bytes))
-                .saturating_add(exact_i_bytes.saturating_sub(m.out_indices.bytes))
-            if exact_live > budget {
-                fail ba_fluid_gpu.err_budget(exact_live, budget, "mesh output growth")
+            let exact_delta = plan_mesh_reserved_delta(
+                m.out_vertices.bytes,
+                m.out_indices.bytes,
+                m.config.meshing.planned_vertices(),
+                m.config.meshing.planned_triangles(),
+                exact_v_bytes,
+                exact_i_bytes,
+            )
+            let exact_domain = solver_other.saturating_add(m.reserved_bytes).saturating_add(exact_delta)
+            if exact_delta > 0u64 && exact_domain > budget {
+                fail ba_fluid_gpu.err_budget(exact_domain, budget, "mesh output growth")
             }
             next_v = exact_v
             next_t = exact_t
@@ -2080,14 +2117,6 @@ priv fn run_gpu_pipeline(
     if next_v > m.max_vertices || next_t > m.max_triangles {
         let old_v_alloc = m.out_vertices.bytes
         let old_i_alloc = m.out_indices.bytes
-        let planned_v_bytes = ba_fluid_gpu.max_u64(
-            old_v_alloc,
-            ba_fluid_gpu.max_u64(m.config.meshing.planned_vertices(), DROP_WINDOW).saturating_mul(VERTEX_STRIDE),
-        )
-        let planned_i_bytes = ba_fluid_gpu.max_u64(
-            old_i_alloc,
-            m.config.meshing.planned_triangles().saturating_mul(3u64).saturating_mul(INDEX_STRIDE),
-        )
         let v_slots = ba_fluid_gpu.max_u64(next_v, DROP_WINDOW)
         let new_v_bytes = size_mul(v_slots, VERTEX_STRIDE, "vertex buffer")?
         let i_elems = size_mul(next_t, 3u64, "index buffer")?
@@ -2099,6 +2128,14 @@ priv fn run_gpu_pipeline(
         if new_i_bytes > hw_limit {
             fail ba_fluid_gpu.err_overflow("marching cubes index buffer", new_i_bytes, hw_limit)
         }
+        let delta = plan_mesh_reserved_delta(
+            old_v_alloc,
+            old_i_alloc,
+            m.config.meshing.planned_vertices(),
+            m.config.meshing.planned_triangles(),
+            new_v_bytes,
+            new_i_bytes,
+        )
         let grow_v = new_v_bytes > old_v_alloc
         let grow_i = new_i_bytes > old_i_alloc
         if grow_v {
@@ -2116,10 +2153,7 @@ priv fn run_gpu_pipeline(
         }
         m.max_vertices = next_v
         m.max_triangles = next_t
-        let reserved = m.reserved_bytes
-            .saturating_add(new_v_bytes.saturating_sub(planned_v_bytes))
-            .saturating_add(new_i_bytes.saturating_sub(planned_i_bytes))
-        m.reserved_bytes = ba_fluid_gpu.max_u64(reserved, m.vram_bytes())
+        m.reserved_bytes = ba_fluid_gpu.max_u64(m.reserved_bytes.saturating_add(delta), m.vram_bytes())
         return run_gpu_pipeline(mut m, mut ctx, particle_buf, particle_count, solids, interior)?
     }
     let vertex_count = ba_fluid_gpu.min_u64(counters.vertex_count.to_u64(), m.max_vertices)
@@ -2296,7 +2330,34 @@ pub fn GpuMesher.extract_with_solids_parts(
         let lim = ctx.caps.max_buffer_size
         let size = ba_fluid_gpu.min_u64(ba_fluid_gpu.min_u64(pow, cap), lim)
         if size > m.staging_bytes {
-            m.staging_bytes = size
+            if !m.config.memory_budget.is_auto() {
+                let budget = m.config.memory_budget.max_vram_bytes
+                let scfg = m.config.clone()
+                scfg.meshing.enabled = false
+                let solver_other = scfg.estimate_vram_bytes()
+                let base_live = m.vram_bytes()
+                if solver_other.saturating_add(base_live).saturating_add(size - m.staging_bytes) > budget {
+                    size = ba_fluid_gpu.min_u64(
+                        ba_fluid_gpu.max_u64(read_need, 4u64),
+                        ba_fluid_gpu.min_u64(cap, lim),
+                    )
+                    if size > m.staging_bytes
+                        && solver_other.saturating_add(base_live).saturating_add(size - m.staging_bytes) > budget
+                    {
+                        fail ba_fluid_gpu.err_budget(
+                            solver_other.saturating_add(base_live).saturating_add(size - m.staging_bytes),
+                            budget,
+                            "read-back staging buffer",
+                        )
+                    }
+                }
+            }
+            if size > m.staging_bytes {
+                m.staging_bytes = size
+            }
+            if m.vram_bytes() > m.reserved_bytes {
+                m.reserved_bytes = m.vram_bytes()
+            }
         }
     }
     let vwords: Vec<u32> = if vertex_read_bytes > 0u64 {

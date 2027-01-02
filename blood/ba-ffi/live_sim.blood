@@ -1262,7 +1262,7 @@ pub fn ls_build_liquid_domain(source: LiquidSource) -> (ba_fluid_gpu.config.Doma
     (d, preroll)
 }
 
-priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { FfiError } {
+priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu, std.sys.Fs } fails { FfiError } {
     let spec_opt = source.spec.clone()
     let domain_cfg = BaLiquidDomain {
         min: [-1.0f32, -1.0f32, 0.0f32],
@@ -1381,8 +1381,14 @@ priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> n
         _ => fail err_invalid("liquid frame + preroll overflows u32")
     }
     while session.current_frame() < target_frame {
-        let _tel = session.step_frame(mut ctx) catch {
-            e => fail ls_fluid_err(e)
+        if d.nested.enabled {
+            let _tel = session.step_frame_fs(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+        } else {
+            let _tel = session.step_frame(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
         }
     }
     let parts = session.read_particles(mut ctx) catch {
@@ -1546,7 +1552,7 @@ priv fn ls_lazy_resolve(root: str, frame: u32) -> GarmentSolveResult needs { gra
     GarmentSolveResult { stats: stats, frames: frames }
 }
 
-pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJetSurface needs { graphics.gpu.Gpu, std.sys.Env } fails { FfiError } {
+pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJetSurface needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env } fails { FfiError } {
     if source.frames.lookup(frame) is .Some(cached) {
         return cached.clone()
     }
@@ -1675,8 +1681,14 @@ pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJet
         _ => fail err_invalid("liquid frame + preroll overflows u32")
     }
     while session.current_frame() < target_frame {
-        let _tel = session.step_frame(mut ctx) catch {
-            e => fail ls_fluid_err(e)
+        if d.nested.enabled {
+            let _tel = session.step_frame_fs(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+        } else {
+            let _tel = session.step_frame(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
         }
     }
     let liquid = FluidMesh.empty()
@@ -1687,7 +1699,28 @@ pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJet
         }
         let m = parts.mesh
         if m.vertex_overflow || m.triangle_overflow {
+            session.destroy(mut ctx)
             fail err_invalid("MC_OUTPUT_TRUNCATED F${frame}: increase meshing.max_vertices and meshing.max_triangles (or set 0 for unbounded)")
+        }
+        if !parts.spheres.is_empty() {
+            ba_fluid_gpu.mesh_ops.append_ballistic_spheres(
+                mut m,
+                parts.spheres.view_of(),
+                ba_fluid_gpu.transform.DomainTransform.identity(),
+            ) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        if !parts.droplets.is_empty() {
+            let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+            ba_fluid_gpu.bainst.expand_droplets_to_mesh(
+                mut m,
+                parts.droplets.view_of(),
+                0u8,
+                mut bank,
+            ) catch {
+                e => fail ls_fluid_err(e)
+            }
         }
         liquid = FluidMesh {
             positions: m.positions.clone(),
@@ -1695,18 +1728,20 @@ pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJet
             velocities: m.velocities.clone(),
             indices: m.indices.clone(),
         }
-        for s in parts.spheres {
-            spheres.push(BallisticSphere {
-                centre: s.centre,
-                radius: s.radius,
-                velocity: s.velocity,
-            })
-        }
     }
     let spray_out: Option<FluidMesh> = Option<FluidMesh>.None
     if d.liquid.uses_whitewater() {
-        let ww_gpu = session.read_whitewater(mut ctx) catch {
-            e => fail ls_fluid_err(e)
+        let ww_gpu = if d.liquid.uses_foam() && !d.liquid.sparse.enabled
+            && session.current_frame() > 0u32 && session.has_gpu_state()
+        {
+            let (drops, _fields) = session.optical_drops(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+            drops
+        } else {
+            session.read_whitewater(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
         }
         let ww = Vec.with_capacity<GpuWhitewater>(ww_gpu.len())
         for w in ww_gpu {

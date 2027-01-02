@@ -295,38 +295,54 @@ pub fn BaLiquidOptionsV2.validate(o: BaLiquidOptionsV2) fails { FfiError } {
 
 pub fn BaLiquidOptionsV2.hash_ext_into(o: BaLiquidOptionsV2, mut h: std.hash.Blake3) {
     hash_u32(mut h, o.flags_v2)
-    hash_f32(mut h, o.gravity[0u64])
-    hash_f32(mut h, o.gravity[1u64])
-    hash_f32(mut h, o.gravity[2u64])
-    hash_f32(mut h, o.flip_ratio)
-    hash_u32(mut h, o.pressure_iters)
-    hash_u32(mut h, o.max_substeps)
-    hash_u32(mut h, o.narrow_band)
-    hash_u32(mut h, o.preroll)
-    hash_u32(mut h, o.mesh_flags)
-    hash_u32(mut h, o.mesh_surface_scale)
-    hash_f32(mut h, o.mesh_anisotropic_kr)
-    hash_f32(mut h, o.mesh_particle_radius_voxels)
-    hash_f32(mut h, o.mesh_iso_level)
-    hash_u32(mut h, o.mesh_sdf_smoothing_iters)
-    hash_u32(mut h, o.mesh_closing_iters)
-    hash_u32(mut h, o.mesh_taubin_iters)
-    hash_f32(mut h, o.mesh_simplify_error_voxels)
-    hash_u32(mut h, o.mesh_max_vertices)
-    hash_u32(mut h, o.mesh_max_triangles)
-    hash_u32(mut h, o.foam_enabled)
-    hash_f32(mut h, o.foam_tint[0u64])
-    hash_f32(mut h, o.foam_tint[1u64])
-    hash_f32(mut h, o.foam_tint[2u64])
-    hash_f32(mut h, o.foam_trapped_air_rate)
-    hash_f32(mut h, o.foam_nucleation_rate)
-    hash_f32(mut h, o.foam_crest_threshold)
-    hash_f32(mut h, o.foam_edge_affinity)
-    hash_f32(mut h, o.foam_edge_shear_threshold)
-    hash_f32(mut h, o.foam_vorticity_threshold)
-    hash_f32(mut h, o.foam_clumping)
-    hash_f32(mut h, o.foam_dissolve_rate_s)
-    hash_f32(mut h, o.foam_bubble_radius_mm)
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_GRAVITY) != 0u32 {
+        hash_f32(mut h, o.gravity[0u64])
+        hash_f32(mut h, o.gravity[1u64])
+        hash_f32(mut h, o.gravity[2u64])
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_FLIP_RATIO) != 0u32 {
+        hash_f32(mut h, o.flip_ratio)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_PRESSURE_ITERS) != 0u32 {
+        hash_u32(mut h, o.pressure_iters)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_MAX_SUBSTEPS) != 0u32 {
+        hash_u32(mut h, o.max_substeps)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_NARROW_BAND) != 0u32 {
+        hash_u32(mut h, o.narrow_band)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_PREROLL) != 0u32 {
+        hash_u32(mut h, o.preroll)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_MESHING) != 0u32 {
+        hash_u32(mut h, o.mesh_flags)
+        hash_u32(mut h, o.mesh_surface_scale)
+        hash_f32(mut h, o.mesh_anisotropic_kr)
+        hash_f32(mut h, o.mesh_particle_radius_voxels)
+        hash_f32(mut h, o.mesh_iso_level)
+        hash_u32(mut h, o.mesh_sdf_smoothing_iters)
+        hash_u32(mut h, o.mesh_closing_iters)
+        hash_u32(mut h, o.mesh_taubin_iters)
+        hash_f32(mut h, o.mesh_simplify_error_voxels)
+        hash_u32(mut h, o.mesh_max_vertices)
+        hash_u32(mut h, o.mesh_max_triangles)
+    }
+    if (o.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 {
+        hash_u32(mut h, o.foam_enabled)
+        hash_f32(mut h, o.foam_tint[0u64])
+        hash_f32(mut h, o.foam_tint[1u64])
+        hash_f32(mut h, o.foam_tint[2u64])
+        hash_f32(mut h, o.foam_trapped_air_rate)
+        hash_f32(mut h, o.foam_nucleation_rate)
+        hash_f32(mut h, o.foam_crest_threshold)
+        hash_f32(mut h, o.foam_edge_affinity)
+        hash_f32(mut h, o.foam_edge_shear_threshold)
+        hash_f32(mut h, o.foam_vorticity_threshold)
+        hash_f32(mut h, o.foam_clumping)
+        hash_f32(mut h, o.foam_dissolve_rate_s)
+        hash_f32(mut h, o.foam_bubble_radius_mm)
+    }
 }
 
 pub fn apply_liquid_options(o: BaLiquidOptions, mut src: LiquidSource) fails { FfiError } {
@@ -2852,6 +2868,19 @@ priv fn liquid_push_liquid_source(
     let norm_options = liquid_options_normalize_transform(options)?
     liquid_look_validate(look)?
     let sparse_enabled = (norm_options.flags & BA_LIQUID_SPARSE_ENABLED) != 0u32
+    if sparse_enabled {
+        if cfg.custom_splash != 0u32 && cfg.splash_enabled != 0u32 {
+            fail err_invalid("sparse liquid solver does not support whitewater splash; disable sparse or set splash.enabled = false")
+        }
+        match options_v2.clone() {
+            .Some(v2) => {
+                if (v2.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 && v2.foam_enabled != 0u32 {
+                    fail err_invalid("sparse liquid solver does not support foam; disable sparse or set foam.enabled = false")
+                }
+            },
+            .None => {},
+        }
+    }
     let nested_requested = (norm_options.flags & BA_LIQUID_NESTED_ENABLED) != 0u32 || nested_parent is .Some(_) || nested_export is .Some(_)
     liquid_validate_options_context(norm_options, keys, nested_requested)?
     liquid_domain_validate(cfg, sparse_enabled)?
@@ -3040,6 +3069,22 @@ priv fn liquid_push_liquid_source(
     let resolved_mat = install_liquid_materials(mut st, liquid_preset_optics(preset), Option<BaLiquidLook>.Some(look.clone()), material)?
     let body_mat = resolved_mat.0
     let spray_mat = resolved_mat.1
+    if material == BA_NATIVE_OPTICS {
+        match options_v2.clone() {
+            .Some(v2) => {
+                if (v2.flags_v2 & BA_LIQUID_V2_HAS_FOAM) != 0u32 && v2.foam_enabled != 0u32 {
+                    apply_liquid_foam_tint(
+                        mut st,
+                        spray_mat,
+                        liquid_preset_optics(preset),
+                        Option<BaLiquidLook>.Some(look.clone()),
+                        v2.foam_tint,
+                    )?
+                }
+            },
+            .None => {},
+        }
+    }
     let id = st.alloc_id()?
     let spec_emitters = Vec.with_capacity<BaEmitter>(emitters.len())
     for em in emitters {

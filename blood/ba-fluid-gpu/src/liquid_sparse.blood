@@ -1623,7 +1623,7 @@ pub fn SparseLiquidSolver.step_frame(
     if s.active_bricks == 0u32 || resident.len() == 0u64 {
         return stats(s)
     }
-    let pressure_iters = ba_fluid_gpu.max_u32(s.config.liquid.pressure_iters, 16u32)
+    let pressure_iters = ba_fluid_gpu.max_u32(s.config.liquid.pressure_iters, 1u32)
     s.pressure_iters = pressure_iters
     let cell_total = s.active_bricks.to_u64() * CELLS_PER_BRICK.to_u64()
     let cell_groups = ba_fluid_gpu.dispatch_1d(cell_total, WORKGROUP_SIZE)?
