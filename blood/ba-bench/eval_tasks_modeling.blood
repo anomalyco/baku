@@ -1,0 +1,2034 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Task 22: stylized-prop-modeling — procedural modeling + glTF material extras.
+// Pure-Blood GLB binary topology/extras oracle, API-usage scanner, render oracle,
+// and attractive oracle-smoke reference scene.
+
+// -- small helpers ---------------------------------------------------------------------------
+
+priv fn mg_add(a: u64, b: u64, what: str) -> u64 fails { BenchError } {
+    if b > std.u64.MAX - a {
+        fail berr("GLB ${what}: integer overflow")
+    }
+    a + b
+}
+
+priv fn mg_mul(a: u64, b: u64, what: str) -> u64 fails { BenchError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail berr("GLB ${what}: integer overflow")
+    }
+    a * b
+}
+
+priv fn mg_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn mg_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn mg_match_at(b: [u8], at: u64, lit: [u8]) -> bool {
+    if at > b.len() || lit.len() > b.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if b[at + i] != lit[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn mg_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn mg_eq_ci(a: str, b: str) -> bool {
+    mg_lower(a) == mg_lower(b)
+}
+
+priv fn mg_ends_ci(hay: str, needle: str) -> bool {
+    mg_lower(hay).ends_with(mg_lower(needle))
+}
+
+priv fn mg_is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn mg_has_field_use(c: str, field: str) -> bool {
+    let cb = std.bytes.of_str(c)
+    let fb = std.bytes.of_str(field)
+    let fl = fb.len()
+    if fl == 0u64 || cb.len() < fl {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + fl <= cb.len() {
+        if mg_match_at(cb.view_of(), i, fb.view_of()) {
+            let prev_ok = i == 0u64 || !mg_is_ident_byte(cb[i - 1u64])
+            let prev_struct = i > 0u64 && (cb[i - 1u64] == 123u8 || cb[i - 1u64] == 44u8 || cb[i - 1u64] == 32u8)
+            if prev_ok && i + fl < cb.len() {
+                let nxt = cb[i + fl]
+                if nxt == 58u8 || nxt == 61u8 {
+                    return true
+                }
+                if prev_struct && (nxt == 44u8 || nxt == 125u8 || nxt == 32u8) {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mg_has_explicit_up(c: str) -> bool {
+    let cb = std.bytes.of_str(c)
+    let up = std.bytes.of_str("up")
+    let none_lit = std.bytes.of_str(".None")
+    let opt_none = std.bytes.of_str("Option.None")
+    let i: u64 = 0u64
+    while i + 2u64 < cb.len() {
+        if mg_match_at(cb.view_of(), i, up.view_of()) {
+            let prev_ok = i == 0u64 || !mg_is_ident_byte(cb[i - 1u64])
+            let prev_struct = i > 0u64 && (cb[i - 1u64] == 123u8 || cb[i - 1u64] == 44u8 || cb[i - 1u64] == 32u8)
+            let prev_dot = i > 0u64 && cb[i - 1u64] == 46u8
+            let nxt = cb[i + 2u64]
+            if prev_ok && ((prev_struct && nxt == 58u8) || (prev_dot && nxt == 61u8)) {
+                let rhs = i + 3u64
+                if !mg_match_at(cb.view_of(), rhs, none_lit.view_of())
+                    && !mg_match_at(cb.view_of(), rhs, opt_none.view_of()) {
+                    return true
+                }
+            } else if prev_struct && (nxt == 44u8 || nxt == 125u8) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// -- source scanner (comments + string literals stripped) -----------------------------------
+
+/// Strip line/block comments and blank string/raw-string literal bodies so
+/// comments and strings cannot spoof required modeling API calls.
+pub fn strip_blood_comments_and_strings(src: str) -> str {
+    let out = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            while i < n && src.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < n && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                i = i + 1u64
+            }
+            if i + 1u64 < n {
+                i = i + 2u64
+            } else {
+                i = n
+            }
+            out.push(32u8)
+            continue
+        }
+        if b == 114u8 && i + 1u64 < n && (src.byte(i + 1u64) == 34u8 || src.byte(i + 1u64) == 35u8) {
+            let j = i + 1u64
+            let hashes: u64 = 0u64
+            while j < n && src.byte(j) == 35u8 {
+                hashes = hashes + 1u64
+                j = j + 1u64
+            }
+            if j < n && src.byte(j) == 34u8 {
+                j = j + 1u64
+                let done = false
+                while j < n && !done {
+                    if src.byte(j) == 34u8 {
+                        let k = j + 1u64
+                        let got: u64 = 0u64
+                        while k < n && got < hashes && src.byte(k) == 35u8 {
+                            got = got + 1u64
+                            k = k + 1u64
+                        }
+                        if got == hashes {
+                            j = k
+                            done = true
+                            break
+                        }
+                    }
+                    j = j + 1u64
+                }
+                out.push(32u8)
+                i = j
+                continue
+            }
+        }
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i = i + 1u64
+            let escaped = false
+            while i < n {
+                let c = src.byte(i)
+                if escaped {
+                    escaped = false
+                    i = i + 1u64
+                    continue
+                }
+                if c == 92u8 {
+                    escaped = true
+                    i = i + 1u64
+                    continue
+                }
+                if c == quote {
+                    i = i + 1u64
+                    break
+                }
+                i = i + 1u64
+            }
+            out.push(32u8)
+            continue
+        }
+        out.push(b)
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+pub fn compact_blood_code(src: str) -> str {
+    let out = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    let saw_ws = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            saw_ws = true
+            i = i + 1u64
+            continue
+        }
+        if saw_ws && !out.is_empty() && mg_is_ident_byte(out[out.len() - 1u64]) && mg_is_ident_byte(b) {
+            out.push(32u8)
+        }
+        saw_ws = false
+        out.push(b)
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+/// Returns human-readable violations against the native modeling API contract.
+/// Input must already be passed through `strip_blood_comments_and_strings`.
+pub fn scan_prop_modeling_apis(stripped: str) -> Vec<str> {
+    let c = compact_blood_code(stripped)
+    let out = Vec.new<str>()
+    if !c.contains(".loft(") {
+        out.push("missing Scene.loft(...) blended ring-surface call")
+    }
+    if !c.contains(".tube_path(") {
+        out.push("missing Scene.tube_path(...) curved path-tube call")
+    }
+    if !c.contains(".sweep_with(") {
+        out.push("missing Scene.sweep_with(...) custom cross-section sweep call")
+    }
+    if !c.contains(".extrude_2d(") {
+        out.push("missing Scene.extrude_2d(...) holed 2D extrusion call")
+    }
+    if !c.contains("spline(") && !c.contains("spline_2d(") {
+        out.push("missing baku.spline(...) / baku.spline_2d(...) smoothed curve call")
+    }
+    let extras_ok = c.contains("set_extra_vec4(") || c.contains("set_extra_json(") || c.contains("replace_extras_json(")
+    if !extras_ok {
+        out.push("missing native glTF material extras setter (set_extra_vec4 / set_extra_json / replace_extras_json)")
+    }
+    if !mg_has_field_use(c, "radii_xy") {
+        out.push("missing per-point elliptical tube radii_xy option")
+    }
+    if !mg_has_field_use(c, "scales_xy") {
+        out.push("missing per-point sweep scales_xy option")
+    }
+    if !mg_has_field_use(c, "twist_deg") && !mg_has_field_use(c, "twists_deg") {
+        out.push("missing sweep twist_deg / twists_deg option")
+    }
+    if !mg_has_explicit_up(c) {
+        out.push("missing explicit non-None up-vector orientation option")
+    }
+    if c.contains(".mesh(") || c.contains("Scene.mesh(") {
+        out.push("raw triangle-soup mesh construction via .mesh(...) is forbidden")
+    }
+    out
+}
+
+pub fn check_prop_api_usage(name: str, work_dir: str) -> OracleCheck needs { std.sys.Fs } {
+    let files = collect_visible_files_by_ext(work_dir, ["blood"])
+    if files.len() == 0u64 {
+        return OracleCheck.fail(name, "no .blood source files found in workspace")
+    }
+    let stripped = ""
+    for p in files {
+        let text_opt: Option<str> = try {
+            .Some(fs_read_text(p)?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if text_opt is .Some(t) {
+            stripped.push(strip_blood_comments_and_strings(t))
+            stripped.push("\n")
+        }
+    }
+    let violations = scan_prop_modeling_apis(stripped)
+    if violations.len() == 0u64 {
+        OracleCheck.pass(
+            name,
+            "native modeling APIs used in code (comments/strings stripped): loft, tube_path, sweep_with, extrude_2d, spline/spline_2d, material extras, radii_xy, scales_xy, twist, explicit up; 0 raw .mesh calls",
+        )
+    } else {
+        OracleCheck.fail(name, std.text.join(violations, "; "))
+    }
+}
+
+// -- GLB binary parser ------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MgView {
+    offset: u64
+    length: u64
+    stride: u64
+}
+
+@derive(Copy)
+priv struct MgAcc {
+    comp_type: u64
+    count: u64
+    comps: u64
+    csize: u64
+    stride: u64
+    abs_off: u64
+}
+
+pub struct MgPrim {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub has_normals: bool
+    pub indices: Vec<u32>
+    pub material: Option<u64>
+}
+
+pub struct MgMesh {
+    pub name: str
+    pub prims: Vec<MgPrim>
+}
+
+pub struct MgDoc {
+    pub meshes: Vec<MgMesh>
+    pub node_names: Vec<str>
+    pub node_mesh: Vec<Option<u64>>
+    pub materials: Vec<std.json.Value>
+    pub file_bytes: u64
+}
+
+priv fn mg_type_comps(ty: str) -> u64 fails { BenchError } {
+    match ty {
+        "SCALAR" => 1u64,
+        "VEC2" => 2u64,
+        "VEC3" => 3u64,
+        "VEC4" => 4u64,
+        "MAT2" => 4u64,
+        "MAT3" => 9u64,
+        "MAT4" => 16u64,
+        _ => fail berr("GLB accessor has unsupported type '${ty}'"),
+    }
+}
+
+priv fn mg_comp_size(comp_type: u64) -> u64 fails { BenchError } {
+    if comp_type == 5120u64 || comp_type == 5121u64 {
+        return 1u64
+    }
+    if comp_type == 5122u64 || comp_type == 5123u64 {
+        return 2u64
+    }
+    if comp_type == 5125u64 || comp_type == 5126u64 {
+        return 4u64
+    }
+    fail berr("GLB accessor has unsupported componentType ${comp_type}")
+}
+
+priv fn mg_req_u64(v: std.json.Value, key: str, ctx: str) -> u64 fails { BenchError } {
+    match j_u64_at(v, key) {
+        .Some(x) => x,
+        .None => fail berr("${ctx}: missing or non-integer field '${key}'"),
+    }
+}
+
+priv fn mg_read_vec3(bytes: [u8], acc: MgAcc, label: str) -> Vec<[f32; 3]> fails { BenchError } {
+    if acc.comp_type != 5126u64 || acc.comps != 3u64 {
+        fail berr("${label}: expected FLOAT VEC3 accessor")
+    }
+    let out = Vec.with_capacity<[f32; 3]>(acc.count)
+    let i: u64 = 0u64
+    while i < acc.count {
+        let off = mg_add(acc.abs_off, mg_mul(i, acc.stride, label)?, label)?
+        let end = mg_add(off, 12u64, label)?
+        if end > bytes.len() {
+            fail berr("${label}: accessor read at ${off} exceeds GLB size ${bytes.len()}")
+        }
+        let x = std.f32.from_bits(mg_u32_le(bytes, off))
+        let y = std.f32.from_bits(mg_u32_le(bytes, off + 4u64))
+        let z = std.f32.from_bits(mg_u32_le(bytes, off + 8u64))
+        out.push([x, y, z])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn mg_read_indices(bytes: [u8], acc: MgAcc, vertex_count: u64, label: str) -> Vec<u32> fails { BenchError } {
+    if acc.comps != 1u64 {
+        fail berr("${label}: index accessor must be SCALAR")
+    }
+    if acc.comp_type != 5121u64 && acc.comp_type != 5123u64 && acc.comp_type != 5125u64 {
+        fail berr("${label}: index accessor componentType ${acc.comp_type} is not UNSIGNED_BYTE/SHORT/INT")
+    }
+    let out = Vec.with_capacity<u32>(acc.count)
+    let i: u64 = 0u64
+    while i < acc.count {
+        let off = mg_add(acc.abs_off, mg_mul(i, acc.stride, label)?, label)?
+        let end = mg_add(off, acc.csize, label)?
+        if end > bytes.len() {
+            fail berr("${label}: index read at ${off} exceeds GLB size ${bytes.len()}")
+        }
+        let val: u64 = if acc.comp_type == 5121u64 {
+            bytes[off].to_u64()
+        } else if acc.comp_type == 5123u64 {
+            mg_u16_le(bytes, off).to_u64()
+        } else {
+            mg_u32_le(bytes, off).to_u64()
+        }
+        if val >= vertex_count {
+            fail berr("${label}: index ${val} is out of range (vertex count ${vertex_count})")
+        }
+        out.push(val.to_u32())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError } {
+    let bytes = try {
+        fs_read(path)?
+    } catch {
+        e => fail berr("read GLB ${path}: ${e.message}")
+    }
+    if bytes.len() < 20u64 {
+        fail berr("GLB ${path} is too small (${bytes.len()} bytes)")
+    }
+    let file = bytes.view_of()
+    if !mg_match_at(file, 0u64, b"glTF") {
+        fail berr("GLB ${path}: bad magic (expected 'glTF')")
+    }
+    let version = mg_u32_le(file, 4u64)
+    if version != 2u32 {
+        fail berr("GLB ${path}: expected version 2, got ${version}")
+    }
+    let declared = mg_u32_le(file, 8u64).to_u64()
+    if declared != bytes.len() {
+        fail berr("GLB ${path}: header length ${declared} != file length ${bytes.len()}")
+    }
+    let off: u64 = 12u64
+    let json_range: Option<(u64, u64)> = .None
+    let bin_off: u64 = 0u64
+    let bin_len: u64 = 0u64
+    let have_bin = false
+    let chunk_idx: u64 = 0u64
+    while off < bytes.len() {
+        if bytes.len() - off < 8u64 {
+            fail berr("GLB ${path}: truncated chunk header at ${off}")
+        }
+        let clen = mg_u32_le(file, off).to_u64()
+        if clen % 4u64 != 0u64 {
+            fail berr("GLB ${path}: chunk ${chunk_idx} length ${clen} is not 4-byte aligned")
+        }
+        let ctype = off + 4u64
+        let start = mg_add(off, 8u64, "chunk data offset")?
+        let end = mg_add(start, clen, "chunk end")?
+        if end > bytes.len() {
+            fail berr("GLB ${path}: chunk ${chunk_idx} at ${off} (len ${clen}) exceeds file bounds")
+        }
+        if chunk_idx == 0u64 {
+            if !mg_match_at(file, ctype, b"JSON") || clen == 0u64 {
+                fail berr("GLB ${path}: chunk 0 must be non-empty JSON")
+            }
+            json_range = .Some((start, end))
+        } else if !have_bin && mg_match_at(file, ctype, b"BIN") && bytes[ctype + 3u64] == 0u8 {
+            bin_off = start
+            bin_len = clen
+            have_bin = true
+        }
+        chunk_idx = chunk_idx + 1u64
+        off = end
+    }
+    let jr = match json_range {
+        .Some(r) => r,
+        .None => fail berr("GLB ${path}: missing JSON chunk"),
+    }
+    let jstr_res: Result<str, str> = try {
+        .Ok(std.bytes.to_str(bytes[jr.0..jr.1])?)
+    } catch {
+        _ => .Err("GLB JSON chunk is not valid UTF-8")
+    }
+    let jstr = match jstr_res {
+        .Ok(s) => s,
+        .Err(msg) => fail berr("GLB ${path}: ${msg}"),
+    }
+    let root = try {
+        j_parse(jstr)?
+    } catch {
+        e => fail berr("GLB ${path}: JSON parse error: ${e.message}")
+    }
+    let asset_ver_opt: Option<str> = match j_get(root, "asset") {
+        .Some(a) => j_str_at(a, "version"),
+        .None => .None,
+    }
+    let asset_ok = match asset_ver_opt {
+        .Some(v) => v == "2.0",
+        .None => false,
+    }
+    if !asset_ok {
+        fail berr("GLB ${path}: asset.version must be '2.0'")
+    }
+    if j_get(root, "buffers") is .Some(bufs_v) {
+        let bufs = j_arr_items(bufs_v)
+        if bufs.len() > 0u64 {
+            if j_get(bufs[0u64], "uri") is .Some(_) {
+                fail berr("GLB ${path}: buffer[0] must be embedded (no uri)")
+            }
+            if j_u64_at(bufs[0u64], "byteLength") is .Some(bl) {
+                if bl > bin_len {
+                    fail berr("GLB ${path}: buffer[0].byteLength ${bl} exceeds BIN chunk ${bin_len}")
+                }
+            }
+        }
+    }
+    let views = Vec.new<MgView>()
+    if j_get(root, "bufferViews") is .Some(bv_v) {
+        let i: u64 = 0u64
+        for item in j_arr_items(bv_v) {
+            let buffer = j_u64_at(item, "buffer").unwrap_or(0u64)
+            if buffer != 0u64 {
+                fail berr("GLB ${path}: bufferView ${i} references buffer ${buffer}; only embedded buffer 0 is supported")
+            }
+            let voff = j_u64_at(item, "byteOffset").unwrap_or(0u64)
+            let vlen = mg_req_u64(item, "byteLength", "bufferView ${i}")?
+            let stride = j_u64_at(item, "byteStride").unwrap_or(0u64)
+            let vend = mg_add(voff, vlen, "bufferView bounds")?
+            if vend > bin_len {
+                fail berr("GLB ${path}: bufferView ${i} range ${vend} exceeds BIN chunk ${bin_len}")
+            }
+            views.push(MgView { offset: voff, length: vlen, stride: stride })
+            i = i + 1u64
+        }
+    }
+    let accessors = Vec.new<MgAcc>()
+    if j_get(root, "accessors") is .Some(acc_v) {
+        let i: u64 = 0u64
+        for item in j_arr_items(acc_v) {
+            let ctx = "accessor ${i}"
+            let view_idx = mg_req_u64(item, "bufferView", ctx)?
+            if view_idx >= views.len() {
+                fail berr("GLB ${path}: accessor ${i} references missing bufferView ${view_idx}")
+            }
+            if j_get(item, "sparse") is .Some(_) {
+                fail berr("GLB ${path}: accessor ${i} uses sparse storage, which is unsupported")
+            }
+            let comp_type = mg_req_u64(item, "componentType", ctx)?
+            let count = mg_req_u64(item, "count", ctx)?
+            let ty = match j_str_at(item, "type") {
+                .Some(s) => s,
+                .None => fail berr("GLB ${path}: accessor ${i} missing type"),
+            }
+            let comps = mg_type_comps(ty)?
+            let csize = mg_comp_size(comp_type)?
+            let elem = mg_mul(comps, csize, "accessor element size")?
+            let vw = views[view_idx]
+            let stride = if vw.stride > 0u64 { vw.stride } else { elem }
+            if stride < elem {
+                fail berr("GLB ${path}: accessor ${i} byteStride ${stride} < element size ${elem}")
+            }
+            let acc_off = j_u64_at(item, "byteOffset").unwrap_or(0u64)
+            let span = if count == 0u64 {
+                0u64
+            } else {
+                let tail = mg_mul(count - 1u64, stride, "accessor span")?
+                mg_add(tail, elem, "accessor span")?
+            }
+            let end = mg_add(acc_off, span, "accessor range")?
+            if acc_off > vw.length || end > vw.length {
+                fail berr("GLB ${path}: ${ctx} range (${acc_off}+${span}) exceeds bufferView length ${vw.length}")
+            }
+            let view_abs = mg_add(bin_off, vw.offset, "accessor offset")?
+            let abs_off = mg_add(view_abs, acc_off, "accessor offset")?
+            let abs_end = mg_add(abs_off, span, "accessor absolute range")?
+            if abs_end > bytes.len() {
+                fail berr("GLB ${path}: ${ctx} exceeds GLB file bounds")
+            }
+            accessors.push(MgAcc {
+                comp_type: comp_type,
+                count: count,
+                comps: comps,
+                csize: csize,
+                stride: stride,
+                abs_off: abs_off,
+            })
+            i = i + 1u64
+        }
+    }
+    let materials = match j_get(root, "materials") {
+        .Some(mv) => j_arr_items(mv),
+        .None => Vec.new<std.json.Value>(),
+    }
+    let meshes_items = match j_get(root, "meshes") {
+        .Some(mv) => j_arr_items(mv),
+        .None => fail berr("GLB ${path}: missing meshes array"),
+    }
+    if meshes_items.len() == 0u64 {
+        fail berr("GLB ${path}: contains 0 meshes")
+    }
+    let meshes = Vec.with_capacity<MgMesh>(meshes_items.len())
+    let mi: u64 = 0u64
+    while mi < meshes_items.len() {
+        let mj = meshes_items[mi]
+        let mname = j_str_at(mj, "name").unwrap_or("")
+        let prims = Vec.new<MgPrim>()
+        match j_get(mj, "primitives") {
+            .Some(pv) => {
+                let pi: u64 = 0u64
+                for pj in j_arr_items(pv) {
+                    let label = "mesh '${mname}' primitive ${pi}"
+                    let mode = j_u64_at(pj, "mode").unwrap_or(4u64)
+                    if mode != 4u64 {
+                        fail berr("GLB ${path}: ${label} mode ${mode} is not TRIANGLES (4)")
+                    }
+                    let attrs = match j_get(pj, "attributes") {
+                        .Some(a) => a,
+                        .None => fail berr("GLB ${path}: ${label} missing attributes"),
+                    }
+                    let pos_idx = match j_u64_at(attrs, "POSITION") {
+                        .Some(a) => a,
+                        .None => fail berr("GLB ${path}: ${label} missing POSITION attribute"),
+                    }
+                    if pos_idx >= accessors.len() {
+                        fail berr("GLB ${path}: ${label} POSITION accessor ${pos_idx} out of range")
+                    }
+                    let positions = mg_read_vec3(bytes.view_of(), accessors[pos_idx], "${label} POSITION")?
+                    if positions.len() == 0u64 {
+                        fail berr("GLB ${path}: ${label} POSITION accessor is empty")
+                    }
+                    let normals = Vec.new<[f32; 3]>()
+                    let has_normals = false
+                    match j_u64_at(attrs, "NORMAL") {
+                        .Some(n_idx) => {
+                            if n_idx >= accessors.len() {
+                                fail berr("GLB ${path}: ${label} NORMAL accessor ${n_idx} out of range")
+                            }
+                            normals = mg_read_vec3(bytes.view_of(), accessors[n_idx], "${label} NORMAL")?
+                            if normals.len() != positions.len() {
+                                fail berr("GLB ${path}: ${label} NORMAL count ${normals.len()} != POSITION count ${positions.len()}")
+                            }
+                            has_normals = true
+                        },
+                        .None => {}
+                    }
+                    let indices = Vec.new<u32>()
+                    match j_u64_at(pj, "indices") {
+                        .Some(i_idx) => {
+                            if i_idx >= accessors.len() {
+                                fail berr("GLB ${path}: ${label} indices accessor ${i_idx} out of range")
+                            }
+                            indices = mg_read_indices(bytes.view_of(), accessors[i_idx], positions.len(), "${label} indices")?
+                        },
+                        .None => {
+                            if positions.len() % 3u64 != 0u64 {
+                                fail berr("GLB ${path}: ${label} non-indexed vertex count ${positions.len()} is not a multiple of 3")
+                            }
+                            let k: u64 = 0u64
+                            while k < positions.len() {
+                                indices.push(k.to_u32())
+                                k = k + 1u64
+                            }
+                        }
+                    }
+                    if indices.len() % 3u64 != 0u64 {
+                        fail berr("GLB ${path}: ${label} index count ${indices.len()} is not a multiple of 3")
+                    }
+                    let material = j_u64_at(pj, "material")
+                    prims.push(MgPrim {
+                        positions: positions,
+                        normals: normals,
+                        has_normals: has_normals,
+                        indices: indices,
+                        material: material,
+                    })
+                    pi = pi + 1u64
+                }
+            },
+            .None => {}
+        }
+        meshes.push(MgMesh { name: mname, prims: prims })
+        mi = mi + 1u64
+    }
+    let node_names = Vec.new<str>()
+    let node_mesh = Vec.new<Option<u64>>()
+    match j_get(root, "nodes") {
+        .Some(nv) => {
+            for ni in j_arr_items(nv) {
+                let name = j_str_at(ni, "name").unwrap_or("")
+                let mopt: Option<u64> = match j_u64_at(ni, "mesh") {
+                    .Some(idx) => {
+                        if idx >= meshes.len() {
+                            fail berr("GLB ${path}: node '${name}' references missing mesh ${idx}")
+                        }
+                        .Some(idx)
+                    },
+                    .None => .None,
+                }
+                node_names.push(name)
+                node_mesh.push(mopt)
+            }
+        },
+        .None => {
+            let k: u64 = 0u64
+            while k < meshes.len() {
+                node_names.push(meshes[k].name.clone())
+                node_mesh.push(.Some(k))
+                k = k + 1u64
+            }
+        },
+    }
+    MgDoc {
+        meshes: meshes,
+        node_names: node_names,
+        node_mesh: node_mesh,
+        materials: materials,
+        file_bytes: bytes.len(),
+    }
+}
+
+pub fn mgl_find_prop_mesh(doc: MgDoc, prop: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.node_names.len() {
+        if doc.node_mesh[i] is .Some(mi) {
+            if mg_eq_ci(doc.node_names[i], prop) {
+                return .Some(mi)
+            }
+        }
+        i = i + 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < doc.meshes.len() {
+        if mg_eq_ci(doc.meshes[mi].name, prop) {
+            return .Some(mi)
+        }
+        mi = mi + 1u64
+    }
+    i = 0u64
+    while i < doc.node_names.len() {
+        if doc.node_mesh[i] is .Some(m_idx) {
+            if mg_ends_ci(doc.node_names[i], prop) {
+                return .Some(m_idx)
+            }
+        }
+        i = i + 1u64
+    }
+    mi = 0u64
+    while mi < doc.meshes.len() {
+        if mg_ends_ci(doc.meshes[mi].name, prop) {
+            return .Some(mi)
+        }
+        mi = mi + 1u64
+    }
+    .None
+}
+
+// -- topology / geometry report ---------------------------------------------------------------
+
+pub struct MgReport {
+    pub verts: u64
+    pub tris: u64
+    pub prims: u64
+    pub prims_with_normals: u64
+    pub edges: u64
+    pub euler: i64
+    pub genus: Option<i64>
+    pub components: u64
+    pub boundary_edges: u64
+    pub non_manifold_edges: u64
+    pub winding_bad_edges: u64
+    pub degenerate_tris: u64
+    pub duplicate_tris: u64
+    pub bad_positions: u64
+    pub bad_normals: u64
+    pub non_unit_normals: u64
+    pub unused_verts: u64
+    pub watertight: bool
+    pub consistent_winding: bool
+    pub signed_volume: f64
+    pub area: f64
+    pub lo: [f64; 3]
+    pub hi: [f64; 3]
+    pub axis_area_frac: [f64; 3]
+    pub slice_ratio: f64
+    pub vpos: Vec<[f64; 3]>
+    pub vlink: Vec<u64>
+    pub vangle: Vec<f64>
+    pub vmax_edge: Vec<f64>
+}
+
+struct MgDs {
+    parent: Vec<u64>
+    size: Vec<u64>
+}
+
+priv fn mg_ds_new(n: u64) -> MgDs {
+    let parent = Vec.with_capacity<u64>(n)
+    let size = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        parent.push(i)
+        size.push(1u64)
+        i = i + 1u64
+    }
+    MgDs { parent: parent, size: size }
+}
+
+priv fn mg_ds_find(mut s: MgDs, start: u64) -> u64 {
+    let x = start
+    while s.parent[x] != x {
+        let p = s.parent[x]
+        s.parent[x] = s.parent[p]
+        x = p
+    }
+    x
+}
+
+priv fn mg_ds_union(mut s: MgDs, a: u64, b: u64) {
+    let ra = mg_ds_find(mut s, a)
+    let rb = mg_ds_find(mut s, b)
+    if ra == rb {
+        return
+    }
+    let root_a = ra
+    let root_b = rb
+    if s.size[root_a] < s.size[root_b] {
+        root_a = rb
+        root_b = ra
+    }
+    s.parent[root_b] = root_a
+    s.size[root_a] = s.size[root_a] + s.size[root_b]
+}
+
+priv fn mg_cmp_triple(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
+    let k: u64 = 0u64
+    while k < 3u64 {
+        if a[k] != b[k] {
+            if a[k] < b[k] {
+                return std.Ordering.Less
+            }
+            return std.Ordering.Greater
+        }
+        k = k + 1u64
+    }
+    std.Ordering.Equal
+}
+
+priv fn mg_sort_triple(t: [u32; 3]) -> [u32; 3] {
+    let a = t[0u64]
+    let b = t[1u64]
+    let c = t[2u64]
+    if a > b {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    if b > c {
+        let tmp = b
+        b = c
+        c = tmp
+    }
+    if a > b {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    [a, b, c]
+}
+
+pub fn mgl_analyze_mesh(mesh: MgMesh) -> MgReport fails { BenchError } {
+    let weld = std.Map.new<str, u64>()
+    let vpos = Vec.new<[f64; 3]>()
+    let used = Vec.new<bool>()
+    let tris = Vec.new<[u32; 3]>()
+    let prims_count: u64 = 0u64
+    let prims_with_normals: u64 = 0u64
+    let bad_positions: u64 = 0u64
+    let bad_normals: u64 = 0u64
+    let non_unit_normals: u64 = 0u64
+    let degenerate_tris: u64 = 0u64
+
+    for prim in mesh.prims {
+        prims_count = prims_count + 1u64
+        if prim.has_normals {
+            prims_with_normals = prims_with_normals + 1u64
+            if prim.normals.len() != prim.positions.len() {
+                fail berr("mesh '${mesh.name}': NORMAL count ${prim.normals.len()} != POSITION count ${prim.positions.len()}")
+            }
+            let ni: u64 = 0u64
+            while ni < prim.normals.len() {
+                let n = prim.normals[ni]
+                if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+                    bad_normals = bad_normals + 1u64
+                } else {
+                    let nx = n[0u64].to_f64()
+                    let ny = n[1u64].to_f64()
+                    let nz = n[2u64].to_f64()
+                    let ln = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+                    if !(ln > 0.5f64 && ln < 1.5f64) {
+                        non_unit_normals = non_unit_normals + 1u64
+                    }
+                }
+                ni = ni + 1u64
+            }
+        }
+        let weld_ids = Vec.with_capacity<u32>(prim.positions.len())
+        let pi: u64 = 0u64
+        while pi < prim.positions.len() {
+            let p = prim.positions[pi]
+            let fin = std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+            if !fin {
+                bad_positions = bad_positions + 1u64
+            }
+            let x = if fin { p[0u64].to_f64() } else { 0.0f64 }
+            let y = if fin { p[1u64].to_f64() } else { 0.0f64 }
+            let z = if fin { p[2u64].to_f64() } else { 0.0f64 }
+            let qx = (x * 100000.0f64).round().to_i64()
+            let qy = (y * 100000.0f64).round().to_i64()
+            let qz = (z * 100000.0f64).round().to_i64()
+            let key: str = "${qx},${qy},${qz}"
+            match weld.get_cloned_str(key.clone()) {
+                .Some(existing) => {
+                    weld_ids.push(existing.to_u32())
+                },
+                .None => {
+                    let nid = vpos.len()
+                    weld.insert(key, nid)
+                    vpos.push([x, y, z])
+                    used.push(false)
+                    weld_ids.push(nid.to_u32())
+                },
+            }
+            pi = pi + 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < prim.indices.len() / 3u64 {
+            let ia = prim.indices[ti * 3u64].to_u64()
+            let ib = prim.indices[ti * 3u64 + 1u64].to_u64()
+            let ic = prim.indices[ti * 3u64 + 2u64].to_u64()
+            if ia >= weld_ids.len() || ib >= weld_ids.len() || ic >= weld_ids.len() {
+                fail berr("mesh '${mesh.name}': primitive index references vertex outside POSITION array")
+            }
+            let wa = weld_ids[ia]
+            let wb = weld_ids[ib]
+            let wc = weld_ids[ic]
+            if wa == wb || wb == wc || wc == wa {
+                degenerate_tris = degenerate_tris + 1u64
+            } else {
+                let pa = vpos[wa.to_u64()]
+                let pb = vpos[wb.to_u64()]
+                let pc = vpos[wc.to_u64()]
+                let abx = pb[0u64] - pa[0u64]
+                let aby = pb[1u64] - pa[1u64]
+                let abz = pb[2u64] - pa[2u64]
+                let acx = pc[0u64] - pa[0u64]
+                let acy = pc[1u64] - pa[1u64]
+                let acz = pc[2u64] - pa[2u64]
+                let bcx = pc[0u64] - pb[0u64]
+                let bcy = pc[1u64] - pb[1u64]
+                let bcz = pc[2u64] - pb[2u64]
+                let la = abx * abx + aby * aby + abz * abz
+                let lb = acx * acx + acy * acy + acz * acz
+                let lc = bcx * bcx + bcy * bcy + bcz * bcz
+                let scale = std.f64.max(std.f64.max(la, lb), lc)
+                let cx = aby * acz - abz * acy
+                let cy = abz * acx - abx * acz
+                let cz = abx * acy - aby * acx
+                let clen = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+                if !std.f64.is_finite(clen) || clen <= 64.0f64 * std.f64.EPSILON * scale {
+                    degenerate_tris = degenerate_tris + 1u64
+                } else {
+                    used[wa.to_u64()] = true
+                    used[wb.to_u64()] = true
+                    used[wc.to_u64()] = true
+                    tris.push([wa, wb, wc])
+                }
+            }
+            ti = ti + 1u64
+        }
+    }
+
+    let nv = vpos.len()
+    let lo: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let vi: u64 = 0u64
+    while vi < nv {
+        let p = vpos[vi]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            lo[k] = std.f64.min(lo[k], p[k])
+            hi[k] = std.f64.max(hi[k], p[k])
+            k = k + 1u64
+        }
+        vi = vi + 1u64
+    }
+    if nv == 0u64 {
+        lo[0u64] = 0.0f64
+        lo[1u64] = 0.0f64
+        lo[2u64] = 0.0f64
+        hi[0u64] = 0.0f64
+        hi[1u64] = 0.0f64
+        hi[2u64] = 0.0f64
+    }
+    let origin: [f64; 3] = [
+        (lo[0u64] + hi[0u64]) * 0.5f64,
+        (lo[1u64] + hi[1u64]) * 0.5f64,
+        (lo[2u64] + hi[2u64]) * 0.5f64,
+    ]
+    let vlink = Vec.filled<u64>(nv, 0u64)
+    let vangle = Vec.filled<f64>(nv, 0.0f64)
+    let vmax_edge = Vec.filled<f64>(nv, 0.0f64)
+    let six_vol: f64 = 0.0f64
+    let total_area: f64 = 0.0f64
+    let axis_area: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let edge_counts = std.BTreeMap.new<u64, u64>()
+    let edge_balance = std.BTreeMap.new<u64, i64>()
+    let sets = mg_ds_new(nv)
+    let tri_count = tris.len()
+    let ti: u64 = 0u64
+    while ti < tri_count {
+        let tri = tris[ti]
+        let pa = vpos[tri[0u64].to_u64()]
+        let pb = vpos[tri[1u64].to_u64()]
+        let pc = vpos[tri[2u64].to_u64()]
+        let abx = pb[0u64] - pa[0u64]
+        let aby = pb[1u64] - pa[1u64]
+        let abz = pb[2u64] - pa[2u64]
+        let acx = pc[0u64] - pa[0u64]
+        let acy = pc[1u64] - pa[1u64]
+        let acz = pc[2u64] - pa[2u64]
+        let cx = aby * acz - abz * acy
+        let cy = abz * acx - abx * acz
+        let cz = abx * acy - aby * acx
+        let clen = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+        let area = 0.5f64 * clen
+        total_area = total_area + area
+        if clen > 0.0f64 {
+            let nx = cx / clen
+            let ny = cy / clen
+            let nz = cz / clen
+            if std.f64.abs(nx) > 0.7f64 { axis_area[0u64] = axis_area[0u64] + area }
+            if std.f64.abs(ny) > 0.7f64 { axis_area[1u64] = axis_area[1u64] + area }
+            if std.f64.abs(nz) > 0.7f64 { axis_area[2u64] = axis_area[2u64] + area }
+        }
+        let a0 = [pa[0u64] - origin[0u64], pa[1u64] - origin[1u64], pa[2u64] - origin[2u64]]
+        let b0 = [pb[0u64] - origin[0u64], pb[1u64] - origin[1u64], pb[2u64] - origin[2u64]]
+        let c0 = [pc[0u64] - origin[0u64], pc[1u64] - origin[1u64], pc[2u64] - origin[2u64]]
+        let bcx2 = b0[1u64] * c0[2u64] - b0[2u64] * c0[1u64]
+        let bcy2 = b0[2u64] * c0[0u64] - b0[0u64] * c0[2u64]
+        let bcz2 = b0[0u64] * c0[1u64] - b0[1u64] * c0[0u64]
+        six_vol = six_vol + a0[0u64] * bcx2 + a0[1u64] * bcy2 + a0[2u64] * bcz2
+        let ids: [u32; 3] = tri
+        let pts: [[f64; 3]; 3] = [pa, pb, pc]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let cur = ids[k].to_u64()
+            let next = ids[(k + 1u64) % 3u64].to_u64()
+            let pc0 = pts[k]
+            let pp0 = pts[(k + 2u64) % 3u64]
+            let pn0 = pts[(k + 1u64) % 3u64]
+            let e1x = pp0[0u64] - pc0[0u64]
+            let e1y = pp0[1u64] - pc0[1u64]
+            let e1z = pp0[2u64] - pc0[2u64]
+            let e2x = pn0[0u64] - pc0[0u64]
+            let e2y = pn0[1u64] - pc0[1u64]
+            let e2z = pn0[2u64] - pc0[2u64]
+            let l1 = std.f64.sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
+            let l2 = std.f64.sqrt(e2x * e2x + e2y * e2y + e2z * e2z)
+            let ex = e1y * e2z - e1z * e2y
+            let ey = e1z * e2x - e1x * e2z
+            let ez = e1x * e2y - e1y * e2x
+            let cl = std.f64.sqrt(ex * ex + ey * ey + ez * ez)
+            let dot = e1x * e2x + e1y * e2y + e1z * e2z
+            vangle[cur] = vangle[cur] + std.f64.atan2(cl, dot)
+            vlink[cur] = vlink[cur] + 1u64
+            vmax_edge[cur] = std.f64.max(vmax_edge[cur], std.f64.max(l1, l2))
+            let u = ids[k].to_u64()
+            let v = next
+            let ekey = if u < v { (u << 32u64) | v } else { (v << 32u64) | u }
+            match edge_counts.get_cloned(ekey) {
+                .Some(cn) => {
+                    let _ = edge_counts.replace(ekey, cn + 1u64)
+                },
+                .None => {
+                    let _ = edge_counts.replace(ekey, 1u64)
+                },
+            }
+            let delta: i64 = if u < v { 1i64 } else { -1i64 }
+            match edge_balance.get_cloned(ekey) {
+                .Some(bn) => {
+                    let _ = edge_balance.replace(ekey, bn + delta)
+                },
+                .None => {
+                    let _ = edge_balance.replace(ekey, delta)
+                },
+            }
+            k = k + 1u64
+        }
+        mg_ds_union(mut sets, ids[0u64].to_u64(), ids[1u64].to_u64())
+        mg_ds_union(mut sets, ids[1u64].to_u64(), ids[2u64].to_u64())
+        ti = ti + 1u64
+    }
+    let boundary_edges: u64 = 0u64
+    let non_manifold_edges: u64 = 0u64
+    let winding_bad_edges: u64 = 0u64
+    let keys = edge_counts.keys_cloned()
+    let edge_count = keys.len()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let key = keys[ki]
+        let c = edge_counts.get_cloned(key) ?? 0u64
+        let b = edge_balance.get_cloned(key) ?? 0i64
+        if c == 1u64 {
+            boundary_edges = boundary_edges + 1u64
+        } else if c == 2u64 {
+            if b != 0i64 {
+                winding_bad_edges = winding_bad_edges + 1u64
+            }
+        } else if c > 2u64 {
+            non_manifold_edges = non_manifold_edges + 1u64
+        }
+        ki = ki + 1u64
+    }
+    let sorted = Vec.with_capacity<[u32; 3]>(tri_count)
+    let ti2: u64 = 0u64
+    while ti2 < tri_count {
+        sorted.push(mg_sort_triple(tris[ti2]))
+        ti2 = ti2 + 1u64
+    }
+    sorted.sort_by { a, b => mg_cmp_triple(a, b) }
+    let duplicate_tris: u64 = 0u64
+    let si: u64 = 1u64
+    while si < sorted.len() {
+        if sorted[si] == sorted[si - 1u64] {
+            duplicate_tris = duplicate_tris + 1u64
+        }
+        si = si + 1u64
+    }
+    let components: u64 = 0u64
+    let unused_verts: u64 = 0u64
+    let ui: u64 = 0u64
+    while ui < nv {
+        if used[ui] {
+            if mg_ds_find(mut sets, ui) == ui {
+                components = components + 1u64
+            }
+        } else {
+            unused_verts = unused_verts + 1u64
+        }
+        ui = ui + 1u64
+    }
+    let euler = nv.to_i64() - edge_count.to_i64() + tri_count.to_i64()
+    let watertight = degenerate_tris == 0u64
+        && boundary_edges == 0u64
+        && non_manifold_edges == 0u64
+        && winding_bad_edges == 0u64
+        && unused_verts == 0u64
+    let consistent_winding = winding_bad_edges == 0u64
+    let genus: Option<i64> = .None
+    if watertight && components >= 1u64 {
+        let num = 2i64 * components.to_i64() - euler
+        if num >= 0i64 && num % 2i64 == 0i64 {
+            genus = .Some(num / 2i64)
+        }
+    }
+    let axis_frac: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    if total_area > 0.0f64 {
+        axis_frac[0u64] = axis_area[0u64] / total_area
+        axis_frac[1u64] = axis_area[1u64] / total_area
+        axis_frac[2u64] = axis_area[2u64] / total_area
+    }
+    let slice_ratio: f64 = 0.0f64
+    let sa: u64 = 0u64
+    while sa < 3u64 {
+        let range = hi[sa] - lo[sa]
+        if range > 1e-6f64 && nv >= 4u64 {
+            let oa = (sa + 1u64) % 3u64
+            let ob = (sa + 2u64) % 3u64
+            let cnt = Vec.filled<u64>(8u64, 0u64)
+            let min0 = Vec.filled<f64>(8u64, std.f64.INFINITY)
+            let max0 = Vec.filled<f64>(8u64, std.f64.NEG_INFINITY)
+            let min1 = Vec.filled<f64>(8u64, std.f64.INFINITY)
+            let max1 = Vec.filled<f64>(8u64, std.f64.NEG_INFINITY)
+            let vi2: u64 = 0u64
+            while vi2 < nv {
+                if used[vi2] {
+                    let p = vpos[vi2]
+                    let frac = (p[sa] - lo[sa]) / range
+                    let braw = (frac * 8.0f64).floor().to_i64()
+                    let bclamped = if braw < 0i64 { 0i64 } else if braw > 7i64 { 7i64 } else { braw }
+                    let bi = bclamped.to_u64()
+                    cnt[bi] = cnt[bi] + 1u64
+                    min0[bi] = std.f64.min(min0[bi], p[oa])
+                    max0[bi] = std.f64.max(max0[bi], p[oa])
+                    min1[bi] = std.f64.min(min1[bi], p[ob])
+                    max1[bi] = std.f64.max(max1[bi], p[ob])
+                }
+                vi2 = vi2 + 1u64
+            }
+            let smallest: f64 = std.f64.INFINITY
+            let largest: f64 = 0.0f64
+            let b: u64 = 0u64
+            let populated: u64 = 0u64
+            while b < 8u64 {
+                if cnt[b] >= 2u64 {
+                    populated = populated + 1u64
+                    let w0 = max0[b] - min0[b]
+                    let w1 = max1[b] - min1[b]
+                    let w = std.f64.sqrt(w0 * w0 + w1 * w1)
+                    if w > 0.0f64 {
+                        smallest = std.f64.min(smallest, w)
+                        largest = std.f64.max(largest, w)
+                    }
+                }
+                b = b + 1u64
+            }
+            if populated >= 4u64 && smallest > 1e-6f64 && largest > 0.0f64 {
+                let ratio = largest / smallest
+                if ratio > slice_ratio {
+                    slice_ratio = ratio
+                }
+            }
+        }
+        sa = sa + 1u64
+    }
+    MgReport {
+        verts: nv,
+        tris: tri_count,
+        prims: prims_count,
+        prims_with_normals: prims_with_normals,
+        edges: edge_count,
+        euler: euler,
+        genus: genus,
+        components: components,
+        boundary_edges: boundary_edges,
+        non_manifold_edges: non_manifold_edges,
+        winding_bad_edges: winding_bad_edges,
+        degenerate_tris: degenerate_tris,
+        duplicate_tris: duplicate_tris,
+        bad_positions: bad_positions,
+        bad_normals: bad_normals,
+        non_unit_normals: non_unit_normals,
+        unused_verts: unused_verts,
+        watertight: watertight,
+        consistent_winding: consistent_winding,
+        signed_volume: six_vol / 6.0f64,
+        area: total_area,
+        lo: lo,
+        hi: hi,
+        axis_area_frac: axis_frac,
+        slice_ratio: slice_ratio,
+        vpos: vpos,
+        vlink: vlink,
+        vangle: vangle,
+        vmax_edge: vmax_edge,
+    }
+}
+
+// -- prop-specific geometry checks ------------------------------------------------------------
+
+pub fn mgl_solid_violations(r: MgReport, min_verts: u64, min_tris: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if r.prims == 0u64 {
+        out.push("mesh has 0 primitives")
+    }
+    if r.prims_with_normals != r.prims {
+        out.push("NORMAL attribute missing on ${r.prims - r.prims_with_normals} primitive(s)")
+    }
+    if r.verts < min_verts {
+        out.push("too few welded vertices: ${r.verts} < ${min_verts}")
+    }
+    if r.tris < min_tris {
+        out.push("too few triangles: ${r.tris} < ${min_tris}")
+    }
+    if r.bad_positions > 0u64 {
+        out.push("${r.bad_positions} non-finite POSITION value(s)")
+    }
+    if r.bad_normals > 0u64 {
+        out.push("${r.bad_normals} non-finite NORMAL value(s)")
+    }
+    if r.non_unit_normals > 0u64 {
+        out.push("${r.non_unit_normals} NORMAL(s) not unit length")
+    }
+    if r.degenerate_tris > 0u64 {
+        out.push("${r.degenerate_tris} degenerate triangle(s)")
+    }
+    if r.duplicate_tris > 0u64 {
+        out.push("${r.duplicate_tris} duplicate triangle(s)")
+    }
+    if r.unused_verts > 0u64 {
+        out.push("${r.unused_verts} unused welded vertex(es)")
+    }
+    if r.boundary_edges > 0u64 {
+        out.push("mesh is not closed: ${r.boundary_edges} boundary edge(s)")
+    }
+    if r.non_manifold_edges > 0u64 {
+        out.push("${r.non_manifold_edges} non-manifold edge(s)")
+    }
+    if r.winding_bad_edges > 0u64 {
+        out.push("${r.winding_bad_edges} edge(s) with inconsistent winding")
+    }
+    if r.components != 1u64 {
+        out.push("expected 1 connected component, got ${r.components}")
+    }
+    if !std.f64.is_finite(r.signed_volume) || r.signed_volume <= 1e-6f64 {
+        out.push("signed volume must be outward and positive, got ${fmt_f64(r.signed_volume, 6u8)}")
+    }
+    out
+}
+
+pub fn mgl_check_prop_shape(prop: str, r: MgReport) -> Vec<str> {
+    let min_verts: u64 = if prop == "Horn" { 30u64 }
+        else if prop == "Blade" { 24u64 }
+        else if prop == "Vessel" { 48u64 }
+        else if prop == "Handle" { 48u64 }
+        else { 36u64 }
+    let min_tris: u64 = if prop == "Horn" { 40u64 }
+        else if prop == "Blade" { 32u64 }
+        else if prop == "Vessel" { 64u64 }
+        else if prop == "Handle" { 64u64 }
+        else { 48u64 }
+    let out = mgl_solid_violations(r, min_verts, min_tris)
+    if prop == "Horn" {
+        if r.euler != 2i64 {
+            out.push("Horn expected genus-0 Euler characteristic 2, got ${r.euler}")
+        }
+        let tip_found = false
+        let best_tip: u64 = 0u64
+        let best_angle = std.f64.INFINITY
+        let i: u64 = 0u64
+        while i < r.vlink.len() {
+            if r.vlink[i] >= 6u64 && r.vangle[i] <= 0.85f64 * std.f64.TAU {
+                if r.vangle[i] < best_angle {
+                    best_angle = r.vangle[i]
+                    best_tip = i
+                    tip_found = true
+                }
+            }
+            i = i + 1u64
+        }
+        if !tip_found {
+            out.push("Horn has no sharp pointed apex (fan valence >= 6 with cone-tip angle defect)")
+        } else {
+            let tp = r.vpos[best_tip]
+            let max_dist: f64 = 0.0f64
+            let j: u64 = 0u64
+            while j < r.vpos.len() {
+                let q = r.vpos[j]
+                let dx = q[0u64] - tp[0u64]
+                let dy = q[1u64] - tp[1u64]
+                let dz = q[2u64] - tp[2u64]
+                let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                if d > max_dist {
+                    max_dist = d
+                }
+                j = j + 1u64
+            }
+            let tip_edge = r.vmax_edge[best_tip]
+            if !(tip_edge > 1e-9f64) || !(max_dist >= 1.5f64 * tip_edge) {
+                out.push("Horn tip does not taper from a wider body (tip ring edge ${fmt_f64(tip_edge, 4u8)}, span ${fmt_f64(max_dist, 4u8)})")
+            }
+        }
+    } else if prop == "Blade" {
+        if r.euler != 2i64 {
+            out.push("Blade expected genus-0 Euler characteristic 2, got ${r.euler}")
+        }
+        let ex = r.hi[0u64] - r.lo[0u64]
+        let ey = r.hi[1u64] - r.lo[1u64]
+        let ez = r.hi[2u64] - r.lo[2u64]
+        let min_ext = std.f64.min(std.f64.min(ex, ey), ez)
+        let max_ext = std.f64.max(std.f64.max(ex, ey), ez)
+        if !(max_ext > 0.0f64) || min_ext > 0.60f64 * max_ext {
+            out.push("Blade is not flattened/ribbon-like (bbox extents ${fmt_f64(ex, 3u8)}, ${fmt_f64(ey, 3u8)}, ${fmt_f64(ez, 3u8)})")
+        }
+        let thinness: f64 = if r.signed_volume > 0.0f64 {
+            r.area / std.f64.pow(r.signed_volume, 2.0f64 / 3.0f64)
+        } else { 0.0f64 }
+        if thinness < 8.0f64 {
+            out.push("Blade lacks flat ribbon thinness (area/volume^(2/3) = ${fmt_f64(thinness, 3u8)} < 8.0)")
+        }
+        let axes: u64 = 0u64
+        if r.axis_area_frac[0u64] >= 0.12f64 { axes = axes + 1u64 }
+        if r.axis_area_frac[1u64] >= 0.12f64 { axes = axes + 1u64 }
+        if r.axis_area_frac[2u64] >= 0.12f64 { axes = axes + 1u64 }
+        if axes < 2u64 {
+            out.push("Blade surface normals do not show twist/curvature (axis area fractions ${fmt_f64(r.axis_area_frac[0u64], 3u8)}, ${fmt_f64(r.axis_area_frac[1u64], 3u8)}, ${fmt_f64(r.axis_area_frac[2u64], 3u8)})")
+        }
+    } else if prop == "Vessel" {
+        if r.euler != 2i64 {
+            out.push("Vessel expected genus-0 Euler characteristic 2, got ${r.euler}")
+        }
+        let ex = r.hi[0u64] - r.lo[0u64]
+        let ey = r.hi[1u64] - r.lo[1u64]
+        let ez = r.hi[2u64] - r.lo[2u64]
+        let min_ext = std.f64.min(std.f64.min(ex, ey), ez)
+        let max_ext = std.f64.max(std.f64.max(ex, ey), ez)
+        if !(max_ext > 0.0f64) || min_ext < 0.15f64 * max_ext {
+            out.push("Vessel is implausibly flat (bbox extents ${fmt_f64(ex, 3u8)}, ${fmt_f64(ey, 3u8)}, ${fmt_f64(ez, 3u8)})")
+        }
+        if r.slice_ratio < 1.15f64 {
+            out.push("Vessel profile does not vary across stacked rings (slice width ratio ${fmt_f64(r.slice_ratio, 3u8)} < 1.15)")
+        }
+    } else if prop == "Handle" {
+        if r.euler != 0i64 {
+            out.push("Handle expected closed-loop genus-1 Euler characteristic 0, got ${r.euler}")
+        }
+        let ex = r.hi[0u64] - r.lo[0u64]
+        let ey = r.hi[1u64] - r.lo[1u64]
+        let ez = r.hi[2u64] - r.lo[2u64]
+        let min_ext = std.f64.min(std.f64.min(ex, ey), ez)
+        let max_ext = std.f64.max(std.f64.max(ex, ey), ez)
+        if !(max_ext > 0.0f64) || min_ext > 0.65f64 * max_ext {
+            out.push("Handle is not a slender loop (bbox extents ${fmt_f64(ex, 3u8)}, ${fmt_f64(ey, 3u8)}, ${fmt_f64(ez, 3u8)})")
+        }
+    } else if prop == "Emblem" {
+        if r.euler > -2i64 || r.euler % 2i64 != 0i64 {
+            out.push("Emblem expected a watertight solid with >= 2 through-holes (Euler characteristic <= -2, even), got ${r.euler}")
+        }
+        let ex = r.hi[0u64] - r.lo[0u64]
+        let ey = r.hi[1u64] - r.lo[1u64]
+        let ez = r.hi[2u64] - r.lo[2u64]
+        let min_ext = std.f64.min(std.f64.min(ex, ey), ez)
+        let max_ext = std.f64.max(std.f64.max(ex, ey), ez)
+        if !(min_ext > 1e-6f64) || min_ext > 0.55f64 * max_ext {
+            out.push("Emblem is not a flat extruded plate of solid thickness (bbox extents ${fmt_f64(ex, 3u8)}, ${fmt_f64(ey, 3u8)}, ${fmt_f64(ez, 3u8)})")
+        }
+    }
+    out
+}
+
+// -- material extras oracle -------------------------------------------------------------------
+
+priv fn mg_tint_of(material: std.json.Value) -> Result<[f64; 4], str> {
+    let extras_opt = j_get(material, "extras")
+    let extras = match extras_opt {
+        .Some(e) => e,
+        .None => return .Err("material has no glTF extras object"),
+    }
+    if !extras.is_object() {
+        return .Err("material extras is not a JSON object")
+    }
+    let tint_opt = j_get(extras, "overdriveTint")
+    let tint_val = match tint_opt {
+        .Some(t) => t,
+        .None => return .Err("material extras missing overdriveTint"),
+    }
+    if !tint_val.is_array() {
+        return .Err("overdriveTint must be a 4-number array [r, g, b, a]")
+    }
+    let items = j_arr_items(tint_val)
+    if items.len() != 4u64 {
+        return .Err("overdriveTint must be a 4-number array [r, g, b, a]")
+    }
+    let vals: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let item = items[i]
+        let v_opt: Option<f64> = if item.is_number() { item.as_f64() } else { .None }
+        match v_opt {
+            .Some(x) => {
+                if !std.f64.is_finite(x) {
+                    return .Err("overdriveTint contains a non-finite number")
+                }
+                vals[i] = x
+            },
+            .None => return .Err("overdriveTint has a non-numeric or out-of-range entry"),
+        }
+        i = i + 1u64
+    }
+    if vals[0u64] < 0.0f64 || vals[1u64] < 0.0f64 || vals[2u64] < 0.0f64 {
+        return .Err("overdriveTint RGB components must be >= 0")
+    }
+    if !(vals[0u64] + vals[1u64] + vals[2u64] > 0.0f64) {
+        return .Err("overdriveTint RGB must not be black")
+    }
+    if !(vals[3u64] > 0.0f64 && vals[3u64] <= 1.0f64) {
+        return .Err("overdriveTint alpha must be in (0, 1]")
+    }
+    .Ok(vals)
+}
+
+pub fn mgl_check_materials_json(mats: [std.json.Value]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if mats.len() < 4u64 {
+        out.push("expected at least 4 distinct exported hero materials, got ${mats.len()}")
+    }
+    let tints = Vec.new<[f64; 4]>()
+    let i: u64 = 0u64
+    while i < mats.len() {
+        let m = mats[i]
+        let name = j_str_at(m, "name").unwrap_or("material")
+        let res = mg_tint_of(m)
+        match res {
+            .Ok(t) => tints.push(t),
+            .Err(msg) => out.push("${name}: ${msg}"),
+        }
+        i = i + 1u64
+    }
+    let seen = Vec.new<[f64; 4]>()
+    let ti: u64 = 0u64
+    while ti < tints.len() {
+        let t = tints[ti]
+        let dup = false
+        for s in seen {
+            if std.f64.abs(t[0u64] - s[0u64]) < 1e-4f64
+                && std.f64.abs(t[1u64] - s[1u64]) < 1e-4f64
+                && std.f64.abs(t[2u64] - s[2u64]) < 1e-4f64
+                && std.f64.abs(t[3u64] - s[3u64]) < 1e-4f64 {
+                dup = true
+            }
+        }
+        if !dup {
+            seen.push(t)
+        }
+        ti = ti + 1u64
+    }
+    if seen.len() < 3u64 {
+        out.push("expected at least 3 distinct overdriveTint values across hero materials, got ${seen.len()}")
+    }
+    out
+}
+
+// -- rendered image oracle --------------------------------------------------------------------
+
+pub fn mgl_check_render_image(name: str, path: str, min_w: u32, min_h: u32) -> OracleCheck needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(fs_read(path)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let bytes = match bytes_opt {
+        .Some(b) => b,
+        .None => return OracleCheck.fail(name, "missing or unreadable render image at ${path}"),
+    }
+    let img_res: Result<image.Image, str> = try {
+        .Ok(img_decode_any(bytes.view_of())?)
+    } catch {
+        e => .Err(e.message)
+    }
+    let img = match img_res {
+        .Ok(im) => im,
+        .Err(msg) => return OracleCheck.fail(name, "decode ${path}: ${msg}"),
+    }
+    let w = img.w
+    let h = img.h
+    if w < min_w || h < min_h {
+        return OracleCheck.fail(name, "${w}x${h} smaller than required ${min_w}x${min_h}")
+    }
+    let n = w.to_u64() * h.to_u64()
+    if n == 0u64 {
+        return OracleCheck.fail(name, "empty image ${w}x${h}")
+    }
+    let pixels = img.pixels
+    let bsr: f64 = 0.0f64
+    let bsg: f64 = 0.0f64
+    let bsb: f64 = 0.0f64
+    let bsn: u64 = 0u64
+    let y0: u32 = 0u32
+    while y0 < h {
+        let x0: u32 = 0u32
+        while x0 < w {
+            if x0 == 0u32 || x0 == w - 1u32 || y0 == 0u32 || y0 == h - 1u32 {
+                let base = (y0.to_u64() * w.to_u64() + x0.to_u64()) * 4u64
+                bsr = bsr + pixels[base].to_f64() / 255.0f64
+                bsg = bsg + pixels[base + 1u64].to_f64() / 255.0f64
+                bsb = bsb + pixels[base + 2u64].to_f64() / 255.0f64
+                bsn = bsn + 1u64
+            }
+            x0 = x0 + 1u32
+        }
+        y0 = y0 + 1u32
+    }
+    let bg_r = if bsn > 0u64 { bsr / bsn.to_f64() } else { 0.0f64 }
+    let bg_g = if bsn > 0u64 { bsg / bsn.to_f64() } else { 0.0f64 }
+    let bg_b = if bsn > 0u64 { bsb / bsn.to_f64() } else { 0.0f64 }
+    let sum_luma: f64 = 0.0f64
+    let sum_luma_sq: f64 = 0.0f64
+    let sum_rg: f64 = 0.0f64
+    let sum_rg_sq: f64 = 0.0f64
+    let sum_rb: f64 = 0.0f64
+    let sum_rb_sq: f64 = 0.0f64
+    let clipped_hi: u64 = 0u64
+    let clipped_lo: u64 = 0u64
+    let fg_count: u64 = 0u64
+    let min_x: u32 = w
+    let max_x: u32 = 0u32
+    let min_y: u32 = h
+    let max_y: u32 = 0u32
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let r = pixels[base].to_f64() / 255.0f64
+            let g = pixels[base + 1u64].to_f64() / 255.0f64
+            let b = pixels[base + 2u64].to_f64() / 255.0f64
+            let luma = 0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b
+            sum_luma = sum_luma + luma
+            sum_luma_sq = sum_luma_sq + luma * luma
+            let rg = r - g
+            let rb = r - b
+            sum_rg = sum_rg + rg
+            sum_rg_sq = sum_rg_sq + rg * rg
+            sum_rb = sum_rb + rb
+            sum_rb_sq = sum_rb_sq + rb * rb
+            if luma >= 0.97f64 {
+                clipped_hi = clipped_hi + 1u64
+            }
+            if luma <= 0.015f64 {
+                clipped_lo = clipped_lo + 1u64
+            }
+            let dr = r - bg_r
+            let dg = g - bg_g
+            let db = b - bg_b
+            if dr * dr + dg * dg + db * db >= 0.12f64 * 0.12f64 {
+                fg_count = fg_count + 1u64
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let nf = n.to_f64()
+    let mean_luma = sum_luma / nf
+    let luma_var = (sum_luma_sq / nf - mean_luma * mean_luma).max(0.0f64)
+    let luma_std = luma_var.sqrt()
+    let mean_rg = sum_rg / nf
+    let mean_rb = sum_rb / nf
+    let rg_var = (sum_rg_sq / nf - mean_rg * mean_rg).max(0.0f64)
+    let rb_var = (sum_rb_sq / nf - mean_rb * mean_rb).max(0.0f64)
+    let color_std = ((rg_var + rb_var) * 0.5f64).sqrt()
+    let fg_frac = fg_count.to_f64() / nf
+    let hi_frac = clipped_hi.to_f64() / nf
+    let lo_frac = clipped_lo.to_f64() / nf
+    let span_x = if fg_count > 0u64 { (max_x - min_x + 1u32).to_f64() / w.to_f64() } else { 0.0f64 }
+    let span_y = if fg_count > 0u64 { (max_y - min_y + 1u32).to_f64() / h.to_f64() } else { 0.0f64 }
+    let violations = Vec.new<str>()
+    if mean_luma < 0.045f64 || mean_luma > 0.75f64 {
+        violations.push("mean luma ${fmt_f64(mean_luma, 4u8)} outside [0.0450, 0.7500]")
+    }
+    if luma_std < 0.035f64 {
+        violations.push("luma std ${fmt_f64(luma_std, 4u8)} < 0.0350 (flat/blank)")
+    }
+    if color_std < 0.012f64 {
+        violations.push("color std ${fmt_f64(color_std, 4u8)} < 0.0120 (monochrome)")
+    }
+    if hi_frac > 0.06f64 {
+        violations.push("clipped highlights frac ${fmt_f64(hi_frac, 4u8)} > 0.0600 (blown out)")
+    }
+    if lo_frac > 0.65f64 {
+        violations.push("crushed shadows frac ${fmt_f64(lo_frac, 4u8)} > 0.6500")
+    }
+    if fg_frac < 0.06f64 || fg_frac > 0.90f64 {
+        violations.push("foreground coverage ${fmt_f64(fg_frac, 4u8)} outside [0.0600, 0.9000]")
+    }
+    if span_x < 0.25f64 || span_y < 0.18f64 {
+        violations.push("foreground span ${fmt_f64(span_x, 3u8)} x ${fmt_f64(span_y, 3u8)} too small")
+    }
+    if violations.len() == 0u64 {
+        OracleCheck.pass(
+            name,
+            "${w}x${h} mean_luma=${fmt_f64(mean_luma, 4u8)}, luma_std=${fmt_f64(luma_std, 4u8)}, color_std=${fmt_f64(color_std, 4u8)}, fg=${fmt_f64(fg_frac, 3u8)}, span=${fmt_f64(span_x, 3u8)}x${fmt_f64(span_y, 3u8)}, hi_clip=${fmt_f64(hi_frac, 4u8)}",
+        )
+    } else {
+        OracleCheck.fail(name, std.text.join(violations, "; "))
+    }
+}
+
+// -- oracle-smoke reference scene -------------------------------------------------------------
+
+pub const SMOKE_STYLIZED_PROP_SCENE: str = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6,
+        diffuse_bounces: 3,
+        glossy_bounces: 3,
+        clamp_indirect: 8.0,
+    })?
+    s.color_config(baku.ColorConfig {
+        view_transform: "AgX",
+        look: "AgX - Punchy",
+        exposure: 0.18,
+        gamma: 1.0,
+    })?
+    s.sky(0.015, 0.020, 0.032)?
+
+    let ivory = s.material("HornIvory", baku.pbr(0.88, 0.80, 0.64, 0.0, 0.34))?
+        .set_extra_vec4("overdriveTint", [0.95, 0.78, 0.45, 0.85])?
+    let blade_mat = s.material("BladeTealSteel", baku.pbr(0.08, 0.44, 0.52, 0.92, 0.22))?
+        .set_extra_vec4("overdriveTint", [0.10, 0.85, 1.35, 0.90])?
+    let vessel_mat = s.material("VesselGlaze", baku.pbr(0.05, 0.10, 0.36, 0.02, 0.16))?
+        .set_coat(0.65)?
+        .set_extra_vec4("overdriveTint", [0.12, 0.35, 1.25, 0.80])?
+    let handle_mat = s.material("HandleBrass", baku.pbr(0.92, 0.62, 0.18, 1.0, 0.24))?
+        .set_extra_vec4("overdriveTint", [1.15, 0.70, 0.18, 0.95])?
+    let emblem_mat = s.material("EmblemGold", baku.pbr(1.0, 0.74, 0.22, 0.95, 0.20))?
+        .set_extra_vec4("overdriveTint", [1.45, 0.92, 0.30, 0.90])?
+
+    let horn_ctl: [f32] = [
+        -0.10, 0.0, 0.14,
+        -0.22, 0.0, 0.38,
+        -0.14, 0.0, 0.66,
+        0.06, 0.0, 0.88,
+        0.26, 0.0, 0.98,
+    ]
+    let horn_path = baku.spline(horn_ctl, 6u32, false)?
+    let horn_n = horn_path.len() / 3u64
+    let horn_radii = Vec.with_capacity<f32>(horn_n * 2u64)
+    let hi: u64 = 0u64
+    while hi < horn_n {
+        let t = hi.to_f64() / (horn_n - 1u64).to_f64()
+        let q = 1.0f64 - t
+        let swell = 1.0f64 + 0.15f64 * std.f64.sin(std.f64.TAU * 0.5f64 * t)
+        let rx = (0.125f64 * q * swell).to_f32()
+        let ry = (0.080f64 * q * swell).to_f32()
+        if hi == horn_n - 1u64 {
+            horn_radii.push(0.0f32)
+            horn_radii.push(0.0f32)
+        } else {
+            horn_radii.push(rx)
+            horn_radii.push(ry)
+        }
+        hi = hi + 1u64
+    }
+    let horn = s.tube_path("Horn", horn_path, baku.TubeOptions {
+        radii_xy: horn_radii,
+        segments: 20u32,
+        caps: true,
+        closed: false,
+        up: .Some([0.0, 1.0, 0.0]),
+    })?.mat(ivory)?
+    let hb = horn.bounds()?
+    let _ = horn.move_by(0.0, 0.0, -hb.min[2])?
+
+    let blade_ctl: [f32] = [
+        0.34, -0.05, 0.10,
+        0.42, -0.05, 0.38,
+        0.58, -0.05, 0.68,
+        0.46, -0.05, 0.96,
+    ]
+    let blade_path = baku.spline(blade_ctl, 8u32, false)?
+    let blade_profile: [f32] = [
+        -0.11, 0.0,
+        -0.045, -0.028,
+        0.045, -0.028,
+        0.11, 0.0,
+        0.045, 0.028,
+        -0.045, 0.028,
+    ]
+    let blade_n = blade_path.len() / 3u64
+    let blade_scales = Vec.with_capacity<f32>(blade_n * 2u64)
+    let bi: u64 = 0u64
+    while bi < blade_n {
+        let t = bi.to_f64() / (blade_n - 1u64).to_f64()
+        let swell = std.f64.sin(3.141592653589793f64 * t)
+        let cut = 1.0f64 - t * t * t
+        if bi == blade_n - 1u64 {
+            blade_scales.push(0.0f32)
+            blade_scales.push(0.0f32)
+        } else {
+            blade_scales.push(((0.62f64 + 0.55f64 * swell) * cut).to_f32())
+            blade_scales.push(((0.55f64 + 0.35f64 * swell) * cut).to_f32())
+        }
+        bi = bi + 1u64
+    }
+    let blade = s.sweep_with("Blade", blade_profile, blade_path, baku.SweepOptions {
+        scales_xy: blade_scales,
+        twist_deg: 110.0,
+        caps: true,
+        closed: false,
+        up: .Some([0.0, 1.0, 0.0]),
+    })?.mat(blade_mat)?
+    let bb = blade.bounds()?
+    let _ = blade.move_by(0.0, 0.0, -bb.min[2])?
+
+    let vzs: [f32; 9] = [0.0, 0.06, 0.18, 0.32, 0.46, 0.58, 0.67, 0.72, 0.76]
+    let vrxs: [f32; 9] = [0.15, 0.21, 0.29, 0.31, 0.26, 0.18, 0.105, 0.12, 0.145]
+    let vrys: [f32; 9] = [0.13, 0.18, 0.25, 0.265, 0.225, 0.16, 0.095, 0.105, 0.12]
+    let vessel_rings = Vec.with_capacity<Vec<f32>>(vzs.len())
+    let vi: u64 = 0u64
+    while vi < vzs.len() {
+        vessel_rings.push(baku.ellipse_ring(vzs[vi], vrxs[vi], vrys[vi], 24u32)?)
+        vi = vi + 1u64
+    }
+    let vessel = s.loft("Vessel", vessel_rings.view_of(), baku.LoftOptions {
+        caps: true,
+        closed: false,
+    })?.at(-1.05, 0.12, 0.0)?.mat(vessel_mat)?
+
+    let handle_ctl: [f32] = [
+        0.20, 0.0, 0.58,
+        0.38, 0.0, 0.65,
+        0.54, 0.0, 0.56,
+        0.58, 0.0, 0.42,
+        0.53, 0.0, 0.28,
+        0.38, 0.0, 0.20,
+        0.23, 0.0, 0.23,
+        0.16, 0.0, 0.40,
+    ]
+    let handle_path = baku.spline(handle_ctl, 5u32, true)?
+    let handle = s.tube_path("Handle", handle_path, baku.TubeOptions {
+        radius: 0.036,
+        segments: 16u32,
+        caps: true,
+        closed: true,
+        up: .Some([0.0, 1.0, 0.0]),
+    })?.at(-1.05, 0.12, 0.0)?.mat(handle_mat)?
+
+    let outline_ctl = Vec.with_capacity<f32>(16u64)
+    let oi: u64 = 0u64
+    while oi < 8u64 {
+        let a = std.f64.TAU * oi.to_f64() / 8.0f64
+        let sc = std.f64.sin_cos(a)
+        let r = if oi % 2u64 == 0u64 { 0.36f64 } else { 0.29f64 }
+        outline_ctl.push((r * sc.1).to_f32())
+        outline_ctl.push((r * sc.0).to_f32())
+        oi = oi + 1u64
+    }
+    let outline = baku.spline_2d(outline_ctl.view_of(), 6u32, true)?
+    let holes = Vec.with_capacity<Vec<f32>>(3u64)
+    let hc: [[f32; 2]; 3] = [[-0.13, -0.02], [0.13, -0.02], [0.0, 0.14]]
+    let hoi: u64 = 0u64
+    while hoi < 3u64 {
+        let ctl = Vec.with_capacity<f32>(12u64)
+        let ki: u64 = 0u64
+        while ki < 6u64 {
+            let a = std.f64.TAU * ki.to_f64() / 6.0f64
+            let sc = std.f64.sin_cos(a)
+            ctl.push(hc[hoi][0u64] + (0.066f64 * sc.1).to_f32())
+            ctl.push(hc[hoi][1u64] + (0.066f64 * sc.0).to_f32())
+            ki = ki + 1u64
+        }
+        holes.push(baku.spline_2d(ctl.view_of(), 4u32, true)?)
+        hoi = hoi + 1u64
+    }
+    let emblem = s.extrude_2d("Emblem", outline, holes.view_of(), 0.075, baku.ExtrudeOptions {
+        z0: 0.0,
+        caps: true,
+        bevel: 0.012,
+        bevel_segments: 2u32,
+    })?
+    let _ = emblem.rot(1.5707963, 0.0, 0.0)?
+    let _ = emblem.at(1.15, 0.28, 0.0)?
+    let eb = emblem.bounds()?
+    let _ = emblem.move_by(0.0, 0.0, -eb.min[2])?
+    let _ = emblem.mat(emblem_mat)?
+
+    // Export ONLY the five hero props before adding the studio stage.
+    s.export_asset(0u32, "props.glb")?
+
+    let floor_mat = s.material("StageSlate", baku.pbr(0.045, 0.055, 0.070, 0.08, 0.42))?
+    let backdrop_mat = s.material("StageBackdrop", baku.pbr(0.022, 0.028, 0.040, 0.0, 0.72))?
+    let _ = s.plane("StageFloor", 18.0, 12.0)?.at(0.0, 0.0, 0.0)?.mat(floor_mat)?
+    let _ = s.plane("StageBackdrop", 18.0, 9.0)?
+        .rot(1.5708, 0.0, 0.0)?
+        .at(0.0, 2.6, 3.4)?
+        .mat(backdrop_mat)?
+
+    let _ = s.light(baku.area(320.0, 1.8).at(-2.6, -2.8, 3.4).look_at(0.05, 0.0, 0.55).color(1.0, 0.86, 0.68))?.hide_from_camera()?
+    let _ = s.light(baku.area(260.0, 1.4).at(2.8, 1.8, 3.0).look_at(0.05, 0.0, 0.55).color(0.45, 0.70, 1.0))?.hide_from_camera()?
+    let _ = s.light(baku.area(95.0, 2.2).at(0.2, -3.9, 1.35).look_at(0.05, 0.0, 0.50).color(0.80, 0.90, 1.0))?.hide_from_camera()?
+
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "RelicRowCam",
+        camera: baku.camera(44.0).at(0.05, -4.9, 1.45).look_at(0.05, 0.02, 0.52),
+    })?
+    s.save_blend_current("scene.blend")?
+
+    let film = baku.Film { width: 640u32, height: 480u32, samples: 24u32, device: "{dev}" }
+    s.render(film, "render.png", 0u32)?
+    s.lint()?
+}
+"##
+
+// -- oracle-smoke runner ----------------------------------------------------------------------
+
+pub fn smoke_stylized_prop_modeling(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = SMOKE_STYLIZED_PROP_SCENE.replace("{dev}", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "scene.blood"), script)?
+    let (code, out) = ctx.run_ba(["run", "scene.blood"], mut log)?
+    if code != 0i32 {
+        fail berr("ba run scene.blood exited ${code}: ${out}")
+    }
+}
+
+// -- grader -----------------------------------------------------------------------------------
+
+pub fn eval_stylized_prop_modeling(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchFfi, std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "scene.blood")
+    let glb = path_join(ctx.work_dir, "props.glb")
+    let blend = path_join(ctx.work_dir, "scene.blend")
+    let render_png = path_join(ctx.work_dir, "render.png")
+    let checks = Vec.new<OracleCheck>()
+
+    checks.push(check_blood_file("blood_file_valid", blood, []))
+    checks.push(check_prop_api_usage("blood_uses_native_modeling_apis", ctx.work_dir))
+
+    let parse_res: Result<MgDoc, str> = try {
+        .Ok(mgl_parse_glb(glb)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match parse_res {
+        .Err(msg) => {
+            checks.push(OracleCheck.fail("props_glb_parse", msg))
+            checks.push(OracleCheck.fail("props_glb_hero_set", "props.glb could not be parsed"))
+            let props = ["Horn", "Blade", "Vessel", "Handle", "Emblem"]
+            let pi: u64 = 0u64
+            while pi < props.len() {
+                checks.push(OracleCheck.fail("prop_${props[pi]}_topology", "props.glb could not be parsed"))
+                pi = pi + 1u64
+            }
+            checks.push(OracleCheck.fail("props_materials_and_extras", "props.glb could not be parsed"))
+        },
+        .Ok(doc) => {
+            let prim_count: u64 = 0u64
+            let mi: u64 = 0u64
+            while mi < doc.meshes.len() {
+                prim_count = prim_count + doc.meshes[mi].prims.len()
+                mi = mi + 1u64
+            }
+            checks.push(OracleCheck.pass(
+                "props_glb_parse",
+                "glTF 2.0 GLB parsed (${doc.file_bytes} bytes, meshes=${doc.meshes.len()}, primitives=${prim_count}, materials=${doc.materials.len()})",
+            ))
+            if doc.meshes.len() != 5u64 {
+                checks.push(OracleCheck.fail(
+                    "props_glb_hero_set",
+                    "props.glb must contain ONLY the 5 hero props, got ${doc.meshes.len()} mesh(es)",
+                ))
+            } else {
+                checks.push(OracleCheck.pass(
+                    "props_glb_hero_set",
+                    "props.glb contains 5 meshes (hero set only)",
+                ))
+            }
+            let props = ["Horn", "Blade", "Vessel", "Handle", "Emblem"]
+            let used_mat_ids = Vec.new<u64>()
+            let pi: u64 = 0u64
+            while pi < props.len() {
+                let prop = props[pi]
+                match mgl_find_prop_mesh(doc, prop) {
+                    .None => {
+                        checks.push(OracleCheck.fail(
+                            "prop_${prop}_topology",
+                            "no mesh/node named '${prop}' in props.glb",
+                        ))
+                    },
+                    .Some(midx) => {
+                        let rep_res: Result<MgReport, str> = try {
+                            .Ok(mgl_analyze_mesh(doc.meshes[midx])?)
+                        } catch {
+                            e => .Err(e.message)
+                        }
+                        match rep_res {
+                            .Err(msg) => checks.push(OracleCheck.fail("prop_${prop}_topology", msg)),
+                            .Ok(r) => {
+                                let bad_mat = false
+                                let k: u64 = 0u64
+                                while k < doc.meshes[midx].prims.len() {
+                                    match doc.meshes[midx].prims[k].material {
+                                        .Some(m) => {
+                                            if m >= doc.materials.len() {
+                                                bad_mat = true
+                                            } else if !used_mat_ids.contains(m) {
+                                                used_mat_ids.push(m)
+                                            }
+                                        },
+                                        .None => bad_mat = true,
+                                    }
+                                    k = k + 1u64
+                                }
+                                let violations = mgl_check_prop_shape(prop, r)
+                                if bad_mat {
+                                    violations.push("primitive missing or references invalid material")
+                                }
+                                if violations.len() == 0u64 {
+                                    checks.push(OracleCheck.pass(
+                                        "prop_${prop}_topology",
+                                        "watertight 2-manifold, ${r.verts} verts, ${r.tris} tris, Euler ${r.euler}, genus ${r.genus}, volume ${fmt_f64(r.signed_volume, 6u8)}, geometry checks passed",
+                                    ))
+                                } else {
+                                    checks.push(OracleCheck.fail(
+                                        "prop_${prop}_topology",
+                                        std.text.join(violations, "; "),
+                                    ))
+                                }
+                            },
+                        }
+                    },
+                }
+                pi = pi + 1u64
+            }
+            let used_mats = Vec.with_capacity<std.json.Value>(used_mat_ids.len())
+            for um in used_mat_ids {
+                used_mats.push(doc.materials[um].clone())
+            }
+            let mat_violations = mgl_check_materials_json(used_mats.view_of())
+            if mat_violations.len() == 0u64 {
+                checks.push(OracleCheck.pass(
+                    "props_materials_and_extras",
+                    "${used_mats.len()} distinct hero materials, all with valid finite RGBA overdriveTint extras and >= 3 distinct tints",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "props_materials_and_extras",
+                    std.text.join(mat_violations, "; "),
+                ))
+            }
+        },
+    }
+
+    checks.push(check_blend_opens(
+        "scene_blend_valid",
+        blend,
+        ["Horn", "Blade", "Vessel", "Handle", "Emblem"],
+        [],
+    ))
+    checks.push(mgl_check_render_image("render_png_valid", render_png, 640u32, 480u32))
+    checks
+}
