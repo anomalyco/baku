@@ -1788,11 +1788,8 @@ pub fn SparseLiquidSolver.step_frame(
         ]
         let iter: u32 = 0u32
         while iter < pressure_iters {
-            if iter % 2u32 == 0u32 {
-                batch.dispatch(mut ctx, k_rbgs, cell_groups, rbgs_binds, params_red.clone())?
-            } else {
-                batch.dispatch(mut ctx, k_rbgs, cell_groups, rbgs_binds, params_black.clone())?
-            }
+            batch.dispatch(mut ctx, k_rbgs, cell_groups, rbgs_binds, params_red.clone())?
+            batch.dispatch(mut ctx, k_rbgs, cell_groups, rbgs_binds, params_black.clone())?
             iter += 1u32
         }
         let residual_binds: [ba_fluid_gpu.BufBind] = [

@@ -645,6 +645,15 @@ test "cpu parity config: unbounded meshing budgets, recipe round-trip and plan_m
         20000000u64,
     )
     assert planned_zero == 0u64
+
+    // Droplet replay scratch + peak readback (2 * scratch_bytes) budget sizing.
+    assert ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 0u64, 0u64, true)? == 131040u64
+    let shrunk = ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 1000000u64, 1131072u64, false)?
+    assert shrunk == 65520u64
+    assert shrunk * 2u64 <= 131072u64
+    let min_ok = ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 1000u64, 1072u64, false)?
+    assert min_ok == 36u64
+    assert (try ba_fluid_gpu.mesher.plan_drop_replay_scratch_bytes(131072u64, 1000u64, 1071u64, false)).is_err()
 }
 
 test "cpu parity recipe: aliases, flat and nested overlays, meshing flags and JSON round-trip" {

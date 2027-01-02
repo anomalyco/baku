@@ -1515,8 +1515,30 @@ priv fn grow_pages(
 // Drop record replay windows
 // ---------------------------------------------------------------------------
 
+/// Computes the droplet-replay scratch buffer size (a multiple of DROP_STRIDE),
+/// shrinking the replay window so both the temporary scratch allocation and its
+/// matching peak readback (2 * scratch_bytes) stay within an explicit VRAM budget.
+pub fn plan_drop_replay_scratch_bytes(
+    desired: u64,
+    used_without_staging: u64,
+    budget: u64,
+    auto_budget: bool,
+) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let aligned = ba_fluid_gpu.max_u64((desired / DROP_STRIDE) * DROP_STRIDE, DROP_STRIDE)
+    if auto_budget {
+        return aligned
+    }
+    let min_need = DROP_STRIDE.saturating_mul(2u64)
+    let avail = budget.saturating_sub(used_without_staging)
+    if avail < min_need {
+        fail ba_fluid_gpu.err_budget(used_without_staging.saturating_add(min_need), budget, "droplet replay scratch")
+    }
+    let max_scratch = ((avail / 2u64) / DROP_STRIDE) * DROP_STRIDE
+    ba_fluid_gpu.min_u64(aligned, max_scratch)
+}
+
 priv fn read_drop_windows(
-    m: GpuMesher,
+    mut m: GpuMesher,
     mut ctx: ba_fluid_gpu.GpuContext,
     particle_buf: ba_fluid_gpu.GpuBuf,
     particle_count: u32,
@@ -1537,9 +1559,29 @@ priv fn read_drop_windows(
     if ctx.caps.max_buffer_size > 0u64 && scratch_bytes > ctx.caps.max_buffer_size {
         scratch_bytes = ctx.caps.max_buffer_size
     }
-    scratch_bytes = (scratch_bytes / DROP_STRIDE) * DROP_STRIDE
-    if scratch_bytes < DROP_STRIDE {
-        scratch_bytes = DROP_STRIDE
+    let base_live = m.vram_bytes().saturating_sub(m.staging_bytes)
+    let auto_budget = m.config.memory_budget.is_auto()
+    let used = if auto_budget {
+        0u64
+    } else {
+        let scfg = m.config.clone()
+        scfg.meshing.enabled = false
+        scfg.estimate_vram_bytes().saturating_add(base_live)
+    }
+    scratch_bytes = plan_drop_replay_scratch_bytes(
+        scratch_bytes,
+        used,
+        m.config.memory_budget.max_vram_bytes,
+        auto_budget,
+    )?
+    // Keep m.reserved_bytes as the persistent + matching-staging baseline for
+    // subsequent mesh growth: scratch is freed via free_scope(rscope) below,
+    // and its transient 2 * scratch_bytes peak was already checked above.
+    if scratch_bytes > m.staging_bytes {
+        m.staging_bytes = scratch_bytes
+    }
+    if m.vram_bytes() > m.reserved_bytes {
+        m.reserved_bytes = m.vram_bytes()
     }
     let rscope = ctx.alloc_scope("mesher_drop_replay")
     let out_records: Result<Vec<DropRecord>, ba_fluid_gpu.FluidError> = try {
@@ -2392,7 +2434,7 @@ pub fn GpuMesher.extract_with_solids_parts(
         vi += 1u64
     }
     let drops: Vec<DropRecord> = if replay {
-        read_drop_windows(m, mut ctx, particle_buf, particle_count, drop_count)?
+        read_drop_windows(mut m, mut ctx, particle_buf, particle_count, drop_count)?
     } else {
         let parsed: Vec<DropRecord> = Vec.with_capacity<DropRecord>(drop_count)
         let wbase = vertex_count * 8u64
