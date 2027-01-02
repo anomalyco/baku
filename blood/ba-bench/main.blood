@@ -310,23 +310,8 @@ priv fn mn_fmt2(x: f64) -> str {
     std.text.fmt_f64_fixed_ties_even(x, 2u64)
 }
 
-priv fn load_note() -> str needs { BenchOs, std.sys.Fs } {
-    // Linux reports a load average in /proc; other platforms have no portable equivalent.
-    let load: f64 = 0.0f64
-    if std.os.linux() {
-        let raw_res: Result<str, str> = try { .Ok(fs_read_text("/proc/loadavg")?) } catch { BenchError { message, .. } => .Err(message) }
-        match raw_res {
-            .Ok(raw) => {
-                let parts = str_split_whitespace(raw)
-                if parts.len() > 0u64 {
-                    if parse_f64_opt(parts[0u64]) is .Some(v) {
-                        load = v
-                    }
-                }
-            }
-            .Err(_) => {}
-        }
-    }
+pub fn load_note() -> str needs { BenchOs } {
+    let load = os_load_average_1m()
     let cpus_raw = os_cpu_count()
     let cpus: u64 = if cpus_raw == 0u32 { 1u64 } else { cpus_raw.to_u64() }
     "host load average 1m: ${mn_fmt2(load)} on ${cpus} CPUs"

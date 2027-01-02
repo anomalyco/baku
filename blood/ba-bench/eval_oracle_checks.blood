@@ -1220,15 +1220,189 @@ priv fn ock_path_base(s: str) -> str {
     s[at..s.len()].clone()
 }
 
-priv fn ock_proc_zombie(pid: u32) -> bool needs { std.sys.Fs } {
-    let stat_opt: Option<str> = try {
-        .Some(fs_read_text("/proc/${pid}/stat")?)
+pub struct ProcArgsRecord {
+    pub argv: Vec<str>
+    pub env: Vec<str>
+}
+
+@derive(Copy)
+priv struct OckProcInfo {
+    pub pid: u32
+    pub ppid: u32
+    pub is_daemon: bool
+    pub is_worker: bool
+    pub matched: bool
+}
+
+/// Parse NUL-separated process arguments (Linux /proc/<pid>/cmdline or environ).
+pub fn ock_split_nul_fields(raw: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            if i > start {
+                out.push(std.text.from_utf8_lossy(raw[start..i]))
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < raw.len() {
+        out.push(std.text.from_utf8_lossy(raw[start..raw.len()]))
+    }
+    out
+}
+
+priv fn ock_read_cstr(raw: [u8], at: u64) -> (str, u64) {
+    if at >= raw.len() {
+        return ("", raw.len())
+    }
+    let end = at
+    while end < raw.len() && raw[end] != 0u8 {
+        end = end + 1u64
+    }
+    let s = std.text.from_utf8_lossy(raw[at..end])
+    let next = if end < raw.len() { end + 1u64 } else { end }
+    (s, next)
+}
+
+/// Parse a macOS KERN_PROCARGS2 buffer: int32 argc, exec path, NUL padding,
+/// argc NUL-terminated argv strings, then NUL-terminated environment strings.
+pub fn ock_parse_procargs2(raw: [u8]) -> Option<ProcArgsRecord> {
+    if raw.len() < 4u64 {
+        return .None
+    }
+    let argc = raw[0u64].to_u64()
+        | (raw[1u64].to_u64() << 8u64)
+        | (raw[2u64].to_u64() << 16u64)
+        | (raw[3u64].to_u64() << 24u64)
+    if argc == 0u64 || argc > raw.len() {
+        return .None
+    }
+    let (exec_path, at1) = ock_read_cstr(raw, 4u64)
+    let _ = exec_path
+    let at = at1
+    while at < raw.len() && raw[at] == 0u8 {
+        at = at + 1u64
+    }
+    let argv = Vec.new<str>()
+    let ai: u64 = 0u64
+    while ai < argc {
+        if at >= raw.len() {
+            return .None
+        }
+        let (arg, next) = ock_read_cstr(raw, at)
+        argv.push(arg)
+        if next <= at {
+            return .None
+        }
+        at = next
+        ai = ai + 1u64
+    }
+    let env = Vec.new<str>()
+    while at < raw.len() {
+        while at < raw.len() && raw[at] == 0u8 {
+            at = at + 1u64
+        }
+        if at >= raw.len() {
+            break
+        }
+        let (kv, next) = ock_read_cstr(raw, at)
+        if kv.len() > 0u64 {
+            env.push(kv)
+        }
+        if next <= at {
+            break
+        }
+        at = next
+    }
+    .Some(ProcArgsRecord { argv: argv, env: env })
+}
+
+/// Classify process argv as (is_daemon, is_worker), matching the unified ba CLI.
+pub fn ock_classify_proc_argv(argv: [str]) -> (bool, bool) {
+    if argv.len() == 0u64 {
+        return (false, false)
+    }
+    let base = ock_path_base(argv[0u64].clone())
+    let a1 = if argv.len() > 1u64 { argv[1u64].clone() } else { "" }
+    let a2 = if argv.len() > 2u64 { argv[2u64].clone() } else { "" }
+    let is_daemon = base == "ba-daemon"
+        || (base == "ba" && ((a1 == "daemon" && a2 == "serve")
+            || a1 == "--render-worker"
+            || a1 == "--farm-home" || a1 == "--farm-worker"
+            || a1 == "--render-child" || a1 == "--remote-run-child"))
+    let is_worker = base == "ba-cycles-worker"
+    (is_daemon, is_worker)
+}
+
+pub fn ock_proc_matches_needles(argv: [str], env: [str], needles: [str]) -> bool {
+    for a in argv {
+        if ock_contains_any(needles, a) {
+            return true
+        }
+    }
+    for e in env {
+        if ock_contains_any(needles, e) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ock_add_path_variant(mut needles: Vec<str>, p: str) {
+    if p.len() == 0u64 {
+        return
+    }
+    if !needles.contains(p) {
+        needles.push(p.clone())
+    }
+}
+
+priv fn ock_add_macos_alias(mut needles: Vec<str>, p: str) {
+    if p.len() == 0u64 {
+        return
+    }
+    if p == "/private/tmp" || p.starts_with("/private/tmp/") {
+        ock_add_path_variant(mut needles, p[8u64..p.len()].clone())
+    } else if p == "/tmp" || p.starts_with("/tmp/") {
+        let a = "/private"
+        a.push(p.clone())
+        ock_add_path_variant(mut needles, a)
+    } else if p == "/private/var" || p.starts_with("/private/var/") {
+        ock_add_path_variant(mut needles, p[8u64..p.len()].clone())
+    } else if p == "/var" || p.starts_with("/var/") {
+        let a = "/private"
+        a.push(p.clone())
+        ock_add_path_variant(mut needles, a)
+    }
+}
+
+pub fn ock_add_path_needles(mut needles: Vec<str>, path: str, macos: bool) needs { std.sys.Fs } {
+    ock_add_path_variant(mut needles, path.clone())
+    let canon_opt: Option<str> = try {
+        .Some(path_canonical(path.clone())?)
     } catch {
         BenchError { .. } => .None
     }
-    let .Some(stat) = stat_opt else {
-        return false
+    let canon = match canon_opt {
+        .Some(cs) => cs,
+        .None => "",
     }
+    if canon.len() > 0u64 {
+        ock_add_path_variant(mut needles, canon.clone())
+    }
+    if macos {
+        ock_add_macos_alias(mut needles, path.clone())
+        if canon.len() > 0u64 {
+            ock_add_macos_alias(mut needles, canon.clone())
+        }
+    }
+}
+
+/// Parse Linux /proc/<pid>/stat into (ppid, is_zombie).
+pub fn ock_parse_proc_stat(stat: str) -> (Option<u32>, bool) {
     let last: i64 = -1i64
     let i: u64 = stat.len()
     while i > 0u64 {
@@ -1239,18 +1413,60 @@ priv fn ock_proc_zombie(pid: u32) -> bool needs { std.sys.Fs } {
         }
     }
     if last < 0i64 {
-        return false
+        return (.None, false)
     }
     let at = last.to_u64() + 1u64
-    if at > stat.len() {
-        return false
+    if at >= stat.len() {
+        return (.None, false)
     }
     let after = std.text.trim_start(stat[at..stat.len()].clone())
     if after.len() == 0u64 {
+        return (.None, false)
+    }
+    let state = after.byte(0u64)
+    let zombie = state == 90u8 || state == 88u8
+    let j: u64 = 1u64
+    while j < after.len() && (after.byte(j) == 32u8 || after.byte(j) == 9u8) {
+        j = j + 1u64
+    }
+    let start = j
+    while j < after.len() && after.byte(j) >= 48u8 && after.byte(j) <= 57u8 {
+        j = j + 1u64
+    }
+    if j == start {
+        return (.None, zombie)
+    }
+    let tok = after[start..j].clone()
+    (parse_u32_opt(tok), zombie)
+}
+
+priv fn ock_proc_zombie(pid: u32) -> bool needs { std.sys.Fs } {
+    let stat_opt: Option<str> = try {
+        .Some(fs_read_text("/proc/${pid}/stat")?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let .Some(stat) = stat_opt else {
         return false
     }
-    let c = after.byte(0u64)
-    c == 90u8 || c == 88u8
+    let parsed = ock_parse_proc_stat(stat)
+    parsed.1
+}
+
+priv fn ock_proc_ppid_linux(pid: u32) -> u32 needs { std.sys.Fs } {
+    let stat_opt: Option<str> = try {
+        .Some(fs_read_text("/proc/${pid}/stat")?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let .Some(stat) = stat_opt else {
+        return 0u32
+    }
+    let parsed = ock_parse_proc_stat(stat)
+    match parsed.0 {
+        .Some(p) => p,
+        .None => 0u32,
+    }
 }
 
 priv fn ock_sorted_dedup_u32(mut v: Vec<u32>) -> Vec<u32> {
@@ -1264,49 +1480,15 @@ priv fn ock_sorted_dedup_u32(mut v: Vec<u32>) -> Vec<u32> {
     out
 }
 
-priv fn ock_find_runtime_pids(runtime_dir: str, tmp_dir: Option<str>) -> (Vec<u32>, Vec<u32>) needs { BenchOs, std.sys.Fs } {
-    let daemons = Vec.new<u32>()
-    let workers = Vec.new<u32>()
-    if !std.os.linux() {
-        return (Vec.new<u32>(), Vec.new<u32>())
-    }
-    let needles = Vec.new<str>()
-    needles.push(runtime_dir.clone())
-    let canon_opt: Option<str> = try {
-        .Some(path_canonical(runtime_dir)?)
-    } catch {
-        BenchError { .. } => .None
-    }
-    if canon_opt is .Some(cs) {
-        if !needles.contains(cs) {
-            needles.push(cs)
-        }
-    }
-    match tmp_dir {
-        .Some(td) => {
-            if !needles.contains(td) {
-                needles.push(td.clone())
-            }
-            let tcanon_opt: Option<str> = try {
-                .Some(path_canonical(td)?)
-            } catch {
-                BenchError { .. } => .None
-            }
-            if tcanon_opt is .Some(tcs) {
-                if !needles.contains(tcs) {
-                    needles.push(tcs)
-                }
-            }
-        }
-        .None => {}
-    }
+priv fn ock_collect_linux_procs(needles: [str]) -> Vec<OckProcInfo> needs { BenchOs, std.sys.Fs } {
+    let infos = Vec.new<OckProcInfo>()
     let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
         .Some(fs_list("/proc")?)
     } catch {
         BenchError { .. } => .None
     }
     let .Some(entries) = entries_opt else {
-        return (daemons, workers)
+        return infos
     }
     let my_pid = os_getpid()
     for entry in entries {
@@ -1331,65 +1513,108 @@ priv fn ock_find_runtime_pids(runtime_dir: str, tmp_dir: Option<str>) -> (Vec<u3
         if raw_cmd.len() == 0u64 {
             continue
         }
-        let argv0_end = ock_first_zero(raw_cmd.view_of())
-        let argv0 = std.text.from_utf8_lossy(raw_cmd[0u64..argv0_end])
-        let base = ock_path_base(argv0)
-        let argv1 = if argv0_end + 1u64 < raw_cmd.len() {
-            let rest = raw_cmd[(argv0_end + 1u64)..raw_cmd.len()]
-            let end1 = ock_first_zero(rest)
-            std.text.from_utf8_lossy(rest[0u64..end1])
-        } else {
-            "".clone()
+        let argv = ock_split_nul_fields(raw_cmd.view_of())
+        if argv.len() == 0u64 {
+            continue
         }
-        let argv2 = if argv0_end + 1u64 < raw_cmd.len() {
-            let rest1 = raw_cmd[(argv0_end + 1u64)..raw_cmd.len()]
-            let end1 = ock_first_zero(rest1)
-            if end1 + 1u64 < rest1.len() {
-                let rest2 = rest1[(end1 + 1u64)..rest1.len()]
-                let end2 = ock_first_zero(rest2)
-                std.text.from_utf8_lossy(rest2[0u64..end2])
-            } else {
-                "".clone()
-            }
-        } else {
-            "".clone()
-        }
-        let is_daemon = base == "ba-daemon"
-            || (base == "ba" && ((argv1 == "daemon" && argv2 == "serve")
-                || argv1 == "--render-worker"
-                || argv1 == "--farm-home" || argv1 == "--farm-worker"
-                || argv1 == "--render-child" || argv1 == "--remote-run-child"))
-        let is_worker = base == "ba-cycles-worker"
+        let cls = ock_classify_proc_argv(argv.view_of())
+        let is_daemon = cls.0
+        let is_worker = cls.1
         if !is_daemon && !is_worker {
             continue
         }
         if ock_proc_zombie(pid) {
             continue
         }
-        let cmd_text = std.text.from_utf8_lossy(raw_cmd.view_of())
-        let matched = ock_contains_any(needles, cmd_text)
-        let matched2 = if matched {
-            true
-        } else {
-            let env_opt: Option<Vec<u8>> = try {
-                .Some(fs_read("/proc/${pid}/environ")?)
-            } catch {
-                BenchError { .. } => .None
-            }
-            if env_opt is .Some(raw_env) {
-                let env_text = std.text.from_utf8_lossy(raw_env.view_of())
-                ock_contains_any(needles, env_text)
-            } else {
-                false
-            }
+        let env = Vec.new<str>()
+        let env_opt: Option<Vec<u8>> = try {
+            .Some(fs_read("/proc/${pid}/environ")?)
+        } catch {
+            BenchError { .. } => .None
         }
-        if matched2 {
-            if is_daemon {
-                daemons.push(pid)
-            } else {
-                workers.push(pid)
-            }
+        if env_opt is .Some(raw_env) {
+            env = ock_split_nul_fields(raw_env.view_of())
         }
+        let matched = ock_proc_matches_needles(argv.view_of(), env.view_of(), needles)
+        let ppid = ock_proc_ppid_linux(pid)
+        infos.push(OckProcInfo { pid: pid, ppid: ppid, is_daemon: is_daemon, is_worker: is_worker, matched: matched })
+    }
+    infos
+}
+
+priv fn ock_collect_macos_procs(needles: [str]) -> Vec<OckProcInfo> needs { BenchOs } {
+    let infos = Vec.new<OckProcInfo>()
+    let pids = os_proc_list_pids()
+    let my_pid = os_getpid()
+    for pid in pids {
+        if pid == my_pid {
+            continue
+        }
+        let state_opt = os_proc_ppid_zombie(pid)
+        let .Some(state) = state_opt else {
+            continue
+        }
+        let ppid = state.0
+        let zombie = state.1
+        if zombie {
+            continue
+        }
+        let raw_opt = os_procargs2(pid)
+        let .Some(raw) = raw_opt else {
+            continue
+        }
+        let rec_opt = ock_parse_procargs2(raw.view_of())
+        let .Some(rec) = rec_opt else {
+            continue
+        }
+        let cls = ock_classify_proc_argv(rec.argv.view_of())
+        let is_daemon = cls.0
+        let is_worker = cls.1
+        if !is_daemon && !is_worker {
+            continue
+        }
+        let matched = ock_proc_matches_needles(rec.argv.view_of(), rec.env.view_of(), needles)
+        infos.push(OckProcInfo { pid: pid, ppid: ppid, is_daemon: is_daemon, is_worker: is_worker, matched: matched })
+    }
+    infos
+}
+
+priv fn ock_find_runtime_pids(runtime_dir: str, tmp_dir: Option<str>) -> (Vec<u32>, Vec<u32>) needs { BenchOs, std.sys.Fs } {
+    let daemons = Vec.new<u32>()
+    let workers = Vec.new<u32>()
+    if !std.os.linux() && !std.os.macos() {
+        return (daemons, workers)
+    }
+    let needles = Vec.new<str>()
+    let macos = std.os.macos()
+    ock_add_path_needles(mut needles, runtime_dir.clone(), macos)
+    match tmp_dir {
+        .Some(td) => ock_add_path_needles(mut needles, td.clone(), macos),
+        .None => {}
+    }
+    let infos = if std.os.macos() {
+        ock_collect_macos_procs(needles.view_of())
+    } else {
+        ock_collect_linux_procs(needles.view_of())
+    }
+    let matched_daemons = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < infos.len() {
+        let info = infos[i]
+        if info.is_daemon && info.matched {
+            matched_daemons.push(info.pid)
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < infos.len() {
+        let info = infos[j]
+        if info.is_daemon && info.matched {
+            daemons.push(info.pid)
+        } else if info.is_worker && (info.matched || matched_daemons.contains(info.ppid)) {
+            workers.push(info.pid)
+        }
+        j = j + 1u64
     }
     (daemons, workers)
 }

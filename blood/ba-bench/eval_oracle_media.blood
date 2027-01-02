@@ -237,6 +237,77 @@ pub fn png_mae(a: str, b: str) -> f64 needs { std.sys.Fs } fails { BenchError } 
     sum / (n * 3u64).to_f64()
 }
 
+/// RGB MAE between two PNGs. Identical sizes use exact `png_mae`; otherwise the
+/// images must have compatible aspect ratios (within `max_aspect_ratio`), and the
+/// larger image is bilinearly resampled at the smaller image's pixel centers.
+pub fn png_mae_scaled(a: str, b: str, max_aspect_ratio: f64) -> f64 needs { std.sys.Fs } fails { BenchError } {
+    let ia = om_open_png_rgba(a)?
+    let ib = om_open_png_rgba(b)?
+    if ia.w == 0u32 || ia.h == 0u32 || ib.w == 0u32 || ib.h == 0u32 {
+        fail berr("empty PNG")
+    }
+    if ia.w == ib.w && ia.h == ib.h {
+        return png_mae(a, b)?
+    }
+    let ar_a = ia.w.to_f64() / ia.h.to_f64()
+    let ar_b = ib.w.to_f64() / ib.h.to_f64()
+    let ratio = if ar_a >= ar_b { ar_a / ar_b } else { ar_b / ar_a }
+    if ratio > max_aspect_ratio {
+        fail berr("PNG aspect ratio mismatch: (${ia.w}, ${ia.h}) vs (${ib.w}, ${ib.h}) (ratio ${fmt_f64(ratio, 3u8)} > ${fmt_f64(max_aspect_ratio, 3u8)})")
+    }
+    let aw = ia.w.to_u64()
+    let ah = ia.h.to_u64()
+    let bw = ib.w.to_u64()
+    let bh = ib.h.to_u64()
+    let use_a = aw * ah <= bw * bh
+    let tw = if use_a { aw } else { bw }
+    let th = if use_a { ah } else { bh }
+    let sw = if use_a { bw } else { aw }
+    let sh = if use_a { bh } else { ah }
+    let pa = ia.pixels
+    let pb = ib.pixels
+    let sum: f64 = 0.0f64
+    let y: u64 = 0u64
+    while y < th {
+        let syf = (y.to_f64() + 0.5f64) * sh.to_f64() / th.to_f64() - 0.5f64
+        let max_sy = (sh - 1u64).to_f64()
+        let sy = if syf < 0.0f64 { 0.0f64 } else if syf > max_sy { max_sy } else { syf }
+        let y0 = sy.to_u64()
+        let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { y0 }
+        let fy = sy - y0.to_f64()
+        let x: u64 = 0u64
+        while x < tw {
+            let sxf = (x.to_f64() + 0.5f64) * sw.to_f64() / tw.to_f64() - 0.5f64
+            let max_sx = (sw - 1u64).to_f64()
+            let sx = if sxf < 0.0f64 { 0.0f64 } else if sxf > max_sx { max_sx } else { sxf }
+            let x0 = sx.to_u64()
+            let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { x0 }
+            let fx = sx - x0.to_f64()
+            let b00 = (y0 * sw + x0) * 4u64
+            let b01 = (y0 * sw + x1) * 4u64
+            let b10 = (y1 * sw + x0) * 4u64
+            let b11 = (y1 * sw + x1) * 4u64
+            let tb = (y * tw + x) * 4u64
+            let c: u64 = 0u64
+            while c < 3u64 {
+                let tv = if use_a { pa[tb + c].to_f64() } else { pb[tb + c].to_f64() }
+                let v00 = if use_a { pb[b00 + c].to_f64() } else { pa[b00 + c].to_f64() }
+                let v01 = if use_a { pb[b01 + c].to_f64() } else { pa[b01 + c].to_f64() }
+                let v10 = if use_a { pb[b10 + c].to_f64() } else { pa[b10 + c].to_f64() }
+                let v11 = if use_a { pb[b11 + c].to_f64() } else { pa[b11 + c].to_f64() }
+                let top = v00 * (1.0f64 - fx) + v01 * fx
+                let bot = v10 * (1.0f64 - fx) + v11 * fx
+                let sv = top * (1.0f64 - fy) + bot * fy
+                sum = sum + (tv - sv).abs() / 255.0f64
+                c = c + 1u64
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    sum / (tw * th * 3u64).to_f64()
+}
+
 pub fn png_center_warm_frac(path: str) -> f64 needs { std.sys.Fs } fails { BenchError } {
     let img = om_open_png_rgba(path)?
     let w = img.w

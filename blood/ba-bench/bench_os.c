@@ -91,6 +91,15 @@
 #endif
 #endif
 
+#if defined(__APPLE__)
+#ifndef KERN_ARGMAX
+#define KERN_ARGMAX 8
+#endif
+#ifndef KERN_PROCARGS2
+#define KERN_PROCARGS2 49
+#endif
+#endif
+
 /* =========================================================================
  * Small cross-platform primitives: mutexes, locking, error state
  * ========================================================================= */
@@ -717,6 +726,84 @@ int32_t ba_bos_host_arch(void) {
     return 1;
 #else
     return 2;
+#endif
+}
+
+double ba_bos_loadavg1(void) {
+#ifdef _WIN32
+    return 0.0;
+#else
+    double avg[3] = {0.0, 0.0, 0.0};
+    if (getloadavg(avg, 3) < 1) return 0.0;
+    return avg[0];
+#endif
+}
+
+/* List same-machine process PIDs (macOS libproc; other platforms return 0). */
+uint64_t ba_bos_proc_list_pids(uint32_t *out, size_t cap) {
+#if defined(__APPLE__)
+    int total_i = proc_listallpids(NULL, 0);
+    if (total_i <= 0) return 0u;
+    size_t total = (size_t)total_i;
+    if (!out || cap == 0u) return (uint64_t)total;
+    size_t want = total < cap ? total : cap;
+    if (want > (size_t)INT_MAX / sizeof(pid_t)) {
+        want = (size_t)INT_MAX / sizeof(pid_t);
+    }
+    int got = proc_listallpids((void *)out, (int)(want * sizeof(pid_t)));
+    if (got <= 0) return 0u;
+    size_t n = (size_t)got;
+    if (n > cap) n = cap;
+    return (uint64_t)n;
+#else
+    (void)out;
+    (void)cap;
+    return 0u;
+#endif
+}
+
+/* Fetch a process's raw KERN_PROCARGS2 buffer. With cap == 0, returns the
+ * kernel's KERN_ARGMAX buffer bound so callers can allocate without a fixed cap. */
+int64_t ba_bos_procargs2(uint32_t pid, uint8_t *out, size_t cap) {
+#if defined(__APPLE__)
+    if (pid == 0u) return 0;
+    int argmax = 0;
+    size_t argmax_sz = sizeof(argmax);
+    int mib_max[2] = { CTL_KERN, KERN_ARGMAX };
+    if (sysctl(mib_max, 2u, &argmax, &argmax_sz, NULL, 0u) != 0 || argmax <= 0) {
+        return -1;
+    }
+    if (!out || cap == 0u) return (int64_t)argmax;
+    size_t bufsize = cap < (size_t)argmax ? cap : (size_t)argmax;
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
+    size_t sz = bufsize;
+    if (sysctl(mib, 3u, out, &sz, NULL, 0u) != 0) {
+        if (errno == EINVAL || errno == EPERM || errno == ESRCH) return 0;
+        return -1;
+    }
+    return (int64_t)sz;
+#else
+    (void)pid;
+    (void)out;
+    (void)cap;
+    return 0;
+#endif
+}
+
+/* Return a process's parent PID and zombie flag (macOS libproc; other platforms -1). */
+int64_t ba_bos_proc_ppid_zombie(uint32_t pid, int32_t *out_zombie) {
+#if defined(__APPLE__)
+    if (out_zombie) *out_zombie = 0;
+    if (pid == 0u) return -1;
+    struct proc_bsdinfo info;
+    int r = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info));
+    if (r != (int)sizeof(info)) return -1;
+    if (out_zombie) *out_zombie = (info.pbi_status == SZOMB) ? 1 : 0;
+    return (int64_t)info.pbi_ppid;
+#else
+    (void)pid;
+    if (out_zombie) *out_zombie = 0;
+    return -1;
 #endif
 }
 

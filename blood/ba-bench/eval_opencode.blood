@@ -1632,35 +1632,596 @@ priv fn oc_without_lookups(cmd: str) -> str {
 }
 
 priv fn oc_renders_seg(seg: str) -> bool {
-    seg.contains("render.frame") || seg.contains("missing()")
+    seg.contains("render.frame") || oc_mentions_missing(seg)
 }
 
-priv fn oc_loops_over_frames(cmd: str) -> bool {
+priv fn oc_is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn oc_slice_eq(s: str, at: u64, lit: str) -> bool {
+    if at > s.len() || lit.len() > s.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if s.byte(at + i) != lit.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn oc_has_ident(s: str, name: str) -> bool {
+    if name.len() == 0u64 || name.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + name.len() <= s.len() {
+        if oc_slice_eq(s, i, name) {
+            let before_ok = i == 0u64 || !oc_is_ident_byte(s.byte(i - 1u64))
+            let after = i + name.len()
+            let after_ok = after >= s.len() || !oc_is_ident_byte(s.byte(after))
+            if before_ok && after_ok {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn oc_has_var_ref(s: str, name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 36u8 && i + 1u64 < s.len() {
+            if s.byte(i + 1u64) == 123u8 {
+                let at = i + 2u64
+                if at + name.len() < s.len() {
+                    if oc_slice_eq(s, at, name) && s.byte(at + name.len()) == 125u8 {
+                        return true
+                    }
+                }
+            } else {
+                let at = i + 1u64
+                if at + name.len() <= s.len() {
+                    if oc_slice_eq(s, at, name) {
+                        let after = at + name.len()
+                        if after >= s.len() || !oc_is_ident_byte(s.byte(after)) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn oc_mentions_missing(seg: str) -> bool {
+    if std.text.contains(seg, "missing()") {
+        return true
+    }
+    for raw in oc_shell_words(seg) {
+        let tok = oc_trim_quotes(raw)
+        if tok == "missing" || tok.starts_with("missing(") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oc_shell_words(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = ""
+    let i: u64 = 0u64
+    let quote: Option<u8> = .None
     let depth: u32 = 0u32
-    for item in shell_lines(cmd) {
+    let in_bt = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote is .Some(q) {
+            if b == 92u8 && q == 34u8 && i + 1u64 < s.len() {
+                cur.push_char(std.text.Char(b.to_u32()))
+                cur.push_char(std.text.Char(s.byte(i + 1u64).to_u32()))
+                i = i + 2u64
+                continue
+            }
+            cur.push_char(std.text.Char(b.to_u32()))
+            if b == q {
+                quote = .None
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 92u8 && i + 1u64 < s.len() {
+            cur.push_char(std.text.Char(b.to_u32()))
+            cur.push_char(std.text.Char(s.byte(i + 1u64).to_u32()))
+            i = i + 2u64
+            continue
+        }
+        if b == 39u8 || b == 34u8 {
+            quote = .Some(b)
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if b == 96u8 {
+            in_bt = !in_bt
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if b == 40u8 {
+            depth = depth + 1u32
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if b == 41u8 {
+            if depth > 0u32 {
+                depth = depth - 1u32
+            }
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if depth == 0u32 && !in_bt && oc_is_ascii_ws_byte(b) {
+            if cur.len() > 0u64 {
+                out.push(cur.clone())
+                cur.clear()
+            }
+            i = i + 1u64
+            continue
+        }
+        cur.push_char(std.text.Char(b.to_u32()))
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        out.push(cur.clone())
+    }
+    out
+}
+
+priv fn oc_loop_segments(line: str) -> Vec<str> {
+    let segs = Vec.new<str>()
+    let cur = ""
+    let i: u64 = 0u64
+    let quote: Option<u8> = .None
+    let depth: u32 = 0u32
+    let in_bt = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote is .Some(q) {
+            if b == 92u8 && q == 34u8 && i + 1u64 < line.len() {
+                cur.push_char(std.text.Char(b.to_u32()))
+                cur.push_char(std.text.Char(line.byte(i + 1u64).to_u32()))
+                i = i + 2u64
+                continue
+            }
+            cur.push_char(std.text.Char(b.to_u32()))
+            if b == q {
+                quote = .None
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 92u8 && i + 1u64 < line.len() {
+            cur.push_char(std.text.Char(b.to_u32()))
+            cur.push_char(std.text.Char(line.byte(i + 1u64).to_u32()))
+            i = i + 2u64
+            continue
+        }
+        if b == 39u8 || b == 34u8 {
+            quote = .Some(b)
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if b == 96u8 {
+            in_bt = !in_bt
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if b == 40u8 {
+            depth = depth + 1u32
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if b == 41u8 {
+            if depth > 0u32 {
+                depth = depth - 1u32
+            }
+            cur.push_char(std.text.Char(b.to_u32()))
+            i = i + 1u64
+            continue
+        }
+        if depth == 0u32 && !in_bt && b == 35u8 {
+            let prev_ws = cur.len() == 0u64 || oc_is_ascii_ws_byte(cur.byte(cur.len() - 1u64))
+            if prev_ws {
+                break
+            }
+        }
+        if depth == 0u32 && !in_bt && (b == 59u8 || b == 124u8 || b == 38u8) {
+            let t = std.text.trim(cur.clone())
+            if t.len() > 0u64 {
+                segs.push(t)
+            }
+            cur.clear()
+            i = i + 1u64
+            continue
+        }
+        cur.push_char(std.text.Char(b.to_u32()))
+        i = i + 1u64
+    }
+    let t2 = std.text.trim(cur.clone())
+    if t2.len() > 0u64 {
+        segs.push(t2)
+    }
+    segs
+}
+
+priv fn oc_loop_head_segment(seg: str) -> (bool, str) {
+    let cur = std.text.trim(seg.clone())
+    let saw_do = false
+    loop {
+        if cur == "do" {
+            saw_do = true
+            return (saw_do, "")
+        }
+        if cur.len() > 2u64 && oc_slice_eq(cur, 0u64, "do") && oc_is_ascii_ws_byte(cur.byte(2u64)) {
+            saw_do = true
+            cur = std.text.trim_start(cur[2u64..cur.len()].clone())
+            continue
+        }
+        if cur == "then" || cur == "else" {
+            return (saw_do, "")
+        }
+        if cur.len() > 4u64 && oc_slice_eq(cur, 0u64, "then") && oc_is_ascii_ws_byte(cur.byte(4u64)) {
+            cur = std.text.trim_start(cur[4u64..cur.len()].clone())
+            continue
+        }
+        if cur.len() > 4u64 && oc_slice_eq(cur, 0u64, "else") && oc_is_ascii_ws_byte(cur.byte(4u64)) {
+            cur = std.text.trim_start(cur[4u64..cur.len()].clone())
+            continue
+        }
+        break
+    }
+    (saw_do, cur)
+}
+
+priv fn oc_frame_values(seg: str) -> Vec<str> {
+    let vals = Vec.new<str>()
+    let toks = oc_shell_words(seg)
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let raw = oc_trim_quotes(toks[i].clone())
+        if raw == "--frame" {
+            if i + 1u64 < toks.len() {
+                vals.push(oc_trim_quotes(toks[i + 1u64].clone()))
+            }
+            i = i + 2u64
+            continue
+        }
+        if raw.starts_with("--frame=") {
+            vals.push(raw[8u64..raw.len()].clone())
+        }
+        i = i + 1u64
+    }
+    vals
+}
+
+priv fn oc_frame_refs_var(seg: str, name: str) -> bool {
+    for v in oc_frame_values(seg) {
+        if oc_has_var_ref(v, name) {
+            return true
+        }
+        if std.text.contains(v, "$((") && oc_has_ident(v, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oc_frame_value_has_var(seg: str) -> bool {
+    for v in oc_frame_values(seg) {
+        if std.text.contains(v, "$") || std.text.contains(v, "`") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oc_first_ident(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && !oc_is_ident_byte(s.byte(i)) {
+        i = i + 1u64
+    }
+    let start = i
+    while i < s.len() && oc_is_ident_byte(s.byte(i)) {
+        i = i + 1u64
+    }
+    s[start..i].clone()
+}
+
+priv fn oc_c_for_parse(head: str) -> (str, bool) {
+    let h = std.text.trim(head.clone())
+    if h.len() <= 5u64 || !oc_slice_eq(h, 0u64, "for") {
+        return ("", false)
+    }
+    let rest = std.text.trim_start(h[3u64..h.len()].clone())
+    if !rest.starts_with("((") {
+        return ("", false)
+    }
+    let open = oc_find_opt(rest, "((")
+    let .Some(open_idx) = open else {
+        return ("", false)
+    }
+    let inner_end: u64 = if rest.ends_with("))") { rest.len() - 2u64 } else { rest.len() }
+    if inner_end < open_idx + 2u64 {
+        return ("", false)
+    }
+    let inner = rest[open_idx + 2u64..inner_end].clone()
+    let semi1 = oc_find_opt(inner, ";")
+    let .Some(s1) = semi1 else {
+        return (oc_first_ident(inner), true)
+    }
+    let init = std.text.trim(inner[0u64..s1].clone())
+    let after1 = inner[s1 + 1u64..inner.len()].clone()
+    let semi2_opt = oc_find_opt(after1, ";")
+    let cond = match semi2_opt {
+        .Some(s2) => std.text.trim(after1[0u64..s2].clone()),
+        .None => std.text.trim(after1),
+    }
+    let var = oc_first_ident(init)
+    let var_name = if var.len() > 0u64 { var } else { oc_first_ident(cond.clone()) }
+    if var_name.len() == 0u64 {
+        return ("", false)
+    }
+    let eq_opt = oc_find_opt(init, "=")
+    let .Some(eq) = eq_opt else {
+        return (var_name, true)
+    }
+    let start_txt = std.text.trim(init[eq + 1u64..init.len()].clone())
+    let .Some(start_val) = parse_i64_opt(start_txt) else {
+        return (var_name, true)
+    }
+    let cmp_idx: i64 = -1i64
+    let cmp_len: u64 = 1u64
+    let i: u64 = 0u64
+    while i < cond.len() {
+        let b = cond.byte(i)
+        if b == 60u8 || b == 62u8 {
+            cmp_idx = i.to_i64()
+            if i + 1u64 < cond.len() && cond.byte(i + 1u64) == 61u8 {
+                cmp_len = 2u64
+            }
+            break
+        }
+        i = i + 1u64
+    }
+    if cmp_idx < 0i64 {
+        return (var_name, true)
+    }
+    let ci = cmp_idx.to_u64()
+    let cmp = cond[ci..ci + cmp_len].clone()
+    let lhs = std.text.trim(cond[0u64..ci].clone())
+    let rhs = std.text.trim(cond[ci + cmp_len..cond.len()].clone())
+    if oc_first_ident(lhs) != var_name {
+        return (var_name, true)
+    }
+    let bound_opt = parse_i64_opt(rhs)
+    let .Some(bound) = bound_opt else {
+        return (var_name, true)
+    }
+    let span: i64 = if cmp == "<" {
+        bound - start_val
+    } else if cmp == "<=" {
+        bound - start_val + 1i64
+    } else if cmp == ">" {
+        start_val - bound
+    } else {
+        start_val - bound + 1i64
+    }
+    (var_name, span >= 4i64)
+}
+
+priv fn oc_for_parse(head: str) -> (str, bool) {
+    let h = std.text.trim(head.clone())
+    let rest = if h.len() >= 3u64 { std.text.trim_start(h[3u64..h.len()].clone()) } else { "" }
+    if rest.starts_with("((") {
+        return oc_c_for_parse(h)
+    }
+    let toks = oc_shell_words(h)
+    if toks.len() < 2u64 {
+        return ("", false)
+    }
+    let var = oc_trim_quotes(toks[1u64].clone())
+    let in_idx: i64 = -1i64
+    let t: u64 = 2u64
+    while t < toks.len() {
+        if oc_trim_quotes(toks[t].clone()) == "in" {
+            in_idx = t.to_i64()
+            break
+        }
+        t = t + 1u64
+    }
+    if in_idx < 0i64 {
+        return (var, true)
+    }
+    let list_toks = Vec.new<str>()
+    let j: u64 = in_idx.to_u64() + 1u64
+    while j < toks.len() {
+        list_toks.push(oc_trim_quotes(toks[j].clone()))
+        j = j + 1u64
+    }
+    let dynamic = false
+    let ints = Vec.new<i64>()
+    for tok in list_toks {
+        if tok.len() == 0u64 {
+            continue
+        }
+        if std.text.contains(tok, "$") || std.text.contains(tok, "`") || std.text.contains(tok, "..") {
+            dynamic = true
+            continue
+        }
+        match parse_i64_opt(tok) {
+            .Some(v) => ints.push(v),
+            .None => return (var, false),
+        }
+    }
+    if dynamic {
+        return (var, true)
+    }
+    let n = ints.len()
+    if n <= 1u64 {
+        return (var, false)
+    }
+    if n == 2u64 {
+        let g = ints[1u64] - ints[0u64]
+        return (var, g == 1i64 || g == -1i64)
+    }
+    if n >= 5u64 {
+        let distinct = Vec.new<i64>()
+        let di: u64 = 0u64
+        while di < ints.len() {
+            let x = ints[di]
+            if !distinct.contains(x) {
+                distinct.push(x)
+            }
+            di = di + 1u64
+        }
+        if distinct.len() >= 5u64 {
+            return (var, true)
+        }
+    }
+    if n >= 4u64 {
+        let first_gap = ints[1u64] - ints[0u64]
+        let uniform = first_gap != 0i64
+        let k: u64 = 1u64
+        while k + 1u64 < n {
+            if ints[k + 1u64] - ints[k] != first_gap {
+                uniform = false
+                break
+            }
+            k = k + 1u64
+        }
+        if uniform {
+            return (var, true)
+        }
+    }
+    if n == 3u64 {
+        let g1 = ints[1u64] - ints[0u64]
+        let g2 = ints[2u64] - ints[1u64]
+        if g1 == g2 && (g1 == 1i64 || g1 == -1i64) {
+            return (var, true)
+        }
+    }
+    (var, false)
+}
+
+pub fn oc_loops_over_frames(cmd: str) -> bool {
+    let lower = std.text.ascii_lower_str(cmd)
+    let loop_kinds = Vec.new<u32>()
+    let loop_vars = Vec.new<str>()
+    let loop_flags = Vec.new<bool>()
+    let loop_in_body = Vec.new<bool>()
+    let loop_missing = Vec.new<bool>()
+    let loop_renders = Vec.new<bool>()
+    for item in shell_lines(lower) {
         if !item.0 {
             continue
         }
-        for seg in oc_split_shell_segments(item.1) {
-            let head = std.text.trim(seg)
-            while head.starts_with("do ") {
-                head = head[3u64..head.len()].clone()
+        for raw_seg in oc_loop_segments(item.1) {
+            let parsed_seg = oc_loop_head_segment(raw_seg.clone())
+            let saw_do = parsed_seg.0
+            let head = std.text.trim(parsed_seg.1.clone())
+            if saw_do && loop_kinds.len() > 0u64 {
+                let top = loop_kinds.len() - 1u64
+                loop_in_body[top] = true
             }
-            head = std.text.trim_start(head)
-            let is_for = head.starts_with("for ")
-            let is_while = head.starts_with("while ")
-            let is_until = head.starts_with("until ")
+            if head.len() == 0u64 {
+                continue
+            }
+            if head == "done" || head.starts_with("done ") {
+                if loop_kinds.len() > 0u64 {
+                    let top = loop_kinds.len() - 1u64
+                    if loop_missing[top] && loop_renders[top] {
+                        return true
+                    }
+                    loop_kinds.truncate(top)
+                    loop_vars.truncate(top)
+                    loop_flags.truncate(top)
+                    loop_in_body.truncate(top)
+                    loop_missing.truncate(top)
+                    loop_renders.truncate(top)
+                }
+                continue
+            }
+            let is_for = head.starts_with("for ") || head == "for"
+            let is_while = head.starts_with("while ") || head == "while"
+            let is_until = head.starts_with("until ") || head == "until"
             if is_for || is_while || is_until {
-                depth = depth + 1u32
-                if !is_for && oc_renders_seg(head) {
+                let kind: u32 = if is_for { 0u32 } else { 1u32 }
+                let var = ""
+                let flag = false
+                if is_for {
+                    let parsed_for = oc_for_parse(head.clone())
+                    var = parsed_for.0
+                    flag = parsed_for.1
+                }
+                loop_kinds.push(kind)
+                loop_vars.push(var.clone())
+                loop_flags.push(flag)
+                loop_in_body.push(false)
+                loop_missing.push(oc_mentions_missing(head.clone()))
+                loop_renders.push(false)
+                continue
+            }
+            let renders = oc_renders_seg(head.clone())
+            let discovery = oc_is_discovery_cmd(head.clone())
+            if renders && !discovery {
+                let has_render = head.contains("render.frame")
+                let has_missing = oc_mentions_missing(head.clone())
+                let k: u64 = 0u64
+                while k < loop_kinds.len() {
+                    if loop_in_body[k] {
+                        if has_missing {
+                            loop_missing[k] = true
+                        }
+                        if has_render {
+                            loop_renders[k] = true
+                        }
+                        if loop_missing[k] && loop_renders[k] {
+                            return true
+                        }
+                        if has_render {
+                            if loop_kinds[k] == 1u32 {
+                                if oc_frame_value_has_var(head.clone()) {
+                                    return true
+                                }
+                            } else {
+                                if loop_flags[k] && oc_frame_refs_var(head.clone(), loop_vars[k].clone()) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+                if head.starts_with("xargs ") {
                     return true
                 }
-            } else if head.starts_with("done") {
-                if depth > 0u32 {
-                    depth = depth - 1u32
-                }
-            } else if (depth > 0u32 || head.starts_with("xargs ")) && oc_renders_seg(head) && !oc_is_discovery_cmd(head) {
-                return true
             }
         }
     }

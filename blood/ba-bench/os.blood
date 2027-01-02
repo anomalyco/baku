@@ -71,6 +71,10 @@ pub shareable extern service BenchOs {
     fn signal_pid(pid: u32, sig_kind: i32) -> i32 = "ba_bos_signal_pid"
     fn signal_pgrp(pgid: u32, sig_kind: i32) -> i32 = "ba_bos_signal_pgrp"
     fn proc_alive(pid: u32) -> i32 = "ba_bos_proc_alive"
+    fn loadavg1() -> f64 = "ba_bos_loadavg1"
+    fn proc_list_pids(mut out: [u32]) -> u64 = "ba_bos_proc_list_pids"
+    fn procargs2(pid: u32, mut out: [u8]) -> i64 = "ba_bos_procargs2"
+    fn proc_ppid_zombie(pid: u32, mut out_zombie: i32) -> i64 = "ba_bos_proc_ppid_zombie"
 
     fn uds_connect(path: [u8]) -> i64 = "ba_bos_uds_connect"
     fn uds_pair(mut out_a: i64, mut out_b: i64) -> i32 = "ba_bos_uds_pair"
@@ -315,6 +319,64 @@ pub fn os_host_arch_str() -> str needs { BenchOs } {
     if a == 0i32 { "x86_64" }
     else if a == 1i32 { "aarch64" }
     else { "unknown" }
+}
+
+pub fn os_load_average_1m() -> f64 needs { BenchOs } {
+    BenchOs.loadavg1()
+}
+
+pub fn os_proc_list_pids() -> Vec<u32> needs { BenchOs } {
+    let probe = Vec.filled(0u64, 0u32)
+    let total = BenchOs.proc_list_pids(mut probe)
+    if total == 0u64 {
+        return Vec.new<u32>()
+    }
+    let cap = total
+    loop {
+        let buf = Vec.filled(cap, 0u32)
+        let got = BenchOs.proc_list_pids(mut buf)
+        if got < cap {
+            buf.truncate(got)
+            return buf
+        }
+        let probe2 = Vec.filled(0u64, 0u32)
+        let now = BenchOs.proc_list_pids(mut probe2)
+        if now <= cap {
+            buf.truncate(got)
+            return buf
+        }
+        cap = now
+    }
+}
+
+pub fn os_procargs2(pid: u32) -> Option<Vec<u8>> needs { BenchOs } {
+    let probe = Vec.filled(0u64, 0u8)
+    let argmax = BenchOs.procargs2(pid, mut probe)
+    if argmax <= 0i64 {
+        return .None
+    }
+    let cap = argmax.to_u64()
+    let buf = Vec.filled(cap, 0u8)
+    let got = BenchOs.procargs2(pid, mut buf)
+    if got <= 0i64 {
+        return .None
+    }
+    let n = got.to_u64()
+    if n > cap {
+        buf.truncate(cap)
+    } else {
+        buf.truncate(n)
+    }
+    .Some(buf)
+}
+
+pub fn os_proc_ppid_zombie(pid: u32) -> Option<(u32, bool)> needs { BenchOs } {
+    let zombie: i32 = 0i32
+    let ppid = BenchOs.proc_ppid_zombie(pid, mut zombie)
+    if ppid < 0i64 {
+        return .None
+    }
+    .Some((ppid.to_u32(), zombie != 0i32))
 }
 
 pub fn os_host_os_str() -> str {

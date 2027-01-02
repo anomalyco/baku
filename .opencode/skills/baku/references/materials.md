@@ -15,7 +15,7 @@ s.plane("Deck",5.0,3.0)?.mat(deck)?
 - Plane has UVs. For `s.mesh(name,xyz,indices)?`, supply packed XYZ and zero-based triangles, then `.uv(uv)?` with one UV pair **per corner**, in index order. Imported active UVs travel with the asset. Use `.noise(scale,bump)` for procedural relief without UVs.
 - `Pbr` exposes `aniso`, `sss`, `transmission`, `emission`, `emission_strength` and `thin_wall` (0/1). A closed volume absorbs per channel at `(1 − volume_absorption_color) × volume_absorption_density`. Scattering is `volume_scatter_color × volume_scatter_density`; both are per metre. Test thickness against a bright edge. An open interface has no reliable exit hit.
 - For simulated liquids start with [native optics](fluid.md). An explicit material replaces the whole layered look, including the rain alpha shader.
-- Material glTF extras persist in `.blend` and `.glb`/`.gltf`: `m.set_extra_json(json)?` merges a JSON object, `m.replace_extras_json(json)?` replaces it, `m.clear_extras()?`, `m.remove_extra(key)?`, `m.extras_json()?`, and typed `m.set_extra_f32/i64/bool/str/vec3/vec4(key,value)?`.
+- Material glTF extras persist in `.blend` and `.glb`/`.gltf`: `m.set_extra_json(json)?` merges top-level keys, `m.replace_extras_json(json)?` replaces the object, `m.clear_extras()?`, `m.remove_extra(key)?`, `m.extras_json()?`, and typed `m.set_extra_f32(key, f32)?`, `set_extra_i64(key, i64)?`, `set_extra_bool(key, bool)?`, `set_extra_str(key, str)?`, `set_extra_vec3(key, [f32; 3])?`, `set_extra_vec4(key, [f32; 4])?`. Non-empty keys, finite floats, JSON object only.
 
 ## Snow look
 
