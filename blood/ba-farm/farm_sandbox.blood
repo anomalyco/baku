@@ -536,7 +536,7 @@ pub fn gpu_abi_compatible(home: Bsg1Profile, worker: Bsg1Profile, allow_mixed: b
     }
     if !hash32_eq(home.bsg1_schema_hash, worker.bsg1_schema_hash) { return .Err("abi_mismatch: bsg1_schema_hash differs between home and worker") }
     if !hash32_eq(home.ocio_hash, worker.ocio_hash) { return .Err("abi_mismatch: ocio_hash differs between home and worker") }
-    if !allow_mixed && home.gpu != worker.gpu {
+    if !allow_mixed && worker.gpu != "CPU" && home.gpu != worker.gpu {
         return .Err("abi_mismatch: gpu backend home=${home.gpu} worker=${worker.gpu} (mixed profiles disabled)")
     }
     .Ok(())

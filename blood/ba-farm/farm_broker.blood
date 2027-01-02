@@ -300,18 +300,17 @@ pub fn broker_start_render(mut st: BrokerState, run_id: Id16, spec: RunSpec, man
             .Ok(wid) => {
                 let .Some(pi) = bk_peer_index(st, wid) else { return .Err(bk_refuse_worker("worker_offline", "pinned worker is offline", "Start or resume the worker.", wid)) }
                 let p = st.peers[pi].clone()
+                if !p.devices.contains(spec.recipe.device) {
+                    return .Err(bk_refuse_worker("no_compatible_worker", "pinned worker lacks requested device", "Choose a compatible worker or pass --device CPU.", wid)) }
                 if p.max_scene_bytes is .Some(mx) && scene_bytes > mx { return .Err(bk_quota_refusal(hex_32(wid), scene_bytes, mx)) }
                 if !broker_waiter_ready(st, wid, spec.session.clone(), waiter_id.clone()) {
                     return .Err(bk_refuse_worker("worker_busy", "pinned worker is reserved for an earlier queued caller", "Wait for the earlier queued render and retry.", wid)) }
                 let ins = st.sched.inspect_worker(wid)
                 if broker_peer_has_active_pinned(st, wid) || ins.state == .Busy || ins.active_leases > 0u64 || ins.state == .Draining || ins.state == .Yielded || ins.yielded {
                     let reason = if ins.state == .Yielded || ins.yielded { "local_priority".clone() } else { "worker_busy".clone() }
-                    return .Err(bk_refuse_worker(reason, "pinned worker is busy or yielded", "Wait for the worker to become idle and retry.", wid))
-                }
-                pinned = .Some(wid)
-            },
-            .Err(r) => return .Err(r),
-        }
+                    return .Err(bk_refuse_worker(reason, "pinned worker is busy or yielded", "Wait for the worker to become idle and retry.", wid)) }
+                pinned = .Some(wid) },
+            .Err(r) => return .Err(r), }
     }
     if pinned is .Some(_) { skip_home = true }
     let mixed = match st.policy.mixed { .Some(v) => v, .None => false }; let allow_cloud = cloud_only_eff || consume_id is .Some(_)

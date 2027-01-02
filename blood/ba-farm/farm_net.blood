@@ -22,9 +22,6 @@ priv linear struct fn_Init {
 priv linear enum fn_WaitStart {
     Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done
 }
-priv linear enum fn_LoopWait {
-    Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done
-}
 priv fn fn_peer_new(peer: [u8; 32]) -> fn_Peer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     fn_Peer { peer, p2p_id: p2p_core.mc_ed25519_peer_id(peer), pub_known: true, ep_id: .None, connected: false, conn_gen: 0u64, is_relay: false, direct: .None,
         dial_routes: Vec.new<Route>(), tx: net_tx_new(), registered: Set.new<u64>(),
@@ -260,8 +257,8 @@ priv fn fn_reactor_body(move init: fn_Init) -> () needs { std.sys.Net, std.sys.P
         match move mfd { .Some(fd) => { fn_mdns_poll_fd(mut rs, fd, now2); let old_fd = std.mem.replace(mut rs.mdns_fd, Option.Some(move fd));
             match move old_fd { .Some(of) => mdns_close(move of), .None => () } }, .None => () }
         let stop = std.sync.Shared.with_mutex(rs.state, { g => g.shutting_down }); if stop || rs.shutting_down { exit = true; break }
-        let step = std.sync.Shared.with_mutex(rs.state, { mut g => if g.shutting_down || g.work_gen != rs.seen_gen { fn_LoopWait.Done } else { g.bell_waiters += 1u64;
-            fn_LoopWait.Wait { bell: std.sync.Shared.share(g.bell) } } }); match move step { .Wait { bell } => net_wait_bell(move bell, NET_POLL_TICK_NS), .Done => () } }
+        let busy = std.sync.Shared.with_mutex(rs.state, { g => g.shutting_down || g.work_gen != rs.seen_gen })
+        if !busy { net_poll_wait(mut rs.ep, NET_POLL_TICK_NS) } }
     fn_shutdown(move rs)
 }
 

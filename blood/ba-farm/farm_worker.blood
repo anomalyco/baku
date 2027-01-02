@@ -398,7 +398,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             std.sync.Shared.release_mutex(move progress); std.sync.Shared.release_mutex(move auth)
             std.sync.Shared.release_mutex_with(move slot, { move s => wk_slot_drop(move s) })
             return WorkerExit.Error { msg: "cannot start worker executor thread".clone() } }, }
-    let authed = false; let ever_accepted = false; let helloSent = false; let invite_token = cfg.invite_token.clone()
+    let authed = false; let ever_accepted = false; let helloSent = false; let home_gen = 0u64; let invite_token = cfg.invite_token.clone()
     let heartbeat_ms = DEFAULT_HEARTBEAT_MS; let lease_window_ms = DEFAULT_LEASE_MS; let expires_at_s = cfg.expires_at_s
     let backoff_ms = 250u64; let next_dial_ms = 0u64; let next_hb_ms = 0u64; let next_lp_ms = 0u64
     let next_pub_ms = 0u64; let next_claim_ms = 0u64; let last_ctrl_ms = now_mono_ms()
@@ -408,14 +408,14 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
         if wk_flag(stop) { exit_kind = Option.Some(WorkerExit.Stopped); break }
         let now_ns = std.sys.Clock.now(); let now = now_ns / 1000000u64; let now_s = now_unix_s()
         match net.recv_control(20u64) {
-            .Some(NetCtrlEvent.PeerConnected { peer, conn_gen: _ }) => if ct_eq_32(peer, home_id) {
-                last_ctrl_ms = now_mono_ms(); backoff_ms = 250u64; helloSent = false },
-            .Some(NetCtrlEvent.PeerDisconnected { peer, conn_gen: _, reason: _ }) => if ct_eq_32(peer, home_id) {
-                let hello_pending = helloSent
-                authed = false; helloSent = false; claim_inflight = false; next_dial_ms = now + backoff_ms
+            .Some(NetCtrlEvent.PeerConnected { peer, conn_gen }) => if ct_eq_32(peer, home_id) {
+                home_gen = conn_gen; last_ctrl_ms = now_mono_ms(); backoff_ms = 250u64; helloSent = false },
+            .Some(NetCtrlEvent.PeerDisconnected { peer, conn_gen, reason }) => if ct_eq_32(peer, home_id) && (home_gen == 0u64 || conn_gen == home_gen) {
+                let hello_pending = helloSent; let replaced = reason == "connection replaced by peer"
+                home_gen = 0u64; authed = false; helloSent = false; claim_inflight = false; next_dial_ms = if replaced { now } else { now + backoff_ms }
                 wk_request_close(slot, true, true)
-                backoff_ms = if backoff_ms > 2500u64 { 5000u64 } else { backoff_ms * 2u64 }
-                if cfg.ephemeral && !ever_accepted && invite_token.len() > 0u64 {
+                if !replaced { backoff_ms = if backoff_ms > 2500u64 { 5000u64 } else { backoff_ms * 2u64 } }
+                if !replaced && cfg.ephemeral && !ever_accepted && invite_token.len() > 0u64 {
                     if hello_pending { exit_kind = Option.Some(WorkerExit.AuthRejected { code: "unauthorized".clone(),
                         reason: "home disconnected before hello ack".clone() }) }
                     else { unacked_disconnects = sat_add_u64(unacked_disconnects, 1u64)
@@ -554,7 +554,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             if cfg.policy.mdns { let md = net.mdns_routes(home_id); for i in 0..md.len() { routes.push(md[i].clone()) } }
             net.dial(EndpointAddr { id: Hash32 { raw: home_id }, routes: routes })
             next_dial_ms = now + backoff_ms; backoff_ms = if backoff_ms > 2500u64 { 5000u64 } else { backoff_ms * 2u64 } }
-        if net.is_connected(home_id) && !helloSent {
+        if home_gen != 0u64 && net.is_connected(home_id) && !helloSent {
             if wk_send_hello(cfg, cas, net, home_id, invite_token, ext_caps.clone()) { helloSent = true; last_ctrl_ms = now_mono_ms() } }
         if authed && net.is_connected(home_id) && lease_window_ms > 0u64 {
             let sil_lease = if lease_window_ms > std.u64.MAX / 2u64 { std.u64.MAX } else { lease_window_ms * 2u64 }
@@ -565,7 +565,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                 wk_request_close(slot, true, true) } }
         if now >= next_hb_ms {
             next_hb_ms = now + heartbeat_ms
-            if net.is_connected(home_id) { let nonce = next_req_id; next_req_id = sat_add_u64(next_req_id, 1u64)
+            if authed && net.is_connected(home_id) { let nonce = next_req_id; next_req_id = sat_add_u64(next_req_id, 1u64)
                 let _ = net.send_control(home_id, wire_encode_control(ControlMsg.Ping { nonce: nonce })) }
             if authed { let _ = std.sync.Shared.with_mutex(slot, { mut s => { if s.outbox_frames > 0u64 { s.flush_req = true }; true } }); match active { .Some(a) => if !a.dropped {
                 let pr = wk_prog_get(progress)

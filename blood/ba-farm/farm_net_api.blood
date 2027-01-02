@@ -47,7 +47,7 @@ pub linear struct FarmNet { priv state: std.sync.Shared<std.sync.Mutex<NetShared
 
 priv linear enum fna_CtrlStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done { ev: Option<NetCtrlEvent> } }
 priv linear enum fna_AcceptStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done { item: Option<(u64, [u8; 32])> } }
-priv linear enum fna_RecvStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Data { bytes: Vec<u8> }, Eof, Reset, Timeout }
+priv linear enum fna_RecvStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Data { bytes: Vec<u8>, wake: bool }, Eof, Reset, Timeout }
 priv linear enum fna_SendStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Ok, Err { msg: str } }
 priv linear enum fna_BoolStep { Wait { bell: std.sync.Shared<std.sync.WaitFlag> }, Done { ok: bool } }
 
@@ -206,8 +206,9 @@ pub fn NetHandle.stream_recv(net: NetHandle, stream_id: u64, timeout_ms: u64) ->
             let old = std.Map.remove(mut g.streams, stream_id); let .Some(s) = move old else { return fna_RecvStep.Reset }
             if s.reset { return fna_RecvStep.Reset }
             match s.rx.pop_front() {
-                .Some(b) => { let n = b.len(); if n >= s.rx_bytes { s.rx_bytes = 0u64 } else { s.rx_bytes -= n }; std.Map.insert(mut g.streams, stream_id, move s);
-                    fna_RecvStep.Data { bytes: b } }
+                .Some(b) => { let was_full = s.rx_bytes >= NET_STREAM_RX_WINDOW; let n = b.len(); s.rx_bytes = if n >= s.rx_bytes { 0u64 } else { s.rx_bytes - n };
+                    let wake = was_full && s.rx_bytes < NET_STREAM_RX_WINDOW; if wake { net_notify_locked(mut g) }; std.Map.insert(mut g.streams, stream_id, move s);
+                    fna_RecvStep.Data { bytes: b, wake } }
                 .None => {
                     let eof = s.remote_eof
                     if eof {
@@ -220,7 +221,7 @@ pub fn NetHandle.stream_recv(net: NetHandle, stream_id: u64, timeout_ms: u64) ->
                         fna_RecvStep.Wait { bell: std.sync.Shared.share(g.bell) } } } }
         })
         match move step {
-            .Data { bytes } => return StreamRecv.Data(bytes), .Eof => return StreamRecv.Eof, .Reset => return StreamRecv.Reset,
+            .Data { bytes, wake } => { if wake { net_wake_reactor(net.state) }; return StreamRecv.Data(bytes) }, .Eof => return StreamRecv.Eof, .Reset => return StreamRecv.Reset,
             .Timeout => return StreamRecv.Timeout, .Wait { bell } => net_wait_bell(move bell, fna_wait_ns(deadline, has_dl))
         } } }
 

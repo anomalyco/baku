@@ -75,3 +75,25 @@ pub fn net_local_routes(policy: FarmPolicy, port: u16, local_v4: Vec<[u8;
                     if !dup { out.push(Route.Ipv4 { octets, port: sa.port }) } }, .V6 { octets } => out.push(Route.Ipv6 { octets, port: sa.port }) } } }
     out
 }
+
+pub fn net_poll_wait(mut ep: p2p_endpoint.Endpoint, cap_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
+    let now = std.sys.Clock.now()
+    let wait_ns = match p2p_endpoint.me_next_deadline_ns(ep) {
+        .Some(d) => if d <= now { 0u64 } else { std.num.min(cap_ns, d - now) },
+        .None => cap_ns,
+    }
+    if wait_ns == 0u64 { return }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+    let got: u64 = try { std.sys.Poll.wait(mut ep.poller, mut events, .Some(wait_ns))? } catch { _ => 0u64 }
+    if got == 0u64 { return }
+    let now2 = std.sys.Clock.now()
+    let u4tok = match ep.udp4 { .Some(s4) => s4.token, .None => 0u64 }
+    let u6tok = match ep.udp6 { .Some(s6) => s6.token, .None => 0u64 }
+    for ev in events {
+        let sevs = p2p_endpoint.me_sig_on_poll(mut ep.sig, ev, mut ep.poller, now2)
+        if !sevs.is_empty() { p2p_endpoint.me_handle_sig_events(mut ep, move sevs, now2) }
+        if u4tok != 0u64 && ev.token.raw == u4tok && ev.writable { p2p_endpoint.me_udp_flush_ep(mut ep, false) }
+        else if u6tok != 0u64 && ev.token.raw == u6tok && ev.writable { p2p_endpoint.me_udp_flush_ep(mut ep, true) }
+    }
+}
