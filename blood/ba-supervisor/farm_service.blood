@@ -390,7 +390,7 @@ priv fn fsvc_trusted_exe(raw: str) -> Result<str, str> needs { SupOs, std.sys.Fs
         .Some(b) => b.to_vec(),
         .None => Vec.new<u8>()
     }
-    let want = std.bytes.of_str("ba-daemon")
+    let want = std.bytes.of_str("ba")
     let same = stem_bytes.len() == want.len()
     if same {
         let si: u64 = 0u64
@@ -403,7 +403,7 @@ priv fn fsvc_trusted_exe(raw: str) -> Result<str, str> needs { SupOs, std.sys.Fs
         }
     }
     if !same {
-        return .Err("the daemon executable ${canonical} is not named ba-daemon; install the ba-daemon binary and pass that path")
+        return .Err("the daemon executable ${canonical} is not named ba; install the ba binary and pass that path")
     }
     let parent = match std.path.parent_view_in(std.path.host_flavor(), canonical.clone()) {
         .Some(v) => v.to_owned(),
@@ -465,7 +465,7 @@ priv fn fsvc_render_systemd(exe: str, role: FsvcRole) -> Result<str, str> {
     out.push("\n")
     out.push("[Service]\n")
     out.push("Type=simple\n")
-    out.push("ExecStart=${exec} ${fsvc_role_flag(role)} --resume\n")
+    out.push("ExecStart=${exec} daemon serve ${fsvc_role_flag(role)} --resume\n")
     out.push("Restart=on-failure\n")
     out.push("RestartSec=5s\n")
     out.push("TimeoutStopSec=20s\n")
@@ -498,6 +498,8 @@ priv fn fsvc_render_launchd(exe: str, role: FsvcRole) -> Result<str, str> {
     out.push("<key>ProgramArguments</key>\n")
     out.push("<array>\n")
     out.push("<string>${exe_x}</string>\n")
+    out.push("<string>daemon</string>\n")
+    out.push("<string>serve</string>\n")
     out.push("<string>${flag_x}</string>\n")
     out.push("<string>--resume</string>\n")
     out.push("</array>\n")
@@ -530,7 +532,7 @@ priv fn fsvc_render_windows_task(exe: str, role: FsvcRole, user: str) -> Result<
     let uri = fsvc_xml_escape("\\${name}")?
     let command = fsvc_xml_escape(exe)?
     let user_x = fsvc_xml_escape(user)?
-    let arguments = fsvc_xml_escape("${fsvc_role_flag(role)} --resume")?
+    let arguments = fsvc_xml_escape("daemon serve ${fsvc_role_flag(role)} --resume")?
     let out = ""
     out.push("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n")
     out.push("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n")

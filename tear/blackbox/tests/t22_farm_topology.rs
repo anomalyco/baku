@@ -465,10 +465,10 @@ fn p_bb_22_1_identity_generation_persistence_and_permissions() {
     // or rewrite the key: both come from XDG_CONFIG_HOME, not the binary folder.
     let alt_dir = node.sb.root.join("alt-bin");
     fs::create_dir_all(&alt_dir).expect("alt bin dir");
-    let alt_daemon = alt_dir.join("ba-daemon");
-    std::os::unix::fs::symlink(&node.sb.bins.daemon, &alt_daemon).expect("symlink daemon");
+    let alt_daemon = alt_dir.join("ba");
+    std::os::unix::fs::symlink(&node.sb.bins.daemon, &alt_daemon).expect("symlink ba");
     let mut cmd = node.sb.command(&alt_daemon);
-    cmd.args(["--farm-admin", "id"]);
+    cmd.args(["daemon", "serve", "--farm-admin", "id"]);
     let alt_out = run_command(cmd, None, Duration::from_secs(30)).expect("run alt daemon");
     alt_out.assert_ok("P-BB-22-1");
     assert_eq!(

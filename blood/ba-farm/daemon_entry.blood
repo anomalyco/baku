@@ -2320,6 +2320,8 @@ priv fn dentry_restart_to(target: str, mode_flag: str, flags: Vec<str>) -> i32 n
     }
     let argv = Vec.new<str>()
     argv.push(target.clone())
+    argv.push("daemon".clone())
+    argv.push("serve".clone())
     argv.push(mode_flag.clone())
     argv.push("--resume".clone())
     for f in flags {

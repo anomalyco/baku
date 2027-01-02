@@ -260,7 +260,7 @@ fn worker_broker_pid(node: &FarmNode) -> Option<u32> {
     node.broker_pids().into_iter().find(|pid| {
         runtime.contains(pid) && {
             let cmd = pid_command(*pid);
-            cmd.contains("ba-daemon") && cmd.contains("--farm-worker")
+            (cmd.contains("daemon serve") || cmd.contains("daemon\0serve") || cmd.contains("ba-daemon")) && cmd.contains("--farm-worker")
         }
     })
 }

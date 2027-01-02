@@ -213,7 +213,7 @@ installations start no farm services.
 ### Idle checkpoints
 
 At idle timeout a GPU-enabled session parks an eligible scene and exits.
-`ba-daemon --park-on-idle` opts a CPU-only session into this behavior.
+`ba daemon serve --park-on-idle` opts a CPU-only session into this behavior.
 Other idle sessions shut down. `idle_shutdown_secs: 0` disables the timer.
 Save first: unparkable unsaved changes will be lost.
 

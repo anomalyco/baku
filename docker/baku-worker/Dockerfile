@@ -74,12 +74,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates clang fonts-dejavu-core libatomic1 libc6-dev libdrm2 libegl1 \
         libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 lld zlib1g \
     && rm -rf /var/lib/apt/lists/*
-# Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache the Cycles worker/kernels across Rust/Blood-only updates.
+# Split /opt/baku into parallel layers so cloud hosts pull concurrently and cache the Cycles worker/kernels across Blood-only updates.
 COPY --from=verify /opt/baku/lib/cycles /opt/baku/lib/cycles
 COPY --from=verify /opt/baku/lib/edit /opt/baku/lib/edit
 COPY --from=verify /opt/baku/lib/license /opt/baku/lib/license
-COPY --from=verify /opt/baku/lib/libba_ffi.so /opt/baku/lib/libba_ffi.so
 COPY --from=verify /opt/baku/LICENSE /opt/baku/LICENSE
+COPY --from=verify /opt/baku/THIRD_PARTY_NOTICES.md /opt/baku/THIRD_PARTY_NOTICES.md
 COPY --from=verify /opt/baku/skills /opt/baku/skills
 COPY --from=verify /opt/baku/bindings /opt/baku/bindings
 COPY --from=verify /opt/baku/bin /opt/baku/bin
@@ -115,7 +115,10 @@ USER 10001:10001
 WORKDIR /home/baku
 RUN <<'CHECK'
 set -eu
-test -s /opt/baku/lib/libba_ffi.so
+test ! -e /opt/baku/lib/libba_ffi.so
+test ! -e /opt/baku/bin/ba-daemon
+test -s /opt/baku/LICENSE
+test -s /opt/baku/THIRD_PARTY_NOTICES.md
 test -x /opt/blood/blood
 blood --version >/dev/null
 command -v clang >/dev/null
@@ -128,8 +131,6 @@ if [ -e /opt/baku/lib/cycles/ba-blood-cycles-worker ]; then
 fi
 missing=$(env -u LD_LIBRARY_PATH ldd \
     /opt/baku/bin/ba \
-    /opt/baku/bin/ba-daemon \
-    /opt/baku/lib/libba_ffi.so \
     /opt/baku/lib/cycles/ba-cycles-worker \
     /opt/blood/blood \
     | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')
@@ -153,7 +154,7 @@ for kernel in "$kernels"/kernel_optix*.ptx.zst "$kernels"/kernel_compute_*.ptx.z
 done
 version=$(ba --version)
 case "$version" in *-dirty*) exit 1 ;; "ba $BAKU_VERSION "*) ;; *) exit 1 ;; esac
-daemon=$(ba-daemon --help)
+daemon=$(ba daemon serve --help)
 printf '%s\n' "$daemon" | grep -Fxq "ba-daemon $BAKU_VERSION"
 help=$(ba worker --help)
 printf '%s\n' "$help" | grep -Fq 'ba worker join --token --ephemeral' || {

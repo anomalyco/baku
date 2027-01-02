@@ -686,11 +686,13 @@ static int cm_spawn_worker_locked(CloudMock *m, int idx, const char *token) {
             const char *v = getenv(pass[i]);
             if (v && *v) setenv(pass[i], v, 1);
         }
-        char *argv[4];
+        char *argv[6];
         argv[0] = m->daemon;
-        argv[1] = "--farm-worker";
-        argv[2] = "--ephemeral";
-        argv[3] = NULL;
+        argv[1] = "daemon";
+        argv[2] = "serve";
+        argv[3] = "--farm-worker";
+        argv[4] = "--ephemeral";
+        argv[5] = NULL;
         execv(m->daemon, argv);
         _exit(127);
     }

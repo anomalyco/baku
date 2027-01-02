@@ -759,7 +759,7 @@ fn p_bb_02_4_boot_stage_ready_cli_flags_and_exit_codes() {
     let help = run_daemon_cli(&sb, &["--help"]);
     help.assert_exit("P-BB-02-4 help", 0);
     assert!(
-        help.stdout.contains("Usage: ba-daemon"),
+        help.stdout.contains("Usage: ba daemon serve"),
         "P-BB-02-4 help output: {}",
         help.summary()
     );

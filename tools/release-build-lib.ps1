@@ -200,11 +200,19 @@ function Test-Sdk([string] $Sdk) {
     if ($headers -cmatch '\b_?(Py[A-Z_]|BPY_|boost.*python)' -or $headers -match 'python.*\.dll') {
         throw 'Python symbols or dependencies'
     }
-    foreach ($symbol in 'ba_last_error', 'ba_bytes_free', 'ba_scene_new', 'ba_fluid_step_ns', 'ba_render_bsg1_with_options') {
+    foreach ($symbol in 'ba_last_error', 'ba_bytes_free', 'ba_scene_new', 'ba_host_api', 'ba_host_lookup', 'ba_fluid_step_ns', 'ba_render_bsg1_with_options') {
         # With a local PDB, dumpbin appends " = name" to the export.
         if (!($headers -cmatch "^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+$symbol(\s+=\s+$symbol)?\s*$")) {
             throw "Missing export $symbol"
         }
+    }
+    $dllText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($dll))
+    if ($dllText.Contains('BAKU_FARM_MOCK_HTTP')) {
+        throw "SDK library contains BAKU_FARM_MOCK_HTTP: $dll"
+    }
+    foreach ($doc in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSE-DejaVu.txt', 'include\baku.h') {
+        $docItem = Get-Item -LiteralPath (Join-Path $Sdk $doc) -ErrorAction SilentlyContinue
+        if (!$docItem -or $docItem.PSIsContainer -or !$docItem.Length) { throw "Missing or empty $doc in SDK" }
     }
     $importLib = 'ba_ffi.dll.lib'
     if (Get-Command pkg-config.exe -ErrorAction SilentlyContinue) {
@@ -263,9 +271,17 @@ try {
         }
         $pinnedBlood = Get-PinnedBloodVersion
         $bloodBin = Resolve-Blood $pinnedBlood $temp
+        $cloudMockPath = [IO.Path]::Combine($root, 'blood', 'ba-farm', 'cloud_mock.blood')
+        if (Test-Path -LiteralPath $cloudMockPath -PathType Leaf) {
+            $cmText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($cloudMockPath))
+            if ($cmText.Contains('BAKU_FARM_MOCK_HTTP')) {
+                throw 'blood\ba-farm\cloud_mock.blood contains BAKU_FARM_MOCK_HTTP; restore it before building a release SDK'
+            }
+        }
         $bloodArgs = @('--no-color')
         $offline = ($env:BLOOD_OFFLINE -eq '1' -or $env:BLOOD_OFFLINE -eq 'true')
-        if ($offline -or $env:BLOOD_FROZEN -eq '1') { $bloodArgs += '--frozen' }
+        $hasLock = Test-Path -LiteralPath ([IO.Path]::Combine($root, 'package.lock')) -PathType Leaf
+        if ($offline -or ($hasLock -and $env:BLOOD_FROZEN -ne '0')) { $bloodArgs += '--frozen' }
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
         foreach ($dir in 'bin', 'lib\pkgconfig', 'include', 'bindings\blood') {
             New-Item -ItemType Directory -Force -Path "$stage\$dir" | Out-Null

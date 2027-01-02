@@ -84,6 +84,8 @@ priv fn dr_peer_ba_spec(peer: dr_PeerHost, args: [str]) -> CmdSpec {
 
 priv fn dr_peer_admin_spec(peer: dr_PeerHost, args: [str]) -> CmdSpec {
     let c = dr_peer_cmd(peer, peer.daemon_bin.clone())
+    c.args.push("daemon")
+    c.args.push("serve")
     c.args.push("--farm-admin")
     for a in args {
         c.args.push(a.clone())
@@ -285,6 +287,8 @@ priv fn dr_peer_worker_id(peer: dr_PeerHost) -> (str, bool) needs { ChaosOs } fa
 
 priv fn dr_peer_join_ticket(peer: dr_PeerHost, ticket: str) -> dr_JoinOutput needs { ChaosOs } fails { ChaosError } {
     let spec = dr_peer_cmd(peer, peer.daemon_bin.clone())
+    spec.args.push("daemon")
+    spec.args.push("serve")
     spec.args.push("--farm-admin")
     spec.args.push("join")
     spec.stdin_mode = IO_PIPE

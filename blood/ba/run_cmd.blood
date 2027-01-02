@@ -1098,8 +1098,25 @@ priv fn rc_compile_for_host(
         }
         .Direct { .. } | .Unavailable => {}
     }
+    let os_tuple = ba_host.os_arch()
+    let os_arch = if !os_tuple.0.is_empty() && !os_tuple.1.is_empty() {
+        "${os_tuple.0}-${os_tuple.1}"
+    } else {
+        "linux-unknown"
+    }
+    let dll_ext = dll_ext_for_os_arch(os_arch)
+    let use_direct = false
     let comp_res: Result<CompiledBlood, CompileFailure> = try {
-        let c = compile_or_cached_direct(runtime_root, source, display_name, modules, project_cwd)?
+        // Self-contained CLI release bundles omit libba_ffi and dispatch through
+        // the in-process BaHostApi* hotload shim. Local dev builds with a sibling
+        // libba_ffi (or an explicit BAKU_LIB_DIR) keep direct linking.
+        let has_ffi = try_discover_libba_ffi(dll_ext)? is .Some(_)
+        use_direct = has_ffi
+        let c = if has_ffi {
+            compile_or_cached_direct(runtime_root, source, display_name, modules, project_cwd)?
+        } else {
+            compile_or_cached_hotload(runtime_root, source, display_name, modules, project_cwd)?
+        }
         Result.Ok(move c)
     } catch {
         CompileFailure { message, fix_hint, is_toolchain } => {
@@ -1107,7 +1124,7 @@ priv fn rc_compile_for_host(
         }
     }
     match comp_res {
-        .Ok(c) => .Ok(HostCompiled { compiled: move c, is_direct: true })
+        .Ok(c) => .Ok(HostCompiled { compiled: move c, is_direct: use_direct })
         .Err(err) => {
             let hint = if err.fix_hint.is_empty() {
                 blood_compile_fix_hint(err.message.clone())

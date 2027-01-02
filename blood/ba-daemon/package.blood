@@ -1,7 +1,6 @@
 Package {
     name: "ba_daemon"
     version: "0.7.5"
-    entry: "ba_daemon.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     deps: [

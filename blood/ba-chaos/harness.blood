@@ -526,6 +526,8 @@ pub fn Harness.is_cloud_only(h: Harness) -> bool {
 pub fn Harness.issue_hold_invite(mut h: Harness, revoke_previous: bool) -> str needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
     let ttl = "${hold_invite_ttl_s(h.cfg.run.timeout_s)}"
     let spec = proc_isolated(h, h.daemon.clone())
+    spec.args.push("daemon")
+    spec.args.push("serve")
     spec.args.push("--farm-admin")
     spec.args.push("invite")
     spec.args.push(HN_HOLD_INVITE_SESSION.clone())
@@ -580,6 +582,8 @@ pub fn Harness.issue_hold_invite(mut h: Harness, revoke_previous: bool) -> str n
 
 pub fn Harness.revoke_hold_invite(h: Harness, id: str) -> () needs { ChaosOs, std.sys.Env, std.sys.Fs } {
     let spec = proc_isolated(h, h.daemon.clone())
+    spec.args.push("daemon")
+    spec.args.push("serve")
     spec.args.push("--farm-admin")
     spec.args.push("revoke")
     spec.args.push(id.clone())
@@ -694,6 +698,8 @@ pub fn Harness.resume_home_broker(mut h: Harness) -> FarmSnapshot needs { ChaosO
         return h.wait_home_broker_ready(restart_started_ms, false)?
     }
     let spec = proc_isolated(h, h.daemon.clone())
+    spec.args.push("daemon")
+    spec.args.push("serve")
     spec.args.push("--farm-home")
     spec.args.push("--resume")
     spec.stdout_mode = IO_NULL

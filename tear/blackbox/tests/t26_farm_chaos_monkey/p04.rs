@@ -1465,7 +1465,7 @@ fn p_bb_26_04_session_daemon_sigkill_mid_render_releases_workers() {
     let session_pid = non_broker[0];
     let cmd = pid_command(session_pid);
     assert!(
-        cmd.contains("ba-daemon") && !cmd.contains("--farm-home"),
+        (cmd.contains("daemon serve") || cmd.contains("daemon\0serve") || cmd.contains("ba-daemon")) && !cmd.contains("--farm-home"),
         "{prop}: session daemon pid {session_pid} has unexpected command {cmd:?}"
     );
     assert!(

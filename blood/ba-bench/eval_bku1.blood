@@ -618,6 +618,7 @@ pub fn LiveDaemon.start(runtime_dir: str, daemon_bin: str, session: str) -> Live
     let token = bk_random_token()
     let log_file = path_join(logs, "${session}.log")
     let spec = CmdSpec.new(daemon_bin)
+        .arg("daemon").arg("serve")
         .arg("--socket").arg(socket_path.clone())
         .arg("--session").arg(session)
         .arg("--idle-shutdown").arg("60")

@@ -254,13 +254,6 @@ priv fn lp_exec_plugin(
     let is_preloaded = ba_commands.jv.bool_or(payload_val, "preloaded", false)
     let preloaded_plugin_obj: Option<std.json.Value> = ba_commands.jv.get(payload_val, "preloaded_plugin")
 
-    match ensure_shared_ffi_bound() {
-        .Ok(_) => {},
-        .Err(msg) => {
-            return .Ok(lp_fail_resp("program.run: ${msg}", "", false, BA_ENGINE))
-        },
-    }
-
     let is_direct = false
     let entry_fn: u64 = 0u64
     let thread_enter_fn: u64 = 0u64
@@ -294,16 +287,34 @@ priv fn lp_exec_plugin(
         if entry_fn == 0u64 {
             return .Ok(lp_fail_resp("preloaded Blood plugin entry_fn is null", "", false, BA_INVALID_ARGUMENT))
         }
+        // Only direct-linked plugins (ba_blood_entry_direct) dispatch through a
+        // sibling shared libba_ffi; BaHostApi* hotload plugins (ba_blood_entry)
+        // call straight into this process's statically linked ba_ffi vtable.
+        if is_direct {
+            match ensure_shared_ffi_bound() {
+                .Ok(_) => {},
+                .Err(msg) => {
+                    return .Ok(lp_fail_resp("program.run: ${msg}", "", false, BA_ENGINE))
+                },
+            }
+        }
     } else {
+        // Attempt to bind a sibling shared libba_ffi before dlopen so direct-linked
+        // plugins resolve against it, but only require it if the plugin is direct.
+        let ffi_bind_err = match ensure_shared_ffi_bound() {
+            .Ok(_) => "",
+            .Err(msg) => msg,
+        }
         let out = Vec.filled<u64>(8u64, 0u64)
         let rc = FfiOs.plugin_dlopen_resolve(std.bytes.of_str(plugin_path.clone()), mut out.slice_mut(0u64, 8u64))
         if rc != 0i32 {
             let detail = last_error_string()
-            let msg = if detail.is_empty() {
+            let base = if detail.is_empty() {
                 "dlopen failed for '${plugin_path}'"
             } else {
                 detail
             }
+            let msg = if ffi_bind_err.is_empty() { base } else { "${base}; shared libba_ffi bind: ${ffi_bind_err}" }
             return .Ok(lp_fail_resp("program.run: ${msg}", "", false, BA_ENGINE))
         }
         is_direct = out[0u64] != 0u64
@@ -317,6 +328,9 @@ priv fn lp_exec_plugin(
             return .Ok(lp_fail_resp("compiled Blood library '${plugin_path}' exports neither ba_blood_entry_direct nor ba_blood_entry", "", false, BA_INVALID_ARGUMENT))
         }
         if is_direct {
+            if !ffi_bind_err.is_empty() {
+                return .Ok(lp_fail_resp("program.run: ${ffi_bind_err}", "", false, BA_ENGINE))
+            }
             let expected_tag = ba_spec.direct_abi_tag()
             if expected_tag == 0u64 {
                 return .Ok(lp_fail_resp("direct Blood plugin requires a shared libba_ffi host", "", false, BA_INVALID_ARGUMENT))

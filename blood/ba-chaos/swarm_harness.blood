@@ -912,6 +912,8 @@ pub fn IsolatedHome.spawn_render(mut ih: IsolatedHome, session: str, args: [str]
 pub fn IsolatedHome.admin_ok(mut ih: IsolatedHome, args: [str]) -> str needs { ChaosOs } fails { ChaosError } {
     ih.check()?
     let spec = ih.command(ih.daemon_bin, Vec.new<(str, str)>())
+    spec.args.push("daemon")
+    spec.args.push("serve")
     spec.args.push("--farm-admin")
     for a in args {
         spec.args.push(a.clone())
@@ -1143,6 +1145,8 @@ pub fn EphemeralCloudWorker.spawn_with_env(daemon_bin: str, device: str, invite_
             .None => "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin"
         }
         let spec = CmdSpec.new(daemon_bin)
+        spec.args.push("daemon")
+        spec.args.push("serve")
         spec.args.push("--farm-worker")
         spec.args.push("--ephemeral")
         spec.cwd = root.clone()

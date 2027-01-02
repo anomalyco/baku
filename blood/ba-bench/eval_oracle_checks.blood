@@ -1334,7 +1334,31 @@ priv fn ock_find_runtime_pids(runtime_dir: str, tmp_dir: Option<str>) -> (Vec<u3
         let argv0_end = ock_first_zero(raw_cmd.view_of())
         let argv0 = std.text.from_utf8_lossy(raw_cmd[0u64..argv0_end])
         let base = ock_path_base(argv0)
+        let argv1 = if argv0_end + 1u64 < raw_cmd.len() {
+            let rest = raw_cmd[(argv0_end + 1u64)..raw_cmd.len()]
+            let end1 = ock_first_zero(rest)
+            std.text.from_utf8_lossy(rest[0u64..end1])
+        } else {
+            "".clone()
+        }
+        let argv2 = if argv0_end + 1u64 < raw_cmd.len() {
+            let rest1 = raw_cmd[(argv0_end + 1u64)..raw_cmd.len()]
+            let end1 = ock_first_zero(rest1)
+            if end1 + 1u64 < rest1.len() {
+                let rest2 = rest1[(end1 + 1u64)..rest1.len()]
+                let end2 = ock_first_zero(rest2)
+                std.text.from_utf8_lossy(rest2[0u64..end2])
+            } else {
+                "".clone()
+            }
+        } else {
+            "".clone()
+        }
         let is_daemon = base == "ba-daemon"
+            || (base == "ba" && ((argv1 == "daemon" && argv2 == "serve")
+                || argv1 == "--render-worker"
+                || argv1 == "--farm-home" || argv1 == "--farm-worker"
+                || argv1 == "--render-child" || argv1 == "--remote-run-child"))
         let is_worker = base == "ba-cycles-worker"
         if !is_daemon && !is_worker {
             continue

@@ -1054,8 +1054,8 @@ priv fn pool_daemon_exe(ctx: CloudCtx) -> str fails { FarmError } {
     let parent = try { std.path.parent_in(std.path.host_flavor(), exe)? } catch { std.NotFound { .. } => {
         fail farm_err(.NotFound, "no ba-daemon beside ${ctx.env.self_exe}")
     } }
-    let name = if std.text.ascii_lower_str(exe).ends_with(".exe") || std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
-    std.path.join_in(std.path.host_flavor(), parent, name)
+    let _ = parent
+    exe
 }
 
 priv fn pool_env_lines(ctx: CloudCtx, strip_keys: bool) -> Vec<str> {
@@ -2153,6 +2153,8 @@ priv fn pool_daemon_run(ctx: CloudCtx, args: Vec<str>, stdin_data: Vec<u8>, use_
     let exe = pool_daemon_exe(ctx)?
     let argv = Vec.new<str>()
     argv.push(exe)
+    argv.push("daemon")
+    argv.push("serve")
     for a in args { argv.push(a.clone()) }
     let env = pool_env_lines(ctx, true)
     let opts = FosSpawnOpts {

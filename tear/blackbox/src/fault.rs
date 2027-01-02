@@ -54,13 +54,14 @@ impl FaultBinDir {
             Some(s) => write_shim(&ba_dst, s)?,
             None => symlink(&base.ba, &ba_dst)?,
         }
-        let daemon_dst = bin_dir.join("ba-daemon");
-        match daemon_script {
-            Some(s) => write_shim(&daemon_dst, s)?,
-            None => symlink(&base.daemon, &daemon_dst)?,
+        let mut bins = base.with_bin_dir(&bin_dir);
+        if let Some(s) = daemon_script {
+            let daemon_dst = bin_dir.join("ba-daemon-shim");
+            write_shim(&daemon_dst, s)?;
+            bins.daemon = daemon_dst;
+        } else {
+            bins.daemon = base.daemon.clone();
         }
-
-        let bins = base.with_bin_dir(&bin_dir);
         Ok(Self {
             _dir: dir,
             bin_dir,

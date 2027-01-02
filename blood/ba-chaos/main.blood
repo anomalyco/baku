@@ -3,7 +3,7 @@ namespace ba_chaos
 
 // Entry point ported from crates/ba-chaos/src/main.rs.
 
-priv const MN_USAGE: str = "ba-chaos (--local-only | --config FILE) [--profile quick|standard|nightmare] [--only F2,F5,G1..G9,H1..H4,I1..I5] [--p2p-relay PATH] [--cloud-ba PATH] [--validate]\nRequires ba and its sibling ba-daemon. Use an isolated, capped cloud project for provider scenarios."
+priv const MN_USAGE: str = "ba-chaos (--local-only | --config FILE) [--profile quick|standard|nightmare] [--only F2,F5,G1..G9,H1..H4,I1..I5] [--p2p-relay PATH] [--cloud-ba PATH] [--validate]\nRequires the unified ba binary. Use an isolated, capped cloud project for provider scenarios."
 
 priv fn mn_stdout(text: str) needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str(text)

@@ -18,7 +18,11 @@ version=${RELEASE_VERSION:?set RELEASE_VERSION}
 [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z.-]*$ ]] || die "Invalid version"
 case "${PLATFORM:?set PLATFORM}:$(uname -sm)" in
   linux-x64:Linux\ x86_64) lib=libba_ffi.so; ext=tar.zst ;;
-  darwin-arm64:Darwin\ arm64) lib=libba_ffi.dylib; ext=tar.xz ;;
+  darwin-arm64:Darwin\ arm64)
+    lib=libba_ffi.dylib
+    ext=tar.xz
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+    ;;
   *) die "Expected a native linux-x64 or darwin-arm64 build" ;;
 esac
 mkdir -p "${1:?usage: release-build-lib.sh <out>}"
@@ -131,8 +135,14 @@ EOF
   export BLOOD_CC="$cc_wrap_dir/cc"
 fi
 
+mock_marker='BAKU_FARM_MOCK_HTTP'
+if [ -f "$root/blood/ba-farm/cloud_mock.blood" ] && LC_ALL=C grep -aq "$mock_marker" "$root/blood/ba-farm/cloud_mock.blood"; then
+  die "blood/ba-farm/cloud_mock.blood contains $mock_marker; restore it before building a release SDK"
+fi
+
 blood_args=(--no-color)
-if [ "${BLOOD_OFFLINE:-}" = "1" ] || [ "${BLOOD_OFFLINE:-}" = "true" ] || [ "${BLOOD_FROZEN:-}" = "1" ]; then
+if [ "${BLOOD_OFFLINE:-}" = "1" ] || [ "${BLOOD_OFFLINE:-}" = "true" ] || \
+   { [ -f "$root/package.lock" ] && [ "${BLOOD_FROZEN:-1}" != "0" ]; }; then
   blood_args+=(--frozen)
 fi
 if [ -f "$root/package.lock" ] && [ "${BLOOD_OFFLINE:-}" != "1" ] && [ "${BLOOD_OFFLINE:-}" != "true" ]; then
@@ -322,8 +332,14 @@ if [ "$PLATFORM" = darwin-arm64 ]; then
     case "$dep" in /usr/lib/* | /System/* | "@rpath/$lib") ;; *) die "Unexpected dependency $dep" ;; esac
   done <<< "$(awk 'NR > 1 {print $1}' <<< "$deps")"
 fi
-for symbol in ba_last_error ba_bytes_free ba_scene_new ba_fluid_step_ns ba_render_bsg1_with_options; do
+for symbol in ba_last_error ba_bytes_free ba_scene_new ba_host_api ba_host_lookup ba_fluid_step_ns ba_render_bsg1_with_options; do
   grep -Eq " T _?$symbol$" <<< "$syms" || die "Missing export $symbol"
+done
+if LC_ALL=C grep -aq "$mock_marker" "$file"; then
+  die "SDK library contains $mock_marker: $file"
+fi
+for doc in LICENSE THIRD_PARTY_NOTICES.md LICENSE-DejaVu.txt include/baku.h; do
+  [ -s "$sdk/$doc" ] || die "Missing or empty $doc in SDK"
 done
 if [ -n "$cycles" ]; then check_cycles; fi
 

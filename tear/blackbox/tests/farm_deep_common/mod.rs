@@ -767,7 +767,7 @@ pub fn verified_broker_pids(node: &FarmNode, role_flag: &str) -> Vec<u32> {
         .into_iter()
         .filter(|&pid| {
             let cmd = pid_command(pid);
-            cmd.contains("ba-daemon") && cmd.contains(role_flag)
+            (cmd.contains("daemon serve") || cmd.contains("daemon\0serve") || cmd.contains("ba-daemon")) && cmd.contains(role_flag)
         })
         .collect()
 }

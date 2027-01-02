@@ -15,9 +15,9 @@ priv struct FupgBroker {
 
 priv fn fupg_daemon_name() -> str {
     if std.os.windows() {
-        return "ba-daemon.exe"
+        return "ba.exe"
     }
-    "ba-daemon"
+    "ba"
 }
 
 priv fn fupg_parent(path: str) -> Option<str> {

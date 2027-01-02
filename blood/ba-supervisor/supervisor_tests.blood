@@ -523,7 +523,7 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
         let td = std.test.TempDir.with_prefix("a09-svc")?
         defer std.test.TempDir.close_quiet(move td)
         let base = std.test.TempDir.path(td)
-        let exe = std.path.join(base.clone(), "ba-daemon")
+        let exe = std.path.join(base.clone(), "ba")
         std.sys.Fs.write(exe.clone(), std.bytes.of_str("#!/bin/sh\n"))?
         assert sos_chmod(exe.clone(), 0o700u32) is .Ok(_)
         let trusted = match fsvc_trusted_exe(exe.clone()) {
@@ -532,7 +532,7 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
         }
         assert std.path.normalize_in(std.path.host_flavor(), trusted) == std.path.normalize_in(std.path.host_flavor(), exe.clone())
         assert fsvc_trusted_exe("") is .Err(m0) && m0.starts_with("the daemon executable path is empty")
-        assert fsvc_trusted_exe("ba-daemon") is .Err(_)
+        assert fsvc_trusted_exe("ba") is .Err(_)
         let other = std.path.join(base.clone(), "other")
         std.sys.Fs.write(other.clone(), std.bytes.of_str("x"))?
         assert sos_chmod(other.clone(), 0o700u32) is .Ok(_)
@@ -548,7 +548,7 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
         sys_exp.push("\n")
         sys_exp.push("[Service]\n")
         sys_exp.push("Type=simple\n")
-        sys_exp.push("ExecStart=\"/home/u/bin/ba-daemon\" --farm-home --resume\n")
+        sys_exp.push("ExecStart=\"/home/u/bin/ba\" daemon serve --farm-home --resume\n")
         sys_exp.push("Restart=on-failure\n")
         sys_exp.push("RestartSec=5s\n")
         sys_exp.push("TimeoutStopSec=20s\n")
@@ -560,7 +560,7 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
         sys_exp.push("\n")
         sys_exp.push("[Install]\n")
         sys_exp.push("WantedBy=default.target\n")
-        let sys_got = match fsvc_render_systemd("/home/u/bin/ba-daemon", .Home) {
+        let sys_got = match fsvc_render_systemd("/home/u/bin/ba", .Home) {
             .Ok(v) => v,
             .Err(_) => { assert false; return }
         }
@@ -574,7 +574,9 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
         ld_exp.push("<string>dev.baku.farm.home</string>\n")
         ld_exp.push("<key>ProgramArguments</key>\n")
         ld_exp.push("<array>\n")
-        ld_exp.push("<string>/home/u/bin/ba-daemon</string>\n")
+        ld_exp.push("<string>/home/u/bin/ba</string>\n")
+        ld_exp.push("<string>daemon</string>\n")
+        ld_exp.push("<string>serve</string>\n")
         ld_exp.push("<string>--farm-home</string>\n")
         ld_exp.push("<string>--resume</string>\n")
         ld_exp.push("</array>\n")
@@ -599,7 +601,7 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
         ld_exp.push("    </dict>\n")
         ld_exp.push("</dict>\n")
         ld_exp.push("</plist>\n")
-        let ld_got = match fsvc_render_launchd("/home/u/bin/ba-daemon", .Home) {
+        let ld_got = match fsvc_render_launchd("/home/u/bin/ba", .Home) {
             .Ok(v) => v,
             .Err(_) => { assert false; return }
         }
@@ -613,7 +615,7 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
         assert units[0] == 0xffu8 && units[1] == 0xfeu8
         assert units[2] == 65u8 && units[3] == 0u8
         assert units[8] == 10u8 && units[9] == 0u8
-        let task = match fsvc_render_windows_task("C:\\bin\\ba-daemon.exe", .Home, "DOM\\user") {
+        let task = match fsvc_render_windows_task("C:\\bin\\ba.exe", .Home, "DOM\\user") {
             .Ok(v) => v,
             .Err(_) => { assert false; return }
         }
@@ -631,7 +633,7 @@ test "a09 farm service renders exact definitions and checks trusted exe" {
 test "a09 farm service refuses install with root overrides" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, SupOs } {
         a09_setenv("BAKU_RUNTIME_DIR", "/some/where")
-        let got = farm_service_install("/bin/ba-daemon", "home")
+        let got = farm_service_install("/bin/ba", "home")
         a09_unsetenv("BAKU_RUNTIME_DIR")
         match got {
             .Err(e) => {

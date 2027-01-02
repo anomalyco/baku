@@ -715,9 +715,9 @@ pub fn measure_cli_e2e(repeat: u64, mut report: Report) -> () needs { BenchOs, s
     }
     let suffix = exe_suffix()
     let ba_bin = path_join(bin_dir, "ba${suffix}")
-    let daemon_bin = path_join(bin_dir, "ba-daemon${suffix}")
-    if !fs_is_file(ba_bin) || !fs_is_file(daemon_bin) {
-        report.add(Metric.skipped("ipc", "cli_process_ping", "sibling ba / ba-daemon binaries not found in ${bin_dir}"))
+    let daemon_bin = ba_bin.clone()
+    if !fs_is_file(ba_bin) {
+        report.add(Metric.skipped("ipc", "cli_process_ping", "sibling ba binary not found in ${bin_dir}"))
         return
     }
 

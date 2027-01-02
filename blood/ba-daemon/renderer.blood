@@ -339,6 +339,8 @@ priv fn rend_spawn_child(mut st: RendState, cfg_path: str, rt_root: str) -> Opti
 
     let argv = Vec.new<str>()
     argv.push(exe.clone())
+    argv.push("daemon")
+    argv.push("serve")
     argv.push("--render-worker")
     let argv_bsl = codec_encode_bsl_strs(argv)
 
