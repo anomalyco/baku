@@ -1196,7 +1196,7 @@ test "core host with_host_context restores base dir" {
 test "core host host lookup names and slots" {
     provide { FfiOs } {
         let names = host_lookup_names()
-        assert names.len() == 352u64
+        assert names.len() == 356u64
         assert names[0u64] == "last_error"
         assert names[1u64] == "scene_new"
         let i: u64 = 0u64

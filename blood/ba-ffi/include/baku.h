@@ -2583,6 +2583,10 @@ typedef struct BaHostApi {
   BaStatus (*material_get_extras_json)(BaScene scene, uint32_t mat_id,
                                        uint8_t *out_buf, size_t cap,
                                        size_t *out_len);
+  BaStatus (*curves_read)(BaScene scene, uint32_t id, float *xyz, float *radius, uint32_t *offsets, size_t *count, size_t *strands);
+  BaStatus (*mesh_vertex_group_names)(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+  BaStatus (*mesh_read_vertex_group)(BaScene scene, uint32_t id, const char *name, float *out_weights, size_t cap, size_t *out_len);
+  BaStatus (*mesh_read_attribute)(BaScene scene, uint32_t id, const char *name, uint32_t *out_domain, uint32_t *out_components, float *out_values, size_t cap_floats, size_t *out_floats);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
@@ -2712,6 +2716,25 @@ BaStatus ba_material_set_extras_json(BaScene scene, uint32_t mat_id,
 BaStatus ba_material_get_extras_json(BaScene scene, uint32_t mat_id,
                                      uint8_t *out_buf, size_t cap,
                                      size_t *out_len);
+/* Read the stored strands of a curves object in its own space, laid out as
+ * ba_scene_curves takes them: xyz 3 floats per point, radius 1 per point,
+ * offsets strands + 1 entries. On entry *count and *strands hold the room in
+ * points and strands; on return they hold the numbers stored. NULL skips an
+ * array; ask with all three NULL for the numbers. BA_BUFFER_TOO_SMALL also
+ * reports them. Strands without a stored radius read 0.01. */
+BaStatus ba_curves_read(BaScene scene, uint32_t id, float *xyz, float *radius, uint32_t *offsets, size_t *count, size_t *strands);
+/* Write vertex group names as a NUL-separated list into out. out_len receives bytes. */
+BaStatus ba_mesh_vertex_group_names(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+/* Read one weight per vertex of the named group, 0 where the group has none.
+ * out_len receives the vertex count; BA_BUFFER_TOO_SMALL when cap is smaller. */
+BaStatus ba_mesh_read_vertex_group(BaScene scene, uint32_t id, const char *name, float *out_weights, size_t cap, size_t *out_len);
+/* Read any named attribute of a mesh, point cloud or curves object as floats.
+ * out_domain (may be NULL) receives the domain ba_mesh_set_attribute or
+ * ba_curves_set_attribute takes, out_components (may be NULL) the floats per
+ * element. Ints and bools read as numbers, colors as linear RGBA, UV layers as
+ * 2 floats per corner. out_floats receives the required float count;
+ * BA_BUFFER_TOO_SMALL when cap_floats is smaller. */
+BaStatus ba_mesh_read_attribute(BaScene scene, uint32_t id, const char *name, uint32_t *out_domain, uint32_t *out_components, float *out_values, size_t cap_floats, size_t *out_floats);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

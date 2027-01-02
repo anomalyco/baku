@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// All 356 C ABI @export entrypoints of libba_ffi (354 declared in include/baku.h
+// All 360 C ABI @export entrypoints of libba_ffi (358 declared in include/baku.h
 // plus ba_host_lookup and ba_ffi_bind_host_dispatch) and the single trap-isolated
 // @c_fn dispatch boundary.
 //
@@ -18,7 +18,7 @@ priv fn pack_mptr(p: Option<std.ffi.MutPtr<u8>>) -> u64 {
     match p { .Some(q) => q.raw(), .None => 0u64 }
 }
 
-/// Internal opcode constants for the 351 BaStatus-returning C ABI entrypoints.
+/// Internal opcode constants for the 355 BaStatus-returning C ABI entrypoints.
 pub const OP_BA_BYTES_FREE: u32 = 3u32
 pub const OP_BA_SCENE_NEW: u32 = 4u32
 pub const OP_BA_SCENE_OPEN_BLEND: u32 = 5u32
@@ -370,6 +370,10 @@ pub const OP_BA_SCENE_SWEEP_WITH: u32 = 350u32
 pub const OP_BA_SCENE_EXTRUDE_2D: u32 = 351u32
 pub const OP_BA_MATERIAL_SET_EXTRAS_JSON: u32 = 352u32
 pub const OP_BA_MATERIAL_GET_EXTRAS_JSON: u32 = 353u32
+pub const OP_BA_CURVES_READ: u32 = 354u32
+pub const OP_BA_MESH_VERTEX_GROUP_NAMES: u32 = 355u32
+pub const OP_BA_MESH_READ_VERTEX_GROUP: u32 = 356u32
+pub const OP_BA_MESH_READ_ATTRIBUTE: u32 = 357u32
 pub const OP_BA_SET_LAST_ERROR: u32 = 1000u32
 pub const OP_BA_POISON_HELD: u32 = 1001u32
 pub const OP_BA_TLS_CLEANUP: u32 = 1002u32
@@ -2520,3 +2524,27 @@ pub fn ba_material_get_extras_json(scene: u64, mat_id: u32, out_buf: Option<std.
     provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_GET_EXTRAS_JSON, args) }
 }
 
+
+@export("ba_curves_read")
+pub fn ba_curves_read(scene: u64, id: u32, xyz: Option<std.ffi.MutPtr<u8>>, radius: Option<std.ffi.MutPtr<u8>>, offsets: Option<std.ffi.MutPtr<u8>>, count: Option<std.ffi.MutPtr<u8>>, strands: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, id.to_u64(), pack_mptr(xyz), pack_mptr(radius), pack_mptr(offsets), pack_mptr(count), pack_mptr(strands)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CURVES_READ, args) }
+}
+
+@export("ba_mesh_vertex_group_names")
+pub fn ba_mesh_vertex_group_names(scene: u64, id: u32, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_VERTEX_GROUP_NAMES, args) }
+}
+
+@export("ba_mesh_read_vertex_group")
+pub fn ba_mesh_read_vertex_group(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, out_weights: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), pack_ptr(name), pack_mptr(out_weights), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_READ_VERTEX_GROUP, args) }
+}
+
+@export("ba_mesh_read_attribute")
+pub fn ba_mesh_read_attribute(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, out_domain: Option<std.ffi.MutPtr<u8>>, out_components: Option<std.ffi.MutPtr<u8>>, out_values: Option<std.ffi.MutPtr<u8>>, cap_floats: std.ffi.CSize, out_floats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 8] = [scene, id.to_u64(), pack_ptr(name), pack_mptr(out_domain), pack_mptr(out_components), pack_mptr(out_values), cap_floats.to_u64(), pack_mptr(out_floats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_READ_ATTRIBUTE, args) }
+}

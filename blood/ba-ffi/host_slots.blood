@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Canonical ordered list of all 352 BaHostApi v3 slot field names.
+// Canonical ordered list of all 356 BaHostApi v3 slot field names.
 namespace ba_ffi
 
-/// Return all 352 `BaHostApi` slot field names in exact ABI order.
+/// Return all 356 `BaHostApi` slot field names in exact ABI order.
 pub fn host_lookup_names() -> Vec<str> {
-    let out = Vec.with_capacity<str>(352u64)
+    let out = Vec.with_capacity<str>(356u64)
     out.push("last_error")
     out.push("scene_new")
     out.push("scene_open_blend")
@@ -357,6 +357,10 @@ pub fn host_lookup_names() -> Vec<str> {
     out.push("scene_extrude_2d")
     out.push("material_set_extras_json")
     out.push("material_get_extras_json")
+    out.push("curves_read")
+    out.push("mesh_vertex_group_names")
+    out.push("mesh_read_vertex_group")
+    out.push("mesh_read_attribute")
     out
 }
 

@@ -1404,3 +1404,15 @@ BA_HIDDEN BaStatus ba_material_get_extras_json(BaScene s, uint32_t mat_id,
                                                size_t *out_len) {
   BA_REQ_API(); return BA_TLS_HOST->material_get_extras_json(s, mat_id, out_buf, cap, out_len);
 }
+BA_HIDDEN BaStatus ba_curves_read(BaScene scene, uint32_t id, float *xyz, float *radius, uint32_t *offsets, size_t *count, size_t *strands) {
+  BA_REQ_API(); return BA_TLS_HOST->curves_read(scene, id, xyz, radius, offsets, count, strands);
+}
+BA_HIDDEN BaStatus ba_mesh_vertex_group_names(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_vertex_group_names(scene, id, out, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_mesh_read_vertex_group(BaScene scene, uint32_t id, const char *name, float *out_weights, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_read_vertex_group(scene, id, name, out_weights, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_mesh_read_attribute(BaScene scene, uint32_t id, const char *name, uint32_t *out_domain, uint32_t *out_components, float *out_values, size_t cap_floats, size_t *out_floats) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_read_attribute(scene, id, name, out_domain, out_components, out_values, cap_floats, out_floats);
+}

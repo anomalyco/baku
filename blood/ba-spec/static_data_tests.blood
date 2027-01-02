@@ -45,7 +45,7 @@ test "static data sdk blood files match sources" {
 
 test "build identity and direct abi tag" {
     assert HOST_ABI_VERSION == 3u32
-    assert HOST_API_STRUCT_SIZE == 2824u32
+    assert HOST_API_STRUCT_SIZE == 2856u32
     let info = build_info_list()
     assert info.len() == 5u64
     assert info[0u64] == BUILD_VERSION

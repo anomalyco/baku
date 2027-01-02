@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MIT
+// Readback of curves, vertex groups and attributes.
+namespace ba_ffi
+
+priv fn rbt_cstr(s: str) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let p = FfiOs.alloc(s.len() + 1u64)
+    FfiOs.copy_to_raw(p, b.view_of())
+    p
+}
+
+priv fn rbt_drop_scene(h: u64) needs { FfiOs } {
+    match (try table_remove<SceneState>(SLOT_SCENES, h)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn rbt_status<T>(res: Result<T, FfiError>) -> BaStatus {
+    match res {
+        .Ok(_) => BaStatus.Ok,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn rbt_floats(addr: u64, n: u64) -> Vec<f32> needs { std.Unsafe } {
+    let out = Vec.new<f32>()
+    for i in 0u64..n { out.push(raw_read_f32(addr + i * 4u64)) }
+    out
+}
+
+priv fn rbt_same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// A scene with a four-vertex flag and two ropes of two and three points.
+priv fn rbt_scene() -> (SceneState, u32, u32) fails { FfiError } {
+    let st = SceneState.new(.EngineOwned)
+    let mat = st.alloc_mat_id()?
+    st.materials.push(MaterialData.new(mat, "Hemp"))
+    let mid = st.alloc_id()?
+    let mesh = MeshData.new(mid, "Flag")
+    mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([1.0f32, 1.0f32, 0.0f32])
+    mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+    mesh.indices = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32].to_vec()
+    mesh.users = 1u32
+    st.meshes.push(move mesh)
+    let flag = st.alloc_obj_id()?
+    st.objects.push(SceneObject.new(flag, "Flag", BA_OBJ_MESH, .Some(mid)))
+    let pts = Vec.new<[f32; 3]>()
+    for i in 0u64..5u64 { pts.push([i.to_f32(), 0.5f32, -1.0f32]) }
+    let rope = objects_add_curves_inner(mut st, "Rope", mat, move pts, [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32].to_vec(), [0u32, 2u32, 5u32].to_vec(), Vec.new<[f32; 2]>())?
+    (move st, flag, rope)
+}
+
+test "readback slots are in the host table" {
+    provide { FfiOs } {
+        assert host_lookup_by_name("curves_read") != 0u64
+        assert host_lookup_by_name("mesh_vertex_group_names") != 0u64
+        assert host_lookup_by_name("mesh_read_vertex_group") != 0u64
+        assert host_lookup_by_name("mesh_read_attribute") != 0u64
+    }
+}
+
+test "readback returns curve positions radii and offsets" {
+    provide { std.Unsafe, FfiOs } {
+        let (st, flag, rope) = rbt_scene()?
+        let h = scene_insert(move st, SCENE_TAG_ENGINE_OWNED)?
+        defer rbt_drop_scene(h)
+        let count = FfiOs.alloc(8u64)
+        defer FfiOs.free(count)
+        let strands = FfiOs.alloc(8u64)
+        defer FfiOs.free(strands)
+        raw_write_u64(count, 0u64)
+        raw_write_u64(strands, 0u64)
+        impl_ba_curves_read(h, rope, 0u64, 0u64, 0u64, count, strands)?
+        assert raw_read_u64(count) == 5u64 && raw_read_u64(strands) == 2u64
+
+        let xyz = FfiOs.alloc(60u64)
+        defer FfiOs.free(xyz)
+        let radii = FfiOs.alloc(20u64)
+        defer FfiOs.free(radii)
+        let offsets = FfiOs.alloc(12u64)
+        defer FfiOs.free(offsets)
+        raw_write_u64(count, 4u64)
+        assert rbt_status(try impl_ba_curves_read(h, rope, xyz, radii, offsets, count, strands)) == BaStatus.BufferTooSmall
+        assert raw_read_u64(count) == 5u64
+        raw_write_u64(strands, 1u64)
+        assert rbt_status(try impl_ba_curves_read(h, rope, xyz, radii, offsets, count, strands)) == BaStatus.BufferTooSmall
+        assert raw_read_u64(strands) == 2u64
+
+        impl_ba_curves_read(h, rope, xyz, radii, offsets, count, strands)?
+        let p = rbt_floats(xyz, 15u64)
+        assert p[12u64] == 4.0f32 && p[13u64] == 0.5f32 && p[14u64] == -1.0f32
+        assert rbt_same(rbt_floats(radii, 5u64).view_of(), [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32])
+        assert raw_read_u32(offsets) == 0u32 && raw_read_u32(offsets + 4u64) == 2u32 && raw_read_u32(offsets + 8u64) == 5u32
+
+        assert rbt_status(try impl_ba_curves_read(h, flag, 0u64, 0u64, 0u64, count, strands)) == BaStatus.InvalidArgument
+        assert rbt_status(try impl_ba_curves_read(h, rope, 0u64, 0u64, 0u64, 0u64, strands)) == BaStatus.InvalidArgument
+    }
+}
+
+test "readback fills in what loaded curves leave out" {
+    let (st, _flag, rope) = rbt_scene()?
+    st.curves[0u64].radii = Vec.new<f32>()
+    st.curves[0u64].offsets = Vec.new<u32>()
+    let data = readback_curves_inner(st, rope)?
+    assert data.radii.len() == 5u64 && data.radii[4u64] == 0.01f32
+    assert data.offsets.len() == 2u64 && data.offsets[0u64] == 0u32 && data.offsets[1u64] == 5u32
+}
+
+test "readback lists and reads vertex groups" {
+    provide { std.Unsafe, FfiOs } {
+        let (st, flag, rope) = rbt_scene()?
+        objects_set_vertex_group_inner(mut st, flag, "Pin", [1.0f32, 0.5f32, 0.0f32, 0.25f32].to_vec(), 4u64)?
+        let sparse = Vec.new<(u32, f32)>()
+        sparse.push((2u32, 0.75f32))
+        st.meshes[0u64].vertex_groups.push(VertexGroup { name: "Hem", weights: sparse })
+        let h = scene_insert(move st, SCENE_TAG_ENGINE_OWNED)?
+        defer rbt_drop_scene(h)
+        let buf = FfiOs.alloc(32u64)
+        defer FfiOs.free(buf)
+        let len = FfiOs.alloc(8u64)
+        defer FfiOs.free(len)
+        impl_ba_mesh_vertex_group_names(h, flag, buf, 32u64, len)?
+        assert raw_read_u64(len) == 8u64
+        assert read_cstr(buf)? == "Pin" && read_cstr(buf + 4u64)? == "Hem"
+
+        let pin = rbt_cstr("Pin")
+        defer FfiOs.free(pin)
+        assert rbt_status(try impl_ba_mesh_read_vertex_group(h, flag, pin, buf, 2u64, len)) == BaStatus.BufferTooSmall
+        assert raw_read_u64(len) == 4u64
+        impl_ba_mesh_read_vertex_group(h, flag, pin, buf, 4u64, len)?
+        assert rbt_same(rbt_floats(buf, 4u64).view_of(), [1.0f32, 0.5f32, 0.0f32, 0.25f32])
+        let hem = rbt_cstr("Hem")
+        defer FfiOs.free(hem)
+        impl_ba_mesh_read_vertex_group(h, flag, hem, buf, 4u64, len)?
+        assert rbt_same(rbt_floats(buf, 4u64).view_of(), [0.0f32, 0.0f32, 0.75f32, 0.0f32])
+        let none = rbt_cstr("Missing")
+        defer FfiOs.free(none)
+        assert rbt_status(try impl_ba_mesh_read_vertex_group(h, flag, none, buf, 4u64, len)) == BaStatus.InvalidArgument
+        assert rbt_status(try impl_ba_mesh_read_vertex_group(h, rope, pin, buf, 4u64, len)) == BaStatus.InvalidArgument
+    }
+}
+
+test "readback returns attributes of meshes and curves" {
+    provide { std.Unsafe, FfiOs } {
+        let (st, flag, rope) = rbt_scene()?
+        objects_set_attribute_inner(mut st, flag, "wet", 0u32, 1u32, [0.0f32, 0.25f32, 2.5f32, -1.0f32].to_vec(), 4u64)?
+        objects_set_attribute_inner(mut st, flag, "flow", 2u32, 3u32, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32].to_vec(), 2u64)?
+        st.meshes[0u64].attrs.push(MeshAttr { name: "part", domain: 2u32, width: 0u32, data_type: 1u32, floats: Vec.new<f32>(), ints: [3i32, 7i32].to_vec() })
+        st.meshes[0u64].attrs.push(MeshAttr { name: "tint", domain: 2u32, width: 4u32, data_type: 4u32, floats: Vec.new<f32>(), ints: [255i32, 0i32, 255i32, 255i32, 0i32, 0i32, 0i32, 0i32].to_vec() })
+        let uvs = Vec.new<[f32; 2]>()
+        for _ in 0u64..6u64 { uvs.push([0.25f32, 0.75f32]) }
+        st.meshes[0u64].uv_layers.push(UvLayer { name: "UVMap", uvs: uvs })
+        objects_curves_set_attribute_inner(mut st, rope, "age", 1u32, 1u32, [8.0f32, 9.0f32].to_vec(), 2u64)?
+        st.curves[0u64].attrs.push(MeshAttr { name: "loaded", domain: 3u32, width: 1u32, data_type: 0u32, floats: [1.0f32, 2.0f32].to_vec(), ints: Vec.new<i32>() })
+
+        let part = readback_attr_inner(st, flag, "part")?
+        assert part.domain == 2u32 && part.components == 1u32
+        assert rbt_same(part.values.view_of(), [3.0f32, 7.0f32])
+        let tint = readback_attr_inner(st, flag, "tint")?
+        assert tint.components == 4u32
+        assert rbt_same(tint.values.view_of(), [1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let uv = readback_attr_inner(st, flag, "UVMap")?
+        assert uv.domain == 1u32 && uv.components == 2u32 && uv.values.len() == 12u64 && uv.values[1u64] == 0.75f32
+        let age = readback_attr_inner(st, rope, "age")?
+        assert age.domain == 1u32 && rbt_same(age.values.view_of(), [8.0f32, 9.0f32])
+        let loaded = readback_attr_inner(st, rope, "loaded")?
+        assert loaded.domain == 1u32
+
+        let h = scene_insert(move st, SCENE_TAG_ENGINE_OWNED)?
+        defer rbt_drop_scene(h)
+        let buf = FfiOs.alloc(24u64)
+        defer FfiOs.free(buf)
+        let len = FfiOs.alloc(8u64)
+        defer FfiOs.free(len)
+        let meta = FfiOs.alloc(8u64)
+        defer FfiOs.free(meta)
+        let flow = rbt_cstr("flow")
+        defer FfiOs.free(flow)
+        assert rbt_status(try impl_ba_mesh_read_attribute(h, flag, flow, meta, meta + 4u64, 0u64, 0u64, len)) == BaStatus.BufferTooSmall
+        assert raw_read_u64(len) == 6u64 && raw_read_u32(meta) == 2u32 && raw_read_u32(meta + 4u64) == 3u32
+        impl_ba_mesh_read_attribute(h, flag, flow, meta, meta + 4u64, buf, 6u64, len)?
+        assert rbt_same(rbt_floats(buf, 6u64).view_of(), [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+        let wet = rbt_cstr("wet")
+        defer FfiOs.free(wet)
+        impl_ba_mesh_read_attribute(h, flag, wet, 0u64, 0u64, buf, 6u64, len)?
+        assert raw_read_u64(len) == 4u64
+        assert rbt_same(rbt_floats(buf, 4u64).view_of(), [0.0f32, 0.25f32, 2.5f32, -1.0f32])
+        assert rbt_status(try impl_ba_mesh_read_attribute(h, rope, wet, 0u64, 0u64, buf, 6u64, len)) == BaStatus.InvalidArgument
+    }
+}
+
+test "readback sees data that went through the document" {
+    provide { std.sys.SystemEnv } {
+        let (st, flag, rope) = rbt_scene()?
+        objects_set_vertex_group_inner(mut st, flag, "Pin", [1.0f32, 0.5f32, 0.0f32, 0.25f32].to_vec(), 4u64)?
+        objects_set_attribute_inner(mut st, flag, "wet", 0u32, 1u32, [0.0f32, 0.25f32, 2.5f32, -1.0f32].to_vec(), 4u64)?
+        objects_curves_set_attribute_inner(mut st, rope, "age", 1u32, 1u32, [8.0f32, 9.0f32].to_vec(), 2u64)?
+        let eng = match cmd_engine_from_scene(st) {
+            .Ok(e) => e,
+            .Err(msg) => fail err_engine(msg),
+        }
+        let back = scene_from_cmd_engine(eng)
+        let .Some(fi) = back.find_object_by_name("Flag") else { assert false; return }
+        let .Some(ri) = back.find_object_by_name("Rope") else { assert false; return }
+        let f2 = back.objects[fi].id
+        let r2 = back.objects[ri].id
+        let pin = readback_group_inner(back, f2, "Pin")?
+        assert rbt_same(pin.view_of(), [1.0f32, 0.5f32, 0.0f32, 0.25f32])
+        let wet = readback_attr_inner(back, f2, "wet")?
+        assert wet.components == 1u32 && rbt_same(wet.values.view_of(), [0.0f32, 0.25f32, 2.5f32, -1.0f32])
+        let curves = readback_curves_inner(back, r2)?
+        assert curves.offsets.len() == 3u64 && curves.offsets[1u64] == 2u32 && curves.radii[4u64] == 0.5f32
+        let age = readback_attr_inner(back, r2, "age")?
+        assert age.domain == 1u32 && rbt_same(age.values.view_of(), [8.0f32, 9.0f32])
+    }
+}

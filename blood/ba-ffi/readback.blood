@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT
+// Readback of stored curves, vertex groups and attributes.
+namespace ba_ffi
+
+// Radius the renderer gives strands that store none.
+priv const readback_DEFAULT_RADIUS: f32 = 0.01f32
+
+priv struct readback_curves {
+    priv xyz: Vec<f32>
+    priv radii: Vec<f32>
+    priv offsets: Vec<u32>
+}
+
+priv struct readback_attr {
+    priv domain: u32
+    priv components: u32
+    priv values: Vec<f32>
+}
+
+priv fn readback_curves_inner(st: SceneState, id: u32) -> readback_curves fails { FfiError } {
+    let .Some(ci) = objects_curve_index(st, id) else {
+        fail err_invalid("not a curves object")
+    }
+    let curve = st.curves[ci]
+    let n = curve.points.len()
+    let xyz = Vec.with_capacity<f32>(checked_mul_u64(n, 3u64)?)
+    let radii = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let p = curve.points[i]
+        xyz.push(p[0u64])
+        xyz.push(p[1u64])
+        xyz.push(p[2u64])
+        radii.push(if i < curve.radii.len() { curve.radii[i] } else { readback_DEFAULT_RADIUS })
+    }
+    let offsets = curve.offsets.clone()
+    if offsets.len() < 2u64 {
+        offsets = Vec.new<u32>()
+        offsets.push(0u32)
+        if n > 0u64 { offsets.push(n.to_u32()) }
+    }
+    readback_curves { xyz: xyz, radii: radii, offsets: offsets }
+}
+
+pub fn impl_ba_curves_read(scene: u64, id: u32, xyz: u64, radius: u64, offsets: u64, count: u64, strands: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(count, 8u64)?
+    check_ptr(strands, 8u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try readback_curves_inner(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let data = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let cap_points = raw_read_u64(count)
+    let cap_strands = raw_read_u64(strands)
+    let n = data.radii.len()
+    let s = data.offsets.len() - 1u64
+    raw_write_u64(count, n)
+    raw_write_u64(strands, s)
+    if (xyz != 0u64 || radius != 0u64) && cap_points < n {
+        fail err_too_small("buffer too small: need $n points, got $cap_points")
+    }
+    if offsets != 0u64 && cap_strands < s {
+        fail err_too_small("buffer too small: need $s strands, got $cap_strands")
+    }
+    if xyz != 0u64 { check_slice(xyz, data.xyz.len(), 4u64, 4u64)? }
+    if radius != 0u64 { check_slice(radius, n, 4u64, 4u64)? }
+    if offsets != 0u64 { check_slice(offsets, data.offsets.len(), 4u64, 4u64)? }
+    if xyz != 0u64 { write_f32_slice(xyz, data.xyz.view_of())? }
+    if radius != 0u64 { write_f32_slice(radius, data.radii.view_of())? }
+    if offsets != 0u64 { write_u32_slice(offsets, data.offsets.view_of())? }
+}
+
+priv fn readback_group_names(st: SceneState, mi: u64) -> Vec<str> {
+    let mesh = st.meshes[mi]
+    let names = Vec.with_capacity<str>(mesh.vertex_groups.len())
+    for i in 0u64..mesh.vertex_groups.len() {
+        names.push(mesh.vertex_groups[i].name.clone())
+    }
+    names
+}
+
+priv fn readback_group_names_inner(st: SceneState, id: u32) -> Vec<str> fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(id)?
+    readback_group_names(st, mi)
+}
+
+pub fn impl_ba_mesh_vertex_group_names(scene: u64, id: u32, out: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try readback_group_names_inner(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let names = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_nul_list_buf(names.view_of(), out, cap, out_len)?
+}
+
+priv fn readback_group_inner(st: SceneState, id: u32, name: str) -> Vec<f32> fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(id)?
+    let mesh = st.meshes[mi]
+    for gi in 0u64..mesh.vertex_groups.len() {
+        if mesh.vertex_groups[gi].name != name { continue }
+        let n = mesh.positions.len()
+        let out = Vec.filled<f32>(n, 0.0f32)
+        let pairs = mesh.vertex_groups[gi].weights
+        for i in 0u64..pairs.len() {
+            let vi = pairs[i].0.to_u64()
+            if vi < n { out[vi] = pairs[i].1 }
+        }
+        return out
+    }
+    let names = readback_group_names(st, mi)
+    fail unknown_name("vertex group", name, names.view_of())
+}
+
+pub fn impl_ba_mesh_read_vertex_group(scene: u64, id: u32, name: u64, out_weights: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let group = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try readback_group_inner(st, id, group)
+    scene_put(s_idx, s_bid, move st)
+    let weights = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_f32_buf(weights.view_of(), out_weights, cap, out_len)?
+}
+
+priv fn readback_attr_values(attr: MeshAttr) -> readback_attr fails { FfiError } {
+    let values = attr.floats.clone()
+    let components = attr.width
+    if attr.data_type == 4u32 || attr.data_type == 6u32 {
+        if (attr.ints.len() % 4u64) != 0u64 {
+            fail err_invalid("attribute '${attr.name}' holds a partial color")
+        }
+        components = 4u32
+        values = Vec.with_capacity<f32>(attr.ints.len())
+        for i in 0u64..attr.ints.len() {
+            let b = attr.ints[i].to_u8()
+            values.push(if (i % 4u64) == 3u64 { b.to_f32() / 255.0f32 } else { srgb_to_linear_u8(b) })
+        }
+    } else if attr.data_type == 1u32 || attr.data_type == 2u32 {
+        components = 1u32
+        values = Vec.with_capacity<f32>(attr.ints.len())
+        for i in 0u64..attr.ints.len() { values.push(attr.ints[i].to_f32()) }
+    } else if (attr.data_type == 3u32 || attr.data_type == 5u32) && components == 0u32 {
+        components = 4u32
+    }
+    if components == 0u32 || (values.len() % components.to_u64()) != 0u64 {
+        fail err_invalid("attribute '${attr.name}' has no readable values")
+    }
+    readback_attr { domain: attr.domain, components: components, values: values }
+}
+
+priv fn readback_find_attr(attrs: [MeshAttr], name: str) -> readback_attr fails { FfiError } {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == name { return readback_attr_values(attrs[i])? }
+    }
+    let names = Vec.with_capacity<str>(attrs.len())
+    for i in 0u64..attrs.len() { names.push(attrs[i].name.clone()) }
+    fail unknown_name("attribute", name, names.view_of())
+}
+
+priv fn readback_attr_inner(st: SceneState, id: u32, name: str) -> readback_attr fails { FfiError } {
+    if st.find_object_idx(id) is .Some(oi) {
+        let kind = st.objects[oi].kind
+        if kind == BA_OBJ_CURVE || kind == BA_OBJ_CURVES {
+            let .Some(ci) = objects_curve_index(st, id) else { fail err_invalid("not a curves object") }
+            let found = readback_find_attr(st.curves[ci].attrs.view_of(), name)?
+            // Strand attributes loaded from a file may carry another domain code.
+            found.domain = if found.domain == 0u32 { 0u32 } else { 1u32 }
+            return found
+        }
+        if kind == BA_OBJ_POINTCLOUD {
+            let .Some(did) = st.objects[oi].data_id else { fail err_invalid("object $id has no point cloud data") }
+            let .Some(pi) = st.find_pointcloud_idx(did) else { fail err_invalid("object $id is not a point cloud object") }
+            return readback_find_attr(st.pointclouds[pi].attrs.view_of(), name)?
+        }
+    }
+    let (_oi, mi) = st.resolve_mesh_obj(id)?
+    let mesh = st.meshes[mi]
+    if mesh.find_attr(name).is_none() {
+        for i in 0u64..mesh.uv_layers.len() {
+            if mesh.uv_layers[i].name != name { continue }
+            let uvs = mesh.uv_layers[i].uvs
+            let values = Vec.with_capacity<f32>(checked_mul_u64(uvs.len(), 2u64)?)
+            for k in 0u64..uvs.len() {
+                values.push(uvs[k][0u64])
+                values.push(uvs[k][1u64])
+            }
+            return readback_attr { domain: BA_CORNER_DOMAIN, components: 2u32, values: values }
+        }
+    }
+    readback_find_attr(mesh.attrs.view_of(), name)?
+}
+
+pub fn impl_ba_mesh_read_attribute(scene: u64, id: u32, name: u64, out_domain: u64, out_components: u64, out_values: u64, cap_floats: u64, out_floats: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let attr_name = read_text(name)?
+    check_ptr(out_floats, 8u64)?
+    if out_domain != 0u64 { check_ptr(out_domain, 4u64)? }
+    if out_components != 0u64 { check_ptr(out_components, 4u64)? }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try readback_attr_inner(st, id, attr_name)
+    scene_put(s_idx, s_bid, move st)
+    let attr = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if out_domain != 0u64 { raw_write_u32(out_domain, attr.domain) }
+    if out_components != 0u64 { raw_write_u32(out_components, attr.components) }
+    write_f32_buf(attr.values.view_of(), out_values, cap_floats, out_floats)?
+}

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Static const BaHostApi v3 vtable + exact-name slot table.
  * Compiled directly against include/baku.h with -std=c11 -Wall -Wextra -Werror,
- * giving compile-time verification of every single one of the 352 slot types,
+ * giving compile-time verification of every single one of the 356 slot types,
  * names, offsets, and ABI version. Zero business logic. */
 #include "include/baku.h"
 #include <stddef.h>
@@ -9,7 +9,7 @@
 #include <string.h>
 
 _Static_assert(BA_HOST_ABI_VERSION == 3u, "BaHostApi ABI version must be 3");
-_Static_assert(sizeof(BaHostApi) == 8u + 352u * sizeof(void *), "BaHostApi must be 8 + 352 pointers");
+_Static_assert(sizeof(BaHostApi) == 8u + 356u * sizeof(void *), "BaHostApi must be 8 + 356 pointers");
 _Static_assert(sizeof(BaLiquidOptions) == 92u, "BaLiquidOptions must be 92 bytes");
 _Static_assert(sizeof(BaLiquidOptionsV2) == 224u, "BaLiquidOptionsV2 must be 224 bytes");
 _Static_assert(offsetof(BaLiquidOptionsV2, base) == 0u, "BaLiquidOptionsV2.base offset");
@@ -379,6 +379,10 @@ static const BaHostApi g_ba_host_api = {
     .scene_extrude_2d = ba_scene_extrude_2d,
     .material_set_extras_json = ba_material_set_extras_json,
     .material_get_extras_json = ba_material_get_extras_json,
+    .curves_read = ba_curves_read,
+    .mesh_vertex_group_names = ba_mesh_vertex_group_names,
+    .mesh_read_vertex_group = ba_mesh_read_vertex_group,
+    .mesh_read_attribute = ba_mesh_read_attribute,
 };
 
 typedef struct {
@@ -390,7 +394,7 @@ typedef struct {
 /* Convert function pointer to object pointer cleanly via uintptr_t (no -Wpedantic UB). */
 #define BA_FP(f) ((const void *)(uintptr_t)(&(f)))
 
-static const BaSlotEntry g_ba_slot_table[352] = {
+static const BaSlotEntry g_ba_slot_table[356] = {
     { "last_error", 10u, BA_FP(ba_last_error) },
     { "scene_new", 9u, BA_FP(ba_scene_new) },
     { "scene_open_blend", 16u, BA_FP(ba_scene_open_blend) },
@@ -743,6 +747,10 @@ static const BaSlotEntry g_ba_slot_table[352] = {
     { "scene_extrude_2d", 16u, BA_FP(ba_scene_extrude_2d) },
     { "material_set_extras_json", 24u, BA_FP(ba_material_set_extras_json) },
     { "material_get_extras_json", 24u, BA_FP(ba_material_get_extras_json) },
+    { "curves_read", 11u, BA_FP(ba_curves_read) },
+    { "mesh_vertex_group_names", 23u, BA_FP(ba_mesh_vertex_group_names) },
+    { "mesh_read_vertex_group", 22u, BA_FP(ba_mesh_read_vertex_group) },
+    { "mesh_read_attribute", 19u, BA_FP(ba_mesh_read_attribute) },
 };
 
 extern uint64_t ba_fos_dispatch_host_api_addr(void);
@@ -771,7 +779,7 @@ uint64_t ba_fos_host_lookup_fn_addr(void) {
 }
 
 uint64_t ba_fos_slot_addr(uint32_t idx) {
-    if (idx >= 352u) return 0u;
+    if (idx >= 356u) return 0u;
     return (uint64_t)(uintptr_t)g_ba_slot_table[idx].fn_ptr;
 }
 
@@ -789,7 +797,7 @@ uint64_t ba_fos_lookup_slot(const uint8_t *key, size_t len) {
     if (len == 11u && memcmp(key, "host_lookup", 11u) == 0) {
         return (uint64_t)(uintptr_t)&ba_host_lookup;
     }
-    for (size_t i = 0u; i < 352u; ++i) {
+    for (size_t i = 0u; i < 356u; ++i) {
         if (g_ba_slot_table[i].len == len && memcmp(g_ba_slot_table[i].name, key, len) == 0) {
             return (uint64_t)(uintptr_t)g_ba_slot_table[i].fn_ptr;
         }
