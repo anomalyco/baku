@@ -434,6 +434,21 @@ test "parse_run_opts accepts --reset and blood_compile_fix_hint is actionable" {
     assert blood_compile_fix_hint("type mismatch: expected f32, found i32").contains("Type mismatch")
     assert blood_compile_fix_hint("other error").contains("ba guide blood")
 }
+
+test "pinned_blood_dirs includes ~/.blood/toolchains/v<version> after ~/.local/share/blood-<version>" {
+    let unix_dirs = pinned_blood_dirs("/home/alice", false)
+    assert unix_dirs.len() == 3u64
+    assert unix_dirs[0] == "/home/alice/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
+    assert unix_dirs[1] == "/home/alice/.blood/toolchains/v${EXPECTED_BLOOD_VERSION}"
+    assert unix_dirs[2] == "/home/alice/.local/blood-${EXPECTED_BLOOD_VERSION}"
+
+    let win_dirs = pinned_blood_dirs("/home/alice", true)
+    assert win_dirs.len() == 4u64
+    assert win_dirs[0] == "/home/alice/.local/share/blood-${EXPECTED_BLOOD_VERSION}/bin"
+    assert win_dirs[1] == "/home/alice/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
+    assert win_dirs[2] == "/home/alice/.blood/toolchains/v${EXPECTED_BLOOD_VERSION}"
+    assert win_dirs[3] == "/home/alice/.local/blood-${EXPECTED_BLOOD_VERSION}"
+}
 test "run_uses_host_bridge detects cloud and remote flags before --" {
     let local_args = Vec.new<str>()
     local_args.push("scene.blood")
