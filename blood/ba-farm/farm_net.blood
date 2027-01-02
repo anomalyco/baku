@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 namespace ba_farm
-
 // Single-owner reactor thread for one p2p_endpoint.Endpoint per node. Control-first
 // TxScheduler per peer, kind-prefixed native streams, manual RX credit via me_try_recv,
 // telemetry mapping, mDNS discovery, and signed direct UDP signaling.
@@ -37,7 +36,6 @@ priv fn fn_tx_new() -> TxScheduler needs { std.sys.Net, std.sys.Poll, std.sys.Cl
         .Ok(t) => t
         .Err(_) => fn_tx_new()
     } }
-
 priv fn fn_peer_new(peer: [u8; 32]) -> fn_Peer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
     fn_Peer {
         peer, ep_id: .None, connected: false, conn_gen: 0u64, is_relay: false, direct: .None, dial_routes: Vec.new<Route>(), tx: fn_tx_new(), registered: Set.new<u64>(),
@@ -206,7 +204,6 @@ priv fn fn_stream_by_sid(rs: fn_Rt, peer_idx: u64, sid: u16) -> Option<u64> need
 
 priv fn fn_remove_peer_at(mut rs: fn_Rt, pi: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
     let peer = rs.peers[pi].peer; fn_reset_peer_streams(mut rs, peer); let _ = try { let _ = rs.peers.remove(pi)?; true } catch { _ => false } }
-
 priv fn fn_reset_peer_streams(mut rs: fn_Rt, peer: [u8;
     32]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
@@ -389,7 +386,8 @@ priv fn fn_disconnect_peer(mut rs: fn_Rt, peer: [u8;
     32], reason: str, close_reason: p2p_conn.CloseReason) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc,
         crypto.Crypto } {
     let .Some(pi) = fn_peer_idx(rs, peer) else { return }; let connected = rs.peers[pi].connected; let gen = rs.peers[pi].conn_gen; let cid_opt = rs.peers[pi].ep_id
-    if connected { fn_shared_mark_peer_disconnected(rs, peer, gen, reason.clone()) }; fn_remove_peer_at(mut rs, pi)
+    if connected { fn_flush_peer(mut rs, pi, 0u64); let _ = p2p_endpoint.me_step(mut rs.ep, 0u64); fn_shared_mark_peer_disconnected(rs, peer, gen, reason.clone()) }
+    fn_remove_peer_at(mut rs, pi)
     match cid_opt { .Some(cid) => p2p_endpoint.me_abort_conn(mut rs.ep, cid, close_reason, 0u64), .None => () } }
 
 priv fn fn_reset_rt_at(mut rs: fn_Rt, pi: u64, lid: u64, code: u16, call_ep: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
@@ -589,12 +587,12 @@ priv fn fn_flush_peer(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, 
                 cid, csid, 0u16); return } } }
         let pc = std.mem.take(mut rs.peers[pi].pending_control)
         match move pc { .Some(frame) => { let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, csid, frame.view_of());
-            match sr { .Sent => rs.peers[pi].tx.on_acked(frame.len()), .Closed => return, .InvalidFormat => (),
+            match sr { .Sent | .InvalidFormat => rs.peers[pi].tx.on_acked(frame.len()), .Closed => return,
                 .WouldBlock | .Full => { rs.peers[pi].pending_control = .Some(frame); return } } }, .None => () }
         let keep = true
         while keep && rs.peers[pi].tx.stats().queued_control > 0u64 { let step = rs.peers[pi].tx.next_tx();
             match move step { .Control { frame } => { let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, csid, frame.view_of());
-                match sr { .Sent => rs.peers[pi].tx.on_acked(frame.len()), .Closed => return, .InvalidFormat => (),
+                match sr { .Sent | .InvalidFormat => rs.peers[pi].tx.on_acked(frame.len()), .Closed => return,
                     .WouldBlock | .Full => { rs.peers[pi].pending_control = .Some(frame); return } } }, _ => keep = false } } }
     if relay_paused { return }
     for lid in rs.peers[pi].streams.clone() {
@@ -604,30 +602,33 @@ priv fn fn_flush_peer(mut rs: fn_Rt, pi: u64, now_ns: u64) needs { std.sys.Net, 
         if rtv.2 { let hbuf: [u8; 1] = [wire_encode_stream_open(rtv.1)]; let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, rtv.0, hbuf);
             match sr { .Sent => { let _ = std.Map.modify(mut rs.streams, lid, { mut rt => rt.header_pending = false }) }, .WouldBlock | .Full => return, .Closed => return,
                 .InvalidFormat => { fn_reset_rt_at(mut rs, pi, lid, 0u16, true); continue } } }
-        let st2 = fn_shared_stream_tx_state(rs, lid); if !st2.0 || st2.3 { continue }
+        let st2 = fn_shared_stream_tx_state(rs, lid); if !st2.0 || st2.3 { continue }; let psl = match rs.peers[pi].pending_slice { .Some(p) => p.0 == lid, .None => false }
         if st2.1 > 0u64 && !rs.peers[pi].registered.contains(lid) { rs.peers[pi].tx.register_blob_stream(lid, st2.1); let _ = rs.peers[pi].registered.insert(lid) }
-        else if st2.2 && st2.1 == 0u64 && !rs.peers[pi].registered.contains(lid) && !rtv.3 { p2p_endpoint.me_close_stream(mut rs.ep, cid, rtv.0);
+        else if st2.2 && st2.1 == 0u64 && !rs.peers[pi].registered.contains(lid) && !rtv.3 && !psl { p2p_endpoint.me_close_stream(mut rs.ep, cid, rtv.0);
             let _ = std.Map.modify(mut rs.streams, lid, { mut rt => rt.fin_sent = true }) } }
     let ps = std.mem.take(mut rs.peers[pi].pending_slice)
     match move ps { .Some(pair) => { let st = fn_shared_stream_tx_state(rs, pair.0);
         if st.0 && !st.3 { let sid_opt: Option<u16> = match std.Map.get_view(rs.streams, pair.0) { .Some(rt) => .Some(rt.sid), .None => .None };
             match sid_opt { .Some(sidv) => { let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, sidv, pair.1.view_of());
-                match sr { .Sent => rs.peers[pi].tx.on_acked(pair.1.len()), .Closed => return, .InvalidFormat => (),
+                match sr { .Sent => rs.peers[pi].tx.on_acked(pair.1.len()), .Closed => return,
+                    .InvalidFormat => { rs.peers[pi].tx.on_acked(pair.1.len()); let _ = rs.peers[pi].tx.cancel_blob_stream(pair.0) },
                     .WouldBlock | .Full => { rs.peers[pi].pending_slice = .Some(pair); return } } }, .None => () } } }, .None => () }
     let bulk_left: u64 = 4194304u64 - 65536u64; let keepb = true
     while keepb && bulk_left > 0u64 {
         let step = rs.peers[pi].tx.next_tx()
         match move step {
             .Control { frame } => { let .Some(csid2) = rs.peers[pi].ctrl_sid else { return }; let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, csid2, frame.view_of());
-                match sr { .Sent => rs.peers[pi].tx.on_acked(frame.len()), .Closed => return, .InvalidFormat => (),
+                match sr { .Sent | .InvalidFormat => rs.peers[pi].tx.on_acked(frame.len()), .Closed => return,
                     .WouldBlock | .Full => { rs.peers[pi].pending_control = .Some(frame); return } } },
             .BlobSlice { stream_id, offset, len, is_last } => { let _ = offset; if is_last { let _ = rs.peers[pi].registered.remove(stream_id) };
                 let rt_opt: Option<u16> = match std.Map.get_view(rs.streams, stream_id) { .Some(rt) => .Some(rt.sid), .None => .None };
-                    let .Some(sidv) = move rt_opt else { let _ = rs.peers[pi].tx.cancel_blob_stream(stream_id); continue };
-                        let chunk = fn_shared_stream_pop_tx(rs, stream_id, len); if chunk.len() == 0u64 { let _ = rs.peers[pi].tx.cancel_blob_stream(stream_id); continue };
+                    let .Some(sidv) = move rt_opt else { rs.peers[pi].tx.on_acked(len); let _ = rs.peers[pi].tx.cancel_blob_stream(stream_id); continue };
+                        let chunk = fn_shared_stream_pop_tx(rs, stream_id, len); if chunk.len() == 0u64 { rs.peers[pi].tx.on_acked(len);
+                            let _ = rs.peers[pi].tx.cancel_blob_stream(stream_id); continue };
                             let sr = p2p_endpoint.me_try_send(mut rs.ep, cid, sidv, chunk.view_of());
-                                match sr { .Sent => rs.peers[pi].tx.on_acked(len), .WouldBlock | .Full => { rs.peers[pi].pending_slice = .Some((stream_id, chunk));
-                                    return }, .Closed => return, .InvalidFormat => { let _ = rs.peers[pi].tx.cancel_blob_stream(stream_id) } } },
+                                match sr { .Sent => { rs.peers[pi].tx.on_acked(len); bulk_left = if bulk_left > len { bulk_left - len } else { 0u64 } },
+                                    .WouldBlock | .Full => { rs.peers[pi].pending_slice = .Some((stream_id, chunk)); return }, .Closed => return,
+                                    .InvalidFormat => { rs.peers[pi].tx.on_acked(len); let _ = rs.peers[pi].tx.cancel_blob_stream(stream_id) } } },
             .Blocked | .Idle => keepb = false
         } } }
 

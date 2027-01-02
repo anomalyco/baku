@@ -157,7 +157,10 @@ priv fn sc_reclaim_leases(mut s: Scheduler, peer: [u8; 32], reason: DropReason) 
                 if l.peer == peer { events.push(sc_drop_ev(l.peer, s.tasks[ti].job_id, s.tasks[ti].task_id, l.lease_token, reason)) }
             }
             s.tasks[ti].leases.retain { l => l.peer != peer }
-            if s.tasks[ti].leases.len() == 0u64 && s.tasks[ti].state == .Running { s.tasks[ti].state = .Ready }
+            if s.tasks[ti].leases.len() == 0u64 && s.tasks[ti].state == .Running {
+                s.tasks[ti].state = .Ready
+                if sc_find_job(s, s.tasks[ti].job_id) is .Some(ji) { s.jobs[ji].retries = sc_sat_add(s.jobs[ji].retries, 1u64) }
+            }
         }
     }
     events

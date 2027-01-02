@@ -75,6 +75,8 @@ priv fn wk_slot_drop(move s: wk_Slot) {
     wk_assign_drop(move assignment) }
 priv fn wk_spool_close(move opt: Option<SpoolFile>) needs { std.sys.Fs } {
     match move opt { .Some(s) => SpoolFile.close(move s), .None => () } }
+priv fn wk_os_label() -> str {
+    match std.os.target() { .Linux => "linux".clone(), .MacOs => "macos".clone(), .Windows => "windows".clone(), .Wasm => "wasm".clone() } }
 priv fn wk_cluster(cfg: view WorkerCfg) -> str { match cfg.policy.cluster_id { .Some(v) => v.clone(), .None => "".clone() } }
 priv fn wk_phase_tag(ph: TaskPhase) -> u8 { match ph { .Staging => 0u8, .Executing => 1u8, .Uploading => 2u8 } }
 priv fn wk_failure_tag(k: FailureKind) -> u8 {
@@ -118,9 +120,9 @@ priv fn wk_status_snap(cfg: view WorkerCfg, cas: view std.sync.Shared<std.sync.M
     let (used, chunks, evicts, outbox) = std.sync.Shared.with_mutex(cas, { c => { let st = c.stats();
         let ob = std.sync.Shared.with_mutex(slot, { s => s.outbox_frames }); (st.used_bytes, st.chunk_count, st.evicted_chunks, ob) } })
     let cycles: Device = if cfg.devices.len() > 0u64 { cfg.devices[0u64] } else { .Cpu }
-    let health = if yielded { "ok".clone() } else { "ok".clone() }
+    let health = "unknown".clone()
     WorkerStatusSnap { id: cfg.self_id, epoch: cfg.epoch, pid: cfg.pid, state: state.clone(), reason: reason.clone(),
-        stale_rejections: 0u64, hostname: cfg.hostname.clone(), label: cfg.hostname.clone(), cycles: cycles,
+        stale_rejections: 0u64, hostname: cfg.hostname.clone(), label: wk_os_label(), cycles: cycles,
         bsg1: cfg.bsg1.clone(), conn_info: ci.clone(), leased: leased.clone(), cache_used_bytes: used,
         cache_budget_bytes: cfg.cache_budget_bytes, cache_chunks: chunks, cache_evictions: evicts, outbox_frames: outbox,
         health_status: health, ineligibility: .None, waiting: 0u64, queue: Vec.new<(u64, str)>() }
@@ -219,16 +221,16 @@ priv fn wk_drain_posts(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>) -> V
     std.sync.Shared.with_mutex(slot, { mut s => { let old = std.mem.take(mut s.posts); let out = Vec.new<wk_Post>()
         while old.pop_front() is .Some(p) { out.push(move p) }; out } }) }
 priv fn wk_send_hello(cfg: view WorkerCfg, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, net: NetHandle,
-    home_id: [u8; 32], token: [u8], ext_caps: ExtCaps) {
+    home_id: [u8; 32], token: [u8], ext_caps: ExtCaps) -> bool {
     let st = std.sync.Shared.with_mutex(cas, { c => c.stats() })
     let meta = HelloMeta { version: cfg.env.version.clone(), role_cloud: cfg.is_cloud, ephemeral: cfg.ephemeral,
         invite_id: cfg.invite_id, devices: cfg.devices.clone(), bsg1: cfg.bsg1.clone(), routes: net.local_addr().routes,
         hostname: cfg.hostname.clone(), cache_used: st.used_bytes, cache_budget: cfg.cache_budget_bytes,
         ext_caps: ext_caps.clone(), max_scene_bytes: cfg.policy.max_scene_bytes, read_only: cfg.policy.read_only,
-        peer_name: cfg.hostname.clone() }
+        peer_name: wk_os_label() }
     let msg = ControlMsg.Hello { peer_id: cfg.self_id, epoch: cfg.epoch, os_abi: gpu_host_abi_tag(), gpu_arch: cfg.gpu_arch.clone(),
         cluster_id: wk_cluster(cfg), is_cloud: cfg.is_cloud, slots: 1u64, invite_token: token.to_vec(), meta: hello_meta_encode(meta) }
-    let _ = net.send_control(home_id, wire_encode_control(msg))
+    net.send_control(home_id, wire_encode_control(msg))
 }
 priv fn wk_send_cache(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, net: NetHandle, home_id: [u8; 32],
     budget: u64, manifest_digest: Option<[u8; 32]>) {
@@ -241,7 +243,7 @@ priv fn wk_send_status(cfg: view WorkerCfg, cas: view std.sync.Shared<std.sync.M
     let outbox = std.sync.Shared.with_mutex(slot, { s => s.outbox_frames })
     let routes = routes_to_bytes(net.local_addr().routes)
     let _ = net.send_control(home_id, wire_encode_control(ControlMsg.WorkerStatus { yielded: yielded,
-        outbox_frames: outbox, health: "ok".clone(), routes: routes, extra: Vec.new<u8>() }))
+        outbox_frames: outbox, health: "unknown".clone(), routes: routes, extra: Vec.new<u8>() }))
 }
 priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
@@ -378,7 +380,8 @@ priv fn wk_exec_entry(move a: wk_ExecArg) -> ()
                                     let req = ExecRemoteReq { bundle_path: scene_path, spec: spec, ext_dirs: ext_dirs.clone(),
                                         state_dir: cfg.paths.farm_state.clone(), cache_root: cfg.paths.cache_dir.clone(),
                                         pin_owner: "pin-${hex_16(payload.run_id.raw)}", env_base: cfg.env_base.clone(),
-                                        runtime_dir: cfg.paths.runtime_root.clone() }
+                                        runtime_dir: cfg.paths.runtime_root.clone(), seeder_id: cfg.self_id,
+                                        input_uploaded: st_home + st_peer, input_cache_hit: st_cache }
                                     match exec_remote_run(req, cas, cancel, progress) {
                                         .Err(ef) => failure = .Some(ef),
                                         .Ok(ok) => if !wk_flag(cancel) {
@@ -466,7 +469,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
     let heartbeat_ms = DEFAULT_HEARTBEAT_MS; let lease_window_ms = DEFAULT_LEASE_MS; let expires_at_s = cfg.expires_at_s
     let backoff_ms = 250u64; let next_dial_ms = 0u64; let next_hb_ms = 0u64; let next_lp_ms = 0u64
     let next_pub_ms = 0u64; let next_claim_ms = 0u64; let last_ctrl_ms = now_mono_ms()
-    let claim_inflight = false; let claim_req = 0u64; let next_req_id = 1u64; let yielded = false
+    let claim_inflight = false; let claim_req = 0u64; let next_req_id = 1u64; let yielded = false; let unacked_disconnects = 0u64
     let abi_reason: Option<str> = Option.None; let active: Option<wk_Active> = Option.None; let exit_kind: Option<WorkerExit> = Option.None
     while exit_kind is .None {
         if wk_flag(stop) { exit_kind = Option.Some(WorkerExit.Stopped); break }
@@ -475,8 +478,15 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             .Some(NetCtrlEvent.PeerConnected { peer, conn_gen: _ }) => if ct_eq_32(peer, home_id) {
                 last_ctrl_ms = now_mono_ms(); backoff_ms = 250u64; helloSent = false },
             .Some(NetCtrlEvent.PeerDisconnected { peer, conn_gen: _, reason: _ }) => if ct_eq_32(peer, home_id) {
+                let hello_pending = helloSent
                 authed = false; helloSent = false; claim_inflight = false; next_dial_ms = now + backoff_ms
-                backoff_ms = if backoff_ms > 2500u64 { 5000u64 } else { backoff_ms * 2u64 } },
+                backoff_ms = if backoff_ms > 2500u64 { 5000u64 } else { backoff_ms * 2u64 }
+                if cfg.ephemeral && !ever_accepted && invite_token.len() > 0u64 {
+                    if hello_pending { exit_kind = Option.Some(WorkerExit.AuthRejected { code: "unauthorized".clone(),
+                        reason: "home disconnected before hello ack".clone() }) }
+                    else { unacked_disconnects = sat_add_u64(unacked_disconnects, 1u64)
+                        if unacked_disconnects >= 2u64 { exit_kind = Option.Some(WorkerExit.AuthRejected { code: "unauthorized".clone(),
+                            reason: "home disconnected before hello ack".clone() }) } } } },
             .Some(NetCtrlEvent.ControlFrame { peer, conn_gen: _, frame }) => if ct_eq_32(peer, home_id) {
                 last_ctrl_ms = now_mono_ms()
                 match wire_decode_control(frame) {
@@ -484,7 +494,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
                         ControlMsg.HelloAck { accepted, home_id: ack_home, epoch: _, code, reason, meta } => {
                             if accepted && ct_eq_32(ack_home, home_id) {
                                 match hello_ack_meta_decode(meta) {
-                                    .Ok(hm) => { authed = true; ever_accepted = true; invite_token = Vec.new<u8>(); abi_reason = Option.None
+                                    .Ok(hm) => { authed = true; ever_accepted = true; unacked_disconnects = 0u64; invite_token = Vec.new<u8>(); abi_reason = Option.None
                                         if hm.lease_window_ms > 0u64 { lease_window_ms = hm.lease_window_ms }
                                         if hm.heartbeat_ms > 0u64 { heartbeat_ms = hm.heartbeat_ms }
                                         if hm.expires_at_s > 0u64 { expires_at_s = hm.expires_at_s }
@@ -600,7 +610,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             net.dial(EndpointAddr { id: Hash32 { raw: home_id }, routes: routes })
             next_dial_ms = now + backoff_ms; backoff_ms = if backoff_ms > 2500u64 { 5000u64 } else { backoff_ms * 2u64 } }
         if net.is_connected(home_id) && !helloSent {
-            helloSent = true; last_ctrl_ms = now_mono_ms(); wk_send_hello(cfg, cas, net, home_id, invite_token, ext_caps.clone()) }
+            if wk_send_hello(cfg, cas, net, home_id, invite_token, ext_caps.clone()) { helloSent = true; last_ctrl_ms = now_mono_ms() } }
         if authed && net.is_connected(home_id) && lease_window_ms > 0u64 {
             let sil = if lease_window_ms > std.u64.MAX / 2u64 { std.u64.MAX } else { lease_window_ms * 2u64 }
             if now > sat_add_u64(last_ctrl_ms, sil) {
@@ -618,7 +628,7 @@ pub fn worker_run(cfg: WorkerCfg, cas: std.sync.Shared<std.sync.Mutex<CasStore>>
             claim_inflight = true; claim_req = next_req_id; next_req_id = sat_add_u64(next_req_id, 1u64)
             if !net.send_control(home_id, wire_encode_control(ControlMsg.ClaimTask { req_id: claim_req })) {
                 claim_inflight = false; next_claim_ms = now + 150u64 } }
-        if cfg.ephemeral && expires_at_s > 0u64 && now_s >= expires_at_s && active is .None {
+        if cfg.ephemeral && expires_at_s > 0u64 && now_s >= expires_at_s {
             exit_kind = Option.Some(WorkerExit.Expired); break }
         let fatal_opt = std.sync.Shared.with_mutex(slot, { s => s.fatal.clone() })
         match fatal_opt { .Some(msg) => { exit_kind = Option.Some(WorkerExit.Error { msg: msg }); break }, .None => () }

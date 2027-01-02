@@ -1117,7 +1117,9 @@ test "sched_sigstop_split_brain_and_revoke" {
     assert s.inspect_worker(pb).state == .Revoked
     assert !s.register_worker(pb, vt_wcaps_full("SB", false, false, 1u64, "linux", "sm_90"), 6001u64)
     let j2i = match s.inspect_job(job2) { .Some(j) => j, .None => { assert false; return } }
-    assert j2i.retries == 0u64
+    assert j2i.retries == 1u64
+    assert j2i.state == .Running
+    assert j2i.ready_tasks == 1u64
     let rvouts = Vec.new<BlobRef>()
     let (co_rv, _) = s.complete_task(pb, tb2, tokb2, move rvouts, 6002u64)
     assert co_rv == .Stale

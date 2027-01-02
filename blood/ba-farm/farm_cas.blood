@@ -447,6 +447,7 @@ pub fn CasStore.allow_manifest(mut cas: CasStore, peer: [u8; 32], manifest_diges
     let m = cas.get_manifest(manifest_digest)?
     let peer_hex = std.enc.hex_32(peer)
     let m_hex = std.enc.hex_32(manifest_digest)
+    cs_group_add(mut cas.allowed, peer_hex, "m:${m_hex}")
     for i in 0u64..m.chunks.len() {
         let c = m.chunks[i]
         let ch_hex = std.enc.hex_32(c.digest)
@@ -456,9 +457,13 @@ pub fn CasStore.allow_manifest(mut cas: CasStore, peer: [u8; 32], manifest_diges
     .Ok(m.chunks.len())
 }
 pub fn CasStore.revoke_peer(mut cas: CasStore, peer: [u8; 32]) { let _ = std.Map.remove(mut cas.allowed, std.enc.hex_32(peer)) }
+pub fn CasStore.is_manifest_allowed(cas: CasStore, peer: [u8; 32], manifest_digest: [u8; 32]) -> bool {
+    cs_group_has(cas.allowed, std.enc.hex_32(peer), "m:${std.enc.hex_32(manifest_digest)}")
+}
 pub fn CasStore.revoke_manifest_for_peer(mut cas: CasStore, peer: [u8; 32], manifest_digest: [u8; 32]) {
     let m_hex = std.enc.hex_32(manifest_digest)
     let peer_hex = std.enc.hex_32(peer)
+    let _ = cs_group_remove(mut cas.allowed, peer_hex, "m:${m_hex}")
     let keys = Vec.new<str>()
     if std.Map.get_view_str(cas.manifest_chunks, m_hex) is .Some(s) {
         let items = s.items_view()

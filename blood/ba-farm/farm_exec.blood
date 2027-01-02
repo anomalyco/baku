@@ -15,7 +15,8 @@ pub struct RenderPool {
     priv recipe: Option<Recipe>, priv ext_key: str, priv cache_root: str, priv shader_stage: str, priv seq: u64, }
 pub struct ExecRemoteReq {
     pub bundle_path: str, pub spec: RemoteRunSpec, pub ext_dirs: Vec<str>, pub state_dir: str,
-    pub cache_root: str, pub pin_owner: str, pub env_base: Vec<str>, pub runtime_dir: str, }
+    pub cache_root: str, pub pin_owner: str, pub env_base: Vec<str>, pub runtime_dir: str,
+    pub seeder_id: [u8; 32] = [0u8; 32], pub input_uploaded: u64 = 0u64, pub input_cache_hit: u64 = 0u64, }
 pub struct ExecRemoteOk { pub result_bytes: Vec<u8>, pub out_manifest: Option<[u8; 32]>, pub out_scene_bytes: u64, pub render_ms: u64 }
 priv fn ec_fail(kind: FailureKind, code: str, detail: str) -> ExecFailure { ExecFailure { kind: kind, code: code.clone(), detail: detail.clone() } }
 priv fn ec_remove_tree_quiet(path: str) needs { std.sys.Fs } { if path.len() > 0u64 { std.sys.Fs.remove_tree(path) catch { _ => {} } } }
@@ -167,10 +168,8 @@ priv fn ec_read_output(output_dir: str) -> Result<Vec<u8>, str> needs { FarmOs }
     .Ok(bytes) }
 priv fn ec_format_name(format: str, bytes: [u8]) -> str {
     let up = std.text.ascii_upper_str(std.text.trim(format.clone()))
-    if up == "" || up == "AUTO" {
-        if bytes.len() >= 8u64 && std.bytes.eq(bytes[0u64..8u64], [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]) { return "PNG".clone() }
-        if bytes.len() >= 4u64 && std.bytes.eq(bytes[0u64..4u64], [0x76u8, 0x2fu8, 0x31u8, 0x01u8]) { return "EXR".clone() }
-        return "UNKNOWN".clone() }
+    if up == "" || up == "AUTO" { return "AUTO".clone() }
+    let _ = bytes;
     std.text.trim(format) }
 priv fn ec_pool_drop(mut pool: RenderPool) needs { FarmOs, std.sys.Fs } {
     if pool.shader_stage.len() > 0u64 && pool.cache_root.len() > 0u64 { shader_cache_commit(pool.cache_root.clone(), pool.shader_stage.clone()) }
@@ -411,6 +410,30 @@ priv fn ec_remote_drive(child: FosChild, bundle_path: str, out_scene_path: str,
             let (code, sig, text) = ec_finish_exit(child, mut tail)
             return .Err(ec_classify_exit(code, sig, text)) } }
     .Ok(Vec.new<u8>()) }
+priv fn ec_wrap_brrr(body: [u8], req: ExecRemoteReq, mraw: [u8; 32], mdesc: Vec<u8>,
+    scene_bytes: u64, cas_new: u64, cas_reused: u64) -> Result<Vec<u8>, ExecFailure> {
+    let resp: Result<WireChildResp, FarmError> = try wire_child_resp_decode(body)
+    let rr: RemoteRunResult = match resp {
+        .Ok(WireChildResp.Done { meta, stdout, artifact_hash, cache_hit, compile_ms, exec_ms, pack_ms, qa_summary }) => {
+            let pin = RemoteScenePin {
+                manifest_descriptor: mdesc.clone(), manifest_sha256: Hash32 { raw: mraw },
+                logical_bytes: scene_bytes, seeder_id: Hash32 { raw: req.seeder_id },
+                shared_volume: false, volume_id: req.spec.volume_id.clone(),
+                provider: req.spec.provider.clone(), preset: req.spec.preset.clone(),
+                meta: meta, input_bytes_uploaded: req.input_uploaded,
+                input_cache_hit_bytes: req.input_cache_hit, cas_new_bytes: cas_new,
+                cas_reused_bytes: cas_reused, sim_slices: .None,
+            }
+            RemoteRunResult.Ok { ok: RemoteRunOk { pin: pin, stdout: stdout, artifact_hash: artifact_hash,
+                cache_hit: cache_hit, compile_ms: compile_ms, exec_ms: exec_ms, pack_ms: pack_ms, qa_summary: qa_summary } }
+        },
+        .Ok(WireChildResp.Error { err }) => RemoteRunResult.Err { err: err },
+        .Ok(WireChildResp.Progress { .. }) => return .Err(ec_fail(.Fatal, "worker_render_failed", "unexpected progress as terminal remote-run response")),
+        .Err(e) => return .Err(ec_fail(.Fatal, "worker_render_failed", "invalid remote-run response: ${e.message}")),
+    }
+    let enc: Result<Vec<u8>, FarmError> = try wire_remote_run_result_encode(rr)
+    match enc { .Ok(v) => .Ok(v), .Err(e) => .Err(ec_fail(.Fatal, "worker_render_failed", "encode BRRR0001: ${e.message}")) }
+}
 pub fn exec_remote_run(req: ExecRemoteReq, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     cancel: view std.sync.Shared<std.sync.Atomic<bool>>, progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>)
     -> Result<ExecRemoteOk, ExecFailure> needs { FarmOs, std.sys.Fs, std.sys.Clock } {
@@ -437,20 +460,28 @@ pub fn exec_remote_run(req: ExecRemoteReq, cas: view std.sync.Shared<std.sync.Mu
         .Ok(body) => {
             ec_shutdown_child(child)
             let manifest: Option<[u8; 32]> = .None; let scene_bytes = 0u64
+            let cas_new = 0u64; let cas_reused = 0u64; let mdesc = Vec.new<u8>()
             let exists = std.sys.Fs.exists(out_scene.clone()) catch { _ => false }
             if exists {
-                let ing: Result<(Option<[u8; 32]>, u64), str> = std.sync.Shared.with_mutex(cas, { mut c =>
+                let ing: Result<(Option<[u8; 32]>, u64, u64, u64, Vec<u8>), str> = std.sync.Shared.with_mutex(cas, { mut c =>
                     match man_ingest_scene_file(mut c, out_scene.clone(), .Some(req.pin_owner.clone())) {
-                        .Ok(r) => .Ok((.Some(r.manifest_digest), r.total_bytes)),
+                        .Ok(r) => {
+                            let db = match c.get_manifest_bytes(r.manifest_digest) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+                            .Ok((.Some(r.manifest_digest), r.total_bytes, r.new_bytes, r.hit_bytes, db))
+                        },
                         .Err(e) => .Err(e.message.clone()), }
                 })
                 match ing {
-                    .Ok(pair) => { manifest = pair.0; scene_bytes = pair.1 },
+                    .Ok(t) => { manifest = t.0; scene_bytes = t.1; cas_new = t.2; cas_reused = t.3; mdesc = t.4 },
                     .Err(msg) => {
                         ec_remote_cleanup(req, workspace, base, out_scene)
                         return .Err(ec_fail(.Fatal, "worker_render_failed", "ingest remote-run scene: ${msg}"))
                     }, } }
-            (body, manifest, scene_bytes)
+            let mraw: [u8; 32] = match manifest { .Some(d) => d, .None => [0u8; 32] }
+            let brrr = match ec_wrap_brrr(body.view_of(), req, mraw, mdesc, scene_bytes, cas_new, cas_reused) {
+                .Ok(v) => v,
+                .Err(e) => { ec_remote_cleanup(req, workspace, base, out_scene); return .Err(e) }, }
+            (brrr, manifest, scene_bytes)
         },
         .Err(e) => { ec_kill_reap(child); ec_remote_cleanup(req, workspace, base, out_scene); return .Err(e) }, }
     ec_remote_cleanup(req, workspace, base, out_scene)
