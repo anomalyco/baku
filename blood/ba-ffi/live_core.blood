@@ -7101,7 +7101,13 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
     st.couplings = aux.couplings.clone()
     st.overlay = aux.overlay.clone()
     st.custom_props = aux.custom_props.clone()
-    st.ext_states = aux.ext_states.clone()
+    // Slots read from the document are authoritative; the auxiliary copy adds
+    // those that have no `ba_ext:` property there.
+    let merged_states = aux.ext_states.clone()
+    for entry in st.ext_states.clone().into_entries() {
+        merged_states.insert(entry.0.clone(), entry.1.clone())
+    }
+    st.ext_states = merged_states
     if !aux.libraries.is_empty() { st.libraries = aux.libraries.clone() }
     let actors_from_aux = !aux.actors.is_empty()
     let dom_actors = if actors_from_aux { [] } else { st.actors.clone() }
@@ -8603,7 +8609,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     // World
     let world = lc_build_world_dom(scene, mut doc)
     doc.worlds.push(move world)
-    // Scene-level ext_states
+    // Scene-level ext_states. On engine scenes an idprop holds the newer value.
     let mut_scene_extra_bytes = std.BTreeMap.new<str, Vec<u8>>()
     for entry in scene.ext_states.clone().into_entries() {
         match lc_split_ext_state_key(entry.0.clone()) {
@@ -8615,7 +8621,10 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
                 } else {
                     for oi in 0u64..doc.objects.len() {
                         if doc.objects[oi].name == entity {
-                            doc.objects[oi].idprop_bytes.insert(ext_state_idprop_key(slot), lc_vec_u8_copy(entry.1.view_of()))
+                            let key = ext_state_idprop_key(slot)
+                            if !(scene.is_engine && doc.objects[oi].idprop_bytes.contains(key.clone())) {
+                                doc.objects[oi].idprop_bytes.insert(key, lc_vec_u8_copy(entry.1.view_of()))
+                            }
                             break
                         }
                     }
@@ -8687,6 +8696,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     sc.idprops = move jm
     sc.idprop_bytes = move bm
     for entry in std.BTreeMap.entries_cloned(mut_scene_extra_bytes) {
+        if scene.is_engine && sc.idprop_bytes.contains(entry.0.clone()) { continue }
         sc.idprop_bytes.insert(entry.0.clone(), lc_vec_u8_copy(entry.1.view_of()))
     }
     match ext_bytes_opt {

@@ -239,6 +239,14 @@ pub fn impl_ba_ext_call(scene: u64, op_name: u64, req_ptr: u64, req_len: u64, ou
     }
 }
 
+priv fn ext_state_object(st: SceneState, entity: str) -> Option<u64> {
+    if entity.is_empty() { return .None }
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].name == entity { return .Some(i) }
+    }
+    .None
+}
+
 /// Read a binary state slot attached to (entity_name, slot_id) in scene.
 pub fn impl_ba_ext_state_get(scene: u64, entity_name: u64, slot_id: u64, out_ptr: u64, out_cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
     let entity = if entity_name == 0u64 { "" } else { read_cstr(entity_name)? }
@@ -246,27 +254,26 @@ pub fn impl_ba_ext_state_get(scene: u64, entity_name: u64, slot_id: u64, out_ptr
     let (s_idx, s_bid, st) = scene_take(scene)?
     let found: Option<Vec<u8>> = .None
     if st.is_engine {
+        // Slots set in this run sit on idprops; slots loaded from a document
+        // sit in `ext_states`.
         let key = ext_state_idprop_key(slot)
-        if entity.is_empty() {
-            if st.idprops.get_cloned(key.clone()) is .Some(prop) {
+        let oi = ext_state_object(st, entity)
+        if oi is .Some(idx) {
+            if st.objects[idx].idprops.get_cloned(key) is .Some(prop) {
                 found = prop.as_bytes()
             }
-        } else {
-            let oi: Option<u64> = .None
-            for i in 0u64..st.objects.len() {
-                if st.objects[i].name == entity {
-                    oi = .Some(i)
-                    break
-                }
+            if found.is_none() {
+                found = st.ext_states.get_cloned(ext_state_map_key(entity, slot))
             }
-            if oi is .Some(idx) {
-                if st.objects[idx].idprops.get_cloned(key.clone()) is .Some(prop) {
-                    found = prop.as_bytes()
-                }
-            } else {
-                if st.idprops.get_cloned(key.clone()) is .Some(prop) {
-                    found = prop.as_bytes()
-                }
+        } else {
+            if st.idprops.get_cloned(key) is .Some(prop) {
+                found = prop.as_bytes()
+            }
+            if found.is_none() && !entity.is_empty() {
+                found = st.ext_states.get_cloned(ext_state_map_key(entity, slot))
+            }
+            if found.is_none() {
+                found = st.ext_states.get_cloned(ext_state_map_key("", slot))
             }
         }
     } else {
@@ -302,21 +309,20 @@ pub fn impl_ba_ext_state_set(scene: u64, entity_name: u64, slot_id: u64, bytes_p
 priv fn ext_state_set_inner(mut st: SceneState, entity: str, slot: str, data: Vec<u8>) -> () fails { FfiError } {
     if st.is_engine {
         let key = ext_state_idprop_key(slot)
-        if entity.is_empty() {
-            st.idprops.insert(key, IdProp.Bytes { value: data.clone() })
+        let owner = ""
+        if ext_state_object(st, entity) is .Some(idx) {
+            st.objects[idx].idprops.insert(key, IdProp.Bytes { value: data.clone() })
+            owner = entity.clone()
         } else {
-            let oi: Option<u64> = .None
-            for i in 0u64..st.objects.len() {
-                if st.objects[i].name == entity {
-                    oi = .Some(i)
-                    break
-                }
+            st.idprops.insert(key, IdProp.Bytes { value: data.clone() })
+            if !entity.is_empty() {
+                let _ = st.ext_states.remove(ext_state_map_key(entity, slot))
             }
-            if oi is .Some(idx) {
-                st.objects[idx].idprops.insert(key.clone(), IdProp.Bytes { value: data.clone() })
-            } else {
-                st.idprops.insert(key, IdProp.Bytes { value: data.clone() })
-            }
+        }
+        // Keep a loaded copy current so that it cannot replace this value on save.
+        let loaded = ext_state_map_key(owner, slot)
+        if st.ext_states.contains(loaded.clone()) {
+            st.ext_states.insert(loaded, data.clone())
         }
     } else {
         let map_key = ext_state_map_key(entity, slot)

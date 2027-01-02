@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT
+// Extension state slots survive the trip through the document and a `.blend`.
+namespace ba_ffi
+
+priv fn est_cstr(s: str) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let p = FfiOs.alloc(s.len() + 1u64)
+    FfiOs.copy_to_raw(p, b.view_of())
+    p
+}
+
+priv fn est_entity(entity: str) -> u64 needs { FfiOs } {
+    if entity.is_empty() { 0u64 } else { est_cstr(entity) }
+}
+
+priv fn est_free(p: u64) needs { FfiOs } {
+    if p != 0u64 { FfiOs.free(p) }
+}
+
+priv fn est_drop_scene(h: u64) needs { FfiOs } {
+    match (try table_remove<SceneState>(SLOT_SCENES, h)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn est_open(move st: SceneState) -> u64 needs { FfiOs } fails { FfiError } {
+    let tag = if st.is_engine { SCENE_TAG_ENGINE_OWNED } else { SCENE_TAG_DOCUMENT }
+    scene_insert(move st, tag)?
+}
+
+priv fn est_copy(h: u64) -> SceneState needs { FfiOs } fails { FfiError } {
+    let (idx, bid, st) = scene_take(h)?
+    let copy = st.clone()
+    scene_put(idx, bid, move st)
+    copy
+}
+
+priv fn est_set(h: u64, entity: str, slot: str, value: u8) needs { FfiOs, ExtBackend } fails { FfiError } {
+    let e = est_entity(entity)
+    defer est_free(e)
+    let s = est_cstr(slot)
+    defer FfiOs.free(s)
+    let data = FfiOs.alloc(3u64)
+    defer FfiOs.free(data)
+    let bytes: [u8; 3] = [value, 0u8, 200u8]
+    FfiOs.copy_to_raw(data, bytes)
+    impl_ba_ext_state_set(h, e, s, data, 3u64)?
+}
+
+/// First byte of the slot, or -1 when it is not set.
+priv fn est_get(h: u64, entity: str, slot: str) -> i32 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let e = est_entity(entity)
+    defer est_free(e)
+    let s = est_cstr(slot)
+    defer FfiOs.free(s)
+    let out = FfiOs.alloc(8u64)
+    defer FfiOs.free(out)
+    let len = FfiOs.alloc(8u64)
+    defer FfiOs.free(len)
+    match (try impl_ba_ext_state_get(h, e, s, out, 8u64, len)) {
+        .Ok(_) => {
+            let got = read_u8_slice(out, raw_read_u64(len))?
+            if got.len() != 3u64 || got[1u64] != 0u8 || got[2u64] != 200u8 { fail err_engine("state slot bytes changed") }
+            got[0u64].to_i32()
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn est_scene() -> SceneState fails { FfiError } {
+    let st = SceneState.new(.EngineOwned)
+    let id = st.alloc_obj_id()?
+    st.objects.push(SceneObject.new(id, "Chair", BA_OBJ_EMPTY, .None))
+    st.edited = true
+    st
+}
+
+priv fn est_next_turn(h: u64) -> u64 needs { std.sys.Env, FfiOs } fails { FfiError } {
+    let st = est_copy(h)?
+    let eng = match cmd_engine_from_scene(st) {
+        .Ok(e) => e,
+        .Err(msg) => fail err_engine(msg),
+    }
+    let next = scene_from_cmd_engine(eng)
+    next.is_engine = st.is_engine
+    est_open(move next)?
+}
+
+test "ext state survives reloading a saved blend" {
+    provide { std.Unsafe, std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs, FfiOs, ExtBackend.Standalone } {
+        let long_slot = "chair.settings.for.a.slot.name.longer.than.an.idproperty.key"
+        let h = est_open(est_scene()?)?
+        defer est_drop_scene(h)
+        est_set(h, "Chair", "chair.main", 7u8)?
+        est_set(h, "", "room.main", 9u8)?
+        est_set(h, "Chair", long_slot, 11u8)?
+        let bytes = lc_save_blend_bytes(est_copy(h)?, false)?
+        let eng = match ba_host.cmd_engine_from_blend_bytes(bytes.view_of(), "", false) {
+            .Ok(e) => e,
+            .Err(msg) => fail err_engine(msg),
+        }
+        let h2 = est_open(scene_from_cmd_engine(eng))?
+        defer est_drop_scene(h2)
+        assert est_get(h2, "Chair", "chair.main")? == 7i32
+        assert est_get(h2, "", "room.main")? == 9i32
+        assert est_get(h2, "Chair", long_slot)? == 11i32
+        // An entity that is no object reads the scene's slot, as before saving.
+        assert est_get(h2, "room", "room.main")? == 9i32
+        assert est_get(h2, "Chair", "room.main")? == -1i32
+
+        let doc = scene_from_cmd_engine(eng)
+        doc.is_engine = false
+        let h3 = est_open(move doc)?
+        defer est_drop_scene(h3)
+        assert est_get(h3, "Chair", "chair.main")? == 7i32
+        assert est_get(h3, "", "room.main")? == 9i32
+    }
+}
+
+test "ext state updates after a reload replace the stored value" {
+    provide { std.Unsafe, std.sys.SystemEnv, FfiOs, ExtBackend.Standalone } {
+        let h = est_open(est_scene()?)?
+        defer est_drop_scene(h)
+        est_set(h, "Chair", "chair.main", 1u8)?
+        est_set(h, "", "room.main", 2u8)?
+        let h2 = est_next_turn(h)?
+        defer est_drop_scene(h2)
+        assert est_get(h2, "Chair", "chair.main")? == 1i32
+        est_set(h2, "Chair", "chair.main", 3u8)?
+        est_set(h2, "", "room.main", 4u8)?
+        est_set(h2, "Chair", "chair.extra", 5u8)?
+        assert est_get(h2, "Chair", "chair.main")? == 3i32
+        let h3 = est_next_turn(h2)?
+        defer est_drop_scene(h3)
+        assert est_get(h3, "Chair", "chair.main")? == 3i32
+        assert est_get(h3, "", "room.main")? == 4i32
+        assert est_get(h3, "Chair", "chair.extra")? == 5i32
+        let h4 = est_next_turn(h3)?
+        defer est_drop_scene(h4)
+        assert est_get(h4, "Chair", "chair.main")? == 3i32
+        assert est_get(h4, "Chair", "chair.extra")? == 5i32
+    }
+}
+
+test "ext state written beside other auxiliary scene state is kept" {
+    provide { std.Unsafe, std.sys.SystemEnv, FfiOs, ExtBackend.Standalone } {
+        let st = est_scene()?
+        st.custom_props.insert("note", [1u8, 2u8].to_vec())
+        let h = est_open(move st)?
+        defer est_drop_scene(h)
+        est_set(h, "Chair", "chair.main", 6u8)?
+        let h2 = est_next_turn(h)?
+        defer est_drop_scene(h2)
+        assert est_get(h2, "Chair", "chair.main")? == 6i32
+        let h3 = est_next_turn(h2)?
+        defer est_drop_scene(h3)
+        assert est_get(h3, "Chair", "chair.main")? == 6i32
+    }
+}
