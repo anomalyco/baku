@@ -200,6 +200,10 @@ priv layer srf_mock_sim: SimFrameSvc {
         let _ = frame
         srf_liquid_surface()
     }
+    fn solve_liquid_frame_scene(req: LiquidSceneSolveRequest) -> CachedJetSurface fails { FfiError } {
+        let _ = req
+        srf_liquid_surface()
+    }
     fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
         let _ = source
         let _ = frame

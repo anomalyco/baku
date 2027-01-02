@@ -3064,6 +3064,7 @@ pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequ
     let volume_meshes = Vec.new<SimMeshInstance>()
     let mesh_volume_count: u64 = 0u64
     let liquids = Vec.new<LiquidSource>()
+    let liquid_obstacles = Vec.new<Vec<SimMeshInstance>>()
     match src.spec.clone() {
         .Some(sp) => {
             let nframes = if src.config.last_frame == std.u32.MAX {
@@ -3130,7 +3131,10 @@ pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequ
                 .Some(c) => {
                     if c.enabled != 0u32 {
                         for li_i in 0u64..st.liquids.len() {
-                            liquids.push(st.liquids[li_i].clone())
+                            let liq = st.liquids[li_i].clone()
+                            let lreq = liquid_scene_request(st, liq.clone())?
+                            liquids.push(liq)
+                            liquid_obstacles.push(lreq.obstacles)
                         }
                     }
                 },
@@ -3147,6 +3151,7 @@ pub fn snow_scene_request(st: SceneState, src: SnowSource) -> SnowSceneSolveRequ
         cover_holds: cover_holds
         volume_meshes: volume_meshes
         liquids: liquids
+        liquid_obstacles: liquid_obstacles
         mesh_volume_count: mesh_volume_count
     }
 }

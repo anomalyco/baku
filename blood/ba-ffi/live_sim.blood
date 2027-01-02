@@ -1358,7 +1358,7 @@ pub fn ls_build_liquid_domain(source: LiquidSource) -> (ba_fluid_gpu.config.Doma
     (d, preroll)
 }
 
-priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu, std.sys.Fs } fails { FfiError } {
+priv fn ls_liquid_positions(source: LiquidSource, obstacle_geo: [SimMeshInstance], frame: u32) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu, std.sys.Fs } fails { FfiError } {
     let spec_opt = source.spec.clone()
     let domain_cfg = BaLiquidDomain {
         min: [-1.0f32, -1.0f32, 0.0f32],
@@ -1466,9 +1466,9 @@ priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> n
             }
         }
         let obstacles = sp.obstacles.clone()
-        for i in 0u64..obstacles.len() {
-            let col = ls_build_liquid_collider(i, obstacles[i])?
-            session.add_obstacle(col) catch {
+        let colliders = ls_liquid_scene_colliders(obstacles, obstacle_geo)?
+        for i in 0u64..colliders.len() {
+            session.add_obstacle(colliders[i].clone()) catch {
                 e => fail ls_fluid_err(e)
             }
         }
@@ -2714,8 +2714,13 @@ pub fn ls_solve_snow_frame_scene_core(req: SnowSceneSolveRequest) -> SnowSolveRe
         if couple_active {
             if frame == std.u32.MAX { fail err_invalid("snow frame overflow") }
             let trail = Vec.new<[f32; 3]>()
+            let liq0_obs = if req.liquid_obstacles.len() > 0u64 {
+                req.liquid_obstacles[0u64].clone()
+            } else {
+                Vec.new<SimMeshInstance>()
+            }
             for lf in 0u32..(frame + 1u32) {
-                let lpts = ls_liquid_positions(req.liquids[0u64].clone(), lf)?
+                let lpts = ls_liquid_positions(req.liquids[0u64].clone(), liq0_obs.view_of(), lf)?
                 for li in 0u64..lpts.len() {
                     trail.push(lpts[li])
                 }
