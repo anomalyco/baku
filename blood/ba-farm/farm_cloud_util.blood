@@ -123,24 +123,24 @@ priv fn cf_fmt_dec1(v: f64) -> str {
 }
 
 priv fn cf_check_upload_eta(env: FarmEnv, g: cf_Globals, sel: cf_Selection,
-    pf_text: str, pretty: bool) -> Option<i32>
+    pf_text: str, pretty: bool) -> Result<str, i32>
     needs { FarmOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if sel.volume_id is .Some(vid) && vid.len() > 0u64 { return .None }
+    if sel.volume_id is .Some(vid) && vid.len() > 0u64 { return .Ok("".clone()) }
     let pv = cfr_parse_json_val(pf_text)
     let rv = match pv.get_view("result") { .Some(r) => r.to_owned(), .None => pv }
     let scene_bytes = match rv.get_view("estimated_scene_bytes") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
     let local_s = match rv.get_view("estimated_local_render_s") { .Some(n) => n.as_f64() ?? 0.0f64, .None => 0.0f64 }
     let frame_count = match rv.get_view("frame_count") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
     let local_dev = match rv.get_view("local_device") { .Some(n) => n.as_str() ?? "".clone(), .None => "".clone() }
-    if !std.f64.is_finite(local_s) || local_s <= 0.0f64 || scene_bytes == 0u64 { return .None }
+    if !std.f64.is_finite(local_s) || local_s <= 0.0f64 || scene_bytes == 0u64 { return .Ok("".clone()) }
     let opts = cf_opts_from_sel(sel.clone(), g.session.clone(), true)
-    let est_s = match pool_estimate(env.clone(), opts) { .Ok(s) => s, .Err(_) => return .None }
+    let est_s = match pool_estimate(env.clone(), opts) { .Ok(s) => s, .Err(_) => return .Ok("".clone()) }
     let ev = cfr_parse_json_val(est_s)
-    if ev.get_view("volume_id") is .Some(vn) && (vn.as_str() ?? "").len() > 0u64 { return .None }
+    if ev.get_view("volume_id") is .Some(vn) && (vn.as_str() ?? "").len() > 0u64 { return .Ok("".clone()) }
     let new_pods = match ev.get_view("new") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
     let uplink = cf_estimate_uplink_bps(env, g)
     let upload_s = scene_bytes.to_f64() / uplink
-    if !std.f64.is_finite(upload_s) || upload_s <= local_s { return .None }
+    if !std.f64.is_finite(upload_s) || upload_s <= local_s { return .Ok("".clone()) }
     let msg = "Cloud preflight guard (upload_slower_than_local): estimated scene upload (~${cf_fmt_dec1(upload_s)}s for ${cf_fmt_dec1(scene_bytes.to_f64() / 1000000.0f64)} MB) exceeds estimated local render (~${cf_fmt_dec1(local_s)}s for ${frame_count} frame(s) on ${local_dev}); paid cloud GPUs would likely render 0 frames."
     if new_pods > 0u64 && !sel.force_cloud {
         let w = JsonWriter.new()
@@ -157,8 +157,30 @@ priv fn cf_check_upload_eta(env: FarmEnv, g: cf_Globals, sel: cf_Selection,
         let text = if pretty { JsonWriter.finish_pretty(move w) } else { JsonWriter.finish(move w) }
         cf_write_err("${text}\n")
         let rc = ba_protocol.exit_code_for_str("INVALID_STATE")
-        return .Some(if rc != 0i32 { rc } else { 1i32 })
+        return .Err(if rc != 0i32 { rc } else { 1i32 })
     }
     cf_write_err("warning: ${msg}\n")
-    .None
+    .Ok(msg)
+}
+
+priv fn cf_attach_eta_warning(text: str, eta_warning: str) -> str {
+    if eta_warning.len() == 0u64 { return text.clone() }
+    let value = cfr_parse_json_val(text.clone())
+    if !value.is_object() { return text.clone() }
+    let warn = std.json.Value.Str { value: eta_warning.clone() }
+    match ba_protocol.json_obj_get(value.clone(), "warnings") {
+        .Some(w) => {
+            let arr = w.clone()
+            if arr.is_array() {
+                ba_protocol.json_arr_push(mut arr, warn)
+                ba_protocol.json_obj_set(mut value, "warnings", arr)
+            }
+        },
+        .None => {
+            let a = ba_protocol.json_empty_arr()
+            ba_protocol.json_arr_push(mut a, warn)
+            ba_protocol.json_obj_set(mut value, "warnings", a)
+        },
+    }
+    ba_protocol.json_encode_sorted(value)
 }

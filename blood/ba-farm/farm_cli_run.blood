@@ -390,7 +390,7 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
     let pf_text = match FarmCli.session_call(globals_bsl.clone(), "render.farm_preflight".clone(), ba_protocol.json_encode_sorted(pf_v), 1u8) {
         .Ok(s) => s, .Err(t) => return cfr_err_tuple(t, pretty),
     }
-    if !has_manual && !cloud_only { if cf_check_upload_eta(env.clone(), g.clone(), sel.clone(), pf_text, pretty) is .Some(rc) { return rc } }
+    let eta_warn = if !has_manual && !cloud_only { match cf_check_upload_eta(env.clone(), g.clone(), sel.clone(), pf_text, pretty) { .Ok(w) => w, .Err(rc) => return rc } } else { "".clone() }
     let lease_provider = ""; let lease_kw = 0u64; let ids_raw = ""; let permit = ""
     let lease_tags = Vec.new<str>(); let hold_fds = Vec.new<i32>()
     defer { if lease_provider.len() > 0u64 {
@@ -411,7 +411,7 @@ pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str
     let req_id = cfr_req_id(permit.clone(), cloud_only)
     let start_mode: u8 = if g.no_start { 0u8 } else { 1u8 }
     match cfr_call_permit(g.clone(), globals_bsl, req_id, cmd.clone(), params_v.clone(), start_mode, pretty) {
-        .Ok(text) => { cf_print_json(text, pretty); 0 },
+        .Ok(text) => { cf_print_json(cf_attach_eta_warning(text, eta_warn), pretty); 0 },
         .Err(t) => cfr_err_tuple(t, pretty), } }
 
 priv fn cfr_union_ids(a: Vec<str>, b: Vec<str>) -> str {

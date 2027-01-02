@@ -2069,5 +2069,12 @@ test "ack_run_rpc_cancel_grant_and_permit_guards" {
         assert broker_set_invite_health(mut st, inv_ok, "terminated".clone())
         let exp_rev = broker_expire_cloud_grants(mut st, 252u64)
         assert exp_rev.contains(p_evil)
+        // 7. cf_attach_eta_warning appends to existing warnings array and creates one when absent.
+        let w1 = cf_attach_eta_warning("{\"ok\":true,\"warnings\":[\"a\"]}".clone(), "eta".clone())
+        let w1v = cfr_parse_json_val(w1)
+        assert match w1v.get_view("warnings") { .Some(a) => (a.at_view(1u64) is .Some(x) && (x.as_str() ?? "") == "eta"), .None => false }
+        let w2 = cf_attach_eta_warning("{\"ok\":true}".clone(), "eta".clone())
+        let w2v = cfr_parse_json_val(w2)
+        assert match w2v.get_view("warnings") { .Some(a) => (a.at_view(0u64) is .Some(x) && (x.as_str() ?? "") == "eta"), .None => false }
     }
 }

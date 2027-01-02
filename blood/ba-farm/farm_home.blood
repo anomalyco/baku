@@ -212,7 +212,7 @@ priv fn hm_after_events(net: NetHandle, broker: view std.sync.Shared<std.sync.Mu
 priv fn hm_revoke_full(net: NetHandle, peer: [u8; 32], reason: str,
     broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, now_ms: u64) needs { std.sys.Clock } {
-    let (evs, jobs) = std.sync.Shared.with_mutex(broker, { mut st => broker_peer_revoke(mut st, peer, now_ms) })
+    let _ = now_ms; let evs = Vec.new<SchedEvent>(); let jobs = Vec.new<u64>()
     home_broadcast_revoke(net, peer, reason, evs.view_of(), jobs.view_of(), broker, cas, auth) }
 pub fn home_dispatch_sched_events(net: NetHandle, events: [SchedEvent]) {
     for i in 0..events.len() {
@@ -228,7 +228,7 @@ pub fn home_broadcast_revoke(net: NetHandle, peer: [u8; 32], reason: str, events
     broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>) needs { std.sys.Clock } {
     let now_ms = hm_now_ms()
-    let jobs = std.sync.Shared.with_mutex(broker, { mut st => broker_revoke_peer_in_lock(mut st, net, cas, auth, peer, events, revoked_jobs, now_ms) })
+    let jobs = std.sync.Shared.with_mutex(broker, { mut st => broker_revoke_peer_in_lock(mut st, net, cas, auth, peer, reason.clone(), events, revoked_jobs, now_ms) })
     broker_finish_peer_revoke(net, broker, auth, peer, reason, jobs.view_of(), 20u64) }
 priv fn hm_complete_fail(net: NetHandle, broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
@@ -330,8 +330,7 @@ priv fn hm_cloud_entry(move a: hm_CloudArg) -> ()
     } }
 priv fn hm_push_stream_entry(move a: hm_PushStreamArg) -> () needs { std.sys.Fs, std.sys.Clock } {
     let hm_PushStreamArg { net, broker, cas, stop, sid, peer } = move a; let sgen = net.stream_conn_gen(sid); let owner = hm_upload_owner(peer)
-    if std.sync.Shared.with_mutex(broker, { st => broker_peer_push_ok(st, peer, sgen) }) { let _ = swarm_recv_push_once(net, sid, peer, cas, owner.clone(), stop) } else { net.stream_reset(sid) }
-    if !std.sync.Shared.with_mutex(broker, { st => broker_peer_push_ok(st, peer, sgen) }) { let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_owner(owner.clone()) }) }
+    let _ = broker_recv_push_once(net, sid, peer, sgen, broker, cas, owner, stop)
     NetHandle.close(move net); std.sync.Shared.release_mutex(move broker); std.sync.Shared.release_mutex(move cas); std.sync.Shared.release_atomic(move stop) }
 priv fn hm_push_entry(move a: hm_PushArg) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
     let hm_PushArg { broker, cas, net, stop } = move a; let threads = Vec.new_linear<std.sys.Thread<()>>(); loop {
@@ -456,7 +455,7 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                 _ => { net.disconnect_peer(peer) },
                             }; continue }
                         let now_ms = hm_now_ms(); let is_rev = std.sync.Shared.with_mutex(broker, { st => st.revoked_peers.contains(peer) })
-                        if is_rev { hm_sess_remove(mut sessions, peer); net.revoke_peer(peer); continue }
+                        if is_rev { hm_sess_remove(mut sessions, peer); let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: "revoked".clone() }); continue }
                         let _ = std.sync.Shared.with_mutex(broker, { mut st => broker_peer_rx_touch(mut st, peer, now_ms) }); sessions[sidx].last_rx_ms = now_ms
                         match msg {
                             .ClaimTask { req_id } => {
@@ -479,8 +478,8 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                                             }, .None => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: 0u8 }) }, } },
                                     .Wait { reason } => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_wait_tag(reason) }) },
                                     .Drain => { let _ = hm_send(net, peer, ControlMsg.Wait { req_id, reason_tag: hm_WAIT_DRAIN }) },
-                                    .Revoked => { let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: "revoked".clone() })
-                                        net.revoke_peer(peer); hm_sess_remove(mut sessions, peer) }, } },
+                                    .Revoked => { hm_sess_remove(mut sessions, peer)
+                                        let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: "revoked".clone() }) }, } },
                             .Heartbeat { task_id, lease_token, phase_tag, bytes_done, bytes_total, units_done, units_total } => {
                                 let progress = TaskProgress { phase: hm_phase_tag(phase_tag), bytes_done, bytes_total, units_done, units_total }
                                 let (hb, schg) = std.sync.Shared.with_mutex(broker, { mut st => broker_heartbeat_with_stage(mut st, peer, task_id, lease_token, progress, now_ms) })

@@ -537,7 +537,7 @@ pub fn sw_recv_blob_checked(net: NetHandle, sid: u64, mut rx_buf: std.bytes.Byte
 pub fn broker_revoke_peer_in_lock(mut st: BrokerState, net: NetHandle,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
-    peer: [u8; 32], events: [SchedEvent], revoked_jobs: [u64], now_ms: u64) -> Vec<u64> {
+    peer: [u8; 32], reason: str, events: [SchedEvent], revoked_jobs: [u64], now_ms: u64) -> Vec<u64> {
     let owner = hm_upload_owner(peer)
     let js = Vec.new<u64>()
     for i in 0..revoked_jobs.len() { if !js.contains(revoked_jobs[i]) { js.push(revoked_jobs[i]) } }
@@ -548,6 +548,7 @@ pub fn broker_revoke_peer_in_lock(mut st: BrokerState, net: NetHandle,
     home_dispatch_sched_events(net, events)
     home_dispatch_sched_events(net, more_evs.view_of())
     for i in 0..js.len() { let _ = broker_revoke_swarm_in_lock(st, net, auth, js[i]) }
+    let _ = hm_send(net, peer, ControlMsg.Revoke { peer_id: peer, reason: reason.clone() })
     js
 }
 
@@ -585,7 +586,10 @@ pub fn broker_revoke_invite_atomic(net: NetHandle,
     let now_ms = now_mono_ms(); let id_hex = hex_16(id.raw)
     std.sync.Shared.with_mutex(broker, { mut st =>
         let hc = dma_broker_find_grant(st.clone(), id)
-        if set_terminated { let _ = broker_set_invite_health(mut st, id, "terminated".clone()) }
+        if set_terminated {
+            if !hc { return (false, Result<bool, FarmError>.Ok(false), Option<[u8; 32]>.None, Vec.new<u64>()) }
+            let _ = broker_set_invite_health(mut st, id, "terminated".clone())
+        }
         let bp: Option<[u8; 32]> = if hc {
             let p = broker_revoke_cloud_invite(mut st, id)
             if drop_grant { dma_drop_grant(mut st, id) }
@@ -596,7 +600,8 @@ pub fn broker_revoke_invite_atomic(net: NetHandle,
         let js = match p_opt {
             .Some(p) => {
                 let _ = dma_trust_revoke(trust, hex_32(p))
-                broker_revoke_peer_in_lock(mut st, net, cas, auth, p, Vec.new<SchedEvent>().view_of(), Vec.new<u64>().view_of(), now_ms)
+                let rsn = if set_terminated { "cloud_health_terminated".clone() } else { "revoked".clone() }
+                broker_revoke_peer_in_lock(mut st, net, cas, auth, p, rsn, Vec.new<SchedEvent>().view_of(), Vec.new<u64>().view_of(), now_ms)
             },
             .None => Vec.new<u64>(),
         }
@@ -616,8 +621,51 @@ pub fn broker_revoke_peer_atomic(net: NetHandle,
         let tr_ok = match tr { .Ok(v) => v, .Err(_) => false }
         let hc = dma_broker_find_peer_grant(st.clone(), peer)
         let js = if tr_ok || hc {
-            broker_revoke_peer_in_lock(mut st, net, cas, auth, peer, Vec.new<SchedEvent>().view_of(), Vec.new<u64>().view_of(), now_ms)
+            broker_revoke_peer_in_lock(mut st, net, cas, auth, peer, "revoked".clone(), Vec.new<SchedEvent>().view_of(), Vec.new<u64>().view_of(), now_ms)
         } else { Vec.new<u64>() }
         (hc, tr, js)
     })
+}
+
+pub fn broker_recv_push_once(net: NetHandle, sid: u64, peer: [u8; 32], sgen: u64,
+    broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, pin_owner: str,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<([u8; 32], u64), FarmError> needs { std.sys.Fs, std.sys.Clock } {
+    let rxbuf = std.bytes.Bytes.new(); let acc = std.bytes.Bytes.new()
+    let have = false; let digest: [u8; 32] = [0u8; 32]; let raw_len = 0u64; let compressed = false
+    loop {
+        if !std.sync.Shared.with_mutex(broker, { st => broker_peer_push_ok(st, peer, sgen) }) {
+            net.stream_reset(sid); return .Err(sw_err(.Auth, "peer not authorized to upload")) }
+        let msg_opt = match swarm_recv_blob(net, sid, mut rxbuf, stop, .None) {
+            .Ok(v) => v, .Err(e) => { if e.kind != .Cancelled { net.stream_reset(sid) }; return .Err(e) }, }
+        if !std.sync.Shared.with_mutex(broker, { st => broker_peer_push_ok(st, peer, sgen) }) {
+            net.stream_reset(sid); return .Err(sw_err(.Auth, "peer not authorized to upload")) }
+        let .Some(msg) = msg_opt else { return .Err(sw_err(.Closed, "swarm push stream ended before PutChunk")) }
+        match msg {
+            BlobMsg.PutChunk { digest: d, offset, raw_len: rl, compressed: comp, is_last, data } => {
+                if !have {
+                    let over_budget = std.sync.Shared.with_mutex(cas, { c => match c.max_bytes() { .Some(mb) => rl > mb, .None => false } })
+                    if over_budget { let _ = sw_send_put_ack(net, sid, d, false, stop); net.stream_reset(sid); return .Err(sw_err(.Invalid, "swarm upload exceeds CAS budget")) }
+                    have = true; digest = d; raw_len = rl; compressed = comp }
+                else if !ct_eq_32(digest, d) || raw_len != rl || compressed != comp {
+                    let _ = sw_send_put_ack(net, sid, digest, false, stop); net.stream_reset(sid)
+                    return .Err(sw_err(.Protocol, "swarm PutChunk metadata changed mid-upload")) }
+                if offset != acc.len() || data.len() > raw_len - acc.len() || (compressed && acc.len() + data.len() >= raw_len) {
+                    let _ = sw_send_put_ack(net, sid, digest, false, stop); net.stream_reset(sid)
+                    return .Err(sw_err(.Protocol, "swarm PutChunk bounds mismatch")) }
+                acc.push_bytes(data.view_of()); if is_last { break } },
+            _ => { net.stream_reset(sid); return .Err(sw_err(.Protocol, "unexpected swarm upload message")) }, } }
+    if !have { return .Err(sw_err(.Closed, "swarm upload carried no chunks")) }
+    let raw = match swarm_decompress_chunk(acc.view_of(), compressed, raw_len) {
+        .Ok(v) => v, .Err(e) => { let _ = sw_send_put_ack(net, sid, digest, false, stop); return .Err(e) }, }
+    let owner = pin_owner.clone()
+    let stored: Result<(), CasError> = std.sync.Shared.with_mutex(broker, { st =>
+        if !broker_peer_push_ok(st, peer, sgen) { return Result<(), CasError>.Err(CasError.Denied) }
+        std.sync.Shared.with_mutex(cas, { mut c =>
+            match c.put_chunk_verified(digest, raw.view_of(), Option.Some(owner.clone())) {
+                .Ok(_) => Result<(), CasError>.Ok(()), .Err(e) => Result<(), CasError>.Err(e) } }) })
+    match stored {
+        .Ok(_) => { sw_send_put_ack(net, sid, digest, true, stop)?; net.stream_close(sid); .Ok((digest, raw_len)) },
+        .Err(CasError.Denied) => { net.stream_reset(sid); .Err(sw_err(.Auth, "peer revoked before upload commit")) },
+        .Err(e) => { let _ = sw_send_put_ack(net, sid, digest, false, stop); .Err(sw_cas_err(e)) }, }
 }
