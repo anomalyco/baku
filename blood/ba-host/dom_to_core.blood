@@ -539,8 +539,8 @@ pub fn core_slot_alloc(gpu: bool) -> Result<u64, str> needs { HostOs, ba_core.Co
                 dir.entries[i] = dtc_SlotRec {
                     handle: handle
                     box_id: box_id
-                    doc_gen: 0u64
-                    authored_rev: 0u64
+                    doc_gen: std.u64.MAX
+                    authored_rev: std.u64.MAX
                     active: true
                 }
                 return .Ok(handle)
@@ -552,8 +552,8 @@ pub fn core_slot_alloc(gpu: bool) -> Result<u64, str> needs { HostOs, ba_core.Co
         dir.entries.push(dtc_SlotRec {
             handle: handle
             box_id: box_id
-            doc_gen: 0u64
-            authored_rev: 0u64
+            doc_gen: std.u64.MAX
+            authored_rev: std.u64.MAX
             active: true
         })
         .Ok(handle)
@@ -4937,6 +4937,12 @@ pub fn core_slot_take_synced(e: ba_commands.dom.NativeEngine) -> Result<(u64, ba
             .Some(taken) => {
                 let (old_ce, dg, ar) = taken
                 if dg == e.doc_gen && ar == e.authored_rev_val {
+                    old_ce.gpu = e.gpu_on
+                    let _ = old_ce.set_denoise_use_gpu_override(e.denoise_use_gpu_override)
+                    if ba_core.dom.NativeEngine.file_path(old_ce) != e.file_path_val {
+                        let fp_opt: Option<str> = if e.file_path_val.len() > 0u64 { .Some(e.file_path_val.clone()) } else { .None }
+                        let _ = old_ce.file_set_filepath(fp_opt)
+                    }
                     return .Ok((handle, old_ce))
                 }
                 let new_ce = match core_engine_from_cmd(e) {
@@ -4954,11 +4960,14 @@ pub fn core_slot_take_synced(e: ba_commands.dom.NativeEngine) -> Result<(u64, ba
                         return .Ok((handle, new_ce))
                     }
                 }
+                let new_fp = ba_core.dom.NativeEngine.file_path(new_ce)
                 match ba_core.dom.NativeEngine.replace_bytes(mut old_ce, move bytes) {
                     .Ok(_) => {
                         ba_core.dom.NativeEngine.close(mut new_ce)
                         old_ce.gpu = e.gpu_on
                         let _ = old_ce.set_denoise_use_gpu_override(e.denoise_use_gpu_override)
+                        let fp_opt: Option<str> = if new_fp.len() > 0u64 { .Some(new_fp) } else { .None }
+                        let _ = old_ce.file_set_filepath(fp_opt)
                         .Ok((handle, old_ce))
                     }
                     .Err(_) => {

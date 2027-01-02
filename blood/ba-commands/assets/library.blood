@@ -867,11 +867,17 @@ pub fn handle_load(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         let old_cycles_active = ctx.engine.cycles_device_active.clone()
         let old_cycles_avail = ctx.engine.cycles_devices_available.clone()
         let old_subscriptions = ctx.engine.subscriptions.clone()
+        let old_authored = ctx.engine.authored_rev_val
+        let next_raw_unmod = next.raw_blend_unmodified()
+        let next_authored = std.u64.saturating_add(std.num.max(old_authored, next.authored_rev_val), 1u64)
         ctx.engine.doc = next.doc
         ctx.engine.file_path_val = if next.file_path_val.len() > 0u64 { next.file_path_val } else { old_file_path }
         ctx.engine.file_gen = if next.file_gen > 0u64 { next.file_gen } else { old_file_gen }
         ctx.engine.doc_gen = next.doc_gen
-        ctx.engine.authored_rev_val = next.authored_rev_val
+        ctx.engine.authored_rev_val = next_authored
+        if ctx.engine.doc.raw_blend is .Some(_) && next_raw_unmod {
+            ctx.engine.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(next_authored))
+        }
         ctx.engine.snap_rev = next.snap_rev
         ctx.engine.eval_dirty = true
         ctx.engine.cached_save_rev = 0u64
