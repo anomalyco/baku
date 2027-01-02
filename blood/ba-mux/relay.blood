@@ -1,0 +1,294 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Explicit relay wire codec and bounded routing state machine.
+namespace ba.mux
+
+priv const RELAY_VERSION: u8 = 1
+
+priv struct RouterPeer {
+    priv id: PeerId
+    priv queue: std.VecDeque<RelayMessage>
+    priv deliver_queued: u64
+}
+
+/// Explicit relay protocol message encoder and decoder.
+pub fn RelayMessage.encode(m: RelayMessage) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    match m {
+        .Register { peer_id } => {
+            relay_append_header(mut out, 1, 32)
+            relay_push_peer_id(mut out, peer_id)
+        }
+        .Forward { dst, payload } => {
+            relay_validate_payload(payload.len(), MAX_FRAME_SIZE_LIMIT)?
+            relay_append_header(mut out, 2, relay_body_len(32 + payload.len())?)
+            relay_push_peer_id(mut out, dst)
+            out.push_bytes(payload)
+        }
+        .Deliver { src, payload } => {
+            relay_validate_payload(payload.len(), MAX_FRAME_SIZE_LIMIT)?
+            relay_append_header(mut out, 3, relay_body_len(32 + payload.len())?)
+            relay_push_peer_id(mut out, src)
+            out.push_bytes(payload)
+        }
+        .PeerGone { peer_id } => {
+            relay_append_header(mut out, 4, 32)
+            relay_push_peer_id(mut out, peer_id)
+        }
+        .Ping { nonce } => {
+            relay_append_header(mut out, 5, 4)
+            out.push_u32_be(nonce)
+        }
+        .Pong { nonce } => {
+            relay_append_header(mut out, 6, 4)
+            out.push_u32_be(nonce)
+        }
+    }
+    out
+}
+
+/// Decodes one relay frame from the front of `bytes` and returns it with its wire length.
+pub fn RelayMessage.decode(bytes: [u8], max_frame_size: u32) -> (RelayMessage, u64) fails { Error } {
+    if bytes.len() < RELAY_HEADER_LEN { fail Error.Truncated }
+    let version: u8 = bytes[0]
+    if version != RELAY_VERSION { fail Error.InvalidVersion { version } }
+    let kind_code: u8 = bytes[1]
+    match kind_code {
+        1 | 2 | 3 | 4 | 5 | 6 => (),
+        _ => fail Error.InvalidKind { kind: kind_code },
+    }
+    let flags: u16 = std.bytes.load_u16_be(bytes, 2)
+    if flags != 0 { fail Error.InvalidFlags { flags } }
+    let body_len: u32 = std.bytes.load_u32_be(bytes, 4)
+    let total: u64 = RELAY_HEADER_LEN + body_len.to_u64()
+    if bytes.len() < total { fail Error.Truncated }
+    let body: [u8] = bytes[RELAY_HEADER_LEN..total]
+    let message: RelayMessage = match kind_code {
+        1 => {
+            if body_len != 32 { fail Error.InvalidLength { length: body_len } }
+            RelayMessage.Register { peer_id: relay_peer_from_slice(body) }
+        }
+        2 => {
+            relay_payload_len(body_len, max_frame_size)?
+            let payload: Vec<u8> = std.slice.to_vec(body[32..body.len()])
+            RelayMessage.Forward { dst: relay_peer_from_slice(body), payload: move payload }
+        }
+        3 => {
+            relay_payload_len(body_len, max_frame_size)?
+            let payload: Vec<u8> = std.slice.to_vec(body[32..body.len()])
+            RelayMessage.Deliver { src: relay_peer_from_slice(body), payload: move payload }
+        }
+        4 => {
+            if body_len != 32 { fail Error.InvalidLength { length: body_len } }
+            RelayMessage.PeerGone { peer_id: relay_peer_from_slice(body) }
+        }
+        5 => {
+            if body_len != 4 { fail Error.InvalidLength { length: body_len } }
+            RelayMessage.Ping { nonce: std.bytes.load_u32_be(body, 0) }
+        }
+        6 => {
+            if body_len != 4 { fail Error.InvalidLength { length: body_len } }
+            RelayMessage.Pong { nonce: std.bytes.load_u32_be(body, 0) }
+        }
+        _ => fail Error.InvalidKind { kind: kind_code },
+    }
+    (message, total)
+}
+
+priv fn relay_append_header(mut out: Vec<u8>, kind: u8, body_len: u32) {
+    out.push_byte(RELAY_VERSION)
+    out.push_byte(kind)
+    out.push_u16_be(0)
+    out.push_u32_be(body_len)
+}
+
+priv fn relay_body_len(raw: u64) -> u32 fails { Error } {
+    if raw > std.u32.MAX.to_u64() {
+        fail Error.FrameTooLarge { length: std.u32.MAX, max: MAX_FRAME_SIZE_LIMIT }
+    }
+    raw.to_u32()
+}
+
+priv fn relay_validate_payload(len: u64, max: u32) fails { Error } {
+    if len == 0 { fail Error.InvalidLength { length: 0 } }
+    if len > max.to_u64() {
+        let reported: u32 = if len > std.u32.MAX.to_u64() { std.u32.MAX } else { len.to_u32() }
+        fail Error.FrameTooLarge { length: reported, max }
+    }
+}
+
+priv fn relay_payload_len(body_len: u32, max_frame_size: u32) -> u32 fails { Error } {
+    if body_len <= 32 { fail Error.InvalidLength { length: body_len } }
+    let payload_len: u32 = body_len - 32
+    if payload_len > max_frame_size {
+        fail Error.FrameTooLarge { length: payload_len, max: max_frame_size }
+    }
+    payload_len
+}
+
+priv fn relay_push_peer_id(mut out: Vec<u8>, peer_id: PeerId) {
+    for i in 0..32 { out.push_byte(peer_id.bytes[i]) }
+}
+
+priv fn relay_peer_from_slice(bytes: [u8]) -> PeerId {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    PeerId { bytes: out }
+}
+
+/// Bounded relay router keyed by authenticated peer identity.
+pub struct RelayRouter {
+    priv config: RelayConfig
+    priv entries: Vec<RouterPeer>
+    priv events: std.VecDeque<RelayEvent>
+}
+
+/// Creates an empty router after validating its limits.
+pub fn RelayRouter.new(config: RelayConfig) -> RelayRouter fails { Error } {
+    config.validate()?
+    RelayRouter {
+        config,
+        entries: [],
+        events: std.VecDeque.new<RelayEvent>(),
+    }
+}
+
+/// The validated router limits.
+pub fn RelayRouter.config(r: RelayRouter) -> RelayConfig { r.config }
+
+/// Number of registered peers.
+pub fn RelayRouter.peer_count(r: RelayRouter) -> u64 { r.entries.len() }
+
+/// Registered peer identifiers in registration order.
+pub fn RelayRouter.peers(r: RelayRouter) -> Vec<PeerId> {
+    let out: Vec<PeerId> = []
+    for i in 0..r.entries.len() { out.push(r.entries[i].id) }
+    out
+}
+
+/// Whether `peer_id` is currently registered.
+pub fn RelayRouter.is_registered(r: RelayRouter, peer_id: PeerId) -> bool {
+    router_find(r, peer_id).is_some()
+}
+
+/// Total queued messages for `peer_id`, or `.None` when it is not registered.
+pub fn RelayRouter.pending(r: RelayRouter, peer_id: PeerId) -> Option<u64> {
+    match router_find(r, peer_id) {
+        .Some(idx) => .Some(r.entries[idx].queue.len()),
+        .None => .None,
+    }
+}
+
+priv fn router_find(r: RelayRouter, peer_id: PeerId) -> Option<u64> {
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].id == peer_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Routes one inbound message from the authenticated sender `from`.
+pub fn RelayRouter.receive(mut r: RelayRouter, from: PeerId, message: RelayMessage) fails { Error } {
+    match message {
+        .Register { peer_id } => {
+            if peer_id != from { fail Error.SpoofedSource }
+            if router_find(r, peer_id) is .Some(_) { fail Error.PeerExists { peer_id } }
+            r.entries.push(RouterPeer {
+                id: peer_id,
+                queue: std.VecDeque.new<RelayMessage>(),
+                deliver_queued: 0,
+            })
+            r.events.push_back(RelayEvent.PeerRegistered { peer_id })
+        }
+        .Forward { dst, payload } => {
+            if router_find(r, from) is .None { fail Error.PeerUnknown { peer_id: from } }
+            let dst_idx: u64 = match router_find(r, dst) {
+                .Some(idx) => idx,
+                .None => fail Error.PeerUnknown { peer_id: dst },
+            }
+            let payload_len: u64 = payload.len()
+            relay_validate_payload(payload_len, r.config.max_frame_size)?
+            if r.entries[dst_idx].deliver_queued >= r.config.max_queue_frames.to_u64() {
+                fail Error.QueueFull { peer_id: dst }
+            }
+            let owned: Vec<u8> = payload.clone()
+            r.entries[dst_idx].queue.push_back(RelayMessage.Deliver { src: from, payload: move owned })
+            r.entries[dst_idx].deliver_queued += 1
+            r.events.push_back(RelayEvent.Forwarded { src: from, dst, bytes: payload_len })
+        }
+        .Deliver { .. } => fail Error.InvalidMessage,
+        .PeerGone { peer_id } => {
+            if peer_id != from { fail Error.SpoofedSource }
+            let idx: u64 = match router_find(r, peer_id) {
+                .Some(idx) => idx,
+                .None => fail Error.PeerUnknown { peer_id },
+            }
+            let _ = r.entries.try_remove(idx)
+            r.events.push_back(RelayEvent.PeerRemoved { peer_id })
+            router_broadcast_peer_gone(mut r, peer_id)
+        }
+        .Ping { nonce } => {
+            let idx: u64 = match router_find(r, from) {
+                .Some(idx) => idx,
+                .None => fail Error.PeerUnknown { peer_id: from },
+            }
+            r.entries[idx].queue.push_back(RelayMessage.Pong { nonce })
+            r.events.push_back(RelayEvent.PingReceived { peer_id: from, nonce })
+        }
+        .Pong { nonce } => {
+            let _ = match router_find(r, from) {
+                .Some(idx) => idx,
+                .None => fail Error.PeerUnknown { peer_id: from },
+            }
+            r.events.push_back(RelayEvent.PongReceived { peer_id: from, nonce })
+        }
+    }
+}
+
+priv fn router_broadcast_peer_gone(mut r: RelayRouter, peer_id: PeerId) {
+    let i: u64 = 0
+    while i < r.entries.len() {
+        r.entries[i].queue.push_back(RelayMessage.PeerGone { peer_id })
+        i += 1
+    }
+}
+
+/// Removes a registered peer and notifies every remaining peer; returns false if absent.
+pub fn RelayRouter.remove(mut r: RelayRouter, peer_id: PeerId) -> bool {
+    let idx: u64 = match router_find(r, peer_id) {
+        .Some(idx) => idx,
+        .None => return false,
+    }
+    let _ = r.entries.try_remove(idx)
+    r.events.push_back(RelayEvent.PeerRemoved { peer_id })
+    router_broadcast_peer_gone(mut r, peer_id)
+    true
+}
+
+/// Encodes and drains all queued messages for `peer_id` in FIFO order.
+pub fn RelayRouter.take_outgoing(mut r: RelayRouter, peer_id: PeerId) -> Vec<u8> fails { Error } {
+    let idx: u64 = match router_find(r, peer_id) {
+        .Some(idx) => idx,
+        .None => fail Error.PeerUnknown { peer_id },
+    }
+    let out: Vec<u8> = []
+    loop {
+        let next: Option<RelayMessage> = r.entries[idx].queue.pop_front()
+        match next {
+            .Some(msg) => {
+                let encoded: Vec<u8> = msg.encode()?
+                out.push_bytes(encoded.view_of())
+            }
+            .None => break,
+        }
+    }
+    r.entries[idx].deliver_queued = 0
+    out
+}
+
+/// Returns the oldest router event, or `.None` when none are pending.
+pub fn RelayRouter.poll_event(mut r: RelayRouter) -> Option<RelayEvent> {
+    r.events.pop_front()
+}

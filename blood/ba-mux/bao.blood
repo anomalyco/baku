@@ -1,0 +1,490 @@
+/// BLAKE3/Bao verified streaming: combined/outboard encoding, incremental decoding, and slices.
+namespace ba.mux
+
+/// Number of BLAKE3 chunks in a content of `data_len` bytes (one empty chunk for zero bytes).
+priv fn chunk_count_for(data_len: u64) -> u64 {
+    if data_len <= BAO_CHUNK_LEN { 1 } else { (data_len - 1) / BAO_CHUNK_LEN + 1 }
+}
+
+/// Largest power of two strictly less than `n` (`n >= 2`).
+priv fn largest_pow2_lt(n: u64) -> u64 requires n >= 2 {
+    1u64 << (63 - (n - 1).leading_zeros())
+}
+
+/// Byte length of chunk `chunk_index` for content of `content_len` bytes.
+priv fn chunk_data_len(content_len: u64, chunk_index: u64) -> u64 {
+    let start: u64 = chunk_index * BAO_CHUNK_LEN
+    if start >= content_len { return 0 }
+    let remaining: u64 = content_len - start
+    if remaining > BAO_CHUNK_LEN { BAO_CHUNK_LEN } else { remaining }
+}
+
+/// View of chunk `chunk_index` inside `data`.
+priv fn chunk_slice(data: [u8], chunk_index: u64) -> [u8] {
+    let n: u64 = data.len()
+    let start: u64 = chunk_index * BAO_CHUNK_LEN
+    if start >= n { return data[0..0] }
+    let max_end: u64 = start + BAO_CHUNK_LEN
+    let end: u64 = if max_end < n { max_end } else { n }
+    data[start..end]
+}
+
+/// Serializes a chaining value as eight little-endian 32-bit words.
+priv fn cv_to_bytes(cv: [u32; 8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        let w: u32 = cv[i]
+        out[i * 4] = (w & 0xffu32).to_u8()
+        out[i * 4 + 1] = ((w >> 8u32) & 0xffu32).to_u8()
+        out[i * 4 + 2] = ((w >> 16u32) & 0xffu32).to_u8()
+        out[i * 4 + 3] = ((w >> 24u32) & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// Decodes eight little-endian 32-bit words into a chaining value.
+priv fn cv_from_slice(bytes: [u8], at: u64) -> [u32; 8] {
+    let out: [u32; 8] = [0u32; 8]
+    for i in 0..8 {
+        out[i] = std.bytes.load_u32_le(bytes, at + i * 4)
+    }
+    out
+}
+
+/// Whether two chaining values are byte-identical.
+priv fn cv_eq(a: [u32; 8], b: [u32; 8]) -> bool {
+    for i in 0..8 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Fails [[Error.BadHash]] comparing a trusted chaining value with a computed one.
+priv fn require_cv(claimed: [u32; 8], actual: [u32; 8]) fails { Error } {
+    if !cv_eq(claimed, actual) {
+        fail Error.BadHash {
+            expected: Digest { bytes: cv_to_bytes(claimed) },
+            actual: Digest { bytes: cv_to_bytes(actual) },
+        }
+    }
+}
+
+/// Writes chaining value `cv` at byte offset `at` of `out`.
+priv fn write_cv_at(mut out: Vec<u8>, at: u64, cv: [u32; 8]) {
+    for i in 0..8 {
+        out.put_u32_le(at + i * 4, cv[i])
+    }
+}
+
+/// Whether chunk range `[base, base + chunks)` intersects `[first, last_exclusive)`.
+priv fn chunk_range_intersects(base: u64, chunks: u64, first: u64, last_exclusive: u64) -> bool {
+    base < last_exclusive && first < base + chunks
+}
+
+/// Emits a combined-encoded subtree in pre-order and returns its chaining value.
+priv fn encode_combined_node(data: [u8], base: u64, chunks: u64, mut out: Vec<u8>) -> [u32; 8] {
+    if chunks == 1 {
+        let chunk: [u8] = chunk_slice(data, base)
+        out.push_bytes(chunk)
+        return std.hash.blake3_chunk_cv(chunk, base)
+    }
+    let at: u64 = out.len()
+    for _ in 0..64 { out.push_byte(0u8) }
+    let left_chunks: u64 = largest_pow2_lt(chunks)
+    let right_chunks: u64 = chunks - left_chunks
+    let left: [u32; 8] = encode_combined_node(data, base, left_chunks, mut out)
+    let right: [u32; 8] = encode_combined_node(data, base + left_chunks, right_chunks, mut out)
+    write_cv_at(mut out, at, left)
+    write_cv_at(mut out, at + BAO_CV_LEN, right)
+    std.hash.blake3_parent_cv(left, right)
+}
+
+/// Emits an outboard-encoded subtree in pre-order and returns its chaining value.
+priv fn encode_outboard_node(data: [u8], base: u64, chunks: u64, mut out: Vec<u8>) -> [u32; 8] {
+    if chunks == 1 {
+        return std.hash.blake3_chunk_cv(chunk_slice(data, base), base)
+    }
+    let at: u64 = out.len()
+    for _ in 0..64 { out.push_byte(0u8) }
+    let left_chunks: u64 = largest_pow2_lt(chunks)
+    let right_chunks: u64 = chunks - left_chunks
+    let left: [u32; 8] = encode_outboard_node(data, base, left_chunks, mut out)
+    let right: [u32; 8] = encode_outboard_node(data, base + left_chunks, right_chunks, mut out)
+    write_cv_at(mut out, at, left)
+    write_cv_at(mut out, at + BAO_CV_LEN, right)
+    std.hash.blake3_parent_cv(left, right)
+}
+
+/// Encodes `data` as a combined Bao stream (length header, parent nodes, and inline chunks).
+pub fn encode_combined(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(combined_size(data.len()))
+    out.push_u64_le(data.len())
+    let n_chunks: u64 = chunk_count_for(data.len())
+    let _ = encode_combined_node(data, 0, n_chunks, mut out)
+    out
+}
+
+/// Encodes only the Bao tree for `data` (length header and parent nodes, without chunks).
+pub fn encode_outboard(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(outboard_size(data.len()))
+    out.push_u64_le(data.len())
+    let n_chunks: u64 = chunk_count_for(data.len())
+    let _ = encode_outboard_node(data, 0, n_chunks, mut out)
+    out
+}
+
+/// Byte length of the combined Bao encoding of `data_len` bytes.
+pub fn combined_size(data_len: u64) -> u64 {
+    outboard_size(data_len) + data_len
+}
+
+/// Byte length of the outboard Bao encoding of `data_len` bytes.
+pub fn outboard_size(data_len: u64) -> u64 {
+    BAO_HEADER_LEN + (chunk_count_for(data_len) - 1) * BAO_PARENT_LEN
+}
+
+/// Verifies one non-root outboard subtree against `data` and returns its chaining value.
+priv fn verify_outboard_child(
+    outboard: [u8],
+    data: [u8],
+    base: u64,
+    chunks: u64,
+    mut cursor: u64,
+) -> [u32; 8] fails { Error } {
+    if chunks == 1 {
+        return std.hash.blake3_chunk_cv(chunk_slice(data, base), base)
+    }
+    if cursor + BAO_PARENT_LEN > outboard.len() { fail Error.Truncated }
+    let left_claim: [u32; 8] = cv_from_slice(outboard, cursor)
+    let right_claim: [u32; 8] = cv_from_slice(outboard, cursor + BAO_CV_LEN)
+    cursor += BAO_PARENT_LEN
+    let left_chunks: u64 = largest_pow2_lt(chunks)
+    let right_chunks: u64 = chunks - left_chunks
+    let left_actual: [u32; 8] = verify_outboard_child(outboard, data, base, left_chunks, mut cursor)?
+    let right_actual: [u32; 8] = verify_outboard_child(outboard, data, base + left_chunks, right_chunks, mut cursor)?
+    require_cv(left_claim, left_actual)?
+    require_cv(right_claim, right_actual)?
+    std.hash.blake3_parent_cv(left_actual, right_actual)
+}
+
+/// Verifies `outboard` against `data` and the expected BLAKE3 root.
+pub fn verify_outboard(outboard: [u8], data: [u8], expected: Digest) fails { Error } {
+    if outboard.len() < BAO_HEADER_LEN { fail Error.Truncated }
+    let declared_len: u64 = std.bytes.load_u64_le(outboard, 0)
+    let data_len: u64 = data.len()
+    if declared_len != data_len {
+        fail Error.LengthMismatch { expected: declared_len, actual: data_len }
+    }
+    let n_chunks: u64 = chunk_count_for(data_len)
+    let want_len: u64 = outboard_size(data_len)
+    if outboard.len() < want_len { fail Error.Truncated }
+    if outboard.len() > want_len { fail Error.TrailingBytes }
+    if n_chunks == 1 {
+        let actual: Digest = Digest { bytes: std.hash.blake3(data) }
+        if actual != expected { fail Error.BadHash { expected, actual } }
+        return
+    }
+    let root_left: [u32; 8] = cv_from_slice(outboard, BAO_HEADER_LEN)
+    let root_right: [u32; 8] = cv_from_slice(outboard, BAO_HEADER_LEN + BAO_CV_LEN)
+    let cursor: u64 = BAO_HEADER_LEN + BAO_PARENT_LEN
+    let left_chunks: u64 = largest_pow2_lt(n_chunks)
+    let right_chunks: u64 = n_chunks - left_chunks
+    let left_actual: [u32; 8] = verify_outboard_child(outboard, data, 0, left_chunks, mut cursor)?
+    let right_actual: [u32; 8] = verify_outboard_child(outboard, data, left_chunks, right_chunks, mut cursor)?
+    if cursor != outboard.len() { fail Error.MalformedEncoding { at: cursor } }
+    require_cv(root_left, left_actual)?
+    require_cv(root_right, right_actual)?
+    let actual_root: Digest = Digest { bytes: std.hash.blake3_parent_root(left_actual, right_actual) }
+    if actual_root != expected { fail Error.BadHash { expected, actual: actual_root } }
+}
+
+/// Emits the slice tree for one subtree, reading parent nodes from `outboard`.
+priv fn extract_slice_node(
+    data: [u8],
+    outboard: [u8],
+    base: u64,
+    chunks: u64,
+    first_chunk: u64,
+    last_exclusive: u64,
+    mut cursor: u64,
+    mut out: Vec<u8>,
+) fails { Error } {
+    let intersects: bool = chunk_range_intersects(base, chunks, first_chunk, last_exclusive)
+    if chunks == 1 {
+        if intersects { out.push_bytes(chunk_slice(data, base)) }
+        return
+    }
+    if cursor + BAO_PARENT_LEN > outboard.len() { fail Error.MalformedEncoding { at: cursor } }
+    let at: u64 = cursor
+    cursor += BAO_PARENT_LEN
+    if intersects { out.push_bytes(outboard[at..at + BAO_PARENT_LEN]) }
+    let left_chunks: u64 = largest_pow2_lt(chunks)
+    let right_chunks: u64 = chunks - left_chunks
+    extract_slice_node(data, outboard, base, left_chunks, first_chunk, last_exclusive, mut cursor, mut out)?
+    extract_slice_node(data, outboard, base + left_chunks, right_chunks, first_chunk, last_exclusive, mut cursor, mut out)?
+}
+
+/// Builds a Bao slice over `[offset, offset + len)` from `data` and its `outboard` tree.
+pub fn extract_slice(data: [u8], outboard: [u8], offset: u64, len: u64) -> Vec<u8> fails { Error } {
+    if outboard.len() < BAO_HEADER_LEN { fail Error.Truncated }
+    let declared_len: u64 = std.bytes.load_u64_le(outboard, 0)
+    let content_len: u64 = data.len()
+    if declared_len != content_len {
+        fail Error.LengthMismatch { expected: declared_len, actual: content_len }
+    }
+    let want_len: u64 = outboard_size(content_len)
+    if outboard.len() < want_len { fail Error.Truncated }
+    if outboard.len() > want_len { fail Error.TrailingBytes }
+    if offset > content_len {
+        fail Error.OffsetOutOfRange { offset, length: len }
+    }
+    let remaining: u64 = content_len - offset
+    let take: u64 = if len < remaining { len } else { remaining }
+    let end: u64 = offset + take
+    let n_chunks: u64 = chunk_count_for(content_len)
+    let only: u64 = if offset == content_len { n_chunks - 1 } else { offset / BAO_CHUNK_LEN }
+    let first_chunk: u64 = if take == 0 { only } else { offset / BAO_CHUNK_LEN }
+    let last_exclusive: u64 = if take == 0 { only + 1 } else { (end - 1) / BAO_CHUNK_LEN + 1 }
+    let out: Vec<u8> = Vec.with_capacity(BAO_HEADER_LEN + (last_exclusive - first_chunk) * BAO_CHUNK_LEN)
+    out.push_u64_le(content_len)
+    let cursor: u64 = BAO_HEADER_LEN
+    extract_slice_node(data, outboard, 0, n_chunks, first_chunk, last_exclusive, mut cursor, mut out)?
+    if cursor != outboard.len() { fail Error.MalformedEncoding { at: cursor } }
+    out
+}
+
+/// Verifies and returns one slice subtree's computed chaining value, appending requested bytes.
+priv fn decode_slice_child(
+    slice: [u8],
+    mut at: u64,
+    content_len: u64,
+    base: u64,
+    chunks: u64,
+    first_chunk: u64,
+    last_exclusive: u64,
+    claimed: [u32; 8],
+    offset: u64,
+    end: u64,
+    mut out: Vec<u8>,
+) fails { Error } {
+    if chunks == 1 {
+        let chunk_len: u64 = chunk_data_len(content_len, base)
+        if at + chunk_len > slice.len() { fail Error.Truncated }
+        let chunk: [u8] = slice[at..at + chunk_len]
+        at += chunk_len
+        let actual_cv: [u32; 8] = std.hash.blake3_chunk_cv(chunk, base)
+        require_cv(claimed, actual_cv)?
+        let chunk_start: u64 = base * BAO_CHUNK_LEN
+        let chunk_end: u64 = chunk_start + chunk_len
+        let lo: u64 = if offset > chunk_start { offset } else { chunk_start }
+        let hi: u64 = if end < chunk_end { end } else { chunk_end }
+        if hi > lo {
+            out.push_bytes(chunk[(lo - chunk_start)..(hi - chunk_start)])
+        }
+        return
+    }
+    if at + BAO_PARENT_LEN > slice.len() { fail Error.Truncated }
+    let left_cv: [u32; 8] = cv_from_slice(slice, at)
+    let right_cv: [u32; 8] = cv_from_slice(slice, at + BAO_CV_LEN)
+    at += BAO_PARENT_LEN
+    let actual_cv: [u32; 8] = std.hash.blake3_parent_cv(left_cv, right_cv)
+    require_cv(claimed, actual_cv)?
+    let left_chunks: u64 = largest_pow2_lt(chunks)
+    let right_chunks: u64 = chunks - left_chunks
+    if chunk_range_intersects(base, left_chunks, first_chunk, last_exclusive) {
+        decode_slice_child(slice, mut at, content_len, base, left_chunks, first_chunk, last_exclusive, left_cv, offset, end, mut out)?
+    }
+    let right_base: u64 = base + left_chunks
+    if chunk_range_intersects(right_base, right_chunks, first_chunk, last_exclusive) {
+        decode_slice_child(slice, mut at, content_len, right_base, right_chunks, first_chunk, last_exclusive, right_cv, offset, end, mut out)?
+    }
+}
+
+/// Verifies a Bao slice against `expected` and returns the requested (clamped) byte range.
+pub fn decode_slice(slice: [u8], expected: Digest, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+    if slice.len() < BAO_HEADER_LEN { fail Error.Truncated }
+    let content_len: u64 = std.bytes.load_u64_le(slice, 0)
+    let n_chunks: u64 = chunk_count_for(content_len)
+    if offset > content_len {
+        fail Error.OffsetOutOfRange { offset, length: len }
+    }
+    let remaining: u64 = content_len - offset
+    let take: u64 = if len < remaining { len } else { remaining }
+    let end: u64 = offset + take
+    let capacity: u64 = if take < slice.len() { take } else { slice.len() }
+    let out: Vec<u8> = Vec.with_capacity(capacity)
+    if n_chunks == 1 {
+        let want_len: u64 = BAO_HEADER_LEN + content_len
+        if slice.len() < want_len { fail Error.Truncated }
+        if slice.len() > want_len { fail Error.TrailingBytes }
+        let chunk: [u8] = slice[BAO_HEADER_LEN..want_len]
+        let actual: Digest = Digest { bytes: std.hash.blake3(chunk) }
+        if actual != expected { fail Error.BadHash { expected, actual } }
+        out.push_bytes(chunk[offset..end])
+        return out
+    }
+    if slice.len() < BAO_HEADER_LEN + BAO_PARENT_LEN { fail Error.Truncated }
+    let root_left: [u32; 8] = cv_from_slice(slice, BAO_HEADER_LEN)
+    let root_right: [u32; 8] = cv_from_slice(slice, BAO_HEADER_LEN + BAO_CV_LEN)
+    let actual_root: Digest = Digest { bytes: std.hash.blake3_parent_root(root_left, root_right) }
+    if actual_root != expected { fail Error.BadHash { expected, actual: actual_root } }
+    let only: u64 = if offset == content_len { n_chunks - 1 } else { offset / BAO_CHUNK_LEN }
+    let first_chunk: u64 = if take == 0 { only } else { offset / BAO_CHUNK_LEN }
+    let last_exclusive: u64 = if take == 0 { only + 1 } else { (end - 1) / BAO_CHUNK_LEN + 1 }
+    let at: u64 = BAO_HEADER_LEN + BAO_PARENT_LEN
+    let left_chunks: u64 = largest_pow2_lt(n_chunks)
+    let right_chunks: u64 = n_chunks - left_chunks
+    if chunk_range_intersects(0, left_chunks, first_chunk, last_exclusive) {
+        decode_slice_child(slice, mut at, content_len, 0, left_chunks, first_chunk, last_exclusive, root_left, offset, end, mut out)?
+    }
+    if chunk_range_intersects(left_chunks, right_chunks, first_chunk, last_exclusive) {
+        decode_slice_child(slice, mut at, content_len, left_chunks, right_chunks, first_chunk, last_exclusive, root_right, offset, end, mut out)?
+    }
+    if at < slice.len() { fail Error.TrailingBytes }
+    out
+}
+
+/// One verified chunk yielded by [[Decoder]] in ascending index order.
+@derive(Eq, Show)
+pub struct Chunk {
+    pub index: u64
+    pub data: Vec<u8>
+}
+
+/// Pending subtree in the incremental combined decoder.
+@derive(Copy)
+priv struct DecoderNode {
+    priv chunks: u64
+    priv base: u64
+    priv claimed: [u32; 8]
+    priv root: bool
+}
+
+/// Incremental verified combined Bao decoder.
+pub struct Decoder {
+    priv expected: Digest
+    priv buf: Vec<u8>
+    priv at: u64
+    priv header_ok: bool
+    priv finished: bool
+    priv content_len: u64
+    priv stack: Vec<DecoderNode>
+    priv ready: Vec<Chunk>
+}
+
+/// Creates an incremental combined decoder expecting `expected` as the BLAKE3 root.
+pub fn Decoder.new(expected: Digest) -> Decoder {
+    Decoder {
+        expected,
+        buf: [],
+        at: 0,
+        header_ok: false,
+        finished: false,
+        content_len: 0,
+        stack: [],
+        ready: [],
+    }
+}
+
+/// Feeds arbitrary combined-stream bytes, verifying parents and chunks as they complete.
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) fails { Error } {
+    if d.finished {
+        if bytes.len() > 0 { fail Error.TrailingBytes }
+        return
+    }
+    if bytes.len() > 0 { d.buf.push_bytes(bytes) }
+    while !d.finished {
+        let avail: u64 = d.buf.len() - d.at
+        if !d.header_ok {
+            if avail < BAO_HEADER_LEN { break }
+            let content_len: u64 = std.bytes.load_u64_le(d.buf.view_of(), d.at)
+            d.at += BAO_HEADER_LEN
+            d.content_len = content_len
+            let n_chunks: u64 = chunk_count_for(content_len)
+            d.stack.push(DecoderNode { chunks: n_chunks, base: 0, claimed: [0u32; 8], root: true })
+            d.header_ok = true
+            continue
+        }
+        if d.stack.is_empty() {
+            if avail > 0 { fail Error.TrailingBytes }
+            d.finished = true
+            break
+        }
+        let top_index: u64 = d.stack.len() - 1
+        let node: DecoderNode = d.stack[top_index]
+        if node.chunks == 1 {
+            let need: u64 = chunk_data_len(d.content_len, node.base)
+            if avail < need { break }
+            let data: Vec<u8> = std.slice.to_vec(d.buf.view_of()[d.at..d.at + need])
+            d.at += need
+            if node.root {
+                let actual: Digest = Digest { bytes: std.hash.blake3(data.view_of()) }
+                if actual != d.expected { fail Error.BadHash { expected: d.expected, actual } }
+            } else {
+                let actual_cv: [u32; 8] = std.hash.blake3_chunk_cv(data.view_of(), node.base)
+                require_cv(node.claimed, actual_cv)?
+            }
+            d.stack.truncate(top_index)
+            d.ready.push(Chunk { index: node.base, data })
+        } else {
+            if avail < BAO_PARENT_LEN { break }
+            let left_cv: [u32; 8] = cv_from_slice(d.buf.view_of(), d.at)
+            let right_cv: [u32; 8] = cv_from_slice(d.buf.view_of(), d.at + BAO_CV_LEN)
+            d.at += BAO_PARENT_LEN
+            if node.root {
+                let actual: Digest = Digest { bytes: std.hash.blake3_parent_root(left_cv, right_cv) }
+                if actual != d.expected { fail Error.BadHash { expected: d.expected, actual } }
+            } else {
+                let actual_cv: [u32; 8] = std.hash.blake3_parent_cv(left_cv, right_cv)
+                require_cv(node.claimed, actual_cv)?
+            }
+            let left_chunks: u64 = largest_pow2_lt(node.chunks)
+            let right_chunks: u64 = node.chunks - left_chunks
+            d.stack.truncate(top_index)
+            d.stack.push(DecoderNode {
+                chunks: right_chunks,
+                base: node.base + left_chunks,
+                claimed: right_cv,
+                root: false,
+            })
+            d.stack.push(DecoderNode {
+                chunks: left_chunks,
+                base: node.base,
+                claimed: left_cv,
+                root: false,
+            })
+        }
+    }
+    if d.at > 0 {
+        d.buf.drop_front(d.at)
+        d.at = 0
+    }
+}
+
+/// Returns the next verified chunk in ascending index order.
+pub fn Decoder.poll_chunk(mut d: Decoder) -> Option<Chunk> {
+    if d.ready.is_empty() { return .None }
+    let out = d.ready.get_cloned(0)
+    d.ready.drop_front(1)
+    out
+}
+
+/// Whether the final chunk (including the empty chunk) has been verified.
+pub fn Decoder.is_finished(d: Decoder) -> bool {
+    d.finished
+}
+
+/// Verifies and decodes a complete combined Bao stream against `expected`.
+pub fn decode_combined(encoded: [u8], expected: Digest) -> Vec<u8> fails { Error } {
+    let d: Decoder = Decoder.new(expected)
+    d.feed(encoded)?
+    if !d.is_finished() { fail Error.Truncated }
+    let out: Vec<u8> = []
+    loop () {
+        match d.poll_chunk() {
+            .Some(chunk) => out.push_bytes(chunk.data.view_of()),
+            .None => break,
+        }
+    }
+    out
+}

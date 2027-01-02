@@ -1,0 +1,93 @@
+/// Fixed 12-byte big-endian framing for stream-multiplexing frames.
+namespace ba.mux
+
+/// Decodes a wire frame-kind byte, rejecting unknown tags.
+priv fn frame_kind_from_wire(code: u8) -> FrameKind fails { Error } {
+    match FrameKind.from_code(code) {
+        .Some(kind) => kind,
+        .None => fail Error.InvalidKind { kind: code },
+    }
+}
+
+/// Validates the fixed header and returns the exact wire length of the frame.
+priv fn frame_wire_len(bytes: [u8], max_frame_size: u32) -> u64 fails { Error } requires bytes.len() >= HEADER_LEN {
+    let version: u8 = bytes[0]
+    if version != PROTOCOL_VERSION { fail Error.InvalidVersion { version } }
+    let kind: FrameKind = frame_kind_from_wire(bytes[1])?
+    let flags: u16 = std.bytes.load_u16_be(bytes, 2u64)
+    if flags != 0 { fail Error.InvalidFlags { flags } }
+    let length: u32 = std.bytes.load_u32_be(bytes, 8u64)
+    match kind {
+        .Data => {
+            if length > max_frame_size { fail Error.FrameTooLarge { length, max: max_frame_size } }
+            HEADER_LEN + length.to_u64()
+        },
+        .Open | .Finish => {
+            if length != 0 { fail Error.InvalidLength { length } }
+            HEADER_LEN
+        },
+        .WindowUpdate => {
+            if length == 0 { fail Error.InvalidLength { length } }
+            HEADER_LEN
+        },
+        .Reset | .GoAway => HEADER_LEN,
+        .Ping | .Pong => {
+            if length != 0 { fail Error.InvalidLength { length } }
+            HEADER_LEN
+        },
+    }
+}
+
+/// Encodes one frame into its exact 12-byte header plus (Data-only) payload.
+/// Control frames carry metadata in the length field and have an empty payload.
+pub fn Frame.encode(f: Frame) -> Vec<u8> fails { Error } {
+    if f.version != PROTOCOL_VERSION { fail Error.InvalidVersion { version: f.version } }
+    if f.flags != 0 { fail Error.InvalidFlags { flags: f.flags } }
+    if f.payload.len() > MAX_FRAME_SIZE_LIMIT.to_u64() {
+        fail Error.FrameTooLarge { length: f.payload.len().to_u32(), max: MAX_FRAME_SIZE_LIMIT }
+    }
+    match f.kind {
+        .Data => {
+            if f.length != f.payload.len().to_u32() { fail Error.InvalidLength { length: f.length } }
+        },
+        .Open | .Finish => {
+            if f.length != 0 || !f.payload.is_empty() { fail Error.InvalidLength { length: f.length } }
+        },
+        .WindowUpdate => {
+            if f.length == 0 || !f.payload.is_empty() { fail Error.InvalidLength { length: f.length } }
+        },
+        .Reset | .GoAway => {
+            if !f.payload.is_empty() { fail Error.InvalidLength { length: f.length } }
+        },
+        .Ping | .Pong => {
+            if f.length != 0 || !f.payload.is_empty() { fail Error.InvalidLength { length: f.length } }
+        },
+    }
+    let out: Vec<u8> = Vec.with_capacity(HEADER_LEN + f.payload.len())
+    out.push_byte(f.version)
+    out.push_byte(FrameKind.code(f.kind))
+    out.push_u16_be(f.flags)
+    out.push_u32_be(f.stream_id)
+    out.push_u32_be(f.length)
+    out.push_bytes(f.payload.view_of())
+    out
+}
+
+/// Decodes exactly one frame from `bytes`, enforcing `max_frame_size` on Data frames.
+pub fn Frame.decode(bytes: [u8], max_frame_size: u32) -> Frame fails { Error } {
+    if bytes.len() < HEADER_LEN { fail Error.Truncated }
+    let total: u64 = frame_wire_len(bytes, max_frame_size)?
+    if bytes.len() < total { fail Error.Truncated }
+    if bytes.len() > total { fail Error.TrailingBytes }
+    let version: u8 = bytes[0]
+    let kind: FrameKind = frame_kind_from_wire(bytes[1])?
+    let flags: u16 = std.bytes.load_u16_be(bytes, 2u64)
+    let stream_id: u32 = std.bytes.load_u32_be(bytes, 4u64)
+    let length: u32 = std.bytes.load_u32_be(bytes, 8u64)
+    let payload: Vec<u8> = if kind is .Data && length > 0 {
+        std.slice.to_vec(bytes[HEADER_LEN..HEADER_LEN + length.to_u64()])
+    } else {
+        []
+    }
+    Frame { version, kind, flags, stream_id, length, payload }
+}

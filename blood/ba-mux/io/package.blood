@@ -1,0 +1,17 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `ba.mux.io`: drives `ba.mux` sessions over TLS 1.3 streams and TCP sockets, with a
+/// filesystem-backed verified content-addressed store and loopback relay helpers.
+Package {
+    name: "ba.mux.io"
+    src: "."
+    version: "0.1.0"
+    caps: [.Fs, .Net]
+    test_caps: [.Clock]
+    deps: [
+        Dep { name: "ba.mux" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

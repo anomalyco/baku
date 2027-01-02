@@ -1,0 +1,263 @@
+namespace ba.mux
+
+priv fn relay_test_peer(tag: u8) -> PeerId {
+    let bytes: [u8; 32] = [tag; 32]
+    PeerId { bytes }
+}
+
+priv fn relay_test_config(max_frame_size: u32, max_queue_frames: u32) -> RelayConfig {
+    RelayConfig { max_frame_size, max_queue_frames }
+}
+
+priv fn relay_test_decode_error(bytes: [u8], max: u32) -> Option<Error> {
+    try {
+        let _ = RelayMessage.decode(bytes, max)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn relay_test_encode_error(m: RelayMessage) -> Option<Error> {
+    try {
+        let _ = m.encode()?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn relay_test_receive_error(mut r: RelayRouter, from: PeerId, m: RelayMessage) -> Option<Error> {
+    try {
+        r.receive(from, m)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn relay_test_take_error(mut r: RelayRouter, peer_id: PeerId) -> Option<Error> {
+    try {
+        let _ = r.take_outgoing(peer_id)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn relay_test_events(mut r: RelayRouter) -> Vec<RelayEvent> {
+    let out: Vec<RelayEvent> = []
+    while r.poll_event() is .Some(ev) { out.push(ev) }
+    out
+}
+
+priv fn relay_test_register(mut r: RelayRouter, p: PeerId) fails { Error } {
+    r.receive(p, RelayMessage.Register { peer_id: p })?
+}
+
+test "relay encode writes the exact big-endian header and round-trips every message kind" {
+    let a = relay_test_peer(1)
+    let b = relay_test_peer(2)
+    let register = RelayMessage.Register { peer_id: a }
+    let wire: Vec<u8> = register.encode()?
+    assert wire.len() == 40
+    assert wire[0] == 1 && wire[1] == 1 && wire[2] == 0 && wire[3] == 0
+    assert wire[4] == 0 && wire[5] == 0 && wire[6] == 0 && wire[7] == 32
+    for i in 0..32 { assert wire[8 + i] == 1 }
+    let (decoded, consumed) = RelayMessage.decode(wire.view_of(), 65_536)?
+    assert consumed == 40
+    assert decoded == register
+
+    let messages: Vec<RelayMessage> = [
+        RelayMessage.Forward { dst: b, payload: std.bytes.of_str("forward-body") },
+        RelayMessage.Deliver { src: a, payload: std.bytes.of_str("deliver-body") },
+        RelayMessage.PeerGone { peer_id: b },
+        RelayMessage.Ping { nonce: 0x0102_0304 },
+        RelayMessage.Pong { nonce: 0xdead_beef },
+    ]
+    for i in 0..messages.len() {
+        let msg = messages[i].clone()
+        let encoded: Vec<u8> = msg.encode()?
+        let (got, used) = RelayMessage.decode(encoded.view_of(), 65_536)?
+        assert used == encoded.len()
+        assert got == msg
+    }
+    let ping_wire: Vec<u8> = RelayMessage.Ping { nonce: 0x1122_3344 }.encode()?
+    assert ping_wire == [1u8, 5, 0, 0, 0, 0, 0, 4, 0x11, 0x22, 0x33, 0x44]
+    let (p, n) = RelayMessage.decode(ping_wire.view_of(), 65_536)?
+    assert n == 12 && p == RelayMessage.Ping { nonce: 0x1122_3344 }
+}
+
+test "relay decode consumes one frame and leaves trailing frames for the next call" {
+    let a = relay_test_peer(1)
+    let first: Vec<u8> = RelayMessage.Ping { nonce: 7 }.encode()?
+    let second: Vec<u8> = RelayMessage.Pong { nonce: 9 }.encode()?
+    let combined: Vec<u8> = []
+    combined.push_bytes(first.view_of())
+    combined.push_bytes(second.view_of())
+    let (m1, n1) = RelayMessage.decode(combined.view_of(), 4096)?
+    assert m1 == RelayMessage.Ping { nonce: 7 } && n1 == first.len()
+    let (m2, n2) = RelayMessage.decode(combined.view_of()[n1..combined.len()], 4096)?
+    assert m2 == RelayMessage.Pong { nonce: 9 } && n2 == second.len()
+    assert n1 + n2 == combined.len()
+    let register: Vec<u8> = RelayMessage.Register { peer_id: a }.encode()?
+    let (r, _) = RelayMessage.decode(register.view_of(), 4096)?
+    assert r == RelayMessage.Register { peer_id: a }
+}
+
+test "relay decode rejects malformed headers, kinds, flags, lengths, and oversized payloads" {
+    let a = relay_test_peer(3)
+    let wire: Vec<u8> = RelayMessage.Register { peer_id: a }.encode()?
+    assert relay_test_decode_error(wire.view_of()[0..7], 1024) == .Some(Error.Truncated)
+    let bad_version: Vec<u8> = wire.clone()
+    bad_version[0] = 2
+    assert relay_test_decode_error(bad_version.view_of(), 1024) == .Some(Error.InvalidVersion { version: 2 })
+    let bad_kind: Vec<u8> = wire.clone()
+    bad_kind[1] = 0
+    assert relay_test_decode_error(bad_kind.view_of(), 1024) == .Some(Error.InvalidKind { kind: 0 })
+    let bad_flags: Vec<u8> = wire.clone()
+    bad_flags[3] = 1
+    assert relay_test_decode_error(bad_flags.view_of(), 1024) == .Some(Error.InvalidFlags { flags: 1 })
+    assert relay_test_decode_error(wire.view_of()[0..wire.len() - 1], 1024) == .Some(Error.Truncated)
+
+    let short_register: Vec<u8> = [1u8, 1, 0, 0, 0, 0, 0, 31]
+    for _ in 0..31 { short_register.push_byte(0) }
+    assert relay_test_decode_error(short_register.view_of(), 1024) == .Some(Error.InvalidLength { length: 31 })
+    let bad_ping: Vec<u8> = [1u8, 5, 0, 0, 0, 0, 0, 3, 0, 0, 0]
+    assert relay_test_decode_error(bad_ping.view_of(), 1024) == .Some(Error.InvalidLength { length: 3 })
+    let empty_forward: Vec<u8> = [1u8, 2, 0, 0, 0, 0, 0, 32]
+    for _ in 0..32 { empty_forward.push_byte(0) }
+    assert relay_test_decode_error(empty_forward.view_of(), 1024) == .Some(Error.InvalidLength { length: 32 })
+    let forward_wire: Vec<u8> = RelayMessage.Forward { dst: a, payload: std.bytes.of_str("12345") }.encode()?
+    assert relay_test_decode_error(forward_wire.view_of(), 4) == .Some(Error.FrameTooLarge { length: 5, max: 4 })
+    let short_forward: Vec<u8> = [1u8, 2, 0, 0, 0, 0, 0, 20]
+    for _ in 0..20 { short_forward.push_byte(0) }
+    assert relay_test_decode_error(short_forward.view_of(), 1024) == .Some(Error.InvalidLength { length: 20 })
+}
+
+test "relay encode rejects empty and oversized payloads" {
+    let a = relay_test_peer(1)
+    let b = relay_test_peer(2)
+    assert relay_test_encode_error(RelayMessage.Forward { dst: b, payload: [] }) == .Some(Error.InvalidLength { length: 0 })
+    assert relay_test_encode_error(RelayMessage.Deliver { src: a, payload: [] }) == .Some(Error.InvalidLength { length: 0 })
+    let huge: Vec<u8> = Vec.filled<u8>(MAX_FRAME_SIZE_LIMIT.to_u64() + 1, 0)
+    let err = relay_test_encode_error(RelayMessage.Forward { dst: b, payload: move huge })
+    match err {
+        .Some(.FrameTooLarge { length: _, max }) => assert max == MAX_FRAME_SIZE_LIMIT,
+        _ => assert false,
+    }
+}
+
+test "relay router registers peers, rejects duplicates and spoofed controls" {
+    let a = relay_test_peer(1)
+    let b = relay_test_peer(2)
+    let r = RelayRouter.new(relay_test_config(1024, 4))?
+    assert r.peer_count() == 0 && r.peers().len() == 0
+    assert !r.is_registered(a) && r.pending(a).is_none()
+    relay_test_register(mut r, a)?
+    assert r.peer_count() == 1 && r.is_registered(a)
+    assert r.pending(a) == .Some(0)
+    assert r.peers() == [a]
+    assert relay_test_events(mut r) == [RelayEvent.PeerRegistered { peer_id: a }]
+    assert relay_test_receive_error(mut r, a, RelayMessage.Register { peer_id: a }) == .Some(Error.PeerExists { peer_id: a })
+    assert relay_test_receive_error(mut r, a, RelayMessage.Register { peer_id: b }) == .Some(Error.SpoofedSource)
+    assert relay_test_receive_error(mut r, a, RelayMessage.PeerGone { peer_id: b }) == .Some(Error.SpoofedSource)
+    assert relay_test_receive_error(mut r, b, RelayMessage.PeerGone { peer_id: b }) == .Some(Error.PeerUnknown { peer_id: b })
+    assert relay_test_receive_error(mut r, b, RelayMessage.Ping { nonce: 1 }) == .Some(Error.PeerUnknown { peer_id: b })
+    assert relay_test_receive_error(mut r, b, RelayMessage.Pong { nonce: 1 }) == .Some(Error.PeerUnknown { peer_id: b })
+    assert r.peer_count() == 1
+}
+
+test "relay router forwards payloads only to the destination with authenticated source" {
+    let a = relay_test_peer(1)
+    let b = relay_test_peer(2)
+    let r = RelayRouter.new(relay_test_config(1024, 4))?
+    relay_test_register(mut r, a)?
+    relay_test_register(mut r, b)?
+    assert relay_test_events(mut r).len() == 2
+
+    r.receive(a, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("payload") })?
+    assert r.pending(b) == .Some(1) && r.pending(a) == .Some(0)
+    assert relay_test_events(mut r) == [RelayEvent.Forwarded { src: a, dst: b, bytes: 7 }]
+    let outgoing: Vec<u8> = r.take_outgoing(b)?
+    assert outgoing.len() > 0
+    let (msg, used) = RelayMessage.decode(outgoing.view_of(), 1024)?
+    assert used == outgoing.len()
+    assert msg == RelayMessage.Deliver { src: a, payload: std.bytes.of_str("payload") }
+    assert r.pending(b) == .Some(0)
+    assert r.take_outgoing(a)?.len() == 0
+
+    assert relay_test_receive_error(mut r, a, RelayMessage.Deliver { src: b, payload: std.bytes.of_str("x") }) == .Some(Error.InvalidMessage)
+    assert relay_test_receive_error(mut r, a, RelayMessage.Forward { dst: b, payload: [] }) == .Some(Error.InvalidLength { length: 0 })
+    assert relay_test_receive_error(mut r, a, RelayMessage.Forward { dst: relay_test_peer(9), payload: std.bytes.of_str("x") }) == .Some(Error.PeerUnknown { peer_id: relay_test_peer(9) })
+    let stranger = relay_test_peer(8)
+    assert relay_test_receive_error(mut r, stranger, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("x") }) == .Some(Error.PeerUnknown { peer_id: stranger })
+    assert relay_test_take_error(mut r, stranger) == .Some(Error.PeerUnknown { peer_id: stranger })
+}
+
+test "relay router enforces frame size and deliver queue limits while controls bypass them" {
+    let a = relay_test_peer(1)
+    let b = relay_test_peer(2)
+    let r = RelayRouter.new(relay_test_config(8, 2))?
+    relay_test_register(mut r, a)?
+    relay_test_register(mut r, b)?
+    let _ = relay_test_events(mut r)
+    assert relay_test_receive_error(mut r, a, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("123456789") }) == .Some(Error.FrameTooLarge { length: 9, max: 8 })
+    r.receive(a, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("11111111") })?
+    r.receive(a, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("22222222") })?
+    assert r.pending(b) == .Some(2)
+    assert relay_test_receive_error(mut r, a, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("3") }) == .Some(Error.QueueFull { peer_id: b })
+    r.receive(b, RelayMessage.Ping { nonce: 44 })?
+    assert r.pending(b) == .Some(3)
+    assert relay_test_receive_error(mut r, a, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("3") }) == .Some(Error.QueueFull { peer_id: b })
+    let batch: Vec<u8> = r.take_outgoing(b)?
+    let (m1, n1) = RelayMessage.decode(batch.view_of(), 8)?
+    let (m2, n2) = RelayMessage.decode(batch.view_of()[n1..batch.len()], 8)?
+    let (m3, n3) = RelayMessage.decode(batch.view_of()[n1 + n2..batch.len()], 8)?
+    assert m1 == RelayMessage.Deliver { src: a, payload: std.bytes.of_str("11111111") }
+    assert m2 == RelayMessage.Deliver { src: a, payload: std.bytes.of_str("22222222") }
+    assert m3 == RelayMessage.Pong { nonce: 44 }
+    assert n1 + n2 + n3 == batch.len()
+    assert r.pending(b) == .Some(0)
+    r.receive(a, RelayMessage.Forward { dst: b, payload: std.bytes.of_str("3") })?
+    assert r.pending(b) == .Some(1)
+}
+
+test "relay router ping pong and peer removal broadcast PeerGone" {
+    let a = relay_test_peer(1)
+    let b = relay_test_peer(2)
+    let c = relay_test_peer(3)
+    let r = RelayRouter.new(relay_test_config(64, 2))?
+    relay_test_register(mut r, a)?
+    relay_test_register(mut r, b)?
+    relay_test_register(mut r, c)?
+    let _ = relay_test_events(mut r)
+
+    r.receive(a, RelayMessage.Ping { nonce: 99 })?
+    assert r.pending(a) == .Some(1)
+    assert relay_test_events(mut r) == [RelayEvent.PingReceived { peer_id: a, nonce: 99 }]
+    let pong_wire: Vec<u8> = r.take_outgoing(a)?
+    let (pong, _) = RelayMessage.decode(pong_wire.view_of(), 64)?
+    assert pong == RelayMessage.Pong { nonce: 99 }
+    r.receive(b, RelayMessage.Pong { nonce: 99 })?
+    assert relay_test_events(mut r) == [RelayEvent.PongReceived { peer_id: b, nonce: 99 }]
+
+    r.receive(b, RelayMessage.PeerGone { peer_id: b })?
+    assert r.peer_count() == 2 && !r.is_registered(b)
+    assert r.pending(b).is_none()
+    assert relay_test_events(mut r) == [RelayEvent.PeerRemoved { peer_id: b }]
+    let gone_a: Vec<u8> = r.take_outgoing(a)?
+    let gone_c: Vec<u8> = r.take_outgoing(c)?
+    let (ma, ua) = RelayMessage.decode(gone_a.view_of(), 64)?
+    let (mc, uc) = RelayMessage.decode(gone_c.view_of(), 64)?
+    assert ua == gone_a.len() && uc == gone_c.len()
+    assert ma == RelayMessage.PeerGone { peer_id: b }
+    assert mc == RelayMessage.PeerGone { peer_id: b }
+    assert r.remove(b) == false
+    assert r.remove(c) == true
+    assert !r.is_registered(c) && r.peer_count() == 1
+    assert relay_test_events(mut r) == [RelayEvent.PeerRemoved { peer_id: c }]
+    let gone: Vec<u8> = r.take_outgoing(a)?
+    let (mg, ug) = RelayMessage.decode(gone.view_of(), 64)?
+    assert ug == gone.len() && mg == RelayMessage.PeerGone { peer_id: c }
+}

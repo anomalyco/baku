@@ -1,0 +1,494 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Transport drivers and loopback relay pumping for `ba.mux.io`.
+namespace ba.mux.io
+
+/// Failure surface of `ba.mux.io` connections and stores.
+@derive(Eq, Show)
+pub enum Error {
+    Mux { error: ba.mux.Error }
+    Tls { error: tls.Error }
+    Io { fault: std.sys.IoError }
+}
+
+/// Outcome of one non-blocking connection drive step.
+@derive(Eq, Show)
+pub enum ConnFlow {
+    Progress { bytes: u64 }
+    Blocked
+    Ended
+    Failed { error: Error }
+}
+
+/// One destination peer's encoded relay frames from a loopback pump.
+pub struct RelayBatch {
+    pub dst: ba.mux.PeerId
+    pub bytes: Vec<u8>
+}
+
+/// Multiplexed session driven over an established non-blocking `tls.io.Stream`.
+pub struct TlsConn {
+    priv stream: tls.io.Stream
+    priv session: ba.mux.Session
+    priv pending: std.bytes.Bytes
+    priv pending_at: u64
+}
+
+/// Multiplexed session driven over a non-blocking TCP descriptor.
+pub struct TcpConn {
+    priv fd: std.os.Fd
+    priv session: ba.mux.Session
+    priv pending: std.bytes.Bytes
+    priv pending_at: u64
+}
+
+/// Wraps an established TLS stream and a fresh session; validates `config`.
+pub fn TlsConn.new(move stream: tls.io.Stream, role: ba.mux.Role, config: ba.mux.Config) -> TlsConn fails { Error } {
+    let session: ba.mux.Session = try {
+        ba.mux.Session.new(role, config)?
+    } catch {
+        error => {
+            let stream_fd: std.os.Fd = tls.io.Stream.into_fd(stream)
+            let _ = std.os.into_raw(move stream_fd)
+            fail Error.Mux { error }
+        }
+    }
+    TlsConn {
+        stream,
+        session,
+        pending: std.bytes.Bytes.new(),
+        pending_at: 0,
+    }
+}
+
+/// Borrows the underlying TLS socket descriptor.
+pub fn TlsConn.borrow_fd(c: TlsConn) -> std.os.BorrowedFd from { c } {
+    tls.io.Stream.borrow_fd(c.stream)
+}
+
+/// The session endpoint role.
+pub fn TlsConn.role(c: TlsConn) -> ba.mux.Role { c.session.role() }
+
+/// Whether GoAway was sent or received.
+pub fn TlsConn.is_closed(c: TlsConn) -> bool { c.session.is_closed() }
+
+/// Whether the session has failed terminally.
+pub fn TlsConn.is_failed(c: TlsConn) -> bool { c.session.is_failed() }
+
+/// Opens a new local stream and queues its Open frame.
+pub fn TlsConn.open_stream(mut c: TlsConn) -> ba.mux.StreamId fails { Error } {
+    try {
+        c.session.open_stream()?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Sends up to the current send window of `data` on `stream_id`.
+pub fn TlsConn.send(mut c: TlsConn, stream_id: ba.mux.StreamId, data: [u8]) -> u64 fails { Error } {
+    try {
+        c.session.send(stream_id, data)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Half-closes the local write side of `stream_id`.
+pub fn TlsConn.finish_stream(mut c: TlsConn, stream_id: ba.mux.StreamId) fails { Error } {
+    try {
+        c.session.finish_stream(stream_id)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Resets `stream_id` with a status code.
+pub fn TlsConn.reset_stream(mut c: TlsConn, stream_id: ba.mux.StreamId, code: u32) fails { Error } {
+    try {
+        c.session.reset_stream(stream_id, code)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Grants receive-window credit on `stream_id`.
+pub fn TlsConn.grant_window(mut c: TlsConn, stream_id: ba.mux.StreamId, delta: u32) fails { Error } {
+    try {
+        c.session.grant_window(stream_id, delta)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Queues a Ping carrying `nonce`.
+pub fn TlsConn.ping(mut c: TlsConn, nonce: u32) fails { Error } {
+    try {
+        c.session.ping(nonce)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Drains the next queued session event.
+pub fn TlsConn.poll_event(mut c: TlsConn) -> Option<ba.mux.Event> {
+    c.session.poll_event()
+}
+
+/// Flushes queued frames, then drains incoming TLS records into the session.
+pub fn TlsConn.drive(move c: TlsConn) -> (TlsConn, ConnFlow) needs { std.sys.Net } {
+    let TlsConn { stream, session, pending, pending_at } = move c
+    let at: u64 = pending_at
+    let moved: u64 = 0
+    let ended: bool = false
+    let failed: Option<Error> = .None
+    let first: bool = true
+    let read_any: bool = false
+
+    if session.is_failed() {
+        let next = TlsConn { stream, session, pending, pending_at: at }
+        return (next, ConnFlow.Failed { error: Error.Mux { error: ba.mux.Error.SessionFailed } })
+    }
+
+    while first || read_any {
+        first = false
+        read_any = false
+        let outgoing: Vec<u8> = session.take_outgoing()
+        if outgoing.len() > 0 { pending.push_bytes(outgoing.view_of()) }
+
+        while at < pending.len() && failed is .None && !ended {
+            let flow: tls.io.Flow = {
+                let view: [u8] = pending.view_of()
+                let chunk: [u8] = view[at..view.len()]
+                let (next_stream, result) = stream.write(chunk)
+                stream = next_stream
+                result
+            }
+            match flow {
+                .Moved { n } => {
+                    if n == 0 { break }
+                    at += n
+                    moved += n
+                    if at >= pending.len() {
+                        pending.clear()
+                        at = 0
+                    }
+                }
+                .Blocked => break,
+                .Ended => ended = true,
+                .Failed { error } => failed = .Some(Error.Tls { error }),
+            }
+        }
+
+        if failed is .None && !ended && stream.wants_write() {
+            match stream.flush() {
+                .Done => (),
+                .Pending => (),
+                .Failed { error } => failed = .Some(Error.Tls { error }),
+            }
+        }
+        if failed is .Some(_) || ended { break }
+
+        let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+        while failed is .None && !ended {
+            plain.clear()
+            let (next_stream, flow) = stream.read(mut plain)
+            stream = next_stream
+            match flow {
+                .Moved { n } => {
+                    if n == 0 { break }
+                    let bytes: [u8] = plain.view_of()
+                    let fed: Result<(), ba.mux.Error> = try {
+                        session.feed(bytes)?
+                        .Ok(())
+                    } catch {
+                        error => .Err(error),
+                    }
+                    match fed {
+                        .Ok(()) => {
+                            moved += n
+                            read_any = true
+                        }
+                        .Err(error) => failed = .Some(Error.Mux { error }),
+                    }
+                }
+                .Blocked => break,
+                .Ended => ended = true,
+                .Failed { error } => failed = .Some(Error.Tls { error }),
+            }
+        }
+    }
+
+    let next = TlsConn { stream, session, pending, pending_at: at }
+    let result: ConnFlow = match failed {
+        .Some(error) => ConnFlow.Failed { error },
+        .None => if ended {
+            ConnFlow.Ended
+        } else if moved > 0 {
+            ConnFlow.Progress { bytes: moved }
+        } else {
+            ConnFlow.Blocked
+        },
+    }
+    (next, result)
+}
+
+/// Queues a best-effort GoAway, then aborts and closes the TLS stream.
+pub fn TlsConn.close(move c: TlsConn) needs { std.sys.Net } {
+    let TlsConn { stream, session, .. } = move c
+    session.close()
+    let outgoing: Vec<u8> = session.take_outgoing()
+    if outgoing.len() > 0 {
+        let (next_stream, flow) = stream.write(outgoing.view_of())
+        let _ = flow
+        next_stream.close()
+    } else {
+        stream.close()
+    }
+}
+
+/// Wraps a connected non-blocking TCP descriptor and a fresh session; validates `config`.
+pub fn TcpConn.new(move fd: std.os.Fd, role: ba.mux.Role, config: ba.mux.Config) -> TcpConn fails { Error } {
+    let session: ba.mux.Session = try {
+        ba.mux.Session.new(role, config)?
+    } catch {
+        error => {
+            let _ = std.os.into_raw(move fd)
+            fail Error.Mux { error }
+        }
+    }
+    TcpConn {
+        fd,
+        session,
+        pending: std.bytes.Bytes.new(),
+        pending_at: 0,
+    }
+}
+
+/// Borrows the owned TCP descriptor.
+pub fn TcpConn.borrow_fd(c: TcpConn) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+/// The session endpoint role.
+pub fn TcpConn.role(c: TcpConn) -> ba.mux.Role { c.session.role() }
+
+/// Whether GoAway was sent or received.
+pub fn TcpConn.is_closed(c: TcpConn) -> bool { c.session.is_closed() }
+
+/// Whether the session has failed terminally.
+pub fn TcpConn.is_failed(c: TcpConn) -> bool { c.session.is_failed() }
+
+/// Opens a new local stream and queues its Open frame.
+pub fn TcpConn.open_stream(mut c: TcpConn) -> ba.mux.StreamId fails { Error } {
+    try {
+        c.session.open_stream()?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Sends up to the current send window of `data` on `stream_id`.
+pub fn TcpConn.send(mut c: TcpConn, stream_id: ba.mux.StreamId, data: [u8]) -> u64 fails { Error } {
+    try {
+        c.session.send(stream_id, data)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Half-closes the local write side of `stream_id`.
+pub fn TcpConn.finish_stream(mut c: TcpConn, stream_id: ba.mux.StreamId) fails { Error } {
+    try {
+        c.session.finish_stream(stream_id)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Resets `stream_id` with a status code.
+pub fn TcpConn.reset_stream(mut c: TcpConn, stream_id: ba.mux.StreamId, code: u32) fails { Error } {
+    try {
+        c.session.reset_stream(stream_id, code)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Grants receive-window credit on `stream_id`.
+pub fn TcpConn.grant_window(mut c: TcpConn, stream_id: ba.mux.StreamId, delta: u32) fails { Error } {
+    try {
+        c.session.grant_window(stream_id, delta)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Queues a Ping carrying `nonce`.
+pub fn TcpConn.ping(mut c: TcpConn, nonce: u32) fails { Error } {
+    try {
+        c.session.ping(nonce)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Drains the next queued session event.
+pub fn TcpConn.poll_event(mut c: TcpConn) -> Option<ba.mux.Event> {
+    c.session.poll_event()
+}
+
+priv fn copy_io_error(e: std.sys.IoError) -> std.sys.IoError {
+    std.sys.io(e.kind, e.path)
+}
+
+priv fn tcp_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN,
+        .NotFound => false,
+        .Denied => false,
+        .Exists => false,
+        .NotDir => false,
+        .IsDir => false,
+        .Invalid => false,
+        .NotEmpty => false,
+        .TimedOut => false,
+        .BrokenPipe => false,
+        .UnexpectedEof => false,
+        .NotPermitted => false,
+    }
+}
+
+/// Flushes queued frames, then drains incoming TCP bytes into the session.
+pub fn TcpConn.drive(move c: TcpConn) -> (TcpConn, ConnFlow) needs { std.sys.Net } {
+    let TcpConn { fd, session, pending, pending_at } = move c
+    let at: u64 = pending_at
+    let moved: u64 = 0
+    let ended: bool = false
+    let first: bool = true
+    let read_any: bool = false
+
+    if session.is_failed() {
+        let next = TcpConn { fd, session, pending, pending_at: at }
+        return (next, ConnFlow.Failed { error: Error.Mux { error: ba.mux.Error.SessionFailed } })
+    }
+
+    while first || read_any {
+        first = false
+        read_any = false
+        let outgoing: Vec<u8> = session.take_outgoing()
+        if outgoing.len() > 0 { pending.push_bytes(outgoing.view_of()) }
+
+        while at < pending.len() && !ended {
+            let sent: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.send_from(fd, pending, at)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move sent {
+                .Ok(n) => {
+                    if n == 0 { break }
+                    at += n
+                    moved += n
+                    if at >= pending.len() {
+                        pending.clear()
+                        at = 0
+                    }
+                }
+                .Err(err) => {
+                    if tcp_would_block(err) { break }
+                    let next = TcpConn { fd, session, pending, pending_at: at }
+                    return (next, ConnFlow.Failed { error: Error.Io { fault: copy_io_error(err) } })
+                }
+            }
+        }
+        if ended { break }
+
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        while !ended {
+            chunk.clear()
+            let got: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut chunk, 65_536)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move got {
+                .Ok(0) => ended = true,
+                .Ok(n) => {
+                    let fed: Result<(), ba.mux.Error> = try {
+                        session.feed(chunk.view_of())?
+                        .Ok(())
+                    } catch {
+                        error => .Err(error),
+                    }
+                    match fed {
+                        .Ok(()) => {
+                            moved += n
+                            read_any = true
+                        }
+                        .Err(error) => {
+                            let next = TcpConn { fd, session, pending, pending_at: at }
+                            return (next, ConnFlow.Failed { error: Error.Mux { error } })
+                        }
+                    }
+                }
+                .Err(err) => {
+                    if tcp_would_block(err) { break }
+                    let next = TcpConn { fd, session, pending, pending_at: at }
+                    return (next, ConnFlow.Failed { error: Error.Io { fault: copy_io_error(err) } })
+                }
+            }
+        }
+    }
+
+    let next = TcpConn { fd, session, pending, pending_at: at }
+    let result: ConnFlow = if ended {
+        ConnFlow.Ended
+    } else if moved > 0 {
+        ConnFlow.Progress { bytes: moved }
+    } else {
+        ConnFlow.Blocked
+    }
+    (next, result)
+}
+
+/// Queues a best-effort GoAway, then closes the owned TCP descriptor.
+pub fn TcpConn.close(move c: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd, session, .. } = move c
+    session.close()
+    let outgoing: Vec<u8> = session.take_outgoing()
+    if outgoing.len() > 0 {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        tx.push_bytes(outgoing.view_of())
+        let sent: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, 0)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = sent
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Decodes relay frames from one peer, routes them, and returns each destination's queued wire.
+pub fn relay_pump(mut router: ba.mux.RelayRouter, from: ba.mux.PeerId, wire: [u8]) -> Vec<RelayBatch> fails { ba.mux.Error } {
+    let max_frame_size: u32 = router.config().max_frame_size
+    let pos: u64 = 0
+    while pos < wire.len() {
+        let rest: [u8] = wire[pos..wire.len()]
+        let (message, consumed) = ba.mux.RelayMessage.decode(rest, max_frame_size)?
+        router.receive(from, message)?
+        pos += consumed
+    }
+    let batches: Vec<RelayBatch> = []
+    let peers: Vec<ba.mux.PeerId> = router.peers()
+    for i in 0..peers.len() {
+        let dst: ba.mux.PeerId = peers[i]
+        let bytes: Vec<u8> = router.take_outgoing(dst)?
+        if bytes.len() > 0 {
+            batches.push(RelayBatch { dst, bytes: move bytes })
+        }
+    }
+    batches
+}

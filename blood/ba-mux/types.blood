@@ -1,0 +1,334 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Shared vocabulary for `mux`: stream-multiplexing frames, explicit relay messages, and
+/// BLAKE3/Bao content-addressed storage. Every file in this package shares these types and the
+/// single package [[Error]].
+namespace ba.mux
+
+/// Wire version byte carried by every stream-multiplexing frame.
+pub const PROTOCOL_VERSION: u8 = 1
+
+/// Fixed stream-multiplexing header size: version (1) || kind (1) || flags (2) ||
+/// stream_id (4 BE) || length (4 BE).
+pub const HEADER_LEN: u64 = 12
+
+/// Caller-visible ceiling for [[Config.max_frame_size]] and relay payload frames.
+pub const MAX_FRAME_SIZE_LIMIT: u32 = 16_777_216
+
+/// Caller-visible ceiling for a stream flow-control window.
+pub const MAX_WINDOW_LIMIT: u32 = 1_073_741_824
+
+/// Caller-visible ceiling for concurrent streams and relay peer queues.
+pub const MAX_CONCURRENT_STREAMS_LIMIT: u32 = 65_535
+
+/// Relay wire header size: version (1) || kind (1) || flags (2 BE) || length (4 BE).
+pub const RELAY_HEADER_LEN: u64 = 8
+
+/// Bao length header size and BLAKE3 chunk size in bytes.
+pub const BAO_HEADER_LEN: u64 = 8
+pub const BAO_CHUNK_LEN: u64 = 1_024
+pub const BAO_CV_LEN: u64 = 32
+pub const BAO_PARENT_LEN: u64 = 64
+
+/// A 32-byte BLAKE3 digest, also usable as a content address.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Digest {
+    pub bytes: [u8; 32]
+}
+
+/// A 32-byte peer key identifier used by the relay protocol.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PeerId {
+    pub bytes: [u8; 32]
+}
+
+/// A non-negative stream identifier. Zero is reserved for connection-level control frames.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StreamId {
+    pub raw: u32
+}
+
+/// Which endpoint created this session; determines local stream-ID parity.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Client
+    Server
+}
+
+/// Frame kind byte in the fixed 12-byte stream-multiplexing header.
+@derive(Copy, Eq, Show)
+pub enum FrameKind {
+    Open
+    Data
+    WindowUpdate
+    Finish
+    Reset
+    Ping
+    Pong
+    GoAway
+}
+
+/// One decoded or pending stream-multiplexing frame.
+///
+/// `length` is the header length field. For `Data` it equals `payload.len()`; for
+/// `WindowUpdate` it is the credit delta; for `Reset` and `GoAway` it is a status code;
+/// `Ping` and `Pong` carry a 32-bit nonce in `stream_id`; `Open` and `Finish` carry 0.
+@derive(Eq, Show)
+pub struct Frame {
+    pub version: u8
+    pub kind: FrameKind
+    pub flags: u16
+    pub stream_id: u32
+    pub length: u32
+    pub payload: Vec<u8>
+}
+
+/// Session limits and flow-control defaults. Both peers must use identical window settings.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub max_frame_size: u32 = 16_384
+    pub initial_window: u32 = 65_536
+    pub max_window: u32 = 1_048_576
+    pub max_concurrent_streams: u32 = 256
+}
+
+/// Sans-I/O stream events returned by `Session.poll_event`.
+@derive(Eq, Show)
+pub enum Event {
+    StreamOpened { stream_id: StreamId }
+    Data { stream_id: StreamId, data: Vec<u8> }
+    WindowUpdated { stream_id: StreamId, delta: u32 }
+    StreamFinished { stream_id: StreamId }
+    StreamReset { stream_id: StreamId, code: u32 }
+    PingReceived { nonce: u32 }
+    PongReceived { nonce: u32 }
+    GoAway { last_stream_id: StreamId, code: u32 }
+}
+
+/// Explicit relay protocol message.
+@derive(Eq, Show)
+pub enum RelayMessage {
+    Register { peer_id: PeerId }
+    Forward { dst: PeerId, payload: Vec<u8> }
+    Deliver { src: PeerId, payload: Vec<u8> }
+    PeerGone { peer_id: PeerId }
+    Ping { nonce: u32 }
+    Pong { nonce: u32 }
+}
+
+/// Bounded relay-router limits.
+@derive(Copy, Eq, Show)
+pub struct RelayConfig {
+    pub max_frame_size: u32 = 65_536
+    pub max_queue_frames: u32 = 64
+}
+
+/// Router observability events.
+@derive(Copy, Eq, Show)
+pub enum RelayEvent {
+    PeerRegistered { peer_id: PeerId }
+    PeerRemoved { peer_id: PeerId }
+    Forwarded { src: PeerId, dst: PeerId, bytes: u64 }
+    PingReceived { peer_id: PeerId, nonce: u32 }
+    PongReceived { peer_id: PeerId, nonce: u32 }
+}
+
+/// Blob-fetch request operation.
+@derive(Copy, Eq, Show)
+pub enum BlobRequestKind {
+    Get
+    Has
+    Outboard
+    Slice
+}
+
+/// Blob-fetch request carried over a multiplexed stream.
+@derive(Copy, Eq, Show)
+pub struct BlobRequest {
+    pub kind: BlobRequestKind
+    pub hash: Digest
+    pub offset: u64 = 0
+    pub len: u64 = 0
+}
+
+/// Outcome of a blob-fetch request.
+@derive(Copy, Eq, Show)
+pub enum BlobStatus {
+    Found
+    NotFound
+    Invalid
+}
+
+/// Blob-fetch response carried over a multiplexed stream.
+@derive(Eq, Show)
+pub struct BlobResponse {
+    pub status: BlobStatus
+    pub body: Vec<u8>
+}
+
+/// Package-wide failure vocabulary shared by stream, relay and verified-store operations.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    InvalidConfig
+    InvalidVersion { version: u8 }
+    InvalidKind { kind: u8 }
+    InvalidFlags { flags: u16 }
+    InvalidStreamId { stream_id: u32 }
+    InvalidLength { length: u32 }
+    LengthMismatch { expected: u64, actual: u64 }
+    FrameTooLarge { length: u32, max: u32 }
+    Truncated
+    TrailingBytes
+    UnknownStream { stream_id: StreamId }
+    StreamExists { stream_id: StreamId }
+    StreamClosed
+    StreamReset
+    TooManyStreams { limit: u32 }
+    FlowControl
+    WindowExceeded
+    SessionClosed
+    SessionFailed
+    Protocol
+    InvalidMessage
+    SpoofedSource
+    PeerExists { peer_id: PeerId }
+    PeerUnknown { peer_id: PeerId }
+    QueueFull { peer_id: PeerId }
+    BadHash { expected: Digest, actual: Digest }
+    MalformedEncoding { at: u64 }
+    InvalidHex { at: u64 }
+    OffsetOutOfRange { offset: u64, length: u64 }
+    BlobNotFound { hash: Digest }
+    InvalidRequest
+}
+
+/// Returns the all-zero content digest.
+pub fn Digest.zero() -> Digest {
+    Digest { bytes: [0u8; 32] }
+}
+
+/// Computes the BLAKE3 digest of `data`.
+pub fn Digest.from_blake3(data: [u8]) -> Digest {
+    Digest { bytes: std.hash.blake3(data) }
+}
+
+/// Copies exactly 32 bytes into a digest.
+pub fn Digest.from_bytes(bytes: [u8]) -> Digest fails { Error } {
+    if bytes.len != 32 { fail Error.LengthMismatch { expected: 32, actual: bytes.len } }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    Digest { bytes: out }
+}
+
+/// Parses exactly 64 hexadecimal digits into a digest.
+pub fn Digest.from_hex(hex: str) -> Digest fails { Error } {
+    if hex.len != 64 { fail Error.InvalidHex { at: hex.len } }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = try { std.enc.hex_decode(hex, mut out)? } catch {
+        std.Malformed { at } => fail Error.InvalidHex { at }
+    }
+    Digest { bytes: out }
+}
+
+/// Formats a digest as 64 lowercase hexadecimal digits.
+pub fn Digest.to_hex(d: Digest) -> str {
+    std.enc.hex_32(d.bytes)
+}
+
+/// Whether every byte of `d` is zero.
+pub fn Digest.is_zero(d: Digest) -> bool {
+    for i in 0..32 { if d.bytes[i] != 0 { return false } }
+    true
+}
+
+/// Returns the all-zero peer identifier.
+pub fn PeerId.zero() -> PeerId {
+    PeerId { bytes: [0u8; 32] }
+}
+
+/// Copies exactly 32 bytes into a peer identifier.
+pub fn PeerId.from_bytes(bytes: [u8]) -> PeerId fails { Error } {
+    if bytes.len != 32 { fail Error.LengthMismatch { expected: 32, actual: bytes.len } }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    PeerId { bytes: out }
+}
+
+/// Parses exactly 64 hexadecimal digits into a peer identifier.
+pub fn PeerId.from_hex(hex: str) -> PeerId fails { Error } {
+    if hex.len != 64 { fail Error.InvalidHex { at: hex.len } }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = try { std.enc.hex_decode(hex, mut out)? } catch {
+        std.Malformed { at } => fail Error.InvalidHex { at }
+    }
+    PeerId { bytes: out }
+}
+
+/// Formats a peer identifier as 64 lowercase hexadecimal digits.
+pub fn PeerId.to_hex(p: PeerId) -> str {
+    std.enc.hex_32(p.bytes)
+}
+
+/// Returns the first local stream ID: 1 for a client, 2 for a server.
+pub fn Role.first_stream_id(role: Role) -> StreamId {
+    match role {
+        Role.Client => StreamId { raw: 1 }
+        Role.Server => StreamId { raw: 2 }
+    }
+}
+
+/// Whether `id` has the parity of a stream opened by `role`.
+pub fn Role.is_local_stream(role: Role, id: StreamId) -> bool {
+    match role {
+        Role.Client => (id.raw & 1) == 1
+        Role.Server => (id.raw & 1) == 0
+    }
+}
+
+/// Whether `id` has the parity of a stream opened by the peer of `role`.
+pub fn Role.is_remote_stream(role: Role, id: StreamId) -> bool {
+    id.raw != 0 && !role.is_local_stream(id)
+}
+
+/// Wire code point for a frame kind.
+pub fn FrameKind.code(kind: FrameKind) -> u8 {
+    match kind {
+        FrameKind.Open => 0
+        FrameKind.Data => 1
+        FrameKind.WindowUpdate => 2
+        FrameKind.Finish => 3
+        FrameKind.Reset => 4
+        FrameKind.Ping => 5
+        FrameKind.Pong => 6
+        FrameKind.GoAway => 7
+    }
+}
+
+/// Decodes a frame-kind byte.
+pub fn FrameKind.from_code(code: u8) -> Option<FrameKind> {
+    match code {
+        0 => .Some(FrameKind.Open)
+        1 => .Some(FrameKind.Data)
+        2 => .Some(FrameKind.WindowUpdate)
+        3 => .Some(FrameKind.Finish)
+        4 => .Some(FrameKind.Reset)
+        5 => .Some(FrameKind.Ping)
+        6 => .Some(FrameKind.Pong)
+        7 => .Some(FrameKind.GoAway)
+        _ => .None
+    }
+}
+
+/// Validates session limits and flow-control ordering.
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.max_frame_size == 0 || c.max_frame_size > MAX_FRAME_SIZE_LIMIT { fail Error.InvalidConfig }
+    if c.initial_window == 0 || c.initial_window > c.max_window || c.max_window > MAX_WINDOW_LIMIT { fail Error.InvalidConfig }
+    if c.max_concurrent_streams == 0 || c.max_concurrent_streams > MAX_CONCURRENT_STREAMS_LIMIT { fail Error.InvalidConfig }
+}
+
+/// Validates relay limits.
+pub fn RelayConfig.validate(c: RelayConfig) fails { Error } {
+    if c.max_frame_size == 0 || c.max_frame_size > MAX_FRAME_SIZE_LIMIT { fail Error.InvalidConfig }
+    if c.max_queue_frames == 0 || c.max_queue_frames > MAX_CONCURRENT_STREAMS_LIMIT { fail Error.InvalidConfig }
+}

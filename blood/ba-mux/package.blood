@@ -1,0 +1,11 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `ba.mux`: clean-room sans-I/O stream multiplexing, explicit relay routing, and BLAKE3/Bao
+/// verified content-addressed storage. Pure Blood: zero FFI, zero `unsafe`, and no capabilities.
+Package {
+    name: "ba.mux"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

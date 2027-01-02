@@ -1,0 +1,147 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Filesystem-backed verified content-addressed blob store for `ba.mux.io`.
+namespace ba.mux.io
+
+/// Filesystem-backed store addressing blobs by BLAKE3 digest in lowercase hex names.
+pub struct FsStore {
+    priv root: str
+}
+
+priv fn fs_store_path(s: FsStore, hash: ba.mux.Digest) -> str {
+    std.path.join(s.root, ba.mux.Digest.to_hex(hash))
+}
+
+/// Opens (and creates) a verified blob store rooted at `root`.
+pub fn FsStore.open(root: str) -> FsStore needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(root)?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+    FsStore { root: root.clone() }
+}
+
+/// The root directory of this store.
+pub fn FsStore.root(s: FsStore) -> str { s.root.clone() }
+
+/// Stores `data` atomically under its BLAKE3 digest and returns the digest.
+pub fn FsStore.put(s: FsStore, data: [u8]) -> ba.mux.Digest needs { std.sys.Fs } fails { Error } {
+    let digest: ba.mux.Digest = ba.mux.Digest.from_blake3(data)
+    let path: str = fs_store_path(s, digest)
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+    digest
+}
+
+/// Verifies `data` against `expected` before atomically writing it.
+pub fn FsStore.verify_and_put(s: FsStore, data: [u8], expected: ba.mux.Digest) needs { std.sys.Fs } fails { Error } {
+    let actual: ba.mux.Digest = ba.mux.Digest.from_blake3(data)
+    if actual != expected {
+        fail Error.Mux { error: ba.mux.Error.BadHash { expected, actual } }
+    }
+    let path: str = fs_store_path(s, expected)
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+}
+
+/// Reads the stored blob for `hash`, or `.None` when it is absent.
+pub fn FsStore.get(s: FsStore, hash: ba.mux.Digest) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let path: str = fs_store_path(s, hash)
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+    if !present { return .None }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+    .Some(move data)
+}
+
+/// Whether a blob for `hash` exists in this store.
+pub fn FsStore.contains(s: FsStore, hash: ba.mux.Digest) -> bool needs { std.sys.Fs } fails { Error } {
+    let path: str = fs_store_path(s, hash)
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+}
+
+/// Removes the blob for `hash`, returning false when it was absent.
+pub fn FsStore.remove(s: FsStore, hash: ba.mux.Digest) -> bool needs { std.sys.Fs } fails { Error } {
+    if !s.contains(hash)? { return false }
+    let path: str = fs_store_path(s, hash)
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        fault => fail Error.Io { fault },
+    }
+    true
+}
+
+/// Returns the Bao outboard encoding of the blob, or `.None` when absent.
+pub fn FsStore.outboard(s: FsStore, hash: ba.mux.Digest) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    match s.get(hash)? {
+        .Some(data) => .Some(ba.mux.encode_outboard(data.view_of())),
+        .None => .None,
+    }
+}
+
+/// Extracts a byte slice of the stored blob while verifying it against its content address.
+pub fn FsStore.extract_slice(s: FsStore, hash: ba.mux.Digest, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let .Some(data) = s.get(hash)? else {
+        fail Error.Mux { error: ba.mux.Error.BlobNotFound { hash } }
+    }
+    let outboard: Vec<u8> = ba.mux.encode_outboard(data.view_of())
+    try {
+        ba.mux.extract_slice(data.view_of(), outboard.view_of(), offset, len)?
+    } catch {
+        error => fail Error.Mux { error },
+    }
+}
+
+/// Answers one blob-fetch request with the same status vocabulary as `ba.mux.MemoryStore.response`.
+pub fn FsStore.response(s: FsStore, request: ba.mux.BlobRequest) -> ba.mux.BlobResponse needs { std.sys.Fs } fails { Error } {
+    match request.kind {
+        .Get => match s.get(request.hash)? {
+            .Some(data) => ba.mux.BlobResponse { status: ba.mux.BlobStatus.Found, body: move data },
+            .None => ba.mux.BlobResponse { status: ba.mux.BlobStatus.NotFound, body: [] },
+        },
+        .Has => if s.contains(request.hash)? {
+            ba.mux.BlobResponse { status: ba.mux.BlobStatus.Found, body: [] }
+        } else {
+            ba.mux.BlobResponse { status: ba.mux.BlobStatus.NotFound, body: [] }
+        },
+        .Outboard => match s.outboard(request.hash)? {
+            .Some(body) => ba.mux.BlobResponse { status: ba.mux.BlobStatus.Found, body: move body },
+            .None => ba.mux.BlobResponse { status: ba.mux.BlobStatus.NotFound, body: [] },
+        },
+        .Slice => {
+            let .Some(data) = s.get(request.hash)? else {
+                return ba.mux.BlobResponse { status: ba.mux.BlobStatus.NotFound, body: [] }
+            }
+            let outboard: Vec<u8> = ba.mux.encode_outboard(data.view_of())
+            let extracted: Result<Vec<u8>, ba.mux.Error> = try {
+                .Ok(ba.mux.extract_slice(data.view_of(), outboard.view_of(), request.offset, request.len)?)
+            } catch {
+                error => .Err(error),
+            }
+            match extracted {
+                .Ok(body) => ba.mux.BlobResponse { status: ba.mux.BlobStatus.Found, body: move body },
+                .Err(_) => ba.mux.BlobResponse { status: ba.mux.BlobStatus.Invalid, body: [] },
+            }
+        }
+    }
+}
