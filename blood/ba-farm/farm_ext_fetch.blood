@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+pub struct ExtIntegrity { pub blake3: Option<[u8; 32]>, pub sha256: Option<[u8; 32]> }
+priv const ef_BUNDLE_MAGIC: [u8; 8] = b"BAEXTB01"
+priv const ef_BUNDLE_VERSION: u32 = 1u32
+priv const ef_MAX_READ: u64 = std.u64.MAX
+priv struct ef_FileRef { rel: str, path: str, mode: u32 }
+priv fn ef_err(kind: FarmErrKind, msg: str) -> FarmError { farm_err(kind, msg) }
+priv fn ef_err_at(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError { farm_err_at(kind, msg, where_at, fix) }
+priv fn ef_err_msg(what: str, msg: str) -> FarmError { ef_err(.Protocol, "${what}: ${msg}") }
+priv fn ef_unwrap_u8(r: Result<u8, str>, what: str) -> Result<u8, FarmError> { match r { .Ok(v) => .Ok(v), .Err(m) => .Err(ef_err_msg(what, m)) } }
+priv fn ef_unwrap_u32(r: Result<u32, str>, what: str) -> Result<u32, FarmError> { match r { .Ok(v) => .Ok(v), .Err(m) => .Err(ef_err_msg(what, m)) } }
+priv fn ef_unwrap_u64(r: Result<u64, str>, what: str) -> Result<u64, FarmError> { match r { .Ok(v) => .Ok(v), .Err(m) => .Err(ef_err_msg(what, m)) } }
+priv fn ef_unwrap_bool(r: Result<bool, str>, what: str) -> Result<bool, FarmError> { match r { .Ok(v) => .Ok(v), .Err(m) => .Err(ef_err_msg(what, m)) } }
+priv fn ef_unwrap_str(r: Result<str, str>, what: str) -> Result<str, FarmError> { match r { .Ok(v) => .Ok(v.clone()), .Err(m) => .Err(ef_err_msg(what, m)) } }
+priv fn ef_unwrap_opt_str(r: Result<Option<str>, str>, what: str) -> Result<Option<str>, FarmError> {
+    match r { .Ok(v) => match v { .Some(s) => .Ok(.Some(s.clone())), .None => .Ok(.None) }, .Err(m) => .Err(ef_err_msg(what, m)) }
+}
+priv fn ef_unwrap_arr32(r: Result<[u8; 32], str>, what: str) -> Result<[u8; 32], FarmError> { match r { .Ok(v) => .Ok(v), .Err(m) => .Err(ef_err_msg(what, m)) } }
+priv fn ef_unwrap_opt_arr32(r: Result<Option<[u8; 32]>, str>, what: str) -> Result<Option<[u8; 32]>, FarmError> {
+    match r { .Ok(v) => .Ok(v), .Err(m) => .Err(ef_err_msg(what, m)) }
+}
+priv fn ef_unwrap_bytes(r: Result<[u8], str>, what: str) -> Result<Vec<u8>, FarmError> { match r { .Ok(v) => .Ok(v.to_vec()), .Err(m) => .Err(ef_err_msg(what, m)) } }
+priv fn ef_cmp_str(a: str, b: str) -> Ordering { if a < b { return .Less }; if a > b { return .Greater }; .Equal }
+priv fn ef_io(what: str, path: str, e: std.sys.IoError) -> FarmError {
+    ef_err_at(.Io, "${what} '${path}': ${std.sys.IoKind.message(e.kind)}", "extension file system", "check path permissions and retry")
+}
+priv fn ef_lstat_opt(path: str) -> Result<Option<std.sys.Stat>, FarmError> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path.clone())
+    match r { .Ok(st) => .Ok(.Some(st)), .Err(e) => if e.kind == .NotFound { .Ok(.None) } else { .Err(ef_io("stat", path, e)) } }
+}
+priv fn ef_stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let r: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch { _ => .None }; r
+}
+priv fn ef_is_file(path: str) -> bool needs { std.sys.Fs } { match ef_stat_opt(path) { .Some(st) => st.kind is std.sys.FileKind.File, .None => false } }
+priv fn ef_is_dir(path: str) -> bool needs { std.sys.Fs } { match ef_stat_opt(path) { .Some(st) => st.kind is std.sys.FileKind.Dir, .None => false } }
+priv fn ef_ensure_dir(path: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    if path.len() == 0u64 { return .Err(ef_err(.Invalid, "empty extension directory path")) }
+    match ef_lstat_opt(path.clone())? {
+        .Some(st) => { if st.kind is std.sys.FileKind.Dir { return .Ok(()) }; return .Err(ef_err(.Invalid, "${path} is not a directory (symlinks refused)")) },
+        .None => {},
+    }
+    match farm_path_parent(path.clone()) { .Some(par) => if par.len() > 0u64 && par != path.clone() && par != "." { ef_ensure_dir(par.clone())? }, .None => {} }
+    std.sys.Fs.create_dir_mode(path.clone(), 0o700u32) catch { e => { if e.kind != .Exists { return .Err(ef_io("create directory", path, e)) } } }
+    match ef_lstat_opt(path.clone())? {
+        .Some(s) => if s.kind is std.sys.FileKind.Dir { .Ok(()) } else { .Err(ef_err(.Invalid, "${path} is not a directory")) },
+        .None => .Err(ef_err(.Invalid, "directory disappeared: ${path}")),
+    }
+}
+priv fn ef_remove_quiet(path: str) needs { std.sys.Fs } { let _ignored = std.sys.Fs.remove(path.clone()) catch { _ => () } }
+priv fn ef_remove_tree_quiet(path: str) needs { std.sys.Fs } { let _ignored = std.sys.Fs.remove_tree(path.clone()) catch { _ => () } }
+priv fn ef_read_all(path: str, what: str) -> Result<Vec<u8>, FarmError> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path.clone()) catch { e => return .Err(ef_io(what, path, e)) }; .Ok(data)
+}
+priv fn ef_write_private(path: str, data: [u8], mode: u32) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .CreateNew, mode) catch { e => return .Err(ef_io("create file", path, e)) }
+    std.sys.Fs.write_all(fd, data) catch { e => { std.sys.Fs.close_quiet(move fd); return .Err(ef_io("write file", path, e)) } }
+    std.sys.Fs.close(move fd) catch { e => return .Err(ef_io("close file", path, e)) }; .Ok(())
+}
+priv fn ef_write_ready(dir: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    ef_write_private(farm_path_join(dir.clone(), ".ready"), std.bytes.of_str("1").view_of(), 0o600u32)
+}
+priv fn ef_path_under(child: str, root: str) -> bool {
+    if child == root { return true }; if root.len() == 0u64 { return false }; if root == "/" { return child.starts_with("/".clone()) }
+    if !child.starts_with(root.clone()) || child.len() <= root.len() { return false }; child.byte(root.len()) == 47u8
+}
+priv fn ef_mkdir_rel(root: str, rel: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let cur = root.clone()
+    for seg_v in std.text.split(rel.clone(), "/".clone()) {
+        let seg = seg_v.clone(); if seg.len() == 0u64 || seg == "." { continue }; cur = farm_path_join(cur.clone(), seg.clone()); ef_ensure_dir(cur.clone())?
+    }
+    .Ok(())
+}
+priv fn ef_parent_rel(rel: str) -> Option<str> {
+    let i = rel.len()
+    while i > 0u64 {
+        let idx = i - 1u64; if rel.byte(idx) == 47u8 { if idx == 0u64 { return .None }; return .Some(rel[0u64..idx].clone()) }; i = idx
+    }
+    .None
+}
+priv fn ef_validate_rel_path(rel: str) -> Result<str, FarmError> {
+    if rel.len() == 0u64 { return .Err(ef_err(.Invalid, "empty bundle entry path")) }
+    if rel.contains("\\".clone()) || rel.contains("\0".clone()) { return .Err(ef_err(.Invalid, "invalid bundle entry path '${rel}'")) }
+    if rel.starts_with("/".clone()) { return .Err(ef_err(.Invalid, "absolute bundle entry path '${rel}'")) }; let out = ""
+    for part_v in std.text.split(rel.clone(), "/".clone()) {
+        let part = part_v.clone(); if part.len() == 0u64 { continue }
+        if part == "." || part == ".." { return .Err(ef_err(.Invalid, "bundle entry path '${rel}' escapes extension root")) }
+        if part.len() >= 2u64 && part.byte(1u64) == 58u8 {
+            let c = part.byte(0u64); if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) { return .Err(ef_err(.Invalid, "bundle entry path '${rel}' has a drive prefix")) }
+        }
+        if out.len() > 0u64 { out.push("/") }; out.push(part.clone())
+    }
+    if out.len() == 0u64 { return .Err(ef_err(.Invalid, "empty bundle entry path '${rel}'")) }; .Ok(out)
+}
+priv fn ef_manifest_confined(canonical_root: str, manifest_path: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let st = match ef_lstat_opt(manifest_path.clone())? { .Some(v) => v, .None => return .Err(ef_err(.Invalid, "extension manifest '${manifest_path}' is missing")) }
+    if st.kind is std.sys.FileKind.Symlink {
+        let resolved = std.sys.Fs.resolve(manifest_path.clone()) catch { e => {
+            return .Err(ef_err(.Invalid, "symlink escape: dangling manifest symlink '${manifest_path}' under '${canonical_root}': ${std.sys.IoKind.message(e.kind)}"))
+        } }
+        if !ef_path_under(resolved.clone(), canonical_root.clone()) {
+            return .Err(ef_err(.Invalid, "symlink escape: manifest symlink '${manifest_path}' resolves to '${resolved}' outside extension root '${canonical_root}'"))
+        }; return .Ok(())
+    }
+    if !(st.kind is std.sys.FileKind.File) { return .Err(ef_err(.Invalid, "extension manifest '${manifest_path}' is not a regular file")) }; .Ok(())
+}
+priv fn ef_parse_manifest(root: str) -> Result<ba_ext.NativeExtManifest, FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    let canonical_root = std.sys.Fs.resolve(root.clone()) catch { e => return .Err(ef_io("resolve extension root", root, e)) }
+    let mpath = farm_path_join(canonical_root.clone(), "extension.toml"); ef_manifest_confined(canonical_root, mpath.clone())?
+    match ba_ext.parse_manifest_toml(mpath.clone()) { .Ok(m) => .Ok(m), .Err(e) => .Err(ef_err(.Invalid, "extension manifest '${mpath}': ${ba_ext.NativeExtError.format(e)}")) }
+}
+priv fn ef_decode_pin(name: str, value: str, raw: str) -> Result<[u8; 32], FarmError> {
+    if value.len() != 64u64 { return .Err(ef_err(.Invalid, "invalid ${name} integrity pin '${value}' in '${raw}': expected 64 hex characters")) }
+    for i in 0u64..value.len() {
+        let b = value.byte(i); let hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !hex { return .Err(ef_err(.Invalid, "invalid ${name} hex integrity pin '${value}' in '${raw}'")) }
+    }
+    match hex_decode_32(value.clone()) { .Ok(v) => .Ok(v), .Err(_) => .Err(ef_err(.Invalid, "invalid ${name} hex integrity pin '${value}' in '${raw}'")) }
+}
+/// Parse optional #blake3=<64hex> / #sha256=<64hex> URL fragment pins.
+pub fn ext_parse_url_integrity(raw: str) -> Result<(str, ExtIntegrity), FarmError> {
+    let empty = ExtIntegrity { blake3: .None, sha256: .None }; if !std.text.contains(raw.clone(), "#".clone()) { return .Ok((raw.clone(), empty)) }
+    let hash_pos = std.text.find(raw.clone(), "#".clone()) catch { _ => 0u64 }
+    let url = raw[0u64..hash_pos].clone(); let fragment = raw[hash_pos + 1u64..raw.len()].clone(); let b3: Option<[u8; 32]> = .None; let sha: Option<[u8; 32]> = .None
+    for part_v in std.text.split(fragment.clone(), "&".clone()) {
+        let part = part_v.clone(); if part.len() == 0u64 { continue }
+        if part == "sha256" || part == "blake3" { return .Err(ef_err(.Invalid, "integrity fragment parameter '${part}' is missing '=<64 hex chars>' in '${raw}'")) }
+        if part.starts_with("sha256=".clone()) {
+            if sha is .Some(_) { return .Err(ef_err(.Invalid, "duplicate sha256 integrity pin in '${raw}'")) }
+            sha = .Some(ef_decode_pin("sha256", part[7u64..part.len()].clone(), raw.clone())?)
+        } else if part.starts_with("blake3=".clone()) {
+            if b3 is .Some(_) { return .Err(ef_err(.Invalid, "duplicate blake3 integrity pin in '${raw}'")) }
+            b3 = .Some(ef_decode_pin("blake3", part[7u64..part.len()].clone(), raw.clone())?)
+        }
+    }
+    .Ok((url, ExtIntegrity { blake3: b3, sha256: sha }))
+}
+priv fn ef_merge_one(a: Option<[u8; 32]>, b: Option<[u8; 32]>, name: str, label: str) -> Result<Option<[u8; 32]>, FarmError> {
+    match a {
+        .Some(av) => { if b is .Some(bv) && !ct_eq_32(av, bv) {
+            return .Err(ef_err(.Invalid, "${label}: conflicting ${name} integrity pins: ${hex_32(av)} vs ${hex_32(bv)}"))
+        }; .Ok(.Some(av)) },
+        .None => .Ok(b),
+    }
+}
+priv fn ef_merge_integrity(a: ExtIntegrity, b: ExtIntegrity, label: str) -> Result<ExtIntegrity, FarmError> {
+    let sha = ef_merge_one(a.sha256, b.sha256, "sha256".clone(), label.clone())?; let b3 = ef_merge_one(a.blake3, b.blake3, "blake3".clone(), label)?
+    .Ok(ExtIntegrity { blake3: b3, sha256: sha })
+}
+pub fn ext_is_url(source: str) -> bool { source.starts_with("http://".clone()) || source.starts_with("https://".clone()) }
+/// Fetch a pinned remote extension archive into dest_path, verifying both pins.
+pub fn ext_fetch_url_to_file(url_with_frag: str, expected: ExtIntegrity, dest_path: str, allow_loopback: bool)
+    -> Result<(u64, [u8; 32], [u8; 32]), FarmError>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let split = match ext_parse_url_integrity(url_with_frag.clone()) { .Ok(v) => v, .Err(err) => { ef_remove_quiet(dest_path.clone()); return .Err(err) } }
+    let clean_url = split.0
+    let merged = match ef_merge_integrity(split.1, expected, clean_url.clone()) { .Ok(v) => v, .Err(err) => { ef_remove_quiet(dest_path.clone()); return .Err(err) } }
+    if merged.blake3 is .None && merged.sha256 is .None {
+        ef_remove_quiet(dest_path.clone())
+        return .Err(ef_err_at(.Invalid, "extension URL '${clean_url}' requires a sha256 or blake3 integrity pin", "extension fetch", "add a digest pin to the URL"))
+    }
+    if !ext_is_url(clean_url.clone()) { ef_remove_quiet(dest_path.clone()); return .Err(ef_err(.Invalid, "unsupported extension URL '${clean_url}'")) }
+    match farm_path_parent(dest_path.clone()) { .Some(par) => if par.len() > 0u64 && par != "." { ef_ensure_dir(par.clone())? }, .None => {} }
+    let r = match http_download_to_file(HttpPolicy.ext(allow_loopback), clean_url.clone(), dest_path.clone(), .Some(30000u64)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            ef_remove_quiet(dest_path.clone())
+            return .Err(ef_err_at(e.kind, "GET ${clean_url}: ${e.message}", "extension fetch", "check the URL, network access and loopback policy, then retry"))
+        },
+    }
+    let status = r.0; let n = r.1; let b3 = r.2; let sha = r.3
+    if status != 200u16 {
+        ef_remove_quiet(dest_path.clone())
+        return .Err(ef_err_at(.Invalid, "GET ${clean_url}: HTTP status ${status}", "extension fetch", "fix the extension URL or server response"))
+    }
+    match merged.sha256 {
+        .Some(pin) => if !ct_eq_32(sha, pin) {
+            ef_remove_quiet(dest_path.clone()); return .Err(ef_err(.Corrupt, "extension ${clean_url} sha256 digest mismatch: expected ${hex_32(pin)}, got ${hex_32(sha)}"))
+        },
+        .None => {},
+    }
+    match merged.blake3 {
+        .Some(pin) => if !ct_eq_32(b3, pin) {
+            ef_remove_quiet(dest_path.clone()); return .Err(ef_err(.Corrupt, "extension ${clean_url} blake3 digest mismatch: expected ${hex_32(pin)}, got ${hex_32(b3)}"))
+        },
+        .None => {},
+    }
+    .Ok((n, b3, sha))
+}
+priv fn ef_skip_dir(name: str) -> bool { name == ".git" || name == "target" || name == ".blood" || name == "node_modules" }
+priv fn ef_file_ext(name: str) -> str {
+    let i = name.len()
+    while i > 0u64 {
+        let idx = i - 1u64; if name.byte(idx) == 46u8 { if idx == 0u64 { return "" }; return name[idx + 1u64..name.len()].clone() }; i = idx
+    }
+    ""
+}
+priv fn ef_is_shared_lib_ext(ext: str) -> bool { let e = std.text.ascii_lower_str(ext.clone()); e == "so" || e == "dylib" || e == "dll" }
+priv fn ef_collect(root: str, allowed_ext: Option<str>, mut out: Vec<ef_FileRef>, mut seen: Set<str>) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let visited = Set.new<str>(); let _ = visited.insert(root.clone()); let stack = Vec.new<(str, str)>(); stack.push((root.clone(), "".clone()))
+    while stack.len() > 0u64 {
+        let item = stack.pop() catch { _ => break }; let dir = item.0; let prefix = item.1
+        let entries = std.sys.Fs.list(dir.clone()) catch { e => return .Err(ef_io("reading extension directory", dir, e)) }
+        entries.sort_by { a, b => ef_cmp_str(a.name.clone(), b.name.clone()) }
+        for ent in entries.view_of() {
+            let name = ent.name.clone(); let path = farm_path_join(dir.clone(), name.clone()); let st = match ef_lstat_opt(path.clone())? { .Some(v) => v, .None => continue }
+            if st.kind is std.sys.FileKind.Other { return .Err(ef_err(.Invalid, "unsupported extension entry '${path}'")) }
+            let rel = if prefix.len() == 0u64 { name.clone() } else { "${prefix}/${name}" }
+            if st.kind is std.sys.FileKind.Dir {
+                if ef_skip_dir(name.clone()) { continue }
+                let resolved = std.sys.Fs.resolve(path.clone()) catch { e => return .Err(ef_io("resolving extension directory", path, e)) }
+                if !ef_path_under(resolved.clone(), root.clone()) {
+                    return .Err(ef_err(.Invalid, "extension directory '${path}' resolves to '${resolved}' outside extension root '${root}' (symlink escape)"))
+                }
+                if visited.insert(resolved.clone()) { stack.push((path.clone(), rel.clone())) }; continue
+            }
+            let src_mode: u32 = if st.kind is std.sys.FileKind.File { st.mode.to_u32() } else if st.kind is std.sys.FileKind.Symlink {
+                let resolved = std.sys.Fs.resolve(path.clone()) catch { e => {
+                    return .Err(ef_err(.Invalid, "symlink escape: dangling symlink '${path}' under extension root '${root}': ${std.sys.IoKind.message(e.kind)}"))
+                } }
+                if !ef_path_under(resolved.clone(), root.clone()) {
+                    return .Err(ef_err(.Invalid, "symlink escape: symlink '${path}' resolves to '${resolved}' outside extension root '${root}'"))
+                }
+                let tst = std.sys.Fs.stat(resolved.clone()) catch { e => {
+                    return .Err(ef_err(.Invalid, "symlink escape: dangling symlink '${path}' under extension root '${root}': ${std.sys.IoKind.message(e.kind)}"))
+                } }
+                if tst.kind is std.sys.FileKind.Dir {
+                    if !ef_skip_dir(name.clone()) && visited.insert(resolved.clone()) { stack.push((path.clone(), rel.clone())) }; continue
+                }
+                if !(tst.kind is std.sys.FileKind.File) { continue }; tst.mode.to_u32()
+            } else { continue }
+            if name == ".ready" { continue }; let ext = ef_file_ext(name.clone()); let in_assets = rel.starts_with("assets/".clone())
+            if !in_assets && ext.len() > 0u64 && ef_is_shared_lib_ext(ext.clone()) {
+                match allowed_ext { .Some(want) => if !std.text.eq_ignore_ascii_case(ext.clone(), want.clone()) { continue }, .None => continue }
+            }
+            let mode: u32 = if (src_mode & 73u32) != 0u32 { 493u32 } else { 420u32 }; if seen.insert(rel.clone()) { out.push(ef_FileRef { rel: rel, path: path, mode: mode }) }
+        }
+    }
+    .Ok(())
+}
+priv fn ef_pack_dir_bytes(src_dir: str) -> Result<(Vec<u8>, [u8; 32]), FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    let manifest = ef_parse_manifest(src_dir.clone())?; let root = manifest.root_dir.clone(); let host_target = gpu_host_abi_tag()
+    let has_lib = false; let kind: u8 = 2u8; let bundle_target = "source".clone(); let allowed: Option<str> = .None
+    match ba_ext.resolve_library_path_for_target(root.clone(), manifest.library_name.clone(), host_target.clone(), true) {
+        .Ok(lib_opt) => match lib_opt {
+            .Some(lib_raw) => {
+                let lib_path = std.sys.Fs.resolve(lib_raw.clone()) catch { e => {
+                    return .Err(ef_err(.Invalid, "symlink escape: dangling library '${lib_raw}' under '${root}': ${std.sys.IoKind.message(e.kind)}"))
+                } }
+                if !ef_path_under(lib_path.clone(), root.clone()) {
+                    return .Err(ef_err(.Invalid, "symlink escape: library '${lib_raw}' resolves to '${lib_path}' outside extension root '${root}'"))
+                }
+                match ba_ext.target_dll_affixes(host_target.clone()) {
+                    .Some(pair) => { has_lib = true; kind = 1u8; bundle_target = host_target.clone(); allowed = .Some(pair.1.clone()) },
+                    .None => return .Err(ef_err(.Invalid, "unsupported target '${host_target}'")),
+                }
+            },
+            .None => {},
+        },
+        .Err(e) => return .Err(ef_err(.Invalid, "extension manifest library path: ${ba_ext.NativeExtError.format(e)}")),
+    }
+    if !has_lib && ba_ext.blood_entry_for_dir(root.clone(), manifest.clone()) is .None {
+        return .Err(ef_err(.Invalid, "extension '${manifest.id}' has no compiled library for '${host_target}' and no Blood source under '${root}'"))
+    }
+    let files = Vec.new<ef_FileRef>(); let seen = Set.new<str>(); ef_collect(root.clone(), allowed, mut files, mut seen)?
+    files.sort_by { a, b => ef_cmp_str(a.rel.clone(), b.rel.clone()) }; let w = BinWriter.with_capacity(256u64); w.raw(ef_BUNDLE_MAGIC); w.u32_le(ef_BUNDLE_VERSION); w.u8(kind)
+    w.lp_str(manifest.id.clone()); w.lp_str(manifest.version.clone()); w.lp_str(bundle_target.clone()); w.u32_le(files.len().to_u32())
+    for f in files.view_of() {
+        let data = ef_read_all(f.path.clone(), "reading extension file")?; let norm = ef_validate_rel_path(f.rel.clone())?
+        w.lp_str(norm); w.u32_le(f.mode); w.u64_le(data.len()); w.raw(data.view_of())
+    }
+    let bytes = w.finish(); let digest = std.hash.blake3(bytes.view_of()); .Ok((bytes, digest))
+}
+/// Pack an extension source directory into a deterministic BAEXTB01 bundle.
+pub fn ext_pack_baextb01(src_dir: str, out_path: str) -> Result<([u8; 32], u64), FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    let pair = ef_pack_dir_bytes(src_dir.clone())?; let bytes = pair.0; let digest = pair.1
+    match farm_path_parent(out_path.clone()) { .Some(par) => if par.len() > 0u64 && par != "." { ef_ensure_dir(par.clone())? }, .None => {} }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out_path.clone()), .Truncate, 0o600u32) catch { e => return .Err(ef_io("create extension bundle", out_path, e)) }
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch { e => { std.sys.Fs.close_quiet(move fd); return .Err(ef_io("write extension bundle", out_path, e)) } }
+    std.sys.Fs.close(move fd) catch { e => return .Err(ef_io("close extension bundle", out_path, e)) }; .Ok((digest, bytes.len()))
+}
+pub fn ext_verify_dir_digest(dir: str) -> Result<[u8; 32], FarmError> needs { std.sys.Fs, ba_ext.ExtOs } {
+    let pair = ef_pack_dir_bytes(dir)?; .Ok(pair.1)
+}
+priv fn ef_unpack_baextb01_bytes(bytes: [u8], dest_dir: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    if bytes.len() < 12u64 || !std.bytes.eq(bytes[0u64..8u64], ef_BUNDLE_MAGIC[0u64..8u64]) { return .Err(ef_err(.Corrupt, "invalid BAEXTB01 magic")) }
+    let c = BinCur.new(bytes[8u64..bytes.len()]); let version = ef_unwrap_u32(c.u32_le(), "BAEXTB01 version")?
+    if version != ef_BUNDLE_VERSION { return .Err(ef_err(.Protocol, "unsupported BAEXTB01 version ${version.to_u64()}")) }
+    let kind = ef_unwrap_u8(c.u8(), "BAEXTB01 kind")?; if kind != 1u8 && kind != 2u8 { return .Err(ef_err(.Corrupt, "unknown BAEXTB01 bundle kind ${kind.to_u64()}")) }
+    let id = ef_unwrap_str(c.lp_str(), "BAEXTB01 id")?; let _ver = ef_unwrap_str(c.lp_str(), "BAEXTB01 version")?; let _target = ef_unwrap_str(c.lp_str(), "BAEXTB01 target")?
+    if id.len() == 0u64 { return .Err(ef_err(.Invalid, "empty BAEXTB01 extension id")) }; ef_ensure_dir(dest_dir.clone())?
+    let count = ef_unwrap_u32(c.u32_le(), "BAEXTB01 count")?; let seen = Set.new<str>(); let i: u64 = 0u64
+    while i < count.to_u64() {
+        let rel = ef_unwrap_str(c.lp_str(), "BAEXTB01 file path")?; let norm = ef_validate_rel_path(rel)?
+        if !seen.insert(norm.clone()) { return .Err(ef_err(.Invalid, "duplicate BAEXTB01 file path")) }
+        let mode = ef_unwrap_u32(c.u32_le(), "BAEXTB01 file mode")?; let len = ef_unwrap_u64(c.u64_le(), "BAEXTB01 file length")?
+        let data = ef_unwrap_bytes(c.take(len), "BAEXTB01 file data")?
+        match ef_parent_rel(norm.clone()) { .Some(pr) => ef_mkdir_rel(dest_dir.clone(), pr)?, .None => {} }; let out_path = farm_path_join(dest_dir.clone(), norm.clone())
+        let perm: u32 = if (mode & 73u32) != 0u32 { 0o700u32 } else { 0o600u32 }; ef_write_private(out_path, data.view_of(), perm)?; i = i + 1u64
+    }
+    match c.finish() { .Ok(_) => {}, .Err(_) => return .Err(ef_err(.Protocol, "trailing bytes in BAEXTB01 bundle")) }; .Ok(())
+}
+/// Unpack a BAEXTB01 bundle file with strict path and duplicate confinement.
+pub fn ext_unpack_baextb01(archive_path: str, dest_dir: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let bytes = ef_read_all(archive_path.clone(), "reading extension archive")?; ef_unpack_baextb01_bytes(bytes.view_of(), dest_dir)
+}
+priv fn ef_tar_error(e: tar.Error) -> str {
+    match e {
+        .UnsupportedType { flag, .. } => "forbidden archive entry type flag ${flag.to_u64()} (device/FIFO/symlink/hardlink not allowed)",
+        .PathRejected { fault, .. } => "archive path rejected: ${fault} (path traversal or escape outside destination)",
+        .LinkRejected { fault, .. } => "archive link rejected: ${fault} (symlink escape outside destination)",
+        _ => "${e}",
+    }
+}
+priv fn ef_unpack_tar_bytes(tar_bytes: [u8], archive_path: str, dest_dir: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    ef_ensure_dir(dest_dir.clone())?; let reader = tar.Reader.with_options(tar.Options.extract()); tar.Reader.push(mut reader, tar_bytes); tar.Reader.finish(mut reader)
+    let seen = Set.new<str>(); let cur_rel = ""; let cur_mode: u32 = 0o600u32; let cur_data = Vec.new<u8>(); let cur_active = false; let done = false
+    loop {
+        let step_res: Result<tar.Step, tar.Error> = try tar.Reader.next(mut reader)
+        let step = match step_res { .Ok(s) => s, .Err(e) => return .Err(ef_err(.Corrupt, "extracting '${archive_path}': ${ef_tar_error(e)}")) }
+        match step {
+            .Entry { header } => {
+                if cur_active { return .Err(ef_err(.Corrupt, "extracting '${archive_path}': unterminated tar entry")) }; let raw_path = header.path.clone()
+                match header.kind {
+                    .Symlink => return .Err(ef_err(.Invalid, "archive entry '${raw_path}' is a symlink; symlink escape not allowed")),
+                    .Hardlink => return .Err(ef_err(.Invalid, "archive entry '${raw_path}' is a hardlink; escape not allowed")),
+                    .Regular | .Directory => {},
+                }
+                if raw_path == "." || raw_path == "./" { continue }
+                if raw_path.starts_with("/".clone()) { return .Err(ef_err(.Invalid, "absolute archive entry path '${raw_path}'")) }
+                let norm = ef_validate_rel_path(raw_path.clone())?
+                match header.kind {
+                    .Directory => ef_mkdir_rel(dest_dir.clone(), norm.clone())?,
+                    .Regular => {
+                        if !seen.insert(norm.clone()) { return .Err(ef_err(.Invalid, "duplicate archive entry path '${raw_path}'")) }
+                        cur_rel = norm.clone(); cur_data = Vec.new<u8>(); cur_mode = if (header.mode & 0o111u32) != 0u32 { 0o700u32 } else { 0o600u32 }; cur_active = true
+                    },
+                    _ => return .Err(ef_err(.Invalid, "archive entry '${raw_path}' has forbidden entry type")),
+                }
+            },
+            .Data { at, len } => {
+                if cur_active {
+                    let buf = tar.Reader.buffer(reader)
+                    if at > buf.len() || len > buf.len() - at { return .Err(ef_err(.Corrupt, "extracting '${archive_path}': truncated tar entry data")) }
+                    cur_data.push_bytes(buf[at..at + len])
+                } else if len > 0u64 { return .Err(ef_err(.Corrupt, "extracting '${archive_path}': unexpected archive data")) }
+            },
+            .EntryEnd => {
+                if cur_active {
+                    match ef_parent_rel(cur_rel.clone()) { .Some(pr) => ef_mkdir_rel(dest_dir.clone(), pr)?, .None => {} }
+                    let out_path = farm_path_join(dest_dir.clone(), cur_rel.clone())
+                    ef_write_private(out_path, cur_data.view_of(), cur_mode)?; cur_active = false; cur_data = Vec.new<u8>()
+                }
+            },
+            .End => { done = true; break },
+            .NeedMore => return .Err(ef_err(.Corrupt, "extracting '${archive_path}': truncated tar archive")),
+        }
+    }
+    if !done { return .Err(ef_err(.Corrupt, "extracting '${archive_path}': truncated tar archive")) }; .Ok(())
+}
+priv fn ef_unpack_bytes(bytes: [u8], archive_path: str, dest_dir: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    if bytes.len() >= 8u64 && std.bytes.eq(bytes[0u64..8u64], ef_BUNDLE_MAGIC[0u64..8u64]) { return ef_unpack_baextb01_bytes(bytes, dest_dir) }
+    let gzip_fmt = bytes.len() >= 2u64 && bytes[0u64] == 0x1fu8 && bytes[1u64] == 0x8bu8
+    let zstd_fmt = bytes.len() >= 4u64 && bytes[0u64] == 0x28u8 && bytes[1u64] == 0xb5u8 && bytes[2u64] == 0x2fu8 && bytes[3u64] == 0xfdu8
+    if gzip_fmt {
+        let plain = std.compress.gzip.decompress(bytes, ef_MAX_READ) catch { _ => {
+            return .Err(ef_err(.Corrupt, "decompressing gzip archive '${archive_path}' failed: corrupt or truncated gzip data"))
+        } }
+        return ef_unpack_tar_bytes(plain.view_of(), archive_path, dest_dir)
+    }
+    if zstd_fmt {
+        let plain = std.compress.zstd.decompress(bytes, ef_MAX_READ) catch { _ => {
+            return .Err(ef_err(.Corrupt, "decompressing zstd archive '${archive_path}' failed: corrupt or truncated zstd data"))
+        } }
+        return ef_unpack_tar_bytes(plain.view_of(), archive_path, dest_dir)
+    }
+    ef_unpack_tar_bytes(bytes, archive_path, dest_dir)
+}
+/// Detect BAEXTB01 vs .tar/.tar.gz/.tar.zst and unpack with confinement.
+pub fn ext_unpack_archive(archive_path: str, dest_dir: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let bytes = ef_read_all(archive_path.clone(), "reading extension archive")?; ef_unpack_bytes(bytes.view_of(), archive_path, dest_dir)
+}
+priv fn ef_temp_dir(parent: str) -> Result<str, FarmError> needs { std.sys.Fs } {
+    ef_ensure_dir(parent.clone())?; let (pid, seq0) = std.sys.Fs.temp_seed("ext"); let seq = seq0
+    loop {
+        let cand = farm_path_join(parent.clone(), ".tmp-ext-${pid.to_u64()}-${seq}"); let ok = true
+        std.sys.Fs.create_dir_mode(cand.clone(), 0o700u32) catch { e => { if e.kind != .Exists { return .Err(ef_io("create temp ext dir", cand, e)) }; ok = false } }
+        if ok { return .Ok(cand) }; seq = seq + 1u64
+    }
+    .Err(ef_err(.Io, "could not allocate temporary extension directory"))
+}
+priv fn ef_temp_file(parent: str, suffix: str) -> Result<str, FarmError> needs { std.sys.Fs } {
+    ef_ensure_dir(parent.clone())?; let (pid, seq0) = std.sys.Fs.temp_seed("ext"); let seq = seq0
+    loop {
+        let cand = farm_path_join(parent.clone(), ".stage-ext-${pid.to_u64()}-${seq}${suffix}")
+        let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cand.clone()), .CreateNew, 0o600u32)?) } catch { e => {
+            if e.kind != .Exists { return .Err(ef_io("create temporary extension file", cand, e)) }; let none: Option<std.os.Fd> = .None; none
+        } }
+        let .Some(fd) = move fd_opt else { seq = seq + 1u64; continue }
+        std.sys.Fs.close(move fd) catch { e => return .Err(ef_io("close temporary extension file", cand, e)) }
+        return .Ok(cand)
+    }
+    .Err(ef_err(.Io, "could not allocate temporary extension file"))
+}
+priv fn ef_copy_tree(src: str, dst: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    ef_ensure_dir(dst.clone())?; let entries = std.sys.Fs.list(src.clone()) catch { e => return .Err(ef_io("listing extension directory", src, e)) }
+    entries.sort_by { a, b => ef_cmp_str(a.name.clone(), b.name.clone()) }
+    for ent in entries.view_of() {
+        let name = ent.name.clone(); if name == ".ready" { continue }; let from = farm_path_join(src.clone(), name.clone()); let to = farm_path_join(dst.clone(), name.clone())
+        let st = match ef_lstat_opt(from.clone())? { .Some(v) => v, .None => continue }
+        if st.kind is std.sys.FileKind.Dir { if ef_skip_dir(name.clone()) { continue }; ef_copy_tree(from.clone(), to.clone())? }
+        else if st.kind is std.sys.FileKind.File {
+            let data = ef_read_all(from.clone(), "reading extension file")?; let mode: u32 = if (st.mode.to_u32() & 0o111u32) != 0u32 { 0o700u32 } else { 0o600u32 }
+            ef_write_private(to.clone(), data.view_of(), mode)?
+        } else if st.kind is std.sys.FileKind.Symlink { return .Err(ef_err(.Invalid, "extension source contains a symlink '${from}' (symlink escape refused)")) }
+        else { return .Err(ef_err(.Invalid, "unsupported extension entry '${from}'")) }
+    }
+    .Ok(())
+}
+priv fn ef_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match ef_stat_opt(path) {
+        .Some(st) => if !(st.kind is std.sys.FileKind.File) { false } else if farm_is_windows() { true } else { (st.mode.to_u32() & 73u32) != 0u32 },
+        .None => false,
+    }
+}
+priv fn ef_locate_blood_binary() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for name in ["BLOOD_BIN", "BA_BLOOD_BIN"] {
+        match std.sys.Env.var(name.clone()) { .Some(v) => if v.len() > 0u64 && ef_executable_file(v.clone()) { return .Some(v) }, .None => {} }
+    }
+    let blood_explicit = false
+    match std.sys.Env.var("BLOOD".clone()) {
+        .Some(v) => { if v.len() > 0u64 { blood_explicit = true }; if v.len() > 0u64 && ef_executable_file(v.clone()) { return .Some(v) } }, .None => {},
+    }
+    if !blood_explicit {
+        match std.sys.Env.var("PATH".clone()) {
+            .Some(pv) => {
+                let name = if farm_is_windows() { "blood.exe" } else { "blood" }
+                for d in std.path.split_paths_in(std.path.host_flavor(), pv.clone()).view_of() {
+                    if d.len() == 0u64 { continue }; let cand = farm_path_join(d.clone(), name.clone()); if ef_executable_file(cand.clone()) { return .Some(cand) }
+                }
+            },
+            .None => {},
+        }
+    }
+    let fallback = "/opt/blood/blood".clone(); if ef_executable_file(fallback.clone()) { return .Some(fallback) }; .None
+}
+priv fn ef_cancelled(cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(cancel, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+}
+priv fn ef_pump_fd(fd: i32, mut out: Vec<u8>, wait_ms: i32) -> i32 needs { FarmOs } {
+    if fd < 0i32 || FarmOs.fd_poll(fd, FOS_POLL_IN, wait_ms) <= 0i32 { return fd }
+    let buf = Vec.filled(65536u64, 0u8); let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut buf, 500i32, mut n)
+    if rc == 0i32 && n > 0u64 { out.push_bytes(buf[0u64..n]); return fd }; if rc != -2i32 { let _ = FarmOs.fd_close(fd); return -1i32 }; fd
+}
+priv fn ef_cancel_child(child: FosChild, label: str) -> FarmError needs { FarmOs } {
+    let _ = FarmOs.kill_pg(child.pid, 9i32); let _ = fos_wait_pid(child.pid, -1i32) catch { _ => .None }; ef_err(.Cancelled, "${label} cancelled")
+}
+priv fn ef_drain_wait(child: FosChild, cancel: view std.sync.Shared<std.sync.Atomic<bool>>, label: str)
+    -> Result<(FosExit, str, str), FarmError> needs { FarmOs } {
+    let ofd = child.out_fd; let efd = child.err_fd; let out = Vec.new<u8>(); let err = Vec.new<u8>()
+    while ofd >= 0i32 || efd >= 0i32 {
+        if ef_cancelled(cancel) { break }; let prev = ofd; ofd = ef_pump_fd(ofd, mut out, 20i32); efd = ef_pump_fd(efd, mut err, if ofd == prev { 20i32 } else { 0i32 })
+    }
+    if ofd >= 0i32 { let _ = FarmOs.fd_close(ofd) }; if efd >= 0i32 { let _ = FarmOs.fd_close(efd) }
+    loop {
+        if ef_cancelled(cancel) { return .Err(ef_cancel_child(child, label.clone())) }
+        let w = fos_wait_pid(child.pid, 50i32) catch { e => return .Err(ef_err(.Io, "waiting for ${label}: ${e.msg}")) }
+        match w {
+            .Some(exit) => { let out_s = std.text.from_utf8_lossy(out.view_of()); let err_s = std.text.from_utf8_lossy(err.view_of()); return .Ok((exit, out_s, err_s)) },
+            .None => {},
+        }
+    }
+    .Err(ef_err(.Io, "waiting for ${label}"))
+}

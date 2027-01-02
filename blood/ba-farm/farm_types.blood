@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Core farm identifiers, diagnostics, domain types, policy and runtime paths.
+
+@derive(Copy, Eq) pub struct Id16 { pub raw: [u8; 16] }
+@derive(Copy, Eq) pub struct Hash32 { pub raw: [u8; 32] }
+@derive(Copy, Eq) pub struct Sig64 { pub raw: [u8; 64] }
+
+pub const ZERO_ID16: Id16 = Id16 { raw: [0u8; 16] }
+pub const ZERO_HASH32: Hash32 = Hash32 { raw: [0u8; 32] }
+
+pub fn id16_eq(a: Id16, b: Id16) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.raw[i] != b.raw[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn hash32_eq(a: Hash32, b: Hash32) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.raw[i] != b.raw[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn id16_is_zero(a: Id16) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.raw[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn hash32_is_zero(a: Hash32) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.raw[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn id16_from_slice(s: [u8]) -> Option<Id16> {
+    if s.len() < 16u64 { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    .Some(Id16 { raw: out })
+}
+
+pub fn hash32_from_slice(s: [u8]) -> Option<Hash32> {
+    if s.len() < 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    .Some(Hash32 { raw: out })
+}
+
+pub fn sig64_from_slice(s: [u8]) -> Option<Sig64> {
+    if s.len() < 64u64 { return .None }
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    .Some(Sig64 { raw: out })
+}
+
+pub fn hash32_cmp(a: Hash32, b: Hash32) -> i32 {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.raw[i] < b.raw[i] { return -1i32 }
+        if a.raw[i] > b.raw[i] { return 1i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn id16_from_bytes(raw: [u8; 16]) -> Id16 { Id16 { raw } }
+pub fn hash32_from_bytes(raw: [u8; 32]) -> Hash32 { Hash32 { raw } }
+
+pub fn Id16.from_bytes(raw: [u8; 16]) -> Id16 { Id16 { raw } }
+pub fn Id16.to_hex(i: Id16) -> str { std.enc.hex_str(i.raw) }
+pub fn Id16.is_zero(i: Id16) -> bool { id16_is_zero(i) }
+pub fn Id16.eq(a: Id16, b: Id16) -> bool { id16_eq(a, b) }
+
+pub fn Hash32.from_bytes(raw: [u8; 32]) -> Hash32 { Hash32 { raw } }
+pub fn Hash32.to_hex(h: Hash32) -> str { std.enc.hex_32(h.raw) }
+pub fn Hash32.is_zero(h: Hash32) -> bool { hash32_is_zero(h) }
+pub fn Hash32.eq(a: Hash32, b: Hash32) -> bool { hash32_eq(a, b) }
+
+// ---------------- diagnostics ----------------
+
+@derive(Copy, Eq) pub enum FarmErrKind {
+    Invalid,
+    Io,
+    Auth,
+    Revoked,
+    NotFound,
+    Conflict,
+    Timeout,
+    Closed,
+    Cancelled,
+    OverBudget,
+    Unavailable,
+    Protocol,
+    Corrupt,
+    DiskFull,
+    MissingExt,
+    Permanent,
+    RenderFailed,
+    Other,
+}
+
+pub fn FarmErrKind.as_str(k: FarmErrKind) -> str {
+    match k {
+        .Invalid => "invalid input",
+        .Io => "io failure",
+        .Auth => "authentication failed",
+        .Revoked => "access revoked",
+        .NotFound => "not found",
+        .Conflict => "conflict",
+        .Timeout => "timed out",
+        .Closed => "connection closed",
+        .Cancelled => "cancelled",
+        .OverBudget => "over budget",
+        .Unavailable => "unavailable",
+        .Protocol => "protocol error",
+        .Corrupt => "corrupt data",
+        .DiskFull => "disk full",
+        .MissingExt => "missing extension",
+        .Permanent => "permanent failure",
+        .RenderFailed => "render failed",
+        .Other => "failure",
+    }
+}
+
+pub struct FarmError {
+    pub kind: FarmErrKind,
+    pub message: str,
+    pub where_at: str,
+    pub fix: str,
+}
+
+pub fn farm_err(kind: FarmErrKind, msg: str) -> FarmError {
+    FarmError { kind, message: msg.clone(), where_at: "", fix: "" }
+}
+
+pub fn farm_err_at(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError {
+    FarmError { kind, message: msg.clone(), where_at: where_at.clone(), fix: fix.clone() }
+}
+
+pub fn farm_err_code(kind: FarmErrKind) -> str {
+    match kind {
+        .Protocol => "PARSE_ERROR",
+        .Invalid | .Auth | .Revoked | .Conflict | .OverBudget | .MissingExt => "VALIDATION_ERROR",
+        .NotFound => "NOT_FOUND",
+        .Io | .Closed | .Timeout | .Unavailable | .Cancelled => "CONNECTION_ERROR",
+        .Other => "DAEMON_ERROR",
+        .Permanent | .Corrupt | .DiskFull | .RenderFailed => "INTERNAL_ERROR",
+    }
+}
+
+pub fn FarmError.format(e: FarmError) -> str {
+    let head = "${e.kind.as_str()}: ${e.message}"
+    if e.where_at.len() == 0u64 && e.fix.len() == 0u64 {
+        return head
+    }
+    if e.where_at.len() == 0u64 {
+        return "${head} (fix: ${e.fix})"
+    }
+    if e.fix.len() == 0u64 {
+        return "${head} (at ${e.where_at})"
+    }
+    "${head} (at ${e.where_at}; fix: ${e.fix})"
+}
+
+// ---------------- shared constants ----------------
+
+pub const CHUNK_SIZE: u64 = 4194304u64
+pub const MAX_SIDE: u32 = 65536u32
+pub const DEFAULT_HEARTBEAT_MS: u64 = 3000u64
+pub const DEFAULT_LEASE_MS: u64 = 15000u64
+pub const DEFAULT_GRACE_MS: u64 = 60000u64
+pub const DEFAULT_INVITE_TTL_S: u64 = 300u64
+pub const DEFAULT_HEDGE_MIN_AGE_MS: u64 = 2000u64
+pub const DEFAULT_RELAY_URL: str = "wss://p2p.anoma.ly/ws"
+
+// ---------------- device, product, calibration, role ----------------
+
+@derive(Copy, Eq) pub enum Device {
+    Cpu,
+    Optix,
+    Cuda,
+    Hip,
+    Oneapi,
+    Metal,
+}
+
+pub fn Device.to_str(d: Device) -> str {
+    match d {
+        .Cpu => "CPU",
+        .Optix => "OPTIX",
+        .Cuda => "CUDA",
+        .Hip => "HIP",
+        .Oneapi => "ONEAPI",
+        .Metal => "METAL",
+    }
+}
+
+pub fn Device.from_str(s: str) -> Option<Device> {
+    match s {
+        "CPU" => .Some(.Cpu),
+        "OPTIX" => .Some(.Optix),
+        "CUDA" => .Some(.Cuda),
+        "HIP" => .Some(.Hip),
+        "ONEAPI" => .Some(.Oneapi),
+        "METAL" => .Some(.Metal),
+        _ => .None,
+    }
+}
+
+pub fn Device.to_u8(d: Device) -> u8 {
+    match d {
+        .Cpu => 0u8,
+        .Optix => 1u8,
+        .Cuda => 2u8,
+        .Hip => 3u8,
+        .Oneapi => 4u8,
+        .Metal => 5u8,
+    }
+}
+
+pub fn Device.from_u8(v: u8) -> Option<Device> {
+    match v {
+        0u8 => .Some(.Cpu),
+        1u8 => .Some(.Optix),
+        2u8 => .Some(.Cuda),
+        3u8 => .Some(.Hip),
+        4u8 => .Some(.Oneapi),
+        5u8 => .Some(.Metal),
+        _ => .None,
+    }
+}
+
+pub fn Device.is_gpu(d: Device) -> bool {
+    !(d == .Cpu)
+}
+
+@derive(Copy, Eq) pub enum Product {
+    Sequence,
+    Tile,
+    ContactSheet,
+}
+
+pub fn Product.to_u8(p: Product) -> u8 {
+    match p {
+        .Sequence => 0u8,
+        .Tile => 1u8,
+        .ContactSheet => 2u8,
+    }
+}
+
+pub fn Product.from_u8(v: u8) -> Option<Product> {
+    match v {
+        0u8 => .Some(.Sequence),
+        1u8 => .Some(.Tile),
+        2u8 => .Some(.ContactSheet),
+        _ => .None,
+    }
+}
+
+pub fn Product.as_str(p: Product) -> str {
+    match p {
+        .Sequence => "sequence",
+        .Tile => "tile",
+        .ContactSheet => "contact_sheet",
+    }
+}
+
+pub fn Product.to_str(p: Product) -> str { p.as_str() }
+
+@derive(Copy, Eq) pub enum Calibration {
+    Default,
+    Strict,
+    Off,
+}
+
+pub fn Calibration.to_u8(c: Calibration) -> u8 {
+    match c {
+        .Default => 0u8,
+        .Strict => 1u8,
+        .Off => 2u8,
+    }
+}
+
+pub fn Calibration.from_u8(v: u8) -> Option<Calibration> {
+    match v {
+        0u8 => .Some(.Default),
+        1u8 => .Some(.Strict),
+        2u8 => .Some(.Off),
+        _ => .None,
+    }
+}
+
+pub fn Calibration.to_str(c: Calibration) -> str {
+    match c {
+        .Default => "default",
+        .Strict => "strict",
+        .Off => "off",
+    }
+}
+
+pub fn Calibration.as_str(c: Calibration) -> str { c.to_str() }
+
+@derive(Copy, Eq) pub enum Role {
+    Home,
+    Worker,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .Home => "home",
+        .Worker => "worker",
+    }
+}
+
+pub fn Role.from_str(s: str) -> Option<Role> {
+    match s {
+        "home" => .Some(.Home),
+        "worker" => .Some(.Worker),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq) pub enum EntryMode {
+    Path,
+    Code,
+}
+
+pub fn EntryMode.to_u8(m: EntryMode) -> u8 {
+    match m {
+        .Path => 0u8,
+        .Code => 1u8,
+    }
+}
+
+pub fn EntryMode.from_u8(v: u8) -> Option<EntryMode> {
+    match v {
+        0u8 => .Some(.Path),
+        1u8 => .Some(.Code),
+        _ => .None,
+    }
+}
+
+// ---------------- units, recipes and run specs ----------------
+
+@derive(Copy, Eq) pub struct Unit {
+    pub ordinal: u32,
+    pub frame: i32,
+    pub recipe_index: u32,
+}
+
+@derive(Copy, Eq) pub struct Recipe {
+    pub product: Product,
+    pub device: Device,
+    pub width: u32,
+    pub height: u32,
+    pub percentage: u32,
+    pub samples: u32,
+}
+
+pub fn Recipe.dimensions(r: Recipe) -> Option<(u32, u32)> {
+    if r.percentage < 1u32 || r.percentage > 32767u32 { return .None }
+    if r.samples < 1u32 || r.samples > 16777216u32 { return .None }
+    if r.width < 1u32 || r.width > MAX_SIDE { return .None }
+    if r.height < 1u32 || r.height > MAX_SIDE { return .None }
+    let w = (r.width * r.percentage) / 100u32
+    let h = (r.height * r.percentage) / 100u32
+    if w < 1u32 || w > MAX_SIDE || h < 1u32 || h > MAX_SIDE { return .None }
+    .Some((w, h))
+}
+
+pub struct RunSpec {
+    pub worker: Option<str>,
+    pub calibration: Calibration,
+    pub session: str,
+    pub job: Option<str>,
+    pub recipe: Recipe,
+    pub frames: Vec<i32>,
+    pub chunk_size: u32,
+    pub extensions: ExtSpec,
+}
+
+pub struct WorkerSummary {
+    pub id: str,
+    pub hostname: str,
+    pub label: str,
+    pub state: str,
+    pub device: Device,
+    pub target: str,
+    pub has_blood: bool,
+    pub extensions: Vec<InstalledExt>,
+}
+
+pub struct OfflineWorker {
+    pub id: str,
+    pub hostname: str,
+    pub label: str,
+}
+
+pub struct RosterAlias {
+    pub name: str,
+    pub id: str,
+}
+
+pub struct Roster {
+    pub workers: Vec<WorkerSummary>,
+    pub aliases: Vec<RosterAlias>,
+    pub offline: Vec<OfflineWorker>,
+}
+
+pub fn Roster.empty() -> Roster {
+    Roster {
+        workers: Vec.new<WorkerSummary>(),
+        aliases: Vec.new<RosterAlias>(),
+        offline: Vec.new<OfflineWorker>(),
+    }
+}
+
+// ---------------- environment snapshot ----------------
+
+pub struct EnvKv {
+    pub key: str,
+    pub value: str,
+}
+
+pub fn env_kv(key: str, value: str) -> EnvKv {
+    EnvKv { key: key.clone(), value: value.clone() }
+}
+
+pub struct FarmEnv {
+    pub vars: Vec<EnvKv>,
+    pub cloud_keys: Vec<EnvKv>,
+    pub mock_env_name: Option<str>,
+    pub mock_http: Option<str>,
+    pub self_exe: str,
+    pub cwd: str,
+    pub version: str,
+}
+
+pub fn FarmEnv.new(
+    vars: Vec<EnvKv>,
+    cloud_keys: Vec<EnvKv>,
+    self_exe: str,
+    cwd: str,
+    version: str,
+) -> FarmEnv {
+    FarmEnv {
+        vars: vars.clone(),
+        cloud_keys: cloud_keys.clone(),
+        mock_env_name: .None,
+        mock_http: .None,
+        self_exe: self_exe.clone(),
+        cwd: cwd.clone(),
+        version: version.clone(),
+    }
+}
+
+pub fn FarmEnv.get(e: FarmEnv, key: str) -> Option<str> {
+    for kv in e.vars {
+        if kv.key == key { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn FarmEnv.get_key(e: FarmEnv, name: str) -> Option<str> {
+    for kv in e.cloud_keys {
+        if kv.key == name { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn FarmEnv.is_isolated(e: FarmEnv) -> bool {
+    e.mock_env_name is .Some || e.mock_http is .Some
+}
+
+// ---------------- runtime paths ----------------
+
+pub const MAX_SOCKET_PATH_BYTES: u64 = 100u64
+
+
+
+@overflow(wrap)
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    hash
+}
+
+priv fn ft_push_str_bytes(mut v: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        v.push_byte(std.text.byte(s, i))
+        i = i + 1u64
+    }
+}
+
+pub struct FarmPaths {
+    pub runtime_root: str,
+    pub state_root: str,
+    pub config_dir: str,
+    pub config_file: str,
+    pub farm_state: str,
+    pub farm_runtime: str,
+    pub trust_dir: str,
+    pub cache_dir: str,
+    pub runs_dir: str,
+    pub cloud_dir: str,
+    pub providers_dir: str,
+}
+
+pub fn FarmPaths.new(runtime_root: str, state_root: str, config_dir: str) -> FarmPaths {
+    let farm_state = farm_path_join(state_root.clone(), "farm")
+    let farm_runtime = farm_path_join(runtime_root.clone(), "farm")
+    FarmPaths {
+        runtime_root: runtime_root.clone(),
+        state_root: state_root.clone(),
+        config_dir: config_dir.clone(),
+        config_file: farm_path_join(config_dir.clone(), "config.json"),
+        farm_state: farm_state.clone(),
+        farm_runtime: farm_runtime,
+        trust_dir: config_dir.clone(),
+        cache_dir: farm_path_join(farm_state.clone(), "cache"),
+        runs_dir: farm_path_join(farm_state.clone(), "runs"),
+        cloud_dir: farm_path_join(farm_state.clone(), "cloud-forward"),
+        providers_dir: farm_path_join(config_dir.clone(), "farm/providers"),
+    }
+}
+
+pub fn FarmPaths.socket_path(p: FarmPaths, kind: str) -> str {
+    let plain = farm_path_join(p.farm_runtime.clone(), "${kind}.sock")
+    if plain.len() <= MAX_SOCKET_PATH_BYTES { return plain }
+    let key = Vec.new<u8>()
+    ft_push_str_bytes(mut key, p.runtime_root)
+    key.push_byte(0u8)
+    ft_push_str_bytes(mut key, kind)
+    let h = fnv1a64(key.view_of())
+    farm_path_join(p.runtime_root.clone(), "s/f${std.text.fmt_hex_u64(h, 16u64)}.sock")
+}
+
+pub fn FarmPaths.cap_path(p: FarmPaths, sock: str) -> str {
+    let _ = p
+    "${sock}.cap"
+}
+
+pub fn FarmPaths.admin_path(p: FarmPaths) -> str {
+    p.socket_path("admin")
+}
+
+pub fn FarmPaths.role_admin_path(p: FarmPaths, role: str) -> str {
+    p.socket_path("${role}-admin")
+}
+
+pub fn FarmPaths.session_path(p: FarmPaths) -> str {
+    p.socket_path("s")
+}
+
+pub fn FarmPaths.cloud_forward_path(p: FarmPaths) -> str {
+    p.socket_path("cf")
+}
+
+pub fn FarmPaths.watch_path(p: FarmPaths) -> str {
+    p.socket_path("watch")
+}
+
+pub fn FarmPaths.control_path(p: FarmPaths) -> str {
+    p.socket_path("control")
+}
+
+pub fn FarmPaths.broker_lock_path(p: FarmPaths, role: str, primary: bool) -> str {
+    if primary {
+        return farm_path_join(p.farm_runtime, "broker.lock")
+    }
+    farm_path_join(p.farm_runtime, "${role}-broker.lock")
+}
+
+pub fn FarmPaths.lock_path(p: FarmPaths, role: Role, primary: bool) -> str {
+    p.broker_lock_path(role.as_str(), primary)
+}
+
+pub fn FarmPaths.foreground_path(p: FarmPaths) -> str {
+    farm_path_join(p.farm_runtime, "foreground")
+}
+
+pub fn FarmPaths.status_path(p: FarmPaths) -> str {
+    farm_path_join(p.farm_runtime, "status.json")
+}
+
+pub fn FarmPaths.home_port_path(p: FarmPaths) -> str {
+    farm_path_join(p.farm_state, "home.port")
+}
+
+pub fn FarmPaths.role_dir(p: FarmPaths, role: Role, dual: bool) -> str {
+    if dual {
+        return farm_path_join(p.config_dir, role.as_str())
+    }
+    p.config_dir.clone()
+}
+
+pub fn FarmPaths.for_role(p: FarmPaths, role: Role, dual: bool) -> FarmPaths {
+    let trust_dir = p.role_dir(role, dual)
+    FarmPaths {
+        runtime_root: p.runtime_root.clone(),
+        state_root: p.state_root.clone(),
+        config_dir: p.config_dir.clone(),
+        config_file: p.config_file.clone(),
+        farm_state: p.farm_state.clone(),
+        farm_runtime: p.farm_runtime.clone(),
+        trust_dir: trust_dir,
+        cache_dir: p.cache_dir.clone(),
+        runs_dir: p.runs_dir.clone(),
+        cloud_dir: p.cloud_dir.clone(),
+        providers_dir: p.providers_dir.clone(),
+    }
+}
+

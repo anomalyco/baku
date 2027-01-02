@@ -598,6 +598,37 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn cas_suffix_count(dir: &Path, suffix: &str) -> usize {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.file_name().to_string_lossy().ends_with(suffix)
+                        && e.file_type().is_ok_and(|t| t.is_file())
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn cas_layout_counts(cache: &Path) -> (usize, usize) {
+    let manifests = cas_suffix_count(&cache.join("manifests"), ".bkmf");
+    let chunks = fs::read_dir(cache)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.len() == 2
+                        && name.bytes().all(|b| b.is_ascii_hexdigit())
+                        && e.file_type().is_ok_and(|t| t.is_dir())
+                })
+                .map(|e| cas_suffix_count(&e.path(), ".chunk"))
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    (manifests, chunks)
+}
+
 fn check_shared_cas(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = Vec::new();
     walk_files(root, &mut files);
@@ -1933,9 +1964,10 @@ fn t_bb_24_4_cold_warm_and_cross_session_dedup() {
     );
     let cold_stats = verify_frames(&out_cold, &[1, 2], "P-BB-24-4");
     let worker_cache = cluster.workers[0].sb.state_dir.join("farm/cache");
+    let (cas_manifests, cas_chunks) = cas_layout_counts(&worker_cache);
     assert!(
-        worker_cache.join("blobs.db").exists() && worker_cache.join("chunks.idx").is_file(),
-        "P-BB-24-4: worker local CAS missing under {}",
+        cas_manifests >= 1 && cas_chunks >= 1,
+        "P-BB-24-4: worker local CAS missing manifests/chunks under {} (manifests={cas_manifests}, chunks={cas_chunks})",
         worker_cache.display()
     );
 
@@ -2081,8 +2113,8 @@ fn write_noise_png(path: &Path, dim: u32) -> u64 {
 }
 
 fn worker_has_staged_chunk(sb: &Sandbox) -> bool {
-    fs::metadata(sb.state_dir.join("farm/cache/chunks.idx"))
-        .is_ok_and(|m| m.len() > 0)
+    let (manifests, chunks) = cas_layout_counts(&sb.state_dir.join("farm/cache"));
+    manifests + chunks > 0
 }
 
 fn wait_child_exit(
@@ -2382,13 +2414,11 @@ fn t_bb_24_5_shared_cas_symlink_root_falls_back_local() {
         written.is_empty(),
         "P-BB-24-5: symlinked shared CAS root accepted writes through symlink: {written:?}"
     );
+    let local_cache = cluster.workers[0].sb.state_dir.join("farm/cache");
+    let (local_manifests, local_chunks) = cas_layout_counts(&local_cache);
     assert!(
-        cluster.workers[0]
-            .sb
-            .state_dir
-            .join("farm/cache/blobs.db")
-            .exists(),
-        "P-BB-24-5: worker did not fall back to local CAS on refused shared root"
+        local_manifests >= 1 && local_chunks >= 1,
+        "P-BB-24-5: worker did not fall back to local CAS on refused shared root (manifests={local_manifests}, chunks={local_chunks})"
     );
 }
 
@@ -2396,9 +2426,9 @@ fn t_bb_24_5_shared_cas_symlink_root_falls_back_local() {
 // P-BB-24-6 / P-BB-24-16: worker restart, torn journal tail, warm cache reuse.
 // ---------------------------------------------------------------------------
 
-/// P-BB-24-6: a torn chunks.idx journal tail is ignored on worker restart, the
-/// valid cached chunks survive and avoid re-upload, and the warm render matches
-/// the cold pixels.
+/// P-BB-24-6: a torn manifest tail is ignored on worker restart, orphan
+/// manifest temp files are swept, the valid cached chunks survive and avoid
+/// re-upload, and the warm render matches the cold pixels.
 #[test]
 fn t_bb_24_6_worker_restart_torn_journal_and_cache_reuse() {
     if require_cycles("P-BB-24-6").is_none() {
@@ -2431,31 +2461,39 @@ fn t_bb_24_6_worker_restart_torn_journal_and_cache_reuse() {
     let cold_stats = verify_frames(&out_cold, &[1, 2], "P-BB-24-6");
 
     cluster.workers[0].kill_broker(libc::SIGKILL);
-    let journal = cluster.workers[0]
+    let manifests_dir = cluster.workers[0]
         .sb
         .state_dir
-        .join("farm/cache/chunks.idx");
+        .join("farm/cache/manifests");
+    let manifest = fs::read_dir(&manifests_dir)
+        .expect("read worker manifests dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".bkmf"))
+                && p.is_file()
+        })
+        .expect("P-BB-24-6: cold job left no .bkmf manifest");
+    let manifest_len = fs::metadata(&manifest).expect("stat manifest").len();
     assert!(
-        journal.is_file(),
-        "P-BB-24-6: worker chunks.idx missing at {}",
-        journal.display()
-    );
-    let journal_len = fs::metadata(&journal).expect("stat chunks.idx").len();
-    assert!(
-        journal_len >= 64,
-        "P-BB-24-6: cold job left no journal records (len={journal_len})"
+        manifest_len >= 64,
+        "P-BB-24-6: cold job left no manifest records (len={manifest_len})"
     );
     {
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .append(true)
-            .open(&journal)
-            .expect("open chunks.idx append");
+            .open(&manifest)
+            .expect("open manifest append");
         file.write_all(&[0xff_u8; 17]).expect("append torn tail");
     }
+    let orphan = manifests_dir.join(".tmp.999");
+    fs::write(&orphan, b"orphan manifest temp").expect("write orphan manifest temp");
     cluster.workers[0]
         .resume_worker(&[])
-        .expect("resume worker after torn tail");
+        .expect("resume worker after torn manifest");
     cluster
         .wait_remote_workers_idle(BOOT_WAIT)
         .expect("worker idle after resume");
@@ -2496,6 +2534,16 @@ fn t_bb_24_6_worker_restart_torn_journal_and_cache_reuse() {
             diff.mae
         );
     }
+    let leftovers: Vec<String> = fs::read_dir(&manifests_dir)
+        .expect("read manifests dir after warm render")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".tmp."))
+        .collect();
+    assert!(
+        !orphan.exists() && leftovers.is_empty(),
+        "P-BB-24-6: worker restart left orphan manifest temp files: {leftovers:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Policy-gated IPv4 mDNS discovery: _baku-p2p._udp.local DNS wire codec for
+// announce/query/TXT/SRV/A, announce/query timers, and a peer -> routes cache.
+
+pub const MDNS_PORT: u16 = 5353u16; pub const MDNS_TTL_SECS: u32 = 120u32; pub const MDNS_GROUP_V4: [u8; 4] = [224u8, 0u8, 0u8, 251u8]
+priv const md_SUFFIX: str = "_baku-p2p._udp.local"; priv const md_NS_PER_SEC: u64 = 1000000000u64; priv const md_ANNOUNCE_NS: u64 = 30000000000u64
+priv const md_QUERY_NS: u64 = 750000000u64
+
+pub enum MdnsEvent {
+    Query { peer_id: [u8; 32] }, Record { peer_id: [u8; 32], port: u16, addrs: Vec<[u8; 4]>, ttl_secs: u32 } }
+
+priv struct md_Entry { peer_id: [u8; 32], port: u16, addrs: Vec<[u8; 4]>, expires_ns: u64 }
+priv struct md_QueryTimer { peer_id: [u8; 32], next_ns: u64 }
+
+pub struct MdnsState {
+    priv local_pub: [u8; 32], priv local_v4: Vec<[u8; 4]>, priv port: u16, priv entries: Vec<md_Entry>, priv queries: Vec<md_QueryTimer>, priv next_announce_ns: u64
+}
+
+pub fn mdns_enabled(policy: FarmPolicy) -> bool { policy.mdns && !policy.relay_only && !policy.loopback }
+
+pub fn MdnsState.new(local_pub: [u8; 32], move local_v4: Vec<[u8; 4]>, port: u16) -> MdnsState {
+    MdnsState { local_pub, local_v4, port, entries: Vec.new<md_Entry>(), queries: Vec.new<md_QueryTimer>(), next_announce_ns: 0u64 } }
+
+priv fn md_is_lan_v4(o: [u8; 4]) -> bool {
+    if o[0] == 10u8 { return true }; if o[0] == 172u8 && (o[1] & 0xf0u8) == 16u8 { return true }; if o[0] == 192u8 && o[1] == 168u8 { return true }; false
+}
+
+priv fn md_peer_name(peer_id: [u8; 32]) -> str {
+    let h = std.enc.hex_str(peer_id)
+    "${h[0u64..32u64]}.${h[32u64..64u64]}.${md_SUFFIX}"
+}
+
+priv fn md_dns_push_name(mut out: std.bytes.Bytes, name: str) {
+    let start: u64 = 0u64; let i: u64 = 0u64
+    while i <= name.len() {
+        if i == name.len() || name.byte(i) == '.' {
+            out.push_byte((i - start).to_u8()); let j: u64 = start; while j < i { out.push_byte(name.byte(j)); j += 1u64 }; start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push_byte(0u8)
+}
+
+pub fn mdns_encode_query(peer_id: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_u16_be(0u16); out.push_u16_be(0u16); out.push_u16_be(1u16); out.push_u16_be(0u16); out.push_u16_be(0u16); out.push_u16_be(0u16)
+    let name = md_peer_name(peer_id); md_dns_push_name(mut out, name); out.push_u16_be(255u16); out.push_u16_be(1u16); out.into_vec()
+}
+
+pub fn mdns_encode_response(peer_id: [u8; 32], port: u16, addrs: Vec<[u8; 4]>, ttl_secs: u32) -> Vec<u8> {
+    let lan = Vec.new<[u8; 4]>()
+    for a in addrs {
+        if md_is_lan_v4(a) { let dup = false; for e in lan { if e[0] == a[0] && e[1] == a[1] && e[2] == a[2] && e[3] == a[3] { dup = true } }; if !dup { lan.push(a) } } }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u16_be(0u16); out.push_u16_be(0x8400u16); out.push_u16_be(0u16); out.push_u16_be((2u64 + lan.len()).to_u16()); out.push_u16_be(0u16); out.push_u16_be(0u16)
+    let name = md_peer_name(peer_id); md_dns_push_name(mut out, name); out.push_u16_be(16u16); out.push_u16_be(0x8001u16); out.push_u32_be(ttl_secs)
+    let txt = "p=${port}"; out.push_u16_be((txt.len() + 1u64).to_u16()); out.push_byte(txt.len().to_u8()); out.push_bytes(txt)
+    md_dns_push_name(mut out, name); out.push_u16_be(33u16); out.push_u16_be(0x8001u16); out.push_u32_be(ttl_secs)
+    out.push_u16_be(6u16); out.push_u16_be(0u16); out.push_u16_be(0u16); out.push_u16_be(port); out.push_byte(0u8)
+    for a in lan {
+        md_dns_push_name(mut out, name); out.push_u16_be(1u16); out.push_u16_be(0x8001u16); out.push_u32_be(ttl_secs); out.push_u16_be(4u16)
+        out.push_byte(a[0]); out.push_byte(a[1]); out.push_byte(a[2]); out.push_byte(a[3])
+    }
+    out.into_vec()
+}
+
+priv fn md_dns_read_name(raw: [u8], start: u64) -> Option<(str, u64)> {
+    let out: str = ""; let pos: u64 = start; let next_pos: u64 = 0u64; let jumps: u64 = 0u64; let done: bool = false
+    while !done {
+        if pos >= raw.len() { return .None }; let lb: u8 = raw[pos]; if lb == 0u8 { if next_pos == 0u64 { next_pos = pos + 1u64 }; done = true }
+        else if (lb & 0xc0u8) == 0xc0u8 {
+            if pos + 1u64 >= raw.len() { return .None }; let ptr: u64 = ((lb & 0x3fu8).to_u64() << 8u64) | raw[pos + 1u64].to_u64()
+            if next_pos == 0u64 { next_pos = pos + 2u64 }; jumps += 1u64; if jumps > 8u64 || ptr >= raw.len() { return .None }; pos = ptr
+        } else if (lb & 0xc0u8) != 0u8 { return .None }
+        else {
+            let llen: u64 = lb.to_u64(); if pos + 1u64 + llen > raw.len() { return .None }; if out.len() > 0u64 { out.push(".") }
+            if out.len() + llen > 255u64 { return .None }; let k: u64 = 0u64
+            while k < llen { let b: u8 = raw[pos + 1u64 + k]; if b >= 0x80u8 { return .None }; out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }); k += 1u64 }
+            pos = pos + 1u64 + llen
+        } }
+    .Some((out, next_pos))
+}
+
+priv fn md_hex_val(b: u8) -> Option<u8> { if b >= '0' && b <= '9' { return .Some(b - '0') }; if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }; .None }
+
+priv fn md_match_peer_name(name: str) -> Option<[u8; 32]> {
+    if name.len() != 86u64 || name.byte(32u64) != '.' || name.byte(65u64) != '.' { return .None }; let suf = "_baku-p2p._udp.local"; let i: u64 = 0u64
+    while i < suf.len() { if name.byte(66u64 + i) != suf.byte(i) { return .None }; i += 1u64 }; let out: [u8; 32] = [0u8; 32]; let j: u64 = 0u64
+    while j < 16u64 {
+        let .Some(h0) = md_hex_val(name.byte(j * 2u64)) else { return .None }; let .Some(l0) = md_hex_val(name.byte(j * 2u64 + 1u64)) else { return .None }
+        out[j] = (h0 << 4u8) | l0; let .Some(h1) = md_hex_val(name.byte(33u64 + j * 2u64)) else { return .None }
+        let .Some(l1) = md_hex_val(name.byte(33u64 + j * 2u64 + 1u64)) else { return .None }; out[16u64 + j] = (h1 << 4u8) | l1; j += 1u64
+    }
+    .Some(out)
+}
+
+priv fn md_parse_txt_port(raw: [u8], start: u64, end: u64) -> Option<u16> {
+    let pos: u64 = start; let found: Option<u16> = .None
+    while pos < end {
+        let n: u64 = raw[pos].to_u64(); let s: u64 = pos + 1u64; if s + n > end { break }
+        if n >= 3u64 && raw[s] == 'p' && raw[s + 1u64] == '=' {
+            let v: u64 = 0u64; let ok: bool = true; let k: u64 = 2u64
+            while k < n {
+                let b: u8 = raw[s + k]; if b < '0' || b > '9' { ok = false }
+                else { v = v * 10u64 + (b - '0').to_u64(); if v > 65535u64 { ok = false } }; if !ok { break }; k += 1u64
+            }
+            if ok && v > 0u64 && v <= 65535u64 { found = .Some(v.to_u16()) } }
+        pos = s + n
+    }
+    found
+}
+
+priv fn md_acc_index(mut accs: Vec<md_Entry>, pid: [u8; 32]) -> u64 {
+    let i: u64 = 0u64; while i < accs.len() { if ct_eq_32(accs[i].peer_id, pid) { return i }; i += 1u64 }
+    accs.push(md_Entry { peer_id: pid, port: 0u16, addrs: Vec.new<[u8; 4]>(), expires_ns: 0u64 }); accs.len() - 1u64
+}
+
+pub fn mdns_decode(raw: [u8]) -> Vec<MdnsEvent> {
+    let events = Vec.new<MdnsEvent>(); if raw.len() < 12u64 { return events }; let flags = std.bytes.load_u16_be(raw, 2u64); let qr: bool = (flags & 0x8000u16) != 0u16
+    let qdcount: u64 = std.bytes.load_u16_be(raw, 4u64).to_u64(); let ancount: u64 = std.bytes.load_u16_be(raw, 6u64).to_u64()
+    let nscount: u64 = std.bytes.load_u16_be(raw, 8u64).to_u64(); let arcount: u64 = std.bytes.load_u16_be(raw, 10u64).to_u64(); let pos: u64 = 12u64; let qi: u64 = 0u64
+    while qi < qdcount {
+        if pos >= raw.len() { break }; let .Some((name, np)) = md_dns_read_name(raw, pos) else { break }; if np + 4u64 > raw.len() { break }
+        let qtype = std.bytes.load_u16_be(raw, np); let qclass = std.bytes.load_u16_be(raw, np + 2u64); pos = np + 4u64
+        if !qr && (qclass & 0x7fffu16) == 1u16 && (qtype == 1u16 || qtype == 16u16 || qtype == 33u16 || qtype == 255u16) {
+            if md_match_peer_name(name) is .Some(pid) { events.push(MdnsEvent.Query { peer_id: pid }) } }
+        qi += 1u64
+    }
+    if !qr { return events }; let accs = Vec.new<md_Entry>(); let total: u64 = ancount + nscount + arcount; let ri: u64 = 0u64
+    while ri < total {
+        if pos >= raw.len() { break }; let .Some((rname, np)) = md_dns_read_name(raw, pos) else { break }; if np + 10u64 > raw.len() { break }
+        let rtype = std.bytes.load_u16_be(raw, np); let rclass = std.bytes.load_u16_be(raw, np + 2u64)
+        let rttl = std.bytes.load_u32_be(raw, np + 4u64); let rdlen: u64 = std.bytes.load_u16_be(raw, np + 8u64).to_u64()
+        let rdata_start: u64 = np + 10u64; if rdata_start + rdlen > raw.len() { break }; pos = rdata_start + rdlen; if (rclass & 0x7fffu16) != 1u16 { ri += 1u64; continue }
+        let .Some(pid) = md_match_peer_name(rname) else { ri += 1u64; continue }
+        if rtype == 16u16 {
+            if md_parse_txt_port(raw, rdata_start, rdata_start + rdlen) is .Some(port) {
+                let idx = md_acc_index(mut accs, pid); accs[idx].port = port; accs[idx].expires_ns = rttl.to_u64()
+            }
+        } else if rtype == 33u16 && rdlen >= 6u64 {
+            let port = std.bytes.load_u16_be(raw, rdata_start + 4u64)
+            if port != 0u16 { let idx = md_acc_index(mut accs, pid); accs[idx].port = port; accs[idx].expires_ns = rttl.to_u64() }
+        } else if rtype == 1u16 && rdlen == 4u64 {
+            let a: [u8; 4] = [raw[rdata_start], raw[rdata_start + 1u64], raw[rdata_start + 2u64], raw[rdata_start + 3u64]]
+            if md_is_lan_v4(a) {
+                let idx = md_acc_index(mut accs, pid); let dup = false
+                for e in accs[idx].addrs { if e[0] == a[0] && e[1] == a[1] && e[2] == a[2] && e[3] == a[3] { dup = true } }
+                if !dup { accs[idx].addrs.push(a) }; accs[idx].expires_ns = rttl.to_u64()
+            } }
+        ri += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < accs.len() {
+        if accs[ai].port != 0u16 && accs[ai].addrs.len() > 0u64 {
+            events.push(MdnsEvent.Record { peer_id: accs[ai].peer_id, port: accs[ai].port, addrs: accs[ai].addrs.clone(), ttl_secs: accs[ai].expires_ns.to_u32() })
+        }
+        ai += 1u64
+    }
+    events
+}
+
+pub fn MdnsState.on_packet(mut st: MdnsState, raw: [u8], now_ns: u64) -> Vec<MdnsEvent> {
+    let events = mdns_decode(raw); let out = Vec.new<MdnsEvent>()
+    for item in mut events {
+        let ev = std.mem.replace(mut item, MdnsEvent.Query { peer_id: [0u8; 32] })
+        match move ev {
+            .Query { peer_id } => out.push(MdnsEvent.Query { peer_id })
+            .Record { peer_id, port, addrs, ttl_secs } => {
+                if port == 0u16 || addrs.len() == 0u64 { continue }
+                if ttl_secs == 0u32 {
+                    let kept = Vec.new<md_Entry>(); let old = std.mem.replace<Vec<md_Entry>>(mut st.entries, Vec.new<md_Entry>())
+                    for e in move old { if !ct_eq_32(e.peer_id, peer_id) { kept.push(e) } }; st.entries = kept
+                } else {
+                    let ttl: u64 = if ttl_secs > MDNS_TTL_SECS { MDNS_TTL_SECS.to_u64() } else { ttl_secs.to_u64() }
+                    let expires = now_ns + ttl * md_NS_PER_SEC; let found = false
+                    for e in mut st.entries { if ct_eq_32(e.peer_id, peer_id) { e.port = port; e.addrs = addrs.clone(); e.expires_ns = expires; found = true } }
+                    if !found { st.entries.push(md_Entry { peer_id, port, addrs: addrs.clone(), expires_ns: expires }) } }
+                out.push(MdnsEvent.Record { peer_id, port, addrs, ttl_secs })
+            } } }
+    out
+}
+
+pub fn MdnsState.response_bytes(st: MdnsState) -> Option<Vec<u8>> {
+    if st.port == 0u16 || st.local_v4.len() == 0u64 { return .None }
+    .Some(mdns_encode_response(st.local_pub, st.port, st.local_v4.clone(), MDNS_TTL_SECS))
+}
+
+pub fn MdnsState.announce_due(mut st: MdnsState, fd: std.os.Fd, now_ns: u64) -> bool needs { std.sys.Net } {
+    if st.next_announce_ns != 0u64 && now_ns < st.next_announce_ns { return false }
+    st.next_announce_ns = now_ns + md_ANNOUNCE_NS; let .Some(resp) = st.response_bytes() else { return false }
+    let group = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: MDNS_GROUP_V4 }, port: MDNS_PORT }; mdns_send(fd, group, resp.view_of())
+}
+
+pub fn MdnsState.query_due(mut st: MdnsState, fd: std.os.Fd, peer: [u8; 32], now_ns: u64) -> bool needs { std.sys.Net } {
+    let idx: Option<u64> = .None; let i: u64 = 0u64; while i < st.queries.len() { if ct_eq_32(st.queries[i].peer_id, peer) { idx = .Some(i); break }; i += 1u64 }
+    match idx {
+        .Some(k) => { if now_ns < st.queries[k].next_ns { return false }; st.queries[k].next_ns = now_ns + md_QUERY_NS }
+        .None => st.queries.push(md_QueryTimer { peer_id: peer, next_ns: now_ns + md_QUERY_NS })
+    }
+    let q = mdns_encode_query(peer); let group = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: MDNS_GROUP_V4 }, port: MDNS_PORT }; mdns_send(fd, group, q.view_of())
+}
+
+pub fn MdnsState.prune(mut st: MdnsState, now_ns: u64) {
+    let kept = Vec.new<md_Entry>(); let old = std.mem.replace<Vec<md_Entry>>(mut st.entries, Vec.new<md_Entry>())
+    for e in move old { if e.expires_ns > now_ns { kept.push(e) } }; st.entries = kept
+}
+
+pub fn MdnsState.routes(mut st: MdnsState, peer: [u8; 32], now_ns: u64) -> Vec<Route> {
+    st.prune(now_ns); let out = Vec.new<Route>()
+    for e in st.entries { if ct_eq_32(e.peer_id, peer) { for a in e.addrs { out.push(Route.Ipv4 { octets: a, port: e.port }) } } }; out
+}
+
+pub fn mdns_bind(local_v4: Vec<[u8; 4]>) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
+    let sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]), MDNS_PORT)
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.socket(sa.family(), std.sys.SockKind.Datagram)?) } catch { _ => .None }
+    let .Some(fd) = move fd_opt else { return .None }; let _ = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1i32)?; true } catch { _ => false }
+    if !(std.os.target() is .Windows) { let _ = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1i32)?; true } catch { _ => false } }
+    let bind_ok: bool = try { std.sys.Net.bind(fd, sa)?; true } catch { _ => false }; if !bind_ok { std.sys.Net.close_quiet(move fd); return .None }
+    let nb_ok: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }; if !nb_ok { std.sys.Net.close_quiet(move fd); return .None }
+    let multi = std.sys.Ipv4Addr.from_octets(MDNS_GROUP_V4); let any = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+    let ok0: bool = try { std.sys.Net.join_multicast_v4(fd, multi, any)?; true } catch { _ => false }; if !ok0 { std.sys.Net.close_quiet(move fd); return .None }
+    for ip in local_v4 {
+        if md_is_lan_v4(ip) { let iface = std.sys.Ipv4Addr.from_octets(ip); let _ = try { std.sys.Net.join_multicast_v4(fd, multi, iface)?; true } catch { _ => false } } }
+    .Some(move fd)
+}
+
+pub fn mdns_close(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close_quiet(move fd) }
+
+pub fn mdns_send(fd: std.os.Fd, to: p2p_core.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send_to(fd, p2p_endpoint.me_to_sys_addr(to), bytes)?; true } catch { _ => false } }

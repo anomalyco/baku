@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Durable streaming run commit journal (BFJ2) and offline worker outbox (BFO2).
+// Journal frame: [u32 LE magic "BFJ2"][u64 LE payload_len][payload][32B BLAKE3(prefix || payload)].
+// Payload tag 0 is JournalHeader; tag 1 is JournalCommit.
+// Outbox meta: [u32 LE magic "BFO2"][fixed LE fields][32B BLAKE3(prefix || fields)].
+
+priv const jn_JOURNAL_MAGIC: u32 = 0x324a4642u32
+priv const jn_OUTBOX_MAGIC: u32 = 0x324f4642u32
+priv const jn_FRAME_HEADER_LEN: u64 = 12u64
+priv const jn_DIGEST_LEN: u64 = 32u64
+priv const jn_HEADER_PAYLOAD_LEN: u64 = 97u64
+priv const jn_COMMIT_FIXED_LEN: u64 = 105u64
+priv const jn_OUTBOX_META_LEN: u64 = 140u64
+
+pub struct JournalHeader {
+    pub run_id: Id16, pub generation: Id16, pub manifest: [u8; 32], pub recipe_hash: [u8; 32],
+}
+pub struct JournalCommit {
+    pub peer: [u8; 32], pub epoch: u64, pub lease_token: u64, pub ordinal: u32,
+    pub frame: i32, pub sha256: [u8; 32], pub len: u64, pub format: str,
+}
+pub struct RunJournal {
+    pub dir: str, pub log_path: str, pub blobs_dir: str, pub header: JournalHeader,
+    priv seen: std.Map<u32, bool>,
+}
+pub struct OutboxEntry {
+    pub job_id: u64, pub task_id: u64, pub lease_token: u64, pub run_id: Id16,
+    pub ordinal: u32, pub frame: i32, pub sha256: [u8; 32], pub len: u64,
+    pub meta_bytes: u64, pub created_ms: u64,
+}
+pub struct Outbox { pub dir: str, priv entries: Vec<OutboxEntry> }
+
+priv enum jn_Record { Header { header: JournalHeader }, Commit { commit: JournalCommit } }
+
+priv fn jn_io_err(what: str, move e: std.sys.IoError) -> FarmError {
+    let kind: FarmErrKind = if e.kind == .NotFound { FarmErrKind.NotFound } else if e.kind == .Invalid { FarmErrKind.Invalid } else { FarmErrKind.Io }
+    farm_err_at(kind, "${what}: ${e.kind.message()}", e.path, "Check the path, ownership, permissions and free space, then retry.")
+}
+priv fn jn_corrupt(msg: str) -> FarmError { farm_err_at(.Corrupt, msg, "farm_journal", "Restore the file from a consistent copy; corruption is not a cache miss.") }
+priv fn jn_invalid(msg: str) -> FarmError { farm_err_at(.Invalid, msg, "farm_journal", "Pass a valid path and matching metadata.") }
+priv fn jn_lstat_opt(path: str) -> Result<Option<std.sys.Stat>, FarmError> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path.clone()) catch { e => {
+        if e.kind == .NotFound { return .Ok(Option.None) }
+        return .Err(jn_io_err("stat ${path}", move e))
+    } }
+    .Ok(Option.Some(st))
+}
+priv fn jn_arr16(src: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]; for i in 0u64..16u64 { out[i] = src[at + i] }; out
+}
+priv fn jn_arr32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]; for i in 0u64..32u64 { out[i] = src[at + i] }; out
+}
+priv fn jn_header_eq(a: JournalHeader, b: JournalHeader) -> bool {
+    id16_eq(a.run_id, b.run_id) && id16_eq(a.generation, b.generation) && a.manifest == b.manifest && a.recipe_hash == b.recipe_hash
+}
+priv fn jn_remove_quiet(path: str) needs { std.sys.Fs } { let _r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path) }
+priv fn jn_remove_if_exists(path: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    std.sys.Fs.remove(path.clone()) catch { e => if e.kind != .NotFound { return .Err(jn_io_err("remove ${path}", move e)) } }
+    .Ok(())
+}
+priv fn jn_sync_dir(dir: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir.clone())) catch { e => return .Err(jn_io_err("sync directory ${dir}", move e)) }
+    .Ok(())
+}
+priv fn jn_read_exact(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) -> Result<(), FarmError> needs { std.sys.Fs } {
+    buf.clear(); let got: u64 = 0u64
+    while got < len {
+        let want = len - got
+        let n = std.sys.Fs.read_at(fd, at + got, want, mut buf) catch { e => return .Err(jn_io_err("read journal", move e)) }
+        if n == 0u64 { return .Err(jn_corrupt("journal ended before the declared record length")) }
+        if n > want { return .Err(jn_corrupt("journal read exceeded the requested length")) }
+        got = got + n
+    }
+    .Ok(())
+}
+priv fn jn_read_nofollow(path: str) -> Result<Vec<u8>, FarmError> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow) catch { e => return .Err(jn_io_err("open ${path}", move e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(jn_io_err("stat ${path}", move e)) }
+    if st.kind != .File { return .Err(jn_invalid("expected a regular file: ${path}")) }
+    let out = std.bytes.Bytes.with_capacity(if st.len < 65536u64 { st.len } else { 65536u64 })
+    let chunk = std.bytes.Bytes.new(); let at: u64 = 0u64
+    while at < st.len {
+        let remaining = st.len - at
+        let want = if remaining < 65536u64 { remaining } else { 65536u64 }
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, want, mut chunk) catch { e => return .Err(jn_io_err("read ${path}", move e)) }
+        if n == 0u64 { return .Err(jn_corrupt("file ended early: ${path}")) }
+        if n > want { return .Err(jn_corrupt("read exceeded the requested length: ${path}")) }
+        out.push_bytes(chunk.view_of()); at = at + n
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn jn_encode_header(h: JournalHeader) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(jn_HEADER_PAYLOAD_LEN)
+    b.push_byte(0u8); b.push_bytes(h.run_id.raw); b.push_bytes(h.generation.raw)
+    b.push_bytes(h.manifest); b.push_bytes(h.recipe_hash)
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn jn_encode_commit(c: JournalCommit) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(jn_COMMIT_FIXED_LEN + c.format.len())
+    b.push_byte(1u8); b.push_bytes(c.peer); b.push_u64_le(c.epoch)
+    b.push_u64_le(c.lease_token); b.push_u32_le(c.ordinal); b.push_u32_le(c.frame.to_u32())
+    b.push_bytes(c.sha256); b.push_u64_le(c.len); b.push_u64_le(c.format.len()); b.push_str(c.format)
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn jn_frame_build(payload: [u8]) -> Vec<u8> {
+    let frame = std.bytes.Bytes.with_capacity(jn_FRAME_HEADER_LEN + payload.len() + jn_DIGEST_LEN)
+    frame.push_u32_le(jn_JOURNAL_MAGIC); frame.push_u64_le(payload.len()); frame.push_bytes(payload)
+    let digest = std.hash.blake3(frame.view_of()); frame.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move frame)
+}
+priv fn jn_decode_payload(payload: [u8]) -> Result<jn_Record, FarmError> {
+    if payload.len() < 1u64 { return .Err(jn_corrupt("journal record is empty")) }
+    let tag = payload[0]
+    if tag == 0u8 {
+        if payload.len() != jn_HEADER_PAYLOAD_LEN { return .Err(jn_corrupt("journal header record has the wrong length")) }
+        let h = JournalHeader {
+            run_id: Id16 { raw: jn_arr16(payload, 1u64) }, generation: Id16 { raw: jn_arr16(payload, 17u64) },
+            manifest: jn_arr32(payload, 33u64), recipe_hash: jn_arr32(payload, 65u64),
+        }
+        return .Ok(.Header { header: h })
+    }
+    if tag == 1u8 {
+        if payload.len() < jn_COMMIT_FIXED_LEN { return .Err(jn_corrupt("journal commit record is truncated")) }
+        let flen = std.bytes.load_u64_le(payload, 97u64)
+        if flen > payload.len() - jn_COMMIT_FIXED_LEN { return .Err(jn_corrupt("journal commit format length overflows the record")) }
+        if payload.len() != jn_COMMIT_FIXED_LEN + flen { return .Err(jn_corrupt("journal commit record has trailing bytes")) }
+        let c = JournalCommit {
+            peer: jn_arr32(payload, 1u64), epoch: std.bytes.load_u64_le(payload, 33u64),
+            lease_token: std.bytes.load_u64_le(payload, 41u64), ordinal: std.bytes.load_u32_le(payload, 49u64),
+            frame: std.bytes.load_i32_le(payload, 53u64), sha256: jn_arr32(payload, 57u64),
+            len: std.bytes.load_u64_le(payload, 89u64),
+            format: std.text.from_utf8_lossy(payload[jn_COMMIT_FIXED_LEN..payload.len()]),
+        }
+        return .Ok(.Commit { commit: c })
+    }
+    .Err(jn_corrupt("journal record tag is unknown"))
+}
+priv fn jn_scan(fd: std.os.Fd, size: u64, expected: Option<JournalHeader>) -> Result<(Option<JournalHeader>, Vec<JournalCommit>, u64, bool), FarmError> needs { std.sys.Fs } {
+    let header_opt: Option<JournalHeader> = .None; let commits = Vec.new<JournalCommit>()
+    let seen = std.Map.new<u32, bool>(); let off: u64 = 0u64; let torn = false
+    let hdr = std.bytes.Bytes.new(); let payload = std.bytes.Bytes.new(); let tail = std.bytes.Bytes.new()
+    while off < size {
+        let rest = size - off
+        if rest < jn_FRAME_HEADER_LEN + jn_DIGEST_LEN { torn = true; break }
+        jn_read_exact(fd, off, jn_FRAME_HEADER_LEN, mut hdr)?
+        if std.bytes.load_u32_le(hdr.view_of(), 0u64) != jn_JOURNAL_MAGIC { return .Err(jn_corrupt("journal frame magic is invalid at byte ${off}")) }
+        let plen = std.bytes.load_u64_le(hdr.view_of(), 4u64)
+        if plen > rest - jn_FRAME_HEADER_LEN - jn_DIGEST_LEN { torn = true; break }
+        let total = jn_FRAME_HEADER_LEN + plen + jn_DIGEST_LEN
+        jn_read_exact(fd, off + jn_FRAME_HEADER_LEN, plen, mut payload)?
+        jn_read_exact(fd, off + jn_FRAME_HEADER_LEN + plen, jn_DIGEST_LEN, mut tail)?
+        let hasher = std.hash.Blake3.new()
+        std.hash.Blake3.update(mut hasher, hdr.view_of()); std.hash.Blake3.update(mut hasher, payload.view_of())
+        if !ct_eq_32(std.hash.Blake3.finish(hasher), jn_arr32(tail.view_of(), 0u64)) {
+            return .Err(jn_corrupt("journal frame checksum mismatch at byte ${off}"))
+        }
+        match jn_decode_payload(payload.view_of())? {
+            .Header { header } => {
+                if off != 0u64 { return .Err(jn_corrupt("journal header is not the first record")) }
+                if expected is .Some(exp) && !jn_header_eq(header.clone(), exp) {
+                    return .Err(farm_err_at(.Conflict, "journal identity mismatch", "journal header", "Reopen the journal with its exact identity."))
+                }
+                header_opt = .Some(header)
+            },
+            .Commit { commit } => {
+                if header_opt is .None { return .Err(jn_corrupt("journal commit precedes its header")) }
+                if std.Map.contains(seen, commit.ordinal) { return .Err(jn_corrupt("journal repeats ordinal ${commit.ordinal}")) }
+                let _ = std.Map.put(mut seen, commit.ordinal, true); commits.push(commit)
+            },
+        }
+        off = off + total
+    }
+    .Ok((header_opt, commits, off, torn))
+}
+priv fn jn_replay_log(log_path: str, expected: Option<JournalHeader>) -> Result<(Option<JournalHeader>, Vec<JournalCommit>), FarmError> needs { std.sys.Fs } {
+    let lst = match jn_lstat_opt(log_path.clone())? {
+        .Some(v) => v, .None => return .Ok((Option.None, Vec.new<JournalCommit>())),
+    }
+    if lst.kind != .File { return .Err(jn_invalid("journal log is not a regular file: ${log_path}")) }
+    let fd = std.sys.Fs.open(log_path.clone(), .ReadWriteNoFollow) catch { e => return .Err(jn_io_err("open journal log", move e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(jn_io_err("stat journal log", move e)) }
+    if st.kind != .File { return .Err(jn_invalid("journal log is not a regular file: ${log_path}")) }
+    let (header, commits, good_len, torn) = jn_scan(fd, st.len, expected)?
+    if torn || good_len != st.len {
+        std.sys.Fs.truncate(fd, good_len) catch { e => return .Err(jn_io_err("truncate torn journal tail", move e)) }
+        std.sys.Fs.sync(fd, .Stable) catch { e => return .Err(jn_io_err("flush truncated journal log", move e)) }
+    }
+    .Ok((header, commits))
+}
+priv fn jn_write_all_at(fd: std.os.Fd, at: u64, data: [u8]) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let done: u64 = 0u64
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, data[done..data.len()]) catch { e => return .Err(jn_io_err("write journal record", move e)) }
+        if n == 0u64 { return .Err(jn_corrupt("journal write made no progress")) }
+        if n > data.len() - done { return .Err(jn_corrupt("journal write exceeded the record length")) }
+        done = done + n
+    }
+    .Ok(())
+}
+
+pub fn RunJournal.open_or_create(root: str, header: JournalHeader) -> Result<RunJournal, FarmError> needs { std.sys.Fs } {
+    if root.len() == 0u64 { return .Err(jn_invalid("journal root path is empty")) }
+    let dir = farm_path_join(root, "run-${header.run_id.to_hex()}")
+    let log_path = farm_path_join(dir.clone(), "journal.log"); let blobs_dir = farm_path_join(dir.clone(), "blobs")
+    match jn_lstat_opt(dir.clone())? { .Some(st) => { if st.kind != .Dir { return .Err(jn_invalid("journal run path is not a directory: ${dir}")) } }, .None => {} }
+    std.sys.Fs.make_dir_all(blobs_dir.clone()) catch { e => return .Err(jn_io_err("create journal directories", move e)) }
+    let blobs_st = match jn_lstat_opt(blobs_dir.clone())? { .Some(v) => v, .None => return .Err(jn_invalid("journal blobs directory disappeared: ${blobs_dir}")) }
+    if blobs_st.kind != .Dir { return .Err(jn_invalid("journal blobs path is not a directory: ${blobs_dir}")) }
+    let seen = std.Map.new<u32, bool>()
+    match jn_lstat_opt(log_path.clone())? {
+        .None => {
+            let payload = jn_encode_header(header.clone()); let frame = jn_frame_build(payload.view_of())
+            std.sys.Fs.write_durable(log_path.clone(), frame.view_of(), .Stable) catch { e => return .Err(jn_io_err("create journal log", move e)) }
+            jn_sync_dir(dir.clone())?
+        },
+        .Some(st) => {
+            if st.kind != .File { return .Err(jn_invalid("journal log is not a regular file: ${log_path}")) }
+            let (hdr_opt, commits) = jn_replay_log(log_path.clone(), Option.Some(header.clone()))?
+            if hdr_opt is .None { return .Err(jn_corrupt("existing journal has no complete header")) }
+            for i in 0u64..commits.len() { let _ = std.Map.put(mut seen, commits[i].ordinal, true) }
+        },
+    }
+    .Ok(RunJournal { dir: dir, log_path: log_path, blobs_dir: blobs_dir, header: header.clone(), seen: seen })
+}
+pub fn RunJournal.prepare_blob(j: RunJournal, bytes: [u8]) -> Result<[u8; 32], FarmError> needs { std.sys.Fs } {
+    let digest = sha256_bytes(bytes); let path = farm_path_join(j.blobs_dir.clone(), hex_32(digest))
+    std.sys.Fs.write_durable(path, bytes, .Stable) catch { e => return .Err(jn_io_err("write journal blob", move e)) }
+    .Ok(digest)
+}
+pub fn RunJournal.append_commit(mut j: RunJournal, c: JournalCommit) -> Result<(), FarmError> needs { std.sys.Fs } {
+    if std.Map.contains(j.seen, c.ordinal) {
+        return .Err(farm_err_at(.Conflict, "journal ordinal ${c.ordinal} is already committed", j.log_path.clone(), "Keep one commit per ordinal."))
+    }
+    let payload = jn_encode_commit(c); let frame = jn_frame_build(payload.view_of())
+    let fd = std.sys.Fs.open(j.log_path.clone(), .ReadWriteNoFollow) catch { e => return .Err(jn_io_err("open journal log for append", move e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => return .Err(jn_io_err("stat journal log", move e)) }
+    if st.kind != .File { return .Err(jn_invalid("journal log is not a regular file: ${j.log_path}")) }
+    let old_len = st.len
+    match jn_write_all_at(fd, old_len, frame.view_of()) {
+        .Err(e) => { let _r: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(fd, old_len); return .Err(e) },
+        .Ok(_) => {},
+    }
+    std.sys.Fs.sync(fd, .Stable) catch { e => {
+        let _r: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(fd, old_len)
+        return .Err(jn_io_err("flush journal record", move e))
+    } }
+    let _ = std.Map.put(mut j.seen, c.ordinal, true)
+    .Ok(())
+}
+pub fn RunJournal.replay(j: RunJournal) -> Result<(Option<JournalHeader>, Vec<JournalCommit>), FarmError> needs { std.sys.Fs } {
+    jn_replay_log(j.log_path.clone(), Option.None)
+}
+pub fn RunJournal.read_blob(j: RunJournal, sha256: [u8; 32]) -> Result<Vec<u8>, FarmError> needs { std.sys.Fs } {
+    let path = farm_path_join(j.blobs_dir.clone(), hex_32(sha256))
+    match jn_lstat_opt(path.clone())? {
+        .None => return .Err(farm_err_at(.NotFound, "journal blob is missing: ${path}", j.blobs_dir.clone(), "Commit the blob before reading it.")),
+        .Some(st) => { if st.kind != .File { return .Err(jn_invalid("journal blob is not a regular file: ${path}")) } },
+    }
+    let bytes = jn_read_nofollow(path)?
+    if !ct_eq_32(sha256_bytes(bytes.view_of()), sha256) { return .Err(jn_corrupt("journal blob checksum mismatch")) }
+    .Ok(bytes)
+}
+pub fn RunJournal.remove_run(j: RunJournal) -> Result<(), FarmError> needs { std.sys.Fs } {
+    match jn_lstat_opt(j.dir.clone())? {
+        .None => return .Ok(()),
+        .Some(st) => { if st.kind != .Dir { return .Err(jn_invalid("journal run path is not a directory: ${j.dir}")) } },
+    }
+    std.sys.Fs.remove_tree(j.dir.clone()) catch { e => return .Err(jn_io_err("remove journal run", move e)) }
+    match farm_path_parent(j.dir.clone()) { .Some(parent) => jn_sync_dir(parent)?, .None => {} }
+    .Ok(())
+}
+
+priv fn jn_outbox_stem(e: OutboxEntry) -> str { "${e.job_id}-${e.task_id}-${e.lease_token}" }
+priv fn jn_meta_encode(e: OutboxEntry) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(jn_OUTBOX_META_LEN)
+    b.push_u32_le(jn_OUTBOX_MAGIC); b.push_u64_le(e.job_id); b.push_u64_le(e.task_id); b.push_u64_le(e.lease_token)
+    b.push_bytes(e.run_id.raw); b.push_u32_le(e.ordinal); b.push_u32_le(e.frame.to_u32())
+    b.push_bytes(e.sha256); b.push_u64_le(e.len); b.push_u64_le(jn_OUTBOX_META_LEN); b.push_u64_le(e.created_ms)
+    let digest = std.hash.blake3(b.view_of()); b.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn jn_meta_decode(bytes: [u8]) -> Result<OutboxEntry, FarmError> {
+    if bytes.len() != jn_OUTBOX_META_LEN { return .Err(jn_corrupt("outbox meta length is invalid")) }
+    if std.bytes.load_u32_le(bytes, 0u64) != jn_OUTBOX_MAGIC { return .Err(jn_corrupt("outbox meta magic is invalid")) }
+    let at = jn_OUTBOX_META_LEN - jn_DIGEST_LEN
+    if !ct_eq_32(std.hash.blake3(bytes[0u64..at]), jn_arr32(bytes, at)) { return .Err(jn_corrupt("outbox meta checksum mismatch")) }
+    let meta_bytes = std.bytes.load_u64_le(bytes, 92u64)
+    if meta_bytes != jn_OUTBOX_META_LEN { return .Err(jn_corrupt("outbox meta length field disagrees")) }
+    .Ok(OutboxEntry {
+        job_id: std.bytes.load_u64_le(bytes, 4u64), task_id: std.bytes.load_u64_le(bytes, 12u64),
+        lease_token: std.bytes.load_u64_le(bytes, 20u64), run_id: Id16 { raw: jn_arr16(bytes, 28u64) },
+        ordinal: std.bytes.load_u32_le(bytes, 44u64), frame: std.bytes.load_i32_le(bytes, 48u64),
+        sha256: jn_arr32(bytes, 52u64), len: std.bytes.load_u64_le(bytes, 84u64),
+        meta_bytes: meta_bytes, created_ms: std.bytes.load_u64_le(bytes, 100u64),
+    })
+}
+priv fn jn_write_atomic(dir: str, name: str, bytes: [u8]) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let (pid, seq) = std.sys.Fs.temp_seed(name.clone())
+    let tmp_path = farm_path_join(dir.clone(), ".tmp.${pid}-${seq}-${name}")
+    let final_path = farm_path_join(dir.clone(), name)
+    let fd = std.sys.Fs.open(tmp_path.clone(), .CreateNew) catch { e => return .Err(jn_io_err("create outbox temp file", move e)) }
+    std.sys.Fs.write_all(fd, bytes) catch { e => {
+        std.sys.Fs.close_quiet(move fd); jn_remove_quiet(tmp_path.clone()); return .Err(jn_io_err("write outbox file", move e))
+    } }
+    std.sys.Fs.sync(fd, .Stable) catch { e => {
+        std.sys.Fs.close_quiet(move fd); jn_remove_quiet(tmp_path.clone()); return .Err(jn_io_err("flush outbox file", move e))
+    } }
+    std.sys.Fs.close(move fd) catch { e => {
+        jn_remove_quiet(tmp_path.clone()); return .Err(jn_io_err("close outbox file", move e))
+    } }
+    std.sys.Fs.rename(tmp_path.clone(), final_path) catch { e => {
+        jn_remove_quiet(tmp_path.clone()); return .Err(jn_io_err("rename outbox file", move e))
+    } }
+    jn_sync_dir(dir.clone())
+}
+priv fn jn_outbox_load_pair(dir: str, name: str) -> Result<Option<OutboxEntry>, FarmError> needs { std.sys.Fs } {
+    let stem = "${name[0u64..name.len() - 5u64]}"
+    let raw = match jn_read_nofollow(farm_path_join(dir.clone(), name)) { .Ok(v) => v, .Err(_) => return .Ok(Option.None) }
+    let entry = match jn_meta_decode(raw.view_of()) { .Ok(v) => v, .Err(_) => return .Ok(Option.None) }
+    if jn_outbox_stem(entry.clone()) != stem { return .Ok(Option.None) }
+    match jn_lstat_opt(farm_path_join(dir.clone(), "${stem}.bin"))? {
+        .Some(st) => { if st.kind != .File || st.len != entry.len { return .Ok(Option.None) } },
+        .None => return .Ok(Option.None),
+    }
+    .Ok(Option.Some(entry))
+}
+priv fn jn_outbox_find(o: Outbox, job_id: u64, task_id: u64, lease_token: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < o.entries.len() {
+        let e = o.entries[i].clone()
+        if e.job_id == job_id && e.task_id == task_id && e.lease_token == lease_token { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn jn_remove_pair(dir: str, e: OutboxEntry) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let stem = jn_outbox_stem(e)
+    jn_remove_if_exists(farm_path_join(dir.clone(), "${stem}.bin"))?
+    jn_remove_if_exists(farm_path_join(dir.clone(), "${stem}.meta"))?
+    .Ok(())
+}
+
+pub fn Outbox.open_spool(spool: str) -> Result<Outbox, FarmError> needs { std.sys.Fs } { Outbox.open(farm_path_join(spool, "outbox")) }
+pub fn Outbox.open(dir: str) -> Result<Outbox, FarmError> needs { std.sys.Fs } {
+    if dir.len() == 0u64 { return .Err(jn_invalid("outbox directory path is empty")) }
+    match jn_lstat_opt(dir.clone())? {
+        .Some(st) => { if st.kind != .Dir { return .Err(jn_invalid("outbox path is not a directory: ${dir}")) } },
+        .None => std.sys.Fs.make_dir_all(dir.clone()) catch { e => return .Err(jn_io_err("create outbox directory", move e)) },
+    }
+    let dir_st = match jn_lstat_opt(dir.clone())? { .Some(v) => v, .None => return .Err(jn_invalid("outbox directory disappeared: ${dir}")) }
+    if dir_st.kind != .Dir { return .Err(jn_invalid("outbox path is not a directory: ${dir}")) }
+    let listed = std.sys.Fs.list(dir.clone()) catch { e => return .Err(jn_io_err("list outbox directory", move e)) }
+    let names = Vec.with_capacity<str>(listed.len())
+    for i in 0u64..listed.len() { names.push(listed[i].name.clone()) }
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
+        if std.text.starts_with(name.clone(), ".tmp.") { jn_remove_quiet(farm_path_join(dir.clone(), name)) }
+    }
+    let entries = Vec.new<OutboxEntry>(); let paired = std.Map.new<str, bool>()
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
+        if std.text.starts_with(name.clone(), ".tmp.") || !std.text.ends_with(name.clone(), ".meta") { continue }
+        let stem = "${name[0u64..name.len() - 5u64]}"
+        match jn_outbox_load_pair(dir.clone(), name.clone())? {
+            .Some(entry) => { let _ = std.Map.put(mut paired, stem, true); entries.push(entry) },
+            .None => {
+                jn_remove_quiet(farm_path_join(dir.clone(), name)); jn_remove_quiet(farm_path_join(dir.clone(), "${stem}.bin"))
+            },
+        }
+    }
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
+        if std.text.starts_with(name.clone(), ".tmp.") || !std.text.ends_with(name.clone(), ".bin") { continue }
+        let stem = "${name[0u64..name.len() - 4u64]}"
+        if !std.Map.contains_str(paired, stem) { jn_remove_quiet(farm_path_join(dir.clone(), name)) }
+    }
+    .Ok(Outbox { dir: dir.clone(), entries: entries })
+}
+pub fn Outbox.push(mut o: Outbox, entry: OutboxEntry, data: [u8]) -> Result<OutboxEntry, FarmError> needs { std.sys.Fs, std.sys.Clock } {
+    let digest = sha256_bytes(data); let len = data.len(); let zero: [u8; 32] = [0u8; 32]
+    if !ct_eq_32(entry.sha256, zero) && !ct_eq_32(entry.sha256, digest) {
+        return .Err(jn_corrupt("outbox entry sha256 does not match its data"))
+    }
+    if entry.len != 0u64 && entry.len != len { return .Err(jn_invalid("outbox entry length does not match its data")) }
+    let created = if entry.created_ms == 0u64 { now_unix_ms() } else { entry.created_ms }
+    let norm = OutboxEntry {
+        job_id: entry.job_id, task_id: entry.task_id, lease_token: entry.lease_token,
+        run_id: entry.run_id, ordinal: entry.ordinal, frame: entry.frame,
+        sha256: digest, len: len, meta_bytes: jn_OUTBOX_META_LEN, created_ms: created,
+    }
+    let stem = jn_outbox_stem(norm.clone()); let bin_name = "${stem}.bin"
+    match jn_outbox_find(o, norm.job_id, norm.task_id, norm.lease_token) {
+        .Some(idx) => { let old = o.entries[idx].clone(); jn_remove_pair(o.dir.clone(), old)?; let _ = o.entries.try_remove(idx) },
+        .None => {},
+    }
+    jn_write_atomic(o.dir.clone(), bin_name.clone(), data)?
+    let meta_raw = jn_meta_encode(norm.clone())
+    match jn_write_atomic(o.dir.clone(), "${stem}.meta", meta_raw.view_of()) {
+        .Err(e) => { jn_remove_quiet(farm_path_join(o.dir.clone(), bin_name)); return .Err(e) },
+        .Ok(_) => {},
+    }
+    o.entries.push(norm.clone())
+    .Ok(norm)
+}
+pub fn Outbox.list(o: Outbox) -> Vec<OutboxEntry> {
+    let out = Vec.with_capacity<OutboxEntry>(o.entries.len())
+    for i in 0u64..o.entries.len() { out.push(o.entries[i].clone()) }
+    out
+}
+pub fn Outbox.count(o: Outbox) -> u64 { o.entries.len() }
+pub fn Outbox.data_path(o: Outbox, entry: OutboxEntry) -> str { farm_path_join(o.dir, "${jn_outbox_stem(entry)}.bin") }
+pub fn Outbox.remove(mut o: Outbox, job_id: u64, task_id: u64, lease_token: u64) -> Result<(), FarmError> needs { std.sys.Fs } {
+    match jn_outbox_find(o, job_id, task_id, lease_token) {
+        .Some(idx) => { let e = o.entries[idx].clone(); jn_remove_pair(o.dir.clone(), e)?; let _ = o.entries.try_remove(idx) },
+        .None => {},
+    }
+    .Ok(())
+}
+pub fn Outbox.clear_job(mut o: Outbox, job_id: u64) -> Result<u64, FarmError> needs { std.sys.Fs } {
+    let keep = Vec.new<OutboxEntry>(); let removed: u64 = 0u64
+    for i in 0u64..o.entries.len() {
+        let e = o.entries[i].clone()
+        if e.job_id == job_id { jn_remove_pair(o.dir.clone(), e)?; removed = removed + 1u64 } else { keep.push(e) }
+    }
+    o.entries = keep
+    .Ok(removed)
+}
+pub fn Outbox.clear_all(mut o: Outbox) -> Result<u64, FarmError> needs { std.sys.Fs } {
+    let removed = o.entries.len()
+    for i in 0u64..o.entries.len() {
+        let e = o.entries[i].clone(); jn_remove_pair(o.dir.clone(), e)?
+    }
+    o.entries.clear()
+    .Ok(removed)
+}

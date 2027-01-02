@@ -115,16 +115,17 @@ priv fn main_run() -> i32 needs {
     ba_commands.svc.core.CoreSvc,
     ba_supervisor.SupOs,
     ba_farm.FarmHost,
-    ba_farm.FarmTransport,
     ba_farm.FarmOs,
     ba_farm.CloudMock,
     ba_edit.EditOs,
     ba_edit.codec.EditMedia,
     tls.Tls,
+    crypto.Crypto,
     std.os.Libc,
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
+    std.sys.FsSys,
     std.sys.Clock,
     std.sys.Process,
     std.sys.Random,
@@ -238,16 +239,17 @@ pub fn run_daemon_body() -> u8 needs {
     ba_supervisor.SupOs,
     ba_supervisor.SupSyms,
     ba_farm.FarmHost,
-    ba_farm.FarmTransport,
     ba_farm.FarmOs,
     ba_farm.CloudMock,
     ba_edit.EditOs,
     ba_edit.codec.EditMedia,
     tls.Tls,
+    crypto.Crypto,
     std.os.Libc,
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
+    std.sys.FsSys,
     std.sys.Clock,
     std.sys.Process,
     std.sys.Random,
@@ -299,7 +301,6 @@ pub fn daemon_root_stock_macos() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
-            ba_farm.FarmTransport.P2p,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()
@@ -321,7 +322,6 @@ pub fn daemon_root_stock_macos() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
-            ba_farm.FarmTransport.P2p,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()
@@ -363,8 +363,7 @@ pub fn daemon_root_stock_linux() -> i32 {
                 ba_supervisor.SupSyms,
                 crypto.awslc.Sys,
                 crypto.awslc.Live,
-                ba_farm.FarmTransport.P2p,
-                tls.Unaudited,
+                    tls.Unaudited,
             } {
                 run_daemon_body().to_i32()
             }
@@ -386,7 +385,6 @@ pub fn daemon_root_stock_linux() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
-            ba_farm.FarmTransport.P2p,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()
@@ -428,8 +426,7 @@ pub fn daemon_root_stock_windows() -> i32 {
                 ba_supervisor.SupSyms,
                 crypto.awslc.Sys,
                 crypto.awslc.Live,
-                ba_farm.FarmTransport.P2p,
-                tls.Unaudited,
+                    tls.Unaudited,
             } {
                 run_daemon_body().to_i32()
             }
@@ -451,7 +448,6 @@ pub fn daemon_root_stock_windows() -> i32 {
             ba_supervisor.SupSyms,
             crypto.awslc.Sys,
             crypto.awslc.Live,
-            ba_farm.FarmTransport.P2p,
             tls.Unaudited,
         } {
             run_daemon_body().to_i32()

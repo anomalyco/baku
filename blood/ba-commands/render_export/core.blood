@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 namespace ba_commands.render_export
 
-pub const MAX_EXPORT_BYTES: u64 = ba_farm.MAX_SCENE_BYTES
-
 pub const ASSET_OUTSIDE_ROOT: str = "asset_outside_root"
 pub const LOCAL_ONLY: str = "local_only"
 pub const UNSUPPORTED_DRIVER: str = "unsupported_driver"
@@ -299,53 +297,57 @@ priv fn export_scene_impl(
         .Ok(s) => s,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
-    let sealed: Vec<u8> = match plan.seal(exact_bytes, scratch) {
+    let rewritten: Vec<u8> = match plan.rewrite_main(exact_bytes, scratch) {
         .Ok(b) => b,
         .Err(err) => return .Err(err),
     }
-    let sealed_len: u64 = sealed.len()
+    let main_len: u64 = rewritten.len()
     let sim_bytes: u64 = 0u64
     let with_sim: Vec<u8> = match sim_bytes_opt.clone() {
         .Some(sb) => {
             sim_bytes = sb.len()
             if !sb.is_empty() {
-                sealed.append_copy(sb)
+                rewritten.append_copy(sb)
             }
-            sealed
+            rewritten
         },
         .None => {
             if auto_sim {
                 match ba_commands.render_export.fluids.discover_local(e, frames) {
                     .Ok(.Some(local)) => {
                         let sim_root: Option<str> = if is_home { .None } else { root_opt.clone() }
-                        match ba_commands.render_export.fluids.pack_sim_bundle_with_root(sealed.view_of(), local, frames, sim_root) {
+                        match ba_commands.render_export.fluids.pack_sim_bundle_with_root(rewritten.view_of(), local, frames, sim_root) {
                             .Ok(packed) => {
-                                sim_bytes = if packed.len() > sealed_len { packed.len() - sealed_len } else { 0u64 }
+                                sim_bytes = if packed.len() > main_len { packed.len() - main_len } else { 0u64 }
                                 packed
                             },
                             .Err(ce) => return .Err(command_error_to_export(ce)),
                         }
                     },
-                    .Ok(.None) => sealed,
+                    .Ok(.None) => rewritten,
                     .Err(ce) => return .Err(command_error_to_export(ce)),
                 }
             } else {
-                sealed
+                rewritten
             }
         },
     }
+    let sealed: Vec<u8> = match plan.append_linked(with_sim, scratch) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
     let has_sim: bool = sim_bytes > 0u64
-    let digest: [u8; 32] = match ba_commands.blend_digest.sequence_digest(with_sim.view_of()) {
+    let digest: [u8; 32] = match ba_commands.blend_digest.sequence_digest(sealed.view_of()) {
         .Ok(d) => d,
         .Err(_) => return .Err(ba_commands.render_export.policy.ExportError.reason("unverified_digest")),
     }
     let final_bytes: Vec<u8> = if compress {
-        match compress_blend_zstd(with_sim.view_of(), scratch) {
+        match compress_blend_zstd(sealed.view_of(), scratch) {
             .Ok(c) => c,
             .Err(err) => return .Err(err),
         }
     } else {
-        with_sim
+        sealed
     }
     let warnings: Vec<str> = collected.warnings.clone()
     let mw = metal_texture_warnings(e)
@@ -797,9 +799,6 @@ priv fn check_export_size(len: u64) -> Result<(), QualError> {
     if len == 0u64 {
         return .Err(QualError.new(EMPTY_EXPORT))
     }
-    if len > MAX_EXPORT_BYTES {
-        return .Err(QualError.new(TOO_LARGE))
-    }
     .Ok(())
 }
 
@@ -967,11 +966,11 @@ priv fn inspect_linked_library_images(
         let lib_strict_root: Option<str> = if ctx.is_home { .None } else { ctx.root_opt.clone() }
         let bytes_res: Result<Vec<u8>, ba_commands.render_export.policy.ExportError> = if ctx.allow_baku_state_root {
             match ctx.root_opt.clone() {
-                .Some(root) => ba_commands.render_export.policy.read_verified_sandbox_asset(checked_path.clone(), root, ba_farm.MAX_SCENE_BYTES),
-                .None => ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES),
+                .Some(root) => ba_commands.render_export.policy.read_verified_sandbox_asset(checked_path.clone(), root, std.u64.MAX),
+                .None => ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, std.u64.MAX),
             }
         } else {
-            ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES)
+            ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, std.u64.MAX)
         }
         let bytes: Vec<u8> = match bytes_res {
             .Ok(b) => b,

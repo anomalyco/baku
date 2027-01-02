@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// ---------------- cohorts and profiles ----------------
+
+pub struct AbiProfile {
+    pub abi: Hash32,
+    pub profile: Hash32,
+    pub device: Device,
+}
+
+pub fn AbiProfile.valid(a: AbiProfile) -> bool {
+    !hash32_is_zero(a.abi) && !hash32_is_zero(a.profile)
+}
+
+pub fn AbiProfile.exact(a: AbiProfile, other: AbiProfile) -> bool {
+    hash32_eq(a.abi, other.abi) && hash32_eq(a.profile, other.profile) && a.device == other.device
+}
+
+pub struct Bsg1Profile {
+    pub bsg1_schema_hash: Hash32,
+    pub cycles_worker_version: u32,
+    pub ocio_hash: Hash32,
+    pub gpu: str,
+}
+
+pub fn Bsg1Profile.validate(c: Bsg1Profile) -> bool {
+    c.cycles_worker_version == 1u32
+        && !hash32_is_zero(c.ocio_hash)
+        && (c.gpu == "OPTIX" || c.gpu == "METAL" || c.gpu == "CPU")
+}
+
+// ---------------- addresses and connection telemetry ----------------
+
+pub enum Route {
+    Relay { url: str },
+    Ipv4 { octets: [u8; 4], port: u16 },
+    Ipv6 { octets: [u8; 16], port: u16 },
+}
+
+pub struct EndpointAddr {
+    pub id: Hash32,
+    pub routes: Vec<Route>,
+}
+
+@derive(Copy, Eq) pub enum PathKind {
+    Unknown,
+    Direct,
+    Relay,
+}
+
+pub fn PathKind.to_u8(k: PathKind) -> u8 {
+    match k {
+        .Unknown => 0u8,
+        .Direct => 1u8,
+        .Relay => 2u8,
+    }
+}
+
+pub fn PathKind.from_u8(v: u8) -> Option<PathKind> {
+    match v {
+        0u8 => .Some(.Unknown),
+        1u8 => .Some(.Direct),
+        2u8 => .Some(.Relay),
+        _ => .None,
+    }
+}
+
+pub fn PathKind.as_str(k: PathKind) -> str {
+    match k {
+        .Unknown => "unknown",
+        .Direct => "direct",
+        .Relay => "relay",
+    }
+}
+
+pub fn PathKind.from_str(s: str) -> Option<PathKind> {
+    match s {
+        "unknown" => .Some(.Unknown),
+        "direct" => .Some(.Direct),
+        "relay" => .Some(.Relay),
+        _ => .None,
+    }
+}
+
+pub struct RelayLimits {
+    pub max_relay_data_bytes: u64,
+    pub max_tx_buf_bytes: u64,
+    pub rate_per_sec: u64,
+    pub rate_burst: u64,
+}
+
+pub struct ConnInfo {
+    pub path: PathKind,
+    pub rtt_ms: u64,
+    pub rtt_us: u64,
+    pub path_detail: str,
+    pub srflx: str,
+    pub ice_gen: u64,
+    pub ice_restarts: u32,
+    pub direct_upgrades: u32,
+    pub relay_failovers: u32,
+    pub bytes_tx_direct: u64,
+    pub bytes_tx_relay: u64,
+    pub bytes_rx_direct: u64,
+    pub bytes_rx_relay: u64,
+    pub relay_limits: Option<RelayLimits>,
+    pub relay_paused: bool,
+    pub relay_bp_pauses: u64,
+    pub relay_bp_resumes: u64,
+    pub relay_bp_drops: u64,
+    pub relay_cwnd_bytes: u64,
+    pub relay_max_cwnd_bytes: u64,
+    pub relay_rate_limited: u64,
+    pub relay_fast_rtx: u64,
+    pub dup_frames_dropped: u64,
+    pub tx_full_count: u64,
+}
+
+pub fn ConnInfo.empty() -> ConnInfo {
+    ConnInfo {
+        path: .Unknown,
+        rtt_ms: 0u64,
+        rtt_us: 0u64,
+        path_detail: "",
+        srflx: "",
+        ice_gen: 0u64,
+        ice_restarts: 0u32,
+        direct_upgrades: 0u32,
+        relay_failovers: 0u32,
+        bytes_tx_direct: 0u64,
+        bytes_tx_relay: 0u64,
+        bytes_rx_direct: 0u64,
+        bytes_rx_relay: 0u64,
+        relay_limits: .None,
+        relay_paused: false,
+        relay_bp_pauses: 0u64,
+        relay_bp_resumes: 0u64,
+        relay_bp_drops: 0u64,
+        relay_cwnd_bytes: 0u64,
+        relay_max_cwnd_bytes: 0u64,
+        relay_rate_limited: 0u64,
+        relay_fast_rtx: 0u64,
+        dup_frames_dropped: 0u64,
+        tx_full_count: 0u64,
+    }
+}
+
+// ---------------- farm policy ----------------
+
+pub struct FarmPolicy {
+    pub loopback: bool,
+    pub relay: bool,
+    pub mdns: bool,
+    pub relay_url: str,
+    pub relay_only: bool,
+    pub stun_addr: str,
+    pub mixed: Option<bool>,
+    pub device: Option<str>,
+    pub max_scene_bytes: Option<u64>,
+    pub cache_budget_gb: Option<u64>,
+    pub cluster_id: Option<str>,
+    pub read_only: bool,
+    pub edit_projects: Vec<str>,
+    pub peer_names: Vec<(str, str)>,
+    pub control_peers: Vec<str>,
+    pub farm_peers: Vec<(str, str)>,
+}
+
+pub fn FarmPolicy.default() -> FarmPolicy {
+    FarmPolicy {
+        loopback: false,
+        relay: false,
+        mdns: false,
+        relay_url: "",
+        relay_only: false,
+        stun_addr: "",
+        mixed: .None,
+        device: .None,
+        max_scene_bytes: .None,
+        cache_budget_gb: .None,
+        cluster_id: .None,
+        read_only: false,
+        edit_projects: Vec.new<str>(),
+        peer_names: Vec.new<(str, str)>(),
+        control_peers: Vec.new<str>(),
+        farm_peers: Vec.new<(str, str)>(),
+    }
+}
+
+pub struct ExtRelease {
+    pub target: str,
+    pub url: str,
+}
+
+pub struct ExtProvenance {
+    pub id: str,
+    pub version: str,
+    pub eval_ids: Vec<str>,
+    pub source: str,
+    pub repository: str,
+    pub commit: str,
+    pub blake3: Option<Hash32>,
+    pub releases: Vec<ExtRelease>,
+}
+
+pub struct ExtRequirement {
+    pub id: str,
+    pub eval_ids: Vec<str>,
+    pub provenance: Option<ExtProvenance>,
+}
+
+pub struct ExtSource {
+    pub id: str,
+    pub source: str,
+    pub target: Option<str>,
+}
+
+pub struct InstalledExt {
+    pub id: str,
+    pub version: str,
+    pub blake3: Hash32,
+}
+
+pub struct ExtCaps {
+    pub target: str,
+    pub has_blood: bool,
+    pub installed: Vec<InstalledExt>,
+}
+
+pub struct ExtSpec {
+    pub required: Vec<ExtRequirement>,
+    pub sources: Vec<ExtSource>,
+    pub bake_actors: bool,
+}
+
+pub fn ExtSpec.empty() -> ExtSpec {
+    ExtSpec {
+        required: Vec.new<ExtRequirement>(),
+        sources: Vec.new<ExtSource>(),
+        bake_actors: false,
+    }
+}
+
+pub struct RemoteRunSpec {
+    pub session_id: str,
+    pub keep_session: bool,
+    pub reset: bool,
+    pub entry_mode: EntryMode,
+    pub entry: str,
+    pub rel_cwd: str,
+    pub inputs: Vec<str>,
+    pub args: Vec<(str, str)>,
+    pub denoise: bool,
+    pub include_qa: bool,
+    pub bake_actors: bool,
+    pub frames: Vec<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub samples: Option<u32>,
+    pub file_format: Option<str>,
+    pub film_transparent: Option<bool>,
+    pub engine: Option<str>,
+    pub preferred_seeder: Option<Hash32>,
+    pub require_preferred_seeder: bool,
+    pub provider: str,
+    pub preset: str,
+    pub volume_id: str,
+    pub extensions: ExtSpec,
+}
+
+pub struct RemoteFrameSlice {
+    pub frame: i32,
+    pub manifest_descriptor: Vec<u8>,
+    pub manifest_sha256: Hash32,
+    pub logical_bytes: u64,
+    pub sample_bytes: u64,
+}
+
+pub struct RemoteSimSlices {
+    pub base_manifest_descriptor: Vec<u8>,
+    pub base_manifest_sha256: Hash32,
+    pub base_logical_bytes: u64,
+    pub frames: Vec<RemoteFrameSlice>,
+}
+
+pub struct RemoteSceneMeta {
+    pub width: u32,
+    pub height: u32,
+    pub percentage: u32,
+    pub samples: u32,
+    pub device: Device,
+    pub frame_start: i32,
+    pub frame_end: i32,
+    pub fps: f32,
+    pub engine: str,
+    pub file_format: str,
+    pub color_mode: str,
+    pub color_depth: str,
+    pub film_transparent: bool,
+    pub packed_frames: Vec<i32>,
+    pub has_sim_bundle: bool,
+    pub sim_bytes: u64,
+    pub blend_bytes: u64,
+    pub raw_scene_len: u64,
+    pub raw_scene_sha256: Hash32,
+    pub has_ext_envelope: bool,
+    pub required_extensions: Vec<ExtRequirement>,
+    pub warnings: Vec<str>,
+}
+
+pub struct RemoteScenePin {
+    pub manifest_descriptor: Vec<u8>,
+    pub manifest_sha256: Hash32,
+    pub logical_bytes: u64,
+    pub seeder_id: Hash32,
+    pub shared_volume: bool,
+    pub volume_id: str,
+    pub provider: str,
+    pub preset: str,
+    pub meta: RemoteSceneMeta,
+    pub input_bytes_uploaded: u64,
+    pub input_cache_hit_bytes: u64,
+    pub cas_new_bytes: u64,
+    pub cas_reused_bytes: u64,
+    pub sim_slices: Option<RemoteSimSlices>,
+}
+
+pub struct RemoteRunOk {
+    pub pin: RemoteScenePin,
+    pub stdout: str,
+    pub artifact_hash: str,
+    pub cache_hit: bool,
+    pub compile_ms: u64,
+    pub exec_ms: u64,
+    pub pack_ms: u64,
+    pub qa_summary: str,
+}
+
+pub struct RemoteRunErr {
+    pub error_code: str,
+    pub message: str,
+    pub hint: str,
+    pub stdout: str,
+}
+
+pub enum RemoteRunResult {
+    Ok { ok: RemoteRunOk },
+    Err { err: RemoteRunErr },
+}

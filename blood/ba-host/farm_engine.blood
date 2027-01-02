@@ -194,13 +194,10 @@ priv fn fe_decode_device(code: u8) -> Result<ba_farm.Device, str> {
 }
 
 priv fn fe_decode_product(code: u8) -> Result<ba_farm.Product, str> {
-    if code == 0u8 {
-        return .Ok(.Sequence)
+    match ba_farm.Product.from_u8(code) {
+        .Some(p) => .Ok(p),
+        .None => .Err("invalid product code ${code} in farm engine payload".clone()),
     }
-    if code == 1u8 {
-        return .Ok(.Tile)
-    }
-    .Err("invalid product code ${code} in farm engine payload".clone())
 }
 
 priv fn fe_read_u8(payload: [u8], pos: u64, what: str) -> Result<(u8, u64), str> {
@@ -316,7 +313,7 @@ priv fn fe_validate_frame(frame: [u8], dims: [u32; 2], fmt: ba_commands.render.f
 // ---------------------------------------------------------------------------
 
 priv fn fe_farm_unit_format(e: ba_commands.dom.NativeEngine, product: ba_farm.Product) -> ba_commands.render.farm.FarmFrameFormat {
-    if product == .Tile {
+    if product == .Tile || product == .ContactSheet {
         return .Png
     }
     match e.rna_get_value("scene.render.image_settings.file_format") {

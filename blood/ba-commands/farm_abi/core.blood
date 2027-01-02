@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT
 namespace ba_commands.farm_abi
 
-pub const MAX_PEERS: u64 = ba_farm.MAX_PEERS
 pub const MAX_SIDE: u32 = ba_farm.MAX_SIDE
-pub const WORKER_FILE_BYTES: u64 = ba_farm.WORKER_FILE_BYTES
-pub const WORKER_SCRATCH_BYTES: u64 = ba_farm.WORKER_SCRATCH_BYTES
-pub const MAX_SCENE_BYTES: u64 = ba_farm.MAX_SCENE_BYTES
 pub const linked_MAX_INDEX: u64 = 2097152u64
 
 pub struct Worker {
@@ -375,7 +371,7 @@ pub fn linked_portable(name: str) -> bool {
 }
 
 pub fn linked_validate(idx: ba_farm.LinkedIndex, payload: u64) -> Result<(), str> {
-    if idx.files.len() == 0u64 || idx.files.len() > ba_farm.linked_MAX_FILES.to_u64() || payload > ba_farm.MAX_SCENE_BYTES {
+    if idx.files.len() == 0u64 {
         return .Err("invalid asset count or size")
     }
     let names: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()

@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Farm IPC client, capability handshake, packed BFC1 14-byte frames and
+// BFI1 10-byte frames shared with the Home session server and cloud-forward.
+
+pub const ipc_BFC1_MAGIC: [u8; 4] = [0x42u8, 0x46u8, 0x43u8, 0x31u8]
+pub const ipc_TAG_SESSION_CHECK: u8 = 1u8; pub const ipc_TAG_PREFLIGHT_EXT: u8 = 2u8; pub const ipc_TAG_ROSTER: u8 = 3u8; pub const ipc_TAG_QUEUE_WORKER: u8 = 4u8
+pub const ipc_TAG_RELEASE_WAITER: u8 = 5u8; pub const ipc_TAG_LOCAL_ONLY: u8 = 6u8; pub const ipc_TAG_INELIGIBLE: u8 = 7u8; pub const ipc_TAG_RECORD_CANCELLED: u8 = 8u8
+pub const ipc_TAG_START: u8 = 10u8; pub const ipc_TAG_START_REPLY: u8 = 11u8; pub const ipc_TAG_RENDER: u8 = 12u8; pub const ipc_TAG_PIXELS: u8 = 13u8
+pub const ipc_TAG_VERIFIED: u8 = 14u8; pub const ipc_TAG_HEARTBEAT: u8 = 15u8; pub const ipc_TAG_RENDERED: u8 = 16u8; pub const ipc_TAG_COMPLETE: u8 = 17u8
+pub const ipc_TAG_CLIENT_PUBLISHED: u8 = 18u8; pub const ipc_TAG_PUBLISHED_ACK: u8 = 19u8; pub const ipc_TAG_CLIENT_HEARTBEAT: u8 = 20u8; pub const ipc_TAG_RENDER_FAILED: u8 = 21u8
+pub const ipcb_IPC_MAGIC: [u8; 4] = [0x42u8, 0x46u8, 0x49u8, 0x31u8]
+pub const ipcb_TAG_REMOTE_RUN: u8 = 1u8; pub const ipcb_TAG_START_REMOTE: u8 = 2u8; pub const ipcb_TAG_PULL_SCENE: u8 = 3u8; pub const ipcb_TAG_PUBLISHED: u8 = 4u8
+pub const ipcb_TAG_CLIENT_ALIVE: u8 = 5u8; pub const ipcb_TAG_UPLOAD_READY: u8 = 100u8; pub const ipcb_TAG_HEARTBEAT: u8 = 101u8; pub const ipcb_TAG_REMOTE_RUN_DONE: u8 = 102u8
+pub const ipcb_TAG_VERIFIED_FRAME: u8 = 103u8; pub const ipcb_TAG_RENDERED: u8 = 104u8; pub const ipcb_TAG_COMPLETE: u8 = 105u8; pub const ipcb_TAG_REFUSED: u8 = 106u8
+pub const ipcb_TAG_SCENE_CHUNK: u8 = 107u8; pub const ipcb_TAG_PULL_DONE: u8 = 108u8
+priv const ip_VERSION: u8 = 1u8
+priv const ip_HEADER_LEN: u64 = 14u64
+priv const ip_POLL_SLICE_MS: i32 = 100i32
+priv const ip_PROV_MAGIC: [u8; 8] = b"BAEXTM01"
+
+pub struct BrokerStart {
+    pub kind: u8,
+    pub run_id: Option<Id16>,
+    pub reason: str,
+    pub detail: str,
+    pub hint: str,
+    pub required: u64,
+    pub available: u64,
+    pub worker: str = "",
+    pub error_code: str = "",
+    pub has_capacity: bool = false,
+}
+pub struct IpcStream { pub fd: i32, pub is_local: bool }
+pub struct IpcClient { pub root: str, pub session: str, pub stream: IpcStream }
+pub enum IpcReply {
+    Workers(Roster),
+    Queued(Option<u64>),
+    Refused(BrokerRefusal),
+    Local(str),
+    DiskFull(u64, u64),
+    Upload(Id16),
+    Render(Id16, Unit),
+    Verified(Unit, u64, u64, u32, Vec<u8>),
+    Heartbeat(u64, u64, u32),
+    Complete(Option<Device>, Option<BrokerRefusal>),
+    Rendered(Option<Device>, Option<BrokerRefusal>),
+}
+priv struct ip_Frame { pub tag: u8, pub id: u32, pub body: Vec<u8> }
+priv struct ip_StartReq {
+    pub scope: Hash32, pub session: str, pub generation: Option<Id16>, pub permit_raw: str,
+    pub waiter: Option<Id16>, pub spec: RunSpec, pub scene_label: Option<str>, pub scene_len: u64,
+}
+priv struct ip_RemoteRunReq {
+    pub scope: Hash32, pub session: str, pub generation: Option<Id16>, pub permit_raw: str,
+    pub worker: Option<str>, pub spec_bytes: Vec<u8>, pub bundle_len: u64,
+}
+priv struct ip_StartRemoteReq {
+    pub scope: Hash32, pub generation: Option<Id16>, pub permit_raw: str, pub waiter: Option<Id16>,
+    pub scene_label: Option<str>, pub spec_bytes: Vec<u8>, pub pin_bytes: Vec<u8>,
+}
+priv struct ip_PullSceneReq {
+    pub scope: Hash32, pub session: str, pub generation: Option<Id16>, pub permit_raw: str, pub pin_bytes: Vec<u8>,
+}
+priv struct ip_Permit { pub permit_id: Id16, pub skip_home: bool, pub cloud_only: bool, pub forward: bool }
+
+priv fn ip_fail(kind: FarmErrKind, msg: str) -> FarmError { farm_err_at(kind, msg, "farm IPC", "Check the farm broker and retry.") }
+priv fn ip_proto(msg: str) -> FarmError { farm_err_at(.Protocol, msg, "farm IPC", "Use matching broker and client builds.") }
+priv fn ip_io_err(what: str, rc: i32) -> FarmError needs { FarmOs } {
+    let e = FosError.from_rc(what, rc); farm_err_at(.Io, "${what}: ${e.msg}", "farm IPC socket", "Check that the farm broker is running and retry.")
+}
+priv fn ip_read_exact(fd: i32, mut buf: [u8], timeout_ms: i32, eof_ok: bool) -> bool needs { FarmOs } fails { FarmError } {
+    let off = 0u64; while off < buf.len() {
+        let n = 0u64; let rc = FarmOs.fd_read(fd, mut buf[off..], timeout_ms, mut n); if rc != 0i32 {
+            if rc == FOS_TIMEOUT { fail farm_err_at(.Timeout, "timed out reading farm IPC socket", "read farm IPC socket", "Retry the request.") }
+            if rc == FOS_EOF && off == 0u64 && eof_ok { return false }
+            fail ip_io_err("read farm IPC socket", rc)
+        }
+        if n == 0u64 {
+            if off == 0u64 && eof_ok { return false }
+            fail farm_err_at(.Closed, "farm IPC peer closed the connection mid-message", "read farm IPC socket", "Reconnect and retry.")
+        }
+        off = off + n
+    }
+    true
+}
+priv fn ip_write_all(fd: i32, data: [u8], timeout_ms: i32) -> () needs { FarmOs } fails { FarmError } {
+    let off = 0u64; while off < data.len() {
+        let n = 0u64; let rc = FarmOs.fd_write(fd, data[off..data.len()], timeout_ms, mut n); if rc != 0i32 { fail ip_io_err("write farm IPC socket", rc) }
+        if n == 0u64 { fail ip_fail(.Closed, "farm IPC peer stopped accepting socket bytes") }
+        off = off + n
+    }
+}
+
+pub fn ipc_connect(path: str) -> IpcStream needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let fd = try { fos_unix_connect(path.clone(), -1i32)? } catch {
+        FosError { msg, .. } => fail ip_fail(.Io, "connect to farm IPC socket: ${msg}"),
+    }
+    let uid = 0u32; let pid = 0u32; let prc = FarmOs.unix_peer(fd, mut uid, mut pid); if prc == 0i32 && uid != FarmOs.geteuid() {
+        let _ = FarmOs.fd_close(fd); fail ip_fail(.Auth, "wrong peer on farm IPC socket: peer uid ${uid}")
+    }
+    let cap_path = cap_path_for(path.clone()); let cap_res = cap_read(cap_path.clone()); let cap = match cap_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = FarmOs.fd_close(fd); fail e },
+    }
+    let wr = try { ip_write_all(fd, cap, -1i32)?; true } catch {
+        FarmError { kind, message, where_at, fix } => { let _ = FarmOs.fd_close(fd); fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix } },
+    }
+    let _ = wr; IpcStream { fd: fd, is_local: true }
+}
+pub fn ipc_close(s: IpcStream) needs { FarmOs } { let _ = FarmOs.fd_close(s.fd) }
+pub fn ipc_raw_read(s: view IpcStream, n: u64) -> Vec<u8> needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if n == 0u64 { return Vec.new<u8>() }
+    let out = Vec.filled(n, 0u8); let _ = ip_read_exact(s.fd, mut out, -1i32, false)?; out
+}
+pub fn ipc_raw_write(s: view IpcStream, bytes: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    if bytes.len() == 0u64 { return }
+    ip_write_all(s.fd, bytes, -1i32)?
+}
+priv fn ip_frame_write(s: view IpcStream, tag: u8, id: u32, body: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    if body.len() > 4294967295u64 { fail ip_fail(.Protocol, "BFC1 frame body exceeds the 32-bit length field") }
+    let h = BinWriter.with_capacity(ip_HEADER_LEN + body.len()); h.raw(ipc_BFC1_MAGIC); h.u8(ip_VERSION); h.u8(tag); h.u32_le(id); h.u32_le(body.len().to_u32()); h.raw(body)
+    let frame = h.finish(); ip_write_all(s.fd, frame.view_of(), -1i32)?
+}
+priv fn ip_frame_read(s: view IpcStream) -> Option<ip_Frame> needs { FarmOs } fails { FarmError } {
+    let hdr = Vec.filled(ip_HEADER_LEN, 0u8); if !ip_read_exact(s.fd, mut hdr, -1i32, true)? { return .None }
+    if !std.bytes.eq(hdr[0u64..4u64], ipc_BFC1_MAGIC) { fail ip_proto("invalid farm IPC frame magic: expected BFC1") }
+    if hdr[4u64] != ip_VERSION { fail ip_proto("unsupported BFC1 version ${hdr[4u64].to_u64()}") }
+    let tag = hdr[5u64]; let id = std.bytes.load_u32_le(hdr.view_of(), 6u64); let len = std.bytes.load_u32_le(hdr.view_of(), 10u64).to_u64(); let body = Vec.filled(len, 0u8)
+    if len > 0u64 { let _ = ip_read_exact(s.fd, mut body, -1i32, false)? }
+    .Some(ip_Frame { tag: tag, id: id, body: body })
+}
+priv fn ip_wait_frame_for(s: view IpcStream, timeout_ms: u64) -> Option<ip_Frame> needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let deadline = now_mono_ms() + timeout_ms; loop {
+        let now = now_mono_ms(); if now >= deadline { return .None }
+        let left = deadline - now; let slice = if left < 100u64 { left.to_i32() } else { ip_POLL_SLICE_MS }
+        let pr = FarmOs.fd_poll(s.fd, FOS_POLL_IN, slice); if pr == 0i32 { continue }
+        if pr < 0i32 { fail ip_io_err("poll farm IPC socket", pr) }
+        let fr = ip_frame_read(s)?; match fr {
+            .Some(f) => return .Some(f),
+            .None => fail ip_fail(.Closed, "farm broker closed the connection"),
+        }
+    }
+    .None
+}
+
+pub fn ipcb_header_encode(tag: u8, len: u32) -> Vec<u8> needs {} {
+    let w = BinWriter.with_capacity(10u64); w.raw(ipcb_IPC_MAGIC); w.u8(ip_VERSION); w.u8(tag); w.u32_le(len); w.finish()
+}
+pub fn ipcb_header_decode(tail: [u8]) -> (u8, u32) fails { FarmError } {
+    match ip_ipcb_decode(tail) { .Ok(v) => v, .Err(m) => fail ip_proto(m) }
+}
+priv fn ip_ipcb_decode(tail: [u8]) -> Result<(u8, u32), str> {
+    if tail.len() == 6u64 {
+        if tail[0u64] != ip_VERSION { return .Err("unsupported BFI1 version ${tail[0u64].to_u64()}") }
+        .Ok((tail[1u64], std.bytes.load_u32_le(tail, 2u64)))
+    } else if tail.len() == 10u64 {
+        if !std.bytes.eq(tail[0u64..4u64], ipcb_IPC_MAGIC) { return .Err("invalid BFI1 magic: expected BFI1") }
+        if tail[4u64] != ip_VERSION { return .Err("unsupported BFI1 version ${tail[4u64].to_u64()}") }
+        .Ok((tail[5u64], std.bytes.load_u32_le(tail, 6u64)))
+    } else {
+        .Err("BFI1 header tail must be 6 or 10 bytes, got ${tail.len()}")
+    }
+}
+
+priv fn ip_w_opt_id(mut w: BinWriter, v: Option<Id16>) {
+    match v { .Some(x) => { w.u8(1u8); w.raw(x.raw) }, .None => w.u8(0u8) }
+}
+priv fn ip_w_opt_str(mut w: BinWriter, v: Option<str>) {
+    match v { .Some(x) => { w.u8(1u8); w.lp_str(x) }, .None => w.u8(0u8) }
+}
+priv fn ip_r_opt_id(mut c: BinCur) -> Result<Option<Id16>, str> {
+    let tag = c.u8()?; if tag == 0u8 { return .Ok(.None) }
+    if tag != 1u8 { return .Err("invalid optional id tag ${tag}") }
+    .Ok(.Some(Id16 { raw: c.bytes16()? }))
+}
+priv fn ip_r_opt_str(mut c: BinCur) -> Result<Option<str>, str> {
+    let tag = c.u8()?; if tag == 0u8 { return .Ok(.None) }
+    if tag != 1u8 { return .Err("invalid optional string tag ${tag}") }
+    .Ok(.Some(c.lp_str()?))
+}
+priv fn ip_recipe_w(mut w: BinWriter, r: Recipe) {
+    w.u8(Product.to_u8(r.product)); w.u8(Device.to_u8(r.device)); w.u32_le(r.width); w.u32_le(r.height); w.u32_le(r.percentage); w.u32_le(r.samples)
+}
+priv fn ip_recipe_r(mut c: BinCur) -> Result<Recipe, str> {
+    let p = Product.from_u8(c.u8()?); let .Some(product) = p else { return .Err("unknown recipe product code") }
+    let d = Device.from_u8(c.u8()?); let .Some(device) = d else { return .Err("unknown recipe device code") }
+    .Ok(Recipe { product: product, device: device, width: c.u32_le()?, height: c.u32_le()?, percentage: c.u32_le()?, samples: c.u32_le()? })
+}
+priv fn ip_unit_w(mut w: BinWriter, u: Unit) { w.u32_le(u.ordinal); w.i32_le(u.frame); w.u32_le(u.recipe_index) }
+priv fn ip_unit_r(mut c: BinCur) -> Result<Unit, str> { .Ok(Unit { ordinal: c.u32_le()?, frame: c.i32_le()?, recipe_index: c.u32_le()? }) }
+priv fn ip_device_r(mut c: BinCur) -> Result<Device, str> {
+    let code = c.u8()?; let d = Device.from_u8(code); match d { .Some(v) => .Ok(v), .None => .Err("unknown device code ${code.to_u64()}") }
+}
+priv fn ip_refusal_w(mut w: BinWriter, r: BrokerRefusal) {
+    w.lp_str(r.reason); w.lp_str(r.detail); w.lp_str(r.hint); w.lp_str(r.worker); w.lp_str(r.error_code); w.bool(r.has_capacity)
+    if r.has_capacity { w.u64_le(r.required_bytes); w.u64_le(r.available_bytes) }
+}
+priv fn ip_refusal_r(mut c: BinCur) -> Result<BrokerRefusal, str> {
+    let reason = c.lp_str()?; let detail = c.lp_str()?; let hint = c.lp_str()?; let worker = if c.remaining() > 0u64 { c.lp_str()? } else { "" }
+    let error_code = if c.remaining() > 0u64 { c.lp_str()? } else { "" }
+    let has_cap = if c.remaining() > 0u64 { c.bool()? } else { false }
+    let req_b = if has_cap { c.u64_le()? } else { 0u64 }
+    let avail_b = if has_cap { c.u64_le()? } else { 0u64 }
+    .Ok(BrokerRefusal { reason: reason, detail: detail, hint: hint, worker: worker, error_code: error_code,
+        has_capacity: has_cap, required_bytes: req_b, available_bytes: avail_b, matches: Vec.new<str>() })
+}
+priv fn ip_outcome_w(mut w: BinWriter, dev: Option<Device>, refu: Option<BrokerRefusal>) {
+    match dev { .Some(d) => { w.u8(1u8); w.u8(Device.to_u8(d)) }, .None => w.u8(0u8) }
+    match refu { .Some(r) => { w.u8(1u8); ip_refusal_w(mut w, r) }, .None => w.u8(0u8) }
+}
+priv fn ip_outcome_r(mut c: BinCur) -> Result<(Option<Device>, Option<BrokerRefusal>), str> {
+    let has_dev = c.bool()?; let dev: Option<Device> = if has_dev { .Some(ip_device_r(mut c)?) } else { .None }
+    let has_ref = c.bool()?; let refu: Option<BrokerRefusal> = if has_ref { .Some(ip_refusal_r(mut c)?) } else { .None }
+    .Ok((dev, refu))
+}
+priv fn ip_start_reply_enc(bs: BrokerStart) -> Vec<u8> {
+    let w = BinWriter.with_capacity(128u64); w.u8(bs.kind); if bs.kind == 0u8 { let rid = bs.run_id ?? ZERO_ID16; w.raw(rid.raw) }
+    else if bs.kind == 1u8 { w.lp_str(bs.reason) }
+    else if bs.kind == 2u8 {
+        w.lp_str(bs.reason); w.lp_str(bs.detail); w.lp_str(bs.hint); w.lp_str(bs.worker); w.lp_str(bs.error_code); w.bool(bs.has_capacity)
+        if bs.has_capacity { w.u64_le(bs.required); w.u64_le(bs.available) }
+    } else if bs.kind == 3u8 { w.u64_le(bs.required); w.u64_le(bs.available) }
+    else { w.lp_str(bs.reason) }
+    w.finish()
+}
+priv fn ip_start_reply_r(body: [u8]) -> Result<BrokerStart, str> {
+    let c = BinCur.new(body); let kind = c.u8()?; if kind == 0u8 {
+        let raw = c.bytes16()?; c.finish()?
+        return .Ok(BrokerStart { kind: 0u8, run_id: .Some(Id16 { raw: raw }), reason: "", detail: "", hint: "", required: 0u64, available: 0u64 })
+    }
+    if kind == 1u8 {
+        let reason = c.lp_str()?; c.finish()?; return .Ok(BrokerStart { kind: 1u8, run_id: .None, reason: reason, detail: "", hint: "", required: 0u64, available: 0u64 })
+    }
+    if kind == 2u8 {
+        let reason = c.lp_str()?; let detail = c.lp_str()?; let hint = c.lp_str()?; let worker = if c.remaining() > 0u64 { c.lp_str()? } else { "" }
+        let error_code = if c.remaining() > 0u64 { c.lp_str()? } else { "" }
+        let has_cap = if c.remaining() > 0u64 { c.bool()? } else { false }
+        let req_b = if has_cap { c.u64_le()? } else { 0u64 }
+        let avail_b = if has_cap { c.u64_le()? } else { 0u64 }
+        c.finish()?; return .Ok(BrokerStart { kind: 2u8, run_id: .None, reason: reason, detail: detail, hint: hint,
+            required: req_b, available: avail_b, worker: worker, error_code: error_code, has_capacity: has_cap })
+    }
+    if kind == 3u8 {
+        let required = c.u64_le()?; let available = c.u64_le()?; c.finish()?
+        return .Ok(BrokerStart { kind: 3u8, run_id: .None, reason: "", detail: "", hint: "", required: required, available: available })
+    }
+    .Err("unknown START_REPLY kind ${kind.to_u64()}")
+}
+priv fn ip_start_body_enc(session: str, scope: Hash32, generation: Option<Id16>, permit: Option<str>,
+    waiter: Option<Id16>, spec: RunSpec, scene_label: Option<str>, scene_len: u64) -> Vec<u8> {
+    let w = BinWriter.with_capacity(512u64); w.raw(scope.raw); w.lp_str(session); ip_w_opt_id(mut w, generation)
+    match permit { .Some(p) => { w.u8(1u8); w.lp_str(p) }, .None => w.u8(0u8) }
+    ip_w_opt_id(mut w, waiter); ip_w_opt_str(mut w, spec.worker); ip_w_opt_str(mut w, spec.job); w.u8(Calibration.to_u8(spec.calibration)); ip_recipe_w(mut w, spec.recipe)
+    w.u32_le(spec.frames.len().to_u32()); let fi = 0u64; while fi < spec.frames.len() { w.i32_le(spec.frames[fi]); fi = fi + 1u64 }
+    w.u32_le(spec.chunk_size); ip_w_opt_str(mut w, scene_label); wire_ext_spec_encode(mut w, spec.extensions); w.u64_le(scene_len); w.finish()
+}
+priv fn ip_start_decode(body: [u8]) -> Result<ip_StartReq, str> {
+    let c = BinCur.new(body); let sraw = c.bytes32()?; let session = c.lp_str()?; let generation = ip_r_opt_id(mut c)?; let has_permit = c.u8()?
+    if has_permit > 1u8 { return .Err("invalid START permit flag") }
+    let permit_raw = if has_permit == 1u8 { c.lp_str()? } else { "" }
+    let waiter = ip_r_opt_id(mut c)?; let worker = ip_r_opt_str(mut c)?; let job = ip_r_opt_str(mut c)?; let cal_code = c.u8()?; let cal = Calibration.from_u8(cal_code)
+    let .Some(calibration) = cal else { return .Err("unknown calibration code ${cal_code.to_u64()}") }
+    let recipe = ip_recipe_r(mut c)?; let fcount = c.u32_le()?.to_u64(); if fcount > c.remaining() / 4u64 { return .Err("truncated START frames") }
+    let frames = Vec.with_capacity<i32>(fcount); let fi = 0u64; while fi < fcount { frames.push(c.i32_le()?); fi = fi + 1u64 }
+    let chunk_size = c.u32_le()?; let scene_label = ip_r_opt_str(mut c)?; let extensions = wire_ext_spec_decode(mut c)?; let scene_len = c.u64_le()?; c.finish()?
+    .Ok(ip_StartReq { scope: Hash32 { raw: sraw }, session: session.clone(), generation: generation, permit_raw: permit_raw,
+        waiter: waiter, spec: RunSpec { worker: worker, calibration: calibration, session: session, job: job, recipe: recipe,
+            frames: frames, chunk_size: chunk_size, extensions: extensions }, scene_label: scene_label, scene_len: scene_len })
+}
+priv fn ip_remote_run_decode(body: [u8]) -> Result<ip_RemoteRunReq, str> {
+    let c = BinCur.new(body); let sraw = c.bytes32()?; let session = c.lp_str()?; let generation = ip_r_opt_id(mut c)?
+    let permit_raw = c.lp_str()?; let worker = ip_r_opt_str(mut c)?; let spec_bytes = c.lp_bytes()?; let bundle_len = c.u64_le()?; c.finish()?
+    .Ok(ip_RemoteRunReq { scope: Hash32 { raw: sraw }, session: session, generation: generation, permit_raw: permit_raw,
+        worker: worker, spec_bytes: spec_bytes, bundle_len: bundle_len })
+}
+priv fn ip_start_remote_decode(body: [u8]) -> Result<ip_StartRemoteReq, str> {
+    let c = BinCur.new(body); let sraw = c.bytes32()?; let generation = ip_r_opt_id(mut c)?; let permit_raw = c.lp_str()?
+    let waiter = ip_r_opt_id(mut c)?; let scene_label = ip_r_opt_str(mut c)?; let spec_bytes = c.lp_bytes()?; let pin_bytes = c.lp_bytes()?; c.finish()?
+    .Ok(ip_StartRemoteReq { scope: Hash32 { raw: sraw }, generation: generation, permit_raw: permit_raw, waiter: waiter,
+        scene_label: scene_label, spec_bytes: spec_bytes, pin_bytes: pin_bytes })
+}
+priv fn ip_pull_scene_decode(body: [u8]) -> Result<ip_PullSceneReq, str> {
+    let c = BinCur.new(body); let sraw = c.bytes32()?; let session = c.lp_str()?; let generation = ip_r_opt_id(mut c)?
+    let permit_raw = c.lp_str()?; let pin_bytes = c.lp_bytes()?; c.finish()?
+    .Ok(ip_PullSceneReq { scope: Hash32 { raw: sraw }, session: session, generation: generation, permit_raw: permit_raw, pin_bytes: pin_bytes })
+}
+priv fn ip_permit_parse(raw: str) -> Option<ip_Permit> {
+    if raw.len() == 0u64 { return .None }
+    let skip_home = false; let cloud_only = false; let forward = false; let rest = if std.text.starts_with(raw.clone(), "cloud-forward:") {
+        skip_home = true; cloud_only = true; forward = true; raw[14u64..raw.len()].clone()
+    } else if std.text.starts_with(raw.clone(), "cloud-only:") {
+        skip_home = true; cloud_only = true; raw[11u64..raw.len()].clone()
+    } else if std.text.starts_with(raw.clone(), "cloud:") {
+        raw[6u64..raw.len()].clone()
+    } else { raw.clone() }
+    if !is_lower_hex_exact(rest.clone(), 32u64) { return .None }
+    let idr = hex_decode_16(rest); let raw16 = match idr { .Ok(v) => v, .Err(_) => return .None }
+    .Some(ip_Permit { permit_id: Id16 { raw: raw16 }, skip_home: skip_home, cloud_only: cloud_only, forward: forward })
+}
+priv fn ip_prov_enc(p: ExtProvenance) -> Vec<u8> {
+    let w = BinWriter.with_capacity(96u64); w.raw(ip_PROV_MAGIC); w.u32_le(1u32); w.u32_le(1u32); w.lp_str(p.id); w.lp_str(p.version); let evals = p.eval_ids.clone()
+    evals.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let uniq = Vec.new<str>(); for i in 0..evals.len() { if uniq.len() == 0u64 || uniq[uniq.len() - 1u64] != evals[i] { uniq.push(evals[i].clone()) } }
+    w.u32_le(uniq.len().to_u32()); let i = 0u64; while i < uniq.len() { w.lp_str(uniq[i]); i = i + 1u64 }
+    w.lp_str(p.source); w.lp_str(p.repository); w.lp_str(p.commit); match p.blake3 { .Some(h) => { w.u8(1u8); w.bytes32(h.raw) }, .None => w.u8(0u8) }
+    let rels = p.releases.clone(); rels.sort_by { a, b => if a.target < b.target { .Less } else if a.target > b.target { .Greater } else { .Equal } }
+    w.u32_le(rels.len().to_u32()); let k = 0u64; while k < rels.len() { w.lp_str(rels[k].target); w.lp_str(rels[k].url); k = k + 1u64 }
+    w.finish()
+}
+priv fn ip_prov_dec(bytes: [u8]) -> Result<ExtProvenance, str> {
+    let c = BinCur.new(bytes); if !std.bytes.eq(c.take(8u64)?, ip_PROV_MAGIC) { return .Err("invalid BAEXTM01 magic") }
+    let ver = c.u32_le()?; if ver != 1u32 { return .Err("unsupported BAEXTM01 version ${ver}") }
+    let count = c.u32_le()?; if count != 1u32 { return .Err("expected single BAEXTM01 provenance record") }
+    let id = c.lp_str()?; let version = c.lp_str()?; let ec = c.u32_le()?.to_u64(); if ec > c.remaining() / 4u64 { return .Err("truncated BAEXTM01 eval_ids") }
+    let eval_ids = Vec.with_capacity<str>(ec); let i = 0u64; while i < ec { eval_ids.push(c.lp_str()?); i = i + 1u64 }
+    let source = c.lp_str()?; let repository = c.lp_str()?; let commit = c.lp_str()?; let hf = c.u8()?
+    let blake: Option<Hash32> = if hf == 0u8 { .None } else if hf == 1u8 { .Some(Hash32 { raw: c.bytes32()? }) } else { return .Err("invalid BAEXTM01 blake3 flag") }
+    let rc = c.u32_le()?.to_u64(); if rc > c.remaining() / 8u64 { return .Err("truncated BAEXTM01 releases") }
+    let releases = Vec.with_capacity<ExtRelease>(rc); let k = 0u64
+    while k < rc { let t = c.lp_str()?; let u = c.lp_str()?; releases.push(ExtRelease { target: t, url: u }); k = k + 1u64 }
+    c.finish()?
+    .Ok(ExtProvenance { id: id, version: version, eval_ids: eval_ids, source: source, repository: repository, commit: commit,
+        blake3: blake, releases: releases })
+}
+priv fn ip_ext_req_w(mut w: BinWriter, req: ExtRequirement) {
+    w.lp_str(req.id); w.u32_le(req.eval_ids.len().to_u32()); let i = 0u64; while i < req.eval_ids.len() { w.lp_str(req.eval_ids[i]); i = i + 1u64 }
+    match req.provenance { .Some(p) => { w.u8(1u8); w.lp_bytes(ip_prov_enc(p)) }, .None => w.u8(0u8) }
+}
+priv fn ip_ext_req_r(mut c: BinCur) -> Result<ExtRequirement, str> {
+    let id = c.lp_str()?; let ec = c.u32_le()?.to_u64(); if ec > c.remaining() / 4u64 { return .Err("truncated extension requirement eval_ids") }
+    let eval_ids = Vec.with_capacity<str>(ec); let i = 0u64; while i < ec { eval_ids.push(c.lp_str()?); i = i + 1u64 }
+    let hp = c.u8()?; if hp > 1u8 { return .Err("invalid extension provenance flag") }
+    let prov: Option<ExtProvenance> = if hp == 1u8 { .Some(ip_prov_dec(c.lp_bytes()?.view_of())?) } else { .None }
+    .Ok(ExtRequirement { id: id, eval_ids: eval_ids, provenance: prov })
+}
+priv fn ip_ext_src_w(mut w: BinWriter, s: ExtSource) { w.lp_str(s.id); w.lp_str(s.source); ip_w_opt_str(mut w, s.target) }
+priv fn ip_ext_src_r(mut c: BinCur) -> Result<ExtSource, str> {
+    let id = c.lp_str()?; let source = c.lp_str()?; let target = ip_r_opt_str(mut c)?
+    .Ok(ExtSource { id: id, source: source, target: target })
+}
+priv fn ip_caps_enc(x: ExtCaps) -> Vec<u8> {
+    let w = BinWriter.with_capacity(32u64); w.u8(1u8); w.bool(x.has_blood); w.lp_str(x.target); w.u32_le(x.installed.len().to_u32())
+    let i = 0u64; while i < x.installed.len() { let e = x.installed[i]; w.lp_str(e.id); w.lp_str(e.version); w.bytes32(e.blake3.raw); i = i + 1u64 }
+    w.finish()
+}
+priv fn ip_caps_dec(bytes: [u8]) -> Result<ExtCaps, str> {
+    let c = BinCur.new(bytes); let ver = c.u8()?; if ver != 1u8 { return .Err("unsupported ExtCaps version ${ver.to_u64()}") }
+    let has_blood = c.bool()?; let target = c.lp_str()?; let n = c.u32_le()?.to_u64(); if n > c.remaining() / 40u64 { return .Err("truncated ExtCaps installed list") }
+    let installed = Vec.with_capacity<InstalledExt>(n); let i = 0u64; while i < n { let id = c.lp_str()?; let v = c.lp_str()?; let raw = c.bytes32()?
+        installed.push(InstalledExt { id: id, version: v, blake3: Hash32 { raw: raw } }); i = i + 1u64 }
+    c.finish()?
+    .Ok(ExtCaps { target: target, has_blood: has_blood, installed: installed })
+}
+priv fn ip_roster_enc(r: Roster) -> Vec<u8> {
+    let w = BinWriter.with_capacity(256u64); w.u32_le(r.workers.len().to_u32()); let i = 0u64; while i < r.workers.len() {
+        let wk = r.workers[i]; w.lp_str(wk.id); w.lp_str(wk.hostname); w.lp_str(wk.label); w.lp_str(wk.state); w.u8(Device.to_u8(wk.device))
+        w.lp_str(wk.target); w.bool(wk.has_blood); w.u32_le(wk.extensions.len().to_u32())
+        let j = 0u64; while j < wk.extensions.len() { let ex = wk.extensions[j]; w.lp_str(ex.id); w.lp_str(ex.version); w.bytes32(ex.blake3.raw); j = j + 1u64 }
+        i = i + 1u64
+    }
+    let aliases = r.aliases.clone(); aliases.sort_by { a, b => if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal } }
+    w.u32_le(aliases.len().to_u32()); let ai = 0u64; while ai < aliases.len() { w.lp_str(aliases[ai].name); w.lp_str(aliases[ai].id); ai = ai + 1u64 }
+    w.u32_le(r.offline.len().to_u32()); let oi = 0u64
+    while oi < r.offline.len() { let ow = r.offline[oi]; w.lp_str(ow.id); w.lp_str(ow.hostname); w.lp_str(ow.label); oi = oi + 1u64 }
+    w.finish()
+}
+priv fn ip_roster_dec(data: [u8]) -> Result<Roster, str> {
+    let c = BinCur.new(data); let wcount = c.u32_le()?.to_u64(); if wcount > c.remaining() / 26u64 { return .Err("roster worker count exceeds remaining body") }
+    let workers = Vec.with_capacity<WorkerSummary>(wcount); let wi = 0u64; while wi < wcount {
+        let id = c.lp_str()?; let hostname = c.lp_str()?; let label = c.lp_str()?; let state = c.lp_str()?
+        let device = ip_device_r(mut c)?; let target = c.lp_str()?; let has_blood = c.bool()?
+        let ecount = c.u32_le()?.to_u64(); if ecount > c.remaining() / 40u64 { return .Err("roster extension count exceeds remaining body") }
+        let extensions = Vec.with_capacity<InstalledExt>(ecount); let ei = 0u64; while ei < ecount { let eid = c.lp_str()?; let ever = c.lp_str()?; let eh = c.bytes32()?
+            extensions.push(InstalledExt { id: eid, version: ever, blake3: Hash32 { raw: eh } }); ei = ei + 1u64 }
+        workers.push(WorkerSummary { id: id, hostname: hostname, label: label, state: state, device: device, target: target,
+            has_blood: has_blood, extensions: extensions }); wi = wi + 1u64
+    }
+    let acount = c.u32_le()?.to_u64(); if acount > c.remaining() / 8u64 { return .Err("roster alias count exceeds remaining body") }
+    let aliases = Vec.with_capacity<RosterAlias>(acount); let ai = 0u64
+    while ai < acount { let an = c.lp_str()?; let aid = c.lp_str()?; aliases.push(RosterAlias { name: an, id: aid }); ai = ai + 1u64 }
+    let ocount = c.u32_le()?.to_u64(); if ocount > c.remaining() / 12u64 { return .Err("roster offline count exceeds remaining body") }
+    let offline = Vec.with_capacity<OfflineWorker>(ocount); let oi = 0u64
+    while oi < ocount { let oid = c.lp_str()?; let oh = c.lp_str()?; let ol = c.lp_str()?; offline.push(OfflineWorker { id: oid, hostname: oh, label: ol }); oi = oi + 1u64 }
+    c.finish()?
+    .Ok(Roster { workers: workers, aliases: aliases, offline: offline })
+}
+priv fn ip_u8(mut c: BinCur) -> Result<u8, FarmError> { match c.u8() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_bool(mut c: BinCur) -> Result<bool, FarmError> { match c.bool() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_u32(mut c: BinCur) -> Result<u32, FarmError> { match c.u32_le() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_u64(mut c: BinCur) -> Result<u64, FarmError> { match c.u64_le() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_b16(mut c: BinCur) -> Result<[u8; 16], FarmError> { match c.bytes16() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_b32(mut c: BinCur) -> Result<[u8; 32], FarmError> { match c.bytes32() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_i32(mut c: BinCur) -> Result<i32, FarmError> { match c.i32_le() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_str(mut c: BinCur) -> Result<str, FarmError> { match c.lp_str() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_bytes(mut c: BinCur) -> Result<Vec<u8>, FarmError> { match c.lp_bytes() { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_fin(mut c: BinCur) -> Result<(), FarmError> { match c.finish() { .Ok(_) => .Ok(()), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_unit_e(mut c: BinCur) -> Result<Unit, FarmError> { match ip_unit_r(mut c) { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_outcome_e(mut c: BinCur) -> Result<(Option<Device>, Option<BrokerRefusal>), FarmError> { match ip_outcome_r(mut c) { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_refusal_e(mut c: BinCur) -> Result<BrokerRefusal, FarmError> { match ip_refusal_r(mut c) { .Ok(v) => .Ok(v), .Err(m) => .Err(ip_proto(m)) } }
+priv fn ip_path_session(root: str) -> str needs {} { FarmPaths.session_path(FarmPaths.new(root, "", "")) }
+pub fn ipc_client_workers(c: IpcClient, scope: Hash32, waiter: Option<Id16>) -> Roster needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let w = BinWriter.with_capacity(128u64); w.raw(scope.raw); w.lp_str(c.session); ip_w_opt_id(mut w, waiter); ip_frame_write(c.stream, ipc_TAG_ROSTER, 1u32, w.finish())?
+    let fr = ip_frame_read(c.stream)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the roster reply") }
+    if frame.tag != ipc_TAG_ROSTER { fail ip_proto("unexpected farm IPC roster reply tag ${frame.tag.to_u64()}") }
+    let cur = BinCur.new(frame.body); let ok = ip_u8(mut cur)?
+    if ok == 0u8 { let reason = ip_str(mut cur)?; ip_fin(mut cur)?; fail ip_fail(.Unavailable, "farm roster refused: ${reason}") }
+    if ok != 1u8 { fail ip_proto("invalid ROSTER ok flag ${ok.to_u64()}") }
+    let packed = ip_bytes(mut cur)?; ip_fin(mut cur)?; match ip_roster_dec(packed.view_of()) { .Ok(v) => v, .Err(m) => fail ip_proto(m) }
+}
+pub fn ipc_client_session_check(root: str, scope: Hash32, session: str) -> Option<Id16> needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let st = ipc_connect(ip_path_session(root))?; defer ipc_close(st); let w = BinWriter.with_capacity(64u64); w.raw(scope.raw); w.lp_str(session)
+    ip_frame_write(st, ipc_TAG_SESSION_CHECK, 1u32, w.finish())?
+    let fr = ip_frame_read(st)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the session check reply") }
+    if frame.tag != ipc_TAG_SESSION_CHECK { fail ip_proto("unexpected session check reply tag ${frame.tag.to_u64()}") }
+    let c = BinCur.new(frame.body); let granted = ip_u8(mut c)?; if granted == 0u8 { ip_fin(mut c)?; return .None }
+    if granted != 1u8 { fail ip_proto("invalid SESSION_CHECK granted flag ${granted.to_u64()}") }
+    let raw = ip_b16(mut c)?; ip_fin(mut c)?
+    .Some(Id16 { raw: raw })
+}
+pub fn ipc_client_ineligible(root: str, scope: Hash32, session: str, product: Product) -> Option<str> needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let st = ipc_connect(ip_path_session(root))?; defer ipc_close(st)
+    let w = BinWriter.with_capacity(64u64); w.raw(scope.raw); w.lp_str(session); w.u8(Product.to_u8(product)); ip_frame_write(st, ipc_TAG_INELIGIBLE, 1u32, w.finish())?
+    let fr = ip_frame_read(st)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the ineligible reply") }
+    if frame.tag != ipc_TAG_INELIGIBLE { fail ip_proto("unexpected ineligible reply tag ${frame.tag.to_u64()}") }
+    let c = BinCur.new(frame.body); let ok = ip_u8(mut c)?; if ok == 1u8 { ip_fin(mut c)?; return .None }
+    let reason = ip_str(mut c)?; ip_fin(mut c)?; if reason.len() == 0u64 { return .None }; .Some(reason)
+}
+pub fn ipc_client_preflight_ext(root: str, scope: Hash32, session: str, required: Vec<ExtRequirement>,
+    sources: Vec<ExtSource>, targets: Vec<ExtCaps>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let st = ipc_connect(ip_path_session(root))?; defer ipc_close(st); let w = BinWriter.with_capacity(256u64)
+    w.raw(scope.raw); w.lp_str(session); w.u32_le(required.len().to_u32()); let i = 0u64; while i < required.len() { ip_ext_req_w(mut w, required[i]); i = i + 1u64 }
+    w.u32_le(sources.len().to_u32()); let j = 0u64; while j < sources.len() { ip_ext_src_w(mut w, sources[j]); j = j + 1u64 }
+    w.u32_le(targets.len().to_u32()); let k = 0u64; while k < targets.len() { w.lp_bytes(ip_caps_enc(targets[k])); k = k + 1u64 }
+    ip_frame_write(st, ipc_TAG_PREFLIGHT_EXT, 1u32, w.finish())?
+    let fr = ip_frame_read(st)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the preflight reply") }
+    if frame.tag != ipc_TAG_PREFLIGHT_EXT { fail ip_proto("unexpected extension preflight reply tag ${frame.tag.to_u64()}") }
+    let c = BinCur.new(frame.body); let ok = ip_u8(mut c)?; if ok == 1u8 { ip_fin(mut c)?; return }
+    let msg = ip_str(mut c)?; let hint = ip_str(mut c)?; let n = ip_u32(mut c)?.to_u64(); let detail = msg; let i2 = 0u64; while i2 < n {
+        let mid = ip_str(mut c)?; let mtgt = ip_str(mut c)?; let mtried = ip_str(mut c)?
+        if i2 == 0u64 { detail = "${detail}: missing ext ${mid} for ${mtgt} (tried ${mtried})" }
+        else { detail = "${detail}, missing ext ${mid} for ${mtgt} (tried ${mtried})" }
+        i2 = i2 + 1u64
+    }
+    ip_fin(mut c)?; let fix = if hint.len() > 0u64 { hint } else { "Install or provide the required extension bundle, then retry." }
+    fail farm_err_at(.MissingExt, detail, "farm extension preflight", fix)
+}
+pub fn ipc_client_queue_worker(c: IpcClient, scope: Hash32, worker: str, waiter: Id16) -> Option<u64> needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let w = BinWriter.with_capacity(128u64); w.raw(scope.raw); w.lp_str(c.session); w.lp_str(worker); w.raw(waiter.raw)
+    ip_frame_write(c.stream, ipc_TAG_QUEUE_WORKER, 1u32, w.finish())?
+    let fr = ip_frame_read(c.stream)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the queue reply") }
+    if frame.tag != ipc_TAG_QUEUE_WORKER { fail ip_proto("unexpected queue worker reply tag ${frame.tag.to_u64()}") }
+    let c2 = BinCur.new(frame.body); let has_pos = ip_u8(mut c2)?; if has_pos == 0u8 { ip_fin(mut c2)?; return .None }
+    let pos = ip_u64(mut c2)?; ip_fin(mut c2)?; .Some(pos)
+}
+pub fn ipc_client_release_waiter(c: IpcClient, scope: Hash32, worker: str, waiter: Id16) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let w = BinWriter.with_capacity(128u64); w.raw(scope.raw); w.lp_str(c.session); w.lp_str(worker); w.raw(waiter.raw)
+    ip_frame_write(c.stream, ipc_TAG_RELEASE_WAITER, 1u32, w.finish())?
+    let fr = ip_frame_read(c.stream)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the release waiter reply") }
+    if frame.tag != ipc_TAG_RELEASE_WAITER { fail ip_proto("unexpected release waiter reply tag ${frame.tag.to_u64()}") }
+}
+pub fn ipc_client_record_cancelled(c: IpcClient, scope: Hash32, session: str, job: str, total: u32,
+    device: Device, skip_home: bool) -> () needs { FarmOs, std.sys.Clock } {
+    let w = BinWriter.with_capacity(256u64); w.raw(scope.raw); w.lp_str(session); w.lp_str(job); w.u32_le(total)
+    w.u8(Device.to_u8(device)); w.u8(if skip_home { 1u8 } else { 0u8 })
+    let sent = try { ip_frame_write(c.stream, ipc_TAG_RECORD_CANCELLED, 1u32, w.finish())?; true } catch { _ => false }
+    if !sent { return }
+    let _ = try { let fr = ip_frame_read(c.stream)?; match fr { .Some(f) => f.tag == ipc_TAG_RECORD_CANCELLED, .None => false } } catch { _ => false }
+}
+pub fn ipc_client_local_only(c: IpcClient, reason: str) -> () needs { FarmOs, std.sys.Clock } {
+    let w = BinWriter.with_capacity(64u64); w.lp_str(reason); let _ = try { ip_frame_write(c.stream, ipc_TAG_LOCAL_ONLY, 1u32, w.finish())?; true } catch { _ => false }
+}
+pub fn ipc_client_start_scene(c: IpcClient, scope: Hash32, generation: Option<Id16>, permit: Option<str>,
+    waiter: Option<Id16>, spec: RunSpec, scene_label: Option<str>, scene_len: u64) -> BrokerStart needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let body = ip_start_body_enc(c.session.clone(), scope, generation, permit, waiter, spec, scene_label, scene_len); ip_frame_write(c.stream, ipc_TAG_START, 1u32, body)?
+    let fr = ip_frame_read(c.stream)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the start reply") }
+    if frame.tag != ipc_TAG_START_REPLY { fail ip_proto("unexpected start reply tag ${frame.tag.to_u64()}") }
+    match ip_start_reply_r(frame.body) { .Ok(v) => v, .Err(m) => fail ip_proto(m) }
+}
+pub fn ipc_client_send_scene(c: IpcClient, scene: [u8]) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } { ipc_raw_write(c.stream, scene)? }
+pub fn ipc_client_next_reply(c: IpcClient, timeout_ms: u64) -> Option<IpcReply> needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let fr = ip_wait_frame_for(c.stream, timeout_ms)?; let .Some(frame) = fr else { return .None }
+    let tag = frame.tag; let body = frame.body; if tag == ipc_TAG_START_REPLY {
+        let bs = match ip_start_reply_r(body) { .Ok(v) => v, .Err(m) => fail ip_proto(m) }
+        if bs.kind == 0u8 { let rid = bs.run_id ?? ZERO_ID16; return .Some(IpcReply.Upload(rid)) }
+        if bs.kind == 1u8 { return .Some(IpcReply.Local(bs.reason)) }
+        if bs.kind == 2u8 {
+            return .Some(IpcReply.Refused(BrokerRefusal { reason: bs.reason, detail: bs.detail, hint: bs.hint, worker: bs.worker,
+                error_code: bs.error_code, has_capacity: bs.has_capacity, required_bytes: bs.required, available_bytes: bs.available, matches: Vec.new<str>() }))
+        }
+        return .Some(IpcReply.DiskFull(bs.required, bs.available))
+    }
+    if tag == ipc_TAG_RENDER {
+        let cur = BinCur.new(body); let raw = ip_b16(mut cur)?; let unit = ip_unit_e(mut cur)?; ip_fin(mut cur)?; return .Some(IpcReply.Render(Id16 { raw: raw }, unit))
+    }
+    if tag == ipc_TAG_VERIFIED {
+        let cur = BinCur.new(body); let unit = ip_unit_e(mut cur)?; let bytes = ip_u64(mut cur)?; let elapsed = ip_u64(mut cur)?; let done = ip_u32(mut cur)?; ip_fin(mut cur)?
+        let image = ipc_raw_read(c.stream, bytes)?; return .Some(IpcReply.Verified(unit, bytes, elapsed, done, image))
+    }
+    if tag == ipc_TAG_HEARTBEAT {
+        let cur = BinCur.new(body); let a = ip_u64(mut cur)?; let b = ip_u64(mut cur)?; let d = ip_u32(mut cur)?; ip_fin(mut cur)?; return .Some(IpcReply.Heartbeat(a, b, d))
+    }
+    if tag == ipc_TAG_RENDERED { let cur = BinCur.new(body); let out = ip_outcome_e(mut cur)?; ip_fin(mut cur)?; return .Some(IpcReply.Rendered(out.0, out.1)) }
+    if tag == ipc_TAG_COMPLETE { let cur = BinCur.new(body); let out = ip_outcome_e(mut cur)?; ip_fin(mut cur)?; return .Some(IpcReply.Complete(out.0, out.1)) }
+    if tag == ipc_TAG_PUBLISHED_ACK {
+        let cur = BinCur.new(body); let has_ref = ip_bool(mut cur)?; let refu: Option<BrokerRefusal> = if has_ref { .Some(ip_refusal_e(mut cur)?) } else { .None }; ip_fin(mut cur)?
+        return .Some(IpcReply.Complete(.None, refu))
+    }
+    if tag == ipc_TAG_RENDER_FAILED {
+        let cur = BinCur.new(body); let _a = ip_b16(mut cur)?; let _u = ip_unit_e(mut cur)?; let refu = ip_refusal_e(mut cur)?; ip_fin(mut cur)?
+        return .Some(IpcReply.Refused(refu))
+    }
+    fail ip_proto("unexpected farm IPC reply tag ${tag.to_u64()}")
+}
+pub fn ipc_client_send_pixels(c: IpcClient, attempt: Id16, unit: Unit, image: [u8], started_us: u64, ended_us: u64, elapsed_ms: u64)
+    -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let w = BinWriter.with_capacity(64u64); w.u64_le(started_us); w.u64_le(ended_us); w.raw(attempt.raw); ip_unit_w(mut w, unit); w.u64_le(image.len()); w.u64_le(elapsed_ms)
+    ip_frame_write(c.stream, ipc_TAG_PIXELS, 1u32, w.finish())?; if image.len() > 0u64 { ipc_raw_write(c.stream, image)? }
+}
+pub fn ipc_client_send_published(c: IpcClient, published: bool) -> Option<BrokerRefusal> needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let body = Vec.with_capacity<u8>(1u64); body.push(if published { 1u8 } else { 0u8 }); ip_frame_write(c.stream, ipc_TAG_CLIENT_PUBLISHED, 1u32, body)?; loop {
+        let fr = ip_frame_read(c.stream)?; let .Some(frame) = fr else { fail ip_fail(.Closed, "farm broker closed before the publication acknowledgement") }
+        if frame.tag == ipc_TAG_HEARTBEAT { continue }
+        if frame.tag != ipc_TAG_PUBLISHED_ACK { fail ip_proto("unexpected publication reply tag ${frame.tag.to_u64()}") }
+        let cur = BinCur.new(frame.body); let has_ref = ip_bool(mut cur)?
+        let refu: Option<BrokerRefusal> = if has_ref { .Some(ip_refusal_e(mut cur)?) } else { .None }; ip_fin(mut cur)?; return refu
+    }
+    .None
+}
+pub fn ipc_client_send_heartbeat(c: IpcClient, alive: bool) -> () needs { FarmOs } fails { FarmError } {
+    let body = Vec.with_capacity<u8>(1u64); body.push(if alive { 1u8 } else { 0u8 }); ip_frame_write(c.stream, ipc_TAG_CLIENT_HEARTBEAT, 1u32, body)?
+}
+pub fn ipc_client_send_render_failed(c: IpcClient, attempt: Id16, unit: Unit, reason: str, detail: str, hint: str) -> ()
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let w = BinWriter.with_capacity(128u64); w.raw(attempt.raw); ip_unit_w(mut w, unit); w.lp_str(reason); w.lp_str(detail); w.lp_str(hint)
+    ip_frame_write(c.stream, ipc_TAG_RENDER_FAILED, 1u32, w.finish())?
+}

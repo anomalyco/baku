@@ -68,13 +68,6 @@ priv fn narrow_root(path: str) -> bool {
     true
 }
 
-priv fn export_size(size: u64) -> Result<u64, str> {
-    if size > ba_farm.MAX_SCENE_BYTES {
-        return .Err(ba_commands.render_export.policy.TOO_LARGE);
-    }
-    .Ok(size)
-}
-
 priv fn eligible_with_mode(
     engine: ba_commands.dom.NativeEngine,
     volumes: [str],
@@ -623,7 +616,7 @@ priv fn is_uncompressed_blend_magic(bytes: Vec<u8>) -> bool {
 }
 
 priv fn is_uncompressed_blend(path: str, strict_root: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
-    let bytes = match read_verified_file(path, ba_farm.MAX_SCENE_BYTES, strict_root) {
+    let bytes = match read_verified_file(path, std.u64.MAX, strict_root) {
         .Ok(b) => b,
         .Err(_) => return false,
     };
@@ -918,10 +911,6 @@ pub fn Plan.capture_mode(
         oi = oi + 1;
     }
 
-    if slot_by_canonical.len() > ba_farm.linked_MAX_FILES {
-        return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE));
-    }
-
     let external_bytes: u64 = 0;
     let library_slots: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>();
     let entries: Vec<Entry> = Vec.with_capacity<Entry>(slot_by_canonical.len());
@@ -945,10 +934,6 @@ pub fn Plan.capture_mode(
             .Some(v) => v,
             .None => return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE)),
         };
-        match export_size(external_bytes) {
-            .Ok(_) => {}
-            .Err(code) => return .Err(ba_commands.render_export.policy.ExportError.reason(code)),
-        }
         let owner_blends = match observed_bases.remove(canonical.clone()) {
             .Some(v) => v,
             .None => Vec.new<str>(),
@@ -1057,7 +1042,7 @@ pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<
             files: Vec.with_capacity<ba_farm.LinkedEntry>(plan.entries.len()),
         };
         let total: u64 = out.len();
-        let max_export: u64 = ba_farm.MAX_SCENE_BYTES;
+        let max_export: u64 = std.u64.MAX;
         let ei: u64 = 0;
         while ei < plan.entries.len() {
             let entry = plan.entries[ei];
@@ -1096,10 +1081,6 @@ pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<
                 .Some(v) => v,
                 .None => return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE)),
             };
-            match export_size(total) {
-                .Ok(_) => {}
-                .Err(code) => return .Err(ba_commands.render_export.policy.ExportError.reason(code)),
-            }
             let entry_out = ba_farm.LinkedEntry { name: entry.slot.clone(), len: written };
             index.files.push(move entry_out);
             ei = ei + 1;
@@ -1109,10 +1090,6 @@ pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<
             .Some(v) => v,
             .None => return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE)),
         };
-        match export_size(total_with_footer) {
-            .Ok(_) => {}
-            .Err(code) => return .Err(ba_commands.render_export.policy.ExportError.reason(code)),
-        }
         out.append_move(move footer);
         .Ok(out)
     } else {

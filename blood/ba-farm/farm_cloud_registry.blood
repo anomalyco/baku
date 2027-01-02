@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+priv fn cr_minimal(micro: u64) -> str {
+    if micro == 0u64 { return "" }; let s = provider_format_usd(micro); let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '0' { end = end - 1u64 }
+    if end > 0u64 && s.byte(end - 1u64) == '.' { end = end - 1u64 }
+    s[0u64..end].clone()
+}
+priv fn cr_valid_name(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 40u64 { return false }
+    if s.byte(0u64) < 'a' || s.byte(0u64) > 'z' { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    true
+}
+priv const cr_MAX_CONFIG: u64 = 131072u64
+priv fn cr_err(msg: str) -> FarmError { farm_err(.Invalid, msg) }
+priv fn cr_field(v: std.json.Value, key: str) -> Option<std.json.Value> { match v.get_view(key) { .Some(z) => .Some(z.to_owned()), .None => .None } }
+priv fn cr_str(v: std.json.Value, key: str) -> Option<str> {
+    let n = cr_field(v, key)?; if std.json.Value.is_null(n) || !std.json.Value.is_str(n) { return .None }; n.as_str()
+}
+priv fn cr_req_str(v: std.json.Value, key: str) -> Result<str, FarmError> {
+    let s = cr_str(v, key) ?? return .Err(cr_err("invalid provider JSON")); .Ok(s)
+}
+priv fn cr_u64(v: std.json.Value, key: str) -> Result<u64, FarmError> {
+    let n = cr_field(v, key.clone()) ?? return .Err(cr_err("invalid provider JSON"))
+    if !std.json.Value.is_number(n) { return .Err(cr_err("invalid provider JSON")) }
+    .Ok(n.as_u64() ?? return .Err(cr_err("invalid provider JSON")))
+}
+priv fn cr_opt_u64(v: std.json.Value, key: str) -> Result<Option<u64>, FarmError> {
+    let n = cr_field(v, key) ?? return .Ok(.None)
+    if std.json.Value.is_null(n) { return .Ok(.None) }
+    if !std.json.Value.is_number(n) { return .Err(cr_err("invalid provider JSON")) }
+    .Ok(.Some(n.as_u64() ?? return .Err(cr_err("invalid provider JSON"))))
+}
+priv fn cr_keys_ok(v: std.json.Value, allowed: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..std.buf.len(keys) { let k = std.buf.get(keys, i); if !std.text.contains(allowed.clone(), "|${k}|") { return false } }; true
+        },
+        _ => false,
+    }
+}
+priv fn cr_obj_key(v: std.json.Value, i: u64) -> Option<str> { match v { .Object { keys, .. } => { if i < std.buf.len(keys) { .Some(std.buf.get(keys,
+    i).clone()) } else { .None } }, _ => .None } }
+priv fn cr_obj_val(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let k = cr_obj_key(v.clone(), i) ?? return .None; cr_field(v, k)
+}
+priv fn cr_const(v: std.json.Value) -> Result<ProviderConst, FarmError> {
+    if std.json.Value.is_bool(v) { return .Ok(ProviderConst.Bool(v.as_bool() ?? false)) }
+    if std.json.Value.is_number(v) { return .Ok(ProviderConst.Uint(v.as_u64() ?? return .Err(cr_err("invalid provider JSON")))) }
+    if std.json.Value.is_str(v) { return .Ok(ProviderConst.Str(v.as_str() ?? "")) }
+    if std.json.Value.is_array(v) && v.len() == 0u64 { return .Ok(ProviderConst.EmptyArr) }
+    .Err(cr_err("invalid provider JSON"))
+}
+priv fn cr_checks(v: std.json.Value, key: str) -> Result<Vec<(str, ProviderConst)>, FarmError> {
+    let out = Vec.new<(str, ProviderConst)>()
+    if cr_field(v, key) is .Some(f) {
+        if !std.json.Value.is_object(f) { return .Err(cr_err("invalid provider JSON")) }
+        for i in 0..f.len() {
+            let k = cr_obj_key(f.clone(), i) ?? return .Err(cr_err("invalid provider JSON")); let vv = cr_obj_val(f.clone(), i) ?? return .Err(cr_err("invalid provider JSON"))
+            out.push((k, cr_const(vv)?))
+        }
+    }
+    .Ok(out)
+}
+priv fn cr_arr_str(v: std.json.Value, key: str) -> Result<Vec<str>, FarmError> {
+    let out = Vec.new<str>()
+    if cr_field(v, key) is .Some(f) {
+        if !std.json.Value.is_array(f) { return .Err(cr_err("invalid provider JSON")) }
+        for i in 0..f.len() {
+            let .Some(ev) = f.at_view(i) else { return .Err(cr_err("invalid provider JSON")) }
+            let e = ev.to_owned(); if !std.json.Value.is_str(e) { return .Err(cr_err("invalid provider JSON")) }
+            out.push(e.as_str() ?? "")
+        }
+    }
+    .Ok(out)
+}
+priv fn cr_parse_quote(v: std.json.Value) -> Result<ProviderQuote, FarmError> {
+    let path = cr_req_str(v.clone(), "path")?; let gpu = cr_req_str(v.clone(), "gpu")?; let vram = cr_req_str(v.clone(), "vram")?
+    let price = cr_req_str(v.clone(), "price")?; let unit_s = cr_req_str(v.clone(), "unit")?
+    let unit = if unit_s == "usd_per_hour" { PriceUnit.UsdPerHour } else if unit_s == "cents_per_hour" { PriceUnit.CentsPerHour }
+        else if unit_s == "micro_usd_per_minute" { PriceUnit.MicroUsdPerMinute }
+        else if unit_s == "micro_usd_per_hour" { PriceUnit.MicroUsdPerHour } else { return .Err(cr_err("invalid provider JSON")) }
+    let rows: Option<str> = if cr_field(v.clone(), "rows") is .Some(rv) { if !std.json.Value.is_str(rv) { return .Err(cr_err("invalid provider JSON")) };
+    .Some(rv.as_str() ?? "") } else { .None }
+    let cloud = cr_str(v.clone(), "cloud") ?? ""; let fixed_cloud = cr_str(v.clone(), "fixed_cloud") ?? ""
+    let availability: Option<ProviderAvailability> = if cr_field(v.clone(), "availability") is .Some(av) {
+        if !std.json.Value.is_object(av) || !cr_keys_ok(av.clone(), "|rows|region|price_usd|require|") { return .Err(cr_err("invalid provider JSON")) }
+        .Some(ProviderAvailability { rows: cr_req_str(av.clone(), "rows")?, region_name: cr_req_str(av.clone(), "region")?,
+            price_usd: cr_str(av.clone(), "price_usd") ?? "", require: cr_checks(av, "require")? })
+    } else { .None }
+    .Ok(ProviderQuote { path: path, rows: rows, gpu: gpu, vram: vram, cloud: cloud, fixed_cloud: fixed_cloud,
+        availability: availability, require: cr_checks(v.clone(), "require")?, price: price, unit: unit })
+}
+priv fn cr_parse_body(v: std.json.Value) -> Result<ProviderBody, FarmError> {
+    if !cr_keys_ok(v.clone(),
+        "|tag|image|gpu|cloud|region|data_centers|disk_gb|volume_id|volume_mount|volume_constants|private_env|expiry|budget|constants|") { return .Err(cr_err("invalid provider
+            JSON")) }
+    let pe = cr_field(v.clone(), "private_env") ?? return .Err(cr_err("invalid provider JSON"))
+    if !std.json.Value.is_object(pe) || pe.len() != 1u64 || !cr_keys_ok(pe.clone(), "|map|list|") { return .Err(cr_err("invalid provider JSON")) }
+    let private_env = if cr_str(pe.clone(), "map") is .Some(s) { ProviderPrivateEnv.Map(s) } else { ProviderPrivateEnv.List(cr_req_str(pe, "list")?) }
+    let ex = cr_field(v.clone(), "expiry") ?? return .Err(cr_err("invalid provider JSON"))
+    if !std.json.Value.is_object(ex) || ex.len() != 1u64 || !cr_keys_ok(ex.clone(), "|rfc3339|unix|single_attempt|") { return .Err(cr_err("invalid provider JSON")) }
+    let expiry = if cr_str(ex.clone(), "rfc3339") is .Some(s) { ProviderExpiry.Rfc3339(s) }
+        else if cr_str(ex.clone(), "unix") is .Some(s) { ProviderExpiry.Unix(s) }
+        else {
+            let sa = cr_field(ex, "single_attempt") ?? return .Err(cr_err("invalid provider JSON"))
+            if !std.json.Value.is_object(sa) || !cr_keys_ok(sa.clone(), "|attempts|schedule_s|runtime_s|") { return .Err(cr_err("invalid provider JSON")) }
+            ProviderExpiry.SingleAttempt { attempts: cr_req_str(sa.clone(), "attempts")?, schedule_s: cr_req_str(sa.clone(), "schedule_s")?, runtime_s: cr_req_str(sa,
+                "runtime_s")? }
+        }
+    let budget: Option<ProviderBudget> = if cr_field(v.clone(), "budget") is .Some(bu) {
+        if !std.json.Value.is_object(bu) || bu.len() != 1u64 || !cr_keys_ok(bu.clone(), "|usd|micro_usd|") { return .Err(cr_err("invalid provider JSON")) }
+        if cr_str(bu.clone(), "usd") is .Some(s) { .Some(ProviderBudget.Usd(s)) } else { .Some(ProviderBudget.MicroUsd(cr_req_str(bu, "micro_usd")?)) }
+    } else { .None }
+    .Ok(ProviderBody { tag: cr_req_str(v.clone(), "tag")?, image: cr_req_str(v.clone(), "image")?, gpu: cr_req_str(v.clone(), "gpu")?,
+        cloud: cr_str(v.clone(), "cloud") ?? "", region_name: cr_str(v.clone(), "region") ?? "", data_centers: cr_str(v.clone(), "data_centers") ?? "",
+        disk_gb: cr_str(v.clone(), "disk_gb") ?? "", volume_id: cr_str(v.clone(), "volume_id") ?? "", volume_mount: cr_str(v.clone(), "volume_mount") ?? "",
+        volume_constants: cr_checks(v.clone(), "volume_constants")?, private_env: private_env, expiry: expiry, budget: budget, constants: cr_checks(v, "constants")? })
+}
+priv fn cr_parse_adapter(v: std.json.Value) -> Result<ProviderAdapter, FarmError> {
+    let origin = cr_req_str(v.clone(), "origin")?; let auth_s = cr_req_str(v.clone(), "auth")?
+    let auth = if auth_s == "bearer" { ProviderAuth.Bearer } else if auth_s == "x-api-key" { ProviderAuth.XApiKey } else { return .Err(cr_err("invalid provider JSON")) }
+    let qn = cr_field(v.clone(), "quote") ?? return .Err(cr_err("invalid provider JSON")); let quote = cr_parse_quote(qn)?
+    let cn = cr_field(v.clone(), "create") ?? return .Err(cr_err("invalid provider JSON"))
+    let bn = cr_field(cn.clone(), "body") ?? return .Err(cr_err("invalid provider JSON")); let body = cr_parse_body(bn)?
+    let echo: Option<ProviderEcho> = if cr_field(cn.clone(), "echo") is .Some(en) {
+        if !std.json.Value.is_object(en) || !cr_keys_ok(en.clone(), "|gpu|cloud|price_usd|require|") { return .Err(cr_err("invalid provider JSON")) }
+        .Some(ProviderEcho { gpu: cr_req_str(en.clone(), "gpu")?, cloud: cr_str(en.clone(), "cloud") ?? "", price_usd: cr_str(en.clone(), "price_usd") ?? "",
+            require: cr_checks(en, "require")? })
+    } else { .None }
+    let create = ProviderCreate { path: cr_req_str(cn, "path")?, body: body, echo: echo }
+    let ln = cr_field(v.clone(), "list") ?? return .Err(cr_err("invalid provider JSON"))
+    let page_s = cr_req_str(ln.clone(), "page")?;
+    let page = if page_s == "complete" { ListPage.Complete } else if page_s == "cursor" { ListPage.Cursor }
+    else if page_s == "total" { ListPage.Total } else { return .Err(cr_err("invalid provider JSON")) }
+    let list = ProviderList { path: cr_req_str(ln.clone(), "path")?, rows: cr_req_str(ln, "rows")?, page: page }
+    let tn = cr_field(v.clone(), "terminate") ?? return .Err(cr_err("invalid provider JSON"))
+    let terminate = ProviderTerminate { method: cr_req_str(tn.clone(), "method")?, path: cr_req_str(tn, "path")? }
+    let rn = cr_field(v.clone(), "resource") ?? return .Err(cr_err("invalid provider JSON"))
+    let resource = ProviderResource { id: cr_req_str(rn.clone(), "id")?, tag: cr_req_str(rn.clone(), "tag")?, state: cr_req_str(rn.clone(), "state")?,
+        r#namespace: cr_str(rn.clone(), "namespace") ?? "", require: cr_checks(rn.clone(), "require")?,
+        terminal: cr_arr_str(rn.clone(), "terminal")?, unhealthy: cr_arr_str(rn, "unhealthy")? }
+    .Ok(ProviderAdapter { origin: origin, auth: auth, quote: quote, create: create, list: list, status: cr_req_str(v, "status")?, terminate: terminate, resource: resource })
+}
+priv fn cr_parse_config(v: std.json.Value, name: str, project: str) -> Result<ProviderRecord, FarmError> {
+    if !cr_keys_ok(v.clone(), "|version|adapter|presets|default_presets|limits|namespace|api_key_env|image|funding_cap_usd|") { return .Err(cr_err("invalid provider JSON")) }
+    if cr_u64(v.clone(), "version")? != 1u64 { return .Err(cr_err("unsupported provider version or preset count")) }
+    let pn = cr_field(v.clone(), "presets") ?? return .Err(cr_err("invalid provider JSON"))
+    if !std.json.Value.is_object(pn) || pn.len() == 0u64 { return .Err(cr_err("unsupported provider version or preset count")) }
+    let presets = Vec.new<ProviderPreset>()
+    for i in 0..pn.len() {
+        let pname = cr_obj_key(pn.clone(), i) ?? return .Err(cr_err("invalid provider JSON"))
+        let pv = cr_obj_val(pn.clone(), i) ?? return .Err(cr_err("invalid provider JSON"))
+        let vram = cr_u64(pv.clone(), "vram_gb")?; let disk = cr_u64(pv.clone(), "disk_gb")?
+        if vram > 4294967295u64 || disk > 4294967295u64 { return .Err(cr_err("invalid provider JSON")) }
+        let rate = provider_parse_usd_micro(cr_req_str(pv.clone(), "max_usd_per_hour")?)?
+        presets.push(ProviderPreset { name: pname, gpu: cr_req_str(pv.clone(), "gpu")?, vram_gb: vram.to_u32(), disk_gb: disk.to_u32(),
+            ceiling_rate_micro: rate, region_name: cr_str(pv.clone(), "region") ?? "", cloud: cr_str(pv.clone(), "cloud") ?? "",
+            volume_id: cr_str(pv.clone(), "volume_id") ?? "", volume_mount: cr_str(pv, "volume_mount") ?? "" })
+    }
+    let defaults = cr_arr_str(v.clone(), "default_presets")?; let ln = cr_field(v.clone(), "limits") ?? return .Err(cr_err("invalid provider JSON"))
+    if !cr_keys_ok(ln.clone(), "|max_instances|max_usd_per_hour|max_total_usd|idle_shutdown_s|max_lifetime_s|") { return .Err(cr_err("invalid provider JSON")) }
+    let max_total = provider_parse_usd_micro(cr_req_str(ln.clone(), "max_total_usd")?)?; let hourly = provider_parse_usd_micro(cr_req_str(ln.clone(), "max_usd_per_hour")?)?
+    let cap_s = cr_str(v.clone(), "funding_cap_usd") ?? ""; let cap = if cap_s.len() > 0u64 { provider_parse_usd_micro(cap_s)? } else { 0u64 }
+    let limits = ProviderLimits { max_instances: cr_u64(ln.clone(), "max_instances")?, max_usd_per_hour_micro: hourly,
+        max_total_usd_micro: max_total, funding_cap_usd_micro: cap, idle_shutdown_s: cr_u64(ln.clone(), "idle_shutdown_s")?, max_lifetime_s: cr_u64(ln, "max_lifetime_s")? }
+    let an = cr_field(v.clone(), "adapter") ?? return .Err(cr_err("invalid provider JSON")); let adapter = cr_parse_adapter(an)?
+    let cfg = ProviderConfig { name: name.clone(), api_key_env: cr_str(v.clone(), "api_key_env") ?? "", r#namespace: cr_str(v.clone(), "namespace") ?? "",
+        image: cr_str(v.clone(), "image") ?? "", adapter: adapter, presets: presets, default_presets: defaults, limits: limits }
+    .Ok(ProviderRecord { config: cfg, project: project.clone() })
+}
+priv fn cr_const_w(mut w: JsonWriter, v: ProviderConst) {
+    match v { .Bool(x) => w.bool(x), .Uint(x) => w.u64(x), .Str(x) => w.str(x), .EmptyArr => { w.begin_arr(); w.end_arr() } }
+}
+priv fn cr_checks_w(mut w: JsonWriter, key: str, checks: Vec<(str, ProviderConst)>) {
+    w.key(key); w.begin_obj()
+    for pair in checks { w.key(pair.0); cr_const_w(mut w, pair.1) }
+    w.end_obj()
+}
+priv fn cr_write_preset(mut w: JsonWriter, p: ProviderPreset) {
+    w.begin_obj(); w.field_str("gpu", p.gpu); w.field_u64("vram_gb", p.vram_gb.to_u64()); w.field_u64("disk_gb", p.disk_gb.to_u64())
+    if p.region_name.len() > 0u64 { w.field_str("region", p.region_name) }
+    if p.cloud.len() > 0u64 { w.field_str("cloud", p.cloud) }
+    w.field_str("max_usd_per_hour", cr_minimal(p.ceiling_rate_micro))
+    if p.volume_id.len() > 0u64 { w.field_str("volume_id", p.volume_id) }
+    if p.volume_mount.len() > 0u64 { w.field_str("volume_mount", p.volume_mount) }
+    w.end_obj()
+}
+priv fn cr_write_presets(mut w: JsonWriter, cfg: ProviderConfig) {
+    w.begin_obj()
+    for p in cfg.presets.clone() { w.key(p.name.clone()); cr_write_preset(mut w, p) }
+    w.end_obj()
+}
+priv fn cr_write_limits(mut w: JsonWriter, lim: ProviderLimits) {
+    w.begin_obj(); w.field_u64("max_instances", lim.max_instances); w.field_str("max_usd_per_hour", cr_minimal(lim.max_usd_per_hour_micro))
+    w.field_str("max_total_usd", cr_minimal(lim.max_total_usd_micro))
+    w.field_u64("idle_shutdown_s", lim.idle_shutdown_s); w.field_u64("max_lifetime_s", lim.max_lifetime_s); w.end_obj()
+}
+priv fn cr_write_private_env(mut w: JsonWriter, pe: ProviderPrivateEnv) {
+    w.begin_obj(); match pe { .Map(p) => w.field_str("map", p), .List(p) => w.field_str("list", p) }; w.end_obj()
+}
+priv fn cr_write_expiry(mut w: JsonWriter, ex: ProviderExpiry) {
+    w.begin_obj()
+    match ex {
+        .Rfc3339(p) => w.field_str("rfc3339", p), .Unix(p) => w.field_str("unix", p),
+        .SingleAttempt { attempts, schedule_s, runtime_s } => {
+            w.key("single_attempt"); w.begin_obj(); w.field_str("attempts", attempts); w.field_str("schedule_s", schedule_s); w.field_str("runtime_s", runtime_s); w.end_obj()
+        },
+    }
+    w.end_obj()
+}
+priv fn cr_write_adapter(mut w: JsonWriter, a: ProviderAdapter) {
+    w.begin_obj(); w.field_str("origin", a.origin)
+    w.field_str("auth", match a.auth { .Bearer => "bearer", .XApiKey => "x-api-key" })
+    w.key("quote"); w.begin_obj(); w.field_str("path", a.quote.path)
+    if a.quote.rows is .Some(r) { w.field_str("rows", r) }
+    w.field_str("gpu", a.quote.gpu); w.field_str("vram", a.quote.vram)
+    if a.quote.cloud.len() > 0u64 { w.field_str("cloud", a.quote.cloud) }
+    if a.quote.fixed_cloud.len() > 0u64 { w.field_str("fixed_cloud", a.quote.fixed_cloud) }
+    if a.quote.availability is .Some(av) {
+        w.key("availability"); w.begin_obj(); w.field_str("rows", av.rows); w.field_str("region", av.region_name)
+        if av.price_usd.len() > 0u64 { w.field_str("price_usd", av.price_usd) }
+        if av.require.len() > 0u64 { cr_checks_w(mut w, "require", av.require) }; w.end_obj()
+    }
+    if a.quote.require.len() > 0u64 { cr_checks_w(mut w, "require", a.quote.require) }
+    w.field_str("price", a.quote.price);
+    w.field_str("unit", match a.quote.unit { .UsdPerHour => "usd_per_hour", .CentsPerHour => "cents_per_hour", .MicroUsdPerMinute => "micro_usd_per_minute",
+        .MicroUsdPerHour => "micro_usd_per_hour" })
+    w.end_obj(); w.key("create"); w.begin_obj(); w.field_str("path", a.create.path); w.key("body"); w.begin_obj()
+    w.field_str("tag", a.create.body.tag); w.field_str("image", a.create.body.image); w.field_str("gpu", a.create.body.gpu)
+    if a.create.body.cloud.len() > 0u64 { w.field_str("cloud", a.create.body.cloud) }
+    if a.create.body.region_name.len() > 0u64 { w.field_str("region", a.create.body.region_name) }
+    if a.create.body.data_centers.len() > 0u64 { w.field_str("data_centers", a.create.body.data_centers) }
+    if a.create.body.disk_gb.len() > 0u64 { w.field_str("disk_gb", a.create.body.disk_gb) }
+    if a.create.body.volume_id.len() > 0u64 { w.field_str("volume_id", a.create.body.volume_id) }
+    if a.create.body.volume_mount.len() > 0u64 { w.field_str("volume_mount", a.create.body.volume_mount) }
+    if a.create.body.volume_constants.len() > 0u64 { cr_checks_w(mut w, "volume_constants", a.create.body.volume_constants) }
+    w.key("private_env"); cr_write_private_env(mut w, a.create.body.private_env); w.key("expiry"); cr_write_expiry(mut w, a.create.body.expiry)
+    if a.create.body.budget is .Some(bu) {
+        w.key("budget"); w.begin_obj(); match bu { .Usd(p) => w.field_str("usd", p), .MicroUsd(p) => w.field_str("micro_usd", p) }; w.end_obj()
+    }
+    if a.create.body.constants.len() > 0u64 { cr_checks_w(mut w, "constants", a.create.body.constants) }
+    w.end_obj()
+    if a.create.echo is .Some(e) {
+        w.key("echo"); w.begin_obj(); w.field_str("gpu", e.gpu)
+        if e.cloud.len() > 0u64 { w.field_str("cloud", e.cloud) }
+        if e.price_usd.len() > 0u64 { w.field_str("price_usd", e.price_usd) }
+        if e.require.len() > 0u64 { cr_checks_w(mut w, "require", e.require) }; w.end_obj()
+    }
+    w.end_obj(); w.key("list"); w.begin_obj(); w.field_str("path", a.list.path); w.field_str("rows", a.list.rows)
+    w.field_str("page", match a.list.page { .Complete => "complete", .Cursor => "cursor", .Total => "total" }); w.end_obj()
+    w.field_str("status", a.status); w.key("terminate"); w.begin_obj(); w.field_str("method", a.terminate.method); w.field_str("path", a.terminate.path); w.end_obj()
+    w.key("resource"); w.begin_obj(); w.field_str("id", a.resource.id); w.field_str("tag", a.resource.tag); w.field_str("state", a.resource.state)
+    if a.resource.r#namespace.len() > 0u64 { w.field_str("namespace", a.resource.r#namespace) }
+    if a.resource.require.len() > 0u64 { cr_checks_w(mut w, "require", a.resource.require) }
+    w.key("terminal"); w.begin_arr(); for s in a.resource.terminal { w.str(s) }; w.end_arr()
+    if a.resource.unhealthy.len() > 0u64 { w.key("unhealthy"); w.begin_arr(); for s in a.resource.unhealthy { w.str(s) }; w.end_arr() }
+    w.end_obj(); w.end_obj()
+}
+priv fn cr_config_json(cfg: ProviderConfig) -> str {
+    let w = JsonWriter.new(); w.begin_obj(); w.field_u64("version", 1u64); w.key("adapter"); cr_write_adapter(mut w, cfg.adapter)
+    w.key("default_presets"); w.begin_arr(); for d in cfg.default_presets { w.str(d) }; w.end_arr()
+    w.key("presets"); cr_write_presets(mut w, cfg.clone()); w.key("limits"); cr_write_limits(mut w, cfg.limits)
+    w.field_str("namespace", cfg.r#namespace); w.field_str("api_key_env", cfg.api_key_env); w.field_str("image", cfg.image)
+    w.field_str("funding_cap_usd", cr_minimal(cfg.limits.funding_cap_usd_micro)); w.end_obj(); JsonWriter.finish(move w)
+}
+priv fn cr_trim(p: str) -> str {
+    let end = p.len(); while end > 1u64 && p.byte(end - 1u64) == '/' { end = end - 1u64 }
+    p[0u64..end].clone()
+}
+priv fn cr_env(env: FarmEnv, key: str) -> Option<str> {
+    let v = env.get(key) ?? return .None
+    let t = std.text.trim(v.clone()); if t.len() == 0u64 { return .None }
+    .Some(cr_trim(t))
+}
+priv fn cr_config_base(env: FarmEnv) -> Result<str, FarmError> {
+    if cr_env(env.clone(), "XDG_CONFIG_HOME") is .Some(v) { return .Ok("${v}/baku") }
+    if cr_env(env.clone(), "APPDATA") is .Some(v) { return .Ok("${v}/baku") }
+    if cr_env(env.clone(), "HOME") is .Some(v) { return .Ok("${v}/.config/baku") }
+    .Err(farm_err(.Invalid, "cannot resolve the farm configuration directory"))
+}
+priv fn cr_state_dir(env: FarmEnv) -> Result<str, FarmError> {
+    if cr_env(env.clone(), "BAKU_STATE_DIR") is .Some(v) { return .Ok(v) }
+    if cr_env(env.clone(), "XDG_STATE_HOME") is .Some(v) { return .Ok("${v}/baku") }
+    if cr_env(env.clone(), "LOCALAPPDATA") is .Some(v) { return .Ok("${v}/baku") }
+    if cr_env(env.clone(), "HOME") is .Some(v) { return .Ok("${v}/.local/state/baku") }
+    .Err(farm_err(.Invalid, "cannot resolve the farm state directory"))
+}
+priv fn cr_providers_dir(env: FarmEnv) -> Result<str, FarmError> {
+    .Ok(farm_path_join(farm_path_join(cr_config_base(env)?, "farm"), "providers"))
+}
+priv fn cr_ensure_private(path: str) -> Result<(), FarmError> needs { FarmOs, std.sys.Fs } {
+    let made = try { std.sys.Fs.make_dir_all(path.clone())?; true } catch { _ => false }
+    if !made { return .Err(farm_err(.Io, "cannot create the farm configuration directory")) }
+    let fd = FarmOs.open_dir_anchored(std.bytes.of_str(path.clone()), 0i32, 0u32)
+    if fd < 0i32 { return .Err(farm_err(.Invalid, "a private local farm root is required")) }
+    let raw = Vec.filled(48u64, 0u8); let rc = FarmOs.fstat(fd, mut raw); let _ = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR); let _ = FarmOs.fd_close(fd)
+    if rc != 0i32 || !FosStat.from_bytes(raw).is_dir() { return .Err(farm_err(.Invalid, "a private local farm root is required")) }
+    .Ok(())
+}
+priv fn cr_ensure_providers(env: FarmEnv) -> Result<str, FarmError> needs { FarmOs, std.sys.Fs } {
+    let base = cr_config_base(env)?; let farmd = farm_path_join(base.clone(), "farm"); let dir = farm_path_join(farmd.clone(), "providers")
+    cr_ensure_private(base)?; cr_ensure_private(farmd)?; cr_ensure_private(dir.clone())?; .Ok(dir)
+}
+priv fn cr_parse_record(bytes: [u8], name: str) -> Result<ProviderRecord, FarmError> {
+    if bytes.len() > cr_MAX_CONFIG { return .Err(cr_err("provider file too large")) }
+    let chk: Option<std.json.Cursor> = match json_parse_strict_doc(bytes) { .Ok(c) => .Some(c), .Err(_) => .None }
+    if chk is .None { return .Err(cr_err("invalid provider JSON")) }
+    let root = std.json.decode_value_bytes(bytes, 64u64) catch { std.json.Bad { .. } => return .Err(cr_err("invalid provider JSON")) }
+    if !std.json.Value.is_object(root) { return .Err(cr_err("invalid provider JSON")) }
+    if cr_field(root.clone(), "config") is .Some(cv) {
+        if !std.json.Value.is_object(cv) { return .Err(cr_err("invalid provider JSON")) }
+        let project = cr_str(root, "project") ?? ""; return cr_parse_config(cv, name, project)
+    }
+    cr_parse_config(root, name, "")
+}
+priv fn cr_load_named(env: FarmEnv, name: str) -> Result<Option<ProviderRecord>, FarmError> needs { FarmOs } {
+    if !cr_valid_name(name.clone()) { return .Err(cr_err("use a lowercase provider name with letters, numbers and hyphens")) }
+    let dir = cr_providers_dir(env)?; let opt = ledger_file_read(dir, "${name}.json")?
+    let .Some(bytes) = opt else { return .Ok(.None) }
+    let rec = cr_parse_record(bytes.view_of(), name.clone())?; provider_validate(rec.config.clone())?; .Ok(.Some(rec))
+}
+priv fn cr_load_all(env: FarmEnv) -> Result<Vec<ProviderRecord>, FarmError> needs { FarmOs, std.sys.Fs } {
+    let dir = cr_providers_dir(env.clone())?; let out = Vec.new<ProviderRecord>()
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => return .Ok(out) }
+    let names = Vec.new<str>()
+    for e in entries { let nm = e.name.clone();
+    if nm.ends_with(".json") && nm.len() > 5u64 { let stem = nm[0u64..nm.len() - 5u64].clone();
+    if !cr_valid_name(stem.clone()) { return .Err(cr_err("invalid provider registry entry")) };
+    names.push(stem) } }
+    for i in 1..names.len() { let kv = names[i].clone(); let j = i; while j > 0u64 && names[j - 1u64] > kv { names[j] = names[j - 1u64].clone(); j = j - 1u64 }; names[j] = kv }
+    for nm in names { if cr_load_named(env.clone(), nm)? is .Some(r) { out.push(r) } }
+    .Ok(out)
+}
+pub fn reg_list(env: FarmEnv) -> Result<Vec<ProviderRecord>, FarmError> needs { FarmOs, std.sys.Fs } {
+    let _ = cr_ensure_providers(env.clone())?; cr_load_all(env)
+}
+pub fn reg_load(env: FarmEnv, name: str) -> Result<Option<ProviderRecord>, FarmError> needs { FarmOs, std.sys.Fs } {
+    let _ = cr_ensure_providers(env.clone())?; cr_load_named(env, name)
+}
+priv fn cr_no_cred(env: FarmEnv, cfg: ProviderConfig, project: str) -> Result<(), FarmError> {
+    let kv = env.get_key(cfg.api_key_env.clone()) ?? return .Ok(())
+    if kv.len() == 0u64 { return .Ok(()) }
+    let cj = cr_config_json(cfg.clone())
+    if std.text.contains(cj.clone(), kv.clone()) || std.text.contains(project.clone(), kv.clone()) { return .Err(cr_err("credential cannot occur in provider metadata")) }
+    .Ok(())
+}
+pub fn reg_save(env: FarmEnv, name: str, rec: ProviderRecord) -> Result<(), FarmError> needs { FarmOs, std.sys.Fs } {
+    if !cr_valid_name(name.clone()) { return .Err(cr_err("use a lowercase provider name with letters, numbers and hyphens")) }
+    provider_validate(rec.config.clone())?; cr_no_cred(env.clone(), rec.config.clone(), rec.project.clone())?
+    let dir = cr_ensure_providers(env)?; let cj = cr_config_json(rec.config.clone()); let w = JsonWriter.new(); w.begin_obj(); w.key("config"); w.raw(cj)
+    if rec.project.len() > 0u64 { w.field_str("project", rec.project) }
+    w.end_obj(); let compact = JsonWriter.finish(move w)
+    let pretty = match json_pretty(compact.clone()) { .Ok(s) => s, .Err(_) => compact }
+    if pretty.len() > cr_MAX_CONFIG { return .Err(cr_err("provider file too large")) }
+    let fname = "${name}.json"
+    let existing = ledger_file_read(dir.clone(), fname.clone())
+    if existing is .Err { return .Err(cr_err("invalid provider path")) }
+    ledger_file_write_atomic(dir, fname, std.bytes.of_str(pretty).view_of())?
+    let sd = cr_state_dir(env)?; let lk = ledger_key_for(sd.clone())
+    let sm = ledger_load_summary_readonly(sd.clone(), name.clone(), lk)?
+    if sm is .None {
+        let st = ledger_load(sd.clone(), name.clone(), rec.config, lk)?
+        ledger_save(sd, name, st, lk, 0u64)?
+    }
+    .Ok(())
+}
+pub fn reg_remove(env: FarmEnv, name: str) -> Result<bool, FarmError> needs { FarmOs, std.sys.Fs } {
+    if !cr_valid_name(name.clone()) { return .Err(cr_err("use a lowercase provider name with letters, numbers and hyphens")) }
+    let dir = cr_ensure_providers(env.clone())?; let opt = ledger_file_read(dir.clone(), "${name}.json")?
+    let .Some(bytes) = opt else { return .Ok(false) }
+    let rec = cr_parse_record(bytes.view_of(), name.clone())?; let state_dir = cr_state_dir(env.clone())?; let key = ledger_key_for(state_dir.clone())
+    let st = ledger_load(state_dir, name.clone(), rec.config, key)?
+    if st.pods().len() > 0u64 { return .Err(farm_err(.Conflict, "run ba farm down first")) }
+    let dfd = FarmOs.open_dir_anchored(std.bytes.of_str(dir), 0i32, 0u32)
+    if dfd < 0i32 { return .Err(farm_err(.Io, "cannot open the provider directory")) }
+    let rc = FarmOs.unlinkat(dfd, std.bytes.of_str("${name}.json"), 0i32)
+    let _ = FarmOs.fd_close(dfd)
+    if rc != 0i32 { return .Err(farm_err(.Io, "cannot remove provider file")) }
+    .Ok(true)
+}
+pub fn reg_set_image(env: FarmEnv, name: str, image: str) -> Result<ProviderRecord, FarmError> needs { FarmOs, std.sys.Fs } {
+    if !cr_valid_name(name.clone()) { return .Err(cr_err("use a lowercase provider name with letters, numbers and hyphens")) }
+    if !provider_valid_image(image.clone()) { return .Err(cr_err("invalid worker image; expected REPO/IMAGE:TAG or REPO/IMAGE@sha256:DIGEST")) }
+    let .Some(rec) = reg_load(env.clone(), name.clone())? else { return .Err(cr_err("provider not installed or invalid; see ba farm provider list")) }
+    let cfg = rec.config.clone(); cfg.image = image.clone()
+    reg_save(env, name, ProviderRecord { config: cfg.clone(), project: rec.project.clone() })?; .Ok(ProviderRecord { config: cfg, project: rec.project.clone() })
+}
+pub fn reg_add_preset(env: FarmEnv, name: str, preset: ProviderPreset) -> Result<ProviderRecord, FarmError> needs { FarmOs, std.sys.Fs } {
+    if !cr_valid_name(name.clone()) { return .Err(cr_err("use a lowercase provider name with letters, numbers and hyphens")) }
+    if !cr_valid_name(preset.name.clone()) { return .Err(cr_err("invalid machine preset")) }
+    let .Some(rec) = reg_load(env.clone(), name.clone())? else { return .Err(cr_err("provider not installed or invalid; see ba farm provider list")) }
+    let state_dir = cr_state_dir(env.clone())?; let key = ledger_key_for(state_dir.clone()); let st = ledger_load(state_dir, name.clone(), rec.config.clone(), key)?
+    if st.pods().len() > 0u64 { return .Err(farm_err(.Conflict, "run ba farm down first")) }
+    let cfg = rec.config; let ps = Vec.new<ProviderPreset>(); let done = false
+    for p in cfg.presets.clone() { if p.name == preset.name { ps.push(preset.clone()); done = true } else { ps.push(p.clone()) } }
+    if !done { ps.push(preset.clone()) }
+    cfg.presets = ps
+    reg_save(env, name, ProviderRecord { config: cfg.clone(), project: rec.project.clone() })?; .Ok(ProviderRecord { config: cfg, project: rec.project })
+}
+priv fn cr_looks_json(bytes: [u8]) -> bool {
+    let i = 0u64; while i < bytes.len() && i < 16u64 { let b = bytes[i]; if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i = i + 1u64; continue }; return b == 123u8 }; false
+}
+pub fn reg_load_file(path: str) -> Result<ProviderRecord, FarmError> needs { FarmOs } {
+    let fv = try { fos_read_verified(path.clone(), cr_MAX_CONFIG)? } catch { e => return .Err(cr_err(e.msg)) }
+    let raw = fv.bytes; let bytes = raw.clone()
+    if path.ends_with(".toml") || !cr_looks_json(raw.view_of()) {
+        let out = std.bytes.Bytes.new()
+        let res: Result<(), toml.Error> = try { toml.json_into(raw.view_of(), mut out)?; .Ok(()) } catch { e => .Err(e) }
+        match res { .Ok(_) => {}, .Err(_) => return .Err(cr_err("invalid provider TOML")) }
+        bytes = std.bytes.Bytes.into_vec(move out)
+    }
+    let base = farm_path_base(path.clone()); let stem = if base.ends_with(".json") || base.ends_with(".toml") { base[0u64..base.len() - 5u64].clone() } else { base }
+    cr_parse_record(bytes.view_of(), stem)
+}
+pub fn reg_resolve_api_key(env: FarmEnv, cfg: ProviderConfig) -> Result<str, FarmError> {
+    let key = env.get_key(cfg.api_key_env.clone()) ?? return .Err(farm_err(.Invalid, "set the registered BAKU_*_API_KEY environment variable"))
+    if key.len() < 1u64 || key.len() > 4096u64 { return .Err(farm_err(.Invalid, "set the registered BAKU_*_API_KEY environment variable")) }
+    for i in 0..key.len() { let b = key.byte(i); if b < 33u8 || b > 126u8 { return .Err(farm_err(.Invalid, "set the registered BAKU_*_API_KEY environment variable")) } }
+    if std.text.contains(cr_config_json(cfg.clone()), key.clone()) { return .Err(cr_err("credential cannot occur in provider metadata")) }
+    .Ok(key)
+}
+pub fn reg_builtin_config(name: str) -> Result<ProviderConfig, FarmError> {
+    let kind = provider_kind_from_name(name.clone()) ?? return .Err(cr_err("unknown built-in provider"))
+    let js = provider_builtin_json(kind).clone(); let rec = cr_parse_record(std.bytes.of_str(js).view_of(), name)?; .Ok(rec.config)
+}
+pub fn provider_builtin_config(name: str) -> Result<ProviderConfig, FarmError> { reg_builtin_config(name) }
+pub fn provider_id_for(name: str, cfg: ProviderConfig) -> str { let _ = cfg; ledger_provider_id_for(name) }
+priv fn cr_write_cfg_tail(mut w: JsonWriter, cfg: ProviderConfig) {
+    w.key("limits"); cr_write_limits(mut w, cfg.limits)
+    w.key("default_presets"); w.begin_arr(); for d in cfg.default_presets { w.str(d) }; w.end_arr()
+    w.key("presets"); cr_write_presets(mut w, cfg)
+}
+pub fn provider_show_json(name: str, cfg: ProviderConfig, project: str) -> str {
+    let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider", name); w.field_str("origin", cfg.adapter.origin)
+    w.field_str("image", cfg.image); w.field_str("namespace", cfg.r#namespace); w.field_str("funding_project", project)
+    w.field_str("funding_cap_usd", cr_minimal(cfg.limits.funding_cap_usd_micro)); cr_write_cfg_tail(mut w, cfg); w.end_obj(); JsonWriter.finish(move w)
+}
+pub fn provider_list_json(records: Vec<ProviderRecord>) -> str {
+    let names = Vec.new<str>(); for r in records { names.push(r.config.name.clone()) }
+    for i in 1..names.len() { let kv = names[i].clone(); let j = i; while j > 0u64 && names[j - 1u64] > kv { names[j] = names[j - 1u64].clone(); j = j - 1u64 }; names[j] = kv }
+    let w = JsonWriter.new(); w.begin_obj(); w.key("builtins"); w.begin_arr(); w.str("runpod"); w.str("shadeform"); w.str("huggingface"); w.end_arr()
+    w.key("installed"); w.begin_arr(); for n in names { w.str(n) }; w.end_arr(); w.end_obj(); JsonWriter.finish(move w)
+}
+pub fn provider_catalog_json(name: str, cfg: ProviderConfig, project: str, home: str, ready: bool) -> str {
+    let w = JsonWriter.new(); w.begin_obj(); w.field_str("provider", name); w.field_str("source", "home"); w.field_str("home", home)
+    w.field_bool("ready", ready); w.field_str("image", cfg.image); w.field_str("funding_project", project); cr_write_cfg_tail(mut w, cfg); w.end_obj(); JsonWriter.finish(move w)
+}

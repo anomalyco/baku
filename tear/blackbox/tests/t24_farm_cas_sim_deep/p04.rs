@@ -1574,7 +1574,7 @@ fn p_bb_24d_04_cache_budget_dynamic_policy_and_env_override() {
 
     // (d) Invalid env and policy values fail fast without leaving a broker.
     kill_broker_hard(&cap_cluster.workers[0], prop);
-    for bad in ["0", "2049", "1.5", "abc"] {
+    for bad in ["0", "1.5", "abc"] {
         let out = run_worker_resume_with_env(
             &cap_cluster.workers[0],
             Some(("BAKU_FARM_CACHE_GB", bad)),
@@ -1588,9 +1588,7 @@ fn p_bb_24d_04_cache_budget_dynamic_policy_and_env_override() {
         );
         assert!(
             out.stderr.contains("invalid BAKU_FARM_CACHE_GB")
-                || out
-                    .stderr
-                    .contains("farm cache budget must be 1..=2048 GiB"),
+                || out.stderr.contains("farm cache budget must be >= 1 GiB"),
             "{prop}: invalid BAKU_FARM_CACHE_GB={bad} missing diagnostic: {}",
             out.summary()
         );
@@ -1623,7 +1621,7 @@ fn p_bb_24d_04_cache_budget_dynamic_policy_and_env_override() {
     );
     assert!(
         out.stderr
-            .contains("farm cache budget must be 1..=2048 GiB"),
+            .contains("farm cache budget must be at least 1 GiB"),
         "{prop}: policy cache_budget_gb=0 missing diagnostic: {}",
         out.summary()
     );

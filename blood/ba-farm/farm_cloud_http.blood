@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+@derive(Copy, Eq) pub enum HttpPolicy { Cloud, Ext { allow_loopback: bool } }
+pub fn HttpPolicy.cloud() -> HttpPolicy { .Cloud }
+pub fn HttpPolicy.ext(allow_loopback: bool) -> HttpPolicy { .Ext { allow_loopback: allow_loopback } }
+pub struct HttpRequest {
+    pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub body: Vec<u8>,
+    pub api_key: str, pub connect_timeout_ms: Option<u64>, pub idle_timeout_ms: Option<u64> }
+pub struct HttpResponse { pub status: u16, pub headers: Vec<(str, str)>, pub body: Vec<u8>, pub retry_after_s: Option<u64>, pub location: Option<str> }
+priv const ch_DEFAULT_CONNECT_MS: u64 = 10000u64
+priv const ch_DEFAULT_IDLE_MS: u64 = 30000u64
+priv const ch_MOCK_KEY: str = "baku-mock-key"
+priv const ch_MAX_BUFFERED_RESPONSE: u64 = 4194304u64
+priv struct ch_Target { host: str, port: u16, path: str, is_https: bool }
+priv struct ch_Head { status: u16, headers: Vec<(str, str)>, retry_after: Option<u64>, location: Option<str>, cl: Option<u64>, chunked: bool, no_body: bool }
+@derive(Copy) priv struct ch_Framer { mode: u8, cstate: u8, rem: u64, done: bool, pos: u64 }
+priv enum ch_Conn { Plain { fd: std.os.Fd }, Tls { s: tls.io.Stream } }
+priv fn ch_err(kind: FarmErrKind, msg: str) -> FarmError { farm_err(kind, msg) }
+priv fn ch_conn_err() -> FarmError { farm_err(.Io, "provider connection failed") }
+priv fn ch_proto(msg: str) -> FarmError { farm_err(.Protocol, msg) }
+priv fn ch_bad_origin() -> FarmError { farm_err(.Invalid, "expected a public HTTPS provider origin on port 443") }
+priv fn ch_bad_mock() -> FarmError { farm_err(.Invalid, "invalid isolated provider test configuration") }
+pub fn http_redact(text: str, secrets: [str]) -> str {
+    let out = text.clone()
+    for s in secrets { if s.len() > 0u64 && out.contains(s.clone()) { out = out.replace(s.clone(), "[redacted]") } }; out }
+pub fn http_is_public_ip_v4(o: [u8; 4]) -> bool {
+    let a = o[0]; let b = o[1]; let c = o[2]; let d = o[3]
+    if a == 0u8 || a == 10u8 || a == 127u8 || a >= 224u8 || (a == 169u8 && b == 254u8) || (a == 172u8 && b >= 16u8 && b <= 31u8) { return false }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return false }; if a == 192u8 && (b == 168u8 || (b == 0u8 && (c == 0u8 || c == 2u8)) || (b == 31u8 && c == 196u8)
+        || (b == 52u8 && c == 193u8) || (b == 88u8 && c == 99u8) || (b == 175u8 && c == 48u8)) { return false }
+    if a == 198u8 && ((b == 18u8 || b == 19u8) || (b == 51u8 && c == 100u8)) { return false }
+    if (a == 203u8 && b == 0u8 && c == 113u8) || (a == 168u8 && b == 63u8 && c == 129u8 && d == 16u8) { return false }; true }
+pub fn http_is_public_ip_v6(o: [u8; 16]) -> bool {
+    let s0 = (o[0].to_u32() << 8u32) | o[1].to_u32(); let s1 = (o[2].to_u32() << 8u32) | o[3].to_u32(); let s2 = (o[4].to_u32() << 8u32) | o[5].to_u32()
+    if s0 < 0x2000u32 || s0 > 0x3fffu32 || s0 == 0x2002u32 || s0 == 0x3ffeu32 || s0 == 0x3fffu32 { return false }
+    if s0 == 0x2001u32 && (s1 <= 0x01ffu32 || s1 == 0x0db8u32) { return false }
+    !(s0 == 0x2620u32 && s1 == 0x004fu32 && s2 == 0x8000u32) }
+priv fn ch_parse_ip(s: str) -> Option<std.sys.IpAddr> {
+    let r: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(s)?) } catch { _ => .None }; r }
+priv fn ch_ip_public(ip: std.sys.IpAddr) -> bool { match ip { .V4(a) => http_is_public_ip_v4(a.octets()), .V6(a) => http_is_public_ip_v6(a.octets()) } }
+priv fn ch_ip_text(ip: std.sys.IpAddr) -> str { match ip { .V4(a) => a.text(), .V6(a) => a.text() } }
+priv fn ch_ip_is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.octets()[0] == 127u8,
+        .V6(a) => { let o = a.octets(); let z = true; for i in 0..15u64 { if o[i] != 0u8 { z = false } }; z && o[15] == 1u8 },
+    } }
+priv fn ch_blocked_reason(ip: std.sys.IpAddr, allow_loopback: bool) -> Option<str> {
+    if ch_ip_is_loopback(ip) { return if allow_loopback { .None } else { .Some("loopback address") } }; if ch_ip_public(ip) { return .None }
+    match ip {
+        .V4(a) => {
+            let o = a.octets(); let b = o[1]
+            if o[0] == 169u8 && b == 254u8 { return .Some("link-local address") }
+            if o[0] == 10u8 || (o[0] == 172u8 && b >= 16u8 && b <= 31u8) || (o[0] == 192u8 && b == 168u8) { return .Some("private address") }
+            if o[0] == 100u8 && b >= 64u8 && b <= 127u8 { return .Some("carrier-grade NAT address") }; if o[0] == 0u8 { return .Some("unspecified address") }
+            if o[0] >= 224u8 && o[0] <= 239u8 { return .Some("multicast address") }
+            if o[0] == 255u8 && b == 255u8 && o[2] == 255u8 && o[3] == 255u8 { return .Some("broadcast address") }
+            .Some("non-public address") }
+        .V6(a) => {
+            let o = a.octets(); let mapped = true; for i in 0..10u64 { if o[i] != 0u8 { mapped = false } }
+            if mapped && o[10] == 255u8 && o[11] == 255u8 { return ch_blocked_reason(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([o[12],
+                o[13], o[14], o[15]])), allow_loopback) }
+            let zero = true; for i in 0..16u64 { if o[i] != 0u8 { zero = false } }; if zero { return .Some("unspecified address") }
+            if o[0] == 0xffu8 { return .Some("multicast address") }; if o[0] == 0xfeu8 && (o[1] & 0xc0u8) == 0x80u8 { return .Some("link-local address") }
+            if (o[0] & 0xfeu8) == 0xfcu8 { return .Some("unique local address") }
+            .Some("non-public address") } } }
+priv fn ch_reserved_tld(tld: str) -> bool {
+    (" alt arpa corp example home internal intranet invalid lan local localdomain localhost onion private test ").contains(" ${std.text.ascii_lower_str(tld)} ") }
+priv fn ch_label_ok(s: str) -> bool {
+    let n = s.len(); if n < 1u64 || n > 63u64 || s.byte(0) == '-' || s.byte(n - 1u64) == '-' { return false }
+    for i in 0..n { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false } }; true }
+priv fn ch_host_ok(host: str, allow_example: bool) -> bool {
+    if host.len() == 0u64 || host.len() > 253u64 { return false }; let labels = std.text.split(host.clone(), "."); if labels.len() < 2u64 { return false }
+    for l in labels.view_of() { if !ch_label_ok(l.clone()) { return false } }
+    let tld = std.text.ascii_lower_str(labels[labels.len() - 1u64].clone()); if tld.len() < 2u64 { return false }
+    let alpha = true; for i in 0..tld.len() { let b = tld.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { alpha = false } }
+    if (!tld.starts_with("xn--") && !alpha) || ch_reserved_tld(tld.clone()) { return false }
+    !(!allow_example && labels[labels.len() - 2u64] == "example" && (tld == "com" || tld == "net" || tld == "org")) }
+priv fn ch_raw_url_ok(url: str) -> bool {
+    for i in 0..url.len() { let b = url.byte(i); if b <= 0x20u8 || b == 0x7fu8 || b == 0x5cu8 { return false } }; true }
+priv fn ch_authority_has_at(url: str) -> bool {
+    let started = false
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if !started { if b == ':' && i + 2u64 < url.len() && url.byte(i + 1u64) == '/' && url.byte(i + 2u64) == '/' { started = true } }
+        else { if b == '/' || b == '?' || b == '#' { return false }; if b == '@' { return true } }
+    }; false }
+priv fn ch_has_slash_after_scheme(url: str) -> bool {
+    if 8u64 > url.len() { return true }; for i in 8u64..url.len() { let b = url.byte(i); if b == '/' || b == '?' || b == '#' { return true } }; false }
+priv fn ch_hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10i32 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10i32 } else { -1i32 } }
+priv fn ch_find_byte(s: str, needle: u8, from: u64) -> i64 {
+    let i = from; while i < s.len() { if s.byte(i) == needle { return i.to_i64() }; i = i + 1u64 }; -1i64 }
+priv fn ch_provider_path_ok(path: str) -> bool {
+    let n = path.len(); if n == 0u64 || path.byte(0) != '/' { return false }; for i in 0..n {
+        let b = path.byte(i); let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !alnum && !(b == '/' || b == '.' || b == '_' || b == '-' || b == '%' || b == '?' || b == '=' || b == '&') { return false }; if b == '%' {
+            if i + 2u64 >= n { return false }
+            let hi = ch_hex_digit(path.byte(i + 1u64)); let lo = ch_hex_digit(path.byte(i + 2u64)); if hi < 0i32 || lo < 0i32 { return false }
+            let v = (hi * 16i32 + lo).to_u64(); if v < 0x20u64 || v == 0x7fu64 { return false } } }
+    let qpos = ch_find_byte(path.clone(), '?', 0u64); let low = std.text.ascii_lower_str(if qpos >= 0i64 { path[0u64..qpos.to_u64()].clone() } else { path.clone() })
+    if low.contains("//") || low.contains("%2f") || low.contains("%5c") || low.contains("%3f") || low.contains("%23") || low.contains("%25") { return false }
+    let norm = low.replace("%2e", "."); for seg in std.text.split(norm, "/") { if seg == "." || seg == ".." { return false } }; true }
+priv fn ch_ext_path_ok(path: str) -> bool {
+    if path.len() == 0u64 { return false }; for i in 0..path.len() { let b = path.byte(i); if b <= 0x20u8 || b >= 0x7fu8 { return false } }; true }
+priv fn ch_strip_brackets(host: str) -> str {
+    if host.len() >= 2u64 && host.byte(0) == '[' && host.byte(host.len() - 1u64) == ']' { return host[1u64..host.len() - 1u64].clone() }; host.clone() }
+priv fn ch_parse_target(url: str, policy: HttpPolicy, allow_example: bool) -> Result<ch_Target, FarmError> {
+    let is_ext = match policy { .Cloud => false, .Ext { .. } => true }; let bad_url = if is_ext { ch_err(.Invalid, "invalid extension URL") } else { ch_bad_origin() }
+    if url.len() == 0u64 || !ch_raw_url_ok(url.clone()) { return .Err(bad_url) }
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => .None }; let u = match parsed { .Some(v) => v, .None => return .Err(bad_url) }
+    if u.userinfo.len() > 0u64 || ch_authority_has_at(url.clone()) { return .Err(if is_ext { ch_err(.Invalid,
+        "extension URL must not contain userinfo") } else { ch_bad_origin() }) }
+    if u.fragment is .Some(_) { return .Err(if is_ext { ch_err(.Invalid,
+        "extension URL must not contain a fragment") } else { ch_err(.Invalid, "invalid provider request path") }) }
+    let scheme = std.text.ascii_lower_str(u.scheme.clone()); let is_https = false
+    if scheme == "https" { is_https = true } else if scheme == "http" && is_ext { is_https = false } else { return .Err(if is_ext { ch_err(.Invalid,
+        "unsupported extension URL scheme '${scheme}'") } else { ch_bad_origin() }) }
+    let host = ch_strip_brackets(u.host.clone()); if host.len() == 0u64 { return .Err(if is_ext { ch_err(.Invalid, "extension URL has empty host") } else { ch_bad_origin() }) }
+    if !is_ext && !ch_host_ok(host.clone(), allow_example) { return .Err(ch_bad_origin()) }; let port = 0u16
+    if !is_ext { if u.port is .Some(_) { return .Err(ch_bad_origin()) }; port = 443u16 }
+    else if u.port is .Some(pv) { if pv == 0u16 { return .Err(ch_err(.Invalid, "port must be greater than zero in extension URL")) }; port = pv }
+    else { port = if is_https { 443u16 } else { 80u16 } }
+    let base_path = if u.path.len() == 0u64 { "/" } else { u.path.clone() }; let path = if u.query is .Some(q) { "${base_path}?${q}" } else { base_path }
+    if !is_ext { if !ch_provider_path_ok(path.clone()) { return .Err(ch_err(.Invalid, "invalid provider request path")) } }
+    else {
+        if !ch_ext_path_ok(path.clone()) { return .Err(ch_err(.Invalid, "invalid extension request path")) }
+        if !is_https && !(host == "127.0.0.1" || host == "::1" || std.text.eq_ignore_ascii_case(host.clone(), "localhost")) {
+            return .Err(ch_err(.Invalid, "SSRF blocked: plain HTTP extension URL host '${host}' is not loopback")) }
+        let lowh = std.text.ascii_lower_str(host.clone())
+        if lowh == "metadata.google.internal" || lowh == "metadata.google.internal." { return .Err(ch_err(.Invalid,
+            "SSRF blocked: extension URL host '${host}' is a cloud metadata endpoint")) } }
+    .Ok(ch_Target { host: host, port: port, path: path, is_https: is_https }) }
+pub fn http_validate_origin(url: str) -> Result<(str, u16, str), FarmError> {
+    if url.len() == 0u64 || !ch_raw_url_ok(url.clone()) || !url.starts_with("https://")
+        || ch_authority_has_at(url.clone()) || ch_has_slash_after_scheme(url.clone()) { return .Err(ch_bad_origin()) }
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => .None }
+    let u = match parsed { .Some(v) => v, .None => return .Err(ch_bad_origin()) }
+    if u.scheme != "https" || u.userinfo.len() > 0u64 || u.port is .Some(_) || u.query is .Some(_)
+        || u.fragment is .Some(_) || !ch_host_ok(u.host.clone(), true) { return .Err(ch_bad_origin()) }
+    .Ok((u.host.clone(), 443u16, "https://${u.host}")) }
+pub fn http_mock_active(env: FarmEnv) -> bool { match env.mock_http { .Some(v) => v.len() > 0u64, .None => false } }
+priv fn ch_path_norm(p: str) -> str {
+    let n = p.len(); if n == 0u64 { return "" }; let end = n; while end > 1u64 && p.byte(end - 1u64) == '/' { end = end - 1u64 }
+    let out = ""; let prev = false
+    for i in 0..end { let b = p.byte(i); if b == '/' { if !prev { out.push_byte('/'); prev = true } } else { out.push_byte(b); prev = false } }; out }
+priv fn ch_path_abs(p: str) -> bool {
+    if p.len() == 0u64 { return false }; if p.byte(0) == '/' { return true }
+    if p.len() >= 3u64 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\') { let b = p.byte(0); return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }; false }
+priv fn ch_path_root_ok(p: str) -> bool needs { std.sys.Fs } {
+    if !ch_path_abs(p) { return false }; let np = ch_path_norm(p); if np.len() <= 1u64 { return false }
+    for seg in std.text.split(np.clone(), "/") { if seg == ".." { return false } }; for seg in std.text.split(np.clone(), "\\") { if seg == ".." { return false } }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(p)?) } catch { _ => .None }; match st { .Some(s) => !(s.kind is .Symlink), .None => false } }
+priv fn ch_mock_port(addr: str) -> Option<u16> {
+    if !addr.starts_with("127.0.0.1:") || addr.len() <= 10u64 || addr.len() > 15u64 { return .None }
+    let ps = addr[10u64..addr.len()].clone(); if ps.len() < 1u64 || ps.len() > 5u64 || ps.byte(0) == '0' { return .None }
+    let v: u64 = 0u64; for i in 0..ps.len() { let b = ps.byte(i); if b < '0' || b > '9' { return .None }; v = v * 10u64 + (b - '0').to_u64() }
+    if v == 0u64 || v > 65535u64 || "${v}" != ps { return .None }; .Some(v.to_u16()) }
+priv fn ch_mock_port_for(env: FarmEnv, api_key: str) -> Result<Option<u16>, FarmError> needs { std.sys.Fs } {
+    let raw_opt = env.mock_http.clone()
+    if raw_opt is .None { if api_key == ch_MOCK_KEY { return .Err(ch_err(.Auth, "missing provider test endpoint")) }; return .Ok(.None) }
+    let addr = raw_opt ?? ""; if api_key != ch_MOCK_KEY { return .Err(ch_bad_mock()) }; let port_opt = ch_mock_port(addr); if port_opt is .None { return .Err(ch_bad_mock()) }
+    let cfg_o = FarmEnv.get(env, "XDG_CONFIG_HOME"); let state_o = FarmEnv.get(env, "BAKU_STATE_DIR"); let run_o = FarmEnv.get(env, "BAKU_RUNTIME_DIR")
+    if cfg_o is .None || state_o is .None || run_o is .None { return .Err(ch_bad_mock()) }
+    let config = ch_path_norm(cfg_o ?? ""); let state = ch_path_norm(state_o ?? ""); let runtime = ch_path_norm(run_o ?? "")
+    if !ch_path_root_ok(config.clone()) || !ch_path_root_ok(state.clone()) || !ch_path_root_ok(runtime.clone()) { return .Err(ch_bad_mock()) }
+    let config_baku = if config == "/" { "/baku" } else { "${config}/baku" }
+    if state == runtime || config == state || config == runtime || config_baku == state || config_baku == runtime { return .Err(ch_bad_mock()) }
+    let home_o = FarmEnv.get(env, "HOME")
+    if home_o is .Some(hraw) { let home = ch_path_norm(hraw); if home.len() > 0u64 && (config == "${home}/.config"
+        || state == "${home}/.local/state/baku" || runtime == "${home}/.baku") { return .Err(ch_bad_mock()) } }
+    let app_o = FarmEnv.get(env, "APPDATA"); if app_o is .Some(v) { let ad = ch_path_norm(v); if ad.len() > 0u64 && config == ad { return .Err(ch_bad_mock()) } }
+    let loc_o = FarmEnv.get(env, "LOCALAPPDATA"); if loc_o is .Some(v) { let ld = ch_path_norm(v); if ld.len() > 0u64 && state == "${ld}/baku" { return .Err(ch_bad_mock()) } }
+    .Ok(.Some(port_opt ?? 0u16)) }
+priv fn ch_header_name_ok(name: str) -> bool {
+    if name.len() == 0u64 { return false }; for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+            || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~') { return false }
+    }; true }
+priv fn ch_header_value_ok(v: str) -> bool {
+    for i in 0..v.len() { let b = v.byte(i); if b != 9u8 && (b < 0x20u8 || b > 0x7eu8) { return false } }; true }
+priv fn ch_host_header(t: ch_Target, is_ext: bool) -> str {
+    if !is_ext { return t.host.clone() }; let h = if t.host.contains(":") { "[${t.host}]" } else { t.host.clone() }
+    let def = if t.is_https { 443u16 } else { 80u16 }; if t.port == def { h } else { "${h}:${t.port.to_u64()}" } }
+priv fn ch_build_request(req: HttpRequest, target: ch_Target, host_header: str, is_ext: bool) -> Result<Vec<u8>, FarmError> {
+    let method = req.method.clone()
+    if !(method == "POST" || method == "GET" || method == "DELETE") || ((method == "GET" || method == "DELETE")
+        && req.body.len() > 0u64) { return .Err(ch_err(.Invalid, "invalid provider request method")) }
+    let has_accept = false; let has_ct = false; let has_ua = false
+    for h in req.headers.view_of() {
+        if !ch_header_name_ok(h.0.clone()) || !ch_header_value_ok(h.1.clone()) { return .Err(ch_err(.Invalid, "invalid provider request header")) }
+        let low = std.text.ascii_lower_str(h.0.clone()); if low == "accept" { has_accept = true };
+            if low == "content-type" { has_ct = true }; if low == "user-agent" { has_ua = true } }
+    let out = std.bytes.Bytes.new(); out.push_str("${method} ${target.path} HTTP/1.1\r\n"); out.push_str("Host: ${host_header}\r\n")
+    for h in req.headers.view_of() {
+        let low = std.text.ascii_lower_str(h.0.clone())
+        if low != "host" && low != "content-length" && low != "transfer-encoding" && low != "connection" && low != "accept-encoding" { out.push_str("${h.0}: ${h.1}\r\n") } }
+    if !has_accept {
+        if is_ext { out.push_str("Accept: *"); out.push_byte('/'); out.push_byte('*'); out.push_str("\r\n") } else { out.push_str("Accept: application/json\r\n") }
+    }
+    if is_ext && !has_ua { out.push_str("User-Agent: baku-farm-ext/1\r\n") }; if !has_ct && req.body.len() > 0u64 { out.push_str("Content-Type: application/json\r\n") }
+    if method == "POST" || req.body.len() > 0u64 { out.push_str("Content-Length: ${req.body.len()}\r\n") }
+    out.push_str("Accept-Encoding: identity\r\nConnection: close\r\n\r\n"); if req.body.len() > 0u64 { out.push_bytes(req.body.view_of()) }
+    .Ok(std.bytes.Bytes.into_vec(move out)) }
+priv fn ch_now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000u64 }
+priv fn ch_deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0u64 { return std.u64.MAX }; let now = ch_now_ms(); if ms > std.u64.MAX - now { std.u64.MAX } else { now + ms } }
+priv fn ch_opt_ms(v: Option<u64>, def: u64) -> u64 { match v { .Some(x) => x, .None => def } }
+priv fn ch_poll_wait(fd: i32, write: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let p = try { std.sys.Poll.open()? } catch { _ => return false }; let token = std.sys.Token { raw: 1u64 }
+    let interest = if write { std.sys.Interest.of(std.sys.InterestFlag.Writable) } else { std.sys.Interest.of(std.sys.InterestFlag.Readable) }
+    let reg = try { std.sys.Poll.register(mut p, fd, token, interest)?; true } catch { _ => false }
+    if !reg { let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }; return false }; let out = Vec.with_capacity<std.sys.PollEvent>(4u64); let ready = false
+    loop {
+        let now = ch_now_ms(); if deadline != std.u64.MAX && now >= deadline { break }
+        let wait_opt: Option<u64> = if deadline == std.u64.MAX { .None } else { let rem = deadline - now; if rem > 18446744073709u64 { .None } else { .Some(rem * 1000000u64) } }
+        out.clear(); let failed = false; let n = try { std.sys.Poll.wait(mut p, mut out, wait_opt)? } catch { _ => { failed = true; 0u64 } }
+        if failed { break }; if n > 0u64 { ready = true; break } }
+    let _ = try { std.sys.Poll.deregister(mut p, fd)?; 0i32 } catch { _ => 0i32 }; let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }; ready }
+priv fn ch_plain_read(move fd: std.os.Fd, mut rx: std.bytes.Bytes, idle_ms: u64) -> (std.os.Fd, i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = ch_deadline(idle_ms); let cur = fd
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(cur, mut rx, 65536u64)?) } catch { e => .Err(e) }; match got {
+            .Ok(n) => { if n > 0u64 { return (cur, 1) }; return (cur, 2) },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return (cur, 0) } },
+        }
+        if !ch_poll_wait(cur.borrow().raw_fd(), false, deadline) { return (cur, 0) }
+    }; (cur, 0) }
+priv fn ch_plain_write(move fd: std.os.Fd, data: [u8], idle_ms: u64) -> (std.os.Fd, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = ch_deadline(idle_ms); let cur = fd; let tx = std.bytes.Bytes.new(); tx.push_bytes(data); let off = 0u64
+    while off < data.len() {
+        let rr: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(cur, tx, off)?) } catch { e => .Err(e) }; match rr {
+            .Ok(n) => { if n == 0u64 { return (cur, false) }; off = off + n; deadline = ch_deadline(idle_ms) },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return (cur, false) }; if !ch_poll_wait(cur.borrow().raw_fd(), true, deadline) { return (cur, false) } },
+        }
+    }; (cur, true) }
+priv fn ch_tls_flush(move s: tls.io.Stream, idle_ms: u64) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let deadline = ch_deadline(idle_ms)
+    loop (cur: tls.io.Stream = s) {
+        match tls.io.Stream.flush(mut cur) {
+            .Done => return (cur, true),
+            .Pending => { if !ch_poll_wait(tls.io.Stream.borrow_fd(cur).raw_fd(), true, deadline) { return (cur, false) }; continue(cur) },
+            .Failed { error } => return (cur, false),
+        }
+    }; (s, false) }
+priv fn ch_tls_write(move s: tls.io.Stream, data: [u8], idle_ms: u64) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let deadline = ch_deadline(idle_ms); let cur = s; let off = 0u64
+    while off < data.len() {
+        let (s2, flow) = tls.io.Stream.write(move cur, data[off..]); cur = s2
+        match flow {
+            .Moved { n } => { if n == 0u64 { return (cur, false) }; off = off + n; deadline = ch_deadline(idle_ms) },
+            .Blocked => { let (s3, ok) = ch_tls_flush(move cur, idle_ms); cur = s3; if !ok
+                || !ch_poll_wait(tls.io.Stream.borrow_fd(cur).raw_fd(), true, deadline) { return (cur, false) } },
+            .Ended => return (cur, false), .Failed { error } => return (cur, false),
+        } }
+    let (s4, ok) = ch_tls_flush(move cur, idle_ms); (s4, ok) }
+priv fn ch_tls_read(move s: tls.io.Stream, mut rx: std.bytes.Bytes, idle_ms: u64) -> (tls.io.Stream, i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let deadline = ch_deadline(idle_ms); let cur = s
+    loop {
+        let (s2, flow) = tls.io.Stream.read(move cur, mut rx); cur = s2
+        match flow {
+            .Moved { n } => { if n > 0u64 { return (cur, 1) }; return (cur, 0) },
+            .Blocked => { if !ch_poll_wait(tls.io.Stream.borrow_fd(cur).raw_fd(), false, deadline) { return (cur, 0) } },
+            .Ended => return (cur, 2), .Failed { error } => return (cur, 0),
+        }
+    }; (cur, 0) }
+priv fn ch_tls_connect(move fd: std.os.Fd, host: str, idle_ms: u64) -> Result<tls.io.Stream,
+    FarmError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random } {
+    let sn_o: Option<tls.ServerName> = try { .Some(tls.ServerName.parse(host.clone())?) } catch { _ => .None }
+    let sn = match sn_o { .Some(v) => v, .None => { std.sys.Net.close_quiet(move fd); return .Err(ch_conn_err()) } }
+    let roots_o: Option<tls.TrustStore> = try { .Some(tls.TrustStore.system()?) } catch { _ => .None }
+    let roots = match roots_o { .Some(v) => v, .None => { std.sys.Net.close_quiet(move fd); return .Err(ch_conn_err()) } }
+    let cfg = tls.ClientConfig { server_name: sn, roots: roots }
+    let hs_o: Option<tls.io.Handshake> = try { .Some(tls.io.Handshake.client_manual(move cfg, move fd, rand_bytes_32(), std.sys.Clock.wall())?) } catch { _ => .None }
+    let hs = match hs_o { .Some(v) => v, .None => return .Err(ch_conn_err()) }; let deadline = ch_deadline(idle_ms)
+    loop (state: tls.io.Handshake = hs) {
+        let dr_o: Result<tls.io.Drive, ()> = try { .Ok(tls.io.Handshake.drive(move state, ch_now_ms())?) } catch { _ => .Err(()) }; match dr_o {
+            .Err(_) => return .Err(ch_conn_err()),
+            .Ok(dr) => match dr {
+                .Open { stream } => return .Ok(stream),
+                .Waiting { hs: next } => {
+                    let raw = tls.io.Handshake.borrow_fd(next).raw_fd(); let write = tls.io.Handshake.wants_write(next)
+                    if ch_poll_wait(raw, write, deadline) { continue(next) }; tls.io.Handshake.close(move next); return .Err(ch_conn_err())
+                },
+            },
+        }
+    }; .Err(ch_conn_err()) }
+priv fn ch_conn_close(move c: ch_Conn) needs { std.sys.Net, tls.Tls } {
+    match move c { .Plain { fd } => { std.sys.Net.close_quiet(move fd) }, .Tls { s } => { tls.io.Stream.close(move s) } } }
+priv fn ch_conn_read(move c: ch_Conn, mut rx: std.bytes.Bytes, idle_ms: u64) -> (ch_Conn, i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move c {
+        .Plain { fd } => { let (f, st) = ch_plain_read(move fd, mut rx, idle_ms); return (.Plain { fd: f }, st) },
+        .Tls { s } => { let (ns, st) = ch_tls_read(move s, mut rx, idle_ms); return (.Tls { s: ns }, st) },
+    } }
+priv fn ch_conn_write(move c: ch_Conn, data: [u8], idle_ms: u64) -> (ch_Conn, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move c {
+        .Plain { fd } => { let (f, ok) = ch_plain_write(move fd, data, idle_ms); return (.Plain { fd: f }, ok) },
+        .Tls { s } => { let (ns, ok) = ch_tls_write(move s, data, idle_ms); return (.Tls { s: ns }, ok) },
+    } }
+priv fn ch_connect_one(ip: std.sys.IpAddr, port: u16, timeout_ms: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let sa = std.sys.SocketAddr.from_ip(ip, port)
+    let ts_o: Option<std.os.Timespec> = if timeout_ms == 0u64 { .None } else { .Some(std.os.Timespec { sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1000000u64).to_i64() }) }
+    let fo: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(sa, ts_o)?) } catch { _ => .None }; let fd = match fo { .Some(v) => v, .None => return .None }
+    let nb = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }; if !nb { std.sys.Net.close_quiet(move fd); return .None }; .Some(fd) }
+priv fn ch_resolve_validate(t: ch_Target, policy: HttpPolicy) -> Result<Vec<std.sys.IpAddr>, FarmError> needs { std.sys.Dns } {
+    let is_ext = match policy { .Cloud => false, .Ext { .. } => true }; let allow_loop = match policy { .Cloud => false, .Ext { allow_loopback } => allow_loopback }
+    let lowh = std.text.ascii_lower_str(t.host.clone())
+    if is_ext && (lowh == "metadata.google.internal" || lowh == "metadata.google.internal.") { return .Err(ch_err(.Invalid,
+        "SSRF blocked: extension URL host '${t.host}' is a cloud metadata endpoint")) }
+    let out = Vec.new<std.sys.IpAddr>(); let lit = ch_parse_ip(t.host.clone())
+    if lit is .Some(ip) {
+        if is_ext { let reason = ch_blocked_reason(ip, allow_loop); if reason is .Some(r) { return .Err(ch_err(.Invalid,
+            "SSRF blocked: extension URL host '${t.host}' is ${r}")) } }
+        else if !ch_ip_public(ip) { return .Err(ch_conn_err()) }; out.push(ip); return .Ok(out) }
+    let lookup = if is_ext { t.host.clone() } else { "${lowh}." }; let resolved_o: Option<Vec<str>> = try { .Some(std.sys.Dns.resolve(lookup)?) } catch { _ => .None }
+    let resolved = match resolved_o {
+        .Some(v) => v,
+        .None => { if is_ext { return .Err(ch_err(.Unavailable, "resolving extension URL host '${t.host}': DNS lookup failed")) }; return .Err(ch_conn_err()) },
+    }
+    if resolved.len() == 0u64 { if is_ext { return .Err(ch_err(.Invalid, "extension URL host '${t.host}' resolved to no addresses")) }; return .Err(ch_conn_err()) }
+    for addr_s in resolved.view_of() {
+        let ip_opt = ch_parse_ip(addr_s.clone())
+        if ip_opt is .None { if is_ext { return .Err(ch_err(.Invalid,
+            "resolving extension URL host '${t.host}': DNS returned invalid address '${addr_s}'")) }; return .Err(ch_conn_err()) }
+        let ip = ip_opt ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([0u8; 4]))
+        if is_ext { let reason = ch_blocked_reason(ip, allow_loop); if reason is .Some(r) { return .Err(ch_err(.Invalid,
+            "SSRF blocked: extension URL host '${t.host}' resolves to ${ch_ip_text(ip)} (${r})")) } }
+        else if !ch_ip_public(ip) { return .Err(ch_conn_err()) }; out.push(ip)
+    }; .Ok(out) }
+priv fn ch_open_conn(t: ch_Target, policy: HttpPolicy, connect_ms: u64, mock_port: Option<u16>) -> Result<ch_Conn,
+    FarmError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if mock_port is .Some(pv) {
+        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]))
+        match ch_connect_one(ip, pv, connect_ms) { .Some(fd) => return .Ok(.Plain { fd: fd }), .None => return .Err(ch_conn_err()) } }
+    let addrs = ch_resolve_validate(t.clone(), policy)?
+    for ip in addrs.view_of() {
+        match ch_connect_one(ip.clone(), t.port, connect_ms) {
+            .None => continue,
+            .Some(fd) => {
+                if t.is_https { match ch_tls_connect(move fd, t.host.clone(), connect_ms) { .Ok(s) => return .Ok(.Tls { s: s }), .Err(e) => return .Err(e) } }
+                return .Ok(.Plain { fd: fd })
+            },
+        }
+    }; .Err(ch_conn_err()) }
+priv fn ch_find_bytes(data: [u8], needle: u8, from: u64) -> i64 {
+    let i = from; while i < data.len() { if data[i] == needle { return i.to_i64() }; i = i + 1u64 }; -1i64 }
+priv fn ch_text(data: [u8]) -> Option<str> {
+    let r: Option<str> = try { .Some(std.text.from_utf8_slice(data)?) } catch { _ => .None }; r }
+priv fn ch_header_end(data: [u8]) -> i64 {
+    let i = 0u64; while i + 4u64 <= data.len() { if data[i] == 13u8 && data[i + 1u64] == 10u8
+        && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 { return (i + 4u64).to_i64() }; i = i + 1u64 }; -1i64 }
+priv fn ch_dec(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }; let n: u64 = 0u64
+    for i in 0..s.len() { let b = s.byte(i); if b < '0' || b > '9' { return .None }; let d = (b - '0').to_u64();
+        if n > (std.u64.MAX - d) / 10u64 { return .None }; n = n * 10u64 + d }; .Some(n) }
+priv fn ch_parse_head(raw: [u8], end: u64) -> Result<ch_Head, FarmError> {
+    let bad_line = ch_proto("invalid HTTP status line"); let bad_hdr = ch_proto("invalid HTTP response header")
+    let first_lf = ch_find_bytes(raw, 10u8, 0u64); if first_lf < 1i64 || first_lf.to_u64() + 1u64 > end || raw[first_lf.to_u64() - 1u64] != 13u8 { return .Err(bad_line) }
+    let line_end = first_lf.to_u64() - 1u64; let line = match ch_text(raw[0u64..line_end]) { .Some(v) => v, .None => return .Err(bad_line) }
+    let parts = std.text.split(line.clone(), " "); if parts.len() < 2u64 || (parts[0u64] != "HTTP/1.1" && parts[0u64] != "HTTP/1.0") { return .Err(bad_line) }
+    let ss = parts[1u64]; if ss.len() != 3u64 { return .Err(bad_line) }; let sv = match ch_dec(ss.clone()) { .Some(v) => v, .None => return .Err(bad_line) }
+    if sv < 100u64 || sv > 599u64 { return .Err(bad_line) }; let status = sv.to_u16()
+    if status == 206u16 { return .Err(ch_proto("incomplete or paginated provider response")) }; let headers = Vec.new<(str, str)>(); let pos = line_end + 2u64
+    while pos < end - 2u64 {
+        let nl = ch_find_bytes(raw, 10u8, pos); if nl < 0i64 || nl.to_u64() >= end || nl.to_u64() == 0u64 || raw[nl.to_u64() - 1u64] != 13u8 { return .Err(bad_hdr) }
+        let nlu = nl.to_u64(); let le = nlu - 1u64
+        if le > pos {
+            let hline = match ch_text(raw[pos..le]) { .Some(v) => v, .None => return .Err(bad_hdr) }
+            let colon = ch_find_byte(hline.clone(), ':', 0u64); if colon <= 0i64 { return .Err(bad_hdr) }
+            let cpos = colon.to_u64(); let name = hline[0u64..cpos].clone(); let value = std.text.trim(hline[cpos + 1u64..hline.len()].clone())
+            if !ch_header_name_ok(name.clone()) || !ch_header_value_ok(value.clone()) { return .Err(bad_hdr) }
+            let low = std.text.ascii_lower_str(name.clone()); if low == "link" || low == "content-range"
+                || low == "trailer" { return .Err(ch_proto("incomplete or paginated provider response")) }
+            headers.push((name, value))
+        }; pos = nlu + 1u64 }
+    let has_te = false; let te_chunked = false; let has_cl = false; let cl_v: u64 = 0u64; let cl_count: u64 = 0u64; let retry: Option<u64> = .None; let loc: Option<str> = .None
+    for h in headers.view_of() {
+        let low = std.text.ascii_lower_str(h.0.clone())
+        if low == "transfer-encoding" {
+            has_te = true; let v = std.text.ascii_lower_str(std.text.trim(h.1.clone()))
+            if v == "chunked" || v.ends_with(", chunked") { te_chunked = true } else { return .Err(ch_proto("unsupported response transfer-encoding")) }
+        } else if low == "content-length" {
+            has_cl = true; cl_count = cl_count + 1u64; if cl_count > 1u64 { return .Err(ch_proto("invalid Content-Length")) }
+            let n = match ch_dec(std.text.trim(h.1.clone())) { .Some(v) => v, .None => return .Err(ch_proto("invalid Content-Length")) }; cl_v = n
+        } else if low == "retry-after" { let r_o = ch_dec(std.text.trim(h.1.clone())); if r_o is .Some(rv) { retry = .Some(rv) } }
+        else if low == "location" { loc = .Some(h.1.clone()) } }
+    if has_te && has_cl { return .Err(ch_proto("conflicting Content-Length and Transfer-Encoding")) }
+    let no_body = status < 200u16 || status == 204u16 || status == 304u16; if no_body && has_cl && cl_v != 0u64 { return .Err(ch_proto("invalid Content-Length")) }
+    let cl: Option<u64> = if has_cl && !no_body { .Some(cl_v) } else { .None }
+    .Ok(ch_Head { status: status, headers: headers, retry_after: retry, location: loc, cl: cl, chunked: has_te && te_chunked && !no_body, no_body: no_body }) }
+priv fn ch_read_head(move conn: ch_Conn, idle_ms: u64) -> Result<(ch_Conn, ch_Head, std.bytes.Bytes), FarmError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    loop (cur: ch_Conn = conn, rx: std.bytes.Bytes = std.bytes.Bytes.new()) {
+        let he = ch_header_end(rx.view_of())
+        if he >= 0i64 {
+            let end = he.to_u64()
+            match ch_parse_head(rx.view_of(), end) {
+                .Err(e) => { ch_conn_close(move cur); return .Err(e) },
+                .Ok(head) => { let rest = std.bytes.Bytes.new(); rest.push_bytes(rx.view_of()[end..rx.len()]); return .Ok((cur, head, rest)) },
+            } }
+        let (next, st) = ch_conn_read(move cur, mut rx, idle_ms); if st == 1 { continue(next, rx.clone()) }; ch_conn_close(move next); return .Err(ch_conn_err())
+    }; .Err(ch_conn_err()) }
+priv fn ch_error_ok(body: [u8]) -> bool {
+    let c = std.json.Cursor.new(body)
+    let r: Option<bool> = try {
+        if !(c.kind()? is .Object) { .Some(false) } else {
+            let d = c.get_field("detail")?; let m = c.get_field("message")?; let e = c.get_field("error")?
+            let hd = if d is .Some(v) { v.kind()? is .Str } else { false }; let hm = if m is .Some(v) { v.kind()? is .Str } else { false }
+            let he = if e is .Some(en) {
+                if en.kind()? is .Str { true } else if en.kind()? is .Object {
+                    let ed = en.get_field("detail")?; let em = en.get_field("message")?
+                    (if ed is .Some(x) { x.kind()? is .Str } else { false }) || (if em is .Some(x) { x.kind()? is .Str } else { false })
+                } else { false }
+            } else { false }
+            .Some(hd || hm || he)
+        }
+    } catch { _ => .None }
+    match r { .Some(v) => v, .None => false } }
+priv fn ch_frame_step(fr0: ch_Framer, buf: [u8]) -> (ch_Framer, i32, u64, u64) {
+    let fr = fr0; if fr.done { return (fr, 2, 0u64, 0u64) }; if fr.mode == 1u8 {
+        if fr.rem == 0u64 { fr.done = true; return (fr, 2, 0u64, 0u64) }; if fr.pos >= buf.len() { return (fr, 0, 0u64, 0u64) }
+        let avail = buf.len() - fr.pos; let take = if avail < fr.rem { avail } else { fr.rem };
+            let start = fr.pos; fr.pos = fr.pos + take; fr.rem = fr.rem - take; return (fr, 1, start, take) }
+    if fr.mode == 2u8 {
+        if fr.pos >= buf.len() { return (fr, 0, 0u64, 0u64) }; let start = fr.pos; let take = buf.len() - fr.pos; fr.pos = buf.len(); return (fr, 1, start, take) }
+    loop {
+        if fr.cstate == 0u8 {
+            let nl = ch_find_bytes(buf, 10u8, fr.pos); if nl < 0i64 { return (fr, 0, 0u64, 0u64) }
+            let nlu = nl.to_u64(); if nlu == 0u64 || buf[nlu - 1u64] != 13u8 { return (fr, -1, 0u64, 0u64) }; let le = nlu - 1u64; if le <= fr.pos { return (fr, -1, 0u64, 0u64) }
+            let semi = ch_find_bytes(buf[fr.pos..le], ';', 0u64); let size_end = if semi >= 0i64 { fr.pos + semi.to_u64() } else { le };
+                if size_end <= fr.pos { return (fr, -1, 0u64, 0u64) }
+            let size: u64 = 0u64; let si = fr.pos
+            while si < size_end { let d = ch_hex_digit(buf[si]); if d < 0i32 || size > (std.u64.MAX - d.to_u64()) / 16u64 { return (fr,
+                -1, 0u64, 0u64) }; size = size * 16u64 + d.to_u64(); si = si + 1u64 }
+            fr.pos = nlu + 1u64; if size == 0u64 { fr.cstate = 3u8 } else { fr.rem = size; fr.cstate = 1u8 }
+        } else if fr.cstate == 1u8 {
+            if fr.rem == 0u64 { fr.cstate = 2u8; continue }; if fr.pos >= buf.len() { return (fr, 0, 0u64, 0u64) }
+            let avail = buf.len() - fr.pos; let take = if avail < fr.rem { avail } else { fr.rem };
+                let start = fr.pos; fr.pos = fr.pos + take; fr.rem = fr.rem - take; return (fr, 1, start, take)
+        } else if fr.cstate == 2u8 {
+            if buf.len() - fr.pos < 2u64 { return (fr, 0, 0u64, 0u64) }; if buf[fr.pos] != 13u8
+                || buf[fr.pos + 1u64] != 10u8 { return (fr, -1, 0u64, 0u64) }; fr.pos = fr.pos + 2u64; fr.cstate = 0u8
+        } else {
+            let starting = fr.pos; let nl = ch_find_bytes(buf, 10u8, fr.pos); if nl < 0i64 { return (fr, 0, 0u64, 0u64) }
+            let nlu = nl.to_u64(); if nlu == 0u64 || buf[nlu - 1u64] != 13u8 { return (fr, -1, 0u64, 0u64) };
+                let le = nlu - 1u64; fr.pos = nlu + 1u64; if le == starting { fr.done = true; return (fr, 2, 0u64, 0u64) } }
+    }; (fr, 2, 0u64, 0u64) }
+priv fn ch_pump_body(move conn: ch_Conn, buf0: std.bytes.Bytes, cl: Option<u64>, chunked: bool, no_body: bool, idle_ms: u64,
+    emit: |[u8]| -> i32) -> Result<u64, FarmError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if no_body { ch_conn_close(move conn); return .Ok(0u64) }
+    let cl_n: u64 = match cl { .Some(n) => n, .None => 0u64 }; let mode = if chunked { 0u8 } else if cl is .Some(_) { 1u8 } else { 2u8 }
+    let fr0 = ch_Framer { mode: mode, cstate: 0u8, rem: cl_n, done: false, pos: 0u64 }; let total: u64 = 0u64
+    loop (cur: ch_Conn = conn, buf: std.bytes.Bytes = buf0.clone(), fr: ch_Framer = fr0) {
+        let st: i32 = 0
+        while true {
+            let step = ch_frame_step(fr, buf.view_of()); fr = step.0; st = step.1
+            if st == 1 {
+                let a = step.2; let b = step.3; let r = emit(buf.view_of()[a..a + b])
+                if r == 2 { ch_conn_close(move cur); return .Err(ch_proto("could not read bounded provider response")) }
+                if r == 3 { ch_conn_close(move cur); return .Err(ch_err(.Io, "download size overflow")) }
+                if r != 1 { ch_conn_close(move cur); return .Err(ch_err(.Io, "could not write download destination")) }; total = total + b; continue }
+            if st == 2 { ch_conn_close(move cur); return .Ok(total) }; if st < 0 { ch_conn_close(move cur); return .Err(ch_proto("invalid chunked response")) }; break }
+        if fr.pos > 0u64 { let rest = std.bytes.Bytes.new(); if fr.pos < buf.len() { rest.push_bytes(buf.view_of()[fr.pos..buf.len()]) }; buf = rest; fr.pos = 0u64 }
+        let (next, rs) = ch_conn_read(move cur, mut buf, idle_ms); if rs == 1 { continue(next, buf.clone(), fr) }; if rs == 2 {
+            if mode == 2u8 { ch_conn_close(move next); return .Ok(total) }; ch_conn_close(move next)
+            if mode == 0u8 { return .Err(ch_proto("incomplete chunked response body")) }; return .Err(ch_proto("incomplete HTTP response body")) }
+        ch_conn_close(move next); return .Err(ch_conn_err())
+    }; .Ok(total) }
+priv fn ch_collect_body(move conn: ch_Conn, buf0: std.bytes.Bytes, cl: Option<u64>, chunked: bool, no_body: bool, idle_ms: u64) -> Result<Vec<u8>, FarmError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let out = Vec.new<u8>()
+    let _ = ch_pump_body(move conn, buf0, cl, chunked, no_body, idle_ms, { d => {
+        if d.len() > ch_MAX_BUFFERED_RESPONSE || out.len() > ch_MAX_BUFFERED_RESPONSE - d.len() { 2 } else { out.push_bytes(d); 1 }
+    }})?
+    .Ok(out) }
+priv fn ch_stream_file(move conn: ch_Conn, buf0: std.bytes.Bytes, cl: Option<u64>, chunked: bool, no_body: bool, idle_ms: u64, fd: std.os.Fd)
+    -> Result<(u64, [u8; 32], [u8; 32]), FarmError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let sha = std.crypto.Sha256.new(); let b3 = std.hash.Blake3.new(); let total: u64 = 0u64
+    let n = ch_pump_body(move conn, buf0, cl, chunked, no_body, idle_ms, { d => {
+        if d.len() > std.u64.MAX - total { 3 } else {
+            let ok = try { std.sys.Fs.write_all(fd, d)?; true } catch { _ => false }; if !ok { 0 } else { sha.update(d); b3.update(d); total = total + d.len(); 1 } }
+    }})?
+    .Ok((n, b3.finish(), sha.finish())) }
+priv fn ch_is_redirect(status: u16) -> bool { status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 }
+priv fn ch_is_https_url(u: str) -> bool { u.len() >= 8u64 && std.text.ascii_lower_str(u[0u64..8u64].clone()) == "https://" }
+priv fn ch_resolve_redirect(base: str, location: str) -> Result<str, FarmError> {
+    let loc = std.text.trim(location); if loc.len() == 0u64 { return .Err(ch_proto("redirect Location header is empty")) }
+    let r: Option<str> = try { .Some(std.url.resolve(base, loc)?.href()) } catch { _ => .None };
+        match r { .Some(v) => .Ok(v), .None => .Err(ch_proto("invalid redirect Location")) } }
+priv fn ch_strip_redirect_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for h in headers.view_of() { let low = std.text.ascii_lower_str(h.0.clone()); if low != "authorization"
+        && low != "x-api-key" && low != "cookie" && low != "proxy-authorization" { out.push((h.0.clone(), h.1.clone())) } }
+    out }
+priv fn ch_send_once(env: FarmEnv, policy: HttpPolicy, req: HttpRequest) -> Result<HttpResponse, FarmError> needs { std.sys.Net,
+    std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+    let is_ext = match policy { .Cloud => false, .Ext { .. } => true }; let mock_opt: Option<u16> = if is_ext { .None } else { ch_mock_port_for(env, req.api_key.clone())? }
+    let target = ch_parse_target(req.url.clone(), policy, mock_opt is .Some(_))?;
+        let host_hdr = if mock_opt is .Some(p) { "127.0.0.1:${p.to_u64()}" } else { ch_host_header(target.clone(), is_ext) }
+    let wire = ch_build_request(req.clone(), target.clone(), host_hdr, is_ext)?; let connect_ms = ch_opt_ms(req.connect_timeout_ms,
+        ch_DEFAULT_CONNECT_MS); let idle_ms = ch_opt_ms(req.idle_timeout_ms, ch_DEFAULT_IDLE_MS)
+    let conn = ch_open_conn(target, policy, connect_ms, mock_opt)?; let (conn2, ok) = ch_conn_write(move conn,
+        wire, idle_ms); if !ok { ch_conn_close(move conn2); return .Err(ch_conn_err()) }
+    let head_t = ch_read_head(move conn2, idle_ms)?; let conn3 = head_t.0; let head = head_t.1; let rest = head_t.2; let status = head.status
+    if !is_ext && status >= 300u16 && status <= 399u16 { ch_conn_close(move conn3); return .Err(ch_proto("provider rejected the request")) }
+    let hdrs = head.headers.clone(); let retry = head.retry_after; let loc = head.location.clone();
+        let body = ch_collect_body(move conn3, rest, head.cl, head.chunked, head.no_body, idle_ms)?
+    if (status == 429u16 || status == 503u16) && !ch_error_ok(body.view_of()) { return .Err(ch_proto("provider rejected the request")) }
+    .Ok(HttpResponse { status: status, headers: hdrs, body: body, retry_after_s: retry, location: loc }) }
+pub fn http_send(env: FarmEnv, policy: HttpPolicy, req: HttpRequest) -> Result<HttpResponse, FarmError> needs { std.sys.Net,
+    std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+    let is_ext = match policy { .Cloud => false, .Ext { .. } => true }; let visited = Set.new<str>()
+    loop (cur: HttpRequest = req.clone()) {
+        if is_ext { if visited.contains(cur.url.clone()) { return .Err(ch_proto("extension URL redirect loop")) }; let _ = visited.insert(cur.url.clone()) }
+        let resp = ch_send_once(env, policy, cur.clone())?; if !is_ext || !ch_is_redirect(resp.status) { return .Ok(resp) }
+        let loc = match resp.location.clone() { .Some(v) => v, .None => return .Err(ch_proto("redirect without Location header")) }
+        let next = ch_resolve_redirect(cur.url.clone(), loc)?; if ch_is_https_url(cur.url.clone())
+            && !ch_is_https_url(next.clone()) { return .Err(ch_proto("refusing extension redirect downgrade from https to http")) }
+        let nh = ch_strip_redirect_headers(cur.headers.clone())
+        continue(HttpRequest { method: "GET", url: next, headers: nh, body: Vec.new<u8>(), api_key: "",
+            connect_timeout_ms: cur.connect_timeout_ms, idle_timeout_ms: cur.idle_timeout_ms })
+    }; .Err(ch_proto("extension URL redirect loop")) }
+pub fn http_download_to_file(policy: HttpPolicy, url: str, dest_path: str, idle_timeout_ms: Option<u64>) -> Result<(u16, u64, [u8; 32], [u8;
+    32]), FarmError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let is_ext = match policy { .Cloud => false, .Ext { .. } => true }; let idle_ms = ch_opt_ms(idle_timeout_ms,
+        ch_DEFAULT_IDLE_MS); let visited = Set.new<str>(); let current = url.clone()
+    loop {
+        if is_ext { if visited.contains(current.clone()) { return .Err(ch_proto("extension URL redirect loop")) }; let _ = visited.insert(current.clone()) }
+        let target = ch_parse_target(current.clone(), policy, false)?
+        let req = HttpRequest { method: "GET", url: current.clone(), headers: Vec.new<(str, str)>(),
+            body: Vec.new<u8>(), api_key: "", connect_timeout_ms: .None, idle_timeout_ms: idle_timeout_ms }
+        let wire = ch_build_request(req, target.clone(), ch_host_header(target.clone(), true), true)?; let conn = ch_open_conn(target, policy, ch_DEFAULT_CONNECT_MS, .None)?
+        let (conn2, ok) = ch_conn_write(move conn, wire, idle_ms); if !ok { ch_conn_close(move conn2); return .Err(ch_conn_err()) }
+        let head_t = ch_read_head(move conn2, idle_ms)?; let conn3 = head_t.0; let head = head_t.1; let rest = head_t.2; let status = head.status
+        if is_ext && ch_is_redirect(status) {
+            ch_conn_close(move conn3); let loc = match head.location.clone() { .Some(v) => v, .None => return .Err(ch_proto("redirect without Location header")) }
+            let next = ch_resolve_redirect(current.clone(), loc)?; if ch_is_https_url(current.clone())
+                && !ch_is_https_url(next.clone()) { return .Err(ch_proto("refusing extension redirect downgrade from https to http")) }
+            current = next; continue }
+        let fd_o: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(dest_path.clone(), .Truncate)?) } catch { _ => .None }
+        let fd = match fd_o { .Some(v) => v, .None => { ch_conn_close(move conn3); return .Err(ch_err(.Io, "could not open download destination")) } }
+        match ch_stream_file(move conn3, rest, head.cl, head.chunked, head.no_body, idle_ms, fd) {
+            .Ok(triple) => { std.sys.Fs.close_quiet(move fd); return .Ok((status, triple.0, triple.1, triple.2)) },
+            .Err(e) => { std.sys.Fs.close_quiet(move fd); return .Err(e) },
+        }
+    }; .Err(ch_proto("download failed")) }

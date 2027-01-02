@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+@derive(Copy, Eq) pub enum ProviderKind { Runpod, Shadeform, Huggingface, Custom }
+@derive(Copy, Eq) pub enum ProviderAuth { Bearer, XApiKey }
+@derive(Copy, Eq) pub enum PriceUnit { UsdPerHour, CentsPerHour, MicroUsdPerMinute, MicroUsdPerHour }
+@derive(Copy, Eq) pub enum ListPage { Complete, Cursor, Total }
+pub struct ProviderHttpCall { pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+pub enum ProviderConst { Bool(bool), Uint(u64), Str(str), EmptyArr }
+pub struct ProviderAvailability { pub rows: str, pub region_name: str, pub price_usd: str, pub require: Vec<(str, ProviderConst)> }
+pub struct ProviderQuote { pub path: str, pub rows: Option<str>, pub gpu: str, pub vram: str, pub cloud: str, pub fixed_cloud: str,
+    pub availability: Option<ProviderAvailability>, pub require: Vec<(str, ProviderConst)>, pub price: str, pub unit: PriceUnit }
+pub enum ProviderPrivateEnv { Map(str), List(str) }
+pub enum ProviderExpiry { Rfc3339(str), Unix(str), SingleAttempt { attempts: str, schedule_s: str, runtime_s: str } }
+pub enum ProviderBudget { Usd(str), MicroUsd(str) }
+pub struct ProviderBody { pub tag: str, pub image: str, pub gpu: str, pub cloud: str, pub region_name: str, pub data_centers: str, pub disk_gb: str,
+    pub volume_id: str, pub volume_mount: str, pub volume_constants: Vec<(str, ProviderConst)>, pub private_env: ProviderPrivateEnv,
+    pub expiry: ProviderExpiry, pub budget: Option<ProviderBudget>, pub constants: Vec<(str, ProviderConst)> }
+pub struct ProviderEcho { pub gpu: str, pub cloud: str, pub price_usd: str, pub require: Vec<(str, ProviderConst)> }
+pub struct ProviderCreate { pub path: str, pub body: ProviderBody, pub echo: Option<ProviderEcho> }
+pub struct ProviderList { pub path: str, pub rows: str, pub page: ListPage }
+pub struct ProviderTerminate { pub method: str, pub path: str }
+pub struct ProviderResource { pub id: str, pub tag: str, pub state: str, pub r#namespace: str, pub require: Vec<(str, ProviderConst)>, pub terminal: Vec<str>,
+    pub unhealthy: Vec<str> }
+pub struct ProviderAdapter { pub origin: str, pub auth: ProviderAuth, pub quote: ProviderQuote, pub create: ProviderCreate,
+    pub list: ProviderList, pub status: str, pub terminate: ProviderTerminate, pub resource: ProviderResource }
+pub struct ProviderPreset { pub name: str, pub gpu: str, pub vram_gb: u32, pub disk_gb: u32, pub ceiling_rate_micro: u64,
+    pub region_name: str, pub cloud: str, pub volume_id: str, pub volume_mount: str }
+pub struct ProviderLimits { pub max_instances: u64, pub max_usd_per_hour_micro: u64, pub max_total_usd_micro: u64,
+    pub funding_cap_usd_micro: u64, pub idle_shutdown_s: u64, pub max_lifetime_s: u64 }
+pub struct ProviderConfig { pub name: str, pub api_key_env: str, pub r#namespace: str, pub image: str,
+    pub adapter: ProviderAdapter, pub presets: Vec<ProviderPreset>, pub default_presets: Vec<str>, pub limits: ProviderLimits }
+pub struct ProviderRecord { pub config: ProviderConfig, pub project: str }
+pub struct LaunchSpec { pub tag: str, pub idempotency_key: str, pub preset: ProviderPreset, pub image: str, pub join_token: str,
+    pub region_name: str, pub volume_id: str, pub volume_mount: str, pub env_extra: Vec<(str, str)> }
+pub fn provider_kind_from_name(name: str) -> Option<ProviderKind> {
+    match name { "runpod" => .Some(.Runpod), "shadeform" => .Some(.Shadeform), "huggingface" => .Some(.Huggingface), "custom" => .Some(.Custom), _ => .None }
+}
+pub fn provider_format_usd(micro: u64) -> str { "${micro / 1000000u64}.${cp_pad6(micro % 1000000u64)}" }
+pub fn provider_parse_usd_micro(s: str) -> Result<u64, FarmError> {
+    let whole = s.clone(); let part = ""; let dot = cp_index_byte(s.clone(), '.', 0u64)
+    if dot >= 0i64 { whole = s[0u64..dot.to_u64()].clone(); part = s[dot.to_u64() + 1u64..s.len()].clone() }
+    if whole.len() == 0u64 || whole.len() > 9u64 || part.len() > 6u64
+        || s.ends_with(".") { return .Err(farm_err(.Invalid, "expected decimal USD with at most six fractional digits")) }
+    for i in 0..whole.len() { let b = whole.byte(i); if b < '0' || b > '9' { return .Err(farm_err(.Invalid, "expected decimal USD with at most six fractional digits")) } }
+    for i in 0..part.len() { let b = part.byte(i); if b < '0' || b > '9' { return .Err(farm_err(.Invalid, "expected decimal USD with at most six fractional digits")) } }
+    let wn = parse_u64_strict(whole.clone()) ?? return .Err(farm_err(.Invalid, "expected decimal USD with at most six fractional digits"))
+    let fn_ = cp_pad_parse(part.clone()) ?? return .Err(farm_err(.Invalid, "expected decimal USD with at most six fractional digits"))
+    let base = std.u64.checked_mul(wn, 1000000u64) catch { std.Overflow { .. } => return .Err(farm_err(.Invalid, "invalid provider rate")) }
+    let n = std.u64.checked_add(base, fn_) catch { std.Overflow { .. } => return .Err(farm_err(.Invalid, "invalid provider rate")) }
+    if n == 0u64 { return .Err(farm_err(.Invalid, "USD amount must be positive")) }
+    .Ok(n)
+}
+priv fn cp_pad6(v: u64) -> str {
+    let out = ""; let div = 100000u64
+    while div > 0u64 { out.push_byte(48u8 + ((v / div) % 10u64).to_u8()); div = div / 10u64 }
+    out
+}
+priv fn cp_pad_parse(part: str) -> Option<u64> {
+    if part.len() > 6u64 { return .None }
+    parse_u64_strict("${part}${std.text.repeat("0", 6u64 - part.len())}")
+}
+priv fn cp_index_byte(s: str, needle: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len() { if s.byte(i) == needle { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn cp_index_byte_last(s: str, needle: u8) -> i64 {
+    let last: i64 = -1i64
+    for i in 0..s.len() { if s.byte(i) == needle { last = i.to_i64() } }
+    last
+}
+pub fn provider_builtin_json(kind: ProviderKind) -> str {
+    match kind {
+        .Runpod => """
+{"version":1,"adapter":{"origin":"https://api.runpod.io","auth":"bearer","quote":{"path":"/v2/catalog/gpus/{gpu}","gpu":"/id","vram":"/memory","fixed_cloud":"SECURE","require":
+{"/secure":true},"price":"/price/secure","unit":"usd_per_hour"},"create":{"path":"/v2/pods","body":{"tag":"/name","image":"/image","gpu":"/gpu/id","cloud":"/cloud",
+"data_centers":"/dataCenterIds","disk_gb":"/disk","volume_id":"/mounts/network/0/volumeId","volume_mount":"/mounts/network/0/path","private_env":{"map":"/env"},"expiry":
+{"rfc3339":"/stopAt"},"constants":{"/gpu/count":1,"/ports":[],"/restarts/policy":"NEVER","/restarts/terminateOnExit":true}},"echo":{"gpu":"/gpu/id","cloud":"/cloud","price_usd":
+"/cost","require":{"/gpu/count":1}}},"list":{"path":"/v2/pods","rows":"/pods","page":"cursor"},"status":"/v2/pods/{id}","terminate":{"method":"DELETE","path":"/v2/pods/{id}"},
+"resource":{"id":"/id","tag":"/name","state":"/status","terminal":["TERMINATED"],"unhealthy":["EXITED","DEAD","FAILED","ERROR"]}},"default_presets":["rtx5090","rtx4090","l40s"],
+"presets":{"rtx4090":{"gpu":"NVIDIA GeForce RTX 4090","cloud":"SECURE","vram_gb":24,"disk_gb":50,"max_usd_per_hour":"1.20"},"l40s":{"gpu":"NVIDIA L40S","cloud":"SECURE",
+"vram_gb":48,"disk_gb":50,"max_usd_per_hour":"2"},"rtx5090":{"gpu":"NVIDIA GeForce RTX 5090","cloud":"SECURE","vram_gb":32,"disk_gb":50,"max_usd_per_hour":"2.50"}},"limits":
+{"max_instances":8,"max_usd_per_hour":"20","max_total_usd":"50","idle_shutdown_s":600,"max_lifetime_s":0}}
+"""
+        .Shadeform => """
+{"version":1,"adapter":{"origin":"https://api.shadeform.ai","auth":"x-api-key","quote":{"path":
+"/v1/instances/types?cloud={cloud}&region={region}&shade_instance_type={gpu}&num_gpus=1&shade_cloud=true","rows":"/instance_types","gpu":"/shade_instance_type","vram":
+"/configuration/vram_per_gpu_in_gb","cloud":"/cloud","require":{"/num_gpus":1,"/deployment_type":"vm"},"availability":{"rows":"/availability","region":"/region","price_usd":
+"/hourly_price","require":{"/rental_type":"on_demand","/available":true}},"price":"/hourly_price","unit":"cents_per_hour"},"create":{"path":"/v1/instances/create","body":{"tag":
+"/name","image":"/launch_configuration/docker_configuration/image","gpu":"/shade_instance_type","cloud":"/cloud","region":"/region","private_env":{"list":
+"/launch_configuration/docker_configuration/envs"},"expiry":{"rfc3339":"/auto_delete/date_threshold"},"budget":{"usd":"/auto_delete/spend_threshold"},"constants":{"/shade_cloud":
+true,"/rental_type":"on_demand","/launch_configuration/type":"docker","/launch_configuration/docker_configuration/shared_memory_in_gb":8}}},"list":{"path":
+"/v1/instances?limit=100","rows":"/instances","page":"total"},"status":"/v1/instances/{id}/info","terminate":{"method":"POST","path":"/v1/instances/{id}/delete"},"resource":
+{"id":"/id","tag":"/name","state":"/status","require":{"/shade_cloud":true},"terminal":["deleted"],"unhealthy":["error","failed","unhealthy"]}},"default_presets":["rtx4090",
+"l40s","a100"],"presets":{"rtx4090":{"gpu":"RTX4090","cloud":"excesssupply","region":"oslo-norway-3","vram_gb":24,"disk_gb":0,"max_usd_per_hour":"1.20"},"a100":{"gpu":"A100_80G",
+"cloud":"hyperstack","region":"montreal-canada-2","vram_gb":80,"disk_gb":0,"max_usd_per_hour":"2"},"l40s":{"gpu":"L40S","cloud":"massedcompute","region":"desmoines-usa-1",
+"vram_gb":48,"disk_gb":0,"max_usd_per_hour":"2.50"}},"limits":{"max_instances":8,"max_usd_per_hour":"20","max_total_usd":"50","idle_shutdown_s":600,"max_lifetime_s":0}}
+"""
+        .Huggingface => """
+{"version":1,"adapter":{"origin":"https://huggingface.co","auth":"bearer","quote":{"path":"/api/jobs/hardware","rows":"","gpu":"/name","vram":"/accelerator/vram","require":
+{"/unitLabel":"minute","/accelerator/type":"gpu","/accelerator/quantity":"1"},"price":"/unitCostMicroUSD","unit":"micro_usd_per_minute"},"create":{"path":"/api/jobs/{namespace}",
+"body":{"tag":"/labels/baku","image":"/dockerImage","gpu":"/flavor","private_env":{"map":"/secrets"},"expiry":{"single_attempt":{"attempts":"/attempts","schedule_s":
+"/schedulingTimeoutSeconds","runtime_s":"/timeoutSeconds"}}},"echo":{"gpu":"/flavor"}},"list":{"path":"/api/jobs/{namespace}?label=baku={tag}","rows":"","page":"complete"},
+"status":"/api/jobs/{namespace}/{id}","terminate":{"method":"POST","path":"/api/jobs/{namespace}/{id}/cancel"},"resource":{"id":"/id","tag":"/labels/baku","state":
+"/status/stage","namespace":"/owner/name","terminal":["COMPLETED","CANCELED","DELETED","ERROR"],"unhealthy":["FAILED"]}},"default_presets":["l40s","a100","l4"],"presets":{"l4":
+{"gpu":"l4x1","vram_gb":24,"disk_gb":0,"max_usd_per_hour":"1"},"a100":{"gpu":"a100-large","vram_gb":80,"disk_gb":0,"max_usd_per_hour":"3"},"l40s":{"gpu":"l40sx1","vram_gb":48,
+"disk_gb":0,"max_usd_per_hour":"2"}},"limits":{"max_instances":8,"max_usd_per_hour":"20","max_total_usd":"50","idle_shutdown_s":600,"max_lifetime_s":0}}
+"""
+        .Custom => "{}"
+    }
+}
+priv fn cp_err(kind: FarmErrKind, msg: str) -> FarmError { farm_err(kind, msg) }
+priv fn cp_bad_path() -> FarmError { farm_err(.Invalid, "invalid provider route or missing route parameter") }
+priv fn cp_bad_data() -> FarmError { farm_err(.Protocol, "invalid provider response") }
+priv fn cp_bad_page() -> FarmError { farm_err(.Protocol, "incomplete or paginated provider response") }
+priv fn cp_bad_body() -> FarmError { farm_err(.Invalid, "invalid provider create template") }
+priv fn cp_bad_owner() -> FarmError { farm_err(.Protocol, "provider resource identity mismatch") }
+priv fn cp_label(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 128u64 || s == "." || s == ".." { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { return false } }
+    true
+}
+priv fn cp_repo_ok(repo: str) -> bool {
+    if repo.len() == 0u64 || repo.len() > 255u64 { return false }
+    let parts = std.text.split(repo, "/")
+    for i in 0..parts.len() {
+        let p = parts[i]; if p.len() == 0u64 || p == "." || p == ".." { return false }
+        if i == 0u64 && cp_index_byte(p.clone(), ':', 0u64) >= 0i64 {
+            let c = cp_index_byte(p.clone(), ':', 0u64).to_u64(); let host = p[0u64..c].clone(); let port = p[c + 1u64..p.len()].clone()
+            if !cp_label(host) || port.len() < 1u64 || port.len() > 5u64 { return false }
+            for k in 0..port.len() { let b = port.byte(k); if b < '0' || b > '9' { return false } }
+            continue
+        }
+        if !cp_label(p) { return false }
+    }
+    true
+}
+priv fn cp_tag_ok(tag: str) -> bool {
+    if tag.len() < 1u64 || tag.len() > 128u64 { return false }
+    let f = tag.byte(0u64); if !((f >= 'a' && f <= 'z') || (f >= 'A' && f <= 'Z') || (f >= '0' && f <= '9') || f == '_') { return false }
+    for i in 0..tag.len() { let b = tag.byte(i);
+    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-') { return false } }
+    true
+}
+pub fn provider_valid_image(image: str) -> bool {
+    if image.len() < 3u64 || image.len() > 512u64 { return false }
+    for i in 0..image.len() { let b = image.byte(i); if b < 0x21u8 || b > 0x7eu8 || b == ';' { return false } }
+    let name = image.clone(); let has_digest = false; let at = cp_index_byte(image.clone(), '@', 0u64)
+    if at >= 0i64 {
+        name = image[0u64..at.to_u64()].clone(); let d = image[at.to_u64() + 1u64..image.len()].clone()
+        if !d.starts_with("sha256:") || d.len() != 71u64 { return false }
+        for i in 7u64..d.len() { let b = d.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false } }
+        has_digest = true
+    }
+    let slash = cp_index_byte_last(name.clone(), '/'); let lc = cp_index_byte_last(name.clone(), ':')
+    if lc >= 0i64 && (slash < 0i64 || lc > slash) {
+        let c = lc.to_u64(); return cp_repo_ok(name[0u64..c].clone()) && cp_tag_ok(name[c + 1u64..name.len()].clone())
+    }
+    has_digest && cp_repo_ok(name.clone())
+}
+pub fn provider_valid_key_name(s: str) -> bool {
+    if !s.starts_with("BAKU_") || !s.ends_with("_API_KEY") || s.len() < 14u64 || s.len() > 96u64 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return false } }
+    true
+}
+pub fn provider_valid_origin(origin: str) -> bool {
+    if !origin.starts_with("https://") { return false }
+    let auth = origin[8u64..origin.len()].clone(); if auth.len() == 0u64 { return false }
+    let host = if auth.ends_with(":443") { auth[0u64..auth.len() - 4u64].clone() } else { auth.clone() }
+    if host.len() > 253u64 || host.len() == 0u64 || !std.text.contains(host.clone(), ".") { return false }
+    for label in std.text.split(host.clone(), ".") {
+        if label.len() < 1u64 || label.len() > 63u64 { return false }
+        for i in 0..label.len() { let b = label.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    }
+    let tld = std.text.ascii_lower_str(host[cp_index_byte_last(host.clone(), '.').to_u64() + 1u64..host.len()].clone())
+    if tld.len() < 2u64 || tld.byte(0u64) < 'a' || tld.byte(0u64) > 'z' { return false }
+    if std.text.contains("|alt|arpa|corp|example|home|internal|intranet|invalid|lan|local|localdomain|localhost|onion|private|test|", "|${tld}|") { return false }
+    true
+}
+priv fn cp_ident(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 128u64 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false } }
+    true
+}
+priv fn cp_ptr_ok(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 256u64 || s.byte(0u64) != '/' { return false }
+    let start = 1u64; let n = s.len()
+    while true {
+        let end = start; while end < n && s.byte(end) != '/' { end = end + 1u64 }
+        if !cp_ident(s[start..end].clone()) { return false }
+        if end >= n { break }; start = end + 1u64
+    }
+    true
+}
+priv fn cp_mount_ok(s: str) -> bool {
+    if s.len() < 2u64 || s.len() > 128u64 || s.byte(0u64) != '/' || s.ends_with("/") || std.text.contains(s.clone(), "//") { return false }
+    let segs = std.text.split(s[1u64..s.len()].clone(), "/"); if segs.len() == 0u64 { return false }
+    let f = segs[0u64]; return f == "runpod-volume" || (std.text.contains("|workspace|mnt|vol|volumes|cache|shared|", "|${f}|") && segs.len() >= 2u64)
+}
+priv fn cp_checks_ok(checks: Vec<(str, ProviderConst)>) -> bool {
+    for pair in checks { if !cp_ptr_ok(pair.0.clone()) { return false };
+    match pair.1 { .Bool(_) => {}, .Uint(_) => {}, .Str(s) => { if !cp_ident(s) { return false } }, .EmptyArr => return false } }
+    true
+}
+priv fn cp_route_seg(part: str, slots: Vec<(str, str)>) -> Result<str, FarmError> {
+    let value = part.clone()
+    if part.len() > 0u64 && part.byte(0u64) == '{' {
+        let found = false; for pair in slots { if pair.0 == part { value = pair.1.clone(); found = true } }
+        if !found { return .Err(cp_bad_path()) }
+    }
+    if value.len() < 1u64 || value.len() > 128u64 || value == "." || value == ".." { return .Err(cp_bad_path()) }
+    let out = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' || b == ' ') { return .Err(cp_bad_path()) }
+        if b == ' ' { out.push("%20") } else { out.push_byte(b) }
+    }
+    .Ok(out)
+}
+priv fn cp_route(template: str, slots: Vec<(str, str)>) -> Result<str, FarmError> {
+    if template.len() > 1024u64 { return .Err(cp_bad_path()) }
+    let path = template.clone(); let query = ""; let qat = cp_index_byte(template.clone(), '?', 0u64)
+    if qat >= 0i64 { path = template[0u64..qat.to_u64()].clone(); query = template[qat.to_u64() + 1u64..template.len()].clone() }
+    if path.len() == 0u64 || path.byte(0u64) != '/' { return .Err(cp_bad_path()) }
+    let out = ""
+    for part in std.text.split(path[1u64..path.len()].clone(), "/") { out.push("/"); out.push(cp_route_seg(part, slots.clone())?) }
+    if query.len() > 0u64 {
+        let first = true
+        for part in std.text.split(query, "&") {
+            let eq = cp_index_byte(part.clone(), '=', 0u64); if eq < 0i64 { return .Err(cp_bad_path()) }
+            let key = part[0u64..eq.to_u64()].clone(); let val = part[eq.to_u64() + 1u64..part.len()].clone()
+            if !cp_ident(key.clone()) { return .Err(cp_bad_path()) }
+            if first { out.push("?"); first = false } else { out.push("&") }; out.push(key); out.push("=")
+            let eq2 = cp_index_byte(val.clone(), '=', 0u64)
+            if eq2 >= 0i64 {
+                let label = val[0u64..eq2.to_u64()].clone(); if !cp_ident(label.clone()) { return .Err(cp_bad_path()) }
+                out.push(label); out.push("%3D"); out.push(cp_route_seg(val[eq2.to_u64() + 1u64..val.len()].clone(), slots.clone())?)
+            } else { out.push(cp_route_seg(val, slots.clone())?) }
+        }
+    }
+    .Ok(out)
+}
+priv fn cp_adapter_validate(a: ProviderAdapter) -> Result<(), FarmError> {
+    if !provider_valid_origin(a.origin.clone()) { return .Err(cp_err(.Invalid, "expected a public HTTPS provider origin on port 443")) }
+    if !(a.terminate.method == "DELETE" || a.terminate.method == "POST") { return .Err(cp_err(.Invalid, "invalid termination method")) }
+    let q = a.quote; let b = a.create.body
+    if !(cp_ptr_ok(q.gpu.clone()) && cp_ptr_ok(q.price.clone()) && cp_ptr_ok(q.vram.clone()) && cp_checks_ok(q.require.clone())
+        && (q.cloud.len() == 0u64 || cp_ptr_ok(q.cloud.clone())) && (q.fixed_cloud.len() == 0u64 || cp_ident(q.fixed_cloud.clone())) && !(q.cloud.len() > 0u64
+            && q.fixed_cloud.len() > 0u64) && ((b.cloud.len() > 0u64) == (q.cloud.len() > 0u64 || q.fixed_cloud.len() > 0u64))
+            && ((b.region_name.len() > 0u64) == (q.availability is .Some))) { return .Err(cp_err(.Invalid, "invalid provider rate")) }
+    if q.availability is .Some(av) { if !(cp_ptr_ok(av.rows) && cp_ptr_ok(av.region_name) && (av.price_usd.len() == 0u64 || cp_ptr_ok(av.price_usd))
+        && cp_checks_ok(av.require)) { return .Err(cp_err(.Invalid, "invalid provider rate")) } }
+    if a.create.echo is .Some(e) { if !(cp_ptr_ok(e.gpu) && (e.cloud.len() == 0u64 || cp_ptr_ok(e.cloud)) && (e.price_usd.len() == 0u64 || cp_ptr_ok(e.price_usd))
+        && cp_checks_ok(e.require)) { return .Err(cp_bad_owner()) } }
+    if a.list.rows.len() > 0u64 { if a.list.rows.byte(0u64) != '/'
+        || !cp_ident(a.list.rows[1u64..a.list.rows.len()].clone()) { return .Err(cp_bad_page()) } } else if !(a.list.page is .Complete) { return .Err(cp_bad_page()) }
+    let r = a.resource
+    if !(cp_ptr_ok(r.id) && cp_ptr_ok(r.tag) && cp_ptr_ok(r.state) && (r.r#namespace.len() == 0u64 || cp_ptr_ok(r.r#namespace)) && r.id != r.tag && r.id != r.state
+        && r.tag != r.state && cp_checks_ok(r.require)) { return .Err(cp_bad_owner()) }
+    for s in r.terminal { if !cp_ident(s) { return .Err(cp_bad_owner()) } }; for s in r.unhealthy { if !cp_ident(s) { return .Err(cp_bad_owner()) } }
+    .Ok(())
+}
+pub fn provider_validate(cfg: ProviderConfig) -> Result<(), FarmError> {
+    if !provider_valid_key_name(cfg.api_key_env.clone()) { return .Err(cp_err(.Invalid, "choose a dedicated BAKU_NAME_API_KEY variable")) }
+    if !provider_valid_image(cfg.image.clone()) { return .Err(cp_err(.Invalid, "invalid worker image; expected REPO/IMAGE:TAG or REPO/IMAGE@sha256:DIGEST")) }
+    if cfg.r#namespace.len() > 0u64 && !cp_label(cfg.r#namespace.clone()) { return .Err(cp_err(.Invalid, "invalid provider namespace")) }
+    let lim = cfg.limits
+    if lim.max_instances < 1u64 || lim.idle_shutdown_s < 1u64 || (lim.max_lifetime_s != 0u64 && lim.max_lifetime_s < 10u64) || (lim.max_lifetime_s != 0u64
+        && lim.idle_shutdown_s > lim.max_lifetime_s) { return .Err(cp_err(.Invalid, "invalid instance, idle or lifetime limit")) }
+    if lim.max_usd_per_hour_micro == 0u64 || lim.max_total_usd_micro == 0u64 { return .Err(cp_err(.Invalid, "USD amount must be positive")) }
+    if lim.funding_cap_usd_micro > 0u64
+        && lim.funding_cap_usd_micro > lim.max_total_usd_micro { return .Err(cp_err(.Invalid, "the independent project cap must not exceed max_total_usd")) }
+    if cfg.presets.len() == 0u64 { return .Err(cp_err(.Invalid, "unsupported provider version or preset count")) }
+    for d in cfg.default_presets.clone() { let found = false;
+    for p in cfg.presets.clone() { if p.name == d { found = true } };
+    if !found { return .Err(cp_err(.Invalid, "default_presets references unknown preset '${d}'")) } }
+    cp_adapter_validate(cfg.adapter.clone())?; let a = cfg.adapter; let b = a.create.body
+    for p in cfg.presets.clone() {
+        if p.name.len() < 1u64 || p.name.len() > 40u64 || p.gpu.len() < 1u64 || p.gpu.len() > 128u64 || p.vram_gb < 1u32 || p.vram_gb > 2048u32 || p.disk_gb > 16384u32
+            || p.ceiling_rate_micro == 0u64 { return .Err(cp_err(.Invalid, "invalid machine preset")) }
+        for i in 0..p.gpu.len() { let c = p.gpu.byte(i);
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0'
+            && c <= '9') || c == ' ' || c == '.' || c == '-' || c == '_') { return .Err(cp_err(.Invalid, "invalid machine preset")) } }
+        if (p.volume_id.len() > 0u64 || p.volume_mount.len() > 0u64)
+            && (p.volume_id.len() == 0u64 || b.volume_id.len() == 0u64) { return .Err(cp_err(.Invalid, "provider does not support shared volume_id or --volume-id is missing")) }
+        if p.volume_id.len() > 0u64 && !cp_ident(p.volume_id.clone()) { return .Err(cp_err(.Invalid, "invalid shared volume_id")) }
+        if (p.volume_id.len() > 0u64 || p.volume_mount.len() > 0u64)
+            && !cp_mount_ok(p.volume_mount.clone()) { return .Err(cp_err(.Invalid, "invalid or missing shared volume_mount path")) }
+    }
+    .Ok(())
+}
+@derive(Copy) priv enum cp_JKind { Null, Bool, Uint, Str, Arr, Obj }
+priv struct cp_JNode { kind: cp_JKind, bool_v: bool = false, uint_v: u64 = 0u64, str_v: str = "" }
+priv struct cp_JEdge { parent: u32, key: str = "", idx: u64 = 0u64, is_arr: bool = false, child: u32 }
+priv struct cp_JBuild { nodes: Vec<cp_JNode>, edges: Vec<cp_JEdge> }
+priv fn cp_jb_new() -> cp_JBuild { let n = Vec.new<cp_JNode>(); n.push(cp_JNode { kind: cp_JKind.Null }); cp_JBuild { nodes: n, edges: Vec.new<cp_JEdge>() } }
+priv fn cp_jb_child(mut b: cp_JBuild, parent: u32, key: str, is_arr: bool, idx: u64) -> u32 {
+    for i in 0..b.edges.len() { if b.edges[i].parent == parent && b.edges[i].is_arr == is_arr
+        && (if is_arr { b.edges[i].idx == idx } else { b.edges[i].key == key }) { return b.edges[i].child } }
+    let id = b.nodes.len().to_u32(); b.nodes.push(cp_JNode { kind: cp_JKind.Null })
+    b.edges.push(cp_JEdge { parent: parent, key: key.clone(), idx: idx, is_arr: is_arr, child: id }); id
+}
+priv fn cp_jb_set(mut b: cp_JBuild, path: str, kind: cp_JKind, bv: bool, uv: u64, sv: str) -> Result<(), FarmError> {
+    if path.len() == 0u64 || path.byte(0u64) != '/' { return .Err(cp_bad_body()) }
+    let cur = 0u32; let n = path.len(); let start = 1u64
+    while start <= n {
+        let end = start; while end < n && path.byte(end) != '/' { end = end + 1u64 }
+        let seg = path[start..end].clone(); let ix = parse_u64_strict(seg.clone())
+        if ix is .Some(i) {
+            if b.nodes[cur].kind is .Null { b.nodes[cur].kind = cp_JKind.Arr } else if !(b.nodes[cur].kind is .Arr) { return .Err(cp_bad_body()) }
+            cur = cp_jb_child(mut b, cur, "", true, i)
+        } else {
+            if b.nodes[cur].kind is .Null { b.nodes[cur].kind = cp_JKind.Obj } else if !(b.nodes[cur].kind is .Obj) { return .Err(cp_bad_body()) }
+            cur = cp_jb_child(mut b, cur, seg, false, 0u64)
+        }
+        if end >= n { break }; start = end + 1u64
+    }
+    b.nodes[cur] = cp_JNode { kind: kind, bool_v: bv, uint_v: uv, str_v: sv.clone() }; .Ok(())
+}
+priv fn cp_jb_str(mut b: cp_JBuild, p: str, v: str) -> Result<(), FarmError> { cp_jb_set(mut b, p, cp_JKind.Str, false, 0u64, v) }
+priv fn cp_jb_u64(mut b: cp_JBuild, p: str, v: u64) -> Result<(), FarmError> { cp_jb_set(mut b, p, cp_JKind.Uint, false, v, "") }
+priv fn cp_jb_const(mut b: cp_JBuild, p: str, v: ProviderConst) -> Result<(), FarmError> {
+    match v { .Bool(x) => cp_jb_set(mut b, p, cp_JKind.Bool, x, 0u64, "")?, .Uint(x) => cp_jb_u64(mut b, p, x)?, .Str(x) => cp_jb_str(mut b, p, x)?,
+        .EmptyArr => cp_jb_set(mut b, p, cp_JKind.Arr, false, 0u64, "")? }
+    .Ok(())
+}
+priv fn cp_jrender(mut w: JsonWriter, b: cp_JBuild, node: u32) {
+    match b.nodes[node].kind {
+        .Null => w.null(), .Bool => w.bool(b.nodes[node].bool_v), .Uint => w.u64(b.nodes[node].uint_v), .Str => w.str(b.nodes[node].str_v),
+        .Arr => {
+            w.begin_arr(); let max_i = 0u64
+            for i in 0..b.edges.len() { if b.edges[i].parent == node && b.edges[i].is_arr && b.edges[i].idx + 1u64 > max_i { max_i = b.edges[i].idx + 1u64 } }
+            let ix = 0u64
+            while ix < max_i {
+                let ch = -1i64
+                for i in 0..b.edges.len() { if b.edges[i].parent == node && b.edges[i].is_arr && b.edges[i].idx == ix { ch = b.edges[i].child.to_i64() } }
+                if ch >= 0i64 { cp_jrender(mut w, b, ch.to_u32()) } else { w.null() }; ix = ix + 1u64
+            }
+            w.end_arr()
+        },
+        .Obj => {
+            w.begin_obj()
+            for i in 0..b.edges.len() { if b.edges[i].parent == node && !b.edges[i].is_arr { let k = b.edges[i].key.clone();
+            let ch = b.edges[i].child;
+            w.key(k);
+            cp_jrender(mut w, b, ch) } }
+            w.end_obj()
+        },
+    }
+}
+priv fn cp_auth_headers(cfg: ProviderConfig, key: str) -> Result<Vec<(str, str)>, FarmError> {
+    if key.len() < 1u64 || key.len() > 4096u64 { return .Err(cp_err(.Auth, "invalid provider credential")) }
+    for i in 0..key.len() { let b = key.byte(i); if b < 0x21u8 || b > 0x7eu8 { return .Err(cp_err(.Auth, "invalid provider credential")) } }
+    let out = Vec.new<(str, str)>()
+    match cfg.adapter.auth { .Bearer => out.push(("authorization", "Bearer ${key}")), .XApiKey => out.push(("x-api-key", key.clone())) }
+    .Ok(out)
+}
+priv fn cp_auth_or_empty(cfg: ProviderConfig, key: str) -> Vec<(str, str)> { match cp_auth_headers(cfg, key) { .Ok(v) => v, .Err(_) => Vec.new<(str, str)>() } }
+priv fn cp_reserve_micro(cfg: ProviderConfig, rate: u64) -> Result<u64, FarmError> {
+    let secs = if cfg.limits.max_lifetime_s > 0u64 { cfg.limits.max_lifetime_s } else if cfg.limits.idle_shutdown_s > 3600u64 { cfg.limits.idle_shutdown_s } else { 3600u64 }
+    match cloud_charge_for_seconds(rate, secs) { .Ok(v) => .Ok(v), .Err(_) => .Err(cp_err(.Invalid, "cloud reservation arithmetic overflow")) }
+}
+priv fn cp_build_call(method: str, cfg: ProviderConfig, path: str, api_key: str) -> ProviderHttpCall {
+    let hs = Vec.new<(str, str)>(); hs.push(("accept", "application/json"))
+    let ah = cp_auth_or_empty(cfg.clone(), api_key); for h in ah { hs.push(h.clone()) }
+    ProviderHttpCall { method: method.clone(), url: "${cfg.adapter.origin}${path}", headers: hs, body: Vec.new<u8>() }
+}
+pub fn provider_auth_headers(cfg: ProviderConfig, api_key: str) -> Result<Vec<(str, str)>, FarmError> { cp_auth_headers(cfg, api_key) }
+pub fn provider_build_quote(cfg: ProviderConfig, preset: ProviderPreset, cloud_region: str) -> Option<ProviderHttpCall> {
+    let rgn = if cloud_region.len() > 0u64 { cloud_region.clone() } else { preset.region_name.clone() }
+    let sl = Vec.new<(str, str)>();
+    sl.push(("{namespace}", cfg.r#namespace.clone()));
+    sl.push(("{gpu}", preset.gpu.clone()));
+    sl.push(("{cloud}", preset.cloud.clone()));
+    sl.push(("{region}", rgn))
+    let path = match cp_route(cfg.adapter.quote.path.clone(), sl) { .Ok(p) => p, .Err(_) => return .None }
+    .Some(cp_build_call("GET", cfg, path, ""))
+}
+pub fn provider_build_create(cfg: ProviderConfig, spec: LaunchSpec, api_key: str) -> Result<ProviderHttpCall, FarmError> {
+    let body = cfg.adapter.create.body; let preset = spec.preset; let img = if spec.image.len() > 0u64 { spec.image.clone() } else { cfg.image.clone() }
+    let rgn = if spec.region_name.len() > 0u64 { spec.region_name.clone() } else { preset.region_name.clone() }
+    let vid = if spec.volume_id.len() > 0u64 { spec.volume_id.clone() } else { preset.volume_id.clone() }
+    let vmnt = if spec.volume_mount.len() > 0u64 { spec.volume_mount.clone() } else { preset.volume_mount.clone() }
+    let shared = vid.len() > 0u64 && vmnt.len() > 0u64; let b = cp_jb_new()
+    cp_jb_str(mut b, body.tag.clone(), spec.tag.clone())?; cp_jb_str(mut b, body.image.clone(), img)?; cp_jb_str(mut b, body.gpu.clone(), preset.gpu.clone())?
+    if body.cloud.len() > 0u64 { cp_jb_str(mut b, body.cloud.clone(), preset.cloud.clone())? }
+    if body.region_name.len() > 0u64 { cp_jb_str(mut b, body.region_name.clone(), rgn.clone())? }
+    if body.data_centers.len() > 0u64 && rgn.len() > 0u64 { let ps = std.text.split(rgn.clone(), ",");
+    for i in 0..ps.len() { cp_jb_str(mut b, "${body.data_centers}/${i}", ps[i].clone())? } }
+    if body.disk_gb.len() > 0u64 { cp_jb_u64(mut b, body.disk_gb.clone(), preset.disk_gb.to_u64())? }
+    if vid.len() > 0u64 {
+        if body.volume_id.len() > 0u64 { cp_jb_str(mut b, body.volume_id.clone(), vid)? }
+        if body.volume_mount.len() > 0u64 && vmnt.len() > 0u64 { cp_jb_str(mut b, body.volume_mount.clone(), vmnt.clone())? }
+        for pair in body.volume_constants.clone() { cp_jb_const(mut b, pair.0.clone(), pair.1)? }
+    }
+    for pair in body.constants.clone() { cp_jb_const(mut b, pair.0.clone(), pair.1)? }
+    match body.expiry.clone() { .Rfc3339(_) => {}, .Unix(_) => {}, .SingleAttempt { attempts, .. } => { cp_jb_u64(mut b, attempts, 1u64)? } }
+    match body.budget.clone() {
+        .Some(.Usd(p)) => { let v = cp_reserve_micro(cfg.clone(), preset.ceiling_rate_micro)?; cp_jb_str(mut b, p, provider_format_usd(v))? },
+        .Some(.MicroUsd(p)) => { let v = cp_reserve_micro(cfg.clone(), preset.ceiling_rate_micro)?; cp_jb_u64(mut b, p, v)? }, .None => {},
+    }
+    match body.private_env.clone() {
+        .Map(p) => { cp_jb_str(mut b, "${p}/BAKU_JOIN_TOKEN", spec.join_token.clone())?; if shared { cp_jb_str(mut b, "${p}/BAKU_SHARED_CACHE_DIR", vmnt.clone())? }
+            for kv in spec.env_extra.clone() { if kv.0 != "BAKU_JOIN_TOKEN" && !(shared && kv.0 == "BAKU_SHARED_CACHE_DIR") { cp_jb_str(mut b, "${p}/${kv.0}", kv.1)? } } },
+        .List(p) => { cp_jb_str(mut b, "${p}/0/name", "BAKU_JOIN_TOKEN")?; cp_jb_str(mut b, "${p}/0/value", spec.join_token.clone())?; let ix = 1u64
+            if shared { cp_jb_str(mut b, "${p}/1/name", "BAKU_SHARED_CACHE_DIR")?; cp_jb_str(mut b, "${p}/1/value", vmnt)?; ix = 2u64 }
+            for kv in spec.env_extra.clone() { if kv.0 != "BAKU_JOIN_TOKEN" && !(shared && kv.0 == "BAKU_SHARED_CACHE_DIR") { cp_jb_str(mut b, "${p}/${ix}/name", kv.0)?;
+            cp_jb_str(mut b, "${p}/${ix}/value", kv.1)?;
+            ix = ix + 1u64 } } },
+    }
+    let w = JsonWriter.new(); cp_jrender(mut w, b, 0u32); let payload = std.bytes.of_str(JsonWriter.finish(move w))
+    let sl = Vec.new<(str, str)>(); sl.push(("{namespace}", cfg.r#namespace.clone()))
+    let path = cp_route(cfg.adapter.create.path.clone(), sl)?
+    if std.text.contains(path.clone(), api_key.clone()) { return .Err(cp_bad_path()) }
+    let hs = Vec.new<(str, str)>(); hs.push(("accept", "application/json")); hs.push(("content-type", "application/json"))
+    let ah2 = cp_auth_headers(cfg.clone(), api_key)?; for h in ah2 { hs.push(h.clone()) }
+    .Ok(ProviderHttpCall { method: "POST", url: "${cfg.adapter.origin}${path}", headers: hs, body: payload })
+}
+pub fn provider_build_list(cfg: ProviderConfig, api_key: str) -> ProviderHttpCall { provider_build_list_tag(cfg, "ba-000000000000-0000000000000000", api_key) }
+pub fn provider_build_list_tag(cfg: ProviderConfig, tag: str, api_key: str) -> ProviderHttpCall {
+    let sl = Vec.new<(str, str)>(); sl.push(("{namespace}", cfg.r#namespace.clone())); sl.push(("{tag}", tag.clone()))
+    let path = match cp_route(cfg.adapter.list.path.clone(), sl) { .Ok(p) => p, .Err(_) => cfg.adapter.list.path.clone().replace("{namespace}",
+        cfg.r#namespace.clone()).replace("{tag}", tag) }
+    cp_build_call("GET", cfg, path, api_key)
+}
+pub fn provider_build_status(cfg: ProviderConfig, pod_id: str, api_key: str) -> Option<ProviderHttpCall> {
+    if pod_id.len() == 0u64 || !cp_ident(pod_id.clone()) { return .None }
+    let sl = Vec.new<(str, str)>(); sl.push(("{namespace}", cfg.r#namespace.clone())); sl.push(("{id}", pod_id.clone()))
+    let path = match cp_route(cfg.adapter.status.clone(), sl) { .Ok(p) => p, .Err(_) => return .None }
+    .Some(cp_build_call("GET", cfg, path, api_key))
+}
+pub fn provider_build_terminate(cfg: ProviderConfig, pod_id: str, api_key: str) -> ProviderHttpCall {
+    let sl = Vec.new<(str, str)>(); sl.push(("{namespace}", cfg.r#namespace.clone())); sl.push(("{id}", pod_id.clone()))
+    let path = match cp_route(cfg.adapter.terminate.path.clone(), sl) { .Ok(p) => p, .Err(_) => cfg.adapter.terminate.path.clone().replace("{namespace}",
+        cfg.r#namespace.clone()).replace("{id}", pod_id) }
+    cp_build_call(cfg.adapter.terminate.method.clone(), cfg, path, api_key)
+}
+priv fn cp_doc(body: [u8]) -> Result<std.json.Value, FarmError> {
+    let chk: Option<std.json.Cursor> = match json_parse_strict_doc(body) { .Ok(c) => .Some(c), .Err(_) => .None }
+    if chk is .None { return .Err(cp_err(.Protocol, "invalid provider JSON")) }
+    let v = std.json.decode_value_bytes(body, 64u64) catch { std.json.Bad { .. } => return .Err(cp_err(.Protocol, "invalid provider JSON")) }
+    .Ok(v)
+}
+priv fn cp_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) { .Some(z) => .Some(z.to_owned()), .None => .None }
+}
+priv fn cp_elem(v: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    match v.at_view(idx) { .Some(z) => .Some(z.to_owned()), .None => .None }
+}
+priv fn cp_ptr(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.len() == 0u64 { return .Some(v.clone()) }
+    if path.byte(0u64) != '/' { return .None }
+    let cur = v.clone(); let start = 1u64; let n = path.len()
+    while start <= n {
+        let end = start; while end < n && path.byte(end) != '/' { end = end + 1u64 }
+        let seg = path[start..end].clone(); let ix = parse_u64_strict(seg.clone())
+        if ix is .Some(idx) {
+            let .Some(nx) = cp_elem(cur, idx) else { return .None }; cur = nx
+        } else {
+            let .Some(nx) = cp_field(cur, seg) else { return .None }; cur = nx
+        }
+        if end >= n { break }; start = end + 1u64
+    }
+    .Some(cur.clone())
+}
+priv fn cp_str_of(c: std.json.Value) -> Option<str> { c.as_str() }
+priv fn cp_bool_of(c: std.json.Value) -> Option<bool> { c.as_bool() }
+priv fn cp_u64_of(c: std.json.Value) -> Result<u64, FarmError> {
+    if !std.json.Value.is_number(c) { return .Err(cp_bad_data()) }
+    let v = c.as_u64() ?? return .Err(cp_bad_data())
+    if v > 9007199254740991u64 { return .Err(cp_err(.Protocol, "invalid provider JSON")) }
+    .Ok(v)
+}
+priv fn cp_str_at(root: std.json.Value, path: str) -> Result<str, FarmError> {
+    let n = cp_ptr(root, path) ?? return .Err(cp_bad_data()); let s = cp_str_of(n) ?? return .Err(cp_bad_data())
+    if s.len() == 0u64 { return .Err(cp_bad_data()) }
+    .Ok(s)
+}
+priv fn cp_price_micro(c: std.json.Value) -> Result<u64, FarmError> {
+    if std.json.Value.is_str(c) { let s = cp_str_of(c) ?? return .Err(cp_err(.Invalid, "invalid provider rate")); return provider_parse_usd_micro(s) }
+    let f = c.as_f64() ?? return .Err(cp_err(.Invalid, "invalid provider rate"))
+    if !std.f64.is_finite(f) || f <= 0.0 { return .Err(cp_err(.Invalid, "invalid provider rate")) }
+    let scaled = std.f64.round(f * 1000000.0)
+    if scaled <= 0.0 || scaled > 9007199254740991.0 { return .Err(cp_err(.Invalid, "invalid provider rate")) }
+    .Ok(scaled.to_u64())
+}
+priv fn cp_unit_rate(unit: PriceUnit, c: std.json.Value) -> Result<u64, FarmError> {
+    if unit is .UsdPerHour { return cp_price_micro(c) }
+    let n = cp_u64_of(c)?
+    let rate = if unit is .CentsPerHour { std.u64.checked_mul(n, 10000u64) catch { std.Overflow { .. } => return .Err(cp_err(.Invalid, "invalid provider rate")) } }
+        else if unit is .MicroUsdPerMinute { std.u64.checked_mul(n, 60u64) catch { std.Overflow { .. } => return .Err(cp_err(.Invalid, "invalid provider rate")) } } else { n }
+    if rate == 0u64 { return .Err(cp_err(.Invalid, "invalid provider rate")) }
+    .Ok(rate)
+}
+priv fn cp_const_ok_at(c: std.json.Value, v: ProviderConst) -> bool {
+    match v {
+        .Bool(b) => { let x = cp_bool_of(c) ?? return false; x == b },
+        .Uint(u) => { let x = cp_u64_of(c) catch { _ => return false }; x == u },
+        .Str(s) => { let x = cp_str_of(c) ?? return false; x == s },
+        .EmptyArr => std.json.Value.is_array(c) && c.len() == 0u64,
+    }
+}
+priv fn cp_matches(root: std.json.Value, checks: Vec<(str, ProviderConst)>) -> bool {
+    for pair in checks { let n = cp_ptr(root.clone(), pair.0.clone()) ?? return false; if !cp_const_ok_at(n, pair.1) { return false } }
+    true
+}
+priv fn cp_has_term(list: Vec<str>, state: str) -> bool { for s in list { if s == state { return true } }; false }
+priv fn cp_echo_rate(cfg: ProviderConfig, row: std.json.Value) -> Option<u64> {
+    let .Some(e) = cfg.adapter.create.echo else { return .None }
+    if e.price_usd.len() == 0u64 { return .None }
+    let n = cp_ptr(row, e.price_usd.clone()) ?? return .None
+    if std.json.Value.is_null(n) { return .None }
+    match cp_price_micro(n) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+priv fn cp_page_rows(root: std.json.Value, path: str, page: ListPage) -> Result<(Option<std.json.Value>, u64), FarmError> {
+    if path.len() == 0u64 {
+        if !(page is .Complete) || !std.json.Value.is_array(root) { return .Err(cp_bad_page()) }
+        return .Ok((.Some(root.clone()), std.u64.MAX))
+    }
+    if !std.json.Value.is_object(root) { return .Err(cp_bad_page()) }
+    let cnt = root.len(); let total = std.u64.MAX
+    if page is .Complete { if cnt != 1u64 { return .Err(cp_bad_page()) } }
+    else if page is .Cursor {
+        if cnt != 2u64 { return .Err(cp_bad_page()) }
+        let p = cp_field(root.clone(), "pagination") ?? return .Err(cp_bad_page())
+        if !std.json.Value.is_object(p) || p.len() != 2u64 { return .Err(cp_bad_page()) }
+        let nc = cp_field(p.clone(), "nextCursor") ?? return .Err(cp_bad_page()); let hn = cp_field(p, "hasNextPage") ?? return .Err(cp_bad_page())
+        if !std.json.Value.is_null(nc) || (cp_bool_of(hn) ?? true) { return .Err(cp_bad_page()) }
+    } else {
+        if cnt != 2u64 { return .Err(cp_bad_page()) }
+        let tn = cp_field(root.clone(), "total") ?? return .Err(cp_bad_page()); total = cp_u64_of(tn)?
+    }
+    let vo = cp_ptr(root, path) ?? return .Err(cp_bad_page())
+    if std.json.Value.is_null(vo) { if page is .Total && total == 0u64 { return .Ok((.None, 0u64)) }; return .Err(cp_bad_page()) }
+    if !std.json.Value.is_array(vo) { return .Err(cp_bad_page()) }
+    if page is .Total && vo.len() != total { return .Err(cp_bad_page()) }
+    .Ok((.Some(vo), total))
+}
+priv fn cp_quote_row(cfg: ProviderConfig, preset: ProviderPreset, row: std.json.Value) -> Result<Option<u64>, FarmError> {
+    let q = cfg.adapter.quote
+    if cp_str_at(row.clone(), q.gpu.clone())? != preset.gpu { return .Ok(.None) }
+    if q.cloud.len() > 0u64 { if cp_str_at(row.clone(), q.cloud.clone())? != preset.cloud { return .Ok(.None) } }
+    if q.availability is .Some(av) {
+        let ch = cp_ptr(row.clone(), av.rows.clone()) ?? return .Err(cp_bad_data())
+        if !std.json.Value.is_array(ch) { return .Err(cp_bad_data()) }
+        let found = false
+        for i in 0..ch.len() {
+            let .Some(ev) = ch.at_view(i) else { return .Err(cp_bad_data()) }
+            let choice = ev.to_owned()
+            if cp_str_at(choice.clone(), av.region_name.clone())? == preset.region_name && cp_matches(choice, av.require.clone()) {
+                if found { return .Err(cp_err(.Invalid, "ambiguous regional offer")) }; found = true
+            }
+        }
+        if !found { return .Ok(.None) }
+    }
+    let vn = cp_ptr(row.clone(), q.vram.clone()) ?? return .Err(cp_bad_data())
+    let vram_ok = if std.json.Value.is_number(vn) { (match cp_u64_of(vn) { .Ok(x) => x, .Err(_) => 0u64 }) == preset.vram_gb.to_u64() }
+        else if std.json.Value.is_str(vn) { (cp_str_of(vn) ?? "") == "${preset.vram_gb} GB" } else { false }
+    if !cp_matches(row.clone(), q.require.clone()) || !vram_ok { return .Err(cp_err(.Invalid, "provider offer does not match requested hardware or units")) }
+    let pn = cp_ptr(row, q.price.clone()) ?? return .Err(cp_err(.Invalid, "invalid provider rate")); let rate = cp_unit_rate(q.unit, pn)?
+    if rate > preset.ceiling_rate_micro { return .Err(cp_err(.Invalid, "provider rate exceeds preset ceiling")) }
+    .Ok(.Some(rate))
+}
+pub fn provider_parse_quote(cfg: ProviderConfig, preset: ProviderPreset, status: u16, body: [u8]) -> Result<Option<u64>, FarmError> {
+    if status != 200u16 { return .Err(cp_err(.Unavailable, "provider catalog unavailable")) }
+    let doc = cp_doc(body)?; let q = cfg.adapter.quote; let selected: Option<u64> = .None
+    if q.rows is .Some(_) {
+        let (ro, _) = cp_page_rows(doc, q.rows ?? "", .Complete)?; let .Some(rows) = ro else { return .Ok(.None) }
+        for i in 0..rows.len() {
+            let .Some(rv) = rows.at_view(i) else { return .Err(cp_bad_data()) }
+            match cp_quote_row(cfg.clone(), preset.clone(), rv.to_owned())? {
+                .Some(rate) => { if selected is .Some(_) { return .Err(cp_err(.Invalid, "ambiguous provider rate")) }; selected = .Some(rate) }, .None => {},
+            }
+        }
+    } else { match cp_quote_row(cfg, preset, doc)? { .Some(rate) => { selected = .Some(rate) }, .None => {} } }
+    .Ok(selected)
+}
+priv fn cp_detail(body: [u8], secrets: Vec<str>) -> Option<str> {
+    let take = if body.len() > 16384u64 { 16384u64 } else { body.len() }; if take == 0u64 { return .None }
+    let chk: Option<std.json.Cursor> = match json_parse_strict_doc(body[0u64..take]) { .Ok(c) => .Some(c), .Err(_) => .None }
+    if chk is .None { return .None }
+    let doc = std.json.decode_value_bytes(body[0u64..take], 64u64) catch { std.json.Bad { .. } => return .None }
+    if !std.json.Value.is_object(doc) { return .None }
+    let raw = ""
+    if cp_field(doc.clone(), "detail") is .Some(n) { raw = cp_str_of(n) ?? "" }
+    if raw.len() == 0u64 { if cp_field(doc.clone(), "message") is .Some(n) { raw = cp_str_of(n) ?? "" } }
+    if raw.len() == 0u64 {
+        if cp_field(doc.clone(), "error") is .Some(n) {
+            if cp_str_of(n.clone()) is .Some(s) { raw = s }
+            else if std.json.Value.is_object(n) {
+                if cp_field(n.clone(), "detail") is .Some(m) { raw = cp_str_of(m) ?? "" }
+                if raw.len() == 0u64 { if cp_field(n, "message") is .Some(m) { raw = cp_str_of(m) ?? "" } }
+            }
+        }
+    }
+    if raw.len() == 0u64 { return .None }
+    let cleaned = ""
+    for c in std.text.chars(raw) { if c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32) { cleaned.push_byte(' ') } else { cleaned.push_char(c) } }
+    let text = std.text.join(std.text.split_whitespace(cleaned), " ")
+    for sec in secrets { if sec.len() > 0u64 && std.text.contains(text.clone(), sec.clone()) { text = text.replace(sec.clone(), "[redacted]") } }
+    let bounded = ""; let cnt = 0u64
+    for ch in std.text.chars(text) { if cnt >= 240u64 { break }; bounded.push_char(ch); cnt = cnt + 1u64 }
+    let tr = std.text.trim(bounded.clone()); if tr.len() == 0u64 { return .None }; .Some(tr)
+}
+priv fn cp_is_capacity(status: u16, detail: Option<str>) -> bool {
+    if !(status == 400u16 || status == 404u16 || status == 409u16 || status == 422u16 || status == 429u16 || status == 503u16) { return false }
+    let .Some(d) = detail else { return false }
+    let low = std.text.ascii_lower_str(d)
+    let bad = ["fund", "balance", "credit", "billing", "payment"]
+    for k in bad { if std.text.contains(low.clone(), k.clone()) { return false } }
+    let cap = ["stock", "capacity", "supply", "no available", "no instances", "no machines", "does not have the resources",
+        "try a different machine", "not enough", "insufficient", "no resources", "unavailable", "no longer any instances"]
+    for k in cap { if std.text.contains(low.clone(), k.clone()) { return true } }
+    false
+}
+pub fn provider_parse_create(cfg: ProviderConfig, status: u16, body: [u8], secrets: Vec<str>) -> ProvisionResult {
+    if status >= 200u16 && status <= 299u16 {
+        if body.len() == 0u64 { return .Created { provider_pod_id: "", actual_rate_micro: .None } }
+        let doc = cp_doc(body) catch { _ => return .Created { provider_pod_id: "", actual_rate_micro: .None } }
+        let id = ""; if cp_ptr(doc.clone(), cfg.adapter.resource.id.clone()) is .Some(n) { if std.json.Value.is_str(n) { id = cp_str_of(n) ?? "" } }
+        return .Created { provider_pod_id: id, actual_rate_micro: cp_echo_rate(cfg.clone(), doc) }
+    }
+    let detail = cp_detail(body, secrets)
+    if detail is .Some(d) { if std.text.contains(std.text.ascii_lower_str(d.clone()), "no matching provider offer") { return .QuoteMiss } }
+    if cp_is_capacity(status, detail.clone()) { return .CapacityUnavailable }
+    if status == 400u16 || status == 401u16 || status == 403u16 || status == 404u16 || status == 409u16 || status == 422u16 {
+        let base = "provider refused create (HTTP ${status})"
+        let reason = match detail { .Some(d) => if d.len() > 0u64 { "${base}: ${d}" } else { base }, .None => base }
+        return .DefinitiveReject { status: status, reason: reason }
+    }
+    .Ambiguous { status: status }
+}
+pub fn provider_parse_list(cfg: ProviderConfig, status: u16, body: [u8]) -> Result<Vec<ObservedPod>, FarmError> {
+    if status != 200u16 { return .Err(cp_bad_page()) }; let doc = cp_doc(body)?; let (ro, _) = cp_page_rows(doc, cfg.adapter.list.rows.clone(), cfg.adapter.list.page)?
+    let out = Vec.new<ObservedPod>(); let r = cfg.adapter.resource
+    if ro is .Some(rows) {
+        for i in 0..rows.len() {
+            let .Some(rv) = rows.at_view(i) else { return .Err(cp_bad_data()) }; let row = rv.to_owned()
+            let id = cp_str_at(row.clone(), r.id.clone())?; if !cp_ident(id.clone()) || std.text.contains(id.clone(), "bkt1_") { return .Err(cp_bad_owner()) }
+            let tag = cp_str_at(row.clone(), r.tag.clone())?; let state = cp_str_at(row.clone(), r.state.clone())?
+            out.push(ObservedPod { provider_pod_id: id, tag: tag, alive: !cp_has_term(r.terminal.clone(), state), actual_rate_micro: cp_echo_rate(cfg.clone(), row) })
+        }
+    }
+    .Ok(out)
+}
+pub fn provider_parse_status(cfg: ProviderConfig, status: u16, body: [u8]) -> Result<Option<ObservedPod>, FarmError> {
+    if status == 404u16 || status == 410u16 { return .Ok(.None) }; if status != 200u16 { return .Err(cp_bad_owner()) }
+    let doc = cp_doc(body)?; let r = cfg.adapter.resource
+    let id = cp_str_at(doc.clone(), r.id.clone())?; if !cp_ident(id.clone()) || std.text.contains(id.clone(), "bkt1_") { return .Err(cp_bad_owner()) }
+    let tag = cp_str_at(doc.clone(), r.tag.clone())?; let state = cp_str_at(doc.clone(), r.state.clone())?
+    let alive = !cp_has_term(r.terminal.clone(), state)
+    .Ok(.Some(ObservedPod { provider_pod_id: id, tag: tag, alive: alive, actual_rate_micro: cp_echo_rate(cfg.clone(), doc) }))
+}
+pub fn provider_parse_terminate(cfg: ProviderConfig, status: u16, body: [u8]) -> TerminateResult {
+    let _ = cfg; if status == 404u16 || status == 410u16 { return .ConfirmedGone }; if status == 202u16 || status == 409u16 { return .AcceptedPending { status: status } }
+    if status >= 200u16 && status <= 299u16 {
+        if status == 200u16 && std.text.trim(std.text.from_utf8_lossy(body)) == "null" { return .AcceptedPending { status: status } }; return .ConfirmedGone
+    }
+    .TransientError { status: status }
+}

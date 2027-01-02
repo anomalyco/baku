@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Parent-side render-child pool and remote-run launcher; child entrypoints live
+// in farm_exec_child.blood.
+pub struct ExecRenderReq {
+    pub scene_path: str, pub manifest_digest: [u8; 32], pub recipe: Recipe, pub unit: Unit, pub file_format: str,
+    pub ext_dirs: Vec<str>, pub ext_key: str, pub scratch_root: str, pub cache_root: str,
+    pub max_scene_bytes: Option<u64>, pub env_base: Vec<str>, pub runtime_dir: str, }
+pub struct ExecRenderOk {
+    pub bytes: Vec<u8>, pub sha256: [u8; 32], pub width: u32, pub height: u32, pub format: str,
+    pub device_used: Device, pub render_ms: u64, pub warnings: Vec<str>, }
+pub struct ExecFailure { pub kind: FailureKind, pub code: str, pub detail: str }
+pub struct RenderPool {
+    priv child: Option<FosChild>, priv work_dir: str, priv scene_path: str, priv manifest_digest: [u8; 32],
+    priv recipe: Option<Recipe>, priv ext_key: str, priv cache_root: str, priv shader_stage: str, priv seq: u64, }
+pub struct ExecRemoteReq {
+    pub bundle_path: str, pub spec: RemoteRunSpec, pub ext_dirs: Vec<str>, pub state_dir: str,
+    pub cache_root: str, pub pin_owner: str, pub env_base: Vec<str>, pub runtime_dir: str, }
+pub struct ExecRemoteOk { pub result_bytes: Vec<u8>, pub out_manifest: Option<[u8; 32]>, pub out_scene_bytes: u64, pub render_ms: u64 }
+priv fn ec_fail(kind: FailureKind, code: str, detail: str) -> ExecFailure { ExecFailure { kind: kind, code: code.clone(), detail: detail.clone() } }
+priv fn ec_remove_tree_quiet(path: str) needs { std.sys.Fs } { if path.len() > 0u64 { std.sys.Fs.remove_tree(path) catch { _ => {} } } }
+priv fn ec_remove_file_quiet(path: str) needs { std.sys.Fs } { if path.len() > 0u64 { std.sys.Fs.remove(path) catch { _ => {} } } }
+priv fn ec_close_fds(c: FosChild) needs { FarmOs } {
+    if c.in_fd >= 0i32 { let _ = FarmOs.fd_close(c.in_fd) }
+    if c.out_fd >= 0i32 { let _ = FarmOs.fd_close(c.out_fd) }
+    if c.err_fd >= 0i32 { let _ = FarmOs.fd_close(c.err_fd) } }
+priv fn ec_kill_wait(c: FosChild) needs { FarmOs } {
+    try { fos_kill_pg(c.pid, 9i32)? } catch { FosError { .. } => () }
+    try { let _ = fos_wait_pid(c.pid, 5000i32)? } catch { FosError { .. } => () }
+    try { fos_kill_pg(c.pid, 9i32)? } catch { FosError { .. } => () } }
+priv fn ec_kill_reap(c: FosChild) needs { FarmOs } { ec_kill_wait(c); ec_close_fds(c) }
+priv fn ec_child_alive(pid: u64) -> bool needs { FarmOs } {
+    let exited: Option<FosExit> = try { fos_wait_pid(pid, 0i32)? } catch { FosError { .. } => return false }
+    match exited { .Some(_) => false, .None => true } }
+priv fn ec_cancelled(cancel: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(cancel, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) }) }
+priv fn ec_progress(progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>, phase: TaskPhase, done: u64, total: u64) {
+    let _ = std.sync.Shared.with_mutex(progress, { mut p => p.phase = phase; p.units_done = done; p.units_total = total; true }) }
+priv fn ec_env_get(base: Vec<str>, key: str) -> Option<str> {
+    let want = std.text.ascii_upper_str(key.clone())
+    for line in base {
+        let eq = std.u64.MAX; let i: u64 = 0u64
+        while i < line.len() { if std.text.byte(line, i) == 61u8 { eq = i; break }; i = i + 1u64 }
+        if eq != std.u64.MAX && eq > 0u64 && std.text.ascii_upper_str(line[0u64..eq].clone()) == want {
+            return .Some(line[eq + 1u64..line.len()].clone()) } }
+    .None }
+priv fn ec_split_paths(raw: str) -> Vec<str> {
+    let out = Vec.new<str>(); if raw.len() == 0u64 { return out }
+    let sep = if farm_is_windows() { ";" } else { ":" }
+    for p in std.text.split(raw, sep) { if p.len() > 0u64 { out.push(p.clone()) } }
+    out }
+priv fn ec_join_paths(parts: Vec<str>) -> str {
+    let sep = if farm_is_windows() { ";" } else { ":" }; let out = ""; let first = true
+    for p in parts {
+        if p.len() == 0u64 { continue }
+        if !first { std.text.push(mut out, sep) }
+        std.text.push(mut out, p.clone()); first = false }
+    out }
+priv fn ec_ext_value(env_base: Vec<str>, ext_dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for d in ext_dirs { if d.len() > 0u64 { out.push(d.clone()) } }
+    let existing = match ec_env_get(env_base.clone(), "BA_EXTENSIONS_DIR".clone()) { .Some(v) => v, .None => "".clone() }
+    for p in ec_split_paths(existing) { out.push(p.clone()) }
+    let data_home = match ec_env_get(env_base.clone(), "XDG_DATA_HOME".clone()) { .Some(v) => v, .None => "".clone() }
+    let home = match ec_env_get(env_base, "HOME".clone()) { .Some(v) => v, .None => "".clone() }
+    let default = if data_home.len() > 0u64 {
+        farm_path_join(farm_path_join(data_home, "baku".clone()), "extensions".clone())
+    } else if home.len() > 0u64 {
+        let base = farm_path_join(farm_path_join(farm_path_join(home, ".local".clone()), "share".clone()), "baku".clone())
+        farm_path_join(base, "extensions".clone())
+    } else { "".clone() }
+    if default.len() > 0u64 && !out.contains(default.clone()) {
+        let ex = std.sys.Fs.exists(default.clone()) catch { _ => false }
+        if ex { out.push(default) } }
+    ec_join_paths(out) }
+priv fn ec_drain_err(fd: i32, mut tail: Vec<u8>) -> i32 needs { FarmOs } {
+    if fd < 0i32 { return -1i32 }
+    let chunk = Vec.filled(8192u64, 0u8); let got = 0i32
+    loop {
+        let n: u64 = 0u64; let rc = FarmOs.fd_read(fd, mut chunk, 0i32, mut n)
+        if rc == 0i32 && n == 0u64 { return if got == 1i32 { 1i32 } else { -1i32 } }
+        if rc != 0i32 { return got }
+        got = 1i32; tail.push_bytes(chunk.view_of()[0u64..n])
+        if tail.len() > 8192u64 { tail = tail[tail.len() - 8192u64..tail.len()].to_vec() } }
+    got }
+priv fn ec_read_out(fd: i32, mut rx: Vec<u8>) -> i32 needs { FarmOs } {
+    if fd < 0i32 { return -1i32 }
+    let chunk = Vec.filled(65536u64, 0u8); let n: u64 = 0u64
+    let rc = FarmOs.fd_read(fd, mut chunk, 0i32, mut n)
+    if rc == 0i32 && n == 0u64 { return -1i32 }
+    if rc == -2i32 { return 0i32 }
+    if rc != 0i32 { return -2i32 }
+    rx.push_bytes(chunk.view_of()[0u64..n]); 1i32 }
+priv fn ec_take_be(rx: [u8]) -> Option<(Vec<u8>, u64)> {
+    if rx.len() < 4u64 { return .None }
+    let len = std.bytes.load_u32_be(rx, 0u64).to_u64()
+    if rx.len() < 4u64 + len { return .None }
+    let body = Vec.with_capacity<u8>(len); body.push_bytes(rx[4u64..4u64 + len])
+    .Some((body, 4u64 + len)) }
+priv fn ec_take_brrc(rx: [u8]) -> Result<Option<(Vec<u8>, u64)>, str> {
+    if rx.len() < 16u64 { return .Ok(.None) }
+    let magic: [u8; 8] = b"BRRC0001"; let i: u64 = 0u64
+    while i < 8u64 { if rx[i] != magic[i] { return .Err("invalid BRRC0001 response magic".clone()) }; i = i + 1u64 }
+    if std.bytes.load_u32_le(rx, 8u64) != 1u32 { return .Err("unsupported BRRC0001 response version".clone()) }
+    let len = std.bytes.load_u32_le(rx, 12u64).to_u64()
+    if rx.len() < 16u64 + len { return .Ok(.None) }
+    let body = Vec.with_capacity<u8>(len); body.push_bytes(rx[16u64..16u64 + len])
+    .Ok(.Some((body, 16u64 + len))) }
+priv fn ec_exit_label(code: i32) -> str {
+    match code {
+        0i32 => "ok", 78i32 => "backend_unavailable", 86i32 => "device_init_failed",
+        87i32 => "cycles_device_failed", 88i32 => "cycles_kernel_failed", 89i32 => "cycles_render_failed",
+        90i32 => "frame_output_failed", 91i32 => "frame_assets_failed", 137i32 => "render_child_terminated", _ => "failed", } }
+priv fn ec_diag(code: i32, sig: i32, tail: str) -> str {
+    let head = if sig != 0i32 { "render child killed by signal ${sig}" }
+        else if code >= 0i32 { "render child exited with status ${code} (${ec_exit_label(code)})" }
+        else { "render child status unavailable" }
+    if tail.len() == 0u64 { return head }
+    if std.text.contains(tail.clone(), "\n") { return "${head}; stderr tail:\n${tail}" }
+    "${head}; stderr tail: ${tail}" }
+priv fn ec_classify_exit(code: i32, sig: i32, tail: str) -> ExecFailure {
+    let detail = ec_diag(code, sig, tail)
+    if sig == 9i32 { return ec_fail(.Sigkill, "worker_render_failed", detail) }
+    if sig != 0i32 { return ec_fail(.Retryable, "worker_render_failed", detail) }
+    if code == 137i32 { return ec_fail(.Oom, "worker_render_failed", detail) }
+    if code == 89i32 { return ec_fail(.Retryable, "cycles_render_failed", detail) }
+    if code == 91i32 { return ec_fail(.Fatal, "frame_assets_failed", detail) }
+    ec_fail(.Fatal, "worker_render_failed", detail) }
+priv fn ec_finish_exit(c: FosChild, mut tail: Vec<u8>) -> (i32, i32, str) needs { FarmOs } {
+    let _ = ec_drain_err(c.err_fd, mut tail)
+    let ex: Option<FosExit> = try { fos_wait_pid(c.pid, 5000i32)? } catch { FosError { .. } => Option.None }
+    let done = match ex {
+        .Some(e) => e,
+        .None => {
+            try { fos_kill_pg(c.pid, 9i32)? } catch { FosError { .. } => () }
+            let ex2: Option<FosExit> = try { fos_wait_pid(c.pid, 5000i32)? } catch { FosError { .. } => Option.None }
+            match ex2 { .Some(e) => e, .None => FosExit { code: -1i32, sig: 0i32 } }
+        }, }
+    try { fos_kill_pg(c.pid, 9i32)? } catch { FosError { .. } => () }
+    let _ = ec_drain_err(c.err_fd, mut tail)
+    (done.code, done.sig, std.text.from_utf8_lossy(tail.view_of())) }
+priv fn ec_read_output(output_dir: str) -> Result<Vec<u8>, str> needs { FarmOs } {
+    let dir_fd = FarmOs.open_nofollow(std.bytes.of_str(output_dir), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if dir_fd < 0i32 { return .Err("cannot open render output directory: ${fos_reason(dir_fd)}".clone()) }
+    let frame_fd = FarmOs.openat_nofollow(dir_fd, std.bytes.of_str("frame.png".clone()), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if frame_fd < 0i32 { let _ = FarmOs.fd_close(dir_fd); return .Err("cannot open rendered frame.png: ${fos_reason(frame_fd)}".clone()) }
+    let st: FosStat = try { let s = fos_fstat(frame_fd)?; s } catch { FosError { msg, .. } => {
+        let _ = FarmOs.fd_close(frame_fd); let _ = FarmOs.fd_close(dir_fd)
+        return .Err("cannot inspect rendered frame: ${msg}".clone())
+    } }
+    if st.kind != FOS_KIND_REG || st.nlink != 1u32 {
+        let _ = FarmOs.fd_close(frame_fd); let _ = FarmOs.fd_close(dir_fd)
+        return .Err("frame.png is not a single-link regular file".clone()) }
+    let size = st.size
+    if size == 0u64 {
+        let _ = FarmOs.fd_close(frame_fd); let _ = FarmOs.fd_close(dir_fd)
+        return .Err("rendered frame is empty".clone()) }
+    let bytes = Vec.with_capacity<u8>(size)
+    loop {
+        let chunk = Vec.filled(65536u64, 0u8); let n: u64 = 0u64
+        let rc = FarmOs.fd_read(frame_fd, mut chunk, -1i32, mut n)
+        if rc != 0i32 { break }
+        if n == 0u64 { break }
+        bytes.push_bytes(chunk.view_of()[0u64..n]) }
+    let _ = FarmOs.fd_close(frame_fd); let _ = FarmOs.fd_close(dir_fd)
+    if bytes.len() != size { return .Err("rendered frame length changed while reading".clone()) }
+    .Ok(bytes) }
+priv fn ec_format_name(format: str, bytes: [u8]) -> str {
+    let up = std.text.ascii_upper_str(std.text.trim(format.clone()))
+    if up == "" || up == "AUTO" {
+        if bytes.len() >= 8u64 && std.bytes.eq(bytes[0u64..8u64], [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]) { return "PNG".clone() }
+        if bytes.len() >= 4u64 && std.bytes.eq(bytes[0u64..4u64], [0x76u8, 0x2fu8, 0x31u8, 0x01u8]) { return "EXR".clone() }
+        return "UNKNOWN".clone() }
+    std.text.trim(format) }
+priv fn ec_pool_drop(mut pool: RenderPool) needs { FarmOs, std.sys.Fs } {
+    if pool.shader_stage.len() > 0u64 && pool.cache_root.len() > 0u64 { shader_cache_commit(pool.cache_root.clone(), pool.shader_stage.clone()) }
+    match pool.child { .Some(c) => ec_kill_reap(c), .None => () }
+    pool.child = .None; ec_remove_tree_quiet(pool.work_dir.clone())
+    pool.work_dir = ""; pool.shader_stage = ""; pool.scene_path = ""; pool.ext_key = ""
+    pool.manifest_digest = [0u8; 32]; pool.recipe = .None }
+priv fn ec_pool_start(mut pool: RenderPool, req: view ExecRenderReq) -> Result<(), ExecFailure> needs { FarmOs, std.sys.Fs } {
+    let pid = FarmOs.getpid().to_u64(); pool.seq = pool.seq + 1u64
+    let work = farm_path_join(req.scratch_root.clone(), "ec-${pid}-${pool.seq}")
+    let out_dir = farm_path_join(work.clone(), "out"); let scratch_dir = farm_path_join(work.clone(), "scratch")
+    let render_scratch = farm_path_join(scratch_dir.clone(), "render"); let jobs = farm_path_join(work.clone(), "jobs")
+    ec_remove_tree_quiet(work.clone())
+    std.sys.Fs.make_dir_all(req.scratch_root.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create render scratch root: ${e.kind.message()}")) }
+    let dirs = Vec.with_capacity<str>(11u64)
+    dirs.push(work.clone()); dirs.push(out_dir.clone()); dirs.push(scratch_dir.clone()); dirs.push(render_scratch.clone()); dirs.push(jobs.clone())
+    dirs.push(farm_path_join(jobs.clone(), "home")); dirs.push(farm_path_join(jobs.clone(), "tmp")); dirs.push(farm_path_join(jobs.clone(), "config"))
+    dirs.push(farm_path_join(jobs.clone(), "cache")); dirs.push(farm_path_join(jobs.clone(), "data")); dirs.push(farm_path_join(jobs.clone(), "run"))
+    for d in dirs { std.sys.Fs.make_dir_all(d.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create render scratch directory: ${e.kind.message()}")) } }
+    match sandbox_prepare_dir(work.clone()) { .Ok(_) => {}, .Err(e) => return .Err(ec_fail(.Fatal, "worker_render_failed", "prepare render scratch: ${e.message}")) }
+    let input = match man_unpack_linked_from_file(req.scene_path.clone(), farm_path_join(work.clone(), "linked")) {
+        .Ok(v) => v,
+        .Err(e) => { ec_remove_tree_quiet(work.clone()); return .Err(ec_fail(.Fatal, "worker_render_failed", "stage linked scene: ${e.message}")) }, }
+    let stage = match shader_cache_prepare(req.cache_root.clone(), work.clone(), req.recipe.device) {
+        .Ok(v) => v,
+        .Err(e) => { ec_remove_tree_quiet(work.clone()); return .Err(ec_fail(.Fatal, "worker_render_failed", "prepare shader cache: ${e.message}")) }, }
+    let shader_root = if stage.len() > 0u64 { stage.clone() } else { req.cache_root.clone() }
+    let ov = Vec.with_capacity<(str, str)>(32u64)
+    ov.push(("BA_RENDER_INPUT".clone(), input.clone())); ov.push(("BA_RENDER_OUTPUT".clone(), out_dir.clone()))
+    ov.push(("BA_RENDER_SCRATCH".clone(), render_scratch.clone())); ov.push(("BA_CYCLES_PRIVATE_SLOTS".clone(), "1".clone()))
+    ov.push(("RUST_BACKTRACE".clone(), "1".clone())); ov.push(("HOME".clone(), farm_path_join(jobs.clone(), "home")))
+    ov.push(("TMPDIR".clone(), farm_path_join(jobs.clone(), "tmp"))); ov.push(("TMP".clone(), farm_path_join(jobs.clone(), "tmp")))
+    ov.push(("TEMP".clone(), farm_path_join(jobs.clone(), "tmp"))); ov.push(("XDG_CONFIG_HOME".clone(), farm_path_join(jobs.clone(), "config")))
+    ov.push(("XDG_CACHE_HOME".clone(), farm_path_join(jobs.clone(), "cache"))); ov.push(("XDG_DATA_HOME".clone(), farm_path_join(jobs.clone(), "data")))
+    ov.push(("XDG_RUNTIME_DIR".clone(), farm_path_join(jobs.clone(), "run")))
+    for pair in shader_cache_env(shader_root.clone(), req.recipe.device) { ov.push(pair.clone()) }
+    let ext_value = ec_ext_value(req.env_base.clone(), req.ext_dirs.clone())
+    if ext_value.len() > 0u64 { ov.push(("BA_EXTENSIONS_DIR".clone(), ext_value)) }
+    if req.recipe.device is .Cpu {
+        ov.push(("CUDA_VISIBLE_DEVICES".clone(), "".clone())); ov.push(("HIP_VISIBLE_DEVICES".clone(), "".clone()))
+        ov.push(("ROCR_VISIBLE_DEVICES".clone(), "".clone())) }
+    let env = sandbox_scrub_env(req.env_base.clone(), ov, false)
+    let args = Vec.with_capacity<str>(1u64); args.push("--render-child".clone())
+    let argv: Vec<str> = try { let a = farm_daemon_argv(args)?; a } catch {
+        FosError { msg, .. } => { ec_remove_tree_quiet(work.clone()); return .Err(ec_fail(.Fatal, "worker_render_failed", "cannot resolve render child executable: ${msg}")) } }
+    let opts = FosSpawnOpts { exact_env: true, isolate_group: true, detached: false, pipe_stdin: true, pipe_stdout: true,
+        pipe_stderr: true, null_stdin: false, null_stdout: false, null_stderr: false, inherit_stderr: false, close_extra_fds: true }
+    let child: FosChild = try { let c = fos_spawn(argv, env, scratch_dir.clone(), opts)?; c } catch {
+        FosError { msg, .. } => { ec_remove_tree_quiet(work.clone()); return .Err(ec_fail(.Fatal, "worker_render_failed", "cannot spawn render child: ${msg}")) } }
+    pool.child = .Some(child); pool.work_dir = work; pool.scene_path = req.scene_path.clone()
+    pool.manifest_digest = req.manifest_digest; pool.recipe = .Some(req.recipe); pool.ext_key = req.ext_key.clone()
+    pool.cache_root = req.cache_root.clone(); pool.shader_stage = stage
+    .Ok(()) }
+priv fn ec_exchange(child: FosChild, task_body: Vec<u8>, expected: Unit, runtime_dir: str,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>)
+    -> Result<(u64, u64), ExecFailure> needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let _ = progress
+    let wrote = try { let _ = fos_write_frame_u32be(child.in_fd, task_body, -1i32)?; true } catch { FosError { .. } => false }
+    if !wrote {
+        let tail = Vec.new<u8>(); let (code, sig, text) = ec_finish_exit(child, mut tail)
+        return .Err(ec_classify_exit(code, sig, text)) }
+    let rx = Vec.new<u8>(); let tail = Vec.new<u8>(); let err_open = child.err_fd >= 0i32
+    let last_check = std.sys.Clock.now() / 1000000u64
+    loop {
+        if ec_cancelled(cancel) { ec_kill_wait(child); return .Err(ec_fail(.PrepLost, "cancelled", "render frame cancelled".clone())) }
+        let now = std.sys.Clock.now() / 1000000u64
+        if now >= last_check + 250u64 {
+            last_check = now
+            if gpu_local_priority_active(FarmPaths.new(runtime_dir.clone(), "", "")) {
+                ec_kill_wait(child); return .Err(ec_fail(.Yielded, "local_priority", "local priority is active".clone())) } }
+        let _ = FarmOs.fd_poll(child.out_fd, FOS_POLL_IN, 50i32)
+        if err_open { let _ = ec_drain_err(child.err_fd, mut tail) }
+        let st = ec_read_out(child.out_fd, mut rx)
+        if st == 1i32 {
+            let draining = true
+            while draining {
+                match ec_take_be(rx.view_of()) {
+                    .Some((body, used)) => {
+                        rx = rx[used..rx.len()].to_vec()
+                        match ecc_done_decode(body) {
+                            .Ok((unit, started, ended)) => {
+                                if unit != expected { return .Err(ec_fail(.Fatal, "worker_render_failed", "invalid render reply unit".clone())) }
+                                if ended < started { return .Err(ec_fail(.Fatal, "worker_render_failed", "render timestamps out of order".clone())) }
+                                return .Ok((started, ended))
+                            },
+                            .Err(msg) => return .Err(ec_fail(.Fatal, "worker_render_failed", msg)), }
+                    },
+                    .None => draining = false, } } }
+        if st == -2i32 || st == -1i32 {
+            let (code, sig, text) = ec_finish_exit(child, mut tail)
+            return .Err(ec_classify_exit(code, sig, text)) } }
+    .Ok((0u64, 0u64)) }
+pub fn RenderPool.new() -> RenderPool {
+    RenderPool { child: .None, work_dir: "", scene_path: "", manifest_digest: [0u8; 32], recipe: .None,
+        ext_key: "", cache_root: "", shader_stage: "", seq: 0u64 } }
+pub fn RenderPool.close(mut pool: RenderPool) needs { FarmOs, std.sys.Fs } { ec_pool_drop(mut pool) }
+pub fn RenderPool.render_frame(mut pool: RenderPool, req: ExecRenderReq, cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>) -> Result<ExecRenderOk, ExecFailure>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let .Some(dims) = req.recipe.dimensions() else {
+        return .Err(ec_fail(.Fatal, "worker_render_failed", "recipe is not renderable".clone())) }
+    if ec_cancelled(cancel) { return .Err(ec_fail(.PrepLost, "cancelled", "render frame cancelled".clone())) }
+    let st = std.sys.Fs.stat(req.scene_path.clone()) catch { e =>
+        return .Err(ec_fail(.Fatal, "worker_render_failed", "inspect scene ${req.scene_path}: ${e.kind.message()}")) }
+    match req.max_scene_bytes {
+        .Some(limit) => if st.len > limit { return .Err(ec_fail(.Fatal, "worker_quota", "scene is ${st.len} bytes, max_scene_bytes is ${limit}")) },
+        .None => {}, }
+    if gpu_local_priority_active(FarmPaths.new(req.runtime_dir.clone(), "", "")) {
+        ec_pool_drop(mut pool); return .Err(ec_fail(.Yielded, "local_priority", "local priority is active".clone())) }
+    let same = match pool.child {
+        .Some(c) => ec_child_alive(c.pid) && pool.work_dir.len() > 0u64 && ct_eq_32(pool.manifest_digest, req.manifest_digest)
+            && pool.ext_key == req.ext_key && pool.scene_path == req.scene_path
+            && match pool.recipe { .Some(r) => r == req.recipe, .None => false },
+        .None => false, }
+    if !same {
+        ec_pool_drop(mut pool)
+        match ec_pool_start(mut pool, req) { .Ok(_) => {}, .Err(e) => return .Err(e) } }
+    let .Some(child) = pool.child else { return .Err(ec_fail(.Fatal, "worker_render_failed", "render child is not running".clone())) }
+    ec_progress(progress, .Executing, 0u64, 1u64)
+    let retain = !(std.os.target() is .Windows) && !(std.os.target() is .MacOs)
+    let task_body = ecc_task_render_frame(req.recipe, req.unit, retain)
+    let times = match ec_exchange(child, task_body, req.unit, req.runtime_dir.clone(), cancel, progress) {
+        .Ok(v) => v,
+        .Err(e) => { ec_pool_drop(mut pool); return .Err(e) }, }
+    let out_dir = farm_path_join(pool.work_dir.clone(), "out")
+    let bytes = match ec_read_output(out_dir) {
+        .Ok(v) => v,
+        .Err(msg) => { ec_pool_drop(mut pool); return .Err(ec_fail(.Fatal, "worker_render_failed", msg)) }, }
+    match img_validate_output(bytes.view_of(), req.file_format.clone(), dims.0, dims.1) {
+        .Ok(_) => {},
+        .Err(e) => { ec_pool_drop(mut pool); return .Err(ec_fail(.Fatal, "worker_render_failed", "rendered frame validation failed: ${e.message}")) }, }
+    if pool.shader_stage.len() > 0u64 && pool.cache_root.len() > 0u64 { shader_cache_commit(pool.cache_root.clone(), pool.shader_stage.clone()) }
+    ec_progress(progress, .Executing, 1u64, 1u64)
+    let render_ms = sat_sub_u64(times.1, times.0) / 1000u64
+    let format_name = ec_format_name(req.file_format.clone(), bytes.view_of()); let digest = sha256_bytes(bytes.view_of())
+    .Ok(ExecRenderOk { bytes: move bytes, sha256: digest, width: dims.0, height: dims.1, format: format_name,
+        device_used: req.recipe.device, render_ms: render_ms, warnings: Vec.new<str>() }) }
+priv fn ec_farm_state_dir(state_dir: str) -> str {
+    if farm_path_base(state_dir.clone()) == "farm" { state_dir } else { farm_path_join(state_dir, "farm") } }
+priv fn ec_remote_key(session_id: str) -> str {
+    let hex = hex_encode(std.hash.blake3(std.bytes.of_str(session_id)))
+    "s-${hex[0u64..24u64].clone()}" }
+priv fn ec_remote_device(env_base: Vec<str>) -> Device {
+    match ec_env_get(env_base.clone(), "BA_REMOTE_RUN_DEVICE".clone()) {
+        .Some(v) => match Device.from_str(std.text.ascii_upper_str(std.text.trim(v))) { .Some(d) => return d, .None => {} },
+        .None => {}, }
+    match ec_env_get(env_base, "BA_FARM_DEVICE".clone()) {
+        .Some(v) => match Device.from_str(std.text.ascii_upper_str(std.text.trim(v))) { .Some(d) => return d, .None => {} },
+        .None => {}, }
+    Device.Cpu }
+priv fn ec_temp_base(env_base: Vec<str>) -> str {
+    for key in ["TMPDIR".clone(), "TMP".clone(), "TEMP".clone()] {
+        match ec_env_get(env_base.clone(), key) { .Some(v) => if v.len() > 0u64 { return v }, .None => {} } }
+    if farm_is_windows() {
+        match ec_env_get(env_base, "USERPROFILE".clone()) { .Some(v) => if v.len() > 0u64 { return v }, .None => {} } }
+    ".".clone() }
+priv fn ec_remote_cleanup(req: view ExecRemoteReq, workspace: str, base: str, out_scene: str) needs { std.sys.Fs } {
+    ec_remove_file_quiet(out_scene)
+    if req.spec.keep_session { return }
+    ec_remove_tree_quiet(workspace)
+    let lr: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(base.clone())
+    match lr { .Ok(entries) => if entries.len() == 0u64 { ec_remove_tree_quiet(base) }, .Err(_) => {} } }
+priv fn ec_shutdown_child(c: FosChild) needs { FarmOs } {
+    if c.in_fd >= 0i32 {
+        let w = BinWriter.with_capacity(20u64); w.raw(b"BRRC0001"); w.u32_le(1u32); w.u32_le(1u32); w.u8(2u8)
+        let frame = w.finish()
+        let _ = try { let _ = fos_write_all_fd(c.in_fd, frame.view_of(), -1i32)?; true } catch { FosError { .. } => false }
+        let _ = FarmOs.fd_close(c.in_fd) }
+    let ex: Option<FosExit> = try { fos_wait_pid(c.pid, 5000i32)? } catch { FosError { .. } => Option.None }
+    if ex is .None {
+        try { fos_kill_pg(c.pid, 9i32)? } catch { FosError { .. } => () }
+        try { let _ = fos_wait_pid(c.pid, 5000i32)? } catch { FosError { .. } => () } }
+    if c.out_fd >= 0i32 { let _ = FarmOs.fd_close(c.out_fd) }
+    if c.err_fd >= 0i32 { let _ = FarmOs.fd_close(c.err_fd) } }
+priv fn ec_remote_spawn(req: view ExecRemoteReq, workspace: str, project_root: str, runtime_root: str, device: Device)
+    -> Result<FosChild, ExecFailure> needs { FarmOs, std.sys.Fs } {
+    let ov = Vec.with_capacity<(str, str)>(32u64)
+    ov.push(("BA_REMOTE_RUN_SESSION".clone(), req.spec.session_id.clone()))
+    ov.push(("BA_REMOTE_RUN_WORKSPACE".clone(), workspace.clone()))
+    ov.push(("BA_REMOTE_RUN_DEVICE".clone(), Device.to_str(device)))
+    ov.push(("BA_REMOTE_RUN_RUNTIME".clone(), runtime_root.clone()))
+    ov.push(("BAKU_FARM_ASSET_ROOT".clone(), project_root.clone()))
+    ov.push(("BA_CYCLES_PRIVATE_SLOTS".clone(), "1".clone()))
+    for pair in shader_cache_env(req.cache_root.clone(), device) { ov.push(pair.clone()) }
+    let ext_value = ec_ext_value(req.env_base.clone(), req.ext_dirs.clone())
+    if ext_value.len() > 0u64 { ov.push(("BA_EXTENSIONS_DIR".clone(), ext_value)) }
+    if device is .Cpu {
+        ov.push(("CUDA_VISIBLE_DEVICES".clone(), "".clone())); ov.push(("HIP_VISIBLE_DEVICES".clone(), "".clone()))
+        ov.push(("ROCR_VISIBLE_DEVICES".clone(), "".clone())) }
+    let env = sandbox_scrub_env(req.env_base.clone(), ov, true)
+    let args = Vec.with_capacity<str>(1u64); args.push("--remote-run-child".clone())
+    let argv: Vec<str> = try { let a = farm_daemon_argv(args)?; a } catch {
+        FosError { msg, .. } => return .Err(ec_fail(.Fatal, "worker_render_failed", "cannot resolve remote-run child executable: ${msg}")) }
+    let opts = FosSpawnOpts { exact_env: true, isolate_group: true, detached: false, pipe_stdin: true, pipe_stdout: true,
+        pipe_stderr: true, null_stdin: false, null_stdout: false, null_stderr: false, inherit_stderr: false, close_extra_fds: true }
+    let child: FosChild = try { let c = fos_spawn(argv, env, workspace.clone(), opts)?; c } catch {
+        FosError { msg, .. } => return .Err(ec_fail(.Fatal, "worker_render_failed", "cannot spawn remote-run child: ${msg}")) }
+    .Ok(child) }
+priv fn ec_remote_drive(child: FosChild, bundle_path: str, out_scene_path: str,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>)
+    -> Result<Vec<u8>, ExecFailure> needs { FarmOs } {
+    let bw = BinWriter.with_capacity(32u64 + bundle_path.len() + out_scene_path.len())
+    bw.u8(1u8); bw.lp_str(bundle_path); bw.lp_str(out_scene_path)
+    let body = bw.finish(); let header = wire_child_header_encode(body.len().to_u32())
+    let wrote = try {
+        let _ = fos_write_all_fd(child.in_fd, header.view_of(), -1i32)?
+        let _ = fos_write_all_fd(child.in_fd, body.view_of(), -1i32)?; true
+    } catch { FosError { .. } => false }
+    if !wrote {
+        let tail = Vec.new<u8>(); let (code, sig, text) = ec_finish_exit(child, mut tail)
+        return .Err(ec_classify_exit(code, sig, text)) }
+    let rx = Vec.new<u8>(); let tail = Vec.new<u8>(); let err_open = child.err_fd >= 0i32
+    loop {
+        if ec_cancelled(cancel) { ec_kill_wait(child); return .Err(ec_fail(.PrepLost, "cancelled", "remote run cancelled".clone())) }
+        let _ = FarmOs.fd_poll(child.out_fd, FOS_POLL_IN, 50i32)
+        if err_open { let _ = ec_drain_err(child.err_fd, mut tail) }
+        let st = ec_read_out(child.out_fd, mut rx)
+        if st == 1i32 {
+            let draining = true
+            while draining {
+                match ec_take_brrc(rx.view_of()) {
+                    .Ok(.Some((frame_body, used))) => {
+                        rx = rx[used..rx.len()].to_vec()
+                        let resp_res: Result<WireChildResp, FarmError> = try wire_child_resp_decode(frame_body.clone())
+                        match resp_res {
+                            .Ok(WireChildResp.Progress { stage: stage, elapsed_ms: elapsed_ms }) => {
+                                let _ = elapsed_ms
+                                let ph: TaskPhase = if stage <= 2u8 { .Staging } else if stage == 3u8 { .Executing } else { .Uploading }
+                                let _ = std.sync.Shared.with_mutex(progress, { mut p => p.phase = ph; p.units_done = stage.to_u64(); true })
+                            },
+                            .Ok(WireChildResp.Done { .. }) => return .Ok(frame_body),
+                            .Ok(WireChildResp.Error { .. }) => return .Ok(frame_body),
+                            .Err(e) => return .Err(ec_fail(.Fatal, "worker_render_failed", "invalid remote-run response: ${e.message}")), }
+                    },
+                    .Ok(.None) => draining = false,
+                    .Err(msg) => return .Err(ec_fail(.Fatal, "worker_render_failed", msg)), } } }
+        if st == -2i32 || st == -1i32 {
+            let (code, sig, text) = ec_finish_exit(child, mut tail)
+            return .Err(ec_classify_exit(code, sig, text)) } }
+    .Ok(Vec.new<u8>()) }
+pub fn exec_remote_run(req: ExecRemoteReq, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>, progress: view std.sync.Shared<std.sync.Mutex<TaskProgress>>)
+    -> Result<ExecRemoteOk, ExecFailure> needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+    let _ = req.runtime_dir; let start_ns = std.sys.Clock.now()
+    if ec_cancelled(cancel) { return .Err(ec_fail(.PrepLost, "cancelled", "remote run cancelled".clone())) }
+    let farm_state = ec_farm_state_dir(req.state_dir.clone())
+    let runtime_root = farm_path_join(farm_state.clone(), "remote-run-runtime")
+    let out_dir = farm_path_join(farm_state.clone(), "remote-run-out")
+    let key = ec_remote_key(req.spec.session_id.clone()); let tmp_base = ec_temp_base(req.env_base.clone())
+    let pid = FarmOs.getpid().to_u64(); let base = farm_path_join(tmp_base, "ba-remote-run-${pid}")
+    let workspace = farm_path_join(base.clone(), key.clone())
+    let project_root = farm_path_join(workspace.clone(), "project")
+    let scratch_root = farm_path_join(workspace.clone(), "scratch")
+    std.sys.Fs.make_dir_all(project_root.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run project dir: ${e.kind.message()}")) }
+    std.sys.Fs.make_dir_all(scratch_root.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run scratch dir: ${e.kind.message()}")) }
+    std.sys.Fs.make_dir_all(runtime_root.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run runtime dir: ${e.kind.message()}")) }
+    std.sys.Fs.make_dir_all(out_dir.clone()) catch { e => return .Err(ec_fail(.Fatal, "worker_render_failed", "create remote-run output dir: ${e.kind.message()}")) }
+    let ns = std.sys.Clock.now(); let out_scene = farm_path_join(out_dir, "${key}-${ns}.scene")
+    let device = ec_remote_device(req.env_base.clone())
+    let child = match ec_remote_spawn(req, workspace.clone(), project_root, runtime_root, device) {
+        .Ok(c) => c,
+        .Err(e) => { ec_remote_cleanup(req, workspace, base, out_scene); return .Err(e) }, }
+    let (result_bytes, out_manifest, out_scene_bytes) = match ec_remote_drive(child, req.bundle_path.clone(), out_scene.clone(), cancel, progress) {
+        .Ok(body) => {
+            ec_shutdown_child(child)
+            let manifest: Option<[u8; 32]> = .None; let scene_bytes = 0u64
+            let exists = std.sys.Fs.exists(out_scene.clone()) catch { _ => false }
+            if exists {
+                let ing: Result<(Option<[u8; 32]>, u64), str> = std.sync.Shared.with_mutex(cas, { mut c =>
+                    match man_ingest_scene_file(mut c, out_scene.clone(), .Some(req.pin_owner.clone())) {
+                        .Ok(r) => .Ok((.Some(r.manifest_digest), r.total_bytes)),
+                        .Err(e) => .Err(e.message.clone()), }
+                })
+                match ing {
+                    .Ok(pair) => { manifest = pair.0; scene_bytes = pair.1 },
+                    .Err(msg) => {
+                        ec_remote_cleanup(req, workspace, base, out_scene)
+                        return .Err(ec_fail(.Fatal, "worker_render_failed", "ingest remote-run scene: ${msg}"))
+                    }, } }
+            (body, manifest, scene_bytes)
+        },
+        .Err(e) => { ec_kill_reap(child); ec_remote_cleanup(req, workspace, base, out_scene); return .Err(e) }, }
+    ec_remote_cleanup(req, workspace, base, out_scene)
+    let render_ms = sat_sub_u64(std.sys.Clock.now(), start_ns) / 1000000u64
+    .Ok(ExecRemoteOk { result_bytes: result_bytes, out_manifest: out_manifest, out_scene_bytes: out_scene_bytes, render_ms: render_ms }) }

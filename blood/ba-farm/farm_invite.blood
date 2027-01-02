@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// Signed LAN ("bakuwrk") and cloud ("bkt1_") pairing tickets, canonical postcard EndpointAddr
+// codec and relay URL normalization. Pure functions: callers pass time. Wire formats are
+// byte-identical to v1; 8192 bytes is the legacy anti-DoS decode bound.
+pub struct InviteTicket { pub v: u8, pub home: EndpointAddr, pub worker: Hash32, pub id: Id16, pub token: Hash32, pub expires_at: u64, pub signature: Sig64 }
+pub struct InviteCloud {
+    pub version: u8, pub home: EndpointAddr, pub id: Id16, pub nonce: Hash32,
+    pub scope: Hash32, pub issued: u64, pub redeem_by: u64, pub expires: u64, pub signature: Sig64,
+}
+pub struct ParsedInvite { pub addr: EndpointAddr, pub msg_tag: u8, pub invite_id: Id16, pub token: Hash32, pub ephemeral: bool, pub worker: Hash32, pub expires_at: u64 }
+pub const INVITE_KIND: str = "bakuwrk"
+pub const INVITE_CLOUD_PREFIX: str = "bkt1_"
+pub const INVITE_MSG_TAG_PAIR: u8 = 1u8
+pub const INVITE_TTL_SECS: u64 = 300u64
+pub const INVITE_MAX_TICKET_BYTES: u64 = 8192u64
+priv const iv_VERSION: u8 = 1u8
+priv const iv_DOMAIN_LAN: [u8; 13] = b"baku/invite/1"
+priv const iv_DOMAIN_CLOUD: [u8; 19] = b"baku/cloud/invite/1"
+priv const iv_DOMAIN_CLOUD_LEN: u64 = 19u64
+priv fn iv_all_graphic(s: str) -> bool {
+    let i = 0u64; while i < s.len() { let b = s.byte(i); if b < 33u8 || b > 126u8 { return false }; i = i + 1u64 }
+    true
+}
+priv fn iv_hex_lower_decode(s: str) -> Result<Vec<u8>, str> {
+    if s.len() % 2u64 != 0u64 { return .Err("invalid hex length") }
+    let i = 0u64; while i < s.len() {
+        let b = s.byte(i); if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return .Err("invalid lowercase hex byte") }
+        i = i + 1u64
+    }
+    hex_decode_vec(s)
+}
+priv fn iv_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64; while i < a.len() { if a[i] != b[i] { return false }; i = i + 1u64 }
+    true
+}
+priv fn iv_bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64; while i < n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+        i = i + 1u64
+    }
+    if a.len() < b.len() { return -1i32 }
+    if a.len() > b.len() { return 1i32 }
+    0i32
+}
+priv fn iv_str_cmp(a: str, b: str) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64; while i < n {
+        let x = a.byte(i); let y = b.byte(i); if x < y { return -1i32 }
+        if x > y { return 1i32 }
+        i = i + 1u64
+    }
+    if a.len() < b.len() { return -1i32 }
+    if a.len() > b.len() { return 1i32 }
+    0i32
+}
+priv fn iv_route_cmp(a: Route, b: Route) -> i32 {
+    match (a, b) {
+        (.Relay { url: ua }, .Relay { url: ub }) => iv_str_cmp(ua, ub),
+        (.Ipv4 { octets: oa, port: pa }, .Ipv4 { octets: ob, port: pb }) => {
+            let c = iv_bytes_cmp(oa, ob); if c != 0i32 { c } else if pa < pb { -1i32 } else if pa > pb { 1i32 } else { 0i32 }
+        },
+        (.Ipv6 { octets: oa, port: pa }, .Ipv6 { octets: ob, port: pb }) => {
+            let c = iv_bytes_cmp(oa, ob); if c != 0i32 { c } else if pa < pb { -1i32 } else if pa > pb { 1i32 } else { 0i32 }
+        },
+        (.Relay { .. }, .Ipv4 { .. }) => -1i32, (.Relay { .. }, .Ipv6 { .. }) => -1i32,
+        (.Ipv4 { .. }, .Relay { .. }) => 1i32, (.Ipv4 { .. }, .Ipv6 { .. }) => -1i32,
+        (.Ipv6 { .. }, .Relay { .. }) => 1i32, (.Ipv6 { .. }, .Ipv4 { .. }) => 1i32,
+    }
+}
+priv fn iv_route_is_loopback(r: Route) -> bool {
+    match r {
+        .Relay { .. } => false,
+        .Ipv4 { octets, port } => { let _ = port; octets[0] == 127u8 },
+        .Ipv6 { octets, port } => {
+            let _ = port; let i = 0u64
+            while i < 15u64 { if octets[i] != 0u8 { return false }; i = i + 1u64 }
+            octets[15] == 1u8
+        },
+    }
+}
+// EndpointAddr postcard codec: Relay(0,var_str) < IPv4(1,0,4B,var port) < IPv6(1,1,16B,var port).
+pub fn endpoint_addr_encode(addr: EndpointAddr) -> Vec<u8> {
+    let w = BinWriter.new(); w.raw(addr.id.raw)
+    let n = addr.routes.len(); let sorted = addr.routes.clone()
+    let i = 0u64; while i < n {
+        let j = 0u64; while j + 1u64 < n - i {
+            if iv_route_cmp(sorted[j].clone(), sorted[j + 1u64].clone()) > 0i32 {
+                let t = sorted[j].clone(); sorted[j] = sorted[j + 1u64].clone(); sorted[j + 1u64] = t
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let uniq = 0u64; let k = 0u64
+    while k < n {
+        if k == 0u64 || iv_route_cmp(sorted[k - 1u64].clone(), sorted[k].clone()) != 0i32 { uniq = uniq + 1u64 }
+        k = k + 1u64
+    }
+    w.var_u64(uniq); let m = 0u64
+    while m < n {
+        if m == 0u64 || iv_route_cmp(sorted[m - 1u64].clone(), sorted[m].clone()) != 0i32 {
+            match sorted[m].clone() {
+                .Relay { url } => { w.var_u32(0u32); w.var_str(url) },
+                .Ipv4 { octets, port } => { w.var_u32(1u32); w.var_u32(0u32); w.raw(octets); w.var_u32(port.to_u32()) },
+                .Ipv6 { octets, port } => { w.var_u32(1u32); w.var_u32(1u32); w.raw(octets); w.var_u32(port.to_u32()) },
+            }
+        }
+        m = m + 1u64
+    }
+    w.finish()
+}
+priv fn iv_endpoint_read(mut c: BinCur) -> Result<EndpointAddr, str> {
+    let id = c.bytes32()?; let count = c.var_u64()?
+    let rem = c.remaining()
+    if count > rem / 2u64 { return .Err("endpoint address declares ${count} addrs but only ${rem} byte(s) remain (each addr needs at least 2 bytes)") }
+    let routes = Vec.with_capacity<Route>(count); for _ in 0..count {
+        let tag = c.var_u32()?; if tag == 0u32 {
+            routes.push(.Relay { url: c.var_str()? })
+        } else if tag == 1u32 {
+            let fam = c.var_u32()?; if fam == 0u32 {
+                let a = c.u8()?; let b = c.u8()?; let d = c.u8()?; let e = c.u8()?; let pv = c.var_u32()?
+                if pv > 65535u32 { return .Err("endpoint address port overflows u16") }
+                routes.push(.Ipv4 { octets: [a, b, d, e], port: pv.to_u16() })
+            } else if fam == 1u32 {
+                let octets = c.bytes16()?; let pv = c.var_u32()?
+                if pv > 65535u32 { return .Err("endpoint address port overflows u16") }
+                routes.push(.Ipv6 { octets: octets, port: pv.to_u16() })
+            } else {
+                return .Err("unsupported IP address family ${fam} in endpoint address; expected 0 (IPv4) or 1 (IPv6)")
+            }
+        } else {
+            return .Err("unsupported transport address tag ${tag} in endpoint address; expected 0 (Relay) or 1 (Ip)")
+        }
+        if routes.len() > 1u64 {
+            let ord = iv_route_cmp(routes[routes.len() - 2u64].clone(), routes[routes.len() - 1u64].clone())
+            if ord == 0i32 { return .Err("duplicate transport addr in endpoint address; BTreeSet form must not repeat entries") }
+            if ord > 0i32 { return .Err("transport addrs are not sorted (Relay < IPv4 < IPv6); encode with endpoint_addr_encode") }
+        }
+    }
+    .Ok(EndpointAddr { id: Hash32 { raw: id }, routes: routes })
+}
+pub fn endpoint_addr_decode(data: [u8]) -> Result<EndpointAddr, FarmError> {
+    let c = BinCur.new(data); let res = iv_endpoint_read(mut c)
+    match res {
+        .Ok(addr) => {
+            if c.remaining() != 0u64 { return .Err(farm_err(.Invalid, "trailing bytes after endpoint address: ${c.remaining()} byte(s) remain")) }
+            .Ok(addr)
+        },
+        .Err(msg) => .Err(farm_err(.Invalid, msg)),
+    }
+}
+// Relay URL canonicalization (http(s)/ws(s), lowercase host, default port/path normalization).
+priv struct iv_RelayUrl { canonical: str, tls: bool, host: str, port: u16, wpath: str }
+priv fn iv_parse_port_strict(s: str) -> Option<u16> {
+    let n = s.len(); if n == 0u64 || n > 5u64 { return .None }
+    if n > 1u64 && s.byte(0u64) == '0' { return .None }
+    let v = 0u64; let i = 0u64
+    while i < n {
+        let b = s.byte(i); if b < '0' || b > '9' { return .None }
+        v = v * 10u64 + (b - '0').to_u64(); if v > 65535u64 { return .None }
+        i = i + 1u64
+    }
+    if v == 0u64 { return .None }
+    .Some(v.to_u16())
+}
+priv fn iv_valid_ipv6_literal(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let has_colon = false; let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i); let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || b == ':' || b == '.'
+        if !ok { return false }
+        if b == ':' { has_colon = true }
+        i = i + 1u64
+    }
+    has_colon
+}
+priv fn iv_parse_relay_url(raw: str) -> Result<iv_RelayUrl, str> {
+    if raw.len() == 0u64 { return .Err("relay URL is empty") }
+    let i = 0u64; while i < raw.len() {
+        let b = raw.byte(i); if b <= 0x20u8 || b >= 0x7fu8 { return .Err("relay URL contains whitespace, control, or non-ASCII characters") }
+        if b == '@' { return .Err("relay URL must not contain userinfo") }
+        if b == '?' { return .Err("relay URL must not contain a query string") }
+        if b == '#' { return .Err("relay URL must not contain a fragment") }
+        i = i + 1u64
+    }
+    let lower = std.text.ascii_lower_str(raw); let tls = false
+    let scheme_end = 0u64; if std.text.starts_with(lower, "https://") { tls = true; scheme_end = 8u64 }
+    else if std.text.starts_with(lower, "http://") { scheme_end = 7u64 }
+    else if std.text.starts_with(lower, "wss://") { tls = true; scheme_end = 6u64 }
+    else if std.text.starts_with(lower, "ws://") { scheme_end = 5u64 }
+    else { return .Err("relay URL must start with http://, https://, ws://, or wss://") }
+    let default_port: u16 = if tls { 443u16 } else { 80u16 }
+    let path_start = raw.len(); let j = scheme_end
+    while j < raw.len() { if raw.byte(j) == '/' { path_start = j; break }; j = j + 1u64 }
+    if scheme_end >= path_start { return .Err("relay URL is missing a host") }
+    let auth_end = path_start; let host = ""
+    let port = default_port; if lower.byte(scheme_end) == '[' {
+        let rb = auth_end; let k = scheme_end + 1u64
+        while k < auth_end { if lower.byte(k) == ']' { rb = k; break }; k = k + 1u64 }
+        if rb == auth_end { return .Err("relay URL has an unterminated IPv6 host") }
+        if rb == scheme_end + 1u64 { return .Err("relay URL has an empty host") }
+        host = lower[scheme_end + 1u64..rb].clone(); if !iv_valid_ipv6_literal(host) { return .Err("relay URL has an invalid IPv6 host") }
+        if rb + 1u64 < auth_end {
+            if lower.byte(rb + 1u64) != ':' { return .Err("relay URL has invalid characters after the IPv6 host") }
+            let ps = lower[rb + 2u64..auth_end].clone()
+            match iv_parse_port_strict(ps) { .Some(p) => { port = p }, .None => { return .Err("relay URL has an invalid port") } }
+        }
+    } else {
+        let colon_at = auth_end; let k = scheme_end
+        while k < auth_end {
+            let b = lower.byte(k); if b == ':' { colon_at = k; break }
+            if b == '[' || b == ']' { return .Err("relay URL has a malformed host") }
+            k = k + 1u64
+        }
+        if colon_at == auth_end {
+            host = lower[scheme_end..auth_end].clone()
+        } else {
+            host = lower[scheme_end..colon_at].clone(); let ps = lower[colon_at + 1u64..auth_end].clone()
+            match iv_parse_port_strict(ps) { .Some(p) => { port = p }, .None => { return .Err("relay URL has an invalid port") } }
+        }
+        if host.len() == 0u64 { return .Err("relay URL is missing a host") }
+    }
+    let raw_path = if path_start < raw.len() { raw[path_start..raw.len()].clone() } else { "" }
+    let cpath = if raw_path.len() == 0u64 || raw_path == "/" || raw_path == "/ws" { "/" } else { raw_path.clone() }
+    let wpath = if raw_path.len() == 0u64 || raw_path == "/" { "/ws" } else { raw_path.clone() }
+    let scheme_str = if tls { "https" } else { "http" }
+    let host_part = if host.contains(":") { "[${host}]" } else { host.clone() }
+    let port_part = if port == default_port { "" } else { ":${port.to_u64()}" }
+    .Ok(iv_RelayUrl { canonical: "${scheme_str}://${host_part}${port_part}${cpath}", tls: tls, host: host, port: port, wpath: wpath })
+}
+pub fn relay_url_canonical(url: str) -> Result<str, str> {
+    match iv_parse_relay_url(url) { .Ok(r) => .Ok(r.canonical), .Err(e) => .Err(e) }
+}
+pub fn relay_url_to_ws(url: str) -> Result<str, str> {
+    match iv_parse_relay_url(url) {
+        .Ok(r) => {
+            let scheme = if r.tls { "wss" } else { "ws" }
+            let default_port: u16 = if r.tls { 443u16 } else { 80u16 }
+            let host_part = if r.host.contains(":") { "[${r.host}]" } else { r.host.clone() }
+            let port_part = if r.port == default_port { "" } else { ":${r.port.to_u64()}" }
+            let path = if r.wpath.len() == 0u64 { "/" } else { r.wpath.clone() }
+            .Ok("${scheme}://${host_part}${port_part}${path}")
+        },
+        .Err(e) => .Err(e),
+    }
+}
+// Route validation and cloud route policy: nonempty, all loopback (when allowed), or a relay route.
+priv fn iv_check_relay_url(url: str) fails { FarmError } {
+    match iv_parse_relay_url(url) {
+        .Ok(_) => {},
+        .Err(msg) => {
+            if msg == "relay URL must start with http://, https://, ws://, or wss://" {
+                fail farm_err(.Invalid, "relay route must be http, https, ws, or wss")
+            }
+            fail farm_err(.Invalid, msg)
+        },
+    }
+}
+priv fn iv_check_route(route: Route) fails { FarmError } {
+    match route {
+        .Relay { url } => iv_check_relay_url(url)?,
+        .Ipv4 { octets, port } => {
+            if port == 0u16 { fail farm_err(.Invalid, "route with port zero") }
+            if octets[0] == 0u8 && octets[1] == 0u8 && octets[2] == 0u8 && octets[3] == 0u8 { fail farm_err(.Invalid, "route to an unspecified address") }
+            if octets[0] >= 224u8 && octets[0] <= 239u8 { fail farm_err(.Invalid, "route to a multicast address") }
+            if octets[0] == 255u8 && octets[1] == 255u8 && octets[2] == 255u8 && octets[3] == 255u8 { fail farm_err(.Invalid, "route to the broadcast address") }
+        },
+        .Ipv6 { octets, port } => {
+            if port == 0u16 { fail farm_err(.Invalid, "route with port zero") }
+            let all0 = true; let i = 0u64
+            while i < 16u64 { if octets[i] != 0u8 { all0 = false }; i = i + 1u64 }
+            if all0 { fail farm_err(.Invalid, "route to an unspecified address") }
+            if octets[0] == 255u8 { fail farm_err(.Invalid, "route to a multicast address") }
+        },
+    }
+}
+pub fn invite_check_routes(routes: Vec<Route>) -> () fails { FarmError } {
+    for route in routes { iv_check_route(route)? }
+}
+pub fn invite_cloud_check_routes(routes: Vec<Route>, allow_loopback: bool) -> () fails { FarmError } {
+    if routes.len() == 0u64 { fail farm_err(.Invalid, "no permitted cloud route") }
+    let all_loop = true; let any_loop = false
+    let any_relay = false; for route in routes {
+        iv_check_route(route)?; if iv_route_is_loopback(route) {
+            any_loop = true
+        } else {
+            all_loop = false; match route { .Relay { .. } => { any_relay = true }, .Ipv4 { .. } => {}, .Ipv6 { .. } => {} }
+        }
+    }
+    if all_loop {
+        if !allow_loopback { fail farm_err(.Invalid, "no permitted cloud route") }
+    } else {
+        if !any_relay { fail farm_err(.Invalid, "no permitted cloud route") }
+        if any_loop && !allow_loopback { fail farm_err(.Invalid, "no permitted cloud route") }
+    }
+}
+// LAN bakuwrk ticket: ver=1 || EndpointAddr || worker32 || id16 || token32 || var_u64 expiry || sig64.
+priv fn iv_lan_body(v: u8, home: EndpointAddr, worker: Hash32, id: Id16, token: Hash32, expires_at: u64) -> Vec<u8> {
+    let w = BinWriter.new(); w.u8(v); w.raw(endpoint_addr_encode(home)); w.raw(worker.raw); w.raw(id.raw); w.raw(token.raw)
+    w.var_u64(expires_at); w.finish()
+}
+priv fn iv_lan_signing_bytes(home: EndpointAddr, worker: Hash32, id: Id16, token: Hash32, expires_at: u64) -> Vec<u8> {
+    let body = iv_lan_body(iv_VERSION, home, worker, id, token, expires_at); let w = BinWriter.with_capacity(13u64 + body.len())
+    w.raw(iv_DOMAIN_LAN); w.raw(body.view_of()); w.finish()
+}
+pub fn invite_issue_lan(home_seed: Hash32, worker: Hash32, id: Id16, token: Hash32, expires_at: u64, home_addr: EndpointAddr) -> InviteTicket fails { FarmError } {
+    let pub_raw = ed25519_pubkey(home_seed.raw)
+    if !iv_bytes_eq(pub_raw, home_addr.id.raw) { fail farm_err(.Invalid, "an invitation must carry the address of the home that signs it") }
+    if hash32_eq(home_addr.id, worker) { fail farm_err(.Invalid, "a home cannot invite its own endpoint identity") }
+    invite_check_routes(home_addr.routes)?; if expires_at == 0u64 { fail farm_err(.Invalid, "an invitation cannot be issued expired") }
+    let signed = iv_lan_signing_bytes(home_addr, worker, id, token, expires_at); let sig_raw = ed25519_sign(home_seed.raw, signed.view_of())
+    InviteTicket {
+        v: iv_VERSION, home: home_addr.clone(), worker: worker, id: id, token: token,
+        expires_at: expires_at, signature: Sig64 { raw: sig_raw },
+    }
+}
+pub fn invite_ticket_encode(t: InviteTicket) -> str {
+    let body = iv_lan_body(iv_VERSION, t.home, t.worker, t.id, t.token, t.expires_at); let w = BinWriter.with_capacity(body.len() + 64u64)
+    w.raw(body.view_of()); w.raw(t.signature.raw); let bytes = w.finish()
+    let encoded = b32_lower_encode(bytes.view_of()); "${INVITE_KIND}${encoded}"
+}
+pub fn invite_encode_lan(home_seed: Hash32, worker: Hash32, id: Id16, token: Hash32, expires_at: u64, home_addr: EndpointAddr) -> str fails { FarmError } {
+    let ticket = invite_issue_lan(home_seed, worker, id, token, expires_at, home_addr)?; let encoded = invite_ticket_encode(ticket)
+    if encoded.len() > INVITE_MAX_TICKET_BYTES { fail farm_err(.Invalid, "ticket is longer than 8192 characters") }
+    encoded
+}
+priv fn iv_lan_fields(mut c: BinCur) -> Result<(u8, EndpointAddr, [u8; 32], [u8; 16], [u8; 32], u64, [u8; 64]), str> {
+    let v = c.u8()?; let home = iv_endpoint_read(mut c)?
+    let worker_raw = c.bytes32()?; let id_raw = c.bytes16()?
+    let token_raw = c.bytes32()?; let expires_at = c.var_u64()?
+    let sig_raw = c.bytes64()?
+    .Ok((v, home, worker_raw, id_raw, token_raw, expires_at, sig_raw))
+}
+priv fn iv_lan_decode_bytes(bytes: [u8]) -> InviteTicket fails { FarmError } {
+    if bytes.len() > INVITE_MAX_TICKET_BYTES { fail farm_err(.Invalid, "invalid ticket: verification failed: ticket is too large") }
+    let c = BinCur.new(bytes); let parsed = match iv_lan_fields(mut c) {
+        .Ok(p) => p,
+        .Err(_) => { fail farm_err(.Invalid, "invalid ticket: malformed ticket bytes") },
+    }
+    let (v, home, worker_raw, id_raw, token_raw, expires_at, sig_raw) = parsed
+    if c.remaining() != 0u64 { fail farm_err(.Invalid, "invalid ticket: verification failed: ticket has trailing bytes") }
+    if v != iv_VERSION { fail farm_err(.Invalid, "invalid ticket: verification failed: unsupported ticket version") }
+    let worker = Hash32 { raw: worker_raw }
+    let id = Id16 { raw: id_raw }
+    let token = Hash32 { raw: token_raw }
+    let signature = Sig64 { raw: sig_raw }
+    let canonical_body = iv_lan_body(iv_VERSION, home, worker, id, token, expires_at); let cw = BinWriter.with_capacity(canonical_body.len() + 64u64)
+    cw.raw(canonical_body.view_of()); cw.raw(signature.raw); let canon_env = cw.finish()
+    if !iv_bytes_eq(bytes, canon_env.view_of()) { fail farm_err(.Invalid, "invalid ticket: verification failed: noncanonical ticket") }
+    if hash32_eq(home.id, worker) { fail farm_err(.Invalid, "invalid ticket: verification failed: a ticket cannot bind a home to itself") }
+    let routes_ok = try { invite_check_routes(home.routes)?; true } catch { FarmError { .. } => false }
+    if !routes_ok { fail farm_err(.Invalid, "invalid ticket: verification failed: ticket carries an unsafe route") }
+    if expires_at == 0u64 { fail farm_err(.Invalid, "invalid ticket: verification failed: ticket expiry is out of range") }
+    let signed = iv_lan_signing_bytes(home, worker, id, token, expires_at); if !ed25519_verify(home.id.raw, signed.view_of(), signature.raw) {
+        fail farm_err(.Invalid, "invalid ticket: verification failed: ticket signature does not verify")
+    }
+    InviteTicket {
+        v: v, home: home, worker: worker, id: id, token: token,
+        expires_at: expires_at, signature: signature,
+    }
+}
+pub fn invite_decode_lan(text: str) -> InviteTicket fails { FarmError } {
+    if text.len() > INVITE_MAX_TICKET_BYTES { fail farm_err(.Invalid, "ticket is longer than 8192 characters") }
+    if text.len() == 0u64 { fail farm_err(.Invalid, "ticket is empty") }
+    if !iv_all_graphic(text) { fail farm_err(.Invalid, "invalid ticket: ticket must be one line of printable ASCII") }
+    if !std.text.starts_with(text, INVITE_KIND) { fail farm_err(.Invalid, "invalid ticket: wrong prefix, expected bakuwrk") }
+    let payload = text[7u64..text.len()].clone(); let bytes = match b32_lower_decode(payload) {
+        .Ok(b) => b,
+        .Err(_) => { fail farm_err(.Invalid, "invalid ticket: malformed base32 ticket encoding") },
+    }
+    iv_lan_decode_bytes(bytes.view_of())?
+}
+pub fn invite_verify_lan(t: InviteTicket, worker: Hash32, now: u64) -> bool {
+    if t.v != iv_VERSION { return false }
+    if hash32_eq(t.home.id, t.worker) { return false }
+    if t.expires_at == 0u64 { return false }
+    let routes_ok = try { invite_check_routes(t.home.routes)?; true } catch { FarmError { .. } => false }
+    if !routes_ok { return false }
+    if !hash32_eq(t.worker, worker) { return false }
+    if t.expires_at <= now { return false }
+    let signed = iv_lan_signing_bytes(t.home, t.worker, t.id, t.token, t.expires_at); ed25519_verify(t.home.id.raw, signed.view_of(), t.signature.raw)
+}
+// Cloud bkt1_ ticket: ver=1 || EndpointAddr || id16 || nonce32 || scope32 || issued || redeem_by || expires || sig64.
+priv fn iv_cloud_body(version: u8, home: EndpointAddr, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64) -> Vec<u8> {
+    let w = BinWriter.new(); w.u8(version); w.raw(endpoint_addr_encode(home)); w.raw(id.raw); w.raw(nonce.raw); w.raw(scope.raw)
+    w.var_u64(issued); w.var_u64(redeem_by); w.var_u64(expires); w.finish()
+}
+priv fn iv_cloud_signed_bytes(version: u8, home: EndpointAddr, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64) -> Vec<u8> {
+    let body = iv_cloud_body(version, home, id, nonce, scope, issued, redeem_by, expires); let w = BinWriter.with_capacity(1u64 + 19u64 + body.len())
+    w.var_u64(iv_DOMAIN_CLOUD_LEN); w.raw(iv_DOMAIN_CLOUD); w.raw(body.view_of()); w.finish()
+}
+priv fn iv_cloud_pair_bytes(version: u8, home: EndpointAddr, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64, signature: Sig64) -> Vec<u8> {
+    let body = iv_cloud_body(version, home, id, nonce, scope, issued, redeem_by, expires); let w = BinWriter.with_capacity(body.len() + 64u64)
+    w.raw(body.view_of()); w.raw(signature.raw); w.finish()
+}
+priv fn iv_cloud_validate(version: u8, home: EndpointAddr, issued: u64, redeem_by: u64, expires: u64) -> () fails { FarmError } {
+    let expires_ok = if expires == 0u64 { true } else { redeem_by <= expires }
+    let window_ok = issued > 0u64 && issued < redeem_by
+    if !(version == iv_VERSION && window_ok && expires_ok) { fail farm_err(.Invalid, "invalid or expired invitation") }
+    invite_cloud_check_routes(home.routes, true)?
+}
+priv fn iv_cloud_text(ver: u8, home: EndpointAddr, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64, sig: Sig64) -> str fails { FarmError } {
+    iv_cloud_validate(ver, home, issued, redeem_by, expires)?; let signed = iv_cloud_signed_bytes(ver, home, id, nonce, scope, issued, redeem_by, expires)
+    if !ed25519_verify(home.id.raw, signed.view_of(), sig.raw) { fail farm_err(.Invalid, "invalid cloud signature") }
+    let pair = iv_cloud_pair_bytes(ver, home, id, nonce, scope, issued, redeem_by, expires, sig); let encoded = "${INVITE_CLOUD_PREFIX}${hex_encode(pair.view_of())}"
+    if encoded.len() > INVITE_MAX_TICKET_BYTES { fail farm_err(.Invalid, "oversized cloud invitation") }
+    encoded
+}
+pub fn invite_cloud_encode_full(c: InviteCloud) -> str fails { FarmError } {
+    let encoded = iv_cloud_text(c.version, c.home, c.id, c.nonce, c.scope, c.issued, c.redeem_by, c.expires, c.signature)?; encoded
+}
+pub fn invite_encode_cloud(seed: Hash32, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64, addr: EndpointAddr) -> str fails { FarmError } {
+    let pub_raw = ed25519_pubkey(seed.raw); if !iv_bytes_eq(pub_raw, addr.id.raw) { fail farm_err(.Invalid, "wrong home") }
+    let signed = iv_cloud_signed_bytes(iv_VERSION, addr, id, nonce, scope, issued, redeem_by, expires); let sig_raw = ed25519_sign(seed.raw, signed.view_of())
+    let encoded = iv_cloud_text(iv_VERSION, addr, id, nonce, scope, issued, redeem_by, expires, Sig64 { raw: sig_raw })?; encoded
+}
+priv fn iv_cloud_fields(mut c: BinCur) -> Result<(u8, EndpointAddr, [u8; 16], [u8; 32], [u8; 32], u64, u64, u64, [u8; 64]), str> {
+    let version = c.u8()?; let home = iv_endpoint_read(mut c)?
+    let id_raw = c.bytes16()?; let nonce_raw = c.bytes32()?
+    let scope_raw = c.bytes32()?; let issued = c.var_u64()?
+    let redeem_by = c.var_u64()?; let expires = c.var_u64()?
+    let sig_raw = c.bytes64()?
+    .Ok((version, home, id_raw, nonce_raw, scope_raw, issued, redeem_by, expires, sig_raw))
+}
+priv fn iv_cloud_decode_rest(rest: str) -> InviteCloud fails { FarmError } {
+    if rest.len() > INVITE_MAX_TICKET_BYTES - 5u64 { fail farm_err(.Invalid, "invalid cloud invitation") }
+    let bytes = match iv_hex_lower_decode(rest) {
+        .Ok(b) => b,
+        .Err(_) => { fail farm_err(.Invalid, "invalid cloud invitation") },
+    }
+    let c = BinCur.new(bytes.view_of()); let parsed = match iv_cloud_fields(mut c) {
+        .Ok(p) => p,
+        .Err(_) => { fail farm_err(.Invalid, "invalid cloud invitation") },
+    }
+    let (version, home, id_raw, nonce_raw, scope_raw, issued, redeem_by, expires, sig_raw) = parsed
+    if c.remaining() != 0u64 { fail farm_err(.Invalid, "invalid cloud invitation") }
+    let id = Id16 { raw: id_raw }
+    let nonce = Hash32 { raw: nonce_raw }
+    let scope = Hash32 { raw: scope_raw }
+    let signature = Sig64 { raw: sig_raw }
+    let canonical = iv_cloud_pair_bytes(version, home, id, nonce, scope, issued, redeem_by, expires, signature)
+    if !iv_bytes_eq(bytes.view_of(), canonical.view_of()) { fail farm_err(.Invalid, "noncanonical cloud invitation") }
+    iv_cloud_validate(version, home, issued, redeem_by, expires)?; let signed = iv_cloud_signed_bytes(version, home, id, nonce, scope, issued, redeem_by, expires)
+    if !ed25519_verify(home.id.raw, signed.view_of(), signature.raw) { fail farm_err(.Invalid, "invalid cloud signature") }
+    InviteCloud {
+        version: version, home: home, id: id, nonce: nonce, scope: scope,
+        issued: issued, redeem_by: redeem_by, expires: expires, signature: signature,
+    }
+}
+pub fn invite_decode_cloud(text: str) -> InviteCloud fails { FarmError } {
+    if !iv_all_graphic(text) { fail farm_err(.Invalid, "invalid cloud invitation") }
+    if !std.text.starts_with(text, INVITE_CLOUD_PREFIX) { fail farm_err(.Invalid, "invalid cloud invitation") }
+    let rest = text[5u64..text.len()].clone(); iv_cloud_decode_rest(rest)?
+}
+pub fn invite_verify_cloud(text: str, now_s: u64, allow_loopback: bool) -> bool {
+    let decoded: Option<InviteCloud> = try { Option.Some(invite_decode_cloud(text)?) } catch { FarmError { .. } => Option.None }
+    let .Some(c) = decoded else { return false }
+    if now_s < c.issued || now_s >= c.redeem_by { return false }
+    let routes_ok = try { invite_cloud_check_routes(c.home.routes, allow_loopback)?; true } catch { FarmError { .. } => false }
+    routes_ok
+}
+// Digests, scope and parsing.
+pub fn invite_token_digest(id: Id16, token: Hash32) -> Hash32 {
+    let w = BinWriter.with_capacity(13u64 + 16u64 + 32u64); w.raw(iv_DOMAIN_LAN); w.raw(id.raw); w.raw(token.raw)
+    let bytes = w.finish(); Hash32 { raw: sha256_bytes(bytes.view_of()) }
+}
+pub fn invite_cloud_digest(id: Id16, nonce: Hash32) -> Hash32 {
+    let w = BinWriter.with_capacity(19u64 + 16u64 + 32u64); w.raw(iv_DOMAIN_CLOUD); w.raw(id.raw); w.raw(nonce.raw)
+    let bytes = w.finish(); Hash32 { raw: sha256_bytes(bytes.view_of()) }
+}
+pub fn invite_cloud_scope(home: Hash32, document: str, name: str) -> Hash32 {
+    let w = BinWriter.new(); w.raw(iv_DOMAIN_CLOUD); w.raw(home.raw)
+    let doc_b = std.bytes.of_str(document); w.raw(doc_b.view_of())
+    let name_b = std.bytes.of_str(name); w.raw(name_b.view_of())
+    let bytes = w.finish(); Hash32 { raw: sha256_bytes(bytes.view_of()) }
+}
+pub fn invite_parse(text: str) -> ParsedInvite fails { FarmError } {
+    if std.text.starts_with(text, INVITE_CLOUD_PREFIX) {
+        let cloud = invite_decode_cloud(text)?; let addr = cloud.home; let invite_id = cloud.id; let token = cloud.nonce; let expires_at = cloud.expires
+        return ParsedInvite {
+            addr: addr, msg_tag: INVITE_MSG_TAG_PAIR, invite_id: invite_id, token: token,
+            ephemeral: true, worker: ZERO_HASH32, expires_at: expires_at,
+        }
+    }
+    let ticket = invite_decode_lan(text)?; let addr = ticket.home; let invite_id = ticket.id; let token = ticket.token
+    let worker = ticket.worker; let expires_at = ticket.expires_at; ParsedInvite {
+        addr: addr, msg_tag: INVITE_MSG_TAG_PAIR, invite_id: invite_id, token: token,
+        ephemeral: false, worker: worker, expires_at: expires_at,
+    }
+}
+pub fn invite_parse_for_worker(text: str, worker: Hash32) -> ParsedInvite fails { FarmError } {
+    let p = invite_parse(text)?; if !p.ephemeral && !hash32_eq(p.worker, worker) { fail farm_err(.Auth, "this ticket admits a different worker identity") }
+    p
+}
+pub fn invite_ticket_prefix(text: str) -> bool {
+    let t = std.text.trim(text); std.text.starts_with(t, INVITE_KIND) || std.text.starts_with(t, INVITE_CLOUD_PREFIX)
+}

@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+pub struct TrustIssuedInvite { pub id: Id16, pub worker: Hash32, pub grant: Id16, pub token: Hash32, pub expires_at: u64 }
+pub struct TrustStore {
+    pub dir: str, pub role: Role, pub id: Hash32, pub seed: Hash32, pub state_bytes: Vec<u8>, pub names: Option<TrustNames>,
+    pub lock_fd: i32, pub names_lock_fd: i32, pub readonly: bool, pub invite_deadlines: Vec<(Id16, u64)>, pub redeemed: Vec<(Id16, Hash32, Id16)>,
+}
+priv fn tr_io_err(what: str, rc: i32) -> FarmError needs { FarmOs } {
+    let fe = FosError.from_rc(what, rc)
+    farm_err_at(.Io, fe.msg, "farm trust store", "check path ownership, permissions and free space")
+}
+priv fn tr_starts(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    for i in 0..b.len() { if a[i] != b[i] { return false } }
+    true
+}
+priv fn tr_encode_key(seed: [u8; 32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(86u64); out.push_bytes(TR_KEY_MAGIC); out.push_bytes(seed)
+    let digest = sha256_bytes(out.view_of()); out.push_bytes(digest); out
+}
+priv fn tr_parse_key(bytes: [u8]) -> [u8; 32] fails { FarmError } {
+    if bytes.len() != 86u64 { fail farm_err(.Corrupt, "the identity key has ${bytes.len()} bytes, expected 86") }
+    if !tr_starts(bytes, TR_KEY_MAGIC) { fail farm_err(.Corrupt, "the identity key has a foreign header") }
+    let expect = sha256_bytes(bytes[0u64..54u64])
+    if !ct_eq_bytes(expect, bytes[54u64..86u64]) { fail farm_err(.Corrupt, "the identity key is corrupt (checksum mismatch)") }
+    let seed: [u8; 32] = [0u8; 32]; for i in 0..32u64 { seed[i] = bytes[22u64 + i] }; seed
+}
+priv fn tr_dpapi_pack(bytes: [u8], path: str) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let sealed = try { fos_dpapi(true, bytes)? } catch {
+        e => fail farm_err_at(.Io, "protect the identity key for ${path}: ${e.msg}", "farm trust identity key", "check this Windows profile DPAPI")
+    }
+    let out = Vec.with_capacity<u8>(28u64 + sealed.len()); out.push_bytes(TR_KEY_MAGIC_DPAPI); out.push_bytes(sealed.view_of()); out
+}
+priv fn tr_dpapi_unpack(stored: [u8], path: str) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    if stored.len() < 28u64 || !tr_starts(stored, TR_KEY_MAGIC_DPAPI) { fail farm_err(.Invalid, "${path} is not a DPAPI-protected identity key; refusing to guess at it") }
+    try { fos_dpapi(false, stored[28u64..stored.len()])? } catch {
+        e => fail farm_err_at(.Io, "cannot unseal the identity key in ${path}: ${e.msg}", "farm trust identity key", "run as the Windows user that created the key")
+    }
+}
+priv fn tr_private_exists(dir: str, name: str) -> bool needs { FarmOs } fails { FarmError } {
+    let d = FarmOs.open_dir_anchored(std.bytes.of_str(dir), 0i32, 0u32)
+    if d < 0i32 { if d == -1i32 && FarmOs.last_errno() == 2i32 { return false }; fail tr_io_err("open ${dir}", d) }
+    defer { let _ = FarmOs.fd_close(d) }
+    let fd = FarmOs.openat_nofollow(d, std.bytes.of_str(name), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 { if fd == -1i32 && FarmOs.last_errno() == 2i32 { return false }; fail tr_io_err("open ${farm_path_join(dir, name)}", fd) }
+    let _ = FarmOs.fd_close(fd); true
+}
+priv fn tr_load_or_create_key(dir: str) -> [u8; 32] needs { FarmOs, std.sys.Random } fails { FarmError } {
+    let path = farm_path_join(dir, TR_KEY_FILE); let opt = trust_read_private_anchored(dir, TR_KEY_FILE, 65536u64)?
+    if opt is .Some(stored) { let plain = if farm_is_windows() { tr_dpapi_unpack(stored.view_of(), path)? } else { stored }; return tr_parse_key(plain.view_of())? }
+    let state_path = farm_path_join(dir, TR_STATE_FILE)
+    if tr_private_exists(dir, TR_STATE_FILE)? {
+        fail farm_err(.Corrupt, "${state_path} exists but the identity key ${path} is missing; refusing to create a new farm identity for an existing trust store")
+    }
+    let seed_raw = rand_bytes_32(); let encoded = tr_encode_key(seed_raw)
+    let payload = if farm_is_windows() { tr_dpapi_pack(encoded.view_of(), path)? } else { encoded }
+    trust_create_private_anchored(dir, TR_KEY_FILE, payload.view_of())?
+    let .Some(back) = trust_read_private_anchored(dir, TR_KEY_FILE, 65536u64)? else { fail farm_err(.Io, "${path} vanished after it was written") }
+    let plain_back = if farm_is_windows() { tr_dpapi_unpack(back.view_of(), path)? } else { back }
+    let parsed = tr_parse_key(plain_back.view_of())?
+    if !ct_eq_32(parsed, seed_raw) { fail farm_err(.Corrupt, "${path} does not hold the key that was just written") }
+    parsed
+}
+pub fn trust_ensure_identity(dir: str) -> Hash32 needs { FarmOs, std.sys.Random, std.sys.Clock } fails { FarmError } {
+    let d = trust_open_private_dir(dir, true)?; let _ = FarmOs.fd_close(d)
+    let seed = tr_load_or_create_key(dir)?; Hash32 { raw: ed25519_pubkey(seed) }
+}
+pub fn trust_peek_role(base: str) -> Option<Role> needs { FarmOs } fails { FarmError } {
+    let path = farm_path_join(base, TR_STATE_FILE)
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(path), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 { return .None }; defer { let _ = FarmOs.fd_close(fd) }
+    let bytes = try { fos_read_all_fd(fd, path, 0u64, std.u64.MAX)? } catch { _ => return .None }
+    let root = match json_parse_strict_doc(bytes.view_of()) { .Ok(r) => r, .Err(_) => return .None }
+    let k = try { root.kind()? } catch { _ => return .None }; if !(k is .Object) { return .None }
+    let .Some(n) = (try { root.get_field("role")? } catch { _ => return .None }) else { return .None }
+    let s = try { n.as_str()? } catch { _ => return .None }; Role.from_str(s)
+}
+pub fn trust_role_dir(base: str, role: Role) -> str needs { FarmOs } fails { FarmError } {
+    let sub = farm_path_join(base, role.as_str()); let d = FarmOs.open_dir_anchored(std.bytes.of_str(sub), 0i32, 0u32)
+    if d == -6i32 { fail farm_err_at(.Invalid, "farm trust directory ${sub} cannot be a symlink", "farm trust directory", "use a real private directory") }
+    if d >= 0i32 {
+        let raw = Vec.filled(48u64, 0u8); let rc = FarmOs.fstatat_nofollow(d, std.bytes.of_str(TR_STATE_FILE), mut raw)
+        let _ = FarmOs.fd_close(d); if rc == 0i32 { return sub }
+    }
+    let pr = trust_peek_role(base)?; if pr is .Some(primary) { if primary != role { return sub } }; base.clone()
+}
+priv fn tr_store_raw(t: TrustStore) -> TrState fails { FarmError } {
+    let path = farm_path_join(t.dir, TR_STATE_FILE)
+    let raw = ti_state_parse(t.state_bytes.view_of(), path, t.role, t.id)?
+    for i in 0..raw.invites.len() {
+        let iid = raw.invites[i].id
+        for d in t.invite_deadlines { if id16_eq(d.0, iid) { raw.invites[i].deadline_ms = d.1 } }
+    }
+    raw
+}
+priv fn tr_store_opt(t: TrustStore) -> Option<TrState> {
+    let r = try { tr_store_raw(t)? } catch { _ => return .None }; .Some(r)
+}
+priv fn tr_apply_and_save(mut t: TrustStore, mut s: TrState) needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    s.epoch = sat_add_u64(s.epoch, 1u64); if s.epoch < 1u64 { s.epoch = 1u64 }
+    let bytes = ti_state_encode(s); trust_write_atomic_anchored(t.dir, TR_STATE_FILE, bytes.view_of())?; t.state_bytes = bytes
+    let kept = Vec.new<(Id16, u64)>()
+    for d in t.invite_deadlines {
+        let present = false; for inv in s.invites { if id16_eq(inv.id, d.0) { present = true } }; if present { kept.push((d.0, d.1)) }
+    }
+    t.invite_deadlines = kept
+}
+pub fn trust_open(base_dir: str, role: Role) -> TrustStore needs { FarmOs, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { FarmError } {
+    let dir = trust_role_dir(base_dir, role)?; let dfd = trust_open_private_dir(dir, true)?; let _ = FarmOs.fd_close(dfd)
+    let lock_fd = trust_lock_dir(dir)?; let keep = false; defer { if !keep { let _ = FarmOs.fd_close(lock_fd) } }
+    let seed = tr_load_or_create_key(dir)?; let id = Hash32 { raw: ed25519_pubkey(seed) }; let path = farm_path_join(dir, TR_STATE_FILE)
+    let existing = trust_read_private_anchored(dir, TR_STATE_FILE, std.u64.MAX)?; let state_bytes = Vec.new<u8>()
+    if existing is .Some(bytes) { let _ = ti_state_parse(bytes.view_of(), path, role, id)?; state_bytes = bytes }
+    else {
+        let raw = TrState { v: TR_STORE_VERSION, role: role, self_id: id, epoch: 1u64, peers: Vec.new<TrPeer>(), invites: Vec.new<TrInvite>(), pending_home: .None }
+        let bytes = ti_state_encode(raw); trust_create_private_anchored(dir, TR_STATE_FILE, bytes.view_of())?; state_bytes = bytes
+    }
+    let t = TrustStore { dir: dir, role: role, id: id, seed: Hash32 { raw: seed }, state_bytes: state_bytes, names: .None,
+        lock_fd: lock_fd, names_lock_fd: -1i32, readonly: false, invite_deadlines: Vec.new<(Id16, u64)>(), redeemed: Vec.new<(Id16, Hash32, Id16)>() }
+    let raw2 = tr_store_raw(t)?; if raw2.invites.len() > 0u64 { raw2.invites = Vec.new<TrInvite>(); tr_apply_and_save(mut t, mut raw2)? }
+    keep = true; t
+}
+pub fn trust_open_readonly(base_dir: str, role: Role) -> TrustStore needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let dir = trust_role_dir(base_dir, role)?; let path = farm_path_join(dir, TR_STATE_FILE)
+    let .Some(bytes) = trust_read_private_anchored(dir, TR_STATE_FILE, std.u64.MAX)? else { fail farm_err(.NotFound, "the farm trust store ${path} does not exist") }
+    let .Some(kstored) = trust_read_private_anchored(dir, TR_KEY_FILE, 65536u64)? else { fail farm_err(.Corrupt, "${path} exists but the identity key is missing") }
+    let key_path = farm_path_join(dir, TR_KEY_FILE)
+    let kplain = if farm_is_windows() { tr_dpapi_unpack(kstored.view_of(), key_path)? } else { kstored }
+    let seed = tr_parse_key(kplain.view_of())?; let id = Hash32 { raw: ed25519_pubkey(seed) }; let _ = ti_state_parse(bytes.view_of(), path, role, id)?
+    TrustStore { dir: dir, role: role, id: id, seed: Hash32 { raw: seed }, state_bytes: bytes, names: .None,
+        lock_fd: -1i32, names_lock_fd: -1i32, readonly: true, invite_deadlines: Vec.new<(Id16, u64)>(), redeemed: Vec.new<(Id16, Hash32, Id16)>() }
+}
+pub fn trust_save(t: TrustStore) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.readonly { fail farm_err(.Invalid, "the farm trust store is read-only") }
+    trust_write_atomic_anchored(t.dir, TR_STATE_FILE, t.state_bytes.view_of())?
+}
+pub fn trust_close(t: TrustStore) -> () needs { FarmOs } {
+    if t.lock_fd >= 0i32 { let _ = FarmOs.flock(t.lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(t.lock_fd) }
+    if t.names_lock_fd >= 0i32 { let _ = FarmOs.flock(t.names_lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(t.names_lock_fd) }
+}
+pub fn trust_id(t: TrustStore) -> Hash32 { t.id }
+pub fn trust_seed(t: TrustStore) -> Hash32 { t.seed }
+pub fn trust_role(t: TrustStore) -> Role { t.role }
+pub fn trust_epoch(t: TrustStore) -> u64 {
+    let raw_opt = tr_store_opt(t); let .Some(raw) = raw_opt else { return 0u64 }; raw.epoch
+}
+pub fn trust_peers(t: TrustStore) -> Vec<Hash32> {
+    let out = Vec.new<Hash32>(); let .Some(raw) = tr_store_opt(t) else { return out }
+    for p in raw.peers {
+        if p.revoked_at is .None { let ok = if raw.role == .Home { p.grants.len() > 0u64 } else { p.paired_at is .Some }; if ok { out.push(p.id) } }
+    }
+    out.sort_by { (a: Hash32, b: Hash32) -> std.Ordering => let c = hash32_cmp(a, b); if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal } }
+    out
+}
+pub fn trust_peer_grants(t: TrustStore, peer: Hash32) -> Vec<Id16> {
+    let .Some(raw) = tr_store_opt(t) else { return Vec.new<Id16>() }
+    for p in raw.peers { if hash32_eq(p.id, peer) && p.revoked_at is .None { return p.grants.clone() } }
+    Vec.new<Id16>()
+}
+pub fn trust_has_grant(t: TrustStore, peer: Hash32, grant: Id16) -> bool {
+    let .Some(raw) = tr_store_opt(t) else { return false }
+    for p in raw.peers {
+        if hash32_eq(p.id, peer) && p.revoked_at is .None {
+            if raw.role == .Home { for g in p.grants { if id16_eq(g, grant) { return true } }; return false }; return p.paired_at is .Some
+        }
+    }
+    false
+}
+pub fn trust_has_any_active_peer_or_grant(t: TrustStore) -> bool {
+    let .Some(raw) = tr_store_opt(t) else { return false }
+    for p in raw.peers {
+        if p.revoked_at is .None {
+            if raw.role == .Home { if p.grants.len() > 0u64 { return true } } else { if p.paired_at is .Some { return true } }
+        }
+    }
+    if raw.invites.len() > 0u64 { return true }; raw.role == .Worker && raw.pending_home is .Some
+}
+pub fn trust_may_bind_cloud(t: TrustStore, peer: Hash32) -> bool needs { std.sys.Clock } {
+    if t.role != .Home || hash32_eq(peer, t.id) || hash32_is_zero(peer) { return false }
+    let .Some(raw) = tr_store_opt(t) else { return false }
+    for p in raw.peers { if hash32_eq(p.id, peer) { return false } }
+    let now_s = now_unix_s(); let now_m = now_unix_ms()
+    for inv in raw.invites {
+        if !hash32_is_zero(inv.worker) && hash32_eq(inv.worker, peer) && tr_invite_live(inv, now_s, now_m) { return false }
+    }
+    true
+}
+pub fn trust_inspect_invite(t: TrustStore, id: Id16) -> str needs { std.sys.Clock } {
+    let .Some(raw) = tr_store_opt(t) else { return "gone" }; let now_s = now_unix_s(); let now_m = now_unix_ms()
+    for inv in raw.invites { if id16_eq(inv.id, id) { if tr_invite_live(inv, now_s, now_m) { return "pending" }; return "gone" } }
+    for r in t.redeemed {
+        if id16_eq(r.0, id) {
+            for p in raw.peers { if hash32_eq(p.id, r.1) && p.revoked_at is .None { for g in p.grants { if id16_eq(g, r.2) { return "idle" } } } }
+        }
+    }
+    "gone"
+}
+priv fn tr_rand_id16() -> Id16 needs { std.sys.Random } { Id16 { raw: rand_bytes_16() } }
+priv fn tr_rand_hash32() -> Hash32 needs { std.sys.Random } { Hash32 { raw: rand_bytes_32() } }
+priv fn tr_invite_expire(expires_at: u64, now_sec: u64) -> u64 fails { FarmError } {
+    let exp = if expires_at == 0u64 { sat_add_u64(now_sec, DEFAULT_INVITE_TTL_S) } else { expires_at }
+    if exp <= now_sec { fail farm_err(.Invalid, "an invitation cannot be issued expired") }
+    if exp > sat_add_u64(now_sec, DEFAULT_INVITE_TTL_S) { fail farm_err(.Invalid, "an invitation may live at most ${DEFAULT_INVITE_TTL_S} s") }
+    exp
+}
+priv fn tr_invite_live(inv: TrInvite, now_sec: u64, now_ms: u64) -> bool {
+    if inv.expires_at == 0u64 || now_sec >= inv.expires_at { return false }
+    if inv.deadline_ms != 0u64 && now_ms >= inv.deadline_ms { return false }
+    true
+}
+priv fn tr_deadline(exp: u64, now_sec: u64, now_ms: u64) -> u64 { sat_add_u64(now_ms, (exp - now_sec) * 1000u64) }
+priv fn tr_host_basic_checks(t: TrustStore, worker: Hash32, addr: EndpointAddr) -> () fails { FarmError } {
+    if t.role != .Home { fail farm_err(.Invalid, "only a home installation hosts workers; this is a ${t.role.as_str()}") }
+    if hash32_eq(worker, t.id) { fail farm_err(.Invalid, "a home cannot host its own endpoint identity") }
+    if !hash32_eq(addr.id, t.id) { fail farm_err(.Invalid, "an invitation must carry this home's endpoint address") }
+    tr_routes_check(addr.routes)?
+}
+pub fn trust_add_invite(mut t: TrustStore, id: Id16, worker: Hash32, grant: Id16, token: Hash32, expires_at: u64) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.role != .Home { fail farm_err(.Invalid, "only a home installation hosts workers; this is a ${t.role.as_str()}") }
+    if hash32_eq(worker, t.id) { fail farm_err(.Invalid, "a home cannot host its own endpoint identity") }
+    if hash32_is_zero(worker) { fail farm_err(.Invalid, "a LAN invitation must name a worker endpoint identity") }
+    let raw = tr_store_raw(t)?; let now_sec = now_unix_s(); let now_ms = now_unix_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
+    for inv in raw.invites { if id16_eq(inv.id, id) { fail farm_err(.Conflict, "an invitation with that id already exists") } }
+    let kept = Vec.new<TrInvite>(); for inv in raw.invites { if !hash32_eq(inv.worker, worker) { kept.push(inv.clone()) } }
+    let deadline = tr_deadline(exp, now_sec, now_ms)
+    kept.push(TrInvite { id: id, worker: worker, grant: grant, token_digest: tr_digest_lan(id, token), expires_at: exp, deadline_ms: deadline })
+    raw.invites = kept; tr_apply_and_save(mut t, mut raw)?; t.invite_deadlines.push((id, deadline))
+}
+pub fn trust_redeem_invite(mut t: TrustStore, worker: Hash32, invite_id: Id16, token: Hash32) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.role != .Home { fail farm_err(.Auth, "only a home installation redeems invitations") }
+    let raw = tr_store_raw(t)?; let idx: i64 = -1i64
+    for i in 0..raw.invites.len() { if id16_eq(raw.invites[i].id, invite_id) { idx = i.to_i64(); break } }
+    if idx < 0i64 { fail farm_err(.NotFound, "no pending invitation ${hex_16(invite_id.raw)}") }
+    let ii = idx.to_u64(); let rec = raw.invites[ii].clone()
+    if !hash32_eq(rec.worker, worker) { fail farm_err(.Auth, "this invitation admits a different worker identity") }
+    let now_sec = now_unix_s(); let now_ms = now_unix_ms()
+    if !tr_invite_live(rec, now_sec, now_ms) { fail farm_err(.Timeout, "the invitation has expired") }
+    let digest = tr_digest_lan(invite_id, token)
+    if !ct_eq_32(rec.token_digest.raw, digest.raw) { fail farm_err(.Auth, "the invitation token does not match") }
+    let generation = rec.grant; let new_inv = Vec.new<TrInvite>()
+    for i in 0..raw.invites.len() { if i != ii { new_inv.push(raw.invites[i].clone()) } }
+    raw.invites = new_inv; let any_idx: i64 = -1i64
+    for i in 0..raw.peers.len() { if hash32_eq(raw.peers[i].id, worker) { any_idx = i.to_i64(); break } }
+    if any_idx >= 0i64 {
+        let ai = any_idx.to_u64(); raw.peers[ai].revoked_at = .None; raw.peers[ai].paired_at = .Some(now_sec)
+        let has = false; for g in raw.peers[ai].grants { if id16_eq(g, generation) { has = true } }
+        if !has { raw.peers[ai].grants.push(generation) }
+    } else {
+        let grants = Vec.new<Id16>(); grants.push(generation)
+        raw.peers.push(TrPeer { id: worker, role: .Worker, grants: grants, paired_at: .Some(now_sec), routes: Vec.new<Route>(), revoked_at: .None })
+    }
+    tr_apply_and_save(mut t, mut raw)?; t.redeemed.push((invite_id, worker, generation))
+}
+pub fn trust_add_cloud_invite(mut t: TrustStore, session: str, id: Id16, nonce: Hash32, expires_at: u64) -> Id16
+    needs { FarmOs, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { FarmError } {
+    if t.role != .Home { fail farm_err(.Invalid, "only a home installation hosts workers; this is a ${t.role.as_str()}") }
+    let .Some(n) = t.names else { fail farm_err(.Invalid, "missing name store") }
+    let bindings = ti_names_read(n)?; let idx: i64 = -1i64
+    for i in 0..bindings.len() { if bindings[i].session == session { idx = i.to_i64(); break } }
+    let nonce_id = if idx >= 0i64 { bindings[idx.to_u64()].nonce } else { tr_rand_id16() }
+    let grant = trust_names_grant_id(n.scope, nonce_id, session); let raw = tr_store_raw(t)?
+    let now_sec = now_unix_s(); let now_ms = now_unix_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
+    for inv in raw.invites { if id16_eq(inv.id, id) { fail farm_err(.Conflict, "an invitation with that id already exists") } }
+    if idx < 0i64 {
+        bindings.push(TiBinding { session: session.clone(), nonce: nonce_id, documents: Vec.new<(Hash32, Id16)>() }); ti_names_write(n, bindings)?
+    }
+    let deadline = tr_deadline(exp, now_sec, now_ms)
+    raw.invites.push(TrInvite { id: id, worker: ZERO_HASH32, grant: grant, token_digest: tr_digest_cloud(id, nonce), expires_at: exp, deadline_ms: deadline })
+    tr_apply_and_save(mut t, mut raw)?; t.invite_deadlines.push((id, deadline)); grant
+}
+pub fn trust_redeem_cloud_invite(mut t: TrustStore, worker: Hash32, id: Id16, nonce: Hash32) -> Id16 needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.role != .Home { fail farm_err(.Auth, "only a home installation redeems invitations") }
+    if hash32_eq(worker, t.id) { fail farm_err(.Invalid, "a home cannot host its own endpoint identity") }
+    if hash32_is_zero(worker) { fail farm_err(.Invalid, "a cloud worker identity is required") }
+    let raw = tr_store_raw(t)?; let idx: i64 = -1i64
+    for i in 0..raw.invites.len() { if id16_eq(raw.invites[i].id, id) { idx = i.to_i64(); break } }
+    if idx < 0i64 { fail farm_err(.NotFound, "no pending invitation ${hex_16(id.raw)}") }
+    let ii = idx.to_u64(); let rec = raw.invites[ii].clone()
+    if !hash32_is_zero(rec.worker) { fail farm_err(.Auth, "this invitation admits a different worker identity") }
+    let now_sec = now_unix_s(); let now_ms = now_unix_ms()
+    if !tr_invite_live(rec, now_sec, now_ms) { fail farm_err(.Timeout, "the invitation has expired") }
+    let digest = tr_digest_cloud(id, nonce)
+    if !ct_eq_32(rec.token_digest.raw, digest.raw) { fail farm_err(.Auth, "the invitation token does not match") }
+    for p in raw.peers { if hash32_eq(p.id, worker) { fail farm_err(.Conflict, "worker is already paired or has a pending LAN invitation") } }
+    for inv in raw.invites {
+        if !hash32_is_zero(inv.worker) && hash32_eq(inv.worker, worker) && tr_invite_live(inv, now_sec, now_ms) {
+            fail farm_err(.Conflict, "worker is already paired or has a pending LAN invitation")
+        }
+    }
+    let generation = rec.grant; let new_inv = Vec.new<TrInvite>()
+    for i in 0..raw.invites.len() { if i != ii { new_inv.push(raw.invites[i].clone()) } }; raw.invites = new_inv
+    let n_opt = t.names
+    if n_opt is .Some(n) {
+        let bindings = ti_names_read(n)?; let nb = Vec.new<TiBinding>()
+        for b in bindings {
+            let g = trust_names_grant_id(n.scope, b.nonce, b.session)
+            if id16_eq(g, generation) {
+                nb.push(TiBinding { session: b.session.clone(), nonce: b.nonce, documents: tr_docs_put(b.documents.clone(), worker, generation) })
+            } else { nb.push(b.clone()) }
+        }
+        ti_names_write(n, nb)?
+    }
+    let grants = Vec.new<Id16>(); grants.push(generation)
+    raw.peers.push(TrPeer { id: worker, role: .Worker, grants: grants, paired_at: .Some(now_sec), routes: Vec.new<Route>(), revoked_at: .None })
+    tr_apply_and_save(mut t, mut raw)?; t.redeemed.push((id, worker, generation)); generation
+}
+priv fn tr_docs_put(docs: Vec<(Hash32, Id16)>, peer: Hash32, document: Id16) -> Vec<(Hash32, Id16)> {
+    let out = Vec.new<(Hash32, Id16)>()
+    for d in docs { if !hash32_eq(d.0, peer) { out.push((d.0, d.1)) } }
+    out.push((peer, document)); out
+}
+priv fn tr_bindings_put(bindings: Vec<TiBinding>, session: str, item: TiBinding) -> Vec<TiBinding> {
+    let out = Vec.new<TiBinding>()
+    for b in bindings { if b.session != session { out.push(b.clone()) } }
+    out.push(item.clone()); out
+}
+pub fn trust_host_session(mut t: TrustStore, worker: Hash32, session: str, addr: EndpointAddr, expires_at: u64) -> Option<TrustIssuedInvite>
+    needs { FarmOs, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { FarmError } {
+    tr_host_basic_checks(t, worker, addr)?
+    let .Some(n) = t.names else { fail farm_err(.Invalid, "missing name store") }
+    let bindings = ti_names_read(n)?; let idx: i64 = -1i64
+    for i in 0..bindings.len() { if bindings[i].session == session { idx = i.to_i64(); break } }
+    let nonce = if idx >= 0i64 { bindings[idx.to_u64()].nonce } else { tr_rand_id16() }
+    let grant = trust_names_grant_id(n.scope, nonce, session)
+    let old_docs = if idx >= 0i64 { bindings[idx.to_u64()].documents.clone() } else { Vec.new<(Hash32, Id16)>() }
+    let item = TiBinding { session: session.clone(), nonce: nonce, documents: tr_docs_put(old_docs, worker, grant) }
+    let raw = tr_store_raw(t)?; let paired_idx: i64 = -1i64
+    for i in 0..raw.peers.len() {
+        let p = raw.peers[i]; if hash32_eq(p.id, worker) && p.revoked_at is .None && p.paired_at is .Some { paired_idx = i.to_i64(); break }
+    }
+    if paired_idx >= 0i64 {
+        ti_names_write(n, tr_bindings_put(bindings, session, item))?
+        let pi = paired_idx.to_u64(); let has = false; for g in raw.peers[pi].grants { if id16_eq(g, grant) { has = true } }
+        if !has { raw.peers[pi].grants.push(grant); tr_apply_and_save(mut t, mut raw)? }; return .None
+    }
+    let now_sec = now_unix_s(); let now_ms = now_unix_ms(); let exp = tr_invite_expire(expires_at, now_sec)?
+    let id = tr_rand_id16(); let token = tr_rand_hash32(); let deadline = tr_deadline(exp, now_sec, now_ms)
+    ti_names_write(n, tr_bindings_put(bindings, session, item))?
+    let kept = Vec.new<TrInvite>(); for inv in raw.invites { if !hash32_eq(inv.worker, worker) { kept.push(inv.clone()) } }
+    kept.push(TrInvite { id: id, worker: worker, grant: grant, token_digest: tr_digest_lan(id, token), expires_at: exp, deadline_ms: deadline })
+    raw.invites = kept; tr_apply_and_save(mut t, mut raw)?; t.invite_deadlines.push((id, deadline))
+    .Some(TrustIssuedInvite { id: id, worker: worker, grant: grant, token: token, expires_at: exp })
+}
+pub fn trust_unhost_session(mut t: TrustStore, peer: Hash32, session: str) -> bool needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let .Some(n) = t.names else { fail farm_err(.Invalid, "missing name store") }
+    let bindings = ti_names_read(n)?; let found = false; let nonce = Id16 { raw: [0u8; 16] }
+    for b in bindings { if b.session == session { for d in b.documents { if hash32_eq(d.0, peer) { found = true; nonce = b.nonce; break } } } }
+    if !found { return false }
+    let grant = trust_names_grant_id(n.scope, nonce, session); let raw = tr_store_raw(t)?
+    let new_inv = Vec.new<TrInvite>(); for inv in raw.invites { if !(hash32_eq(inv.worker, peer) && id16_eq(inv.grant, grant)) { new_inv.push(inv.clone()) } }
+    raw.invites = new_inv
+    for i in 0..raw.peers.len() {
+        if hash32_eq(raw.peers[i].id, peer) {
+            let kept = Vec.new<Id16>(); for g in raw.peers[i].grants { if !id16_eq(g, grant) { kept.push(g) } }; raw.peers[i].grants = kept
+        }
+    }
+    tr_apply_and_save(mut t, mut raw)?; tr_prune_quiet(t); true
+}
+priv fn tr_prune_quiet(t: TrustStore) needs { FarmOs } { let _ = try { tr_prune_names(t)?; true } catch { _ => false } }
+priv fn tr_doc_keep(raw: TrState, peer: Hash32, grant: Id16) -> bool {
+    for p in raw.peers {
+        if hash32_eq(p.id, peer) && p.revoked_at is .None { for g in p.grants { if id16_eq(g, grant) { return true } } }
+    }
+    for inv in raw.invites {
+        if hash32_eq(inv.worker, peer) && id16_eq(inv.grant, grant) && inv.deadline_ms != 0u64 && inv.expires_at > 0u64 { return true }
+    }
+    false
+}
+priv fn tr_prune_names(t: TrustStore) -> () needs { FarmOs } fails { FarmError } {
+    let .Some(n) = t.names else { return }; let raw = tr_store_raw(t)?; let bindings = ti_names_read(n)?
+    let out = Vec.new<TiBinding>(); let changed = false
+    for b in bindings {
+        let grant = trust_names_grant_id(n.scope, b.nonce, b.session); let total = b.documents.len(); let kept = Vec.new<(Hash32, Id16)>()
+        for i in 0..total {
+            let peer = b.documents[i].0; let doc = b.documents[i].1
+            if tr_doc_keep(raw, peer, grant) { kept.push((peer, doc)) } else { changed = true }
+        }
+        let invite_ref = false; for inv in raw.invites { if id16_eq(inv.grant, grant) { invite_ref = true } }
+        if kept.len() == 0u64 && !invite_ref { changed = true }
+        else { if kept.len() != total { changed = true }; out.push(TiBinding { session: b.session.clone(), nonce: b.nonce, documents: kept }) }
+    }
+    if changed { ti_names_write(n, out)? }
+}
+pub fn trust_with_names(mut t: TrustStore, n: TrustNames) -> TrustStore needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if t.role != .Home { fail farm_err(.Invalid, "only home grants names") }
+    let d = trust_open_private_dir(n.dir, true)?; let _ = FarmOs.fd_close(d); let lfd = trust_lock_dir(n.dir)?
+    t.names = .Some(n.clone()); t.names_lock_fd = lfd; tr_prune_names(t)?; t.clone()
+}
+priv fn tr_revoke_peer_impl(mut t: TrustStore, peer: Hash32) -> bool needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if hash32_eq(peer, t.id) { fail farm_err(.Invalid, "a trust store cannot revoke this installation's own identity") }
+    let raw = tr_store_raw(t)?; let known = false
+    for p in raw.peers { if hash32_eq(p.id, peer) { if p.revoked_at is .None || p.grants.len() > 0u64 || p.paired_at is .Some { known = true } } }
+    let invited = false; for inv in raw.invites { if !hash32_is_zero(inv.worker) && hash32_eq(inv.worker, peer) { invited = true } }
+    let pinned = false; if raw.pending_home is .Some(home) { if hash32_eq(home.id, peer) { pinned = true } }
+    if !known && !invited && !pinned { return false }
+    let now = now_unix_s(); let new_inv = Vec.new<TrInvite>()
+    for inv in raw.invites { if !hash32_eq(inv.worker, peer) { new_inv.push(inv.clone()) } }
+    raw.invites = new_inv; let idx: i64 = -1i64
+    for i in 0..raw.peers.len() { if hash32_eq(raw.peers[i].id, peer) { idx = i.to_i64(); break } }
+    if idx >= 0i64 {
+        let pi = idx.to_u64(); raw.peers[pi].grants = Vec.new<Id16>(); raw.peers[pi].paired_at = .None
+        raw.peers[pi].routes = Vec.new<Route>(); raw.peers[pi].revoked_at = .Some(now)
+    } else {
+        let role: Role = if t.role == .Home { .Worker } else { .Home }
+        raw.peers.push(TrPeer { id: peer, role: role, grants: Vec.new<Id16>(), paired_at: .None, routes: Vec.new<Route>(), revoked_at: .Some(now) })
+    }
+    if raw.pending_home is .Some(home) { if hash32_eq(home.id, peer) { raw.pending_home = .None } }
+    tr_apply_and_save(mut t, mut raw)?; tr_prune_quiet(t); true
+}
+priv fn tr_revoke_invite_impl(mut t: TrustStore, invite_id: Id16) -> bool needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.role != .Home { return false }; let raw = tr_store_raw(t)?; let found = false
+    for inv in raw.invites { if id16_eq(inv.id, invite_id) { found = true } }
+    if !found { return false }
+    let new_inv = Vec.new<TrInvite>(); for inv in raw.invites { if !id16_eq(inv.id, invite_id) { new_inv.push(inv.clone()) } }
+    raw.invites = new_inv; tr_apply_and_save(mut t, mut raw)?; tr_prune_quiet(t); true
+}
+priv fn tr_unknown(role: Role, text: str) -> FarmError {
+    if role == .Home { farm_err(.NotFound, "unknown worker or invitation '${text}'") }
+    else { farm_err(.NotFound, "unknown worker, home or invitation '${text}'") }
+}
+pub fn trust_revoke(mut t: TrustStore, text: str) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let trimmed = std.text.trim(text); if trimmed.len() == 0u64 { fail farm_err(.Invalid, "expected a worker endpoint id or an invite id") }
+    let bytes_opt = match hex_decode_vec(trimmed) {
+        .Ok(v) => v,
+        .Err(_) => fail farm_err(.Invalid, "'${trimmed}' is neither an endpoint id (64 hex digits) nor an invite id (32 hex digits)"),
+    }
+    let n = bytes_opt.len()
+    if n == 32u64 {
+        let .Some(peer) = hash32_from_slice(bytes_opt.view_of()) else { fail farm_err(.Invalid, "'${trimmed}' is not a valid endpoint id") }
+        let removed = tr_revoke_peer_impl(mut t, peer)?; if !removed { fail tr_unknown(t.role, trimmed) }; return
+    }
+    if n == 16u64 {
+        let .Some(iid) = id16_from_slice(bytes_opt.view_of()) else { fail farm_err(.Invalid, "'${trimmed}' is not an invite id") }
+        let removed = tr_revoke_invite_impl(mut t, iid)?; if !removed { fail tr_unknown(t.role, trimmed) }; return
+    }
+    fail farm_err(.Invalid, "'${trimmed}' decodes to ${n} bytes; expected 32 (endpoint id) or 16 (invite id)")
+}
+pub fn trust_revoke_home(mut t: TrustStore, home: Hash32) -> bool needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.role != .Worker { fail farm_err(.Invalid, "only a worker revokes a home; this is a ${t.role.as_str()}") }
+    tr_revoke_peer_impl(mut t, home)?
+}
+pub fn trust_set_pending_home(mut t: TrustStore, addr: EndpointAddr) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.role != .Worker { fail farm_err(.Invalid, "only a worker pins a home; this is a ${t.role.as_str()}") }
+    if hash32_eq(addr.id, t.id) { fail farm_err(.Invalid, "a worker cannot pin its own endpoint identity") }
+    tr_routes_check(addr.routes.clone())?; let raw = tr_store_raw(t)?; let paired_idx: i64 = -1i64
+    for i in 0..raw.peers.len() {
+        let p = raw.peers[i]; if p.revoked_at is .None && p.paired_at is .Some { paired_idx = i.to_i64(); break }
+    }
+    if paired_idx >= 0i64 {
+        let pi = paired_idx.to_u64()
+        if !hash32_eq(raw.peers[pi].id, addr.id) { fail farm_err(.Conflict, "a different home is already paired; revoke it before pinning another") }
+        raw.peers[pi].routes = addr.routes.clone(); tr_apply_and_save(mut t, mut raw)?; return
+    }
+    raw.pending_home = .Some(TrPending { id: addr.id, routes: addr.routes.clone(), at: now_unix_s() }); tr_apply_and_save(mut t, mut raw)?
+}
+pub fn trust_set_paired_home(mut t: TrustStore, home: Hash32) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if t.role != .Worker { fail farm_err(.Invalid, "only a worker completes pairing; this is a ${t.role.as_str()}") }
+    let raw = tr_store_raw(t)?; let paired_idx: i64 = -1i64
+    for i in 0..raw.peers.len() {
+        let p = raw.peers[i]; if p.revoked_at is .None && p.paired_at is .Some { paired_idx = i.to_i64(); break }
+    }
+    if paired_idx >= 0i64 {
+        let pi = paired_idx.to_u64(); if hash32_eq(raw.peers[pi].id, home) { return }
+        fail farm_err(.Conflict, "this worker is already paired with another home")
+    }
+    let .Some(pending) = raw.pending_home else { fail farm_err(.Invalid, "no pinned home is waiting to be paired") }
+    if !hash32_eq(pending.id, home) { fail farm_err(.Invalid, "the pinned home is a different endpoint identity") }
+    let now = now_unix_s(); raw.pending_home = .None; let any_idx: i64 = -1i64
+    for i in 0..raw.peers.len() { if hash32_eq(raw.peers[i].id, home) { any_idx = i.to_i64(); break } }
+    if any_idx >= 0i64 {
+        let ai = any_idx.to_u64(); raw.peers[ai].revoked_at = .None; raw.peers[ai].paired_at = .Some(now); raw.peers[ai].routes = pending.routes
+    } else {
+        raw.peers.push(TrPeer { id: home, role: .Home, grants: Vec.new<Id16>(), paired_at: .Some(now), routes: pending.routes, revoked_at: .None })
+    }
+    tr_apply_and_save(mut t, mut raw)?
+}

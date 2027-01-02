@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+pub const FARM_NET_PROTOCOL: str = "baku/farm/net/2"
+pub const WIRE_VERSION: u8 = 2u8
+pub const WIRE_HEADER_LEN: u64 = 16u64
+pub const WIRE_FLAG_ZSTD: u8 = 1u8
+pub const WIRE_FLAG_END: u8 = 2u8
+pub const WIRE_DEFAULT_SLICE: u64 = 32768u64
+pub const WIRE_DEFAULT_CTRL_RESERVE: u64 = 65536u64
+
+@derive(Copy, std.Eq)
+pub enum StreamKind {
+    Control
+    BlobPull
+    BlobPush
+    Watch
+}
+
+pub fn wire_encode_stream_open(k: StreamKind) -> u8 {
+    match k {
+        StreamKind.Control => 1u8
+        StreamKind.BlobPull => 2u8
+        StreamKind.BlobPush => 3u8
+        StreamKind.Watch => 4u8
+    }
+}
+
+pub fn wire_decode_stream_open(b: u8) -> Result<StreamKind, WireError> {
+    if b == 1u8 { .Ok(.Control) }
+    else if b == 2u8 { .Ok(.BlobPull) }
+    else if b == 3u8 { .Ok(.BlobPush) }
+    else if b == 4u8 { .Ok(.Watch) }
+    else { .Err(.BadStreamKind { got: b }) }
+}
+
+@derive(Copy, std.Eq)
+pub enum WireError {
+    BadMagic
+    BadVersion { got: u8 }
+    BadStreamKind { got: u8 }
+    BadFlags { got: u8 }
+    BadTag { got: u8 }
+    StreamMismatch
+    Truncated
+    TrailingBytes { extra: u64 }
+    BadUtf8
+    BadBool { got: u8 }
+    Overflow
+}
+
+@derive(Copy, std.Eq)
+pub struct WireBlob {
+    pub digest: [u8; 32]
+    pub size: u64
+}
+
+@derive(Copy, std.Eq)
+pub struct FrameHeader {
+    pub version: u8
+    pub stream_kind: StreamKind
+    pub tag: u8
+    pub flags: u8
+    pub body_len: u64
+}
+
+pub struct RawFrame {
+    pub header: FrameHeader
+    pub body: Vec<u8>
+    pub consumed: u64
+}
+
+pub fn wire_peek_header(buf: [u8]) -> Result<Option<FrameHeader>, WireError> {
+    if buf.len() < WIRE_HEADER_LEN { return .Ok(.None) }
+    if buf[0] != 0x42u8 || buf[1] != 0x46u8 || buf[2] != 0x57u8 || buf[3] != 0x32u8 {
+        return .Err(.BadMagic)
+    }
+    let version: u8 = buf[4]
+    if version != WIRE_VERSION { return .Err(.BadVersion { got: version }) }
+    let kind: StreamKind = match wire_decode_stream_open(buf[5]) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let tag: u8 = buf[6]
+    let flags: u8 = buf[7]
+    if (flags & (WIRE_FLAG_ZSTD | WIRE_FLAG_END)) != flags { return .Err(.BadFlags { got: flags }) }
+    let body_len: u64 = std.bytes.load_u64_le(buf, 8)
+    if body_len > std.u64.MAX - WIRE_HEADER_LEN { return .Err(.Overflow) }
+    .Ok(.Some(FrameHeader { version, stream_kind: kind, tag, flags, body_len }))
+}
+
+pub fn wire_try_decode_frame(buf: [u8]) -> Result<Option<RawFrame>, WireError> {
+    let maybe: Option<FrameHeader> = wire_peek_header(buf)?
+    let .Some(header) = maybe else { return .Ok(.None) }
+    let total: u64 = WIRE_HEADER_LEN + header.body_len
+    if buf.len() < total { return .Ok(.None) }
+    let body: Vec<u8> = buf[WIRE_HEADER_LEN..total].to_vec()
+    .Ok(.Some(RawFrame { header, body, consumed: total }))
+}
+
+pub fn wire_encode_frame(kind: StreamKind, tag: u8, flags: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(WIRE_HEADER_LEN + body.len())
+    out.push_byte(0x42u8)
+    out.push_byte(0x46u8)
+    out.push_byte(0x57u8)
+    out.push_byte(0x32u8)
+    out.push_byte(WIRE_VERSION)
+    out.push_byte(wire_encode_stream_open(kind))
+    out.push_byte(tag)
+    out.push_byte(flags)
+    out.push_u64_le(body.len())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub enum ControlMsg {
+    Hello {
+        peer_id: [u8; 32], epoch: u64, os_abi: str, gpu_arch: str, cluster_id: str,
+        is_cloud: bool, slots: u64, invite_token: Vec<u8>, meta: Vec<u8>
+    }
+    HelloAck {
+        accepted: bool, home_id: [u8; 32], epoch: u64, code: str, reason: str, meta: Vec<u8>
+    }
+    ClaimTask { req_id: u64 }
+    TaskAssigned {
+        req_id: u64, job_id: u64, task_id: u64, kind_tag: u8, frame: i32, lease_token: u64,
+        attempt: u64, is_hedge: bool, inputs: Vec<WireBlob>, peer_hints: Vec<[u8; 32]>,
+        payload: Vec<u8>
+    }
+    Wait { req_id: u64, reason_tag: u8 }
+    Heartbeat {
+        task_id: u64, lease_token: u64, phase_tag: u8, bytes_done: u64, bytes_total: u64,
+        units_done: u64, units_total: u64
+    }
+    HeartbeatAck { lease_token: u64, keep: bool, drop_reason: u8 }
+    CompleteTask { task_id: u64, lease_token: u64, outputs: Vec<WireBlob>, meta: Vec<u8> }
+    CompleteAck { task_id: u64, lease_token: u64, outcome_tag: u8 }
+    FailTask {
+        task_id: u64, lease_token: u64, failure_tag: u8, code: str, detail: str
+    }
+    DropLease { task_id: u64, lease_token: u64, reason_tag: u8 }
+    CancelJob { job_id: u64 }
+    CacheReport {
+        eviction_gen: u64, used_bytes: u64, budget_bytes: u64, digests: Vec<[u8; 32]>
+    }
+    Revoke { peer_id: [u8; 32], reason: str }
+    Ping { nonce: u64 }
+    Pong { nonce: u64 }
+    SwarmGrant { job_id: u64, issued: u64, manifest: [u8; 32], body: Vec<u8> }
+    SwarmRevoke { job_id: u64, issued: u64 }
+    WorkerStatus {
+        yielded: bool, outbox_frames: u64, health: str, routes: Vec<u8>, extra: Vec<u8>
+    }
+    CloudRpc { req_id: u64, op: u8, is_reply: bool, body: Vec<u8> }
+}
+
+pub enum BlobMsg {
+    GetChunk { digest: [u8; 32], offset: u64, len: u64 }
+    ChunkData { digest: [u8; 32], offset: u64, raw_len: u64, compressed: bool, is_last: bool, data: Vec<u8> }
+    ChunkMissing { digest: [u8; 32] }
+    ChunkDenied { digest: [u8; 32] }
+    PutChunk { digest: [u8; 32], offset: u64, raw_len: u64, compressed: bool, is_last: bool, data: Vec<u8> }
+    PutAck { digest: [u8; 32], ok: bool }
+    GetManifest { digest: [u8; 32] }
+    ManifestData { digest: [u8; 32], total_len: u64, offset: u64, is_last: bool, data: Vec<u8> }
+    HaveBits { manifest: [u8; 32], chunk_count: u64, bits: Vec<u8> }
+    SwarmAuth { job_id: u64, issued: u64, epoch: u64, token: Vec<u8> }
+}
+
+priv fn fw_put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+priv fn fw_put_bytes(mut out: std.bytes.Bytes, xs: [u8]) {
+    out.push_u64_le(xs.len())
+    out.push_bytes(xs)
+}
+priv fn fw_put_blob(mut out: std.bytes.Bytes, b: WireBlob) {
+    out.push_bytes(b.digest)
+    out.push_u64_le(b.size)
+}
+priv fn fw_put_blobs(mut out: std.bytes.Bytes, xs: [WireBlob]) {
+    out.push_u64_le(xs.len())
+    for i in 0u64..xs.len() { fw_put_blob(mut out, xs[i]) }
+}
+priv fn fw_put_digests(mut out: std.bytes.Bytes, xs: [[u8; 32]]) {
+    out.push_u64_le(xs.len())
+    for i in 0u64..xs.len() { out.push_bytes(xs[i]) }
+}
+priv fn fw_put_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn wire_encode_control(msg: ControlMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let tag: u8 = 0u8
+    match msg {
+        ControlMsg.Hello { peer_id, epoch, os_abi, gpu_arch, cluster_id, is_cloud, slots, invite_token, meta } => {
+            tag = 1u8
+            out.push_bytes(peer_id)
+            out.push_u64_le(epoch)
+            fw_put_str(mut out, os_abi)
+            fw_put_str(mut out, gpu_arch)
+            fw_put_str(mut out, cluster_id)
+            fw_put_bool(mut out, is_cloud)
+            out.push_u64_le(slots)
+            fw_put_bytes(mut out, invite_token.view_of())
+            fw_put_bytes(mut out, meta.view_of())
+        }
+        ControlMsg.HelloAck { accepted, home_id, epoch, code, reason, meta } => {
+            tag = 2u8
+            fw_put_bool(mut out, accepted)
+            out.push_bytes(home_id)
+            out.push_u64_le(epoch)
+            fw_put_str(mut out, code)
+            fw_put_str(mut out, reason)
+            fw_put_bytes(mut out, meta.view_of())
+        }
+        ControlMsg.ClaimTask { req_id } => {
+            tag = 3u8
+            out.push_u64_le(req_id)
+        }
+        ControlMsg.TaskAssigned { req_id, job_id, task_id, kind_tag, frame, lease_token, attempt, is_hedge, inputs, peer_hints, payload } => {
+            tag = 4u8
+            out.push_u64_le(req_id)
+            out.push_u64_le(job_id)
+            out.push_u64_le(task_id)
+            out.push_byte(kind_tag)
+            out.push_u32_le(std.i32.cast_unsigned(frame))
+            out.push_u64_le(lease_token)
+            out.push_u64_le(attempt)
+            fw_put_bool(mut out, is_hedge)
+            fw_put_blobs(mut out, inputs.view_of())
+            fw_put_digests(mut out, peer_hints.view_of())
+            fw_put_bytes(mut out, payload.view_of())
+        }
+        ControlMsg.Wait { req_id, reason_tag } => {
+            tag = 5u8
+            out.push_u64_le(req_id)
+            out.push_byte(reason_tag)
+        }
+        ControlMsg.Heartbeat { task_id, lease_token, phase_tag, bytes_done, bytes_total, units_done, units_total } => {
+            tag = 6u8
+            out.push_u64_le(task_id)
+            out.push_u64_le(lease_token)
+            out.push_byte(phase_tag)
+            out.push_u64_le(bytes_done)
+            out.push_u64_le(bytes_total)
+            out.push_u64_le(units_done)
+            out.push_u64_le(units_total)
+        }
+        ControlMsg.HeartbeatAck { lease_token, keep, drop_reason } => {
+            tag = 7u8
+            out.push_u64_le(lease_token)
+            fw_put_bool(mut out, keep)
+            out.push_byte(drop_reason)
+        }
+        ControlMsg.CompleteTask { task_id, lease_token, outputs, meta } => {
+            tag = 8u8
+            out.push_u64_le(task_id)
+            out.push_u64_le(lease_token)
+            fw_put_blobs(mut out, outputs.view_of())
+            fw_put_bytes(mut out, meta.view_of())
+        }
+        ControlMsg.CompleteAck { task_id, lease_token, outcome_tag } => {
+            tag = 9u8
+            out.push_u64_le(task_id)
+            out.push_u64_le(lease_token)
+            out.push_byte(outcome_tag)
+        }
+        ControlMsg.FailTask { task_id, lease_token, failure_tag, code, detail } => {
+            tag = 10u8
+            out.push_u64_le(task_id)
+            out.push_u64_le(lease_token)
+            out.push_byte(failure_tag)
+            fw_put_str(mut out, code)
+            fw_put_str(mut out, detail)
+        }
+        ControlMsg.DropLease { task_id, lease_token, reason_tag } => {
+            tag = 11u8
+            out.push_u64_le(task_id)
+            out.push_u64_le(lease_token)
+            out.push_byte(reason_tag)
+        }
+        ControlMsg.CancelJob { job_id } => {
+            tag = 12u8
+            out.push_u64_le(job_id)
+        }
+        ControlMsg.CacheReport { eviction_gen, used_bytes, budget_bytes, digests } => {
+            tag = 13u8
+            out.push_u64_le(eviction_gen)
+            out.push_u64_le(used_bytes)
+            out.push_u64_le(budget_bytes)
+            fw_put_digests(mut out, digests.view_of())
+        }
+        ControlMsg.Revoke { peer_id, reason } => {
+            tag = 14u8
+            out.push_bytes(peer_id)
+            fw_put_str(mut out, reason)
+        }
+        ControlMsg.Ping { nonce } => {
+            tag = 15u8
+            out.push_u64_le(nonce)
+        }
+        ControlMsg.Pong { nonce } => {
+            tag = 16u8
+            out.push_u64_le(nonce)
+        }
+        ControlMsg.SwarmGrant { job_id, issued, manifest, body } => {
+            tag = 17u8
+            out.push_u64_le(job_id)
+            out.push_u64_le(issued)
+            out.push_bytes(manifest)
+            fw_put_bytes(mut out, body.view_of())
+        }
+        ControlMsg.SwarmRevoke { job_id, issued } => {
+            tag = 18u8
+            out.push_u64_le(job_id)
+            out.push_u64_le(issued)
+        }
+        ControlMsg.WorkerStatus { yielded, outbox_frames, health, routes, extra } => {
+            tag = 19u8
+            fw_put_bool(mut out, yielded)
+            out.push_u64_le(outbox_frames)
+            fw_put_str(mut out, health)
+            fw_put_bytes(mut out, routes.view_of())
+            fw_put_bytes(mut out, extra.view_of())
+        }
+        ControlMsg.CloudRpc { req_id, op, is_reply, body } => {
+            tag = 20u8
+            out.push_u64_le(req_id)
+            out.push_byte(op)
+            fw_put_bool(mut out, is_reply)
+            fw_put_bytes(mut out, body.view_of())
+        }
+    }
+    wire_encode_frame(.Control, tag, 0u8, out.into_vec())
+}
+
+pub fn wire_encode_blob(kind: StreamKind, msg: BlobMsg) -> Result<Vec<u8>, WireError> {
+    if kind != .BlobPull && kind != .BlobPush { return .Err(.StreamMismatch) }
+    let out = std.bytes.Bytes.new()
+    let tag: u8 = 0u8
+    let flags: u8 = 0u8
+    match msg {
+        BlobMsg.GetChunk { digest, offset, len } => {
+            tag = 1u8
+            out.push_bytes(digest)
+            out.push_u64_le(offset)
+            out.push_u64_le(len)
+        }
+        BlobMsg.ChunkData { digest, offset, raw_len, compressed, is_last, data } => {
+            tag = 2u8
+            if compressed { flags = flags | WIRE_FLAG_ZSTD }
+            if is_last { flags = flags | WIRE_FLAG_END }
+            out.push_bytes(digest)
+            out.push_u64_le(offset)
+            out.push_u64_le(raw_len)
+            fw_put_bool(mut out, compressed)
+            fw_put_bool(mut out, is_last)
+            fw_put_bytes(mut out, data.view_of())
+        }
+        BlobMsg.ChunkMissing { digest } => {
+            tag = 3u8
+            out.push_bytes(digest)
+        }
+        BlobMsg.ChunkDenied { digest } => {
+            tag = 4u8
+            out.push_bytes(digest)
+        }
+        BlobMsg.PutChunk { digest, offset, raw_len, compressed, is_last, data } => {
+            tag = 5u8
+            if compressed { flags = flags | WIRE_FLAG_ZSTD }
+            if is_last { flags = flags | WIRE_FLAG_END }
+            out.push_bytes(digest)
+            out.push_u64_le(offset)
+            out.push_u64_le(raw_len)
+            fw_put_bool(mut out, compressed)
+            fw_put_bool(mut out, is_last)
+            fw_put_bytes(mut out, data.view_of())
+        }
+        BlobMsg.PutAck { digest, ok } => {
+            tag = 6u8
+            out.push_bytes(digest)
+            fw_put_bool(mut out, ok)
+        }
+        BlobMsg.GetManifest { digest } => {
+            tag = 7u8
+            out.push_bytes(digest)
+        }
+        BlobMsg.ManifestData { digest, total_len, offset, is_last, data } => {
+            tag = 8u8
+            if is_last { flags = flags | WIRE_FLAG_END }
+            out.push_bytes(digest)
+            out.push_u64_le(total_len)
+            out.push_u64_le(offset)
+            fw_put_bool(mut out, is_last)
+            fw_put_bytes(mut out, data.view_of())
+        }
+        BlobMsg.HaveBits { manifest, chunk_count, bits } => {
+            tag = 9u8
+            out.push_bytes(manifest)
+            out.push_u64_le(chunk_count)
+            fw_put_bytes(mut out, bits.view_of())
+        }
+        BlobMsg.SwarmAuth { job_id, issued, epoch, token } => {
+            tag = 10u8
+            out.push_u64_le(job_id)
+            out.push_u64_le(issued)
+            out.push_u64_le(epoch)
+            fw_put_bytes(mut out, token.view_of())
+        }
+    }
+    .Ok(wire_encode_frame(kind, tag, flags, out.into_vec()))
+}
+
+priv fn fw_rd_u8(mut r: std.bytes.Reader) -> Result<u8, WireError> {
+    let .Some(v) = r.u8() else { return .Err(.Truncated) }
+    .Ok(v)
+}
+priv fn fw_rd_u64(mut r: std.bytes.Reader) -> Result<u64, WireError> {
+    let .Some(v) = r.u64_le() else { return .Err(.Truncated) }
+    .Ok(v)
+}
+priv fn fw_rd_i32(mut r: std.bytes.Reader) -> Result<i32, WireError> {
+    let .Some(v) = r.i32_le() else { return .Err(.Truncated) }
+    .Ok(v)
+}
+priv fn fw_rd_bool(mut r: std.bytes.Reader) -> Result<bool, WireError> {
+    let b: u8 = fw_rd_u8(mut r)?
+    if b == 0u8 { .Ok(false) }
+    else if b == 1u8 { .Ok(true) }
+    else { .Err(.BadBool { got: b }) }
+}
+priv fn fw_rd_digest(mut r: std.bytes.Reader) -> Result<[u8; 32], WireError> {
+    let .Some(sl) = r.take(32u64) else { return .Err(.Truncated) }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, sl)
+    .Ok(out)
+}
+priv fn fw_rd_bytes(mut r: std.bytes.Reader) -> Result<Vec<u8>, WireError> {
+    let len: u64 = fw_rd_u64(mut r)?
+    if len > r.remaining() { return .Err(.Truncated) }
+    let .Some(sl) = r.take(len) else { return .Err(.Truncated) }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(sl)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+priv fn fw_rd_str(mut r: std.bytes.Reader) -> Result<str, WireError> {
+    let len: u64 = fw_rd_u64(mut r)?
+    if len > r.remaining() { return .Err(.Truncated) }
+    let .Some(sl) = r.take(len) else { return .Err(.Truncated) }
+    let s: str = std.text.from_utf8_slice(sl) catch {
+        std.Malformed { .. } => return .Err(.BadUtf8),
+    }
+    .Ok(s)
+}
+priv fn fw_rd_blob(mut r: std.bytes.Reader) -> Result<WireBlob, WireError> {
+    let digest: [u8; 32] = fw_rd_digest(mut r)?
+    let size: u64 = fw_rd_u64(mut r)?
+    .Ok(WireBlob { digest, size })
+}
+priv fn fw_rd_blobs(mut r: std.bytes.Reader) -> Result<Vec<WireBlob>, WireError> {
+    let count: u64 = fw_rd_u64(mut r)?
+    if count > r.remaining() / 40u64 { return .Err(.Truncated) }
+    let out: Vec<WireBlob> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(fw_rd_blob(mut r)?)
+        i += 1u64
+    }
+    .Ok(out)
+}
+priv fn fw_rd_digests(mut r: std.bytes.Reader) -> Result<Vec<[u8; 32]>, WireError> {
+    let count: u64 = fw_rd_u64(mut r)?
+    if count > r.remaining() / 32u64 { return .Err(.Truncated) }
+    let out: Vec<[u8; 32]> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(fw_rd_digest(mut r)?)
+        i += 1u64
+    }
+    .Ok(out)
+}
+priv fn fw_check_end(r: std.bytes.Reader) -> Result<(), WireError> {
+    if !r.is_empty() { return .Err(.TrailingBytes { extra: r.remaining() }) }
+    .Ok(())
+}
+
+pub fn wire_decode_control(frame: RawFrame) -> Result<ControlMsg, WireError> {
+    if frame.header.stream_kind != .Control { return .Err(.StreamMismatch) }
+    if frame.header.flags != 0u8 { return .Err(.BadFlags { got: frame.header.flags }) }
+    let tag: u8 = frame.header.tag
+    let r = std.bytes.Reader.new(frame.body.view_of())
+    let msg: ControlMsg = match tag {
+        1u8 => ControlMsg.Hello {
+            peer_id: fw_rd_digest(mut r)?, epoch: fw_rd_u64(mut r)?, os_abi: fw_rd_str(mut r)?,
+            gpu_arch: fw_rd_str(mut r)?, cluster_id: fw_rd_str(mut r)?, is_cloud: fw_rd_bool(mut r)?,
+            slots: fw_rd_u64(mut r)?, invite_token: fw_rd_bytes(mut r)?, meta: fw_rd_bytes(mut r)?,
+        }
+        2u8 => ControlMsg.HelloAck {
+            accepted: fw_rd_bool(mut r)?, home_id: fw_rd_digest(mut r)?, epoch: fw_rd_u64(mut r)?,
+            code: fw_rd_str(mut r)?, reason: fw_rd_str(mut r)?, meta: fw_rd_bytes(mut r)?,
+        }
+        3u8 => ControlMsg.ClaimTask { req_id: fw_rd_u64(mut r)? }
+        4u8 => ControlMsg.TaskAssigned {
+            req_id: fw_rd_u64(mut r)?, job_id: fw_rd_u64(mut r)?, task_id: fw_rd_u64(mut r)?,
+            kind_tag: fw_rd_u8(mut r)?, frame: fw_rd_i32(mut r)?, lease_token: fw_rd_u64(mut r)?,
+            attempt: fw_rd_u64(mut r)?, is_hedge: fw_rd_bool(mut r)?, inputs: fw_rd_blobs(mut r)?,
+            peer_hints: fw_rd_digests(mut r)?, payload: fw_rd_bytes(mut r)?,
+        }
+        5u8 => ControlMsg.Wait { req_id: fw_rd_u64(mut r)?, reason_tag: fw_rd_u8(mut r)? }
+        6u8 => ControlMsg.Heartbeat {
+            task_id: fw_rd_u64(mut r)?, lease_token: fw_rd_u64(mut r)?, phase_tag: fw_rd_u8(mut r)?,
+            bytes_done: fw_rd_u64(mut r)?, bytes_total: fw_rd_u64(mut r)?, units_done: fw_rd_u64(mut r)?,
+            units_total: fw_rd_u64(mut r)?,
+        }
+        7u8 => ControlMsg.HeartbeatAck {
+            lease_token: fw_rd_u64(mut r)?, keep: fw_rd_bool(mut r)?, drop_reason: fw_rd_u8(mut r)?,
+        }
+        8u8 => ControlMsg.CompleteTask {
+            task_id: fw_rd_u64(mut r)?, lease_token: fw_rd_u64(mut r)?, outputs: fw_rd_blobs(mut r)?,
+            meta: fw_rd_bytes(mut r)?,
+        }
+        9u8 => ControlMsg.CompleteAck {
+            task_id: fw_rd_u64(mut r)?, lease_token: fw_rd_u64(mut r)?, outcome_tag: fw_rd_u8(mut r)?,
+        }
+        10u8 => ControlMsg.FailTask {
+            task_id: fw_rd_u64(mut r)?, lease_token: fw_rd_u64(mut r)?, failure_tag: fw_rd_u8(mut r)?,
+            code: fw_rd_str(mut r)?, detail: fw_rd_str(mut r)?,
+        }
+        11u8 => ControlMsg.DropLease {
+            task_id: fw_rd_u64(mut r)?, lease_token: fw_rd_u64(mut r)?, reason_tag: fw_rd_u8(mut r)?,
+        }
+        12u8 => ControlMsg.CancelJob { job_id: fw_rd_u64(mut r)? }
+        13u8 => ControlMsg.CacheReport {
+            eviction_gen: fw_rd_u64(mut r)?, used_bytes: fw_rd_u64(mut r)?,
+            budget_bytes: fw_rd_u64(mut r)?, digests: fw_rd_digests(mut r)?,
+        }
+        14u8 => ControlMsg.Revoke { peer_id: fw_rd_digest(mut r)?, reason: fw_rd_str(mut r)? }
+        15u8 => ControlMsg.Ping { nonce: fw_rd_u64(mut r)? }
+        16u8 => ControlMsg.Pong { nonce: fw_rd_u64(mut r)? }
+        17u8 => ControlMsg.SwarmGrant {
+            job_id: fw_rd_u64(mut r)?, issued: fw_rd_u64(mut r)?, manifest: fw_rd_digest(mut r)?,
+            body: fw_rd_bytes(mut r)?,
+        }
+        18u8 => ControlMsg.SwarmRevoke { job_id: fw_rd_u64(mut r)?, issued: fw_rd_u64(mut r)? }
+        19u8 => ControlMsg.WorkerStatus {
+            yielded: fw_rd_bool(mut r)?, outbox_frames: fw_rd_u64(mut r)?, health: fw_rd_str(mut r)?,
+            routes: fw_rd_bytes(mut r)?, extra: fw_rd_bytes(mut r)?,
+        }
+        20u8 => ControlMsg.CloudRpc {
+            req_id: fw_rd_u64(mut r)?, op: fw_rd_u8(mut r)?, is_reply: fw_rd_bool(mut r)?,
+            body: fw_rd_bytes(mut r)?,
+        }
+        _ => return .Err(.BadTag { got: tag }),
+    }
+    fw_check_end(r)?
+    .Ok(msg)
+}
+
+pub fn wire_decode_control_bytes(buf: [u8]) -> Result<ControlMsg, WireError> {
+    let maybe: Option<RawFrame> = wire_try_decode_frame(buf)?
+    let .Some(frame) = maybe else { return .Err(.Truncated) }
+    if frame.consumed < buf.len() {
+        return .Err(.TrailingBytes { extra: buf.len() - frame.consumed })
+    }
+    wire_decode_control(frame)
+}
+
+pub fn wire_decode_blob(frame: RawFrame) -> Result<BlobMsg, WireError> {
+    let kind: StreamKind = frame.header.stream_kind
+    if kind != .BlobPull && kind != .BlobPush { return .Err(.StreamMismatch) }
+    let tag: u8 = frame.header.tag
+    let r = std.bytes.Reader.new(frame.body.view_of())
+    let msg: BlobMsg = match tag {
+        1u8 => BlobMsg.GetChunk {
+            digest: fw_rd_digest(mut r)?, offset: fw_rd_u64(mut r)?, len: fw_rd_u64(mut r)?,
+        }
+        2u8 => BlobMsg.ChunkData {
+            digest: fw_rd_digest(mut r)?, offset: fw_rd_u64(mut r)?, raw_len: fw_rd_u64(mut r)?,
+            compressed: fw_rd_bool(mut r)?, is_last: fw_rd_bool(mut r)?, data: fw_rd_bytes(mut r)?,
+        }
+        3u8 => BlobMsg.ChunkMissing { digest: fw_rd_digest(mut r)? }
+        4u8 => BlobMsg.ChunkDenied { digest: fw_rd_digest(mut r)? }
+        5u8 => BlobMsg.PutChunk {
+            digest: fw_rd_digest(mut r)?, offset: fw_rd_u64(mut r)?, raw_len: fw_rd_u64(mut r)?,
+            compressed: fw_rd_bool(mut r)?, is_last: fw_rd_bool(mut r)?, data: fw_rd_bytes(mut r)?,
+        }
+        6u8 => BlobMsg.PutAck { digest: fw_rd_digest(mut r)?, ok: fw_rd_bool(mut r)? }
+        7u8 => BlobMsg.GetManifest { digest: fw_rd_digest(mut r)? }
+        8u8 => BlobMsg.ManifestData {
+            digest: fw_rd_digest(mut r)?, total_len: fw_rd_u64(mut r)?, offset: fw_rd_u64(mut r)?,
+            is_last: fw_rd_bool(mut r)?, data: fw_rd_bytes(mut r)?,
+        }
+        9u8 => BlobMsg.HaveBits {
+            manifest: fw_rd_digest(mut r)?, chunk_count: fw_rd_u64(mut r)?, bits: fw_rd_bytes(mut r)?,
+        }
+        10u8 => BlobMsg.SwarmAuth {
+            job_id: fw_rd_u64(mut r)?, issued: fw_rd_u64(mut r)?, epoch: fw_rd_u64(mut r)?,
+            token: fw_rd_bytes(mut r)?,
+        }
+        _ => return .Err(.BadTag { got: tag }),
+    }
+    fw_check_end(r)?
+    let expected: u8 = match msg {
+        BlobMsg.ChunkData { digest: _, offset: _, raw_len: _, compressed, is_last, data: _ } => {
+            let f: u8 = if compressed { WIRE_FLAG_ZSTD } else { 0u8 }
+            if is_last { f | WIRE_FLAG_END } else { f }
+        }
+        BlobMsg.PutChunk { digest: _, offset: _, raw_len: _, compressed, is_last, data: _ } => {
+            let f: u8 = if compressed { WIRE_FLAG_ZSTD } else { 0u8 }
+            if is_last { f | WIRE_FLAG_END } else { f }
+        }
+        BlobMsg.ManifestData { digest: _, total_len: _, offset: _, is_last, data: _ } => {
+            if is_last { WIRE_FLAG_END } else { 0u8 }
+        }
+        _ => 0u8,
+    }
+    if frame.header.flags != expected { return .Err(.BadFlags { got: frame.header.flags }) }
+    .Ok(msg)
+}
+
+@derive(Copy, std.Eq)
+pub struct TxConfig {
+    pub slice_bytes: u64
+    pub conn_tx_budget: u64
+    pub control_reserve: u64
+}
+
+pub enum TxStep {
+    Control { frame: Vec<u8> }
+    BlobSlice { stream_id: u64, offset: u64, len: u64, is_last: bool }
+    Blocked
+    Idle
+}
+
+@derive(std.Eq)
+pub struct TxStats {
+    pub in_flight_bytes: u64
+    pub control_sent: u64
+    pub control_bytes: u64
+    pub blob_slices_sent: u64
+    pub blob_bytes_sent: u64
+    pub active_blob_streams: u64
+    pub queued_control: u64
+    pub relay_paused: bool
+    pub paused_skips: u64
+}

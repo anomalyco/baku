@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+// L4b farm daemon entrypoint: mode dispatch, broker setup, and ephemeral cloud worker.
+priv struct dm_Flags {
+    priv resume: bool, priv activate: bool, priv ephemeral: bool, priv cpu: bool,
+    priv read_only: bool, priv edit_projects: Vec<str>,
+}
+priv struct dm_Cas {
+    priv cfg: CasConfig, priv budget: u64,
+}
+priv fn dm_diag(e: FarmError) -> str {
+    if e.where_at.len() == 0u64 && e.fix.len() == 0u64 { return e.message.clone() }
+    if e.where_at.len() == 0u64 { return "${e.message} (fix: ${e.fix})" }
+    if e.fix.len() == 0u64 { return "${e.message} (at ${e.where_at})" }
+    "${e.message} (at ${e.where_at}; fix: ${e.fix})"
+}
+priv fn dm_eprintln(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+priv fn dm_stop_get(flag: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+}
+priv fn dm_stop_set(flag: view std.sync.Shared<std.sync.Atomic<bool>>) {
+    let _ = std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, true, std.sync.Ordering.Release); true })
+}
+priv fn dm_unlink_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+priv fn dm_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { _ => false }
+}
+priv fn dm_perm(e: FarmError) -> FarmError {
+    farm_err_at(.Permanent, e.message.clone(), e.where_at.clone(), e.fix.clone())
+}
+priv fn dm_edit_ok(root: str) -> bool {
+    if root.len() == 0u64 || root.len() > 4096u64 { return false }
+    let b0 = root.byte(0u64)
+    let abs = b0 == 47u8 || (root.len() >= 3u64 && root.byte(1u64) == 58u8 && (root.byte(2u64) == 47u8 || root.byte(2u64) == 92u8))
+    if !abs { return false }
+    let last = root.byte(root.len() - 1u64)
+    if last == 47u8 || last == 92u8 { return false }
+    let i: u64 = 0u64
+    while i + 2u64 <= root.len() {
+        let a = root.byte(i); let b = root.byte(i + 1u64)
+        if a == 46u8 && b == 46u8 {
+            let before = i == 0u64 || root.byte(i - 1u64) == 47u8 || root.byte(i - 1u64) == 92u8
+            let after = i + 2u64 == root.len() || root.byte(i + 2u64) == 47u8 || root.byte(i + 2u64) == 92u8
+            if before && after { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+priv fn dm_parse_flags(role: Role, flags: Vec<str>) -> Result<dm_Flags,FarmError> {
+    let out = dm_Flags { resume: false, activate: false, ephemeral: false, cpu: false, read_only: false, edit_projects: Vec.new<str>() }
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let flag = flags[i]
+        if flag == "--cpu" {
+            if role != .Worker || out.cpu { return .Err(farm_err_at(.Invalid, "invalid broker argument: ${flag}", "broker arguments", "use --cpu once for a worker broker")) }
+            out.cpu = true; i = i + 1u64
+        } else if flag == "--read-only" {
+            if out.read_only { return .Err(farm_err_at(.Invalid, "invalid broker argument: ${flag}", "broker arguments", "use --read-only once")) }
+            out.read_only = true; i = i + 1u64
+        } else if flag == "--edit-project" {
+            if i + 1u64 >= flags.len() { return .Err(farm_err_at(.Invalid, "--edit-project requires a directory", "broker arguments", "pass an absolute project directory")) }
+            let root = flags[i + 1u64]
+            if !dm_edit_ok(root) {
+                return .Err(farm_err_at(.Invalid, "edit project must be an absolute project directory without '..'", "broker arguments",
+                    "pass an absolute project directory without '..'"))
+            }
+            out.edit_projects.push(root.clone()); i = i + 2u64
+        } else {
+            return .Err(farm_err_at(.Invalid, "invalid broker argument: ${flag}", "broker arguments", "pass --read-only, --edit-project DIR or worker --cpu"))
+        }
+    }
+    .Ok(out)
+}
+priv fn dm_merge_policy(base: FarmPolicy, flags: dm_Flags) -> FarmPolicy {
+    let out = base.clone()
+    out.read_only = base.read_only || flags.read_only
+    if flags.cpu { out.device = .Some("CPU".clone()) }
+    if flags.edit_projects.len() > 0u64 { out.edit_projects = flags.edit_projects.clone() }
+    out
+}
+priv fn dm_lock_acquire(path: str) -> Result<i32,FarmError> needs { FarmOs } {
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(path), FOS_OPEN_RDWR | FOS_OPEN_CREAT, FOS_MODE_PRIVATE_FILE)
+    if fd < 0i32 { return .Err(farm_err_at(.Io, "cannot open broker lock ${path}", "broker lock", "check the runtime directory permissions")) }
+    let rc = FarmOs.flock(fd, FOS_FLOCK_EXCL_NB)
+    if rc == 0i32 { return .Ok(fd) }
+    let _ = FarmOs.fd_close(fd)
+    if rc == -2i32 { return .Err(farm_err_at(.Conflict, "broker already running", "broker lock", "wait for the running broker to stop")) }
+    .Err(farm_err_at(.Io, "cannot lock broker lock ${path}", "broker lock", "check the runtime directory permissions"))
+}
+priv fn dm_trust_open(dir: str, role: Role) -> Result<TrustStore,FarmError> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let opened = try { trust_open(dir, role)? } catch { e =>
+        return .Err(farm_err_at(.Permanent, "cannot open farm trust: ${e.message}", "farm trust",
+            "check the trust directory, identity.key and workers.json"))
+    }
+    .Ok(opened)
+}
+priv fn dm_identity_guard(id: [u8; 32]) -> Result<i32,FarmError> needs { FarmOs } {
+    let key = "baku-farm-${FarmOs.geteuid()}-${hex_32(id)}"
+    let res: Option<i32> = try { fos_abstract_guard(key)? } catch { e => {
+        if e.code == -7i32 { return .Ok(-1i32) }
+        return .Err(farm_err_at(.Io, "farm identity guard failed", "identity guard", "check local socket support"))
+    } }
+    match res { .Some(fd) => .Ok(fd), .None => .Err(farm_err_at(.Conflict, "farm identity already active", "identity guard", "stop the other broker holding this identity")) }
+}
+priv fn dm_role_paths(paths: FarmPaths, role: Role) -> Result<(str,str,bool),FarmError> needs { FarmOs } {
+    let dir = try { trust_role_dir(paths.trust_dir.clone(), role)? } catch { e => return .Err(dm_perm(e)) }
+    let primary = dir == paths.trust_dir
+    let p = match admin_resolve_role_paths(paths.clone(), role) { .Ok(v) => v, .Err(e) => return .Err(dm_perm(e)) }
+    .Ok((p.0, p.1, primary))
+}
+priv fn dm_make_dirs(paths: FarmPaths) -> Result<(),FarmError> needs { FarmOs } {
+    let d1 = try { trust_open_private_dir(paths.farm_runtime.clone(), true)? } catch { e => return .Err(dm_perm(e)) }
+    let _ = FarmOs.fd_close(d1)
+    let d2 = try { trust_open_private_dir(paths.farm_state.clone(), true)? } catch { e => return .Err(dm_perm(e)) }
+    let _ = FarmOs.fd_close(d2)
+    .Ok(())
+}
+priv fn dm_policy_load(config_dir: str) -> Result<FarmPolicy,FarmError> needs { std.sys.Fs, FarmOs } {
+    let p = try { policy_load(config_dir)? } catch { e => return .Err(dm_perm(e)) }
+    .Ok(p)
+}
+priv fn dm_validate_policy(p: FarmPolicy) -> Result<(),FarmError> {
+    try { policy_validate(p)? } catch { e => return .Err(dm_perm(e)) }
+    .Ok(())
+}
+priv fn dm_maybe_disable_farm(paths: FarmPaths, role: Role) needs { FarmOs, std.sys.Fs } {
+    let active = try { ad_other_role_active(paths.clone(), role)? } catch { _ => true }
+    if !active { let _ = try { config_set_farm_flag(paths.config_dir.clone(), false)?; true } catch { _ => false } }
+}
+priv fn dm_env_value(env: FarmEnv, key: str) -> Option<str> {
+    for kv in env.vars { if kv.key == key { return .Some(kv.value.clone()) } }
+    .None
+}
+priv fn dm_env_base(env: FarmEnv) -> Vec<str> {
+    let out = Vec.with_capacity<str>(env.vars.len() + 1u64)
+    for kv in env.vars { out.push("${kv.key}=${kv.value}") }
+    out
+}
+priv fn dm_cas_err(e: CasError) -> FarmError {
+    let msg = match e {
+        .InvalidConfig => "invalid CAS config".clone(), .NotFound => "CAS object not found".clone(),
+        .Denied => "CAS access denied".clone(), .BadManifest => "bad CAS manifest".clone(),
+        .BadBundle => "bad CAS bundle".clone(), .Overflow => "CAS size overflow".clone(),
+        .SymlinkRoot => "CAS root is not a real directory".clone(), .Io { kind: _, path: _ } => "CAS I/O error".clone(),
+        .DiskFull { need: _, used: _, pinned_bytes: _ } => "CAS disk full".clone(), .Corrupt { digest: _ } => "CAS data corrupt".clone() }
+    farm_err_at(.Io, msg, "farm cache", "check the cache directory permissions and free space")
+}
+priv fn dm_cas_setup(cache_dir: str, policy: FarmPolicy, env: FarmEnv) -> Result<dm_Cas,FarmError> needs { FarmOs, std.sys.Fs } {
+    let fd = try { trust_open_private_dir(cache_dir.clone(), true)? } catch { e => return .Err(dm_perm(e)) }
+    let _ = FarmOs.fd_close(fd)
+    let env_gb = dm_env_value(env, "BAKU_FARM_CACHE_GB")
+    let budget = cas_resolve_budget(cache_dir, policy.cache_budget_gb, env_gb)?
+    .Ok(dm_Cas { cfg: CasConfig { chunk_size: CAS_DEFAULT_CHUNK_SIZE, max_bytes: .Some(budget) }, budget: budget })
+}
+priv fn dm_cas_open(root: str, cfg: CasConfig) -> Result<CasStore,FarmError> needs { std.sys.Fs } {
+    match CasStore.open(root, cfg) { .Ok(v) => .Ok(v), .Err(e) => .Err(dm_cas_err(e)) }
+}
+priv fn dm_shared_root(env: FarmEnv) -> Option<str> needs { std.sys.Fs, FarmOs, std.sys.Stdio } {
+    match dm_env_value(env, "BAKU_SHARED_CACHE_DIR") {
+        .Some(raw) => if raw.len() > 0u64 {
+            let r = try { shared_cas_validate_root(raw)? } catch { e => { dm_eprintln("ba-daemon: ignoring BAKU_SHARED_CACHE_DIR: ${e.message}"); return .None } }
+            .Some(r)
+        } else { .None },
+        .None => .None,
+    }
+}
+priv fn dm_home_port_read(path: str) -> Result<u16,FarmError> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return .Ok(0u16) }
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return .Err(farm_err_at(.Permanent, "invalid home.port", path, "check the home.port file permissions")) }
+    let text = std.text.trim(std.text.from_utf8_lossy(raw.view_of()))
+    match parse_u64_strict(text) {
+        .Some(v) => if v <= 65535u64 { .Ok(v.to_u16()) } else { .Err(farm_err_at(.Permanent, "invalid home.port", path, "write an ASCII decimal UDP port")) },
+        .None => .Err(farm_err_at(.Permanent, "invalid home.port", path, "write an ASCII decimal UDP port")),
+    }
+}
+priv fn dm_home_port_write(path: str, port: u16) -> Result<(),FarmError> needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str("${port.to_u64()}")
+    let r = try { std.sys.Fs.write_atomic(path, bytes.view_of())?; true } catch { _ => false }
+    if !r { return .Err(farm_err_at(.Io, "cannot write home.port", path, "check the farm state directory permissions")) }
+    .Ok(())
+}
+priv fn dm_net_config(seed: [u8; 32], policy: FarmPolicy, port: u16) -> NetConfig {
+    NetConfig { seed: seed, bind_port: port, policy: policy.clone(), accept_inbound: true, allowed_peers: Vec.new<[u8; 32]>(), allow_unknown_inbound: true }
+}
+priv fn dm_state_of(t: TrustStore) -> Result<TrState,FarmError> needs { } {
+    let path = farm_path_join(t.dir.clone(), TR_STATE_FILE)
+    let st = try { ti_state_parse(t.state_bytes.view_of(), path, t.role, t.id)? } catch { e => return .Err(e) }
+    .Ok(st)
+}
+priv fn dm_seed_net(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, net: NetHandle, st: TrState, now_ms: u64, budget: u64) {
+    for p in st.peers.clone() { if p.revoked_at is .Some(_) { net.revoke_peer(p.id.raw) } }
+    let _ = std.sync.Shared.with_mutex(broker, { mut b =>
+        b.cache_budget_bytes = budget
+        for p in st.peers.clone() {
+            if p.revoked_at is .None && p.paired_at is .Some(_) {
+                let bp = BrokerPeer.new(p.id.raw, p.paired_at ?? 0u64, now_ms)
+                bp.connected = false; bp.grace_ms = 0u64; bp.disconnected_at_ms = .Some(now_ms)
+                b.peers.push(bp)
+            }
+        }
+        b.changed_seq = b.changed_seq + 1u64; true })
+}
+priv fn dm_paired_home(t: TrustStore) -> Option<EndpointAddr> {
+    let st_opt: Option<TrState> = try { Option.Some(dm_state_of(t.clone())?) } catch { _ => .None }
+    let .Some(st) = st_opt else { return .None }
+    for p in st.peers {
+        if p.revoked_at is .None && p.paired_at is .Some(_) { return .Some(EndpointAddr { id: p.id, routes: p.routes.clone() }) }
+    }
+    .None
+}
+priv fn dm_has_cloud_route(addr: EndpointAddr, loopback: bool) -> bool {
+    if loopback {
+        for r in addr.routes {
+            match r { .Ipv4 { octets: o, port } => if o[0] == 127u8 && port != 0u16 { return true }, _ => {} }
+        }
+        return false
+    }
+    for r in addr.routes { match r { .Relay { url } => if url.len() > 0u64 { return true }, _ => {} } }
+    false
+}
+priv fn dm_has_ip_route(addr: EndpointAddr) -> bool {
+    for r in addr.routes { match r { .Ipv4 { .. } => return true, .Ipv6 { .. } => return true, _ => {} } }
+    false
+}
+priv fn dm_read_line_stdin(max: u64) -> Result<Vec<u8>,FarmError> needs { FarmOs } {
+    let out = Vec.new<u8>()
+    let done = false
+    while !done {
+        if out.len() > max { return .Err(farm_err(.Invalid, "invalid ticket length")) }
+        let one = Vec.filled(1u64, 0u8); let n: u64 = 0u64
+        let rc = FarmOs.fd_read(0i32, mut one, -1i32, mut n)
+        if rc != 0i32 { return .Err(farm_err(.Invalid, "cannot read ticket from stdin")) }
+        if n == 0u64 { break }
+        let b = one[0u64]
+        if b == 10u8 { break }
+        out.push(b)
+        if out.len() > max { return .Err(farm_err(.Invalid, "invalid ticket length")) }
+    }
+    .Ok(out)
+}
+priv fn dm_ephemeral_tmp_base(env: FarmEnv, paths: FarmPaths) -> str {
+    match dm_env_value(env.clone(), "TMPDIR") { .Some(v) => if v.len() > 0u64 { return v }, .None => {} }
+    match dm_env_value(env, "TMP") { .Some(v) => if v.len() > 0u64 { return v }, .None => {} }
+    farm_path_join(paths.farm_state.clone(), "tmp")
+}
+priv fn dm_ephemeral_paths(paths: FarmPaths, temp_dir: str) -> FarmPaths {
+    let farm = farm_path_join(temp_dir.clone(), "farm")
+    FarmPaths {
+        runtime_root: temp_dir.clone(), state_root: temp_dir.clone(), config_dir: paths.config_dir.clone(),
+        config_file: paths.config_file.clone(), farm_state: farm.clone(), farm_runtime: farm.clone(),
+        trust_dir: paths.trust_dir.clone(), cache_dir: farm_path_join(temp_dir.clone(), "cache"),
+        runs_dir: farm_path_join(farm.clone(), "runs"), cloud_dir: farm_path_join(farm.clone(), "cloud-forward"),
+        providers_dir: paths.providers_dir.clone(),
+    }
+}
+priv fn dm_policy_perf(root: str) needs { FarmHost } { FarmHost.perf_ring_config(root.clone(), "farm") }
+priv fn dm_release_home_handles(move broker: std.sync.Shared<std.sync.Mutex<BrokerState>>, move trust: std.sync.Shared<std.sync.Mutex<TrustStore>>,
+    move cas: std.sync.Shared<std.sync.Mutex<CasStore>>, move auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.release_mutex(move trust)
+    std.sync.Shared.release_mutex(move cas)
+    std.sync.Shared.release_mutex(move auth)
+    std.sync.Shared.release_atomic(move stop)
+}
+// ---------------- entrypoint and mode parsing ----------------
+pub fn dentry_run(args: Vec<str>) -> i32 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots,
+    std.sys.Unix, std.os.Libc, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmOs, FarmHost, CloudMock,
+    tls.Tls, ba_supervisor.SupOs, ba_ext.ExtOs, crypto.Crypto
+} {
+    let first = if args.len() > 0u64 { args[0].clone() } else { "" }
+    let farm_mode = first == "--farm-home" || first == "--farm-worker" || first == "--farm-admin"
+        || first == "--render-child" || first == "--remote-run-child" || first == "--farm-verify"
+    if !farm_mode { return 0i32 }
+    let env = try { cfarm_capture_env()? } catch { e => { dm_eprintln("ba-daemon: ${dm_diag(e)}"); return 1i32 } }
+    let perf_on = first != "--farm-admin"
+    if perf_on {
+        match ad_env_paths(env.clone()) {
+            .Ok(p) => dm_policy_perf(p.runtime_root),
+            .Err(_) => {},
+        }
+    }
+    let outcome: i32 = try {
+        let out = if first == "--render-child" {
+            if args.len() != 1u64 { fail farm_err_at(.Invalid, "invalid farm mode", "farm arguments", "pass --render-child alone") }
+            exec_run_render_child()
+        } else if first == "--remote-run-child" {
+            if args.len() != 1u64 { fail farm_err_at(.Invalid, "invalid farm mode", "farm arguments", "pass --remote-run-child alone") }
+            exec_run_remote_run_child()
+        } else if first == "--farm-verify" {
+            if args.len() != 1u64 { fail farm_err_at(.Invalid, "invalid farm mode", "farm arguments", "pass --farm-verify alone") }
+            let rest = Vec.new<str>()
+            exec_run_farm_verify(rest)
+        } else if first == "--farm-admin" {
+            let rest = Vec.new<str>()
+            let i: u64 = 1u64
+            while i < args.len() { rest.push(args[i].clone()); i = i + 1u64 }
+            admin_run_cli(env.clone(), rest)
+        } else {
+            let role: Role = if first == "--farm-home" { .Home } else { .Worker }
+            let rest = Vec.new<str>()
+            let i: u64 = 1u64
+            while i < args.len() { rest.push(args[i].clone()); i = i + 1u64 }
+            if first == "--farm-worker" && rest.len() == 1u64 && rest[0] == "--ephemeral" {
+                let r = try { dm_ephemeral_body(env.clone())? } catch { e => { dm_eprintln("cloud worker failed: ${dm_diag(e)}"); return 1i32 } }
+                r
+            } else {
+                let skip_idx: u64 = if rest.len() > 0u64 && rest[0] == "--supervised" { 1u64 } else { 0u64 }
+                let resume = rest.len() > skip_idx && rest[skip_idx] == "--resume"
+                let activate = resume && rest.len() > skip_idx + 1u64 && rest[skip_idx + 1u64] == "--activate"
+                let start: u64 = if activate { skip_idx + 2u64 } else if resume { skip_idx + 1u64 } else { skip_idx }
+                let flags_vec = Vec.new<str>()
+                let fi: u64 = start
+                while fi < rest.len() { flags_vec.push(rest[fi].clone()); fi = fi + 1u64 }
+                let parsed = match dm_parse_flags(role, flags_vec) { .Ok(v) => v, .Err(e) => { dm_eprintln("ba-daemon: ${dm_diag(e)}"); return 1i32 } }
+                parsed.resume = resume; parsed.activate = activate
+                let flags = parsed
+                if role == .Home {
+                    try { dm_home_body(flags, env.clone())? } catch { e =>
+                        if !activate && resume && (e.kind is .Permanent || e.kind is .Conflict) {
+                            dm_eprintln("ba-daemon: ${dm_diag(e)}"); 0i32
+                        } else { dm_eprintln("ba-daemon: ${dm_diag(e)}"); 1i32 }
+                    }
+                } else {
+                    try { dm_worker_body(flags, env.clone())? } catch { e =>
+                        if !activate && resume && (e.kind is .Permanent || e.kind is .Conflict) {
+                            dm_eprintln("ba-daemon: ${dm_diag(e)}"); 0i32
+                        } else { dm_eprintln("ba-daemon: ${dm_diag(e)}"); 1i32 }
+                    }
+                }
+            }
+        }
+        out
+    } catch { e => { dm_eprintln("ba-daemon: ${dm_diag(e)}"); 1i32 } }
+    if perf_on { let _ = FarmHost.perf_ring_flush(0u32) }
+    outcome
+}
+// ---------------- home broker ----------------
+priv fn dm_home_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix,
+    std.os.Libc, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmOs, FarmHost, tls.Tls, ba_supervisor.SupOs,
+    ba_ext.ExtOs, crypto.Crypto
+} {
+    let paths = match ad_env_paths(env.clone()) { .Ok(v) => v, .Err(e) => return .Err(dm_perm(e)) }
+    let base_policy = dm_policy_load(paths.config_dir.clone())?
+    let policy = dm_merge_policy(base_policy, flags.clone())
+    dm_validate_policy(policy.clone())?
+    let rp = dm_role_paths(paths.clone(), .Home)?
+    let admin_path = rp.0; let lock_path = rp.1; let primary = rp.2
+    dm_make_dirs(paths.clone())?
+    let lock_fd = dm_lock_acquire(lock_path)?
+    let keep_lock = true; defer { if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd) } }
+    let trust0 = dm_trust_open(paths.trust_dir.clone(), .Home)?
+    let farm_enabled = try { config_get_farm_flag(paths.config_dir.clone())? } catch { e => return .Err(dm_perm(e)) }
+    if !flags.activate && !farm_enabled { return .Ok(0) }
+    if !flags.activate && !trust_has_any_active_peer_or_grant(trust0.clone()) {
+        dm_maybe_disable_farm(paths.clone(), .Home)
+        dm_eprintln("ba-daemon: farm home trust has no active grants; stopping")
+        return .Ok(0)
+    }
+    let names = trust_names_open(paths.farm_state.clone(), paths.runtime_root.clone(), paths.trust_dir.clone(), paths.config_file.clone())
+    let trust = try { trust_with_names(mut trust0, names)? } catch { e => return .Err(dm_perm(e)) }
+    let home_id = trust_id(trust).raw; let seed = trust_seed(trust).raw; let epoch = trust_epoch(trust.clone())
+    let st = dm_state_of(trust.clone())?
+    let guard_fd = dm_identity_guard(home_id)?
+    let keep_guard = true; defer { if keep_guard && guard_fd >= 0i32 { let _ = FarmOs.fd_close(guard_fd) } }
+    let gpu = gpu_probe_local(policy.clone(), flags.cpu)?
+    let devices = gpu.0; let gpu_arch = gpu.1; let bsg1 = gpu.2
+    let cache_dir = farm_path_join(paths.farm_state.clone(), "home-cache")
+    let cas_setup = dm_cas_setup(cache_dir.clone(), policy.clone(), env.clone())?
+    let cas0 = dm_cas_open(cache_dir, cas_setup.cfg)?
+    let rfd = try { trust_open_private_dir(paths.runs_dir.clone(), true)? } catch { e => return .Err(dm_perm(e)) }
+    let _ = FarmOs.fd_close(rfd)
+    let port = dm_home_port_read(paths.home_port_path())?
+    let net0 = try { FarmNet.start(dm_net_config(seed, policy.clone(), port))? } catch { e => return .Err(e) }
+    let net = match net0 { .Ok(v) => v, .Err(e) => return .Err(e) }
+    defer FarmNet.stop(move net)
+    let actual = FarmNet.local_port(net)
+    if actual != 0u16 && actual != port { dm_home_port_write(paths.home_port_path(), actual)? }
+    let nh = FarmNet.handle(net)
+    let now_ms = now_mono_ms()
+    let broker0 = BrokerState.new(home_id, seed, epoch, policy.clone(), paths.clone(), bsg1.clone(), devices, gpu_arch.clone(), now_ms)
+    let broker = std.sync.Shared.new_mutex(broker0)
+    let trust_sh = std.sync.Shared.new_mutex(trust)
+    let cas_sh = std.sync.Shared.new_mutex(cas0)
+    let auth_sh = std.sync.Shared.new_mutex(SwarmAuthState.new(home_id, true))
+    let stop_sh = std.sync.Shared.new_atomic<bool>(false)
+    dm_seed_net(broker, nh, st, now_ms, cas_setup.budget)
+    let err: Option<FarmError> = .None
+    let cfg = HomeCfg { env: env.clone(), paths: paths.clone(), policy: policy.clone(), home_id: home_id, seed: seed, epoch: epoch,
+        bsg1: bsg1.clone(), pid: FarmOs.getpid(), heartbeat_ms: DEFAULT_HEARTBEAT_MS, lease_window_ms: DEFAULT_LEASE_MS,
+        journal_root: paths.runs_dir.clone() }
+    let home_threads = match home_spawn(cfg, broker, trust_sh, cas_sh, auth_sh, nh, stop_sh) {
+        .Ok(v) => v, .Err(e) => { err = .Some(e); Vec.with_capacity<std.sys.Thread<()>>(0u64) } }
+    let session_opt: Option<std.sys.Thread<()>> = if err is .None {
+        match ipc_spawn_session_server(paths.session_path(), cap_path_for(paths.session_path()), env.clone(),
+            broker, trust_sh, cas_sh, auth_sh, nh, stop_sh) {
+            .Ok(t) => .Some(t), .Err(e) => { err = .Some(e); .None } }
+    } else { .None }
+    let watch_opt: Option<std.sys.Thread<()>> = if err is .None && primary {
+        let wcfg = WatchCfg { paths: paths.clone(), policy: policy.clone(), self_id: home_id, is_home: true,
+            read_only: policy.read_only, edit_projects: policy.edit_projects.clone() }
+        match watch_spawn_home(wcfg, broker, nh, stop_sh) {
+            .Ok(t) => .Some(t), .Err(e) => { err = .Some(e); .None } }
+    } else { .None }
+    let pair_opt: Option<(i32,[u8; 32])> = if err is .None {
+        match uds_listen_private(admin_path.clone(), cap_path_for(admin_path.clone())) {
+            .Ok(p) => .Some(p), .Err(e) => { err = .Some(e); .None } }
+    } else { .None }
+    if err is .None {
+        let pair = pair_opt ?? (0i32, [0u8; 32])
+        home_publish_status_now(broker, paths.clone(), FarmOs.getpid())
+        let srv = dm_HomeSrv { env: env.clone(), paths: paths.clone(), policy: policy.clone(), home_id: home_id, seed: seed,
+            epoch: epoch, pid: FarmOs.getpid(), admin_path: admin_path.clone(), admin_cap: pair.1, listen_fd: pair.0,
+            broker: std.sync.Shared.share(broker), trust: std.sync.Shared.share(trust_sh), cas: std.sync.Shared.share(cas_sh),
+            auth: std.sync.Shared.share(auth_sh), net: NetHandle.share(nh), stop: std.sync.Shared.share(stop_sh) }
+        dma_home_serve(srv)
+    }
+    dm_stop_set(stop_sh)
+    match move session_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
+    home_threads.drain_with { move t => std.sys.Thread.join(move t) }
+    match move watch_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
+    if err is .Some(_) { match move pair_opt { .Some(p) => { if p.0 >= 0i32 { let _ = FarmOs.fd_close(p.0) } }, .None => () } }
+    NetHandle.close(move nh)
+    dm_unlink_quiet(paths.status_path())
+    let _ = std.sync.Shared.with_mutex(trust_sh, { t => trust_close(t.clone()); true })
+    dm_release_home_handles(move broker, move trust_sh, move cas_sh, move auth_sh, move stop_sh)
+    match err {
+        .Some(e) => .Err(e),
+        .None => .Ok(0),
+    }
+}
+// ---------------- worker broker ----------------
+priv fn dm_worker_body(flags: dm_Flags, env: FarmEnv) -> Result<i32,FarmError> needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix,
+    std.os.Libc, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmOs, FarmHost, tls.Tls, ba_supervisor.SupOs,
+    ba_ext.ExtOs, crypto.Crypto
+} {
+    let paths = match ad_env_paths(env.clone()) { .Ok(v) => v, .Err(e) => return .Err(dm_perm(e)) }
+    let base_policy = dm_policy_load(paths.config_dir.clone())?
+    let policy = dm_merge_policy(base_policy, flags.clone())
+    dm_validate_policy(policy.clone())?
+    let rp = dm_role_paths(paths.clone(), .Worker)?
+    let admin_path = rp.0; let lock_path = rp.1; let primary = rp.2
+    dm_make_dirs(paths.clone())?
+    let lock_fd = dm_lock_acquire(lock_path)?
+    let keep_lock = true; defer { if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd) } }
+    let trust0 = dm_trust_open(paths.trust_dir.clone(), .Worker)?
+    let farm_enabled = try { config_get_farm_flag(paths.config_dir.clone())? } catch { e => return .Err(dm_perm(e)) }
+    if !flags.activate && !farm_enabled { return .Ok(0) }
+    let paired0 = trust_peers(trust0.clone()).len() > 0u64
+    if !flags.activate && !paired0 {
+        dm_maybe_disable_farm(paths.clone(), .Worker)
+        dm_eprintln("ba-daemon: farm worker trust has no paired home; stopping")
+        return .Ok(0)
+    }
+    let self_id = trust_id(trust0).raw; let seed = trust_seed(trust0).raw; let epoch = trust_epoch(trust0.clone())
+    let home_opt = dm_paired_home(trust0.clone())
+    let guard_fd = dm_identity_guard(self_id)?
+    let keep_guard = true; defer { if keep_guard && guard_fd >= 0i32 { let _ = FarmOs.fd_close(guard_fd) } }
+    let gpu = gpu_probe_local(policy.clone(), flags.cpu)?
+    let devices = gpu.0; let gpu_arch = gpu.1; let bsg1 = gpu.2
+    let cas_setup = dm_cas_setup(paths.cache_dir.clone(), policy.clone(), env.clone())?
+    let cas0 = dm_cas_open(paths.cache_dir.clone(), cas_setup.cfg)?
+    let shared = dm_shared_root(env.clone())
+    let rfd = try { trust_open_private_dir(paths.runs_dir.clone(), true)? } catch { e => return .Err(dm_perm(e)) }
+    let _ = FarmOs.fd_close(rfd)
+    let net0 = try { FarmNet.start(dm_net_config(seed, policy.clone(), 0u16))? } catch { e => return .Err(e) }
+    let net = match net0 { .Ok(v) => v, .Err(e) => return .Err(e) }
+    defer FarmNet.stop(move net)
+    let nh = FarmNet.handle(net)
+    let hostname = try { fos_hostname()? } catch { _ => "farm".clone() }
+    let cycles: Device = if devices.len() > 0u64 { devices[0u64] } else { .Cpu }
+    let snap0 = WorkerStatusSnap { id: self_id, epoch: epoch, pid: FarmOs.getpid(), state: "warming".clone(), reason: .None,
+        stale_rejections: 0u64, hostname: hostname.clone(), label: hostname.clone(), cycles: cycles, bsg1: bsg1.clone(),
+        conn_info: ConnInfo.empty(), leased: Vec.new<i32>(), cache_used_bytes: 0u64, cache_budget_bytes: cas_setup.budget,
+        cache_chunks: 0u64, cache_evictions: 0u64, outbox_frames: 0u64, health_status: "ok".clone(),
+        ineligibility: .None, waiting: 0u64, queue: Vec.new<(u64, str)>() }
+    let snap_sh = std.sync.Shared.new_mutex(snap0)
+    let rpc_sh = std.sync.Shared.new_mutex(WorkerCloudRpc.new())
+    let stop_sh = std.sync.Shared.new_atomic<bool>(false)
+    let trust_sh = std.sync.Shared.new_mutex(trust0)
+    let cas_sh = std.sync.Shared.new_mutex(cas0)
+    let ctl0 = dm_WCtl { gen: 0u64, picked: 0u64, home_addr: EndpointAddr { id: ZERO_HASH32, routes: Vec.new<Route>() },
+        token: Vec.new<u8>(), invite_id: ZERO_ID16, ephemeral: false, is_cloud: false, expires: 0u64,
+        join_attempt: false, exit_gen: 0u64, exit_kind: 0u8, exit_msg: "" }
+    if paired0 { match home_opt { .Some(ha) => { ctl_gen_set(mut ctl0, 1u64, ha, 0u64, false) }, .None => {} } }
+    let ctl = std.sync.Shared.new_mutex(ctl0)
+    let err: Option<FarmError> = .None
+    let watch_opt: Option<std.sys.Thread<()>> = if primary {
+        let wcfg = WatchCfg { paths: paths.clone(), policy: policy.clone(), self_id: self_id, is_home: false,
+            read_only: policy.read_only, edit_projects: policy.edit_projects.clone() }
+        match watch_spawn_worker(wcfg, snap_sh, nh, stop_sh) {
+            .Ok(t) => .Some(t), .Err(e) => { err = .Some(e); .None } }
+    } else { .None }
+    let cf_path = paths.cloud_forward_path()
+    let cf_opt: Option<std.sys.Thread<()>> = if err is .None {
+        match worker_spawn_cloud_forward(cf_path.clone(), cap_path_for(cf_path), rpc_sh, stop_sh) {
+            .Ok(t) => .Some(t), .Err(e) => { err = .Some(e); .None } }
+    } else { .None }
+    let runner_opt: Option<std.sys.Thread<()>> = if err is .None {
+        let env_base = dm_env_base(env.clone())
+        let env_map = std.sys.Env.snapshot()
+        let run_arg = dm_WRunnerArg { env: env.clone(), paths: paths.clone(), policy: policy.clone(), self_id: self_id, seed: seed,
+            epoch: epoch, devices: devices.clone(), gpu_arch: gpu_arch.clone(), bsg1: bsg1.clone(), shared_cas_dir: shared.clone(),
+            cache_budget_bytes: cas_setup.budget, pid: FarmOs.getpid(), env_base: env_base, hostname: hostname.clone(),
+            env_map: env_map.clone(), cas: std.sync.Shared.share(cas_sh), net: NetHandle.share(nh),
+            snap: std.sync.Shared.share(snap_sh), stop: std.sync.Shared.share(stop_sh),
+            cloud_rpc: std.sync.Shared.share(rpc_sh), trust: std.sync.Shared.share(trust_sh), ctl: std.sync.Shared.share(ctl) }
+        match std.sys.Thread.spawn(move run_arg, std.sys.Thread.Options { name: .Some("farm-worker-runner".clone()), stack_bytes: .None },
+            { move a => dma_worker_runner(move a) }) {
+            .Ok(t) => .Some(t),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg: a, error: _ } = move e
+                dma_release_wrun_arg(move a); err = .Some(farm_err(.Unavailable, "cannot start worker runner thread")); .None }
+        }
+    } else { .None }
+    let pair_opt: Option<(i32,[u8; 32])> = if err is .None {
+        match uds_listen_private(admin_path.clone(), cap_path_for(admin_path.clone())) {
+            .Ok(p) => .Some(p), .Err(e) => { err = .Some(e); .None } }
+    } else { .None }
+    if err is .None {
+        let pair = pair_opt ?? (0i32, [0u8; 32])
+        let srv = dm_WorkerSrv { env: env.clone(), paths: paths.clone(), admin_path: admin_path.clone(), admin_cap: pair.1,
+            listen_fd: pair.0, trust: std.sync.Shared.share(trust_sh), snap: std.sync.Shared.share(snap_sh),
+            stop: std.sync.Shared.share(stop_sh), cloud_rpc: std.sync.Shared.share(rpc_sh), ctl: std.sync.Shared.share(ctl) }
+        dma_worker_serve(srv)
+    }
+    dm_stop_set(stop_sh)
+    if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd); keep_lock = false }
+    match move runner_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
+    match move cf_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
+    match move watch_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => () }
+    if err is .Some(_) { match move pair_opt { .Some(p) => { if p.0 >= 0i32 { let _ = FarmOs.fd_close(p.0) } }, .None => () } }
+    NetHandle.close(move nh)
+    if !dm_home_broker_live(paths.clone()) { dm_unlink_quiet(paths.status_path()) }
+    let _ = std.sync.Shared.with_mutex(trust_sh, { t => trust_close(t.clone()); true })
+    std.sync.Shared.release_mutex(move cas_sh)
+    std.sync.Shared.release_mutex(move snap_sh)
+    std.sync.Shared.release_mutex(move trust_sh)
+    std.sync.Shared.release_mutex(move rpc_sh)
+    std.sync.Shared.release_mutex(move ctl)
+    std.sync.Shared.release_atomic(move stop_sh)
+    match err {
+        .Some(e) => .Err(e),
+        .None => .Ok(0),
+    }
+}
+// ---------------- ephemeral cloud worker ----------------
+priv struct dm_EphArg { priv stop: std.sync.Shared<std.sync.Atomic<bool>>, priv eof: std.sync.Shared<std.sync.Atomic<bool>> }
+priv fn dm_release_eph_arg(move a: dm_EphArg) {
+    let dm_EphArg { stop, eof } = move a
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move eof)
+}
+priv fn dm_eph_stdin_entry(move a: dm_EphArg) -> () needs { FarmOs, std.sys.Clock } {
+    let dm_EphArg { stop, eof } = move a
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_atomic(move eof)
+    let buf = Vec.filled(1u64, 0u8)
+    while !dm_stop_get(stop) {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(0i32, mut buf, 100i32, mut n)
+        if rc == -2i32 { continue }
+        let _ = std.sync.Shared.with(eof, { a => std.sync.Atomic.store(a, true, std.sync.Ordering.Release); true })
+        dm_stop_set(stop)
+        return
+    }
+}
+priv fn dm_ephemeral_body(env: FarmEnv) -> Result<i32,FarmError> needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix,
+    std.os.Libc, FarmOs, FarmHost, tls.Tls, ba_supervisor.SupOs, ba_ext.ExtOs, crypto.Crypto
+} {
+    let paths = match ad_env_paths(env.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let raw = dm_read_line_stdin(INVITE_MAX_TICKET_BYTES)?
+    let ticket = std.text.trim(str_strip_bom_crlf(std.text.from_utf8_lossy(raw.view_of())))
+    if ticket.len() == 0u64 || ticket.len() > INVITE_MAX_TICKET_BYTES { return .Err(farm_err(.Invalid, "invalid cloud invitation")) }
+    if !std.text.starts_with(ticket, INVITE_CLOUD_PREFIX) { return .Err(farm_err(.Invalid, "expected a cloud invitation")) }
+    let base_policy = dm_policy_load(paths.config_dir.clone())?
+    let now_s = now_unix_s()
+    if !invite_verify_cloud(ticket, now_s, base_policy.loopback) { return .Err(farm_err(.Invalid, "invalid or expired cloud invitation")) }
+    let parsed = try { invite_parse(ticket)? } catch { e => return .Err(e) }
+    let rp = dm_role_paths(paths.clone(), .Worker)?
+    let lock_path = rp.1
+    let d1 = try { trust_open_private_dir(paths.farm_runtime.clone(), true)? } catch { e => return .Err(dm_perm(e)) }
+    let _ = FarmOs.fd_close(d1)
+    let lock_fd = match dm_lock_acquire(lock_path.clone()) { .Ok(fd) => fd, .Err(e) =>
+        return .Err(farm_err_at(.Conflict, "worker runtime locked: ${e.message}", "ephemeral worker", "stop the running worker broker")) }
+    let keep_lock = true; defer { if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd) } }
+    let policy = base_policy.clone()
+    policy.mdns = false
+    policy.relay = !policy.loopback
+    policy.relay_only = !policy.loopback && policy.relay_only
+    dm_validate_policy(policy.clone())?
+    let tmp_base = dm_ephemeral_tmp_base(env.clone(), paths.clone())
+    defer dm_cleanup_tmp_ephemeral(tmp_base.clone())
+    let tag = hex_16(rand_bytes_16())
+    let temp_dir = farm_path_join(tmp_base.clone(), "ba-ephemeral-${FarmOs.getpid()}-${tag}")
+    let tfd = try { trust_open_private_dir(temp_dir.clone(), true)? } catch { e => return .Err(dm_perm(e)) }
+    let _ = FarmOs.fd_close(tfd)
+    let keep_tmp = true; defer { if keep_tmp { dm_remove_tree_quiet(temp_dir.clone()) } }
+    let eph_paths = dm_ephemeral_paths(paths.clone(), temp_dir.clone())
+    let cas_setup = dm_cas_setup(eph_paths.cache_dir.clone(), policy.clone(), env.clone())?
+    let cas0 = dm_cas_open(eph_paths.cache_dir.clone(), cas_setup.cfg)?
+    let shared = dm_shared_root(env.clone())
+    let seed = rand_bytes_32()
+    let self_id = ed25519_pubkey(seed)
+    let gpu = gpu_probe_local(policy.clone(), false)?
+    let devices = gpu.0; let gpu_arch = gpu.1; let bsg1 = gpu.2
+    let net0 = try { FarmNet.start(dm_net_config(seed, policy.clone(), 0u16))? } catch { e => return .Err(e) }
+    let net = match net0 { .Ok(v) => v, .Err(e) => return .Err(e) }
+    defer FarmNet.stop(move net)
+    let nh = FarmNet.handle(net)
+    let hostname = try { fos_hostname()? } catch { _ => "farm".clone() }
+    let cycles: Device = if devices.len() > 0u64 { devices[0u64] } else { .Cpu }
+    let snap0 = WorkerStatusSnap { id: self_id, epoch: now_s, pid: FarmOs.getpid(), state: "warming".clone(), reason: .None,
+        stale_rejections: 0u64, hostname: hostname.clone(), label: hostname.clone(), cycles: cycles, bsg1: bsg1.clone(),
+        conn_info: ConnInfo.empty(), leased: Vec.new<i32>(), cache_used_bytes: 0u64, cache_budget_bytes: cas_setup.budget,
+        cache_chunks: 0u64, cache_evictions: 0u64, outbox_frames: 0u64, health_status: "ok".clone(),
+        ineligibility: .None, waiting: 0u64, queue: Vec.new<(u64, str)>() }
+    let snap_sh = std.sync.Shared.new_mutex(snap0)
+    let rpc_sh = std.sync.Shared.new_mutex(WorkerCloudRpc.new())
+    let stop_sh = std.sync.Shared.new_atomic<bool>(false)
+    let eof_sh = std.sync.Shared.new_atomic<bool>(false)
+    let cas_sh = std.sync.Shared.new_mutex(cas0)
+    let cfg = WorkerCfg { env: env.clone(), paths: eph_paths.clone(), policy: policy.clone(), self_id: self_id, seed: seed,
+        epoch: now_s, home_addr: parsed.addr, invite_token: parsed.token.raw.to_vec(), invite_id: parsed.invite_id,
+        ephemeral: true, is_cloud: true, expires_at_s: parsed.expires_at, devices: devices, gpu_arch: gpu_arch,
+        bsg1: bsg1.clone(), shared_cas_dir: shared, cache_budget_bytes: cas_setup.budget, pid: FarmOs.getpid(),
+        env_base: dm_env_base(env.clone()), hostname: hostname }
+    let earg = dm_EphArg { stop: std.sync.Shared.share(stop_sh), eof: std.sync.Shared.share(eof_sh) }
+    let steer = std.sys.Thread.spawn(move earg, std.sys.Thread.Options { name: .Some("farm-parent".clone()), stack_bytes: .None },
+        { move a => dm_eph_stdin_entry(move a) })
+    let stdin_opt: Option<std.sys.Thread<()>> = match steer {
+        .Ok(t) => .Some(t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg: a, error: _ } = move e
+            dm_release_eph_arg(move a); .None }
+    }
+    match move stdin_opt {
+        .None => {
+            dm_stop_set(stop_sh)
+            NetHandle.close(move nh)
+            std.sync.Shared.release_mutex(move cas_sh)
+            std.sync.Shared.release_mutex(move snap_sh)
+            std.sync.Shared.release_mutex(move rpc_sh)
+            std.sync.Shared.release_atomic(move stop_sh)
+            std.sync.Shared.release_atomic(move eof_sh)
+            .Err(farm_err(.Unavailable, "cannot start parent watcher thread"))
+        },
+        .Some(st0) => {
+            let exit = worker_run(cfg, cas_sh, nh, snap_sh, stop_sh, rpc_sh)
+            dm_stop_set(stop_sh)
+            if keep_lock { let _ = FarmOs.flock(lock_fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(lock_fd); keep_lock = false }
+            let _ = std.sys.Thread.join(move st0)
+            NetHandle.close(move nh)
+            let eof_now = std.sync.Shared.with(eof_sh, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+            std.sync.Shared.release_mutex(move cas_sh)
+            std.sync.Shared.release_mutex(move snap_sh)
+            std.sync.Shared.release_mutex(move rpc_sh)
+            std.sync.Shared.release_atomic(move stop_sh)
+            std.sync.Shared.release_atomic(move eof_sh)
+            match exit {
+                .Stopped => if eof_now { .Err(farm_err(.Closed, "stdin closed")) } else { .Ok(0) },
+                .Revoked { reason } => .Err(farm_err(.Revoked, "revoked: ${reason}")),
+                .Expired => .Err(farm_err(.Timeout, "cloud invitation expired")),
+                .AuthRejected { code, reason } => .Err(farm_err(.Auth, "${code}: ${reason}")),
+                .Error { msg } => .Err(farm_err(.Other, msg)),
+            }
+        },
+    }
+}

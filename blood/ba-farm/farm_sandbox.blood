@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Sandbox env scrubbing, path confinement, anchored outputs, shader cache and local GPU probing.
+
+priv const sb_BSG1_SCHEMA_HASH: [u8; 32] = [
+    0x6eu8, 0x98u8, 0x87u8, 0xd3u8, 0xe7u8, 0xbfu8, 0x01u8, 0x51u8,
+    0x49u8, 0x40u8, 0xc5u8, 0x5du8, 0x1eu8, 0xd7u8, 0xb7u8, 0x53u8,
+    0xf9u8, 0xbbu8, 0x57u8, 0x12u8, 0xc0u8, 0xaeu8, 0x7du8, 0x9bu8,
+    0x94u8, 0xb9u8, 0xd3u8, 0x81u8, 0x0fu8, 0x93u8, 0x14u8, 0x1du8,
+]
+
+pub struct GpuSlotPoll {
+    pub admitted: bool, pub slot_handle: u64, pub res_handle: u64, pub index: u64,
+    pub bypass: bool, pub has_reservation: bool, pub reason: str, pub position: u64,
+    pub queued: u64, pub sleep_ms: u64,
+}
+priv struct sb_GpuInfo { pub cycles_worker_version: u32, pub ocio_hash: Hash32, pub gpus: Vec<(u8, str)> }
+priv fn sb_io_err(what: str, e: std.sys.IoError) -> FarmError {
+    farm_err_at(.Io, "${what}: ${e.kind.message()} (${e.path})", "farm sandbox", "check the path exists, is owned and writable")
+}
+priv fn sb_fos_err(what: str, e: FosError) -> FarmError { farm_err_at(.Io, "${what}: ${e.msg}", "farm sandbox", "check permissions, ownership and free space") }
+priv fn sb_fos_rc(what: str, rc: i32) -> FarmError needs { FarmOs } { let e = FosError.from_rc(what, rc); sb_fos_err(what, e) }
+priv fn sb_invalid(msg: str) -> FarmError { farm_err_at(.Invalid, msg, "farm sandbox", "pass valid paths and inputs") }
+priv fn sb_no_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() { if std.text.byte(s, i) == 0u8 { return false }; i = i + 1u64 }
+    true
+}
+priv fn sb_has_dotdot(path: str) -> bool {
+    let i = 0u64; let start = 0u64
+    while i <= path.len() {
+        let at_end = i == path.len()
+        let is_sep = !at_end && (std.text.byte(path, i) == 47u8 || std.text.byte(path, i) == 92u8)
+        if at_end || is_sep {
+            let n = i - start
+            if n == 2u64 && std.text.byte(path, start) == 46u8 && std.text.byte(path, start + 1u64) == 46u8 { return true }
+            start = i + 1u64
+        }
+        if at_end { break }; i = i + 1u64
+    }
+    false
+}
+priv fn sb_upper(name: str) -> str { std.text.ascii_upper_str(name.clone()) }
+
+pub fn sandbox_is_secret_key(name: str) -> bool {
+    let up = sb_upper(name)
+    if up == "BAKU_JOIN_TOKEN" || up == "BAKU_TOKEN" { return true }
+    let ends = ["_API_KEY", "_SECRET", "_SECRET_KEY", "_TOKEN", "_PASSWORD", "_PASSWD", "_PRIVATE_KEY", "_CREDENTIAL", "_CREDENTIALS", "_AUTH_SOCK"]
+    for e in ends { if std.text.ends_with(up.clone(), e) { return true } }
+    let parts = ["SECRET", "PASSWORD", "PASSWD", "TOKEN", "API_KEY", "ACCESS_KEY", "PRIVATE_KEY", "CREDENTIAL"]
+    for p in parts { if std.text.contains(up.clone(), p) { return true } }
+    false
+}
+priv fn sb_env_is_blocked(name: str) -> bool {
+    if sandbox_is_secret_key(name) { return true }
+    let up = sb_upper(name)
+    std.text.ends_with(up.clone(), "_PROXY") || up == "BAKU_REQUIRE_CHECKPOINT" || up == "BLOOD_DB" || up == "SSH_AUTH_SOCK"
+}
+priv fn sb_env_allowed(name: str, allow_toolchain: bool) -> bool {
+    if sb_env_is_blocked(name) { return false }
+    let up = sb_upper(name)
+    let exact = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "WINDIR", "PATHEXT",
+        "SYSTEMDRIVE", "COMSPEC", "LANG", "LC_ALL", "LC_CTYPE", "BA_CYCLES_WORKER", "BA_CACHE_DIR", "BA_CYCLES_PRIVATE_SLOTS",
+        "BA_EXTENSIONS_DIR", "OCIO", "RUST_BACKTRACE", "LD_LIBRARY_PATH", "LIBRARY_PATH"]
+    for e in exact { if up == e { return true } }
+    if up == "BLOOD" || std.text.starts_with(up.clone(), "BLOOD_") { return allow_toolchain }
+    let prefixes = ["BAKU_", "XDG_", "DYLD_", "CUDA_", "NVIDIA_", "OPTIX_", "VK_", "MTL_"]
+    for p in prefixes { if std.text.starts_with(up.clone(), p) { return true } }
+    false
+}
+priv fn sb_env_key_eq(a: str, b: str) -> bool { if farm_is_windows() { return sb_upper(a.clone()) == sb_upper(b.clone()) }; a == b }
+priv fn sb_pairs_set(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..pairs.len() {
+        if sb_env_key_eq(pairs[i].0, key.clone()) { pairs[i] = (key.clone(), value.clone()); return }
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+priv fn sb_line_split(line: str) -> Option<(str, str)> {
+    let i = 0u64
+    while i < line.len() {
+        if std.text.byte(line, i) == 61u8 { return .Some((line[0u64..i].clone(), line[i + 1u64..line.len()].clone())) }
+        i = i + 1u64
+    }
+    .None
+}
+pub fn sandbox_scrub_env(base: Vec<str>, overrides: Vec<(str, str)>, allow_toolchain: bool) -> Vec<str> {
+    let pairs = Vec.new<(str, str)>()
+    for line in base {
+        match sb_line_split(line) {
+            .Some(kv) => if kv.0.len() > 0u64 && sb_env_allowed(kv.0.clone(), allow_toolchain) { sb_pairs_set(mut pairs, kv.0, kv.1) },
+            .None => {},
+        }
+    }
+    for ov in overrides {
+        if ov.0.len() == 0u64 || sb_env_is_blocked(ov.0.clone()) { continue }
+        sb_pairs_set(mut pairs, ov.0.clone(), ov.1.clone())
+    }
+    let out = Vec.with_capacity<str>(pairs.len())
+    for p in pairs { out.push("${p.0}=${p.1}") }
+    out
+}
+
+priv fn sb_is_abs(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path.clone()) }
+priv fn sb_resolve_path(path: str) -> Result<str, FarmError> needs { std.sys.Fs } {
+    let cur = path.clone()
+    let suffix = Vec.new<str>()
+    let resolved = ""
+    let looping = true
+    while looping {
+        let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cur.clone())
+        match r {
+            .Ok(v) => { resolved = v; looping = false },
+            .Err(e) => {
+                if e.kind != .NotFound { return .Err(sb_io_err("resolve ${path}", e)) }
+                let base = farm_path_base(cur.clone()); let par_opt = farm_path_parent(cur.clone())
+                if base.len() == 0u64 || par_opt is .None { return .Err(sb_io_err("resolve ${path}", e)) }
+                let par = match par_opt { .Some(p) => p, .None => return .Err(sb_io_err("resolve ${path}", e)) }
+                if par == cur { return .Err(sb_io_err("resolve ${path}", e)) }
+                suffix.push(base); cur = par
+            },
+        }
+    }
+    let out = resolved; let i = suffix.len()
+    while i > 0u64 { i = i - 1u64; out = farm_path_join(out, suffix[i]) }
+    .Ok(out)
+}
+priv fn sb_under(child: str, root: str) -> bool {
+    let c = if farm_is_windows() { std.text.ascii_lower_str(child.clone()) } else { child.clone() }
+    let r = if farm_is_windows() { std.text.ascii_lower_str(root.clone()) } else { root.clone() }
+    if c == r { return true }
+    let sep = if farm_is_windows() { 92u8 } else { 47u8 }
+    if r.len() > 0u64 && std.text.byte(r, r.len() - 1u64) == sep { return std.text.starts_with(c, r) }
+    if !std.text.starts_with(c.clone(), r.clone()) || c.len() <= r.len() { return false }
+    let b = std.text.byte(c, r.len())
+    if farm_is_windows() { b == 92u8 || b == 47u8 } else { b == 47u8 }
+}
+pub fn sandbox_confine_path(root: str, candidate: str) -> Result<str, FarmError> needs { std.sys.Fs } {
+    if root.len() == 0u64 || candidate.len() == 0u64 { return .Err(sb_invalid("path root and candidate must be non-empty")) }
+    if !sb_no_nul(root) || !sb_no_nul(candidate) { return .Err(sb_invalid("path contains a NUL byte")) }
+    if sb_has_dotdot(root) || sb_has_dotdot(candidate) { return .Err(sb_invalid("path contains a '..' component")) }
+    let rr: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(root.clone())
+    let canonical_root = match rr { .Ok(v) => v, .Err(e) => return .Err(sb_io_err("resolve root ${root}", e)) }
+    let joined = if sb_is_abs(candidate.clone()) { candidate.clone() } else { farm_path_join(canonical_root.clone(), candidate.clone()) }
+    let canonical = sb_resolve_path(joined)?
+    if !sb_under(canonical.clone(), canonical_root.clone()) {
+        return .Err(farm_err_at(.Invalid, "path escapes its root: ${candidate}", "confine path", "keep paths inside the job root without symlink escapes"))
+    }
+    .Ok(canonical)
+}
+pub fn sandbox_prepare_dir(path: str) -> Result<(), FarmError> needs { std.sys.Fs, FarmOs } {
+    if path.len() == 0u64 || !sb_no_nul(path) { return .Err(sb_invalid("directory path is empty or contains a NUL byte")) }
+    let fd = FarmOs.open_dir_anchored(std.bytes.of_str(path.clone()), 1i32, FOS_MODE_PRIVATE_DIR)
+    if fd < 0i32 { return .Err(sb_fos_rc("prepare private directory ${path}", fd)) }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let st = fos_fstat(fd) catch { e => return .Err(sb_fos_err("inspect private directory ${path}", e)) }
+    if st.kind != FOS_KIND_DIR { return .Err(sb_invalid("${path} is not a directory")) }
+    if !farm_is_windows() && st.uid != FarmOs.geteuid() { return .Err(sb_invalid("${path} belongs to another user")) }
+    let mrc = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR)
+    if mrc != 0i32 && mrc != FOS_UNSUPPORTED { return .Err(sb_fos_rc("restrict private directory ${path}", mrc)) }
+    .Ok(())
+}
+priv fn sb_output_name_ok(name: str) -> bool {
+    if name.len() == 0u64 || !sb_no_nul(name) || name == "." || name == ".." { return false }
+    let i = 0u64
+    while i < name.len() {
+        let b = std.text.byte(name, i)
+        if b == 47u8 || b == 92u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+pub fn sandbox_write_output_anchored(dir: str, name: str, data: [u8]) -> Result<str, FarmError> needs { FarmOs } {
+    if dir.len() == 0u64 || !sb_no_nul(dir) { return .Err(sb_invalid("output directory is empty or contains a NUL byte")) }
+    if !sb_output_name_ok(name.clone()) { return .Err(sb_invalid("output name is not a single path component: ${name}")) }
+    let dirfd = FarmOs.open_dir_anchored(std.bytes.of_str(dir.clone()), 0i32, 0u32)
+    if dirfd < 0i32 { return .Err(sb_fos_rc("open output directory ${dir}", dirfd)) }
+    defer { let _ = FarmOs.fd_close(dirfd) }
+    let tr: Result<FosStat, FosError> = try fos_fstatat(dirfd, name.clone())
+    match tr {
+        .Ok(st) => if st.kind != FOS_KIND_REG || st.nlink != 1u32 { return .Err(sb_invalid("${name} is not a single-link regular file")) },
+        .Err(e) => if !(e.code == -1i32 && (e.errno == 2i32 || e.errno == 3i32)) { return .Err(sb_fos_err("inspect ${name} in ${dir}", e)) },
+    }
+    let pid = FarmOs.getpid(); let tmp = "tmp.${name}.${pid}"
+    let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str(tmp.clone()), 0i32)
+    let fd = FarmOs.openat_nofollow(dirfd, std.bytes.of_str(tmp.clone()), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+    if fd < 0i32 { return .Err(sb_fos_rc("create output temp for ${name}", fd)) }
+    let fail_opt: Option<FarmError> = .None
+    let off = 0u64
+    while off < data.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, data[off..data.len()], -1i32, mut n)
+        if rc != 0i32 { fail_opt = .Some(sb_fos_rc("write output ${name}", rc)); break }
+        if n == 0u64 { fail_opt = .Some(farm_err_at(.Io, "write ${name} made no progress", "write output anchored", "check free space")); break }
+        off = off + n
+    }
+    if fail_opt is .None { let frc = FarmOs.fsync(fd, 0i32); if frc != 0i32 { fail_opt = .Some(sb_fos_rc("flush output ${name}", frc)) } }
+    let _ = FarmOs.fd_close(fd)
+    match fail_opt {
+        .Some(e) => { let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str(tmp.clone()), 0i32); return .Err(e) },
+        .None => {},
+    }
+    let rrc = FarmOs.renameat(dirfd, std.bytes.of_str(tmp.clone()), std.bytes.of_str(name.clone()))
+    if rrc != 0i32 { let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str(tmp.clone()), 0i32); return .Err(sb_fos_rc("publish output ${name}", rrc)) }
+    let _ = FarmOs.fsync(dirfd, 1i32)
+    .Ok(farm_path_join(dir, name))
+}
+
+priv fn sb_lstat_opt(path: str) -> Result<Option<std.sys.Stat>, FarmError> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path.clone())
+    match r { .Ok(st) => .Ok(.Some(st)), .Err(e) => if e.kind == .NotFound { .Ok(.None) } else { .Err(sb_io_err("inspect ${path}", e)) } }
+}
+priv fn sb_ensure_dir_0700(path: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    match sb_lstat_opt(path.clone())? {
+        .Some(st) => { if st.kind == std.sys.FileKind.Dir { return .Ok(()) }; return .Err(sb_invalid("${path} is not a directory (symlinks refused)")) },
+        .None => {},
+    }
+    std.sys.Fs.create_dir_mode(path.clone(), 0o700u32) catch { e => if e.kind != .Exists { return .Err(sb_io_err("create directory ${path}", e)) } }
+    let st = std.sys.Fs.lstat(path.clone()) catch { e => return .Err(sb_io_err("inspect directory ${path}", e)) }
+    if st.kind != std.sys.FileKind.Dir { return .Err(sb_invalid("${path} is not a directory")) }
+    .Ok(())
+}
+priv fn sb_ensure_cache_layout(cache_root: str) -> Result<(), FarmError> needs { std.sys.Fs } {
+    if cache_root.len() == 0u64 || !sb_no_nul(cache_root) { return .Err(sb_invalid("shader cache root is empty or contains a NUL byte")) }
+    sb_ensure_dir_0700(cache_root.clone())?
+    sb_ensure_dir_0700(farm_path_join(cache_root.clone(), "optix"))?
+    sb_ensure_dir_0700(farm_path_join(cache_root.clone(), "cuda"))?
+    sb_ensure_dir_0700(farm_path_join(cache_root.clone(), "nvidia"))?
+    sb_ensure_dir_0700(farm_path_join(cache_root.clone(), "mesa"))?
+    let cycles = farm_path_join(cache_root.clone(), "cycles")
+    sb_ensure_dir_0700(cycles.clone())?
+    sb_ensure_dir_0700(farm_path_join(cycles, "kernels"))?
+    let blender = farm_path_join(cache_root.clone(), "blender")
+    sb_ensure_dir_0700(blender.clone())?
+    sb_ensure_dir_0700(farm_path_join(blender.clone(), "vk-spirv-cache"))?
+    sb_ensure_dir_0700(farm_path_join(blender, "vk-pipeline-cache"))?
+    .Ok(())
+}
+pub fn shader_cache_env(cache_root: str, device: Device) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out = Vec.new<(str, str)>()
+    if device is .Cpu || cache_root.len() == 0u64 { return out }
+    let layout_ok = match sb_ensure_cache_layout(cache_root.clone()) { .Ok(_) => true, .Err(_) => false }
+    if !layout_ok { return out }
+    let budget = ba_protocol.DEFAULT_SHADER_CACHE_SIZE
+    let graphics = budget / 2u64
+    let kernel = budget / 8u64
+    out.push(("XDG_CACHE_HOME".clone(), cache_root.clone()))
+    out.push(("OPTIX_CACHE_PATH".clone(), farm_path_join(cache_root.clone(), "optix")))
+    out.push(("CUDA_CACHE_PATH".clone(), farm_path_join(cache_root.clone(), "cuda")))
+    out.push(("__GL_SHADER_DISK_CACHE_PATH".clone(), farm_path_join(cache_root.clone(), "nvidia")))
+    out.push(("MESA_SHADER_CACHE_DIR".clone(), farm_path_join(cache_root.clone(), "mesa")))
+    let kb = graphics / 1024u64; let kb_safe = if kb > 0u64 { kb } else { 1u64 }
+    let msize = ""; std.text.push_u64(mut msize, kb_safe); msize.push("K")
+    out.push(("MESA_SHADER_CACHE_MAX_SIZE".clone(), msize))
+    let nvidia = match device { .Optix | .Cuda => true, _ => false }
+    if nvidia {
+        let gsize = ""; std.text.push_u64(mut gsize, graphics)
+        out.push(("__GL_SHADER_DISK_CACHE_SIZE".clone(), gsize))
+        let ksize = ""; std.text.push_u64(mut ksize, kernel)
+        out.push(("OPTIX_CACHE_MAXSIZE".clone(), ksize.clone())); out.push(("CUDA_CACHE_MAXSIZE".clone(), ksize))
+    }
+    out
+}
+priv fn sb_copy_cache_tree(from: str, to: str, top: bool) -> Result<(), FarmError> needs { std.sys.Fs } {
+    let fst = match sb_lstat_opt(from.clone())? { .Some(st) => st, .None => return .Err(sb_invalid("shader cache source ${from} is missing")) }
+    if fst.kind != std.sys.FileKind.Dir { return .Err(sb_invalid("shader cache source ${from} is not a directory")) }
+    sb_ensure_dir_0700(to.clone())?
+    let entries = std.sys.Fs.list(from.clone()) catch { e => return .Err(sb_io_err("list shader cache directory ${from}", e)) }
+    for entry in entries {
+        let name = entry.name.clone()
+        if top && (name == ".shader.lock" || name == ".trim.lock" || name == "version" || name == ".shader-staging") { continue }
+        let src = farm_path_join(from.clone(), name.clone())
+        let dst = farm_path_join(to.clone(), name.clone())
+        let st = match sb_lstat_opt(src.clone())? { .Some(s) => s, .None => continue }
+        if st.kind == std.sys.FileKind.Dir { sb_copy_cache_tree(src, dst, false)? }
+        else if st.kind == std.sys.FileKind.File {
+            let bytes = std.sys.Fs.read(src.clone()) catch { e => return .Err(sb_io_err("read shader cache file ${src}", e)) }
+            std.sys.Fs.write_durable(dst.clone(), bytes.view_of(), .Stable) catch { e => return .Err(sb_io_err("write shader cache file ${dst}", e)) }
+        } else { return .Err(sb_invalid("shader cache entry ${src} is a link or special file")) }
+    }
+    .Ok(())
+}
+pub fn shader_cache_prepare(cache_root: str, job_scratch: str, device: Device) -> Result<str, FarmError> needs { std.sys.Fs } {
+    if device is .Cpu { return .Ok("".clone()) }
+    if cache_root.len() == 0u64 || job_scratch.len() == 0u64 || !sb_no_nul(cache_root) || !sb_no_nul(job_scratch) {
+        return .Err(sb_invalid("shader cache root and job scratch must be non-empty paths"))
+    }
+    sb_ensure_cache_layout(cache_root.clone())?
+    match sb_lstat_opt(job_scratch.clone())? {
+        .Some(st) => if st.kind != std.sys.FileKind.Dir { return .Err(sb_invalid("job scratch ${job_scratch} is not a directory")) },
+        .None => {
+            std.sys.Fs.make_dir_all(job_scratch.clone()) catch { e => return .Err(sb_io_err("create job scratch ${job_scratch}", e)) }
+            let st = std.sys.Fs.lstat(job_scratch.clone()) catch { e => return .Err(sb_io_err("inspect job scratch ${job_scratch}", e)) }
+            if st.kind != std.sys.FileKind.Dir { return .Err(sb_invalid("job scratch ${job_scratch} is not a directory")) }
+        },
+    }
+    let stage = farm_path_join(job_scratch, "shader-cache")
+    match sb_lstat_opt(stage.clone())? {
+        .Some(st) => {
+            if st.kind == std.sys.FileKind.Dir { std.sys.Fs.remove_tree(stage.clone()) catch { e => return .Err(sb_io_err("clear shader cache stage ${stage}", e)) } }
+            else if st.kind == std.sys.FileKind.Symlink || st.kind == std.sys.FileKind.File {
+                std.sys.Fs.remove(stage.clone()) catch { e => return .Err(sb_io_err("remove stale shader cache stage ${stage}", e)) }
+            }
+            else { return .Err(sb_invalid("shader cache stage ${stage} is a special file")) }
+        },
+        .None => {},
+    }
+    sb_ensure_dir_0700(stage.clone())?
+    sb_copy_cache_tree(cache_root, stage.clone(), true)?
+    .Ok(stage)
+}
+pub fn shader_cache_commit(cache_root: str, stage_dir: str) -> () needs { std.sys.Fs } {
+    if cache_root.len() == 0u64 || stage_dir.len() == 0u64 { return }
+    let layout_ok = match sb_ensure_cache_layout(cache_root.clone()) { .Ok(_) => true, .Err(_) => false }
+    if !layout_ok { return }
+    let lock_path = farm_path_join(cache_root.clone(), ".shader.lock")
+    let lr: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path(lock_path, .Exclusive)
+    let lock = match lr { .Ok(l) => l, .Err(_) => return }
+    defer std.sys.Fs.Lock.release(move lock)
+    let _merged = match sb_copy_cache_tree(stage_dir, cache_root, false) { .Ok(_) => true, .Err(_) => false }
+}
+
+priv fn sb_gpu_rt(payload: [u8], what: str) -> Result<Vec<u8>, FarmError> needs { FarmHost } {
+    let (rc, out, err) = FarmHost.gpu_probe(payload)
+    if rc != 0i32 {
+        let detail = if err.len() > 0u64 { err } else { "${what} failed with status ${rc}" }
+        return .Err(farm_err_at(.Unavailable, detail, what, "check the engine host bridge, GPU driver and farm configuration, then retry"))
+    }
+    .Ok(out)
+}
+priv fn sb_gpu_probe_devices() -> Result<Vec<Device>, FarmError> needs { FarmHost } {
+    let payload = Vec.with_capacity<u8>(1u64); payload.push(1u8)
+    let out = sb_gpu_rt(payload, "probe farm GPU devices")?
+    if out.len() < 1u64 { return .Err(farm_err_at(.Protocol, "GPU device probe reply is empty", "GPU host bridge", "update the host bridge to match the farm package and retry")) }
+    let count = out[0u64].to_u64()
+    if out.len() != 1u64 + count {
+        let msg = "GPU device probe declares ${count} device(s) but carries ${out.len() - 1u64} byte(s)"
+        return .Err(farm_err_at(.Protocol, msg, "GPU host bridge", "update the host bridge and retry"))
+    }
+    let devices = Vec.with_capacity<Device>(count)
+    let i = 0u64
+    while i < count {
+        let code = out[1u64 + i]
+        match Device.from_u8(code) {
+            .Some(v) => devices.push(v),
+            .None => return .Err(farm_err_at(.Protocol, "unknown GPU device code ${code.to_u64()}", "GPU host bridge", "update the host bridge and retry")),
+        }
+        i = i + 1u64
+    }
+    .Ok(devices)
+}
+priv fn sb_gpu_parse_info(out: [u8]) -> Result<sb_GpuInfo, str> {
+    let c = BinCur.new(out)
+    let version = c.u8()?
+    if version != 1u8 { return .Err("GPU probe info format version ${version.to_u64()} is not supported; expected 1") }
+    let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.lp_str()?
+    let _ = c.u64_le()?; let _ = c.u64_le()?; let _ = c.bytes32()?; let _ = c.lp_str()?
+    let ocio_raw = c.bytes32()?
+    let cycles_worker_version = c.u32_le()?
+    let _ = c.lp_str()?; let _ = c.lp_str()?; let _ = c.i32_le()?; let _ = c.lp_str()?
+    let runtimes_count = c.u32_le()?.to_u64()
+    if runtimes_count > c.remaining() { return .Err("GPU probe info declares ${runtimes_count} runtime(s) in a ${c.remaining()} byte remainder") }
+    for _ in 0..runtimes_count { let _ = c.lp_str()?; let _ = c.u64_le()?; let _ = c.u64_le()? }
+    let gpu_count = c.u32_le()?.to_u64()
+    if gpu_count > c.remaining() { return .Err("GPU probe info declares ${gpu_count} GPU(s) in a ${c.remaining()} byte remainder") }
+    let gpus = Vec.with_capacity<(u8, str)>(gpu_count)
+    for _ in 0..gpu_count { let code = c.u8()?; let model = c.lp_str()?; gpus.push((code, model)) }
+    c.finish()?
+    .Ok(sb_GpuInfo { cycles_worker_version: cycles_worker_version, ocio_hash: Hash32 { raw: ocio_raw }, gpus: gpus })
+}
+priv fn sb_env_gpu_off() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_GPU") {
+        .Some(v) => { let low = std.text.ascii_lower_str(std.text.trim(v)); low == "off" || low == "false" || low == "0" || low == "no" },
+        .None => false,
+    }
+}
+priv fn sb_gpu_select_devices(req_up: str, requested: str, gpu_off: bool) -> Result<Vec<Device>, FarmError> needs { FarmHost } {
+    if gpu_off {
+        if req_up == "AUTO" || req_up == "CPU" {
+            let out = Vec.with_capacity<Device>(1u64); out.push(.Cpu); return .Ok(out)
+        }
+        let msg = "GPU admission is disabled for farm device policy '${requested}'"
+        return .Err(farm_err_at(.Unavailable, msg, "farm device policy", "enable the GPU in config or set device to AUTO or CPU"))
+    }
+    if req_up != "AUTO" && req_up != "GPU" {
+        let dev = match Device.from_str(req_up.clone()) {
+            .Some(v) => v,
+            .None => return .Err(sb_invalid("unsupported farm device '${requested}'")),
+        }
+        let out = Vec.with_capacity<Device>(1u64); out.push(dev); return .Ok(out)
+    }
+    let probed = sb_gpu_probe_devices()?
+    let out = Vec.with_capacity<Device>(probed.len() + 1u64)
+    for d in probed { out.push(d) }
+    if req_up == "AUTO" { out.push(.Cpu) }
+    if out.len() == 0u64 {
+        return .Err(farm_err_at(.Unavailable, "no supported farm GPU is available", "farm device discovery", "install a GPU driver or set device to CPU or AUTO"))
+    }
+    .Ok(out)
+}
+priv fn sb_bsg1_backend(devices: Vec<Device>) -> str {
+    for d in devices {
+        match d { .Cpu => return "CPU".clone(), .Optix => return "OPTIX".clone(), .Metal => return "METAL".clone(), _ => {} }
+    }
+    "".clone()
+}
+priv fn sb_gpu_arch_for(primary: Device, gpus: Vec<(u8, str)>) -> str {
+    if primary is .Cpu { return "CPU".clone() }
+    let code = Device.to_u8(primary)
+    for g in gpus { if g.0 == code && g.1.len() > 0u64 { return g.1.clone() } }
+    if gpus.len() > 0u64 && gpus[0u64].1.len() > 0u64 { return gpus[0u64].1.clone() }
+    Device.to_str(primary)
+}
+pub fn gpu_probe_local(policy: FarmPolicy, force_cpu: bool) -> Result<(Vec<Device>, str, Bsg1Profile), FarmError> needs { FarmHost, std.sys.Env, std.sys.Fs } {
+    let env_dev = match std.sys.Env.var("BAKU_CYCLES_DEVICE") { .Some(v) => std.text.trim(v), .None => "".clone() }
+    let requested = if force_cpu {
+        "CPU".clone()
+    } else if env_dev.len() > 0u64 {
+        env_dev.clone()
+    } else {
+        match policy.device.clone() {
+            .Some(v) => { let t = std.text.trim(v); if t.len() > 0u64 { t } else { "AUTO".clone() } },
+            .None => "AUTO".clone(),
+        }
+    };
+    let req_up = std.text.ascii_upper_str(requested.clone())
+    let devices = sb_gpu_select_devices(req_up, requested, sb_env_gpu_off())?
+    let payload = Vec.with_capacity<u8>(1u64); payload.push(3u8)
+    let out = sb_gpu_rt(payload, "probe Cycles and GPU runtime info")?
+    let info = match sb_gpu_parse_info(out) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(farm_err_at(.Protocol, "GPU probe info is malformed: ${msg}", "GPU host bridge", "update the host bridge and retry")),
+    }
+    let primary = devices[0u64]
+    let gpu_arch = sb_gpu_arch_for(primary, info.gpus.clone())
+    let profile = Bsg1Profile {
+        bsg1_schema_hash: Hash32 { raw: sb_BSG1_SCHEMA_HASH },
+        cycles_worker_version: info.cycles_worker_version,
+        ocio_hash: info.ocio_hash.clone(),
+        gpu: sb_bsg1_backend(devices.clone()),
+    };
+    if !Bsg1Profile.validate(profile.clone()) {
+        return .Err(farm_err_at(.Protocol, "invalid native render profile from GPU probe", "GPU host bridge", "check the Cycles worker version and OCIO configuration"))
+    }
+    .Ok((devices, gpu_arch, profile))
+}
+pub fn gpu_local_priority_active(paths: FarmPaths) -> bool needs { FarmOs, std.sys.Fs, ba_supervisor.SupOs } {
+    let root = paths.runtime_root.clone()
+    let fg = paths.foreground_path()
+    let exists = std.sys.Fs.exists(fg.clone()) catch { e => false }
+    if exists {
+        let fd = FarmOs.open_nofollow(std.bytes.of_str(fg.clone()), FOS_OPEN_RDWR | FOS_OPEN_NONBLOCK, 0u32)
+        if fd >= 0i32 {
+            let rc = FarmOs.flock(fd, FOS_FLOCK_EXCL_NB)
+            if rc == 0i32 { let _ = FarmOs.flock(fd, FOS_FLOCK_UNLOCK); let _ = FarmOs.fd_close(fd) }
+            else { let _ = FarmOs.fd_close(fd); return true }
+        }
+    }
+    ba_supervisor.farm_local_priority(root)
+}
+
+pub fn gpu_slot_acquire(prefix: str, slots: u64, min_free_mib: u64, holder: str, priority: i32, expected_mib: u64)
+    -> Result<u64, FarmError> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    if prefix.len() == 0u64 { return .Err(sb_invalid("GPU slot prefix is empty")) }
+    if slots == 0u64 { return .Err(sb_invalid("GPU slot queue requires at least one slot")) }
+    let req = std.json.object()
+    req.push("slots", std.json.Value.from_u64(slots))
+    req.push("min_free_mib", std.json.Value.from_u64(min_free_mib))
+    req.push("prefix", std.json.Value.Str { value: prefix.clone() })
+    req.push("holder", std.json.Value.Str { value: holder.clone() })
+    req.push("holder_lock", std.json.Value.Null)
+    req.push("priority", std.json.Value.from_i64(priority.to_i64()))
+    req.push("expected_mib", std.json.Value.from_u64(expected_mib))
+    req.push("refresh_ms", std.json.Value.from_u64(0u64))
+    match ba_supervisor.gs_enqueue(req.finish()) {
+        .Ok(h) => .Ok(h),
+        .Err(msg) => .Err(farm_err_at(.Unavailable, msg, "acquire farm GPU slot", "check the GPU slot supervisor and GPU driver, then retry")),
+    }
+}
+pub fn gpu_slot_acquire_for_config(cfg: ba_protocol.BaConfig, root: str, gpu: bool, holder: str)
+    -> Result<u64, FarmError> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let prefix = ba_supervisor.gpu_slot_prefix(cfg.clone(), root)
+    let priority = ba_supervisor.gs_farm_priority(cfg.clone())
+    let min_free = if gpu { cfg.gpu_min_free_mib } else { 0u64 }
+    gpu_slot_acquire(prefix, cfg.gpu_slots, min_free, holder, priority, 0u64)
+}
+pub fn gpu_slot_poll(waiter_handle: u64, free_mode: u8, free_mib: u64)
+    -> Result<GpuSlotPoll, FarmError> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    if waiter_handle == 0u64 { return .Err(sb_invalid("GPU slot waiter handle is zero")) }
+    let res = ba_supervisor.gs_poll(waiter_handle, free_mode, free_mib)
+    let polled = match res {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(farm_err_at(.Unavailable, msg, "poll farm GPU slot", "check the GPU slot supervisor and GPU driver, then retry")),
+    };
+    if polled.0 {
+        let value = polled.1
+        let slot_handle = ba_protocol.json_u64(value.clone(), "slot_handle") ?? 0u64
+        if slot_handle == 0u64 {
+            return .Err(farm_err_at(.Protocol, "GPU slot admission returned a zero slot handle", "poll farm GPU slot", "check the supervisor state"))
+        }
+        return .Ok(GpuSlotPoll {
+            admitted: true, slot_handle: slot_handle,
+            res_handle: ba_protocol.json_u64(value.clone(), "res_handle") ?? 0u64,
+            index: ba_protocol.json_u64(value.clone(), "index") ?? 0u64,
+            bypass: ba_protocol.json_bool(value.clone(), "bypass") ?? false,
+            has_reservation: ba_protocol.json_bool(value, "has_reservation") ?? false,
+            reason: "".clone(), position: 0u64, queued: 0u64, sleep_ms: 0u64,
+        })
+    }
+    let value = polled.1
+    .Ok(GpuSlotPoll {
+        admitted: false, slot_handle: 0u64, res_handle: 0u64, index: 0u64,
+        bypass: false, has_reservation: false,
+        reason: ba_protocol.json_str(value.clone(), "reason") ?? "slot".clone(),
+        position: ba_protocol.json_u64(value.clone(), "position") ?? 1u64,
+        queued: ba_protocol.json_u64(value.clone(), "queued") ?? 1u64,
+        sleep_ms: ba_protocol.json_u64(value, "sleep_ms") ?? 0u64,
+    })
+}
+pub fn gpu_slot_cancel(waiter_handle: u64) -> () needs { ba_supervisor.SupOs } { if waiter_handle != 0u64 { ba_supervisor.gs_cancel(waiter_handle) } }
+pub fn gpu_slot_release(slot_handle: u64) -> () needs { ba_supervisor.SupOs } { if slot_handle != 0u64 { ba_supervisor.gs_release(slot_handle) } }
+
+pub fn gpu_abi_compatible(home: Bsg1Profile, worker: Bsg1Profile, allow_mixed: bool) -> Result<(), str> {
+    if !Bsg1Profile.validate(home.clone()) { return .Err("abi_mismatch: invalid home BSG1 profile") }
+    if !Bsg1Profile.validate(worker.clone()) { return .Err("abi_mismatch: invalid worker BSG1 profile") }
+    if home.cycles_worker_version != worker.cycles_worker_version {
+        return .Err("abi_mismatch: cycles_worker_version home=${home.cycles_worker_version} worker=${worker.cycles_worker_version}")
+    }
+    if !hash32_eq(home.bsg1_schema_hash, worker.bsg1_schema_hash) { return .Err("abi_mismatch: bsg1_schema_hash differs between home and worker") }
+    if !hash32_eq(home.ocio_hash, worker.ocio_hash) { return .Err("abi_mismatch: ocio_hash differs between home and worker") }
+    if !allow_mixed && home.gpu != worker.gpu {
+        return .Err("abi_mismatch: gpu backend home=${home.gpu} worker=${worker.gpu} (mixed profiles disabled)")
+    }
+    .Ok(())
+}
+pub fn gpu_host_abi_tag() -> str {
+    let os = match std.os.target() { .Linux => "linux", .MacOs => "macos", .Windows => "windows", .Wasm => "wasm" }
+    let cpu = match std.os.host_cpu() { .X86_64 => "x86_64", .Aarch64 => "aarch64" }
+    "${os}-${cpu}"
+}

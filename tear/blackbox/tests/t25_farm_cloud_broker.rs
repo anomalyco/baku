@@ -479,7 +479,7 @@ fn p_bb_25_1_provider_registry_crud_roundtrip() -> Result<()> {
         "--funding-cap-usd",
         "10",
         "--max-instances",
-        "2",
+        "33",
         "--max-usd-per-hour",
         "5",
         "--max-total-usd",
@@ -519,7 +519,7 @@ fn p_bb_25_1_provider_registry_crud_roundtrip() -> Result<()> {
     assert_eq!(show["namespace"], "team", "{prop}");
     assert_eq!(show["funding_project"], "proj_a", "{prop}");
     assert_eq!(show["funding_cap_usd"], "10", "{prop}");
-    assert_eq!(show["limits"]["max_instances"], 2, "{prop}");
+    assert_eq!(show["limits"]["max_instances"], 33, "{prop}");
     assert_eq!(show["limits"]["max_usd_per_hour"], "5", "{prop}");
     assert_eq!(show["limits"]["max_total_usd"], "20", "{prop}");
     assert_eq!(show["limits"]["idle_shutdown_s"], 30, "{prop}");
@@ -788,10 +788,6 @@ fn p_bb_25_1_provider_add_validation_and_credential_guard() -> Result<()> {
         vec!["add", "lab", "--builtin", "runpod", "--api-key-env", "BAKU_LAB_API_KEY", "--image", TAG_IMAGE, "--max-instances", "0"],
         ),
         (
-        "max instances 33",
-        vec!["add", "lab", "--builtin", "runpod", "--api-key-env", "BAKU_LAB_API_KEY", "--image", TAG_IMAGE, "--max-instances", "33"],
-        ),
-        (
         "idle 0",
         vec!["add", "lab", "--builtin", "runpod", "--api-key-env", "BAKU_LAB_API_KEY", "--image", TAG_IMAGE, "--idle-shutdown-s", "0"],
         ),
@@ -980,7 +976,7 @@ fn p_bb_25_1_pbt_provider_config_acceptance() {
             let lifetime = lifetimes[life_idx as usize];
             let expected_ok = valid_image_oracle(image)
                 && key_name_oracle(key)
-                && (1..=32).contains(&max_instances)
+                && max_instances >= 1
                 && idle >= 1
                 && (lifetime == 0 || lifetime >= 10)
                 && (lifetime == 0 || idle <= lifetime);
@@ -1344,7 +1340,7 @@ fn p_bb_25_2_cli_flag_error_envelope() -> Result<()> {
     let l_before = fs::read(&ledger_file)?;
     let bad: Vec<(&str, Vec<&str>)> = vec![
         ("count zero", vec!["farm", "up", "--provider", "lab", "--preset", "render", "--count", "0", "--dry-run"]),
-        ("count 33", vec!["farm", "up", "--provider", "lab", "--preset", "render", "--count", "33", "--dry-run"]),
+        ("count above configured max", vec!["farm", "up", "--provider", "lab", "--preset", "render", "--count", "3", "--dry-run"]),
         ("count nan", vec!["farm", "up", "--provider", "lab", "--preset", "render", "--count", "abc", "--dry-run"]),
         ("missing provider", vec!["farm", "up", "--preset", "render", "--count", "1", "--dry-run"]),
         ("missing count", vec!["farm", "up", "--provider", "lab", "--preset", "render", "--dry-run"]),
@@ -1723,7 +1719,7 @@ fn p_bb_25_4_pbt_usd_duration_count_parsing() {
             let keep_s = parse_duration(&keep_str);
             let mut expected_ok = true;
             let mut expected_reason = "";
-            if !(1..=32).contains(&count) {
+            if count < 1 {
                 expected_ok = false;
             }
             // Dry-run preflight evaluates the reservation with render semantics

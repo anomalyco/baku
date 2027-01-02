@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// BKMF0002 manifest codec and BRRB0001/BALINK01 extent parsing.
+
+pub fn cas_encode_manifest(format_kind: u32, total_bytes: u64, chunks: [ChunkRef]) -> ([u8; 32], Vec<u8>) {
+    let out = std.bytes.Bytes.with_capacity(64u64 + chunks.len() * 40u64)
+    out.push_bytes(b"BKMF0002")
+    out.push_u32_le(2u32)
+    out.push_u32_le(format_kind)
+    out.push_u64_le(total_bytes)
+    out.push_u64_le(chunks.len())
+    for i in 0u64..chunks.len() {
+        let c = chunks[i]
+        out.push_bytes(c.digest)
+        out.push_u64_le(c.len)
+    }
+    let digest: [u8; 32] = std.hash.blake3(out.view_of())
+    out.push_bytes(digest)
+    (digest, std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn cas_decode_manifest(bytes: [u8]) -> Result<CasManifest, CasError> {
+    let n = bytes.len()
+    if n < 64u64 { return .Err(.BadManifest) }
+    if std.bytes.load_u64_le(bytes, 0u64) != 0x32303030464d4b42u64 { return .Err(.BadManifest) }
+    if std.bytes.load_u32_le(bytes, 8u64) != 2u32 { return .Err(.BadManifest) }
+    let format_kind = std.bytes.load_u32_le(bytes, 12u64)
+    let total_bytes = std.bytes.load_u64_le(bytes, 16u64)
+    let chunk_count = std.bytes.load_u64_le(bytes, 24u64)
+    if chunk_count > (std.u64.MAX - 64u64) / 40u64 { return .Err(.Overflow) }
+    let expected = chunk_count * 40u64 + 64u64
+    if expected != n { return .Err(.BadManifest) }
+    let digest: [u8; 32] = std.hash.blake3(bytes[0u64..n - 32u64])
+    let footer_at = n - 32u64
+    for fi in 0u64..32u64 { if digest[fi] != bytes[footer_at + fi] { return .Err(.BadManifest) } }
+    let chunks = Vec.with_capacity<ChunkRef>(chunk_count)
+    let total_sum: u64 = 0u64
+    for i in 0u64..chunk_count {
+        let off = 32u64 + i * 40u64
+        let d: [u8; 32] = [0u8; 32]
+        for j in 0u64..32u64 { d[j] = bytes[off + j] }
+        let len = std.bytes.load_u64_le(bytes, off + 32u64)
+        if total_sum > std.u64.MAX - len { return .Err(.Overflow) }
+        total_sum = total_sum + len
+        chunks.push(ChunkRef { digest: d, len: len })
+    }
+    if total_sum != total_bytes { return .Err(.BadManifest) }
+    .Ok(CasManifest { digest: digest, format_kind: format_kind, total_bytes: total_bytes, chunks: chunks })
+}
+
+priv fn csf_read_u32_at(fd: std.os.Fd, at: u64, mut buf: std.bytes.Bytes) -> Result<u32, CasError> needs { std.sys.Fs } {
+    cs_read_exact_into(fd, at, 4u64, mut buf)?
+    .Ok(std.bytes.load_u32_le(buf.view_of(), 0u64))
+}
+
+priv fn csf_read_u64_at(fd: std.os.Fd, at: u64, mut buf: std.bytes.Bytes) -> Result<u64, CasError> needs { std.sys.Fs } {
+    cs_read_exact_into(fd, at, 8u64, mut buf)?
+    .Ok(std.bytes.load_u64_le(buf.view_of(), 0u64))
+}
+
+priv fn csf_magic_at(fd: std.os.Fd, at: u64, pat: [u8], mut buf: std.bytes.Bytes) -> Result<bool, CasError> needs { std.sys.Fs } {
+    cs_read_exact_into(fd, at, pat.len(), mut buf)?
+    let v = buf.view_of()
+    if v.len() != pat.len() { return .Ok(false) }
+    for i in 0u64..pat.len() { if v[i] != pat[i] { return .Ok(false) } }
+    .Ok(true)
+}
+
+priv fn csf_parse_balink(fd: std.os.Fd, file_size: u64, mut buf: std.bytes.Bytes) -> Result<(u64, u64, Vec<u64>), CasError> needs { std.sys.Fs } {
+    let json_len = csf_read_u32_at(fd, file_size - 12u64, mut buf)?.to_u64()
+    if json_len > file_size - 12u64 { return .Err(.BadBundle) }
+    let index_start = file_size - 12u64 - json_len
+    let index_bytes = std.sys.Fs.read_exact_at(fd, index_start, json_len) catch { e => return .Err(if e.kind == .UnexpectedEof { .BadBundle } else { cs_io_err(move e) }) }
+    let doc = std.json.Cursor.new(index_bytes)
+    let seen_scene = false
+    let seen_scene_len = false
+    let seen_files = false
+    let scene_out: u64 = 0u64
+    let lens = Vec.new<u64>()
+    let sum: u64 = 0u64
+    while true {
+        let opt = doc.next_field() catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+        let .Some(f) = opt else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+        if key == "scene" {
+            if seen_scene { return .Err(.BadBundle) }
+            seen_scene = true
+            let _scene = f.value.as_str() catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+        } else if key == "scene_len" {
+            if seen_scene_len { return .Err(.BadBundle) }
+            seen_scene_len = true
+            scene_out = f.value.as_u64() catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+        } else if key == "files" {
+            if seen_files { return .Err(.BadBundle) }
+            seen_files = true
+            let fc = f.value
+            while true {
+                let eo = fc.next_elem() catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+                let .Some(elem) = eo else { break }
+                let name_c = elem.index(0u64) catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+                let _name = name_c.as_str() catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+                let len_c = elem.index(1u64) catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+                let l = len_c.as_u64() catch { std.json.Bad { .. } => { return .Err(.BadBundle) } }
+                let extra_res: Result<std.json.Cursor, std.json.Bad> = try elem.index(2u64)
+                if extra_res is .Ok(_) { return .Err(.BadBundle) }
+                if sum > std.u64.MAX - l { return .Err(.BadBundle) }
+                sum = sum + l
+                lens.push(l)
+            }
+        } else {
+            return .Err(.BadBundle)
+        }
+    }
+    if !doc.at_end() || !seen_scene || !seen_scene_len || !seen_files { return .Err(.BadBundle) }
+    if scene_out > std.u64.MAX - sum { return .Err(.BadBundle) }
+    if scene_out + sum != index_start { return .Err(.BadBundle) }
+    .Ok((index_start, scene_out, lens))
+}
+
+priv fn csf_detect_format(fd: std.os.Fd, file_size: u64, mut buf: std.bytes.Bytes) -> Result<(u32, Vec<(u64, u64)>), CasError> needs { std.sys.Fs } {
+    let ranges = Vec.new<(u64, u64)>()
+    let is_brrb = if file_size >= 8u64 { csf_magic_at(fd, 0u64, b"BRRB0001", mut buf)? } else { false }
+    if is_brrb {
+        if file_size < 20u64 { return .Err(.BadBundle) }
+        if csf_read_u32_at(fd, 8u64, mut buf)? != 1u32 { return .Err(.BadBundle) }
+        let spec_len = csf_read_u32_at(fd, 12u64, mut buf)?.to_u64()
+        let .Some(header_end) = cs_add_opt(20u64, spec_len) else { return .Err(.BadBundle) }
+        if header_end > file_size { return .Err(.BadBundle) }
+        let .Some(fc_off) = cs_add_opt(16u64, spec_len) else { return .Err(.BadBundle) }
+        let file_count = csf_read_u32_at(fd, fc_off, mut buf)?.to_u64()
+        ranges.push((0u64, header_end))
+        let pos: u64 = header_end
+        for _ in 0u64..file_count {
+            let entry_start = pos
+            if file_size - pos < 4u64 { return .Err(.BadBundle) }
+            let rel_len = csf_read_u32_at(fd, pos, mut buf)?.to_u64()
+            let .Some(p1) = cs_add_opt(pos, 4u64) else { return .Err(.BadBundle) }
+            let .Some(p2) = cs_add_opt(p1, rel_len) else { return .Err(.BadBundle) }
+            if p2 > file_size { return .Err(.BadBundle) }
+            pos = p2
+            if file_size - pos < 40u64 { return .Err(.BadBundle) }
+            let file_len = csf_read_u64_at(fd, pos, mut buf)?
+            let .Some(p3) = cs_add_opt(pos, 40u64) else { return .Err(.BadBundle) }
+            pos = p3
+            let payload_start = pos
+            let .Some(payload_end) = cs_add_opt(payload_start, file_len) else { return .Err(.BadBundle) }
+            if payload_end > file_size { return .Err(.BadBundle) }
+            ranges.push((entry_start, payload_start))
+            ranges.push((payload_start, payload_end))
+            pos = payload_end
+        }
+        if pos != file_size { return .Err(.BadBundle) }
+        return .Ok((CAS_FORMAT_BRRB0001, ranges))
+    }
+    let is_balink = if file_size >= 8u64 { csf_magic_at(fd, file_size - 8u64, b"BALINK01", mut buf)? } else { false }
+    if !is_balink {
+        ranges.push((0u64, file_size))
+        return .Ok((CAS_FORMAT_RAW, ranges))
+    }
+    if file_size < 12u64 { return .Err(.BadBundle) }
+    let (index_start, scene_len, lens) = csf_parse_balink(fd, file_size, mut buf)?
+    let cur: u64 = scene_len
+    ranges.push((0u64, scene_len))
+    for k in 0u64..lens.len() {
+        let .Some(nxt) = cs_add_opt(cur, lens[k]) else { return .Err(.BadBundle) }
+        if nxt > index_start { return .Err(.BadBundle) }
+        ranges.push((cur, nxt))
+        cur = nxt
+    }
+    if cur != index_start { return .Err(.BadBundle) }
+    ranges.push((index_start, file_size))
+    .Ok((CAS_FORMAT_BALINK01, ranges))
+}

@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: MIT
+namespace ba_farm
+
+// Farm watch/control service: local capability-authenticated watch/control
+// sockets plus remote StreamKind.Watch BKU1 FarmWatch v2 and EditHub forwarding.
+
+pub struct WatchCfg {
+    pub paths: FarmPaths, pub policy: FarmPolicy, pub self_id: [u8; 32], pub is_home: bool,
+    pub read_only: bool, pub edit_projects: Vec<str>,
+}
+priv const wt_PERIOD_MS: u64 = 100u64; priv const wt_SLICE_MS: u64 = 10u64
+priv const wt_READ_CHUNK: u64 = 65536u64; priv const wt_EDIT_SLICE: u64 = 262144u64
+priv struct wt_Call { priv op: u8, priv flags: u8, priv id: u32, priv body: Vec<u8> }
+priv struct wt_Edits { priv hub: std.sync.Shared<std.sync.Mutex<ba_remote_edit.EditHub>>, priv handle: u64 }
+priv struct wt_Reg { priv fds: Vec<i32>, priv closing: bool }
+priv struct wt_Viewer { priv cfg: WatchCfg, priv home: Option<std.sync.Shared<std.sync.Mutex<BrokerState>>>,
+    priv snap: Option<std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv edits: std.sync.Shared<std.sync.Mutex<ba_remote_edit.EditHub>>, priv edit_handle: u64 }
+priv struct wt_LocalArg { priv viewer: wt_Viewer, priv fd: i32, priv cap: [u8; 32], priv control: bool,
+    priv reg: std.sync.Shared<std.sync.Mutex<wt_Reg>> }
+priv struct wt_RemoteArg { priv net: NetHandle, priv viewer: wt_Viewer, priv sid: u64, priv peer: [u8; 32] }
+priv struct wt_RAArg { priv net: NetHandle, priv viewer: wt_Viewer }
+priv struct wt_ServerArg { priv viewer: wt_Viewer, priv net: NetHandle, priv watch_sock: str, priv control_sock: str,
+    priv wcap: [u8; 32], priv ccap: [u8; 32], priv wl: i32, priv cl: i32 }
+
+priv fn wt_stop_set(stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+}
+priv fn wt_reap(mut v: Vec<std.sys.Thread<()>>) -> u64 {
+    let old = std.mem.replace<Vec<std.sys.Thread<()>>>(mut v, Vec.new_linear<std.sys.Thread<()>>()); let n = 0u64
+    old.drain_with { move t => if std.sys.Thread.is_finished(t) { std.sys.Thread.join(move t); n = n + 1u64 } else { v.push_linear(move t) } }; n
+}
+priv fn wt_id_in(list: Vec<[u8; 32]>, id: [u8; 32]) -> bool {
+    for i in 0..list.len() { if ct_eq_32(list[i], id) { return true } }; false
+}
+priv fn wt_id_index(list: Vec<[u8; 32]>, id: [u8; 32]) -> Option<u64> {
+    for i in 0..list.len() { if ct_eq_32(list[i], id) { return .Some(i) } }; .None
+}
+priv fn wt_provider(cluster_id: str) -> str {
+    let parts = std.text.split(cluster_id, ":"); if parts.len() >= 2u64 && parts[0u64] == "cloud" { return parts[1u64].clone() }; ""
+}
+priv fn wt_label(a: str, b: str, fallback: str) -> str {
+    let s = if a.len() > 0u64 { a.clone() } else if b.len() > 0u64 { b.clone() } else { fallback.clone() }
+    let out = Vec.new<u8>()
+    for i in 0..s.len() { let c = std.text.byte(s, i); if c >= 32u8 && c < 127u8 { out.push_byte(c) } else { out.push_byte(95u8) } }
+    if out.len() == 0u64 { return fallback.clone() }; std.text.from_utf8_lossy(out.view_of())
+}
+priv fn wt_health(s: str) -> str {
+    if s == "healthy" || s == "unhealthy" || s == "terminated" || s == "unknown" { return s.clone() }
+    if s == "dead" { return "unhealthy".clone() }; "unknown".clone()
+}
+priv fn wt_lane_sums(st: BrokerState, peer_id: [u8; 32]) -> (u64, u64, u64) {
+    let home = 0u64; let peer = 0u64; let hit = 0u64
+    for ri in 0..st.runs.len() {
+        for li in 0..st.runs[ri].lanes.len() {
+            let l = st.runs[ri].lanes[li]
+            if ct_eq_32(l.peer_id, peer_id) { home = sat_add_u64(home, l.home_bytes); peer = sat_add_u64(peer, l.peer_bytes); hit = sat_add_u64(hit, l.cache_hit_bytes) }
+        }
+    }
+    (home, peer, hit)
+}
+priv fn wt_job_stage(r: BrokerRun, ji: Option<JobInspect>) -> str {
+    if r.stage == "cancelled" || r.stage == "failed" || r.stage == "complete" || r.stage == "publishing" { return r.stage.clone() }
+    if r.is_remote_run { return "remote".clone() }
+    match ji {
+        .Some(j) => match j.state { .Done => "publishing".clone(), .Failed => "failed".clone(), .Cancelled => "cancelled".clone(), _ => "render".clone() },
+        .None => if r.stage.len() > 0u64 { r.stage.clone() } else { "render".clone() },
+    }
+}
+
+pub fn watch_build_update(st: BrokerState, seq: u64, mask: u8, now_ms: u64) -> Vec<u8> {
+    let node_ids = Vec.new<[u8; 32]>(); node_ids.push(st.home_id)
+    let pi_max: u64 = if st.peers.len() < 254u64 { st.peers.len() } else { 254u64 }
+    let pi = 0u64
+    while pi < pi_max { let pid = st.peers[pi].id; if !wt_id_in(node_ids, pid) { node_ids.push(pid) }; pi = pi + 1u64 }
+    for ri in 0..st.runs.len() {
+        for li in 0..st.runs[ri].lanes.len() {
+            let lid = st.runs[ri].lanes[li].peer_id
+            if !wt_id_in(node_ids, lid) && node_ids.len() < 255u64 { node_ids.push(lid) }
+        }
+        match st.runs[ri].pinned_peer { .Some(pp) => if !wt_id_in(node_ids, pp) && node_ids.len() < 255u64 { node_ids.push(pp) }, .None => {} }
+    }
+    let verified = Vec.new<u32>(); for i in 0..node_ids.len() { verified.push(0u32) }
+    for ri in 0..st.runs.len() {
+        let r = st.runs[ri].clone()
+        for ti in 0..r.task_ids.len() {
+            match Scheduler.task_winner(st.sched, r.task_ids[ti]) {
+                .Some(wp) => match wt_id_index(node_ids, wp) { .Some(idx) => if idx < verified.len() { verified[idx] = verified[idx] + 1u32 }, .None => {} }, .None => {}
+            }
+        }
+    }
+    let nodes = Vec.new<ba_ui_rpc.FarmNode>(); let links = Vec.new<ba_ui_rpc.FarmLink>()
+    let act_job = Vec.new<u64>(); let act_task = Vec.new<u64>(); let act_owner = Vec.new<u8>()
+    for ni in 0..node_ids.len() {
+        let nid = node_ids[ni]; let nid_hex = hex_32(nid); let leases = st.sched.worker_active_leases(nid)
+        let leased = Vec.new<i32>(); let active_session = ""
+        for ei in 0..leases.len() {
+            let e = leases[ei]
+            if active_session.len() == 0u64 { for k in 0..st.runs.len() { if st.runs[k].job_id == e.0 { active_session = st.runs[k].session_id.clone(); break } } }
+            act_job.push(e.0); act_task.push(e.1); act_owner.push(ni.to_u8())
+            match e.3 { .RenderFrame { frame } => { leased.push(frame) }, _ => {} }
+        }
+        let label = ""; let role = "lan".clone(); let cycles = ""; let state_s = "failed".clone(); let path_s = "unknown".clone()
+        let provider = ""; let last_error = ""; let relay = ""; let rtt_us = 0u64; let cache_used = 0u64; let cache_budget = 0u64
+        let cache_hits = 0u64; let health_s = "unknown".clone(); let outbox = 0u32; let grace = 0u64
+        if ni == 0u64 {
+            label = "Home".clone(); role = "home".clone(); cycles = broker_primary_device(st.home_devices.clone()).to_str()
+            let hins = st.sched.inspect_worker(st.home_id)
+            if hins.state == .Busy || hins.active_leases > 0u64 {
+                state_s = if hins.active_phase is .Some(.Staging) { "staging".clone() } else { "rendering".clone() }
+            } else { state_s = "idle".clone() }
+            path_s = "local".clone(); health_s = "healthy".clone()
+            cache_used = st.cache_used_bytes; cache_budget = st.cache_budget_bytes
+        } else {
+            match (st.peers.find_index { p => ct_eq_32(p.id, nid) }) {
+                .Some(pi2) => {
+                    let p = st.peers[pi2].clone(); let is_cloud = p.role_cloud
+                    label = wt_label(p.hostname.clone(), p.name.clone(), "worker")
+                    role = if is_cloud { "cloud".clone() } else { "lan".clone() }
+                    cycles = broker_primary_device(p.devices.clone()).to_str(); let ins = st.sched.inspect_worker(nid)
+                    state_s = broker_peer_state(p.clone(), ins.clone(), now_ms)
+                    path_s = if p.conn_info.path.as_str() == "unknown" { "direct".clone() } else { p.conn_info.path.as_str() }
+                    if is_cloud { provider = wt_provider(p.cluster_id.clone()) }
+                    match broker_peer_reason(p.clone(), ins.clone(), now_ms) { .Some(r) => last_error = r, .None => {} }
+                    rtt_us = p.conn_info.rtt_us; cache_used = p.cache_used; cache_budget = p.cache_budget
+                    cache_hits = wt_lane_sums(st, p.id).2; health_s = wt_health(p.health_status.clone())
+                    outbox = p.outbox_frames.to_u32(); grace = broker_peer_grace_remaining_s(p, now_ms)
+                },
+                .None => { label = nid_hex[0u64..8u64].clone(); state_s = "failed".clone(); last_error = "offline".clone() },
+            }
+        }
+        nodes.push(ba_ui_rpc.FarmNode {
+            id: nid_hex, label: label, role: role, cycles: cycles, state: state_s, path: path_s.clone(), congestion: "ok".clone(),
+            active_job_session: active_session, provider: provider, preset: "", last_error: last_error,
+            leased_frames: leased, verified_frames: verified[ni], frame_ms_ema: 0u64, rtt_us: rtt_us, rtt_baseline_us: 0u64,
+            tx_bps: 0u64, rx_bps: 0u64, peer_tx_bps: 0u64, peer_rx_bps: 0u64, cache_used_bytes: cache_used,
+            cache_budget_bytes: cache_budget, cache_hit_bytes: cache_hits, warm_remaining_s: 0u64, rate_micro_hr: 0u64,
+            relay_peer_id: relay, health_status: health_s, outbox_frames: outbox, grace_remaining_s: grace,
+        })
+        if ni > 0u64 {
+            let sums = wt_lane_sums(st, nid)
+            links.push(ba_ui_rpc.FarmLink { from: ni.to_u8(), to: 0u8, kind: "p2p".clone(), path: path_s,
+                bytes_per_sec: 0u64, bytes_transferred: sums.1, bytes_total: sums.1, rtt_us: rtt_us, congested: false, active: true })
+        }
+    }
+    let jobs = Vec.new<ba_ui_rpc.FarmJob>(); let rb = st.runs.len()
+    while rb > 0u64 {
+        rb = rb - 1u64; let r = st.runs[rb].clone()
+        let ji_opt: Option<JobInspect> = if r.job_id != 0u64 { st.sched.inspect_job(r.job_id) } else { .None }
+        let stage_s = wt_job_stage(r.clone(), ji_opt.clone())
+        let total_u: u64 = match ji_opt.clone() {
+            .Some(ji) => if ji.total_tasks > 0u64 { ji.total_tasks } else { r.spec.frames.len() },
+            .None => if r.spec.frames.len() > 0u64 { r.spec.frames.len() } else { r.task_ids.len() },
+        }
+        let done_u: u64 = match ji_opt.clone() { .Some(ji) => ji.done_tasks, .None => 0u64 }
+        let run_u: u64 = match ji_opt.clone() { .Some(ji) => ji.running_tasks, .None => 0u64 }
+        let ret_u: u64 = match ji_opt.clone() { .Some(ji) => ji.retries, .None => 0u64 }
+        let elapsed_s: u64 = match r.started_ms { .Some(s) => if now_ms >= s { (now_ms - s) / 1000u64 } else { 0u64 }, .None => 0u64 }
+        let frames = Vec.new<ba_ui_rpc.FarmFrame>()
+        for fi in 0..total_u {
+            let fnum: i32 = if fi < r.spec.frames.len() { r.spec.frames[fi] } else { fi.to_i32() }
+            let tid: u64 = if fi < r.task_ids.len() { r.task_ids[fi] } else { 0u64 }
+            let state = 0u8; let owner = 255u8
+            if tid != 0u64 {
+                match Scheduler.task_winner(st.sched, tid) {
+                    .Some(wp) => { state = 2u8; match wt_id_index(node_ids, wp) { .Some(oi) => owner = oi.to_u8(), .None => {} } },
+                    .None => { let found = false
+                        for ai in 0..act_task.len() { if act_job[ai] == r.job_id && act_task[ai] == tid { found = true; state = 1u8; owner = act_owner[ai] } }
+                        if !found && stage_s == "failed" { state = 3u8 } },
+                }
+            } else if stage_s == "failed" { state = 3u8 }
+            frames.push(ba_ui_rpc.FarmFrame { number: fnum, state: state, owner: owner, ms: 0u32 })
+        }
+        jobs.push(ba_ui_rpc.FarmJob {
+            session: r.session_id, scene_label: match r.job_name.clone() { .Some(n) => n, .None => "".clone() },
+            stage: stage_s, verified: done_u.to_u32(), total: total_u.to_u32(), in_flight: run_u.to_u32(),
+            retries: ret_u.to_u32(), eta_s: 0u64, elapsed_s: elapsed_s, home_bytes_sent: r.home_bytes_total,
+            peer_bytes_transferred: r.peer_bytes_total, p2p_saved_bytes: r.peer_bytes_total,
+            cache_hit_bytes: r.cache_hit_bytes_total, fluid_sample_bytes: 0u64, output_bytes: r.out_scene_bytes,
+            relay_bytes: 0u64, calibration: Vec.new<ba_ui_rpc.FarmCalibration>(), frames: frames,
+        })
+    }
+    let nodes_opt: Option<Vec<ba_ui_rpc.FarmNode>> = if (mask & 1u8) != 0u8 { .Some(nodes) } else { .None }
+    let links_opt: Option<Vec<ba_ui_rpc.FarmLink>> = if (mask & 2u8) != 0u8 { .Some(links) } else { .None }
+    let jobs_opt: Option<Vec<ba_ui_rpc.FarmJob>> = if (mask & 4u8) != 0u8 { .Some(jobs) } else { .None }
+    let u = ba_ui_rpc.FarmUpdate {
+        sequence: seq, active_pods: st.cloud_summary.active_pods.to_u32(), hourly_micro: st.cloud_summary.hourly_micro,
+        spent_micro: st.cloud_summary.spent_micro, headroom_micro: st.cloud_summary.headroom_micro.clone(),
+        nodes: nodes_opt, links: links_opt, jobs: jobs_opt,
+    }
+    match ba_ui_rpc.FarmUpdate.encode(u) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+priv fn wt_build_worker_update(snap: WorkerStatusSnap, seq: u64, mask: u8) -> Vec<u8> {
+    let node = ba_ui_rpc.FarmNode {
+        id: hex_32(snap.id), label: wt_label(snap.hostname.clone(), snap.label.clone(), "worker"),
+        role: "worker".clone(), cycles: snap.cycles.to_str(), state: snap.state.clone(),
+        path: match snap.conn_info.path { .Direct => "direct".clone(), .Relay => "relay".clone(), _ => "direct".clone() },
+        congestion: "ok".clone(), active_job_session: "".clone(), provider: "".clone(), preset: "".clone(),
+        last_error: match snap.reason.clone() { .Some(r) => r, .None => "".clone() },
+        leased_frames: snap.leased.clone(), verified_frames: 0u32, frame_ms_ema: 0u64, rtt_us: snap.conn_info.rtt_us,
+        rtt_baseline_us: 0u64, tx_bps: 0u64, rx_bps: 0u64, peer_tx_bps: 0u64, peer_rx_bps: 0u64,
+        cache_used_bytes: snap.cache_used_bytes, cache_budget_bytes: snap.cache_budget_bytes, cache_hit_bytes: 0u64,
+        warm_remaining_s: 0u64, rate_micro_hr: 0u64, relay_peer_id: "".clone(),
+        health_status: wt_health(snap.health_status.clone()), outbox_frames: snap.outbox_frames.to_u32(), grace_remaining_s: 0u64,
+    }
+    let nodes = Vec.new<ba_ui_rpc.FarmNode>(); nodes.push(node)
+    let nodes_opt: Option<Vec<ba_ui_rpc.FarmNode>> = if (mask & 1u8) != 0u8 { .Some(nodes) } else { .None }
+    let links_opt: Option<Vec<ba_ui_rpc.FarmLink>> = if (mask & 2u8) != 0u8 { .Some(Vec.new<ba_ui_rpc.FarmLink>()) } else { .None }
+    let jobs_opt: Option<Vec<ba_ui_rpc.FarmJob>> = if (mask & 4u8) != 0u8 { .Some(Vec.new<ba_ui_rpc.FarmJob>()) } else { .None }
+    let u = ba_ui_rpc.FarmUpdate { sequence: seq, active_pods: 0u32, hourly_micro: 0u64, spent_micro: 0u64,
+        headroom_micro: .None, nodes: nodes_opt, links: links_opt, jobs: jobs_opt }
+    match ba_ui_rpc.FarmUpdate.encode(u) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+priv fn wt_viewer_update(v: wt_Viewer, seq: u64) -> Vec<u8> needs { std.sys.Clock } {
+    let now_ms = now_mono_ms()
+    match v.home {
+        .Some(sh) => { let st_copy = std.sync.Shared.with_mutex(sh, { st => st.clone() }); watch_build_update(st_copy, seq, 7u8, now_ms) },
+        .None => match v.snap {
+            .Some(sh) => { let sn = std.sync.Shared.with_mutex(sh, { s => s.clone() }); wt_build_worker_update(sn, seq, 7u8) },
+            .None => Vec.new<u8>(),
+        },
+    }
+}
+priv fn wt_viewer_share(v: wt_Viewer) -> wt_Viewer {
+    let home2: Option<std.sync.Shared<std.sync.Mutex<BrokerState>>> = match v.home { .Some(sh) => .Some(std.sync.Shared.share(sh)), .None => .None }
+    let snap2: Option<std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>> = match v.snap { .Some(sh) => .Some(std.sync.Shared.share(sh)), .None => .None }
+    wt_Viewer { cfg: v.cfg.clone(), home: home2, snap: snap2, stop: std.sync.Shared.share(v.stop),
+        edits: std.sync.Shared.share(v.edits), edit_handle: v.edit_handle }
+}
+priv fn wt_viewer_drop(move v: wt_Viewer) {
+    let wt_Viewer { cfg: _cfg, home, snap, stop, edits, edit_handle: _eh } = move v
+    match home { .Some(sh) => std.sync.Shared.release_mutex(move sh), .None => () }
+    match snap { .Some(sh) => std.sync.Shared.release_mutex(move sh), .None => () }
+    std.sync.Shared.release_atomic(move stop); std.sync.Shared.release_mutex(move edits)
+}
+priv fn wt_viewer_close(move v: wt_Viewer) {
+    if v.edit_handle != 0u64 {
+        let _ = v.edits.with_mutex { mut hub => {
+            let r: Result<(), ba_remote_edit.RemoteEditError> = try { hub.close(v.edit_handle)?; Result.Ok(()) } catch { e => Result.Err(e) }; r } }
+    }
+    wt_viewer_drop(move v) }
+
+priv fn wt_frame(op: u8, id: u32, body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12u64 + body.len())
+    out.push(op); out.push(0u8); out.push_u16_le(0u16); out.push_u32_le(id); out.push_u32_le(body.len().to_u32()); out.push_bytes(body); out }
+priv fn wt_error_body(code: str, message: str, fix: str) -> Vec<u8> {
+    let w = BinWriter.with_capacity(32u64 + code.len() + message.len() + fix.len())
+    w.lp_str(code); w.lp_str(message); w.lp_str(fix); BinWriter.finish(move w) }
+priv fn wt_error_frame(id: u32, code: str, message: str, fix: str) -> Vec<u8> { wt_frame(0x80u8, id, wt_error_body(code, message, fix).view_of()) }
+priv fn wt_request_frame(call: wt_Call) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64 + call.body.len()); out.push_str("BKU1"); out.push(call.op); out.push(0u8); out.push_u16_le(0u16)
+    out.push_u32_le(call.id); out.push_u32_le(call.body.len().to_u32()); out.push_bytes(call.body.view_of()); out }
+priv fn wt_op_needs_control(op: u8) -> bool {
+    op == 0x05u8 || op == 0x09u8 || op == 0x0eu8 || op == 0x10u8 || op == 0x1au8 || op == 0x1bu8 || op == 0x24u8 || op == 0x25u8 || op == 0x31u8 || op == 0x32u8 }
+priv fn wt_fd_read_n(fd: i32, n: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<Vec<u8>> needs { FarmOs } {
+    let out = Vec.with_capacity<u8>(if n < wt_READ_CHUNK { n } else { wt_READ_CHUNK })
+    while out.len() < n {
+        if wt_stop_set(stop) { return .None }
+        let want = n - out.len(); let take = if want > wt_READ_CHUNK { wt_READ_CHUNK } else { want }
+        let tmp = Vec.filled(take, 0u8); let got = 0u64; let rc = FarmOs.fd_read(fd, mut tmp[0u64..take], 50i32, mut got)
+        if rc == FOS_TIMEOUT { continue }; if rc != 0i32 || got == 0u64 { return .None }
+        let part = tmp[0u64..got].to_vec(); out.push_bytes(part.view_of())
+    }; .Some(out)
+}
+priv fn wt_fd_write_all(fd: i32, data: [u8], stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { FarmOs } {
+    let off = 0u64
+    while off < data.len() {
+        if wt_stop_set(stop) { return false }; let put = 0u64; let rc = FarmOs.fd_write(fd, data[off..data.len()], 50i32, mut put)
+        if rc == FOS_TIMEOUT { continue }; if rc != 0i32 || put == 0u64 { return false }; off = off + put
+    }; true
+}
+priv fn wt_fd_err(fd: i32, stop: view std.sync.Shared<std.sync.Atomic<bool>>, id: u32, code: str, msg: str, fix: str) needs { FarmOs } {
+    let _ = wt_fd_write_all(fd, wt_error_frame(id, code, msg, fix).view_of(), stop) }
+priv fn wt_edit_once(v: wt_Viewer, control: bool, frame: [u8]) -> Result<Vec<u8>, str>
+  needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    if v.edit_handle == 0u64 { return .Err("remote edit projects are not configured on this broker".clone()) }
+    let conn_res: Result<u64, ba_remote_edit.RemoteEditError> = v.edits.with_mutex { mut hub => {
+        try { let c = hub.conn_open(v.edit_handle)?; Result.Ok(c) } catch { e => Result.Err(e) } } }
+    let conn = match conn_res { .Ok(c) => c, .Err(_) => return .Err("cannot allocate a remote-edit client slot".clone()) }
+    let got: Result<Vec<u8>, ba_remote_edit.RemoteEditError> = v.edits.with_mutex { mut hub => {
+        try { let out = hub.handle_call(v.edit_handle, conn, control, true, frame)?; Result.Ok(out) } catch { e => Result.Err(e) } } }
+    let _ = v.edits.with_mutex { mut hub => { let r: Result<(), ba_remote_edit.RemoteEditError> =
+        try { hub.conn_close(conn)?; Result.Ok(()) } catch { e => Result.Err(e) }; r } }
+    match got { .Ok(out) => .Ok(out), .Err(e) => .Err(e.message) }
+}
+priv fn wt_edit_reply(v: wt_Viewer, control: bool, call: wt_Call) -> Vec<u8>
+  needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let frame = wt_request_frame(call)
+    match wt_edit_once(v, control, frame.view_of()) {
+        .Ok(out) => {
+            let total = 12u64 + std.bytes.load_u32_le(out.view_of(), 8u64).to_u64()
+            if out.len() < 12u64 || out.len() < total {
+                return wt_error_frame(call.id, "EditUnavailable", "remote edit registry returned a truncated response", "retry the edit request") }
+            let res = Vec.with_capacity<u8>(total); res.push_bytes(out.view_of()[0u64..total]); res
+        },
+        .Err(msg) => { let m = if msg.len() > 0u64 { msg } else { "remote edit registry rejected the request".clone() }
+            wt_error_frame(call.id, "EditUnavailable", m, "check the request payload and project configuration") },
+    }
+}
+
+priv fn wt_local_serve(v: wt_Viewer, fd: i32, cap: [u8; 32], control: bool) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let .Some(given) = wt_fd_read_n(fd, 32u64, v.stop) else { return }
+    if !cap_verify(cap, given.view_of()) { return }
+    let .Some(first) = wt_fd_read_n(fd, 4u64, v.stop) else { return }
+    if !(first[0] == 0x42u8 && first[1] == 0x4bu8 && first[2] == 0x55u8 && first[3] == 0x31u8) { return }
+    let .Some(env) = wt_fd_read_n(fd, 12u64, v.stop) else { return }
+    let op = env[0]; let flags = env[1]; let id = std.bytes.load_u32_le(env.view_of(), 4u64)
+    let len = std.bytes.load_u32_le(env.view_of(), 8u64).to_u64()
+    if env[2] != 0u8 || env[3] != 0u8 { wt_fd_err(fd, v.stop, id, "SESSION_ERROR", "invalid BKU1 reserved bytes", ""); return }
+    if flags > 2u8 || flags == 1u8 { wt_fd_err(fd, v.stop, id, "SESSION_ERROR", "invalid BKU1 route flags",
+        "omit the direct session token on the watch socket"); return }
+    if flags == 2u8 { wt_fd_err(fd, v.stop, id, "PEER_DENIED", "peer route unavailable on this local listener",
+        "use the paired broker endpoint"); return }
+    let body = if len > 0u64 { match wt_fd_read_n(fd, len, v.stop) { .Some(b) => b, .None => return } } else { Vec.new<u8>() }
+    let call = wt_Call { op: op, flags: flags, id: id, body: body }
+    if wt_op_needs_control(op) && !control { wt_fd_err(fd, v.stop, id, "PERMISSION_DENIED",
+        "control.sock capability required", "connect to control.sock with its capability"); return }
+    if op == 0x30u8 {
+        if control { wt_fd_err(fd, v.stop, id, "PERMISSION_DENIED", "watch capability required", "use the watch.sock for farm watch"); return }
+        let seq = 0u64
+        while !wt_stop_set(v.stop) {
+            let upd = wt_viewer_update(v, seq); if upd.len() == 0u64 { break }
+            if !wt_fd_write_all(fd, wt_frame(0xb0u8, id, upd.view_of()).view_of(), v.stop) { break }
+            seq = seq + 1u64; if FarmOs.fd_poll(fd, FOS_POLL_IN, wt_PERIOD_MS.to_i32()) != 0i32 { break }
+        }; return
+    }
+    if op >= 0x20u8 && op <= 0x27u8 {
+        if v.edit_handle == 0u64 { wt_fd_err(fd, v.stop, id, "EditUnavailable",
+            "remote edit projects are not configured on this broker", "restart the broker with --edit-project DIR"); return }
+        let lend = wt_edit_reply(v, control, call); let off = 0u64
+        while off < lend.len() { let left = lend.len() - off; let n = if left > wt_EDIT_SLICE { wt_EDIT_SLICE } else { left }
+            if !wt_fd_write_all(fd, lend.view_of()[off..off + n], v.stop) { break }; off = off + n }; return
+    }
+    wt_fd_err(fd, v.stop, id, "SESSION_ERROR", "session unavailable or peer denied", "check that the session exists and is granted to this client")
+}
+
+priv fn wt_reg_close_owned(move reg: std.sync.Shared<std.sync.Mutex<wt_Reg>>, fd: i32) needs { FarmOs } {
+    let found = reg.with_mutex { mut r => {
+        let kept = Vec.new<i32>(); let hit = false
+        for x in r.fds { if x == fd { hit = true } else { kept.push(x) } }; r.fds = kept; hit } }
+    if found { let _ = FarmOs.fd_close(fd) }; std.sync.Shared.release_mutex(move reg)
+}
+priv fn wt_local_entry(move a: wt_LocalArg)
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let wt_LocalArg { viewer, fd, cap, control, reg } = move a
+    wt_local_serve(viewer, fd, cap, control); wt_reg_close_owned(move reg, fd); wt_viewer_drop(move viewer)
+}
+priv fn wt_spawn_local(viewer: wt_Viewer, fd: i32, cap: [u8; 32], control: bool,
+  reg: view std.sync.Shared<std.sync.Mutex<wt_Reg>>, mut threads: Vec<std.sys.Thread<()>>)
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let reg2 = std.sync.Shared.share(reg)
+    let ok = reg2.with_mutex { mut r => if r.closing { false } else { r.fds.push(fd); true } }
+    if !ok { let _ = FarmOs.fd_close(fd); std.sync.Shared.release_mutex(move reg2); return }
+    let arg = wt_LocalArg { viewer: wt_viewer_share(viewer), fd: fd, cap: cap, control: control, reg: reg2 }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: Option.Some("farm-watch-conn"), stack_bytes: Option.None },
+        { move a => wt_local_entry(move a) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg: a, .. } = move e
+            let wt_LocalArg { viewer: lv, fd: lfd, cap: _c, control: _ctl, reg: lreg } = move a
+            wt_reg_close_owned(move lreg, lfd); wt_viewer_drop(move lv) },
+    }
+}
+priv fn wt_accept_fd(listen_fd: i32, timeout_ms: i32) -> i32 needs { FarmOs } {
+    let fd = FarmOs.unix_accept(listen_fd, timeout_ms)
+    if fd < 0i32 { return -1i32 }
+    if !uds_check_peer_same_user(fd) { let _ = FarmOs.fd_close(fd); return -1i32 }; fd
+}
+
+priv fn wt_policy_hex_match(peer: [u8; 32], list: Vec<str>) -> bool {
+    for i in 0..list.len() { match hex_decode_32(list[i].clone()) { .Ok(a) => if ct_eq_32(a, peer) { return true }, .Err(_) => {} } }; false }
+priv fn wt_peer_farm_role(v: wt_Viewer, peer: [u8; 32]) -> str {
+    for i in 0..v.cfg.policy.farm_peers.len() { match hex_decode_32(v.cfg.policy.farm_peers[i].0.clone()) {
+        .Ok(a) => if ct_eq_32(a, peer) { return v.cfg.policy.farm_peers[i].1.clone() }, .Err(_) => {} } }; "".clone() }
+priv fn wt_peer_known(v: wt_Viewer, peer: [u8; 32]) -> bool {
+    if wt_peer_farm_role(v, peer).len() > 0u64 { return true }; wt_policy_hex_match(peer, v.cfg.policy.control_peers.clone()) }
+priv fn wt_peer_watch(v: wt_Viewer, peer: [u8; 32]) -> bool {
+    let role = wt_peer_farm_role(v, peer); if role == "watch" || role == "farm-admin" { return true }
+    if !v.cfg.is_home && wt_peer_known(v, peer) { return true }; false }
+priv fn wt_peer_control(v: wt_Viewer, peer: [u8; 32]) -> bool {
+    if wt_policy_hex_match(peer, v.cfg.policy.control_peers.clone()) { return true }
+    if v.cfg.is_home && wt_peer_farm_role(v, peer) == "farm-admin" { return true }; false }
+priv fn wt_stream_fill(net: NetHandle, sid: u64, mut acc: Vec<u8>, need: u64,
+  stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    while acc.len() < need {
+        if wt_stop_set(stop) { return false }
+        match net.stream_recv(sid, 100u64) {
+            .Data(bytes) => acc.push_bytes(bytes.view_of()), .Eof => return false, .Reset => return false, .Timeout => {} }
+    }; true }
+priv fn wt_stream_write(net: NetHandle, sid: u64, data: [u8], stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    loop {
+        if wt_stop_set(stop) { return false }
+        match net.stream_try_send(sid, data.to_vec(), false) {
+            .Ok(true) => return true, .Ok(false) => sleep_ms(wt_SLICE_MS), .Err(_) => return false } }
+}
+priv fn wt_stream_wait_close(net: NetHandle, sid: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    let waited = 0u64
+    while waited < wt_PERIOD_MS {
+        if wt_stop_set(stop) { return false }
+        match net.stream_recv(sid, wt_SLICE_MS) { .Eof => return true, .Reset => return true, .Data(_d) => {}, .Timeout => {} }
+        waited = waited + wt_SLICE_MS
+    }; false }
+priv fn wt_stream_err(net: NetHandle, sid: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, id: u32, code: str, msg: str, fix: str) needs { std.sys.Clock } {
+    let _ = wt_stream_write(net, sid, wt_error_frame(id, code, msg, fix).view_of(), stop) }
+
+priv fn wt_remote_serve(net: NetHandle, v: wt_Viewer, sid: u64, peer: [u8; 32]) -> ()
+  needs { std.sys.Clock, std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    if !wt_peer_known(v, peer) { net.stream_reset(sid); return }
+    let acc = Vec.new<u8>()
+    if !wt_stream_fill(net, sid, mut acc, 4u64, v.stop) { net.stream_reset(sid); return }
+    let magic = acc.view_of()
+    if !(magic[0] == 0x42u8 && magic[1] == 0x4bu8 && magic[2] == 0x55u8 && magic[3] == 0x31u8) { net.stream_reset(sid); return }
+    if !wt_stream_fill(net, sid, mut acc, 16u64, v.stop) { net.stream_reset(sid); return }
+    let env = acc.view_of()[4u64..16u64]
+    let op = env[0]; let flags = env[1]; let id = std.bytes.load_u32_le(env, 4u64)
+    let len = std.bytes.load_u32_le(env, 8u64).to_u64()
+    if env[2] != 0u8 || env[3] != 0u8 || flags != 0u8 {
+        wt_stream_err(net, sid, v.stop, id, "SESSION_ERROR", "invalid route", "send an unrouted BKU1 request with flags 0")
+        net.stream_close(sid); return
+    }
+    if !wt_stream_fill(net, sid, mut acc, 16u64 + len, v.stop) { net.stream_reset(sid); return }
+    let body = acc.view_of()[16u64..16u64 + len].to_vec(); let call = wt_Call { op: op, flags: 0u8, id: id, body: body }
+    if op == 0x30u8 {
+        if !wt_peer_watch(v, peer) {
+            wt_stream_err(net, sid, v.stop, id, "PERMISSION_DENIED", "PERMISSION_DENIED", "grant this peer a farm watch role on Home")
+            net.stream_close(sid); return
+        }
+        let seq = 0u64
+        while !wt_stop_set(v.stop) {
+            let upd = wt_viewer_update(v, seq)
+            if upd.len() == 0u64 { break }
+            if !wt_stream_write(net, sid, wt_frame(0xb0u8, id, upd.view_of()).view_of(), v.stop) { break }
+            seq = seq + 1u64
+            if wt_stream_wait_close(net, sid, v.stop) { break }
+        }
+        net.stream_close(sid); return
+    }
+    if op >= 0x20u8 && op <= 0x27u8 {
+        if v.edit_handle == 0u64 {
+            wt_stream_err(net, sid, v.stop, id, "EditUnavailable", "remote edit projects are not configured on this broker",
+                "restart the broker with --edit-project DIR"); net.stream_close(sid); return
+        }
+        let control = wt_peer_control(v, peer); let lend = wt_edit_reply(v, control, call); let off = 0u64
+        while off < lend.len() { let left = lend.len() - off; let n = if left > wt_EDIT_SLICE { wt_EDIT_SLICE } else { left }
+            if !wt_stream_write(net, sid, lend.view_of()[off..off + n], v.stop) { break }; off = off + n }
+        net.stream_close(sid); return
+    }
+    if wt_op_needs_control(op) && !wt_peer_control(v, peer) {
+        wt_stream_err(net, sid, v.stop, id, "PERMISSION_DENIED", "PERMISSION_DENIED", "this peer has no control grant for the session")
+    } else {
+        wt_stream_err(net, sid, v.stop, id, "SESSION_ERROR", "session unavailable or peer denied", "check that the session exists and is granted to this peer")
+    }
+    net.stream_close(sid)
+}
+
+priv fn wt_remote_entry(move a: wt_RemoteArg) needs { std.sys.Clock, std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let wt_RemoteArg { net, viewer, sid, peer } = move a
+    wt_remote_serve(net, viewer, sid, peer); NetHandle.close(move net); wt_viewer_drop(move viewer) }
+priv fn wt_remote_arg_release(move a: wt_RemoteArg) {
+    let wt_RemoteArg { net, viewer, sid: _sid, peer: _peer } = move a; NetHandle.close(move net); wt_viewer_drop(move viewer) }
+priv fn wt_remote_accept_entry(move a: wt_RAArg)
+  needs { std.sys.Clock, std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let wt_RAArg { net, viewer } = move a; let threads = Vec.new_linear<std.sys.Thread<()>>()
+    while !wt_stop_set(viewer.stop) {
+        let _ = wt_reap(mut threads)
+        match net.accept_stream(.Watch, 100u64) {
+            .Some(pair) => {
+                let arg = wt_RemoteArg { net: NetHandle.share(net), viewer: wt_viewer_share(viewer), sid: pair.0, peer: pair.1 }
+                match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: Option.Some("farm-watch-peer"), stack_bytes: Option.None },
+                    { move r => wt_remote_entry(move r) }) {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(e) => { let std.sys.Thread.SpawnError { arg: ra, .. } = move e; wt_remote_arg_release(move ra) },
+                }
+            }, .None => {},
+        }
+    }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    NetHandle.close(move net); wt_viewer_drop(move viewer)
+}
+
+priv fn wt_server_entry(move a: wt_ServerArg)
+  needs { FarmOs, std.sys.Clock, std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let wt_ServerArg { viewer, net, watch_sock, control_sock, wcap, ccap, wl, cl } = move a
+    let reg = std.sync.Shared.new_mutex(wt_Reg { fds: Vec.new<i32>(), closing: false })
+    let ra_opt: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(
+        wt_RAArg { net: NetHandle.share(net), viewer: wt_viewer_share(viewer) },
+        std.sys.Thread.Options { name: Option.Some("farm-watch-peer"), stack_bytes: Option.None },
+        { move r => wt_remote_accept_entry(move r) }) {
+        .Ok(t) => .Some(t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg: ra, .. } = move e
+            let wt_RAArg { net: rn, viewer: rv } = move ra; NetHandle.close(move rn); wt_viewer_drop(move rv); .None },
+    }
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    while !wt_stop_set(viewer.stop) {
+        let _ = wt_reap(mut threads)
+        let fd_w = wt_accept_fd(wl, 0i32)
+        if fd_w >= 0i32 { wt_spawn_local(viewer, fd_w, wcap, false, reg, mut threads); continue }
+        let fd_c = wt_accept_fd(cl, 10i32)
+        if fd_c >= 0i32 { wt_spawn_local(viewer, fd_c, ccap, true, reg, mut threads); continue }
+    }
+    uds_unlink_quiet(watch_sock.clone(), cap_path_for(watch_sock)); uds_unlink_quiet(control_sock.clone(), cap_path_for(control_sock))
+    let _ = FarmOs.fd_close(wl); let _ = FarmOs.fd_close(cl)
+    let fds = reg.with_mutex { mut r => { r.closing = true; std.mem.replace<Vec<i32>>(mut r.fds, Vec.new<i32>()) } }
+    for fd in fds { let _ = FarmOs.fd_shutdown(fd, FOS_SHUT_RDWR); let _ = FarmOs.fd_close(fd) }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    match ra_opt { .Some(t) => std.sys.Thread.join(move t), .None => () }
+    std.sync.Shared.release_mutex(move reg); wt_viewer_close(move viewer); NetHandle.close(move net)
+}
+
+priv fn wt_listen_pair(watch_sock: str, control_sock: str) -> Result<(i32, i32, [u8; 32], [u8; 32]), FarmError>
+  needs { FarmOs, std.sys.Random, std.sys.Fs } {
+    let wcap_path = cap_path_for(watch_sock.clone()); let ccap_path = cap_path_for(control_sock.clone())
+    let (wl, wcap) = match uds_listen_private(watch_sock.clone(), wcap_path.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (cl, ccap) = match uds_listen_private(control_sock.clone(), ccap_path.clone()) {
+        .Ok(v) => v, .Err(e) => { let _ = FarmOs.fd_close(wl); uds_unlink_quiet(watch_sock, wcap_path); return .Err(e) } }
+    .Ok((wl, cl, wcap, ccap))
+}
+priv fn wt_open_edits(cfg: WatchCfg) -> Result<wt_Edits, FarmError>
+  needs { std.sys.Env, std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let roots = if cfg.edit_projects.len() > 0u64 { cfg.edit_projects.clone() } else { cfg.policy.edit_projects.clone() }
+    let hub = ba_remote_edit.EditHub.new(); let handle = 0u64
+    if roots.len() > 0u64 {
+        let host = try { fos_hostname()? } catch { _ => "farm" }; let ro = cfg.read_only || cfg.policy.read_only
+        let res: Result<u64, ba_remote_edit.RemoteEditError> = try { .Ok(hub.open(roots, ro, host)?) } catch { e => .Err(e) }
+        match res { .Ok(v) => handle = v, .Err(e) => return .Err(farm_err_at(.Invalid, e.message, "watch edits",
+            "pass existing absolute edit project directories and check permissions")) }
+    }
+    .Ok(wt_Edits { hub: std.sync.Shared.new_mutex(move hub), handle: handle })
+}
+priv fn wt_server_arg_release(move a: wt_ServerArg) needs { FarmOs, std.sys.Fs } {
+    let wt_ServerArg { viewer, net, watch_sock, control_sock, wcap: _wc, ccap: _cc, wl, cl } = move a
+    uds_unlink_quiet(watch_sock.clone(), cap_path_for(watch_sock)); uds_unlink_quiet(control_sock.clone(), cap_path_for(control_sock))
+    let _ = FarmOs.fd_close(wl); let _ = FarmOs.fd_close(cl); wt_viewer_close(move viewer); NetHandle.close(move net) }
+priv fn wt_spawn_watch(move cfg: WatchCfg, move home: Option<std.sync.Shared<std.sync.Mutex<BrokerState>>>,
+  move snap: Option<std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>>, move net: NetHandle,
+  move stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<std.sys.Thread<()>, FarmError>
+  needs { FarmOs, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let watch_sock = cfg.paths.watch_path(); let control_sock = cfg.paths.control_path()
+    let (wl, cl, wcap, ccap) = match wt_listen_pair(watch_sock.clone(), control_sock.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            match home { .Some(sh) => std.sync.Shared.release_mutex(move sh), .None => () }
+            match snap { .Some(sh) => std.sync.Shared.release_mutex(move sh), .None => () }
+            NetHandle.close(move net); std.sync.Shared.release_atomic(move stop); return .Err(e) } }
+    let ed = match wt_open_edits(cfg.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            uds_unlink_quiet(watch_sock.clone(), cap_path_for(watch_sock)); uds_unlink_quiet(control_sock.clone(), cap_path_for(control_sock))
+            let _ = FarmOs.fd_close(wl); let _ = FarmOs.fd_close(cl)
+            match home { .Some(sh) => std.sync.Shared.release_mutex(move sh), .None => () }
+            match snap { .Some(sh) => std.sync.Shared.release_mutex(move sh), .None => () }
+            NetHandle.close(move net); std.sync.Shared.release_atomic(move stop); return .Err(e) } }
+    let viewer = wt_Viewer { cfg: cfg, home: home, snap: snap, stop: stop, edits: ed.hub, edit_handle: ed.handle }
+    let arg = wt_ServerArg { viewer: viewer, net: net, watch_sock: watch_sock, control_sock: control_sock, wcap: wcap, ccap: ccap, wl: wl, cl: cl }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: Option.Some("farm-watch"), stack_bytes: Option.None },
+        { move a => wt_server_entry(move a) }) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg: a, .. } = move e; wt_server_arg_release(move a); .Err(farm_err(.Other, "cannot start farm watch thread")) } }
+}
+pub fn watch_spawn_home(cfg: WatchCfg, broker: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  net: NetHandle, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<std.sys.Thread<()>, FarmError>
+  needs { FarmOs, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let home_opt: Option<std.sync.Shared<std.sync.Mutex<BrokerState>>> = .Some(std.sync.Shared.share(broker))
+    let snap_opt: Option<std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>> = .None
+    wt_spawn_watch(cfg.clone(), move home_opt, move snap_opt, move NetHandle.share(net), move std.sync.Shared.share(stop))
+}
+pub fn watch_spawn_worker(cfg: WatchCfg, snap: std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>,
+  net: NetHandle, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<std.sys.Thread<()>, FarmError>
+  needs { FarmOs, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let home_opt: Option<std.sync.Shared<std.sync.Mutex<BrokerState>>> = .None
+    let snap_opt: Option<std.sync.Shared<std.sync.Mutex<WorkerStatusSnap>>> = .Some(std.sync.Shared.share(snap))
+    wt_spawn_watch(cfg.clone(), move home_opt, move snap_opt, move NetHandle.share(net), move std.sync.Shared.share(stop))
+}
