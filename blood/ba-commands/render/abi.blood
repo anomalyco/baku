@@ -28,6 +28,7 @@ pub struct RenderOverrides {
     pub tile_size: Option<i32>
     pub view_matrix: Option<[f32; 16]>
     pub proj_matrix: Option<[f32; 16]>
+    pub encode: bool = true
 }
 
 pub struct RenderedFrame {
@@ -331,6 +332,8 @@ pub fn native_render_one(mut ctx: ba_commands.state.CommandContext, ov: RenderOv
     if ctx.is_cancelled() {
         return .Err(ba_commands.render.denoise.cancelled_render())
     }
+    let base_doc_gen = ctx.engine.doc_gen
+    let base_authored_rev = ctx.engine.authored_rev_val
     let cp = ctx.engine.checkpoint()
     let eff_name: str = if ov.engine == "EEVEE" { "BLENDER_EEVEE" } else { ov.engine.clone() }
     match admit_render(ctx, eff_name) {
@@ -348,6 +351,8 @@ pub fn native_render_one(mut ctx: ba_commands.state.CommandContext, ov: RenderOv
             return .Err(e)
         }
     }
+    ctx.engine.doc_gen = base_doc_gen
+    ctx.engine.authored_rev_val = base_authored_rev
     let cam_tuple = if ov.view_matrix is .Some(_) && ov.camera is .None {
         (Option<str>.None, "view", false)
     } else {
@@ -1032,7 +1037,11 @@ priv fn render_body(
         }
     }
     let passes_vec = effective_passes.clone()
-    let encoded = encode_render_output(out, ov.file_format, passes_vec.view_of(), color, is_preview)?
+    let encoded: Vec<u8> = if ov.encode {
+        encode_render_output(out, ov.file_format, passes_vec.view_of(), color, is_preview)?
+    } else {
+        Vec.new<u8>()
+    }
     let camera_name: str = match cam_opt {
         .Some(c) => c.clone(),
         .None => "",

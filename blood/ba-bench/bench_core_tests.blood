@@ -580,3 +580,89 @@ test "baimaging scanline exr decodes in bench and commands img codec" {
         }
     }
 }
+
+test "workbench_render_cache_serves_animated_frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba_bench_frm")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let eng = BenchEngine.init_default(false)?
+        defer { eng.close() }
+        let _build = build_toy_scene(mut eng)?
+        let toy = native_scene_find_object(eng.scene_handle, "Toy_00")?
+        native_scene_key_loc(eng.scene_handle, toy, 1u32, -2.4f32, 0.0f32, 0.35f32)?
+        native_scene_key_loc(eng.scene_handle, toy, 11u32, 2.4f32, 0.0f32, 0.35f32)?
+        eng.scene_dirty = true
+        let p1 = std.json.object()
+        p1.push("path", j_str(path_join(out, "f1.png")))
+        p1.push("preset", j_str("workbench"))
+        p1.push("frame", j_i64(1i64))
+        p1.push("width", j_i64(160i64))
+        p1.push("height", j_i64(90i64))
+        p1.push("samples", j_i64(2i64))
+        p1.push("attach", j_str("none"))
+        let p2 = std.json.object()
+        p2.push("path", j_str(path_join(out, "f11.png")))
+        p2.push("preset", j_str("workbench"))
+        p2.push("frame", j_i64(11i64))
+        p2.push("width", j_i64(160i64))
+        p2.push("height", j_i64(90i64))
+        p2.push("samples", j_i64(2i64))
+        p2.push("attach", j_str("none"))
+        let r1 = eng.dispatch("render.frame", p1.clone().finish())?
+        let r1b = eng.dispatch("render.frame", p1.clone().finish())?
+        let r2 = eng.dispatch("render.frame", p2.finish())?
+        let r3 = eng.dispatch("render.frame", p1.finish())?
+        let h1 = j_str_at(r1, "sha256") ?? ""
+        let h1b = j_str_at(r1b, "sha256") ?? ""
+        let h2 = j_str_at(r2, "sha256") ?? ""
+        let h3 = j_str_at(r3, "sha256") ?? ""
+        assert h1.len() > 0u64 && h1 == h1b && h2.len() > 0u64 && h1 != h2 && h3 == h1
+    }
+}
+
+test "contact_sheet_workbench_respects_animated_frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba_bench_sheet_anim")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let eng = BenchEngine.init_default(false)?
+        defer { eng.close() }
+        let _build = build_toy_scene(mut eng)?
+        let toy = native_scene_find_object(eng.scene_handle, "Toy_00")?
+        native_scene_key_loc(eng.scene_handle, toy, 1u32, -2.4f32, 0.0f32, 0.35f32)?
+        native_scene_key_loc(eng.scene_handle, toy, 11u32, 2.4f32, 0.0f32, 0.35f32)?
+        eng.scene_dirty = true
+        let sheet_a = path_join(out, "sheet_a.png")
+        let pa = std.json.object()
+        pa.push("path", j_str(sheet_a))
+        pa.push("preset", j_str("workbench"))
+        pa.push("frames", j_i64_vec([1i64]))
+        pa.push("tile_width", j_i64(160i64))
+        pa.push("tile_height", j_i64(90i64))
+        pa.push("samples", j_i64(2i64))
+        pa.push("detail", j_bool(true))
+        let ra = eng.dispatch("render.contact_sheet", pa.finish())?
+        let sheet_b = path_join(out, "sheet_b.png")
+        let pb = std.json.object()
+        pb.push("path", j_str(sheet_b))
+        pb.push("preset", j_str("workbench"))
+        pb.push("frames", j_i64_vec([11i64]))
+        pb.push("tile_width", j_i64(160i64))
+        pb.push("tile_height", j_i64(90i64))
+        pb.push("samples", j_i64(2i64))
+        pb.push("detail", j_bool(true))
+        let rb = eng.dispatch("render.contact_sheet", pb.finish())?
+        assert (j_str_at(ra, "engine") ?? "") == "BLENDER_WORKBENCH"
+        assert (j_str_at(rb, "engine") ?? "") == "BLENDER_WORKBENCH"
+        assert (j_i64_at(ra, "anim_frames_rendered") ?? 0i64) == 1i64
+        assert (j_i64_at(rb, "anim_frames_rendered") ?? 0i64) == 1i64
+        assert fs_is_file(sheet_a)
+        assert fs_is_file(sheet_b)
+        let ba = fs_read(sheet_a)?
+        let bb = fs_read(sheet_b)?
+        assert !bytes_eq(ba.view_of(), bb.view_of())
+    }
+}

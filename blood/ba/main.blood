@@ -57,6 +57,40 @@ fn capture_farm_env() -> Result<ba_farm.FarmEnv, ba_farm.FarmError>
     }
 }
 
+priv fn cli_cmd_is_gpu_free(cmd: str) -> bool {
+    if cmd == "-V" || cmd == "--version" || cmd == "version" ||
+        cmd == "-h" || cmd == "--help" || cmd == "help" ||
+        cmd == "guide" || cmd == "describe" || cmd == "commands" ||
+        cmd == "search" || cmd == "changelog" || cmd == "update" ||
+        cmd == "daemon" || cmd == "session.list" || cmd == "session.status" ||
+        cmd == "status" || cmd == "lint" ||
+        cmd == "tasks" || cmd == "mcp" || cmd == "worker" ||
+        cmd == "farm" || cmd == "observe" || cmd == "ext" ||
+        cmd == "image" || cmd == "texture" || cmd == "cloth" ||
+        cmd == "softbody" || cmd == "edit" || cmd == "diff" {
+        return true
+    }
+    if std.text.starts_with(cmd, "session.") ||
+        std.text.starts_with(cmd, "config.") ||
+        std.text.starts_with(cmd, "job.") ||
+        std.text.starts_with(cmd, "snapshot.") ||
+        std.text.starts_with(cmd, "scene.") ||
+        std.text.starts_with(cmd, "schema.") ||
+        std.text.starts_with(cmd, "anim.") ||
+        std.text.starts_with(cmd, "rig.") ||
+        std.text.starts_with(cmd, "mocap.") ||
+        std.text.starts_with(cmd, "mesh.") ||
+        std.text.starts_with(cmd, "asset.") ||
+        std.text.starts_with(cmd, "export.") ||
+        std.text.starts_with(cmd, "image.") ||
+        std.text.starts_with(cmd, "texture.") ||
+        std.text.starts_with(cmd, "camera.") ||
+        cmd == "spatial.clearance" || cmd == "spatial.section" || cmd == "spatial.lasso" {
+        return true
+    }
+    false
+}
+
 pub fn cli_args_may_need_gpu(argv: [str]) -> bool {
     let i: u64 = 0u64
     let cmd_seen = false
@@ -88,15 +122,7 @@ pub fn cli_args_may_need_gpu(argv: [str]) -> bool {
     if !cmd_seen || cmd.is_empty() {
         return false
     }
-    if cmd == "-V" || cmd == "--version" || cmd == "version" ||
-        cmd == "-h" || cmd == "--help" || cmd == "help" ||
-        cmd == "guide" || cmd == "describe" || cmd == "commands" ||
-        cmd == "search" || cmd == "changelog" || cmd == "update" ||
-        cmd == "daemon" || cmd == "session.list" || cmd == "status" ||
-        cmd == "tasks" || cmd == "mcp" || cmd == "worker" ||
-        cmd == "farm" || cmd == "observe" || cmd == "ext" ||
-        cmd == "image" || cmd == "texture" || cmd == "cloth" ||
-        cmd == "softbody" {
+    if cli_cmd_is_gpu_free(cmd) {
         return false
     }
     true

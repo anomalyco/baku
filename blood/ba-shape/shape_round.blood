@@ -2,42 +2,63 @@
 // meet at the same vertices. One division produces a straight chamfer.
 namespace ba_shape.round
 
-priv fn rd_format_strictly_below(limit: f64) -> str {
-    if !(std.f64.is_finite(limit) && limit > 0.0f64) {
-        return "0"
-    }
-    let exp = std.f64.floor(std.f64.log10(limit)).to_i32()
-    let scale = std.f64.pow(10.0f64, (3i32 - exp).to_f64())
-    let floored = std.f64.floor(limit * scale) / scale
-    if floored >= limit || floored.to_f32() >= limit.to_f32() {
-        let adjusted = std.f64.max(std.f64.floor(limit * scale) - 1.0f64, 0.0f64)
-        floored = adjusted / scale
-    }
-    let dec_raw = 3i32 - exp
-    let decimals = if dec_raw < 0i32 {
-        0i32
-    } else if dec_raw > 8i32 {
-        8i32
-    } else {
-        dec_raw
-    }
-    let formatted = std.text.fmt_f64_fixed(floored, decimals.to_u64())
-    if std.text.contains(formatted, ".") {
-        let end = formatted.len()
-        while end > 0u64 && formatted.byte(end - 1u64) == 48u8 {
-            end -= 1u64
+@derive(Copy, Eq, Hash)
+priv struct RdPosKey {
+    priv x: u32 = 0
+    priv y: u32 = 0
+    priv z: u32 = 0
+}
+
+priv fn rd_pos_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn rd_weld_exact(g: ba_shape.Geometry) -> ba_shape.Geometry {
+    let n = g.positions.len()
+    let seen = Map.new<RdPosKey, u32>()
+    let map = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let p = g.positions[i]
+        let key = RdPosKey {
+            x: rd_pos_bits(p[0u64]),
+            y: rd_pos_bits(p[1u64]),
+            z: rd_pos_bits(p[2u64]),
         }
-        if end > 0u64 && formatted.byte(end - 1u64) == 46u8 {
-            end -= 1u64
+        match seen.lookup(key) {
+            .Some(j) => map.push(j),
+            .None => {
+                seen.insert(key, i.to_u32())
+                map.push(i.to_u32())
+            },
         }
-        if end == 0u64 {
-            "0"
-        } else {
-            formatted[0u64..end].clone()
-        }
-    } else {
-        formatted
     }
+    let rep_new = Vec.filled<u32>(n, 4294967295u32)
+    let out = ba_shape.Geometry.new()
+    for t in 0u64..g.indices.len() {
+        let tri_in = g.indices[t]
+        let ids = [
+            map[tri_in[0u64].to_u64()].to_u64(),
+            map[tri_in[1u64].to_u64()].to_u64(),
+            map[tri_in[2u64].to_u64()].to_u64(),
+        ]
+        if ids[0u64] == ids[1u64] || ids[1u64] == ids[2u64] || ids[0u64] == ids[2u64] {
+            continue
+        }
+        let tri = [0u32, 0u32, 0u32]
+        let k = 0u64
+        while k < 3u64 {
+            let rk = ids[k]
+            if rep_new[rk] == 4294967295u32 {
+                let id = out.positions.len().to_u32()
+                rep_new[rk] = id
+                out.positions.push(g.positions[rk])
+            }
+            tri[k] = rep_new[rk]
+            k += 1u64
+        }
+        out.indices.push([tri[0u64], tri[1u64], tri[2u64]])
+    }
+    out
 }
 
 priv fn rd_face(mut g: ba_shape.Geometry, t: [u32; 3], normal: math.Vec3) {
@@ -106,8 +127,10 @@ pub fn rounded(g: ba_shape.Geometry, r: f32, n: u64) -> ba_shape.Geometry fails 
     let half = math.Vec3.scale(math.Vec3.sub(hi, lo), 0.5f32)
     let limit = ba_shape.v3_min_elem(half)
     let inner = math.Vec3.sub(half, math.Vec3.splat(r))
-    if ba_shape.v3_min_elem(inner) <= 0.0f32 {
-        let safe = rd_format_strictly_below(limit.to_f64())
+    let min_inner = ba_shape.v3_min_elem(inner)
+    if min_inner < 0.0f32 {
+        let safe = ""
+        safe.push_f32_shortest(limit)
         let r_str = ""
         r_str.push_f32_shortest(r)
         fail ba_shape.err("the bevel width ${r_str} is wider than half the shortest side (max safe width ${safe}) | fix: pass at most ${safe}")
@@ -182,6 +205,9 @@ pub fn rounded(g: ba_shape.Geometry, r: f32, n: u64) -> ba_shape.Geometry fails 
             rd_face(mut out, [a, b, c], normal)
             rd_face(mut out, [a, c, d], normal)
         }
+    }
+    if min_inner == 0.0f32 {
+        return rd_weld_exact(out)
     }
     out
 }

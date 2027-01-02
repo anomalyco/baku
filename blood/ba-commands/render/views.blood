@@ -76,6 +76,7 @@ pub struct DocSnapshot {
     pub snap_rev: u64
     pub eval_dirty: bool
     pub pending_animated_writes: Vec<std.json.Value>
+    pub cached_snap: Option<ba_commands.dom.Snapshot>
 }
 
 priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
@@ -1909,6 +1910,7 @@ priv fn doc_snapshot(e: ba_commands.dom.NativeEngine) -> DocSnapshot {
         snap_rev: e.snap_rev,
         eval_dirty: e.eval_dirty,
         pending_animated_writes: e.pending_animated_writes.clone(),
+        cached_snap: e.cached_snap.clone(),
     }
 }
 
@@ -1922,7 +1924,7 @@ priv fn restore_doc_snapshot(
     eng.snap_rev = snap.snap_rev
     eng.eval_dirty = snap.eval_dirty
     eng.pending_animated_writes = snap.pending_animated_writes.clone()
-    eng.cached_snap = .None
+    eng.cached_snap = snap.cached_snap.clone()
 }
 
 priv fn capture_named_after_anim(

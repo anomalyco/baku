@@ -5681,3 +5681,114 @@ test "overlay ballistic cloud inherits collection membership from collection tab
     }
     assert has_child
 }
+
+test "scene_assign supports point clouds and curve strands" {
+    provide { std.Unsafe, FfiOs } {
+        let h = overlay_model_tests_engine_scene()?
+        let mat_a = overlay_model_tests_add_material(h, "AssignA")?
+        let mat_b = overlay_model_tests_add_material(h, "AssignB")?
+
+        let pc_pos = Vec.new<f32>()
+        pc_pos.push(0.0f32)
+        pc_pos.push(0.0f32)
+        pc_pos.push(0.0f32)
+        pc_pos.push(1.0f32)
+        pc_pos.push(0.0f32)
+        pc_pos.push(0.0f32)
+        let pc_rad = Vec.new<f32>()
+        pc_rad.push(0.1f32)
+        pc_rad.push(0.2f32)
+        let pc_pos_ptr = overlay_model_tests_alloc_f32(pc_pos.view_of())
+        defer FfiOs.free(pc_pos_ptr)
+        let pc_rad_ptr = overlay_model_tests_alloc_f32(pc_rad.view_of())
+        defer FfiOs.free(pc_rad_ptr)
+        let pc_nm = overlay_model_tests_cstr("AssignCloud")
+        defer FfiOs.free(pc_nm)
+        let out = overlay_model_tests_alloc_zero(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_point_cloud(h, pc_nm, pc_pos_ptr, pc_rad_ptr, 2u64, out)?
+        let pc_id = raw_read_u32(out)
+        impl_ba_scene_assign(h, pc_id, mat_a)?
+        let (i1, b1, st1) = scene_take(h)?
+        let .Some(oi1) = st1.find_object_idx(pc_id) else {
+            scene_put(i1, b1, move st1)
+            assert false
+            return
+        }
+        let pc_obj1 = st1.objects[oi1].clone()
+        let .Some(did1) = pc_obj1.data_id else {
+            scene_put(i1, b1, move st1)
+            assert false
+            return
+        }
+        let .Some(pi1) = st1.find_pointcloud_idx(did1) else {
+            scene_put(i1, b1, move st1)
+            assert false
+            return
+        }
+        let pc_data1 = st1.pointclouds[pi1].clone()
+        scene_put(i1, b1, move st1)
+        assert pc_obj1.kind == BA_OBJ_POINTCLOUD
+        assert pc_obj1.materials.len() == 1u64 && pc_obj1.materials[0u64] == mat_a
+        assert pc_data1.materials.len() == 1u64 && pc_data1.materials[0u64] == mat_a
+
+        impl_ba_scene_assign(h, pc_id, mat_b)?
+        let (i2, b2, st2) = scene_take(h)?
+        let .Some(oi2) = st2.find_object_idx(pc_id) else {
+            scene_put(i2, b2, move st2)
+            assert false
+            return
+        }
+        let pc_obj2 = st2.objects[oi2].clone()
+        let .Some(did2) = pc_obj2.data_id else {
+            scene_put(i2, b2, move st2)
+            assert false
+            return
+        }
+        let .Some(pi2) = st2.find_pointcloud_idx(did2) else {
+            scene_put(i2, b2, move st2)
+            assert false
+            return
+        }
+        let pc_data2 = st2.pointclouds[pi2].clone()
+        scene_put(i2, b2, move st2)
+        assert pc_obj2.materials.len() == 1u64 && pc_obj2.materials[0u64] == mat_b
+        assert pc_data2.materials.len() == 1u64 && pc_data2.materials[0u64] == mat_b
+
+        let pts = Vec.new<[f32; 3]>()
+        pts.push([0.0f32, 0.0f32, 0.0f32])
+        pts.push([0.0f32, 0.0f32, 1.0f32])
+        let radii = Vec.new<f32>()
+        radii.push(0.01f32)
+        radii.push(0.01f32)
+        let offsets = Vec.new<u32>()
+        offsets.push(0u32)
+        offsets.push(2u32)
+        let empty_uv = Vec.new<[f32; 2]>()
+        assert overlay_model_tests_add_curves_code(h, "AssignStrands", mat_a, pts.view_of(), radii.view_of(), offsets.view_of(), 1u64, empty_uv.view_of(), out) == BA_OK
+        let curve_id = raw_read_u32(out)
+        impl_ba_scene_assign(h, curve_id, mat_b)?
+        let (i3, b3, st3) = scene_take(h)?
+        let .Some(oi3) = st3.find_object_idx(curve_id) else {
+            scene_put(i3, b3, move st3)
+            assert false
+            return
+        }
+        let curve_obj = st3.objects[oi3].clone()
+        let .Some(did3) = curve_obj.data_id else {
+            scene_put(i3, b3, move st3)
+            assert false
+            return
+        }
+        let .Some(ci3) = st3.find_curve_idx(did3) else {
+            scene_put(i3, b3, move st3)
+            assert false
+            return
+        }
+        let curve_data = st3.curves[ci3].clone()
+        scene_put(i3, b3, move st3)
+        assert curve_obj.kind == BA_OBJ_CURVES
+        assert curve_obj.materials.len() == 1u64 && curve_obj.materials[0u64] == mat_b
+        assert curve_data.material == mat_b
+    }
+}

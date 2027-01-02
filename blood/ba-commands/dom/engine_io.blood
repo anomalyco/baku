@@ -4597,6 +4597,7 @@ pub fn NativeEngine.file_open(mut e: NativeEngine, path: str) -> Result<i32, Shi
     e.file_path_val = next.file_path_val
     e.file_gen = next.file_gen
     e.doc_gen = next.doc_gen
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
     e.eval_dirty = true
     e.cached_save_rev = 0u64
     e.cached_save_bytes = Vec.new<u8>()
@@ -4641,6 +4642,7 @@ pub fn NativeEngine.file_open_copy_with_home(mut e: NativeEngine, path: str, doc
     e.file_path_val = home
     e.file_gen = next.file_gen
     e.doc_gen = next.doc_gen
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
     e.eval_dirty = true
     e.cached_save_rev = 0u64
     e.cached_save_bytes = Vec.new<u8>()

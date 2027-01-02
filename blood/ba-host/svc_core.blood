@@ -276,8 +276,19 @@ priv fn sc_apply_cycles_cfg(mut ce: ba_core.dom.NativeEngine, cfg: ba_commands.d
     let _ = ce.rna_set_i32("scene.render.resolution_percentage", 100i32)
     let _ = ce.rna_set_bool("scene.render.film_transparent", cfg.film_transparent)
     let _ = ce.rna_set_i32("scene.cycles.seed", cfg.seed)
+    if cfg.samples > 0u32 {
+        let _ = ce.rna_set_i32("scene.cycles.samples", cfg.samples.to_i32())
+    }
+    if cfg.device == "CPU" || cfg.device.len() == 0u64 {
+        let _ = ce.rna_set_str("scene.cycles.device", "CPU")
+    } else {
+        let _ = ce.rna_set_str("scene.cycles.device", "GPU")
+    }
     let _ = ce.rna_set_bool("scene.cycles.use_adaptive_sampling", cfg.adaptive_sampling)
     let _ = ce.rna_set_f64("scene.cycles.adaptive_threshold", cfg.adaptive_threshold.to_f64())
+    if cfg.engine.len() > 0u64 {
+        let _ = ce.rna_set_str("scene.render.engine", cfg.engine.clone())
+    }
     if cfg.tile_size > 0i32 {
         let _ = ce.rna_set_i32("scene.cycles.tile_size", cfg.tile_size)
     }
@@ -2799,6 +2810,17 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         }
         let handle = pair.0
         let ce = pair.1
+        let want_f = ba_commands.dom.NativeEngine.frame(e)
+        let want_sf = ba_commands.dom.NativeEngine.subframe(e)
+        if ba_core.dom.NativeEngine.frame(ce) != want_f || std.f32.to_bits(ba_core.dom.NativeEngine.subframe(ce)) != std.f32.to_bits(want_sf) {
+            match ce.frame_set_subframe(want_f, want_sf) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    sc_release_core(handle, move ce, dg, ar)
+                    return .Err(sc_core_shim(err))
+                },
+            }
+        }
         let cp_opt = match sc_prepare_camera(mut ce, settings.camera.clone(), settings.view_matrix, settings.proj_matrix, settings.width, settings.height) {
             .Ok(v) => v,
             .Err(err) => {
@@ -2838,8 +2860,25 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
             sc_release_core(handle, move ce, dg, ar)
             return .Err(ba_commands.dom.ShimError.invalid("GPU rendering is disabled for this session"))
         }
+        let want_f = ba_commands.dom.NativeEngine.frame(e)
+        let want_sf = ba_commands.dom.NativeEngine.subframe(e)
+        if ba_core.dom.NativeEngine.frame(ce) != want_f || std.f32.to_bits(ba_core.dom.NativeEngine.subframe(ce)) != std.f32.to_bits(want_sf) {
+            match ce.frame_set_subframe(want_f, want_sf) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    sc_release_core(handle, move ce, dg, ar)
+                    return .Err(sc_core_shim(err))
+                },
+            }
+        }
         let cp = ce.checkpoint()
         sc_apply_cycles_cfg(mut ce, cfg.clone())
+        if cfg.denoiser.len() == 0u64 {
+            match e.active_scene_data() {
+                .Ok(sc) => if sc.render.cycles_denoiser.len() > 0u64 { let _ = ce.rna_set_str("scene.cycles.denoiser", sc.render.cycles_denoiser.clone()) },
+                .Err(_) => (),
+            }
+        }
         let _cam_cp = match sc_prepare_camera(mut ce, cfg.camera.clone(), cfg.view_matrix, cfg.proj_matrix, cfg.width, cfg.height) {
             .Ok(v) => v,
             .Err(err) => {

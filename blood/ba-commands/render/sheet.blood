@@ -2160,14 +2160,16 @@ priv fn render_scene_tile_raw(
     engine: Option<str>,
     simplify: i32,
     camera: Option<str>,
+    device: view str,
+    preset: view str,
 ) -> Result<ba_commands.codec.img.Rgba8, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let ov = ba_commands.render.abi.RenderOverrides {
-        preset: "CYCLES",
+        preset: preset.to_owned(),
         engine: match engine {
             .Some(e) => e.clone(),
             .None => "CYCLES",
         },
-        device: "CPU",
+        device: device.to_owned(),
         width: width,
         height: height,
         percentage: 100i32,
@@ -2190,6 +2192,7 @@ priv fn render_scene_tile_raw(
         tile_size: Option.None,
         view_matrix: Option.None,
         proj_matrix: Option.None,
+        encode: false,
     }
     let out_dir = ctx.state.scratch_dir.clone()
     let rf = ba_commands.render.abi.native_render_one(mut ctx, ov, out_dir)?
@@ -2210,6 +2213,8 @@ priv fn render_one_sheet_tile(
     simplify: i32,
     camera: Option<str>,
     view: Option<ba_commands.render.views.View>,
+    device: view str,
+    preset: view str,
 ) -> Result<(ba_commands.codec.img.Rgba8, Option<std.json.Value>), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let has_view = match view {
         .Some(_) => true,
@@ -2246,6 +2251,8 @@ priv fn render_one_sheet_tile(
                     engine.clone(),
                     simplify,
                     camera.clone(),
+                    device,
+                    preset,
                 )
                 let img = match img_res {
                     .Ok(i) => i,
@@ -2282,6 +2289,8 @@ priv fn render_one_sheet_tile(
         engine,
         simplify,
         camera.clone(),
+        device,
+        preset,
     )?
     let meta: Option<std.json.Value> = match ba_commands.render.views.capture(
         mut ctx.engine,
@@ -2678,6 +2687,10 @@ priv fn scene_sheet_go(
         .Some(s) => s.clone(),
         .None => scene_engine.clone(),
     }
+    let device_req: str = match ba_commands.jv.text_opt(p, "device")? {
+        .Some(d) => d.clone(),
+        .None => "AUTO",
+    }
     let cache_enabled = match shot_plan_opt {
         .Some(_) => !isolation_active && ba_commands.jv.flag(p, "cache", true)?,
         .None => false,
@@ -2867,6 +2880,8 @@ priv fn scene_sheet_go(
                     simplify,
                     camera_opt.clone(),
                     view_opt.clone(),
+                    device_req,
+                    mode,
                 )?
                 let t1 = std.sys.Clock.now()
                 warmup_render_ms = .Some(ba_commands.jv.round2(ba_commands.jv.ns_to_ms(
@@ -2884,6 +2899,8 @@ priv fn scene_sheet_go(
                 simplify,
                 camera_opt.clone(),
                 view_opt,
+                device_req,
+                mode,
             )?
             let t1 = std.sys.Clock.now()
             per_frame_times.push(ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(t0, t1)))
