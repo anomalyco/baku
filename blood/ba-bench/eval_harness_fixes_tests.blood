@@ -114,7 +114,17 @@ done
     assert !oc_loops_over_frames(r##"for f in 0 3 6; do ba render.frame --frame $f --path f.png; done"##)
     assert !oc_loops_over_frames(r##"for f in 0 11 12 24; do ba render.frame --frame $f --path f.png; done"##)
     assert !oc_loops_over_frames(r##"for f in 1 2 3 4; do ba render.frame --frame 1 --path f.png; done"##)
-    assert !oc_loops_over_frames(r##"for ((f=0; f<3; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=0; f<3; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=1; f<=6; f+=5)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=0; f<=6; f+=6)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=6; f>=1; f-=5)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=1; f<=6; f=f+5)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; ++f)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=0; f<=6; f+=2)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=N; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; f+=0)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; f-=1)); do ba render.frame --frame $f --path f.png; done"##)
     assert !oc_loops_over_frames(r##"while true; do ba render.frame --frame 1 --path f.png; sleep 1; done"##)
     assert !oc_loops_over_frames(r##"for f in 1 2 3 4; do ba describe render.frame --frame $f; done"##)
     assert !oc_loops_over_frames(r##"ba describe render.frame --frame 1"##)
@@ -232,5 +242,65 @@ test "process_args_environ_parser_classifies_unified_ba_and_scopes_needles" {
         let zombie_stat = ock_parse_proc_stat("4243 (ba worker) Z 99 1 0 0 -1 0 0 0\n")
         assert zombie_stat.0 == .Some(99u32)
         assert zombie_stat.1
+    }
+}
+test "process_needle_matching_requires_path_component_boundaries" {
+    provide { std.sys.Host } {
+        let dir1 = "/tmp/ba-ev-1234-1"
+        // Exact and descendant paths match on component boundaries.
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1", dir1)
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1/sockets/a.sock", dir1)
+        assert ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1", dir1)
+        assert ock_field_matches_dir("--socket=/tmp/ba-ev-1234-1/sockets/a.sock", dir1)
+        assert ock_field_matches_dir("PATH=/tmp/ba-ev-1234-10:/tmp/ba-ev-1234-1/bin", dir1)
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1/", dir1)
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1", "/tmp/ba-ev-1234-1/")
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1", "/tmp/ba-ev-1234-1//")
+
+        // Prefix/suffix siblings for unpadded job indices must not match.
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-10", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-10", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-10/sockets/a.sock", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-11", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-et-1234-1", "/tmp/ba-et-1234-11")
+        assert !ock_field_matches_dir("/tmp/ba-et-1234-11", "/tmp/ba-et-1234-1")
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1_foo", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1.bak", dir1)
+        assert !ock_field_matches_dir("/other/tmp/ba-ev-1234-1", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-10:/tmp/ba-ev-1234-11", dir1)
+
+        // Empty and root needles never match anything.
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1", "")
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1", "/")
+        assert !ock_field_matches_dir("/usr/bin/ba", "/")
+        assert !ock_field_matches_dir("", "")
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1"], [""])
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1"], ["/"])
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1"], [])
+
+        // Process-level argv/env scoping across concurrent trial indices.
+        let needles1 = Vec.new<str>()
+        ock_add_path_needles(mut needles1, "/tmp/ba-ev-1234-1/runtime", true)
+        let env10: Vec<str> = ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-10/runtime", "HOME=/root"]
+        assert !ock_proc_matches_needles(["ba-daemon"], env10.view_of(), needles1.view_of())
+        let env1: Vec<str> = ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1/runtime", "HOME=/root"]
+        assert ock_proc_matches_needles(["ba-daemon"], env1.view_of(), needles1.view_of())
+        let argv10: Vec<str> = ["/usr/bin/ba", "--render-worker", "--runtime-dir", "/tmp/ba-ev-1234-10/runtime"]
+        assert !ock_proc_matches_needles(argv10.view_of(), [], needles1.view_of())
+        let argv1: Vec<str> = ["/usr/bin/ba", "--render-worker", "--runtime-dir", "/tmp/ba-ev-1234-1/runtime"]
+        assert ock_proc_matches_needles(argv1.view_of(), [], needles1.view_of())
+        let env10b: Vec<str> = ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-11/runtime"]
+        assert !ock_proc_matches_needles(["ba-daemon"], env10b.view_of(), needles1.view_of())
+
+        // macOS /private/tmp and /private/var aliases obey the same boundaries.
+        let mac1 = Vec.new<str>()
+        ock_add_path_needles(mut mac1, "/tmp/ba-ev-1234-1", true)
+        assert ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/tmp/ba-ev-1234-1/runtime"], mac1.view_of())
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/tmp/ba-ev-1234-10/runtime"], mac1.view_of())
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/tmp/ba-ev-1234-11/runtime"], mac1.view_of())
+        let var1 = Vec.new<str>()
+        ock_add_path_needles(mut var1, "/var/tmp/ba-ev-1234-1", true)
+        assert ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/var/tmp/ba-ev-1234-1"], var1.view_of())
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/var/tmp/ba-ev-1234-10"], var1.view_of())
     }
 }

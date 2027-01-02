@@ -1954,8 +1954,175 @@ priv fn oc_first_ident(s: str) -> str {
     s[start..i].clone()
 }
 
+priv fn oc_c_for_update_delta(var_name: str, upd: str) -> Option<i64> {
+    let u = std.text.trim(upd)
+    if u.len() == 0u64 {
+        return .None
+    }
+    if u.starts_with("++") {
+        let rest = std.text.trim(u[2u64..u.len()].clone())
+        if rest == var_name {
+            return .Some(1i64)
+        }
+        return .None
+    }
+    if u.starts_with("--") {
+        let rest = std.text.trim(u[2u64..u.len()].clone())
+        if rest == var_name {
+            return .Some(-1i64)
+        }
+        return .None
+    }
+    if u.ends_with("++") {
+        let pre = std.text.trim(u[0u64..u.len() - 2u64].clone())
+        if pre == var_name {
+            return .Some(1i64)
+        }
+        return .None
+    }
+    if u.ends_with("--") {
+        let pre = std.text.trim(u[0u64..u.len() - 2u64].clone())
+        if pre == var_name {
+            return .Some(-1i64)
+        }
+        return .None
+    }
+    let plus_eq = oc_find_opt(u.clone(), "+=")
+    if plus_eq is .Some(pi) {
+        let lhs = std.text.trim(u[0u64..pi].clone())
+        if lhs != var_name {
+            return .None
+        }
+        let rhs = std.text.trim(u[pi + 2u64..u.len()].clone())
+        match parse_i64_opt(rhs) {
+            .Some(k) => {
+                if k == 0i64 {
+                    return .None
+                }
+                return .Some(k)
+            },
+            .None => return .None,
+        }
+    }
+    let minus_eq = oc_find_opt(u.clone(), "-=")
+    if minus_eq is .Some(mi) {
+        let lhs = std.text.trim(u[0u64..mi].clone())
+        if lhs != var_name {
+            return .None
+        }
+        let rhs = std.text.trim(u[mi + 2u64..u.len()].clone())
+        match parse_i64_opt(rhs) {
+            .Some(k) => {
+                if k == 0i64 || k == std.i64.MIN {
+                    return .None
+                }
+                return .Some(-k)
+            },
+            .None => return .None,
+        }
+    }
+    let eq = oc_find_opt(u.clone(), "=")
+    let .Some(ei) = eq else {
+        return .None
+    }
+    let lhs = std.text.trim(u[0u64..ei].clone())
+    if lhs != var_name {
+        return .None
+    }
+    let rhs = std.text.trim(u[ei + 1u64..u.len()].clone())
+    if !rhs.starts_with(var_name) {
+        return .None
+    }
+    let tail = std.text.trim(rhs[var_name.len()..rhs.len()].clone())
+    if tail.len() == 0u64 {
+        return .None
+    }
+    let sign = tail.byte(0u64)
+    if sign != 43u8 && sign != 45u8 {
+        return .None
+    }
+    let kopt = parse_i64_opt(std.text.trim(tail[1u64..tail.len()].clone()))
+    let .Some(k) = kopt else {
+        return .None
+    }
+    if k == 0i64 {
+        return .None
+    }
+    if sign == 43u8 {
+        return .Some(k)
+    }
+    if k == std.i64.MIN {
+        return .None
+    }
+    .Some(-k)
+}
+
+priv fn oc_c_for_cond_true(cmp: str, cur: i64, bound: i64) -> bool {
+    if cmp == "<" {
+        return cur < bound
+    }
+    if cmp == "<=" {
+        return cur <= bound
+    }
+    if cmp == ">" {
+        return cur > bound
+    }
+    if cmp == ">=" {
+        return cur >= bound
+    }
+    false
+}
+
+priv fn oc_frame_ints_flagged(ints: Vec<i64>) -> bool {
+    let n = ints.len()
+    if n <= 1u64 {
+        return false
+    }
+    if n == 2u64 {
+        let g = ints[1u64] - ints[0u64]
+        return g == 1i64 || g == -1i64
+    }
+    if n >= 5u64 {
+        let distinct = Vec.new<i64>()
+        let di: u64 = 0u64
+        while di < ints.len() {
+            let x = ints[di]
+            if !distinct.contains(x) {
+                distinct.push(x)
+            }
+            di = di + 1u64
+        }
+        if distinct.len() >= 5u64 {
+            return true
+        }
+    }
+    if n >= 4u64 {
+        let first_gap = ints[1u64] - ints[0u64]
+        let uniform = first_gap != 0i64
+        let k: u64 = 1u64
+        while k + 1u64 < n {
+            if ints[k + 1u64] - ints[k] != first_gap {
+                uniform = false
+                break
+            }
+            k = k + 1u64
+        }
+        if uniform {
+            return true
+        }
+    }
+    if n == 3u64 {
+        let g1 = ints[1u64] - ints[0u64]
+        let g2 = ints[2u64] - ints[1u64]
+        if g1 == g2 && (g1 == 1i64 || g1 == -1i64) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn oc_c_for_parse(head: str) -> (str, bool) {
-    let h = std.text.trim(head.clone())
+    let h = std.text.trim(head)
     if h.len() <= 5u64 || !oc_slice_eq(h, 0u64, "for") {
         return ("", false)
     }
@@ -1982,6 +2149,10 @@ priv fn oc_c_for_parse(head: str) -> (str, bool) {
     let cond = match semi2_opt {
         .Some(s2) => std.text.trim(after1[0u64..s2].clone()),
         .None => std.text.trim(after1),
+    }
+    let upd = match semi2_opt {
+        .Some(s2) => std.text.trim(after1[s2 + 1u64..after1.len()].clone()),
+        .None => "",
     }
     let var = oc_first_ident(init)
     let var_name = if var.len() > 0u64 { var } else { oc_first_ident(cond.clone()) }
@@ -2024,16 +2195,27 @@ priv fn oc_c_for_parse(head: str) -> (str, bool) {
     let .Some(bound) = bound_opt else {
         return (var_name, true)
     }
-    let span: i64 = if cmp == "<" {
-        bound - start_val
-    } else if cmp == "<=" {
-        bound - start_val + 1i64
-    } else if cmp == ">" {
-        start_val - bound
-    } else {
-        start_val - bound + 1i64
+    let delta_opt = oc_c_for_update_delta(var_name.clone(), upd)
+    let .Some(delta) = delta_opt else {
+        return (var_name, true)
     }
-    (var_name, span >= 4i64)
+    let ints = Vec.new<i64>()
+    let cur = start_val
+    let done = false
+    while !done && ints.len() < 5u64 {
+        if !oc_c_for_cond_true(cmp, cur, bound) {
+            break
+        }
+        ints.push(cur)
+        if delta > 0i64 && cur > std.i64.MAX - delta {
+            return (var_name, true)
+        }
+        if delta < 0i64 && cur < std.i64.MIN - delta {
+            return (var_name, true)
+        }
+        cur = cur + delta
+    }
+    (var_name, oc_frame_ints_flagged(ints))
 }
 
 priv fn oc_for_parse(head: str) -> (str, bool) {
@@ -2083,51 +2265,8 @@ priv fn oc_for_parse(head: str) -> (str, bool) {
     if dynamic {
         return (var, true)
     }
-    let n = ints.len()
-    if n <= 1u64 {
-        return (var, false)
-    }
-    if n == 2u64 {
-        let g = ints[1u64] - ints[0u64]
-        return (var, g == 1i64 || g == -1i64)
-    }
-    if n >= 5u64 {
-        let distinct = Vec.new<i64>()
-        let di: u64 = 0u64
-        while di < ints.len() {
-            let x = ints[di]
-            if !distinct.contains(x) {
-                distinct.push(x)
-            }
-            di = di + 1u64
-        }
-        if distinct.len() >= 5u64 {
-            return (var, true)
-        }
-    }
-    if n >= 4u64 {
-        let first_gap = ints[1u64] - ints[0u64]
-        let uniform = first_gap != 0i64
-        let k: u64 = 1u64
-        while k + 1u64 < n {
-            if ints[k + 1u64] - ints[k] != first_gap {
-                uniform = false
-                break
-            }
-            k = k + 1u64
-        }
-        if uniform {
-            return (var, true)
-        }
-    }
-    if n == 3u64 {
-        let g1 = ints[1u64] - ints[0u64]
-        let g2 = ints[2u64] - ints[1u64]
-        if g1 == g2 && (g1 == 1i64 || g1 == -1i64) {
-            return (var, true)
-        }
-    }
-    (var, false)
+    let flagged = oc_frame_ints_flagged(ints)
+    (var, flagged)
 }
 
 pub fn oc_loops_over_frames(cmd: str) -> bool {

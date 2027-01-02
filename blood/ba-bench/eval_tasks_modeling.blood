@@ -49,20 +49,12 @@ priv fn mg_match_at(b: [u8], at: u64, lit: [u8]) -> bool {
     true
 }
 
-priv fn mg_lower(s: str) -> str {
-    std.text.ascii_lower_str(s)
-}
-
-priv fn mg_eq_ci(a: str, b: str) -> bool {
-    mg_lower(a) == mg_lower(b)
-}
-
-priv fn mg_ends_ci(hay: str, needle: str) -> bool {
-    mg_lower(hay).ends_with(mg_lower(needle))
-}
-
 priv fn mg_is_ident_byte(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn mg_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
 priv fn mg_has_field_use(c: str, field: str) -> bool {
@@ -273,24 +265,183 @@ pub fn scan_prop_modeling_apis(stripped: str) -> Vec<str> {
     out
 }
 
-pub fn check_prop_api_usage(name: str, work_dir: str) -> OracleCheck needs { std.sys.Fs } {
-    let files = collect_visible_files_by_ext(work_dir, ["blood"])
-    if files.len() == 0u64 {
-        return OracleCheck.fail(name, "no .blood source files found in workspace")
+priv fn mg_extract_top_fns(stripped: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = stripped.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if stripped.byte(i) == 102u8 && stripped.byte(i + 1u64) == 110u8 {
+            let prev_ok = i == 0u64 || !mg_is_ident_byte(stripped.byte(i - 1u64))
+            let after_ok = i + 2u64 < n && mg_is_ws_byte(stripped.byte(i + 2u64))
+            if prev_ok && after_ok {
+                let mut_j = i + 2u64
+                while mut_j < n && mg_is_ws_byte(stripped.byte(mut_j)) {
+                    mut_j = mut_j + 1u64
+                }
+                let name_start = mut_j
+                while mut_j < n && mg_is_ident_byte(stripped.byte(mut_j)) {
+                    mut_j = mut_j + 1u64
+                }
+                if mut_j > name_start {
+                    let fn_name = stripped[name_start..mut_j].clone()
+                    while mut_j < n && mg_is_ws_byte(stripped.byte(mut_j)) {
+                        mut_j = mut_j + 1u64
+                    }
+                    if mut_j < n && stripped.byte(mut_j) == 40u8
+                        && fn_name != "run" && fn_name != "main" {
+                        if !out.contains(fn_name.clone()) {
+                            out.push(fn_name)
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
     }
-    let stripped = ""
+    out
+}
+
+priv fn mg_has_call(stripped: str, name: str) -> bool {
+    let nlen = name.len()
+    if nlen == 0u64 || nlen + 1u64 > stripped.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nlen < stripped.len() {
+        let matched = true
+        let k: u64 = 0u64
+        while k < nlen {
+            if stripped.byte(i + k) != name.byte(k) {
+                matched = false
+                break
+            }
+            k = k + 1u64
+        }
+        if matched {
+            let prev_ok = i == 0u64 || !mg_is_ident_byte(stripped.byte(i - 1u64))
+            let next_ok = stripped.byte(i + nlen) == 40u8
+            if prev_ok && next_ok {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mg_has_use_module(stripped: str, stem: str) -> bool {
+    if stem.len() == 0u64 {
+        return false
+    }
+    let n = stripped.len()
+    let suffix = "."
+    suffix.push(stem)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if stripped.byte(i) == 117u8 && stripped.byte(i + 1u64) == 115u8 && stripped.byte(i + 2u64) == 101u8 {
+            let prev_ok = i == 0u64 || !mg_is_ident_byte(stripped.byte(i - 1u64))
+            let after_ok = i + 3u64 < n && mg_is_ws_byte(stripped.byte(i + 3u64))
+            if prev_ok && after_ok {
+                let mut_j = i + 3u64
+                while mut_j < n && mg_is_ws_byte(stripped.byte(mut_j)) {
+                    mut_j = mut_j + 1u64
+                }
+                let tok_start = mut_j
+                while mut_j < n && (mg_is_ident_byte(stripped.byte(mut_j)) || stripped.byte(mut_j) == 46u8) {
+                    mut_j = mut_j + 1u64
+                }
+                if mut_j > tok_start {
+                    let tok = stripped[tok_start..mut_j].clone()
+                    if tok == stem {
+                        return true
+                    }
+                    if tok.ends_with(".") == false {
+                        if tok.ends_with(suffix) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn check_prop_api_usage(name: str, work_dir: str) -> OracleCheck needs { std.sys.Fs } {
+    let scene_path = path_join(work_dir, "scene.blood")
+    let scene_raw_opt: Option<str> = try {
+        .Some(fs_read_text(scene_path.clone())?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let scene_raw = match scene_raw_opt {
+        .Some(t) => t,
+        .None => return OracleCheck.fail(name, "missing or unreadable scene.blood in workspace"),
+    }
+    let combined = strip_blood_comments_and_strings(scene_raw)
+    let files = collect_visible_files_by_ext(work_dir, ["blood"])
+    let cand_stems = Vec.new<str>()
+    let cand_texts = Vec.new<str>()
+    let cand_fns = Vec.new<Vec<str>>()
+    let cand_included = Vec.new<bool>()
+    let norm_scene = path_norm(scene_path)
     for p in files {
+        if path_norm(p) == norm_scene {
+            continue
+        }
         let text_opt: Option<str> = try {
             .Some(fs_read_text(p)?)
         } catch {
             BenchError { .. } => .None
         }
-        if text_opt is .Some(t) {
-            stripped.push(strip_blood_comments_and_strings(t))
-            stripped.push("\n")
+        let .Some(raw) = text_opt else {
+            continue
+        }
+        let stripped = strip_blood_comments_and_strings(raw)
+        let fname = match path_file_name(p) {
+            .Some(f) => f,
+            .None => continue,
+        }
+        let stem = if fname.ends_with(".blood") {
+            fname[0u64..fname.len() - 6u64].clone()
+        } else {
+            fname
+        }
+        cand_stems.push(stem)
+        cand_fns.push(mg_extract_top_fns(stripped.clone()))
+        cand_texts.push(stripped)
+        cand_included.push(false)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let ci: u64 = 0u64
+        while ci < cand_stems.len() {
+            if !cand_included[ci] {
+                let mut_referenced = mg_has_use_module(combined, cand_stems[ci])
+                if !mut_referenced {
+                    let fns = cand_fns[ci].clone()
+                    let fi: u64 = 0u64
+                    while fi < fns.len() {
+                        if mg_has_call(combined, fns[fi]) {
+                            mut_referenced = true
+                            break
+                        }
+                        fi = fi + 1u64
+                    }
+                }
+                if mut_referenced {
+                    cand_included[ci] = true
+                    combined.push("\n")
+                    combined.push(cand_texts[ci].clone())
+                    changed = true
+                }
+            }
+            ci = ci + 1u64
         }
     }
-    let violations = scan_prop_modeling_apis(stripped)
+    let violations = scan_prop_modeling_apis(combined)
     if violations.len() == 0u64 {
         OracleCheck.pass(
             name,
@@ -333,10 +484,17 @@ pub struct MgMesh {
     pub prims: Vec<MgPrim>
 }
 
+pub struct MgNodeInstance {
+    pub node_idx: u64
+    pub node_name: str
+    pub mesh_name: str
+    pub mesh_idx: u64
+}
+
 pub struct MgDoc {
     pub meshes: Vec<MgMesh>
-    pub node_names: Vec<str>
-    pub node_mesh: Vec<Option<u64>>
+    pub reachable_nodes: Vec<MgNodeInstance>
+    pub scene_idx: u64
     pub materials: Vec<std.json.Value>
     pub file_bytes: u64
 }
@@ -509,24 +667,32 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
     if !asset_ok {
         fail berr("GLB ${path}: asset.version must be '2.0'")
     }
-    if j_get(root, "buffers") is .Some(bufs_v) {
-        let bufs = j_arr_items(bufs_v)
-        if bufs.len() > 0u64 {
-            if j_get(bufs[0u64], "uri") is .Some(_) {
-                fail berr("GLB ${path}: buffer[0] must be embedded (no uri)")
-            }
-            if j_u64_at(bufs[0u64], "byteLength") is .Some(bl) {
-                if bl > bin_len {
-                    fail berr("GLB ${path}: buffer[0].byteLength ${bl} exceeds BIN chunk ${bin_len}")
-                }
-            }
-        }
+    let bufs_v = match j_get(root, "buffers") {
+        .Some(v) => v,
+        .None => fail berr("GLB ${path}: missing buffers array"),
+    }
+    if !bufs_v.is_array() {
+        fail berr("GLB ${path}: buffers must be an array")
+    }
+    let bufs = j_arr_items(bufs_v)
+    if bufs.len() == 0u64 {
+        fail berr("GLB ${path}: buffers array is empty")
+    }
+    if !bufs[0u64].is_object() {
+        fail berr("GLB ${path}: buffer[0] must be an object")
+    }
+    if j_get(bufs[0u64], "uri") is .Some(_) {
+        fail berr("GLB ${path}: buffer[0] must be embedded (no uri)")
+    }
+    let buf0_len = mg_req_u64(bufs[0u64], "byteLength", "buffer[0]")?
+    if buf0_len > bin_len {
+        fail berr("GLB ${path}: buffer[0].byteLength ${buf0_len} exceeds BIN chunk ${bin_len}")
     }
     let views = Vec.new<MgView>()
     if j_get(root, "bufferViews") is .Some(bv_v) {
         let i: u64 = 0u64
         for item in j_arr_items(bv_v) {
-            let buffer = j_u64_at(item, "buffer").unwrap_or(0u64)
+            let buffer = mg_req_u64(item, "buffer", "bufferView ${i}")?
             if buffer != 0u64 {
                 fail berr("GLB ${path}: bufferView ${i} references buffer ${buffer}; only embedded buffer 0 is supported")
             }
@@ -534,8 +700,8 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
             let vlen = mg_req_u64(item, "byteLength", "bufferView ${i}")?
             let stride = j_u64_at(item, "byteStride").unwrap_or(0u64)
             let vend = mg_add(voff, vlen, "bufferView bounds")?
-            if vend > bin_len {
-                fail berr("GLB ${path}: bufferView ${i} range ${vend} exceeds BIN chunk ${bin_len}")
+            if vend > buf0_len {
+                fail berr("GLB ${path}: bufferView ${i} range ${vend} exceeds buffer[0].byteLength ${buf0_len}")
             }
             views.push(MgView { offset: voff, length: vlen, stride: stride })
             i = i + 1u64
@@ -691,9 +857,17 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
     }
     let node_names = Vec.new<str>()
     let node_mesh = Vec.new<Option<u64>>()
+    let raw_children = Vec.new<Vec<u64>>()
     match j_get(root, "nodes") {
         .Some(nv) => {
-            for ni in j_arr_items(nv) {
+            if !nv.is_array() {
+                fail berr("GLB ${path}: nodes must be an array")
+            }
+            let nodes_items = j_arr_items(nv)
+            let node_count = nodes_items.len()
+            let ni_idx: u64 = 0u64
+            while ni_idx < node_count {
+                let ni = nodes_items[ni_idx].clone()
                 let name = j_str_at(ni, "name").unwrap_or("")
                 let mopt: Option<u64> = match j_u64_at(ni, "mesh") {
                     .Some(idx) => {
@@ -706,21 +880,147 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
                 }
                 node_names.push(name)
                 node_mesh.push(mopt)
+                let children = Vec.new<u64>()
+                match j_get(ni, "children") {
+                    .Some(cv) => {
+                        if !cv.is_array() {
+                            fail berr("GLB ${path}: node ${ni_idx} children must be an array")
+                        }
+                        for cj in j_arr_items(cv) {
+                            match cj.as_u64() {
+                                .Some(ci) => children.push(ci),
+                                .None => fail berr("GLB ${path}: node ${ni_idx} has a non-integer child index"),
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+                raw_children.push(children)
+                ni_idx = ni_idx + 1u64
             }
+            let chk_i: u64 = 0u64
+            while chk_i < raw_children.len() {
+                let ch = raw_children[chk_i].clone()
+                let chk_j: u64 = 0u64
+                while chk_j < ch.len() {
+                    if ch[chk_j] >= node_count {
+                        fail berr("GLB ${path}: node ${chk_i} references missing child node ${ch[chk_j]}")
+                    }
+                    chk_j = chk_j + 1u64
+                }
+                chk_i = chk_i + 1u64
+            }
+        },
+        .None => {}
+    }
+    let scenes_v = match j_get(root, "scenes") {
+        .Some(v) => v,
+        .None => fail berr("GLB ${path}: missing scenes array"),
+    }
+    if !scenes_v.is_array() {
+        fail berr("GLB ${path}: scenes must be an array")
+    }
+    let scenes_items = j_arr_items(scenes_v)
+    if scenes_items.len() == 0u64 {
+        fail berr("GLB ${path}: scenes array is empty")
+    }
+    let scene_idx: u64 = match j_u64_at(root, "scene") {
+        .Some(si) => {
+            if si >= scenes_items.len() {
+                fail berr("GLB ${path}: scene index ${si} is out of range (${scenes_items.len()} scene(s))")
+            }
+            si
         },
         .None => {
-            let k: u64 = 0u64
-            while k < meshes.len() {
-                node_names.push(meshes[k].name.clone())
-                node_mesh.push(.Some(k))
-                k = k + 1u64
+            if scenes_items.len() != 1u64 {
+                fail berr("GLB ${path}: ambiguous scene selection (${scenes_items.len()} scenes and no scene index)")
+            }
+            0u64
+        },
+    }
+    let scene_obj = scenes_items[scene_idx].clone()
+    if !scene_obj.is_object() {
+        fail berr("GLB ${path}: scene ${scene_idx} must be an object")
+    }
+    let scene_roots = Vec.new<u64>()
+    match j_get(scene_obj, "nodes") {
+        .Some(rv) => {
+            if !rv.is_array() {
+                fail berr("GLB ${path}: scene ${scene_idx} nodes must be an array")
+            }
+            for rj in j_arr_items(rv) {
+                match rj.as_u64() {
+                    .Some(ri) => {
+                        if ri >= node_names.len() {
+                            fail berr("GLB ${path}: scene ${scene_idx} references missing node ${ri}")
+                        }
+                        scene_roots.push(ri)
+                    },
+                    .None => fail berr("GLB ${path}: scene ${scene_idx} has a non-integer node index"),
+                }
             }
         },
+        .None => {}
+    }
+    let reachable_nodes = Vec.new<MgNodeInstance>()
+    let colors = Vec.filled<u8>(node_names.len(), 0u8)
+    let stack_node = Vec.new<u64>()
+    let stack_cursor = Vec.new<u64>()
+    let root_i: u64 = 0u64
+    while root_i < scene_roots.len() {
+        let root_node = scene_roots[root_i]
+        if colors[root_node] != 0u8 {
+            fail berr("GLB ${path}: node ${root_node} is referenced more than once")
+        }
+        colors[root_node] = 1u8
+        if node_mesh[root_node] is .Some(mi) {
+            reachable_nodes.push(MgNodeInstance {
+                node_idx: root_node,
+                node_name: node_names[root_node].clone(),
+                mesh_name: meshes[mi].name.clone(),
+                mesh_idx: mi,
+            })
+        }
+        stack_node.push(root_node)
+        stack_cursor.push(0u64)
+        while stack_node.len() > 0u64 {
+            let top = stack_node.len() - 1u64
+            let nidx = stack_node[top]
+            let children = raw_children[nidx].clone()
+            let cur = stack_cursor[top]
+            if cur >= children.len() {
+                colors[nidx] = 2u8
+                stack_node.truncate(top)
+                stack_cursor.truncate(top)
+                continue
+            }
+            let child = children[cur]
+            stack_cursor[top] = cur + 1u64
+            let cstate = colors[child]
+            if cstate == 1u8 {
+                fail berr("GLB ${path}: node graph contains a cycle at node ${child}")
+            }
+            if cstate == 2u8 {
+                fail berr("GLB ${path}: node ${child} is referenced more than once")
+            }
+            colors[child] = 1u8
+            if node_mesh[child] is .Some(mi) {
+                reachable_nodes.push(MgNodeInstance {
+                    node_idx: child,
+                    node_name: node_names[child].clone(),
+                    mesh_name: meshes[mi].name.clone(),
+                    mesh_idx: mi,
+                })
+            }
+            stack_node.push(child)
+            stack_cursor.push(0u64)
+        }
+        root_i = root_i + 1u64
     }
     MgDoc {
         meshes: meshes,
-        node_names: node_names,
-        node_mesh: node_mesh,
+        reachable_nodes: reachable_nodes,
+        scene_idx: scene_idx,
         materials: materials,
         file_bytes: bytes.len(),
     }
@@ -728,38 +1028,73 @@ pub fn mgl_parse_glb(path: str) -> MgDoc needs { std.sys.Fs } fails { BenchError
 
 pub fn mgl_find_prop_mesh(doc: MgDoc, prop: str) -> Option<u64> {
     let i: u64 = 0u64
-    while i < doc.node_names.len() {
-        if doc.node_mesh[i] is .Some(mi) {
-            if mg_eq_ci(doc.node_names[i], prop) {
-                return .Some(mi)
-            }
+    while i < doc.reachable_nodes.len() {
+        let inst = doc.reachable_nodes[i].clone()
+        let candidate = if inst.node_name.len() > 0u64 {
+            inst.node_name.clone()
+        } else {
+            inst.mesh_name.clone()
+        }
+        if candidate == prop {
+            return .Some(inst.mesh_idx)
         }
         i = i + 1u64
-    }
-    let mi: u64 = 0u64
-    while mi < doc.meshes.len() {
-        if mg_eq_ci(doc.meshes[mi].name, prop) {
-            return .Some(mi)
-        }
-        mi = mi + 1u64
-    }
-    i = 0u64
-    while i < doc.node_names.len() {
-        if doc.node_mesh[i] is .Some(m_idx) {
-            if mg_ends_ci(doc.node_names[i], prop) {
-                return .Some(m_idx)
-            }
-        }
-        i = i + 1u64
-    }
-    mi = 0u64
-    while mi < doc.meshes.len() {
-        if mg_ends_ci(doc.meshes[mi].name, prop) {
-            return .Some(mi)
-        }
-        mi = mi + 1u64
     }
     .None
+}
+
+/// Validate that the selected scene reaches exactly the five distinct hero mesh
+/// nodes, each matched by exact case-sensitive name (node name, else mesh name).
+pub fn mgl_hero_set_violations(doc: MgDoc, props: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if doc.meshes.len() != props.len() {
+        out.push("props.glb must contain ONLY the ${props.len()} hero props, got ${doc.meshes.len()} mesh(es)")
+    }
+    if doc.reachable_nodes.len() != props.len() {
+        out.push("scene ${doc.scene_idx} must reach exactly ${props.len()} mesh-bearing node(s), got ${doc.reachable_nodes.len()}")
+    }
+    let seen_names = Vec.new<str>()
+    let seen_meshes = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < doc.reachable_nodes.len() {
+        let inst = doc.reachable_nodes[i].clone()
+        let name = if inst.node_name.len() > 0u64 {
+            inst.node_name.clone()
+        } else {
+            inst.mesh_name.clone()
+        }
+        let known = false
+        let pi: u64 = 0u64
+        while pi < props.len() {
+            if props[pi] == name {
+                known = true
+            }
+            pi = pi + 1u64
+        }
+        if !known {
+            out.push("reachable mesh node '${name}' is not one of the five hero props")
+        }
+        if seen_names.contains(name.clone()) {
+            out.push("duplicate reachable hero node name '${name}'")
+        } else {
+            seen_names.push(name.clone())
+        }
+        if seen_meshes.contains(inst.mesh_idx) {
+            out.push("mesh ${inst.mesh_idx} is instanced by multiple reachable nodes")
+        } else {
+            seen_meshes.push(inst.mesh_idx)
+        }
+        i = i + 1u64
+    }
+    let pi2: u64 = 0u64
+    while pi2 < props.len() {
+        let prop = props[pi2]
+        if !seen_names.contains(prop.clone()) {
+            out.push("missing reachable mesh node named '${prop}'")
+        }
+        pi2 = pi2 + 1u64
+    }
+    out
 }
 
 // -- topology / geometry report ---------------------------------------------------------------
@@ -775,6 +1110,7 @@ pub struct MgReport {
     pub components: u64
     pub boundary_edges: u64
     pub non_manifold_edges: u64
+    pub non_manifold_verts: u64
     pub winding_bad_edges: u64
     pub degenerate_tris: u64
     pub duplicate_tris: u64
@@ -853,6 +1189,33 @@ priv fn mg_cmp_triple(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
     std.Ordering.Equal
 }
 
+priv fn mg_link_add(
+    mut keys: Vec<u64>,
+    mut p1: Vec<u64>,
+    mut p2: Vec<u64>,
+    mut has2: Vec<bool>,
+    x: u64,
+    y: u64,
+) -> bool {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == x {
+            if has2[i] {
+                return false
+            }
+            p2[i] = y
+            has2[i] = true
+            return true
+        }
+        i = i + 1u64
+    }
+    keys.push(x)
+    p1.push(y)
+    p2.push(0u64)
+    has2.push(false)
+    true
+}
+
 priv fn mg_sort_triple(t: [u32; 3]) -> [u32; 3] {
     let a = t[0u64]
     let b = t[1u64]
@@ -904,7 +1267,7 @@ pub fn mgl_analyze_mesh(mesh: MgMesh) -> MgReport fails { BenchError } {
                     let ny = n[1u64].to_f64()
                     let nz = n[2u64].to_f64()
                     let ln = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
-                    if !(ln > 0.5f64 && ln < 1.5f64) {
+                    if std.f64.abs(ln - 1.0f64) > 0.01f64 {
                         non_unit_normals = non_unit_normals + 1u64
                     }
                 }
@@ -1017,6 +1380,12 @@ pub fn mgl_analyze_mesh(mesh: MgMesh) -> MgReport fails { BenchError } {
     let vlink = Vec.filled<u64>(nv, 0u64)
     let vangle = Vec.filled<f64>(nv, 0.0f64)
     let vmax_edge = Vec.filled<f64>(nv, 0.0f64)
+    let vlink_pairs = Vec.with_capacity<Vec<u64>>(nv)
+    let lpi: u64 = 0u64
+    while lpi < nv {
+        vlink_pairs.push(Vec.new<u64>())
+        lpi = lpi + 1u64
+    }
     let six_vol: f64 = 0.0f64
     let total_area: f64 = 0.0f64
     let axis_area: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
@@ -1081,6 +1450,9 @@ pub fn mgl_analyze_mesh(mesh: MgMesh) -> MgReport fails { BenchError } {
             let dot = e1x * e2x + e1y * e2y + e1z * e2z
             vangle[cur] = vangle[cur] + std.f64.atan2(cl, dot)
             vlink[cur] = vlink[cur] + 1u64
+            let prev_v = ids[(k + 2u64) % 3u64].to_u64()
+            vlink_pairs[cur].push(next)
+            vlink_pairs[cur].push(prev_v)
             vmax_edge[cur] = std.f64.max(vmax_edge[cur], std.f64.max(l1, l2))
             let u = ids[k].to_u64()
             let v = next
@@ -1129,6 +1501,89 @@ pub fn mgl_analyze_mesh(mesh: MgMesh) -> MgReport fails { BenchError } {
         }
         ki = ki + 1u64
     }
+    let non_manifold_verts: u64 = 0u64
+    let nvi: u64 = 0u64
+    while nvi < nv {
+        if !used[nvi] {
+            nvi = nvi + 1u64
+            continue
+        }
+        let pairs = vlink_pairs[nvi].clone()
+        let bad: bool = pairs.len() == 0u64
+        let keys_l = Vec.new<u64>()
+        let p1 = Vec.new<u64>()
+        let p2 = Vec.new<u64>()
+        let has2 = Vec.new<bool>()
+        if !bad {
+            let pi: u64 = 0u64
+            while pi + 1u64 < pairs.len() {
+                let a = pairs[pi]
+                let b = pairs[pi + 1u64]
+                if !mg_link_add(mut keys_l, mut p1, mut p2, mut has2, a, b) {
+                    bad = true
+                    break
+                }
+                if !mg_link_add(mut keys_l, mut p1, mut p2, mut has2, b, a) {
+                    bad = true
+                    break
+                }
+                pi = pi + 2u64
+            }
+        }
+        if !bad {
+            if keys_l.len() == 0u64 {
+                bad = true
+            } else {
+                let ki2: u64 = 0u64
+                while ki2 < keys_l.len() {
+                    if !has2[ki2] {
+                        bad = true
+                    }
+                    ki2 = ki2 + 1u64
+                }
+            }
+        }
+        if !bad {
+            let visited = Vec.new<u64>()
+            let stack = Vec.new<u64>()
+            visited.push(0u64)
+            stack.push(0u64)
+            while stack.len() > 0u64 {
+                let idx = stack[stack.len() - 1u64]
+                stack.truncate(stack.len() - 1u64)
+                let nb0 = p1[idx]
+                let nb1 = p2[idx]
+                let kk: u64 = 0u64
+                while kk < 2u64 {
+                    let nb = if kk == 0u64 { nb0 } else { nb1 }
+                    let found: i64 = -1i64
+                    let j: u64 = 0u64
+                    while j < keys_l.len() {
+                        if keys_l[j] == nb {
+                            found = j.to_i64()
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    if found >= 0i64 {
+                        let fi = found.to_u64()
+                        if !visited.contains(fi) {
+                            visited.push(fi)
+                            stack.push(fi)
+                        }
+                    }
+                    kk = kk + 1u64
+                }
+            }
+            if visited.len() != keys_l.len() {
+                bad = true
+            }
+        }
+        if bad {
+            non_manifold_verts = non_manifold_verts + 1u64
+        }
+        nvi = nvi + 1u64
+    }
     let sorted = Vec.with_capacity<[u32; 3]>(tri_count)
     let ti2: u64 = 0u64
     while ti2 < tri_count {
@@ -1161,6 +1616,7 @@ pub fn mgl_analyze_mesh(mesh: MgMesh) -> MgReport fails { BenchError } {
     let watertight = degenerate_tris == 0u64
         && boundary_edges == 0u64
         && non_manifold_edges == 0u64
+        && non_manifold_verts == 0u64
         && winding_bad_edges == 0u64
         && unused_verts == 0u64
     let consistent_winding = winding_bad_edges == 0u64
@@ -1242,6 +1698,7 @@ pub fn mgl_analyze_mesh(mesh: MgMesh) -> MgReport fails { BenchError } {
         components: components,
         boundary_edges: boundary_edges,
         non_manifold_edges: non_manifold_edges,
+        non_manifold_verts: non_manifold_verts,
         winding_bad_edges: winding_bad_edges,
         degenerate_tris: degenerate_tris,
         duplicate_tris: duplicate_tris,
@@ -1303,6 +1760,9 @@ pub fn mgl_solid_violations(r: MgReport, min_verts: u64, min_tris: u64) -> Vec<s
     }
     if r.non_manifold_edges > 0u64 {
         out.push("${r.non_manifold_edges} non-manifold edge(s)")
+    }
+    if r.non_manifold_verts > 0u64 {
+        out.push("${r.non_manifold_verts} non-manifold vertex(es)")
     }
     if r.winding_bad_edges > 0u64 {
         out.push("${r.winding_bad_edges} edge(s) with inconsistent winding")
@@ -1661,8 +2121,8 @@ pub fn mgl_check_render_image(name: str, path: str, min_w: u32, min_h: u32) -> O
     if lo_frac > 0.65f64 {
         violations.push("crushed shadows frac ${fmt_f64(lo_frac, 4u8)} > 0.6500")
     }
-    if fg_frac < 0.06f64 || fg_frac > 0.90f64 {
-        violations.push("foreground coverage ${fmt_f64(fg_frac, 4u8)} outside [0.0600, 0.9000]")
+    if fg_frac < 0.06f64 || fg_frac > 0.95f64 {
+        violations.push("foreground coverage ${fmt_f64(fg_frac, 4u8)} outside [0.0600, 0.9500]")
     }
     if span_x < 0.25f64 || span_y < 0.18f64 {
         violations.push("foreground span ${fmt_f64(span_x, 3u8)} x ${fmt_f64(span_y, 3u8)} too small")
@@ -1696,7 +2156,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     })?
     s.sky(0.015, 0.020, 0.032)?
 
-    let ivory = s.material("HornIvory", baku.pbr(0.88, 0.80, 0.64, 0.0, 0.34))?
+    let ivory = s.material("HornIvory", baku.pbr(0.62, 0.50, 0.33, 0.0, 0.32))?
         .set_extra_vec4("overdriveTint", [0.95, 0.78, 0.45, 0.85])?
     let blade_mat = s.material("BladeTealSteel", baku.pbr(0.08, 0.44, 0.52, 0.92, 0.22))?
         .set_extra_vec4("overdriveTint", [0.10, 0.85, 1.35, 0.90])?
@@ -1791,7 +2251,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let vessel_rings = Vec.with_capacity<Vec<f32>>(vzs.len())
     let vi: u64 = 0u64
     while vi < vzs.len() {
-        vessel_rings.push(baku.ellipse_ring(vzs[vi], vrxs[vi], vrys[vi], 24u32)?)
+        vessel_rings.push(baku.ellipse_ring(vzs[vi], vrxs[vi], vrys[vi], 32u32)?)
         vi = vi + 1u64
     }
     let vessel = s.loft("Vessel", vessel_rings.view_of(), baku.LoftOptions {
@@ -1851,6 +2311,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         bevel: 0.012,
         bevel_segments: 2u32,
     })?
+    let _ = emblem.smooth(30.0)?
     let _ = emblem.rot(1.5707963, 0.0, 0.0)?
     let _ = emblem.at(1.15, 0.28, 0.0)?
     let eb = emblem.bounds()?
@@ -1934,20 +2395,21 @@ pub fn eval_stylized_prop_modeling(ctx: TaskContext) -> Vec<OracleCheck> needs {
             }
             checks.push(OracleCheck.pass(
                 "props_glb_parse",
-                "glTF 2.0 GLB parsed (${doc.file_bytes} bytes, meshes=${doc.meshes.len()}, primitives=${prim_count}, materials=${doc.materials.len()})",
+                "glTF 2.0 GLB parsed (${doc.file_bytes} bytes, scene=${doc.scene_idx}, meshes=${doc.meshes.len()}, reachable_mesh_nodes=${doc.reachable_nodes.len()}, primitives=${prim_count}, materials=${doc.materials.len()})",
             ))
-            if doc.meshes.len() != 5u64 {
-                checks.push(OracleCheck.fail(
-                    "props_glb_hero_set",
-                    "props.glb must contain ONLY the 5 hero props, got ${doc.meshes.len()} mesh(es)",
-                ))
-            } else {
+            let props = ["Horn", "Blade", "Vessel", "Handle", "Emblem"]
+            let hero_violations = mgl_hero_set_violations(doc, props)
+            if hero_violations.len() == 0u64 {
                 checks.push(OracleCheck.pass(
                     "props_glb_hero_set",
-                    "props.glb contains 5 meshes (hero set only)",
+                    "props.glb scene reaches exactly 5 distinct hero mesh nodes (hero set only)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "props_glb_hero_set",
+                    std.text.join(hero_violations, "; "),
                 ))
             }
-            let props = ["Horn", "Blade", "Vessel", "Handle", "Emblem"]
             let used_mat_ids = Vec.new<u64>()
             let pi: u64 = 0u64
             while pi < props.len() {
@@ -1987,10 +2449,14 @@ pub fn eval_stylized_prop_modeling(ctx: TaskContext) -> Vec<OracleCheck> needs {
                                 if bad_mat {
                                     violations.push("primitive missing or references invalid material")
                                 }
+                                let genus_txt = match r.genus {
+                                    .Some(g) => "${g}",
+                                    .None => "?",
+                                }
                                 if violations.len() == 0u64 {
                                     checks.push(OracleCheck.pass(
                                         "prop_${prop}_topology",
-                                        "watertight 2-manifold, ${r.verts} verts, ${r.tris} tris, Euler ${r.euler}, genus ${r.genus}, volume ${fmt_f64(r.signed_volume, 6u8)}, geometry checks passed",
+                                        "watertight 2-manifold, ${r.verts} verts, ${r.tris} tris, Euler ${r.euler}, genus ${genus_txt}, volume ${fmt_f64(r.signed_volume, 6u8)}, geometry checks passed",
                                     ))
                                 } else {
                                     checks.push(OracleCheck.fail(

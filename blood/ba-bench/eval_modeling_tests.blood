@@ -172,12 +172,169 @@ priv fn emt_single_mesh_glb_bytes(
     let nodes = j_arr()
     j_push(mut nodes, move node)
     j_set(mut root, "nodes", move nodes)
+    let scene = j_obj()
+    let scene_nodes = j_arr()
+    j_push(mut scene_nodes, j_u64(0u64))
+    j_set(mut scene, "nodes", move scene_nodes)
+    let scenes = j_arr()
+    j_push(mut scenes, move scene)
+    j_set(mut root, "scenes", move scenes)
+    j_set(mut root, "scene", j_u64(0u64))
     if with_material {
         let mats = j_arr()
         let m0 = j_obj()
         j_set(mut m0, "name", j_str("Mat0"))
         j_push(mut mats, move m0)
         j_set(mut root, "materials", move mats)
+    }
+    emt_pack_glb(j_encode(root), bin.view_of())
+}
+
+/// Builds a GLB JSON root + BIN with one shared tetrahedron geometry per mesh name.
+priv fn emt_tet_base_root(mesh_names: [str]) -> (std.json.Value, Vec<u8>) {
+    let positions = emt_tet_positions()
+    let normals = emt_tet_normals()
+    let tris = emt_tet_tris()
+    let nv = positions.len()
+    let nt = tris.len()
+    let bin = Vec.with_capacity<u8>(nv * 24u64 + nt * 12u64)
+    let i: u64 = 0u64
+    while i < nv {
+        let p = positions[i]
+        emt_push_f32(mut bin, p[0u64])
+        emt_push_f32(mut bin, p[1u64])
+        emt_push_f32(mut bin, p[2u64])
+        i = i + 1u64
+    }
+    let norm_off = bin.len()
+    i = 0u64
+    while i < nv {
+        let nn = normals[i]
+        emt_push_f32(mut bin, nn[0u64])
+        emt_push_f32(mut bin, nn[1u64])
+        emt_push_f32(mut bin, nn[2u64])
+        i = i + 1u64
+    }
+    let idx_off = bin.len()
+    let ti: u64 = 0u64
+    while ti < nt {
+        let t = tris[ti]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            bin.push_u16_le(t[k].to_u16())
+            k = k + 1u64
+        }
+        ti = ti + 1u64
+    }
+    let root = j_obj()
+    let asset = j_obj()
+    j_set(mut asset, "version", j_str("2.0"))
+    j_set(mut root, "asset", move asset)
+    let buffers = j_arr()
+    let b0 = j_obj()
+    j_set(mut b0, "byteLength", j_u64(bin.len()))
+    j_push(mut buffers, move b0)
+    j_set(mut root, "buffers", move buffers)
+    let views = j_arr()
+    let v0 = j_obj()
+    j_set(mut v0, "buffer", j_u64(0u64))
+    j_set(mut v0, "byteOffset", j_u64(0u64))
+    j_set(mut v0, "byteLength", j_u64(nv * 12u64))
+    j_push(mut views, move v0)
+    let v1 = j_obj()
+    j_set(mut v1, "buffer", j_u64(0u64))
+    j_set(mut v1, "byteOffset", j_u64(norm_off))
+    j_set(mut v1, "byteLength", j_u64(nv * 12u64))
+    j_push(mut views, move v1)
+    let v2 = j_obj()
+    j_set(mut v2, "buffer", j_u64(0u64))
+    j_set(mut v2, "byteOffset", j_u64(idx_off))
+    j_set(mut v2, "byteLength", j_u64(nt * 3u64 * 2u64))
+    j_push(mut views, move v2)
+    j_set(mut root, "bufferViews", move views)
+    let accessors = j_arr()
+    let a0 = j_obj()
+    j_set(mut a0, "bufferView", j_u64(0u64))
+    j_set(mut a0, "componentType", j_u64(5126u64))
+    j_set(mut a0, "count", j_u64(nv))
+    j_set(mut a0, "type", j_str("VEC3"))
+    j_push(mut accessors, move a0)
+    let a1 = j_obj()
+    j_set(mut a1, "bufferView", j_u64(1u64))
+    j_set(mut a1, "componentType", j_u64(5126u64))
+    j_set(mut a1, "count", j_u64(nv))
+    j_set(mut a1, "type", j_str("VEC3"))
+    j_push(mut accessors, move a1)
+    let a2 = j_obj()
+    j_set(mut a2, "bufferView", j_u64(2u64))
+    j_set(mut a2, "componentType", j_u64(5123u64))
+    j_set(mut a2, "count", j_u64(nt * 3u64))
+    j_set(mut a2, "type", j_str("SCALAR"))
+    j_push(mut accessors, move a2)
+    j_set(mut root, "accessors", move accessors)
+    let meshes = j_arr()
+    for mn in mesh_names {
+        let attrs = j_obj()
+        j_set(mut attrs, "POSITION", j_u64(0u64))
+        j_set(mut attrs, "NORMAL", j_u64(1u64))
+        let prim = j_obj()
+        j_set(mut prim, "attributes", move attrs)
+        j_set(mut prim, "indices", j_u64(2u64))
+        j_set(mut prim, "mode", j_u64(4u64))
+        let prims = j_arr()
+        j_push(mut prims, move prim)
+        let mesh = j_obj()
+        j_set(mut mesh, "name", j_str(mn))
+        j_set(mut mesh, "primitives", move prims)
+        j_push(mut meshes, move mesh)
+    }
+    j_set(mut root, "meshes", move meshes)
+    (root, bin)
+}
+
+priv fn emt_hero_glb_bytes(
+    node_names: [str],
+    scene_roots: [u64],
+    include_nodes: bool,
+    extra_scenes: u64,
+    scene_field: Option<u64>,
+) -> Vec<u8> {
+    let mesh_names: [str] = ["Horn", "Blade", "Vessel", "Handle", "Emblem"]
+    let base = emt_tet_base_root(mesh_names)
+    let root = base.0
+    let bin = base.1
+    if include_nodes {
+        let nodes = j_arr()
+        let i: u64 = 0u64
+        while i < node_names.len() {
+            let nd = j_obj()
+            j_set(mut nd, "name", j_str(node_names[i]))
+            j_set(mut nd, "mesh", j_u64(i % 5u64))
+            j_push(mut nodes, move nd)
+            i = i + 1u64
+        }
+        j_set(mut root, "nodes", move nodes)
+    }
+    let scenes = j_arr()
+    let sc = j_obj()
+    let scn = j_arr()
+    for r in scene_roots {
+        j_push(mut scn, j_u64(r))
+    }
+    j_set(mut sc, "nodes", move scn)
+    j_push(mut scenes, move sc)
+    let ex: u64 = 0u64
+    while ex < extra_scenes {
+        let empty_sc = j_obj()
+        let empty_scn = j_arr()
+        j_set(mut empty_sc, "nodes", move empty_scn)
+        j_push(mut scenes, move empty_sc)
+        ex = ex + 1u64
+    }
+    j_set(mut root, "scenes", move scenes)
+    match scene_field {
+        .Some(si) => j_set(mut root, "scene", j_u64(si)),
+        .None => {}
     }
     emt_pack_glb(j_encode(root), bin.view_of())
 }
@@ -558,6 +715,7 @@ test "glb_topology_oracle_valid_open_nan_torus_and_double_hole" {
         assert r.watertight && r.consistent_winding
         assert r.components == 1u64 && r.genus == .Some(0i64)
         assert r.boundary_edges == 0u64 && r.non_manifold_edges == 0u64
+        assert r.non_manifold_verts == 0u64
         assert r.winding_bad_edges == 0u64 && r.degenerate_tris == 0u64 && r.duplicate_tris == 0u64
         assert r.bad_positions == 0u64 && r.bad_normals == 0u64 && r.non_unit_normals == 0u64
         assert std.f64.abs(r.signed_volume - 1.0f64 / 6.0f64) < 1e-4f64
@@ -586,6 +744,7 @@ test "glb_topology_oracle_valid_open_nan_torus_and_double_hole" {
         let rs = mgl_analyze_mesh(doc_s.meshes[0u64])?
         assert rs.verts == 4u64 && rs.tris == 4u64 && rs.euler == 2i64
         assert rs.watertight && rs.components == 1u64 && rs.genus == .Some(0i64)
+        assert rs.non_manifold_verts == 0u64
         assert std.f64.abs(rs.signed_volume - 1.0f64 / 6.0f64) < 1e-4f64
 
         // Open mesh: drop one face -> boundary edges detected.
@@ -619,6 +778,7 @@ test "glb_topology_oracle_valid_open_nan_torus_and_double_hole" {
         let doc_t = mgl_parse_glb(p_tor)?
         let rt = mgl_analyze_mesh(doc_t.meshes[0u64])?
         assert rt.watertight && rt.components == 1u64
+        assert rt.non_manifold_verts == 0u64
         assert rt.verts == 96u64 && rt.tris == 192u64
         assert rt.euler == 0i64 && rt.genus == .Some(1i64)
         assert rt.signed_volume > 0.0f64
@@ -633,6 +793,7 @@ test "glb_topology_oracle_valid_open_nan_torus_and_double_hole" {
         let doc_p = mgl_parse_glb(p_plate)?
         let rp = mgl_analyze_mesh(doc_p.meshes[0u64])?
         assert rp.watertight && rp.components == 1u64
+        assert rp.non_manifold_verts == 0u64
         assert rp.verts == 48u64 && rp.tris == 100u64
         assert rp.euler == -2i64 && rp.genus == .Some(2i64)
         assert std.f64.abs(rp.signed_volume - 13.0f64) < 1e-3f64
@@ -797,5 +958,333 @@ test "render_image_oracle_exposure_and_coverage" {
         // Resolution requirement rejects a small image when 640x480 is required.
         let c_small = mgl_check_render_image("img", p_good, 640u32, 480u32)
         assert !c_small.passed
+    }
+}
+test "non_manifold_vertices_reject_pinched_shells" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-modeling-pinch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let tet_v = emt_tet_positions()
+        let tet_n = emt_tet_normals()
+        let tet_t = emt_tet_tris()
+        let positions = Vec.with_capacity<[f32; 3]>(8u64)
+        let normals = Vec.with_capacity<[f32; 3]>(8u64)
+        let tris = Vec.with_capacity<[u32; 3]>(8u64)
+        let i: u64 = 0u64
+        while i < 4u64 {
+            positions.push(tet_v[i])
+            normals.push(tet_n[i])
+            i = i + 1u64
+        }
+        let second: [[f32; 3]; 4] = [
+            [0.0f32, 0.0f32, 0.0f32],
+            [-1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, -1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, -1.0f32],
+        ]
+        let j: u64 = 0u64
+        while j < 4u64 {
+            positions.push(second[j])
+            normals.push([0.0f32, 0.0f32, 1.0f32])
+            j = j + 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < 4u64 {
+            let t = tet_t[fi]
+            tris.push([t[0u64], t[2u64], t[1u64]])
+            tris.push([(4u32 + t[0u64]), (4u32 + t[2u64]), (4u32 + t[1u64])])
+            fi = fi + 1u64
+        }
+        let p = path_join(dir, "pinch.glb")
+        emt_write_bytes(p, emt_single_mesh_glb_bytes("Pinch", positions, normals, tris, 5123u64, false).view_of())?
+        let doc = mgl_parse_glb(p)?
+        let r = mgl_analyze_mesh(doc.meshes[0u64])?
+        assert r.verts == 7u64 && r.tris == 8u64
+        assert r.components == 1u64
+        assert r.boundary_edges == 0u64 && r.non_manifold_edges == 0u64
+        assert r.non_manifold_verts == 1u64
+        assert !r.watertight
+        let violations = emt_solid_violations(r)
+        assert !violations.is_empty()
+        assert emt_check_has(violations, "non-manifold vertex")
+    }
+}
+
+test "unit_normal_tolerance_rejects_short_and_long_normals" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-modeling-norms")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let tet_v = emt_tet_positions()
+        let tet_t = emt_tet_tris()
+        let short_n = emt_tet_normals()
+        short_n[0u64] = [0.6f32, 0.0f32, 0.0f32]
+        let p_short = path_join(dir, "short_normal.glb")
+        emt_write_bytes(p_short, emt_single_mesh_glb_bytes("Short", tet_v, short_n, tet_t, 5123u64, false).view_of())?
+        let doc_s = mgl_parse_glb(p_short)?
+        let rs = mgl_analyze_mesh(doc_s.meshes[0u64])?
+        assert rs.non_unit_normals == 1u64
+        let vs = emt_solid_violations(rs)
+        assert emt_check_has(vs, "not unit length")
+
+        let long_n = emt_tet_normals()
+        long_n[1u64] = [1.2f32, 0.0f32, 0.0f32]
+        let p_long = path_join(dir, "long_normal.glb")
+        emt_write_bytes(p_long, emt_single_mesh_glb_bytes("Long", tet_v, long_n, tet_t, 5123u64, false).view_of())?
+        let doc_l = mgl_parse_glb(p_long)?
+        let rl = mgl_analyze_mesh(doc_l.meshes[0u64])?
+        assert rl.non_unit_normals == 1u64
+        assert emt_check_has(emt_solid_violations(rl), "not unit length")
+
+        let good_n = emt_tet_normals()
+        good_n[0u64] = [1.0f32, 0.0f32, 0.0f32]
+        let p_good = path_join(dir, "good_normal.glb")
+        emt_write_bytes(p_good, emt_single_mesh_glb_bytes("Good", tet_v, good_n, tet_t, 5123u64, false).view_of())?
+        let doc_g = mgl_parse_glb(p_good)?
+        let rg = mgl_analyze_mesh(doc_g.meshes[0u64])?
+        assert rg.non_unit_normals == 0u64
+        assert emt_solid_violations(rg).is_empty()
+    }
+}
+
+test "gltf_buffer_view_must_fit_declared_buffer_length" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-modeling-buf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        // Declared buffer[0] length smaller than a bufferView even though the BIN chunk is large.
+        let base = emt_tet_base_root(["Bad"])
+        let root = base.0
+        let bin = base.1
+        let bufs = j_arr()
+        let b0 = j_obj()
+        j_set(mut b0, "byteLength", j_u64(12u64))
+        j_push(mut bufs, move b0)
+        j_set(mut root, "buffers", move bufs)
+        let p = path_join(dir, "short_declared.glb")
+        emt_write_bytes(p, emt_pack_glb(j_encode(root), bin.view_of()).view_of())?
+        let e = try {
+            let _ = mgl_parse_glb(p)?
+            "ok"
+        } catch {
+            BenchError { message, .. } => message
+        }
+        assert e != "ok" && e.contains("buffer[0].byteLength")
+
+        // Declared buffer length larger than the physical BIN chunk is rejected.
+        let base2 = emt_tet_base_root(["Bad"])
+        let root2 = base2.0
+        let bin2 = base2.1
+        let bufs2 = j_arr()
+        let b2 = j_obj()
+        j_set(mut b2, "byteLength", j_u64(bin2.len() + 8u64))
+        j_push(mut bufs2, move b2)
+        j_set(mut root2, "buffers", move bufs2)
+        let p2 = path_join(dir, "long_declared.glb")
+        emt_write_bytes(p2, emt_pack_glb(j_encode(root2), bin2.view_of()).view_of())?
+        let e2 = try {
+            let _ = mgl_parse_glb(p2)?
+            "ok"
+        } catch {
+            BenchError { message, .. } => message
+        }
+        assert e2 != "ok" && e2.contains("exceeds BIN chunk")
+    }
+}
+
+test "gltf_scene_reachability_and_exact_hero_names" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-modeling-scene")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let props: [str] = ["Horn", "Blade", "Vessel", "Handle", "Emblem"]
+        let roots5: [u64] = [0u64, 1u64, 2u64, 3u64, 4u64]
+
+        // Valid scene reaching exactly the five hero meshes.
+        let p_ok = path_join(dir, "hero_ok.glb")
+        emt_write_bytes(p_ok, emt_hero_glb_bytes(props, roots5, true, 0u64, .Some(0u64)).view_of())?
+        let doc = mgl_parse_glb(p_ok)?
+        assert doc.reachable_nodes.len() == 5u64
+        assert doc.scene_idx == 0u64
+        assert mgl_hero_set_violations(doc, props).is_empty()
+        let pi: u64 = 0u64
+        while pi < props.len() {
+            assert mgl_find_prop_mesh(doc, props[pi]).is_some()
+            pi = pi + 1u64
+        }
+        assert mgl_find_prop_mesh(doc, "horn").is_none()
+        assert mgl_find_prop_mesh(doc, "DecorativeHorn").is_none()
+
+        // Scene with no roots: five valid meshes are orphans and must fail.
+        let empty_roots: [u64] = []
+        let p_empty = path_join(dir, "hero_empty_scene.glb")
+        emt_write_bytes(p_empty, emt_hero_glb_bytes(props, empty_roots, true, 0u64, .Some(0u64)).view_of())?
+        let doc_e = mgl_parse_glb(p_empty)?
+        assert doc_e.reachable_nodes.len() == 0u64
+        assert mgl_find_prop_mesh(doc_e, "Horn").is_none()
+        let ve = mgl_hero_set_violations(doc_e, props)
+        assert !ve.is_empty() && emt_check_has(ve, "must reach exactly 5")
+
+        // Suffix/prefix decoy node name must not match "Horn" (no case-insensitive or suffix match).
+        let decoy_names: [str] = ["DecorativeHorn", "Blade", "Vessel", "Handle", "Emblem"]
+        let p_decoy = path_join(dir, "hero_decoy.glb")
+        emt_write_bytes(p_decoy, emt_hero_glb_bytes(decoy_names, roots5, true, 0u64, .Some(0u64)).view_of())?
+        let doc_d = mgl_parse_glb(p_decoy)?
+        assert mgl_find_prop_mesh(doc_d, "Horn").is_none()
+        assert mgl_find_prop_mesh(doc_d, "DecorativeHorn").is_some()
+        assert mgl_find_prop_mesh(doc_d, "Blade").is_some()
+        let vd = mgl_hero_set_violations(doc_d, props)
+        assert !vd.is_empty() && emt_check_has(vd, "DecorativeHorn")
+
+        // Missing nodes array must not synthesize nodes from mesh names.
+        let no_names: [str] = []
+        let p_nonodes = path_join(dir, "hero_no_nodes.glb")
+        emt_write_bytes(p_nonodes, emt_hero_glb_bytes(no_names, empty_roots, false, 0u64, .None).view_of())?
+        let doc_n = mgl_parse_glb(p_nonodes)?
+        assert doc_n.reachable_nodes.len() == 0u64
+        assert mgl_find_prop_mesh(doc_n, "Horn").is_none()
+        assert !mgl_hero_set_violations(doc_n, props).is_empty()
+
+        // Scene root referencing a missing node index fails parsing cleanly.
+        let one_root: [u64] = [0u64]
+        let p_miss = path_join(dir, "hero_missing_node.glb")
+        emt_write_bytes(p_miss, emt_hero_glb_bytes(no_names, one_root, false, 0u64, .Some(0u64)).view_of())?
+        let em = try {
+            let _ = mgl_parse_glb(p_miss)?
+            "ok"
+        } catch {
+            BenchError { message, .. } => message
+        }
+        assert em != "ok" && em.contains("missing node")
+
+        // Multiple scenes without an explicit scene index is ambiguous.
+        let p_ambig = path_join(dir, "hero_ambig.glb")
+        emt_write_bytes(p_ambig, emt_hero_glb_bytes(props, roots5, true, 1u64, .None).view_of())?
+        let ea = try {
+            let _ = mgl_parse_glb(p_ambig)?
+            "ok"
+        } catch {
+            BenchError { message, .. } => message
+        }
+        assert ea != "ok" && ea.contains("ambiguous scene")
+        let p_oob = path_join(dir, "hero_scene_oob.glb")
+        emt_write_bytes(p_oob, emt_hero_glb_bytes(props, roots5, true, 1u64, .Some(2u64)).view_of())?
+        let eo = try {
+            let _ = mgl_parse_glb(p_oob)?
+            "ok"
+        } catch {
+            BenchError { message, .. } => message
+        }
+        assert eo != "ok" && eo.contains("out of range")
+        // Selecting the empty second scene excludes the hero nodes.
+        let p_second = path_join(dir, "hero_second_scene.glb")
+        emt_write_bytes(p_second, emt_hero_glb_bytes(props, roots5, true, 1u64, .Some(1u64)).view_of())?
+        let doc2 = mgl_parse_glb(p_second)?
+        assert doc2.scene_idx == 1u64
+        assert doc2.reachable_nodes.len() == 0u64
+        assert !mgl_hero_set_violations(doc2, props).is_empty()
+
+        // Cyclic node.children fails cleanly instead of hanging or trapping.
+        let base = emt_tet_base_root(["A", "B"])
+        let root = base.0
+        let bin = base.1
+        let nodes = j_arr()
+        let n0 = j_obj()
+        j_set(mut n0, "name", j_str("A"))
+        j_set(mut n0, "mesh", j_u64(0u64))
+        let ch0 = j_arr()
+        j_push(mut ch0, j_u64(1u64))
+        j_set(mut n0, "children", move ch0)
+        j_push(mut nodes, move n0)
+        let n1 = j_obj()
+        j_set(mut n1, "name", j_str("B"))
+        j_set(mut n1, "mesh", j_u64(1u64))
+        let ch1 = j_arr()
+        j_push(mut ch1, j_u64(0u64))
+        j_set(mut n1, "children", move ch1)
+        j_push(mut nodes, move n1)
+        j_set(mut root, "nodes", move nodes)
+        let sc = j_obj()
+        let scn = j_arr()
+        j_push(mut scn, j_u64(0u64))
+        j_set(mut sc, "nodes", move scn)
+        let scenes = j_arr()
+        j_push(mut scenes, move sc)
+        j_set(mut root, "scenes", move scenes)
+        j_set(mut root, "scene", j_u64(0u64))
+        let p_cyc = path_join(dir, "hero_cycle.glb")
+        emt_write_bytes(p_cyc, emt_pack_glb(j_encode(root), bin.view_of()).view_of())?
+        let ec = try {
+            let _ = mgl_parse_glb(p_cyc)?
+            "ok"
+        } catch {
+            BenchError { message, .. } => message
+        }
+        assert ec != "ok" && ec.contains("cycle")
+    }
+}
+
+priv fn emt_api_helper_text(fn_name: str) -> str {
+    let good = "use baku\npub fn ${fn_name}(s: baku.Scene) {\n"
+    good.push("let a = baku.spline([0.0, 0.0, 0.0, 1.0, 1.0, 0.0], 2u32, false)?\n")
+    good.push("let b = baku.spline_2d([0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 2u32, true)?\n")
+    good.push("let c = baku.ellipse_ring(0.0, 1.0, 0.5, 12u32)?\n")
+    good.push("let d = s.loft(\"V\", rings, baku.LoftOptions { caps: true })?\n")
+    good.push("let e = s.tube_path(\"H\", path, baku.TubeOptions { radii_xy: r, segments: 16u32, up: .Some([0.0, 1.0, 0.0]) })?\n")
+    good.push("let f = s.sweep_with(\"B\", prof, path, baku.SweepOptions { scales_xy: sc, twist_deg: 90.0, up: .Some([0.0, 1.0, 0.0]) })?\n")
+    good.push("let g = s.extrude_2d(\"E\", outline, holes, 0.05, baku.ExtrudeOptions { bevel: 0.01 })?\n")
+    good.push("let m = s.material(\"M\", baku.pbr(1.0, 1.0, 1.0, 0.0, 0.5))?.set_extra_vec4(\"overdriveTint\", [1.0, 0.5, 0.2, 0.9])?\n")
+    good.push("}\n")
+    good
+}
+
+test "prop_api_scan_only_follows_reachable_sibling_modules" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-modeling-api")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let scene_min = "use baku\npub fn run(s: baku.Scene) {\n    let _ = s.object(\"Hero\")\n}\n"
+        emt_write_text(path_join(dir, "scene.blood"), scene_min)?
+
+        // An unused decoy module full of modeling APIs must NOT satisfy the check.
+        emt_write_text(path_join(dir, "decoy.blood"), emt_api_helper_text("decoy_builder"))?
+        let c_decoy = check_prop_api_usage("api", dir)
+        assert !c_decoy.passed && c_decoy.detail.contains("missing Scene.loft")
+
+        // A helper called from scene.blood IS reachable and satisfies the check.
+        let scene_call = "use baku\npub fn run(s: baku.Scene) {\n    let _ = build_all(s)?\n}\n"
+        emt_write_text(path_join(dir, "scene.blood"), scene_call)?
+        emt_write_text(path_join(dir, "props.blood"), emt_api_helper_text("build_all"))?
+        let c_call = check_prop_api_usage("api", dir)
+        assert c_call.passed
+
+        // Transitive fixpoint: scene -> stage_one -> stage_two in a second module.
+        emt_write_text(path_join(dir, "scene.blood"), "use baku\npub fn run(s: baku.Scene) {\n    let _ = stage_one(s)?\n}\n")?
+        let stage_one = "use baku\npub fn stage_one(s: baku.Scene) {\n    let _ = stage_two(s)?\n}\n"
+        emt_write_text(path_join(dir, "step_a.blood"), stage_one)?
+        emt_write_text(path_join(dir, "step_b.blood"), emt_api_helper_text("stage_two"))?
+        let c_chain = check_prop_api_usage("api", dir)
+        assert c_chain.passed
+
+        // A use <stem> import also makes a sibling module reachable.
+        emt_write_text(path_join(dir, "scene.blood"), "use baku\nuse step_b;\npub fn run(s: baku.Scene) {\n    let _ = s.object(\"Hero\")\n}\n")?
+        let c_use = check_prop_api_usage("api", dir)
+        assert c_use.passed
+
+        // Raw .mesh() inside a called helper is still rejected.
+        let helper = emt_api_helper_text("build_all")
+        helper.push("priv fn raw(s: baku.Scene) {\n    let _ = s.mesh(\"x\", [0.0, 0.0, 0.0], [0u32])\n}\n")
+        emt_write_text(path_join(dir, "scene.blood"), scene_call)?
+        emt_write_text(path_join(dir, "props.blood"), helper)?
+        let c_mesh = check_prop_api_usage("api", dir)
+        assert !c_mesh.passed && c_mesh.detail.contains(".mesh")
+
+        // Missing scene.blood fails rather than scanning unrelated files.
+        let empty_dir = path_join(dir, "empty_ws")
+        fs_mkdir_all(empty_dir)?
+        emt_write_text(path_join(empty_dir, "decoy.blood"), emt_api_helper_text("build_all"))?
+        let c_missing = check_prop_api_usage("api", empty_dir)
+        assert !c_missing.passed && c_missing.detail.contains("scene.blood")
     }
 }
