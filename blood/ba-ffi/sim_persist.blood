@@ -1229,7 +1229,9 @@ pub fn engine_ensure_sim_frames(
             if sim_persist_fs_exists(frame_path) { continue }
             sim_persist_fs_mkdir_all(dir)?
             let snapshot = s.liquids[li].clone()
-            let solved = try SimFrameSvc.solve_liquid_frame(snapshot, frame)
+            let req = liquid_scene_request(s.clone(), snapshot)?
+            req.frame = frame
+            let solved = try SimFrameSvc.solve_liquid_frame_scene(req)
             match solved {
                 .Ok(surface) => {
                     let bytes = encode_bfluid01_legacy(frame, surface.clone())?

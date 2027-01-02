@@ -2827,6 +2827,72 @@ priv fn liquid_mesh_ref_exists(st: SceneState, id: u32) -> bool {
     false
 }
 
+/// Samples scene geometry for a liquid source's mesh, deforming-mesh and actor
+/// colliders. Static meshes freeze their frame-0 world pose; deforming meshes
+/// carry world-space vertex snapshots for frames 0..=last_frame.
+pub fn liquid_scene_request(st: SceneState, src: LiquidSource) -> LiquidSceneSolveRequest fails { FfiError } {
+    let obstacles = Vec.new<SimMeshInstance>()
+    match src.spec.clone() {
+        .Some(sp) => {
+            let explicit_last = 0u32
+            let max_emitter_end = 0u32
+            for em in sp.emitters.clone() {
+                if em.end_frame != std.u32.MAX && em.end_frame > max_emitter_end {
+                    max_emitter_end = em.end_frame
+                }
+            }
+            for ob in sp.obstacles.clone() {
+                let kind = ob.sticky & BA_OBSTACLE_KIND_MASK
+                if (kind == BA_OBSTACLE_DEFORMING_MESH || kind == BA_OBSTACLE_ACTOR)
+                    && std.f32.is_finite(ob.center[0u64]) && ob.center[0u64] > 0.0f32
+                {
+                    let rounded = std.f32.round(ob.center[0u64])
+                    if rounded >= 4294967296.0f32 {
+                        fail err_invalid("deforming fluid collider last_frame exceeds u32 range")
+                    }
+                    let v = rounded.to_u32()
+                    if v > explicit_last { explicit_last = v }
+                }
+            }
+            let scene_last: u32 = if st.frame_end > 0i32 { st.frame_end.to_u32() } else { 0u32 }
+            let default_last = std.num.max(scene_last, max_emitter_end)
+            let last = if explicit_last > 0u32 { explicit_last } else { default_last }
+            if last > 2147483647u32 {
+                fail err_invalid("deforming fluid collider last_frame exceeds keyframe range")
+            }
+            for ob in sp.obstacles {
+                let kind = ob.sticky & BA_OBSTACLE_KIND_MASK
+                let need_geo = ob.scene != 0u64
+                    && (kind == BA_OBSTACLE_STATIC || kind == BA_OBSTACLE_DEFORMING_MESH || kind == BA_OBSTACLE_ACTOR)
+                if need_geo {
+                    if kind == BA_OBSTACLE_ACTOR {
+                        fail err_invalid("actor fluid colliders require evaluated actor geometry unavailable to the live backend")
+                    }
+                    let nframes = if kind == BA_OBSTACLE_DEFORMING_MESH {
+                        if last == std.u32.MAX {
+                            fail err_invalid("deforming fluid collider frame count overflows u32")
+                        }
+                        last + 1u32
+                    } else {
+                        1u32
+                    }
+                    let inst = sim_mesh_instance(st, ob.id, nframes)?
+                    obstacles.push(inst)
+                } else {
+                    obstacles.push(SimMeshInstance {
+                        id: ob.id,
+                        positions: Vec.new<[f32; 3]>(),
+                        triangles: Vec.new<[u32; 3]>(),
+                        poses: Vec.new<Mat4>(),
+                    })
+                }
+            }
+        },
+        .None => {},
+    }
+    LiquidSceneSolveRequest { source: src.clone(), frame: 0u32, obstacles: obstacles }
+}
+
 priv fn liquid_preset_optics(p: liquid_Preset) -> LiquidPreset {
     match p {
         .Water => .Water,

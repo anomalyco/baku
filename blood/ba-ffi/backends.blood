@@ -156,6 +156,14 @@ pub struct SceneRigidRequest {
     pub meshes: Vec<SimMeshInstance>
 }
 
+pub struct LiquidSceneSolveRequest {
+    pub source: LiquidSource
+    pub frame: u32
+    /// One per `source.spec.obstacles` entry; populated for scene mesh,
+    /// deforming-mesh and actor colliders.
+    pub obstacles: Vec<SimMeshInstance>
+}
+
 pub struct SnowSceneSolveRequest {
     pub source: SnowSource
     pub frame: u32

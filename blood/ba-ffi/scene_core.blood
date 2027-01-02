@@ -4166,6 +4166,7 @@ priv fn scene_core_subdivide_mesh(mut mesh: MeshData, levels: u32) fails { FfiEr
         mesh.uv_layers = new_uv_layers
         mesh.edges = Vec.new<[i32; 2]>()
         mesh.sharp_edges = Vec.new<bool>()
+        mesh.edge_creases = Vec.new<f32>()
         mesh.normals = Vec.new<[f32; 3]>()
         mesh.face_offsets = Vec.new<u32>()
         mesh.corner_verts = Vec.new<u32>()

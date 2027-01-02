@@ -1033,16 +1033,92 @@ priv fn ls_mesh_surface(inst: SimMeshInstance, holds: bool) -> ba_snow_gpu.Surfa
     ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: holds }
 }
 
-pub fn ls_build_liquid_collider(index: u64, ob: BaObstacle) -> ba_fluid_gpu.collider.Collider fails { FfiError } {
+priv fn ls_liquid_static_mesh(geo: SimMeshInstance) -> ba_fluid_gpu.collider.TriangleMeshData fails { FfiError } {
+    if geo.positions.is_empty() || geo.triangles.is_empty() {
+        fail err_invalid("fluid mesh collider is empty at frame 0")
+    }
+    let m = if geo.poses.len() > 0u64 { geo.poses[0u64] } else { Mat4.identity() }
+    let flip = ls_mat3_det(m) < 0.0f32
+    let verts = Vec.with_capacity<[f32; 3]>(geo.positions.len())
+    for p in geo.positions.clone() {
+        let w = m.transform_point(Vec3.from_arr(p))
+        verts.push(w.to_arr())
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(geo.triangles.len())
+    for t in geo.triangles.clone() {
+        if flip {
+            tris.push([t[0u64], t[2u64], t[1u64]])
+        } else {
+            tris.push(t)
+        }
+    }
+    ba_fluid_gpu.collider.TriangleMeshData { vertices: verts, triangles: tris }
+}
+
+priv fn ls_liquid_deforming_mesh(geo: SimMeshInstance) -> ba_fluid_gpu.collider.deforming.DeformingMeshData fails { FfiError } {
+    if geo.positions.is_empty() || geo.triangles.is_empty() {
+        fail err_invalid("deforming fluid collider mesh is empty at frame 0")
+    }
+    if geo.poses.is_empty() {
+        fail err_invalid("deforming fluid collider mesh has no frame snapshots")
+    }
+    let base = geo.poses[0u64]
+    let flip = ls_mat3_det(base) < 0.0f32
+    let tris = Vec.with_capacity<[u32; 3]>(geo.triangles.len())
+    for t in geo.triangles.clone() {
+        if flip {
+            tris.push([t[0u64], t[2u64], t[1u64]])
+        } else {
+            tris.push(t)
+        }
+    }
+    let local_positions = geo.positions.clone()
+    let frames = Vec.with_capacity<ba_fluid_gpu.collider.deforming.DeformingMeshFrame>(geo.poses.len())
+    for fi in 0u64..geo.poses.len() {
+        let pm = geo.poses[fi]
+        let world = Vec.with_capacity<[f32; 3]>(local_positions.len())
+        for pi in 0u64..local_positions.len() {
+            let p = local_positions[pi]
+            let wp = pm.transform_point(Vec3.from_arr(p))
+            world.push(wp.to_arr())
+        }
+        frames.push(ba_fluid_gpu.collider.deforming.DeformingMeshFrame {
+            frame: fi.to_i32(),
+            vertices: world,
+        })
+    }
+    ba_fluid_gpu.collider.deforming.DeformingMeshData.new(move tris, move frames)
+}
+
+pub fn ls_build_liquid_collider_geometry(
+    index: u64,
+    ob: BaObstacle,
+    geo_opt: Option<SimMeshInstance>,
+) -> ba_fluid_gpu.collider.Collider fails { FfiError } {
     let kind = ob.sticky & BA_OBSTACLE_KIND_MASK
-    let shape: ba_fluid_gpu.collider.ColliderShape = if kind == BA_OBSTACLE_STATIC {
-        .Box { center: ob.center, half_extents: ob.half_extents }
-    } else if kind == BA_OBSTACLE_SPHERE {
+    let shape: ba_fluid_gpu.collider.ColliderShape = if kind == BA_OBSTACLE_SPHERE {
         .Sphere { center: ob.center, radius: ob.half_extents[0u64] }
     } else if kind == BA_OBSTACLE_CAPSULE {
         .Capsule { a: ob.center, b: ob.half_extents, radius: std.f32.from_bits(ob.id) }
+    } else if kind == BA_OBSTACLE_STATIC {
+        if ob.scene == 0u64 {
+            .Box { center: ob.center, half_extents: ob.half_extents }
+        } else {
+            let .Some(geo) = geo_opt else {
+                fail err_invalid("mesh fluid collider requires scene geometry unavailable to the live backend")
+            }
+            .TriangleMesh(ls_liquid_static_mesh(geo)?)
+        }
+    } else if kind == BA_OBSTACLE_DEFORMING_MESH || kind == BA_OBSTACLE_ACTOR {
+        if ob.scene == 0u64 {
+            fail err_invalid("deforming/actor fluid collider requires a scene handle")
+        }
+        let .Some(geo) = geo_opt else {
+            fail err_invalid("deforming fluid collider requires scene geometry unavailable to the live backend")
+        }
+        .DeformingMesh(ls_liquid_deforming_mesh(geo)?)
     } else {
-        fail err_invalid("unsupported fluid collider kind for live backend")
+        fail err_invalid("unknown fluid collider kind")
     }
     ba_fluid_gpu.collider.Collider {
         id: "Collider.${index}",
@@ -1056,6 +1132,26 @@ pub fn ls_build_liquid_collider(index: u64, ob: BaObstacle) -> ba_fluid_gpu.coll
         adhesion_override: if ob.adhesion >= 0.0f32 { .Some(ob.adhesion) } else { .None },
         enabled: true,
     }
+}
+
+pub fn ls_build_liquid_collider(index: u64, ob: BaObstacle) -> ba_fluid_gpu.collider.Collider fails { FfiError } {
+    ls_build_liquid_collider_geometry(index, ob, Option<SimMeshInstance>.None)?
+}
+
+priv fn ls_liquid_scene_colliders(
+    obstacles: [BaObstacle],
+    obstacle_geo: [SimMeshInstance],
+) -> Vec<ba_fluid_gpu.collider.Collider> fails { FfiError } {
+    let out = Vec.with_capacity<ba_fluid_gpu.collider.Collider>(obstacles.len())
+    for i in 0u64..obstacles.len() {
+        let geo_opt: Option<SimMeshInstance> = if i < obstacle_geo.len() {
+            Option<SimMeshInstance>.Some(obstacle_geo[i].clone())
+        } else {
+            Option<SimMeshInstance>.None
+        }
+        out.push(ls_build_liquid_collider_geometry(i, obstacles[i], geo_opt)?)
+    }
+    out
 }
 
 pub fn ls_build_liquid_domain(source: LiquidSource) -> (ba_fluid_gpu.config.DomainConfig, u32) fails { FfiError } {
@@ -1553,6 +1649,18 @@ priv fn ls_lazy_resolve(root: str, frame: u32) -> GarmentSolveResult needs { gra
 }
 
 pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJetSurface needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env } fails { FfiError } {
+    let req = LiquidSceneSolveRequest {
+        source: source.clone(),
+        frame: frame,
+        obstacles: Vec.new<SimMeshInstance>(),
+    }
+    ls_solve_liquid_frame_scene_core(req)?
+}
+
+pub fn ls_solve_liquid_frame_scene_core(req: LiquidSceneSolveRequest) -> CachedJetSurface needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env } fails { FfiError } {
+    let source = req.source.clone()
+    let frame = req.frame
+    let obstacle_geo = req.obstacles.clone()
     if source.frames.lookup(frame) is .Some(cached) {
         return cached.clone()
     }
@@ -1670,9 +1778,9 @@ pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJet
             }
         }
         let obstacles = sp.obstacles.clone()
-        for i in 0u64..obstacles.len() {
-            let col = ls_build_liquid_collider(i, obstacles[i])?
-            session.add_obstacle(col) catch {
+        let colliders = ls_liquid_scene_colliders(obstacles, obstacle_geo)?
+        for i in 0u64..colliders.len() {
+            session.add_obstacle(colliders[i].clone()) catch {
                 e => fail ls_fluid_err(e)
             }
         }
@@ -3958,6 +4066,7 @@ pub layer SimBackendLive: SimBackend needs {
 // Narrow service used by render-frame preparation (no raw-pointer backend needed).
 pub service SimFrameSvc {
     fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError };
+    fn solve_liquid_frame_scene(req: LiquidSceneSolveRequest) -> CachedJetSurface fails { FfiError };
     fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError };
     fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError };
 }
@@ -3969,6 +4078,9 @@ pub layer SimFrameSvcLive: SimFrameSvc needs {
 } {
     fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
         ls_solve_liquid_frame_core(source, frame)?
+    }
+    fn solve_liquid_frame_scene(req: LiquidSceneSolveRequest) -> CachedJetSurface fails { FfiError } {
+        ls_solve_liquid_frame_scene_core(req)?
     }
     fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
         ls_solve_snow_frame_core(source, frame)?

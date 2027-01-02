@@ -821,6 +821,7 @@ priv fn engine_mesh_mat_join_inner(mut st: SceneState, target_id: u32, other_ids
     st.meshes[target_mi].material_indices = material_indices
     st.meshes[target_mi].sharp_faces = sharp_faces
     st.meshes[target_mi].sharp_edges = sharp_edges
+    st.meshes[target_mi].edge_creases = Vec.new<f32>()
     st.meshes[target_mi].attrs = out_attrs
     st.meshes[target_mi].face_offsets = Vec.new<u32>()
     st.meshes[target_mi].corner_verts = Vec.new<u32>()
@@ -1265,7 +1266,10 @@ priv fn engine_mesh_mat_subdivide(mut mesh: MeshData, levels: u32) fails { FfiEr
         mesh.uv_layers = new_uv_layers
         mesh.edges = Vec.new<[i32; 2]>()
         mesh.sharp_edges = Vec.new<bool>()
+        mesh.edge_creases = Vec.new<f32>()
         mesh.normals = Vec.new<[f32; 3]>()
+        mesh.face_offsets = Vec.new<u32>()
+        mesh.corner_verts = Vec.new<u32>()
         lvl += 1u32
     }
 }
@@ -1463,6 +1467,9 @@ priv fn engine_mesh_mat_mask_mesh(mut mesh: MeshData, weights: [(u32, f32)], thr
     mesh.uv_layers = new_uv_layers
     mesh.edges = Vec.new<[i32; 2]>()
     mesh.sharp_edges = Vec.new<bool>()
+    mesh.edge_creases = Vec.new<f32>()
+    mesh.face_offsets = Vec.new<u32>()
+    mesh.corner_verts = Vec.new<u32>()
     mesh.normals = Vec.new<[f32; 3]>()
 }
 
