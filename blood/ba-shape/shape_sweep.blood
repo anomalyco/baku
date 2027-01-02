@@ -498,11 +498,13 @@ priv fn sw_seg_tri_hit(p0: math.DVec3, p1: math.DVec3, a: math.DVec3, b: math.DV
         let tb = sw_proj2(b, drop_axis)
         let tc = sw_proj2(c, drop_axis)
         let eps2 = 1e-12f64 * tri_span * tri_span
+        let qm = math.DVec2.new(0.5f64 * (q0.x + q1.x), 0.5f64 * (q0.y + q1.y))
         return sw_seg2_cross(q0, q1, ta, tb, eps2)
             || sw_seg2_cross(q0, q1, tb, tc, eps2)
             || sw_seg2_cross(q0, q1, tc, ta, eps2)
             || sw_pt_in_tri2(q0, ta, tb, tc, eps2)
             || sw_pt_in_tri2(q1, ta, tb, tc, eps2)
+            || sw_pt_in_tri2(qm, ta, tb, tc, eps2)
     }
     let inv = 1.0f64 / det
     let s = math.DVec3.sub(p0, a)
@@ -528,11 +530,45 @@ priv fn sw_tri_has(t: [u32; 3], v: u32) -> bool {
 
 priv fn sw_tri_pair_hit(positions: [[f32; 3]], t1: [u32; 3], t2: [u32; 3]) -> bool {
     let shared = 0u64
-    if sw_tri_has(t2, t1[0]) { shared += 1u64 }
-    if sw_tri_has(t2, t1[1]) { shared += 1u64 }
-    if sw_tri_has(t2, t1[2]) { shared += 1u64 }
-    if shared >= 2u64 {
-        return false
+    let s0 = 0u32
+    let s1 = 0u32
+    let o1 = 0u32
+    for i in 0u64..3u64 {
+        let v = t1[i]
+        if sw_tri_has(t2, v) {
+            if shared == 0u64 { s0 = v } else if shared == 1u64 { s1 = v }
+            shared += 1u64
+        } else {
+            o1 = v
+        }
+    }
+    if shared >= 3u64 {
+        return true
+    }
+    if shared == 2u64 {
+        // Coplanar triangles sharing an edge overlap iff their opposite vertices
+        // lie on the same side of the common edge (folded back 180 degrees).
+        let o2 = if !sw_tri_has(t1, t2[0]) {
+            t2[0]
+        } else if !sw_tri_has(t1, t2[1]) {
+            t2[1]
+        } else {
+            t2[2]
+        }
+        let ps0 = ba_shape.dv3_from_arr(positions[s0.to_u64()])
+        let e = math.DVec3.sub(ba_shape.dv3_from_arr(positions[s1.to_u64()]), ps0)
+        let d1 = math.DVec3.sub(ba_shape.dv3_from_arr(positions[o1.to_u64()]), ps0)
+        let d2 = math.DVec3.sub(ba_shape.dv3_from_arr(positions[o2.to_u64()]), ps0)
+        let n1 = math.DVec3.cross(e, d1)
+        let n2 = math.DVec3.cross(e, d2)
+        let l1 = math.DVec3.length(n1)
+        let l2 = math.DVec3.length(n2)
+        let prod = l1 * l2
+        if !(prod > 0.0f64 && std.f64.is_finite(prod)) {
+            return false
+        }
+        let cr = math.DVec3.length(math.DVec3.cross(n1, n2))
+        return math.DVec3.dot(n1, n2) > 0.0f64 && cr <= 1e-12f64 * prod
     }
     let a1 = ba_shape.dv3_from_arr(positions[t1[0].to_u64()])
     let b1 = ba_shape.dv3_from_arr(positions[t1[1].to_u64()])
