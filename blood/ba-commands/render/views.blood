@@ -73,9 +73,11 @@ pub struct DocSnapshot {
     pub doc: ba_commands.dom.MemDoc
     pub doc_gen: u64
     pub authored_rev: u64
+    pub restore_epoch: u64
     pub snap_rev: u64
     pub eval_dirty: bool
     pub pending_animated_writes: Vec<std.json.Value>
+    pub cached_snap: Option<ba_commands.dom.Snapshot>
 }
 
 priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
@@ -1906,9 +1908,11 @@ priv fn doc_snapshot(e: ba_commands.dom.NativeEngine) -> DocSnapshot {
         doc: e.doc.clone(),
         doc_gen: e.doc_gen,
         authored_rev: e.authored_rev_val,
+        restore_epoch: e.restore_epoch,
         snap_rev: e.snap_rev,
         eval_dirty: e.eval_dirty,
         pending_animated_writes: e.pending_animated_writes.clone(),
+        cached_snap: e.cached_snap.clone(),
     }
 }
 
@@ -1916,13 +1920,19 @@ priv fn restore_doc_snapshot(
     mut eng: ba_commands.dom.NativeEngine,
     snap: DocSnapshot,
 ) {
+    let diverged = eng.doc_gen != snap.doc_gen
+        || eng.authored_rev_val != snap.authored_rev
+        || eng.restore_epoch != snap.restore_epoch
+    if diverged {
+        eng.restore_epoch = std.u64.saturating_add(eng.restore_epoch, 1u64)
+    }
     eng.doc = snap.doc.clone()
     eng.doc_gen = snap.doc_gen
     eng.authored_rev_val = snap.authored_rev
     eng.snap_rev = snap.snap_rev
     eng.eval_dirty = snap.eval_dirty
     eng.pending_animated_writes = snap.pending_animated_writes.clone()
-    eng.cached_snap = .None
+    eng.cached_snap = snap.cached_snap.clone()
 }
 
 priv fn capture_named_after_anim(
@@ -2037,10 +2047,12 @@ pub fn capture(
             return .Err(not_found_msg("No scene camera to capture"))
         }
     }
+    let epoch_before = eng.restore_epoch
     let snap = doc_snapshot(eng)
     ba_commands.dom.apply_animation_at_frame(mut eng, frame, 0.0f32)
     let res = capture_named_after_anim(eng, frame, cam_name, width, height, aspect)
     restore_doc_snapshot(mut eng, snap)
+    eng.restore_epoch = epoch_before
     res
 }
 

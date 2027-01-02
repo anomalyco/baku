@@ -1911,6 +1911,42 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
                 .None => {},
             }
         }
+        if ty == "color" && dn.outputs.len() > 0u64 {
+            let os = dn.outputs[0u64].clone()
+            let handled = false
+            match os.default_value {
+                .List { items } => {
+                    if items.len() == 4u64 {
+                        let a: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                        let ok = true
+                        for ii in 0u64..4u64 {
+                            match items[ii].as_f64() {
+                                .Some(x) => { a[ii] = x.to_f32() },
+                                .None => { ok = false },
+                            }
+                        }
+                        if ok {
+                            gn.params.insert("value", ShaderVal.Vec4 { v: a })
+                            handled = true
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if !handled {
+                match lc_shader_val_from_json(os.default_value, os.socket_type, "value", .None) {
+                    .Some(val) => gn.params.insert("value", move val),
+                    .None => {},
+                }
+            }
+        }
+        if ty == "value" && dn.outputs.len() > 0u64 {
+            let os = dn.outputs[0u64].clone()
+            match lc_shader_val_from_json(os.default_value, os.socket_type, "value", .None) {
+                .Some(val) => gn.params.insert("value", move val),
+                .None => {},
+            }
+        }
         if !dn.color_ramp.is_empty() {
             gn.params.insert("color_ramp".clone(), move ShaderVal.Ramp { stops: dn.color_ramp.clone() })
         }
@@ -2591,12 +2627,12 @@ priv fn lc_fill_node_sockets(mut dn: ba_commands.dom.ShaderNode, idname: str, mu
     }
     if idname == "ShaderNodeRGB" || idname == "CompositorNodeRGB" {
         sid = lc_out_c(mut dn, sid, "Color")
-        dn.outputs[0].default_value = ba_commands.jv.f32_4_v([0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        dn.outputs[0].default_value = ba_commands.jv.f32_4_v([0.8f32, 0.8f32, 0.8f32, 1.0f32])
         return sid
     }
     if idname == "ShaderNodeValue" || idname == "CompositorNodeValue" {
         sid = lc_out_f(mut dn, sid, "Value")
-        dn.outputs[0].default_value = ba_commands.jv.f32_v(0.5f32)
+        dn.outputs[0].default_value = ba_commands.jv.f32_v(0.0f32)
         return sid
     }
     if idname == "ShaderNodeInvert" {
@@ -3429,6 +3465,13 @@ priv fn lc_node_tree_from_graph(
             let entry = entries[ei]
             let key = entry.0.clone()
             let val = entry.1.clone()
+            if (gn.node_type == "color" || gn.node_type == "value") && (key == "value" || key == "color") {
+                if dn.outputs.len() > 0u64 {
+                    let ost = dn.outputs[0u64].socket_type
+                    dn.outputs[0u64].default_value = lc_shader_val_json_for_type(val, ost)
+                }
+                continue
+            }
             if (key == "filename" || key == "ies") && (gn.node_type == "image_texture" || gn.node_type == "environment_texture" || gn.node_type == "ies_light") {
                 match val.clone() {
                     .ImagePath { path } => {
@@ -5309,8 +5352,8 @@ priv fn lc_render_settings_from_dom(sc: ba_commands.dom.SceneData) -> BaRenderSe
     rs.glossy_bounces = if sc.render.cycles_glossy_bounces < 0i32 { 0u32 } else { sc.render.cycles_glossy_bounces.to_u32() }
     rs.transmission_bounces = if sc.render.cycles_transmission_bounces < 0i32 { 0u32 } else { sc.render.cycles_transmission_bounces.to_u32() }
     rs.transparent_max_bounces = if sc.render.cycles_transparent_max_bounces < 0i32 { 0u32 } else { sc.render.cycles_transparent_max_bounces.to_u32() }
-    rs.clamp_direct = lc_dom_prop_f64(sc.render.cycles_extra.clone(), "clamp_direct", 0.0f64).to_f32()
-    rs.clamp_indirect = lc_dom_prop_f64(sc.render.cycles_extra.clone(), "clamp_indirect", 10.0f64).to_f32()
+    rs.clamp_direct = lc_dom_prop_f64(sc.render.cycles_extra.clone(), "sample_clamp_direct", 0.0f64).to_f32()
+    rs.clamp_indirect = lc_dom_prop_f64(sc.render.cycles_extra.clone(), "sample_clamp_indirect", 10.0f64).to_f32()
     rs.adaptive_threshold = sc.render.cycles_adaptive_threshold
     rs.denoise_prefilter = lc_dom_prop_i64(sc.render.cycles_extra.clone(), "denoise_prefilter", 1i64).to_u32()
     rs
@@ -5956,6 +5999,36 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
             st.color.look = sc.color.look.clone()
             st.color.exposure = sc.color.exposure
             st.color.gamma = sc.color.gamma
+            if sc.color.use_curve_mapping {
+                match sc.color.view_curves.clone() {
+                    .Some(vc) => {
+                        let counts: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+                        let pts_vec = Vec.new<BaCurvePoint>()
+                        let ci: u64 = 0u64
+                        while ci < 4u64 {
+                            let arr = vc.curves[ci].clone()
+                            counts[ci] = arr.len().to_u32()
+                            let pi: u64 = 0u64
+                            while pi < arr.len() {
+                                let p = arr[pi]
+                                pts_vec.push(BaCurvePoint { x: p.x, y: p.y, handle: p.handle })
+                                pi += 1u64
+                            }
+                            ci += 1u64
+                        }
+                        st.color.view_curves = .Some(BaViewCurves {
+                            struct_size: std.mem.size_of<BaViewCurves>().to_u32(),
+                            tone: if vc.film_like { BA_TONE_FILMLIKE } else { BA_TONE_STANDARD },
+                            extend: if vc.extrapolate { BA_CURVE_EXTRAPOLATED } else { BA_CURVE_HORIZONTAL },
+                            counts: counts,
+                            black_level: vc.black_level,
+                            white_level: vc.white_level
+                        })
+                        st.color.curve_points = move pts_vec
+                    },
+                    .None => {},
+                }
+            }
             let widx: Option<u64> = .None
             match sc.world {
                 .Some(wn) => {
@@ -7293,9 +7366,9 @@ priv fn lc_render_settings_to_dom(scene: SceneState) -> ba_commands.dom.RenderSe
     rs.cycles_transmission_bounces = scene.render_settings.transmission_bounces.to_i32()
     rs.cycles_transparent_max_bounces = scene.render_settings.transparent_max_bounces.to_i32()
     rs.cycles_adaptive_threshold = scene.render_settings.adaptive_threshold
-    rs.cycles_extra.insert("clamp_direct".clone(), ba_commands.jv.f64_v(scene.render_settings.clamp_direct.to_f64()))
-    rs.cycles_extra.insert("clamp_indirect".clone(), ba_commands.jv.f64_v(scene.render_settings.clamp_indirect.to_f64()))
-    rs.cycles_extra.insert("denoise_prefilter".clone(), ba_commands.jv.i64_v(scene.render_settings.denoise_prefilter.to_i64()))
+    rs.cycles_extra.insert("sample_clamp_direct", ba_commands.jv.f64_v(scene.render_settings.clamp_direct.to_f64()))
+    rs.cycles_extra.insert("sample_clamp_indirect", ba_commands.jv.f64_v(scene.render_settings.clamp_indirect.to_f64()))
+    rs.cycles_extra.insert("denoise_prefilter", ba_commands.jv.i64_v(scene.render_settings.denoise_prefilter.to_i64()))
     rs
 }
 
@@ -7305,8 +7378,43 @@ priv fn lc_color_settings_to_dom(scene: SceneState) -> ba_commands.dom.SceneColo
     c.look = scene.color.look.clone()
     c.exposure = scene.color.exposure
     c.gamma = scene.color.gamma
-    if scene.color.view_curves is .Some(_) || !scene.color.curve_points.is_empty() {
-        c.use_curve_mapping = true
+    match scene.color.view_curves {
+        .Some(cfg) => {
+            let curves: [Vec<ba_commands.dom.SceneCurvePoint>; 4] = [
+                Vec.new<ba_commands.dom.SceneCurvePoint>(),
+                Vec.new<ba_commands.dom.SceneCurvePoint>(),
+                Vec.new<ba_commands.dom.SceneCurvePoint>(),
+                Vec.new<ba_commands.dom.SceneCurvePoint>()
+            ]
+            let pts = scene.color.curve_points.clone()
+            let ci: u64 = 0u64
+            let off: u64 = 0u64
+            while ci < 4u64 {
+                let n = cfg.counts[ci].to_u64()
+                let end = off + n
+                let arr = Vec.with_capacity<ba_commands.dom.SceneCurvePoint>(n)
+                if end <= pts.len() {
+                    let pi: u64 = off
+                    while pi < end {
+                        let p = pts[pi]
+                        arr.push(ba_commands.dom.SceneCurvePoint { x: p.x, y: p.y, handle: p.handle })
+                        pi += 1u64
+                    }
+                }
+                curves[ci] = arr
+                off = end
+                ci += 1u64
+            }
+            c.use_curve_mapping = true
+            c.view_curves = .Some(ba_commands.dom.SceneViewCurves {
+                film_like: cfg.tone == BA_TONE_FILMLIKE,
+                extrapolate: cfg.extend == BA_CURVE_EXTRAPOLATED,
+                curves: curves,
+                black_level: cfg.black_level,
+                white_level: cfg.white_level,
+            })
+        },
+        .None => {},
     }
     c
 }
@@ -8657,9 +8765,9 @@ priv fn lc_is_hex16(name: str) -> bool {
     true
 }
 
-priv fn lc_sim_source_dir(root: str, key: str) -> str {
+priv fn lc_sim_source_dir(root: str, key: str, strict_key: bool) -> str {
     match path_file_name(root.clone()) {
-        .Some(nm) => if lc_is_hex16(nm) { root.clone() } else { path_join(root, key) },
+        .Some(nm) => if lc_is_hex16(nm) && (!strict_key || nm == key) { root.clone() } else { path_join(root, key) },
         .None => path_join(root, key),
     }
 }
@@ -8676,9 +8784,10 @@ priv fn lc_build_persisted_sim_sources(scene: SceneState) -> Option<PersistedSim
         }
         let key = lc_sim_key16(snow_source_config_hash(snow))
         if i > std.u32.MAX.to_u64() { return .None }
+        let snow_strict = snow.spec is .Some(_)
         out.snow.push(PersistedSnowSource {
             index: i.to_u32(),
-            cache_dir: lc_sim_source_dir(root, key),
+            cache_dir: lc_sim_source_dir(root, key, snow_strict),
             fps: snow.config.fps,
             last_frame: snow.config.last_frame,
             show_powder_mesh: snow.look.show_powder_mesh != 0u32,
@@ -8700,9 +8809,10 @@ priv fn lc_build_persisted_sim_sources(scene: SceneState) -> Option<PersistedSim
         let key = lc_sim_key16(liq.config_hash)
         if i > std.u32.MAX.to_u64() { return .None }
         let fps = if std.f32.is_finite(liq.fps) && liq.fps >= 0.0f32 { liq.fps } else { 0.0f32 }
+        let liq_strict = liq.spec is .Some(_)
         out.liquids.push(PersistedLiquidSource {
             index: i.to_u32(),
-            cache_dir: lc_sim_source_dir(root, key),
+            cache_dir: lc_sim_source_dir(root, key, liq_strict),
             fps: fps,
             body_material: lc_sim_material_name(scene, liq.material, "Liquid.Body".clone()),
             spray_material: lc_sim_material_name(scene, liq.spray_material, "Liquid.Spray".clone()),

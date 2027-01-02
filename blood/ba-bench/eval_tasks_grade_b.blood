@@ -1428,7 +1428,7 @@ pub fn eval_fast_lookdev_iteration(
     checks.push(check_png_non_blank("hero_v2_valid", v2, 192u32, 0.02f64, 0.02f64))
 
     let mae_opt: Option<f64> = try {
-        .Some(png_mae(blocking, v1)?)
+        .Some(png_mae_scaled(blocking, v1, 1.25f64)?)
     } catch {
         e => {
             checks.push(OracleCheck.fail("workbench_to_cycles_diff", e.message))

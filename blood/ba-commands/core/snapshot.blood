@@ -964,7 +964,9 @@ priv fn open_engine_exact_blend(mut e: ba_commands.dom.NativeEngine, path: str) 
             e.file_path_val = next_file_path
             e.file_gen = next_file_gen
             e.doc_gen = next_doc_gen
+            e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
             e.eval_dirty = true
+            e.cached_snap = .None
             e.cached_save_rev = 0u64
             e.cached_save_bytes = Vec.new<u8>()
             if next_cycles_active.len() > 0u64 && (e.cycles_device_active.len() == 0u64 || e.cycles_device_active == "CPU") {

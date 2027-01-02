@@ -24,6 +24,13 @@ priv struct ModelEdgeStepKey {
     pub step: u64
 }
 
+@derive(Copy, Eq, Hash)
+priv struct ModelPosKey {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
 priv struct ModelWeldResult {
     pub positions: Vec<[f32; 3]>
     pub indices: Vec<u32>
@@ -711,7 +718,8 @@ priv fn model_rounded_box_geom(g: ModelGeom, r: f32, segments: u32, profile: f32
     let half = b.max.sub(b.min).scale(0.5f32)
     let limit = std.f32.min(half.x, std.f32.min(half.y, half.z))
     let inner = Vec3.new(half.x - r, half.y - r, half.z - r)
-    if std.f32.min(inner.x, std.f32.min(inner.y, inner.z)) <= 0.0f32 {
+    let min_inner = std.f32.min(inner.x, std.f32.min(inner.y, inner.z))
+    if min_inner < 0.0f32 {
         fail err_invalid("the bevel width $r is wider than half the shortest side (max safe width $limit) | fix: pass at most $limit")
     }
     let mid = b.max.add(b.min).scale(0.5f32)
@@ -807,6 +815,9 @@ priv fn model_rounded_box_geom(g: ModelGeom, r: f32, segments: u32, profile: f32
     if !g.materials.is_empty() {
         let out_faces = out.indices.len() / 3u64
         out.materials = Vec.filled<u32>(out_faces, g.materials[0u64])
+    }
+    if min_inner == 0.0f32 {
+        return model_weld_exact_geom(out)
     }
     out
 }
@@ -2350,6 +2361,68 @@ priv fn model_cell_key(qx: i64, qy: i64, qz: i64) -> u64 {
     let hy = std.hash.mix64(qy.to_u64())
     let hz = std.hash.mix64(qz.to_u64())
     std.hash.mix64(hx ^ (hy << 1u64) ^ (hz >> 1u64))
+}
+
+priv fn model_pos_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn model_weld_exact_geom(g: ModelGeom) -> ModelGeom {
+    let n = g.positions.len()
+    let tc = g.indices.len() / 3u64
+    let seen = Map.new<ModelPosKey, u32>()
+    let map = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let p = g.positions[i]
+        let key = ModelPosKey {
+            x: model_pos_bits(p[0u64]),
+            y: model_pos_bits(p[1u64]),
+            z: model_pos_bits(p[2u64]),
+        }
+        match seen.lookup(key) {
+            .Some(j) => map.push(j),
+            .None => {
+                seen.insert(key, i.to_u32())
+                map.push(i.to_u32())
+            },
+        }
+    }
+    let rep_new = Vec.filled<u32>(n, MODEL_U32_SENTINEL)
+    let positions = Vec.with_capacity<[f32; 3]>(n)
+    let indices = Vec.with_capacity<u32>(tc * 3u64)
+    let has_mats = !g.materials.is_empty()
+    let materials = Vec.with_capacity<u32>(tc)
+    for t in 0u64..tc {
+        let ids = [
+            map[g.indices[t * 3u64].to_u64()].to_u64(),
+            map[g.indices[t * 3u64 + 1u64].to_u64()].to_u64(),
+            map[g.indices[t * 3u64 + 2u64].to_u64()].to_u64(),
+        ]
+        if ids[0u64] == ids[1u64] || ids[1u64] == ids[2u64] || ids[0u64] == ids[2u64] {
+            continue
+        }
+        let tri = [0u32, 0u32, 0u32]
+        let k = 0u64
+        while k < 3u64 {
+            let rk = ids[k]
+            if rep_new[rk] == MODEL_U32_SENTINEL {
+                let id = positions.len().to_u32()
+                rep_new[rk] = id
+                positions.push(g.positions[rk])
+            }
+            tri[k] = rep_new[rk]
+            k += 1u64
+        }
+        model_tri(mut indices, tri[0u64], tri[1u64], tri[2u64])
+        if has_mats {
+            if t < g.materials.len() {
+                materials.push(g.materials[t])
+            } else {
+                materials.push(g.materials[0u64])
+            }
+        }
+    }
+    ModelGeom { positions: positions, indices: indices, materials: materials }
 }
 
 priv fn model_merge_geom(positions_in: [[f32; 3]], indices_in: [u32], distance: f32) -> ModelWeldResult fails { FfiError } {

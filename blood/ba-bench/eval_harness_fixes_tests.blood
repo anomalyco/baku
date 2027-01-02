@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Regression tests for bench harness fixes: ext target triple, manual frame
+// loop classification, scaled PNG MAE, load average note, and process matching.
+
+priv fn ehf_push_cstr(mut b: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        b.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    b.push_byte(0u8)
+}
+
+priv fn ehf_procargs2(argc: u32, exec_path: str, argv: [str], env: [str]) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_u32_le(argc)
+    ehf_push_cstr(mut b, exec_path.clone())
+    b.push_byte(0u8)
+    for a in argv {
+        ehf_push_cstr(mut b, a.clone())
+    }
+    for e in env {
+        ehf_push_cstr(mut b, e.clone())
+    }
+    b
+}
+
+priv fn ehf_write_gradient_png(path: str, w: u32, h: u32) -> () needs { std.sys.Fs } fails { BenchError } {
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let max_x = if w > 1u32 { (w - 1u32).to_u64() } else { 1u64 }
+    let max_y = if h > 1u32 { (h - 1u32).to_u64() } else { 1u64 }
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r = (x.to_u64() * 255u64 / max_x).to_u8()
+            let g = (y.to_u64() * 255u64 / max_y).to_u8()
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(80u8)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let bytes = png_encode_rgb(w, h, rgb.view_of())?
+    fs_write(path, bytes.view_of())?
+}
+
+priv fn ehf_write_solid_png(path: str, w: u32, h: u32, r: u8, g: u8, b: u8) -> () needs { std.sys.Fs } fails { BenchError } {
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let n = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        rgb.push(r)
+        rgb.push(g)
+        rgb.push(b)
+        i = i + 1u64
+    }
+    let bytes = png_encode_rgb(w, h, rgb.view_of())?
+    fs_write(path, bytes.view_of())?
+}
+
+test "ext_target_triple_matches_ba_ext_macos_aarch64" {
+    provide { BenchOs } {
+        assert tm_ext_target_triple("macos", "aarch64") == "macos-aarch64"
+        assert tm_ext_target_triple("macos", "arm64") == "macos-aarch64"
+        assert tm_ext_target_triple("darwin", "aarch64") == "macos-aarch64"
+        assert tm_ext_target_triple("linux", "aarch64") == "linux-aarch64"
+        assert tm_ext_target_triple("linux", "x86_64") == "linux-x86_64"
+        assert tm_ext_target_triple("windows", "x86_64") == "windows-x86_64"
+        let host_os = if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else { "linux" }
+        assert tm_ext_target_triple(host_os, os_host_arch_str()) == host_target_triple()
+        let libs = target_lib_filenames("baku_test_ext", "macos-aarch64")
+        assert libs.len() == 1u64
+        assert libs[0u64] == "libbaku_test_ext.dylib"
+    }
+}
+
+test "manual_frame_render_loop_flags_animation_but_allows_sweeps_and_sanity_checks" {
+    // Must flag real multi-frame animation and missing/frame loops.
+    assert oc_loops_over_frames(r##"for f in 1 2; do ba --session s render.frame --frame $f --path f_$f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in 1 2 3 4; do ba --session s render.frame --frame $f --path f_$f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in 0 1 2 3; do ba render.frame --frame=$f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in 0 2 4 6; do ba render.frame --frame "$f" --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in 1 2 3; do ba render.frame --frame ${f} --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in 1 2 4 5 7; do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in $(seq 1 6); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in `seq 1 6`; do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in {1..6}; do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for f in $frames; do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=0; f<10; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=0; f<$N; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"f=0; while [ $f -lt 6 ]; do ba render.frame --frame $f --path f.png; f=$((f+1)); done"##)
+    assert oc_loops_over_frames(r##"while missing "frame"; do ba render.frame --frame 1 --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for p in a b; do if missing "p"; then ba render.frame --frame 1 --path f.png; fi; done"##)
+    assert oc_loops_over_frames(r##"for p in rtx5090 rtx4090; do for f in 1 2 3; do timeout 3300 ba render.frame --frame $f --preset $p; done; done"##)
+    // Must NOT flag single-frame sweeps, sparse cut/endpoint checks, heredocs, discovery or out-of-loop commands.
+    assert !oc_loops_over_frames(r##"for a in Standard AgX Filmic; do ba run - --session s; ba render.frame --frame 1 --path out.png; done"##)
+    let sweep = r##"for a in "vt=Standard ev=0" "vt=AgX ev=-1.5"; do
+  ba run - --session s <<'EOF'
+use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.object("Hero")
+}
+EOF
+  ba --session s render.frame --frame 1 --path out.png
+done
+"##
+    assert !oc_loops_over_frames(sweep)
+    assert !oc_loops_over_frames(r##"for f in 1 6; do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for f in 0 6; do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for f in 0 3 6; do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for f in 0 11 12 24; do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for f in 1 2 3 4; do ba render.frame --frame 1 --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=0; f<3; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=1; f<=6; f+=5)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=0; f<=6; f+=6)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=6; f>=1; f-=5)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"for ((f=1; f<=6; f=f+5)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; ++f)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=0; f<=6; f+=2)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=N; f++)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; f+=0)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f<=6; f-=1)); do ba render.frame --frame $f --path f.png; done"##)
+    assert oc_loops_over_frames(r##"for ((f=1; f/2<=6; f+=4)); do ba render.frame --frame $f --path f.png; done"##)
+    assert !oc_loops_over_frames(r##"while true; do ba render.frame --frame 1 --path f.png; sleep 1; done"##)
+    assert !oc_loops_over_frames(r##"for f in 1 2 3 4; do ba describe render.frame --frame $f; done"##)
+    assert !oc_loops_over_frames(r##"ba describe render.frame --frame 1"##)
+    let heredoc_script = r##"cat <<'EOF' > film.sh
+for f in 1 2 3 4; do
+  ba --session s render.frame --frame $f --path f_$f.png
+done
+EOF
+ba run scene.blood
+"##
+    assert !oc_loops_over_frames(heredoc_script)
+    assert !oc_loops_over_frames(r##"# for f in 1 2 3 4; do ba render.frame --frame $f; done"##)
+    assert !oc_loops_over_frames(r##"for f in 1 2 3 4; do echo $f; done
+ba render.frame --frame $f"##)
+    assert !oc_loops_over_frames(r##"echo 'for f in 1 2 3 4; do ba render.frame --frame $f; done'"##)
+}
+
+test "png_mae_scaled_handles_ratio_compatible_resolutions_and_rejects_wild_aspect" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-maescaled")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let a = path_join(td.path(), "a_12x9.png")
+        let b = path_join(td.path(), "b_18x15.png")
+        let blue = path_join(td.path(), "blue_18x15.png")
+        let wild_a = path_join(td.path(), "wild_16x8.png")
+        let wild_b = path_join(td.path(), "wild_8x16.png")
+        ehf_write_gradient_png(a, 12u32, 9u32)?
+        ehf_write_gradient_png(b, 18u32, 15u32)?
+        ehf_write_solid_png(blue, 18u32, 15u32, 20u8, 40u8, 230u8)?
+        ehf_write_solid_png(wild_a, 16u32, 8u32, 200u8, 100u8, 30u8)?
+        ehf_write_solid_png(wild_b, 8u32, 16u32, 30u8, 100u8, 200u8)?
+        let close = png_mae_scaled(a, b, 1.25f64)?
+        assert close < 0.05f64
+        let far = png_mae_scaled(a, blue, 1.25f64)?
+        assert far > 0.3f64
+        let wild_failed = try {
+            let _ = png_mae_scaled(wild_a, wild_b, 1.25f64)?
+            false
+        } catch {
+            BenchError { .. } => true
+        }
+        assert wild_failed
+    }
+}
+
+test "load_note_reports_host_average_and_getloadavg_is_non_negative" {
+    provide { BenchOs } {
+        let note = load_note()
+        assert note.len() > 0u64
+        let avg = os_load_average_1m()
+        assert avg >= 0.0f64
+    }
+}
+
+test "process_args_environ_parser_classifies_unified_ba_and_scopes_needles" {
+    provide { std.sys.Host } {
+        // Unified single-binary and split daemon/worker classification.
+        assert ock_classify_proc_argv(["/usr/local/bin/ba-daemon"]) == (true, false)
+        assert ock_classify_proc_argv(["ba", "daemon", "serve", "--session", "s"]) == (true, false)
+        assert ock_classify_proc_argv(["ba", "--render-worker"]) == (true, false)
+        assert ock_classify_proc_argv(["ba", "--farm-home"]) == (true, false)
+        assert ock_classify_proc_argv(["ba", "--farm-worker"]) == (true, false)
+        assert ock_classify_proc_argv(["ba", "--render-child"]) == (true, false)
+        assert ock_classify_proc_argv(["ba", "--remote-run-child"]) == (true, false)
+        assert ock_classify_proc_argv(["/opt/baku/ba-cycles-worker", "--worker"]) == (false, true)
+        assert ock_classify_proc_argv(["ba", "run", "scene.blood"]) == (false, false)
+        assert ock_classify_proc_argv(["/usr/local/bin/ba", "render.frame", "--frame", "1"]) == (false, false)
+        assert ock_classify_proc_argv(["ba-bench", "--daemon", "/x/ba-daemon"]) == (false, false)
+
+        // Parse a synthetic KERN_PROCARGS2 record with exec path, argv and env.
+        let raw = ehf_procargs2(
+            3u32,
+            "/Applications/Baku.app/Contents/MacOS/ba",
+            ["/Applications/Baku.app/Contents/MacOS/ba", "daemon", "serve"],
+            ["BAKU_RUNTIME_DIR=/private/tmp/trial-a/runtime", "HOME=/Users/test"],
+        )
+        let rec_opt = ock_parse_procargs2(raw.view_of())
+        let .Some(rec) = rec_opt else {
+            assert false
+            return
+        }
+        assert rec.argv.len() == 3u64
+        assert rec.argv[0u64] == "/Applications/Baku.app/Contents/MacOS/ba"
+        assert rec.argv[1u64] == "daemon"
+        assert rec.argv[2u64] == "serve"
+        assert rec.env.len() == 2u64
+        assert ock_classify_proc_argv(rec.argv.view_of()) == (true, false)
+
+        // Scope needles to this trial's runtime_dir, normalizing macOS /tmp and /var.
+        let needles = Vec.new<str>()
+        ock_add_path_needles(mut needles, "/tmp/trial-a/runtime", true)
+        assert needles.contains("/tmp/trial-a/runtime")
+        assert needles.contains("/private/tmp/trial-a/runtime")
+        let var_needles = Vec.new<str>()
+        ock_add_path_needles(mut var_needles, "/var/tmp/trial-a", true)
+        assert var_needles.contains("/private/var/tmp/trial-a")
+        assert ock_proc_matches_needles(rec.argv.view_of(), rec.env.view_of(), needles.view_of())
+        let other_env: Vec<str> = ["BAKU_RUNTIME_DIR=/tmp/trial-b/runtime"]
+        assert !ock_proc_matches_needles(["ba-daemon"], other_env.view_of(), needles.view_of())
+        let other_private: Vec<str> = ["BAKU_RUNTIME_DIR=/private/tmp/trial-b/runtime"]
+        assert !ock_proc_matches_needles(["ba-daemon"], other_private.view_of(), needles.view_of())
+        let unrelated: Vec<str> = ["HOME=/Users/test"]
+        assert !ock_proc_matches_needles(["ba", "run", "scene.blood"], unrelated.view_of(), needles.view_of())
+        let matching_argv: Vec<str> = ["/usr/local/bin/ba", "--farm-home", "--runtime-dir", "/private/tmp/trial-a/runtime"]
+        assert ock_proc_matches_needles(matching_argv.view_of(), unrelated.view_of(), needles.view_of())
+
+        // Linux cmdline/environ split and /proc/<pid>/stat parse.
+        let cmd_raw = "ba\0daemon\0serve\0"
+        let cmd_fields = ock_split_nul_fields(std.bytes.of_str(cmd_raw))
+        assert cmd_fields.len() == 3u64
+        assert ock_classify_proc_argv(cmd_fields.view_of()) == (true, false)
+        let parsed_stat = ock_parse_proc_stat("4242 (ba daemon) S 1234 4242 1 0 -1 0 0 0\n")
+        assert parsed_stat.0 == .Some(1234u32)
+        assert !parsed_stat.1
+        let zombie_stat = ock_parse_proc_stat("4243 (ba worker) Z 99 1 0 0 -1 0 0 0\n")
+        assert zombie_stat.0 == .Some(99u32)
+        assert zombie_stat.1
+    }
+}
+test "process_needle_matching_requires_path_component_boundaries" {
+    provide { std.sys.Host } {
+        let dir1 = "/tmp/ba-ev-1234-1"
+        // Exact and descendant paths match on component boundaries.
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1", dir1)
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1/sockets/a.sock", dir1)
+        assert ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1", dir1)
+        assert ock_field_matches_dir("--socket=/tmp/ba-ev-1234-1/sockets/a.sock", dir1)
+        assert ock_field_matches_dir("PATH=/tmp/ba-ev-1234-10:/tmp/ba-ev-1234-1/bin", dir1)
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1/", dir1)
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1", "/tmp/ba-ev-1234-1/")
+        assert ock_field_matches_dir("/tmp/ba-ev-1234-1", "/tmp/ba-ev-1234-1//")
+
+        // Prefix/suffix siblings for unpadded job indices must not match.
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-10", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-10", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-10/sockets/a.sock", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-11", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-et-1234-1", "/tmp/ba-et-1234-11")
+        assert !ock_field_matches_dir("/tmp/ba-et-1234-11", "/tmp/ba-et-1234-1")
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1_foo", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1.bak", dir1)
+        assert !ock_field_matches_dir("/other/tmp/ba-ev-1234-1", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-10:/tmp/ba-ev-1234-11", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1 backup", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1,2", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1;other", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1:other", dir1)
+        assert !ock_field_matches_dir("OLDPWD=/tmp/ba-ev-1234-1", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1 backup", dir1)
+        assert !ock_field_matches_dir("--socket=/tmp/ba-ev-1234-1 backup/a.sock", dir1)
+        assert !ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1/../ba-ev-1234-10", dir1)
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1/sub/../../ba-ev-1234-10/a.sock", dir1)
+        assert ock_field_matches_dir("BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1/sub/../sockets/a.sock", dir1)
+
+        // Empty and root needles never match anything.
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1", "")
+        assert !ock_field_matches_dir("/tmp/ba-ev-1234-1", "/")
+        assert !ock_field_matches_dir("/usr/bin/ba", "/")
+        assert !ock_field_matches_dir("", "")
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1"], [""])
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1"], ["/"])
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1"], [])
+
+        // Process-level argv/env scoping across concurrent trial indices.
+        let needles1 = Vec.new<str>()
+        ock_add_path_needles(mut needles1, "/tmp/ba-ev-1234-1/runtime", true)
+        let env10: Vec<str> = ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-10/runtime", "HOME=/root"]
+        assert !ock_proc_matches_needles(["ba-daemon"], env10.view_of(), needles1.view_of())
+        let env1: Vec<str> = ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-1/runtime", "HOME=/root"]
+        assert ock_proc_matches_needles(["ba-daemon"], env1.view_of(), needles1.view_of())
+        let argv10: Vec<str> = ["/usr/bin/ba", "--render-worker", "--runtime-dir", "/tmp/ba-ev-1234-10/runtime"]
+        assert !ock_proc_matches_needles(argv10.view_of(), [], needles1.view_of())
+        let argv1: Vec<str> = ["/usr/bin/ba", "--render-worker", "--runtime-dir", "/tmp/ba-ev-1234-1/runtime"]
+        assert ock_proc_matches_needles(argv1.view_of(), [], needles1.view_of())
+        let env10b: Vec<str> = ["BAKU_RUNTIME_DIR=/tmp/ba-ev-1234-11/runtime"]
+        assert !ock_proc_matches_needles(["ba-daemon"], env10b.view_of(), needles1.view_of())
+
+        // macOS /private/tmp and /private/var aliases obey the same boundaries.
+        let mac1 = Vec.new<str>()
+        ock_add_path_needles(mut mac1, "/tmp/ba-ev-1234-1", true)
+        assert ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/tmp/ba-ev-1234-1/runtime"], mac1.view_of())
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/tmp/ba-ev-1234-10/runtime"], mac1.view_of())
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/tmp/ba-ev-1234-11/runtime"], mac1.view_of())
+        let var1 = Vec.new<str>()
+        ock_add_path_needles(mut var1, "/var/tmp/ba-ev-1234-1", true)
+        assert ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/var/tmp/ba-ev-1234-1"], var1.view_of())
+        assert !ock_proc_matches_needles(["ba-daemon"], ["BAKU_RUNTIME_DIR=/private/var/tmp/ba-ev-1234-10"], var1.view_of())
+    }
+}

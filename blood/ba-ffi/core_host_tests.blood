@@ -2158,6 +2158,102 @@ test "core host live scene warm worker checkpoint and close" {
     }
 }
 
+test "core host warm worker ownership transfers across borrowed handles and retires cleanly" {
+    provide { FfiOs } {
+        let _ = warm_worker_take_all()
+        let owner = 0x77u64
+        let prev = warm_worker_replace(owner, WarmWorkerEntry {
+            worker_id: 101u64,
+            binary: "/opt/cycles",
+            device: "CPU",
+        })
+        assert prev == 0u64
+        assert warm_worker_owner_count() == 1u64
+        let h1 = scene_insert(SceneState.new(.EngineBorrowed), SCENE_TAG_ENGINE_BORROWED)?
+        let h2 = scene_insert(SceneState.new(.EngineBorrowed), SCENE_TAG_ENGINE_BORROWED)?
+
+        // Turn 1: owner entry moves onto the borrowed scene handle.
+        let d1 = warm_worker_attach(owner, h1)
+        assert d1 == 0u64
+        assert warm_worker_get(owner) is .None
+        match warm_worker_get(h1) {
+            .Some(e) => {
+                assert e.worker_id == 101u64
+                assert e.binary == "/opt/cycles"
+                assert e.device == "CPU"
+            },
+            .None => assert false,
+        }
+        assert warm_worker_owner_count() == 1u64
+
+        // A failed/rollback turn retires the worker from the borrowed handle.
+        let retired = warm_worker_replace(h1, WarmWorkerEntry {
+            worker_id: 0u64,
+            binary: "".clone(),
+            device: "".clone(),
+        })
+        assert retired == 101u64
+        assert warm_worker_get(h1) is .None
+        assert warm_worker_owner_count() == 0u64
+
+        // Turn 2 spawns a fresh worker and detaches it back for turn 3 reuse.
+        let p2 = warm_worker_replace(owner, WarmWorkerEntry {
+            worker_id: 202u64,
+            binary: "/opt/cycles",
+            device: "CPU",
+        })
+        assert p2 == 0u64
+        let d2 = warm_worker_attach(owner, h1)
+        assert d2 == 0u64
+        let d3 = warm_worker_detach(owner, h1)
+        assert d3 == 0u64
+        assert warm_worker_get(h1) is .None
+        match warm_worker_get(owner) {
+            .Some(e) => assert e.worker_id == 202u64,
+            .None => assert false,
+        }
+        let d4 = warm_worker_attach(owner, h2)
+        assert d4 == 0u64
+        match warm_worker_get(h2) {
+            .Some(e) => assert e.worker_id == 202u64,
+            .None => assert false,
+        }
+        assert warm_worker_owner_count() == 1u64
+
+        // Attaching over a borrowed handle with an existing worker displaces it.
+        let back = warm_worker_detach(owner, h2)
+        assert back == 0u64
+        let stale = warm_worker_replace(h1, WarmWorkerEntry {
+            worker_id: 303u64,
+            binary: "/opt/cycles",
+            device: "CPU",
+        })
+        assert stale == 0u64
+        let displaced = warm_worker_attach(owner, h1)
+        assert displaced == 303u64
+        match warm_worker_get(h1) {
+            .Some(e) => assert e.worker_id == 202u64,
+            .None => assert false,
+        }
+        assert warm_worker_get(owner) is .None
+        let moved_back = warm_worker_detach(owner, h1)
+        assert moved_back == 0u64
+        assert warm_worker_owner_count() == 1u64
+
+        // Session teardown drains every owner association exactly once.
+        let all = warm_worker_take_all()
+        assert all.len() == 1u64
+        assert all[0u64] == 202u64
+        assert warm_worker_owner_count() == 0u64
+        assert warm_worker_get(owner) is .None
+        assert warm_worker_get(h1) is .None
+        assert warm_worker_get(h2) is .None
+
+        let _ = table_remove<SceneState>(SLOT_SCENES, h1)?
+        let _ = table_remove<SceneState>(SLOT_SCENES, h2)?
+    }
+}
+
 test "core host os current dir and temp dir" {
     provide { FfiOs, std.sys.SystemEnv } {
         match current_dir() {

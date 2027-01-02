@@ -506,6 +506,75 @@ pub fn ViewCurves.clipped(c: ViewCurves) -> bool {
     true
 }
 
+/// Extract the active scene's `view_settings.curve_mapping` points and levels.
+pub fn extract_view_curves(file: ba_blend.Blend) -> Option<ViewCurves> {
+    let .Some(scene) = wv_active_scene(file) else {
+        return .None
+    }
+    extract_view_curves_for_scene(scene)
+}
+
+/// Extract a specific `Scene` datablock's `view_settings.curve_mapping` points and levels.
+pub fn extract_view_curves_for_scene(scene: ba_blend.Value) -> Option<ViewCurves> {
+    let .Some(vw) = scene.field("view_settings") else {
+        return .None
+    }
+    let .Some(map) = vw.follow("curve_mapping") else {
+        return .None
+    }
+    if map.ty != "CurveMapping" {
+        return .None
+    }
+    let curves: [Vec<ViewCurvePoint>; 4] = [
+        Vec.new<ViewCurvePoint>(),
+        Vec.new<ViewCurvePoint>(),
+        Vec.new<ViewCurvePoint>(),
+        Vec.new<ViewCurvePoint>()
+    ]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let pts = Vec.new<ViewCurvePoint>()
+        if map.field("cm") is .Some(cm_root) {
+            if cm_root.at(ci) is .Some(cm) {
+                let raw_n = cm.int("totpoint")
+                let items = cm.array("curve")
+                if raw_n > 0i64 {
+                    let n = raw_n.to_u64()
+                    let limit = if n < items.len() { n } else { items.len() }
+                    let pi: u64 = 0u64
+                    while pi < limit {
+                        let p = items[pi]
+                        let flag = p.int("flag")
+                        let handle: CurveHandle = if (flag & 2i64) != 0i64 {
+                            .Vector
+                        } else if (flag & 4i64) != 0i64 {
+                            .AutoClamped
+                        } else {
+                            .Auto
+                        }
+                        pts.push(ViewCurvePoint {
+                            x: p.float("x"),
+                            y: p.float("y"),
+                            handle: handle
+                        })
+                        pi += 1u64
+                    }
+                }
+            }
+        }
+        curves[ci] = pts
+        ci += 1u64
+    }
+    let flag = map.int("flag")
+    .Some(ViewCurves {
+        film_like: map.int("tone") == 2i64,
+        extrapolate: (flag & 16i64) != 0i64,
+        curves: curves,
+        black_level: map.floats3("black"),
+        white_level: map.floats3("white")
+    })
+}
+
 /// Gives a scene curves that do not come from its file, instead of those it has.
 pub fn set_view_curves(mut scene: ba_scene_graph.Scene, move baked: Vec<u8>) {
     let keys = scene.assets.map.keys()

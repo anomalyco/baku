@@ -4,7 +4,7 @@ namespace ba_commands.dom
 // Packed binary I/O, hashing, .blend parsing, MemDoc codec and engine persistence.
 
 priv const dio_MAGIC: [u8; 8] = b"BKMDC001"
-priv const dio_VERSION: u32 = 1u32
+priv const dio_VERSION: u32 = 2u32
 priv const dio_BLENDER_MAGIC: [u8; 7] = b"BLENDER"
 priv const dio_LEGACY_BLEND_UNSUPPORTED: str = "Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+"
 priv const dio_MAX_BLOCK_COUNT: u64 = 4294967295u64
@@ -1886,6 +1886,89 @@ priv fn dio_r_vec_world(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<V
     .Ok(out)
 }
 
+priv fn dio_w_scene_curve_point(mut w: ba_commands.jv.BinWriter, p: SceneCurvePoint) {
+    w.put_f32_le(p.x)
+    w.put_f32_le(p.y)
+    w.put_u32_le(p.handle)
+}
+
+priv fn dio_r_scene_curve_point(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<SceneCurvePoint, str> {
+    let x: f32 = c.read_f32_le(data)?
+    let y: f32 = c.read_f32_le(data)?
+    let handle: u32 = c.read_u32_le(data)?
+    .Ok(SceneCurvePoint { x: x, y: y, handle: handle })
+}
+
+priv fn dio_w_scene_view_curves(mut w: ba_commands.jv.BinWriter, v: SceneViewCurves) {
+    w.put_bool(v.film_like)
+    w.put_bool(v.extrapolate)
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        w.put_u64_le(v.curves[ci].len())
+        let pi: u64 = 0u64
+        while pi < v.curves[ci].len() {
+            dio_w_scene_curve_point(mut w, v.curves[ci][pi])
+            pi += 1u64
+        }
+        ci += 1u64
+    }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        w.put_f32_le(v.black_level[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        w.put_f32_le(v.white_level[i])
+        i += 1u64
+    }
+}
+
+priv fn dio_r_scene_view_curves(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<SceneViewCurves, str> {
+    let film_like: bool = c.read_bool_v(data)?
+    let extrapolate: bool = c.read_bool_v(data)?
+    let curves: [Vec<SceneCurvePoint>; 4] = [
+        Vec.new<SceneCurvePoint>(),
+        Vec.new<SceneCurvePoint>(),
+        Vec.new<SceneCurvePoint>(),
+        Vec.new<SceneCurvePoint>()
+    ]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let n: u64 = c.read_u64_le(data)?
+        if n > c.remaining(data) / 12u64 {
+            return .Err("truncated view curve point list")
+        }
+        let pts = Vec.with_capacity<SceneCurvePoint>(n)
+        let pi: u64 = 0u64
+        while pi < n {
+            pts.push(dio_r_scene_curve_point(mut c, data)?)
+            pi += 1u64
+        }
+        curves[ci] = pts
+        ci += 1u64
+    }
+    let black_level: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let white_level: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        black_level[i] = c.read_f32_le(data)?
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        white_level[i] = c.read_f32_le(data)?
+        i += 1u64
+    }
+    .Ok(SceneViewCurves {
+        film_like: film_like,
+        extrapolate: extrapolate,
+        curves: curves,
+        black_level: black_level,
+        white_level: white_level
+    })
+}
+
 priv fn dio_w_color_settings(mut w: ba_commands.jv.BinWriter, s: SceneColorSettings) {
     dio_w_str(mut w, s.display_device)
     dio_w_str(mut w, s.view_transform)
@@ -1896,6 +1979,13 @@ priv fn dio_w_color_settings(mut w: ba_commands.jv.BinWriter, s: SceneColorSetti
     w.put_f32_le(s.whitebalance_temp)
     w.put_f32_le(s.whitebalance_tint)
     w.put_bool(s.use_curve_mapping)
+    match s.view_curves {
+        .Some(vc) => {
+            w.put_bool(true)
+            dio_w_scene_view_curves(mut w, vc)
+        },
+        .None => w.put_bool(false),
+    }
 }
 
 priv fn dio_r_color_settings(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<SceneColorSettings, str> {
@@ -1908,6 +1998,12 @@ priv fn dio_r_color_settings(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Res
     let whitebalance_temp: f32 = c.read_f32_le(data)?
     let whitebalance_tint: f32 = c.read_f32_le(data)?
     let use_curve_mapping: bool = c.read_bool_v(data)?
+    let has_curves: bool = c.read_bool_v(data)?
+    let view_curves: Option<SceneViewCurves> = if has_curves {
+        .Some(dio_r_scene_view_curves(mut c, data)?)
+    } else {
+        .None
+    }
     .Ok(SceneColorSettings {
         display_device: display_device,
         view_transform: view_transform,
@@ -1917,7 +2013,8 @@ priv fn dio_r_color_settings(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Res
         use_whitebalance: use_whitebalance,
         whitebalance_temp: whitebalance_temp,
         whitebalance_tint: whitebalance_tint,
-        use_curve_mapping: use_curve_mapping
+        use_curve_mapping: use_curve_mapping,
+        view_curves: view_curves
     })
 }
 
@@ -4500,6 +4597,7 @@ pub fn NativeEngine.file_open(mut e: NativeEngine, path: str) -> Result<i32, Shi
     e.file_path_val = next.file_path_val
     e.file_gen = next.file_gen
     e.doc_gen = next.doc_gen
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
     e.eval_dirty = true
     e.cached_save_rev = 0u64
     e.cached_save_bytes = Vec.new<u8>()
@@ -4544,6 +4642,7 @@ pub fn NativeEngine.file_open_copy_with_home(mut e: NativeEngine, path: str, doc
     e.file_path_val = home
     e.file_gen = next.file_gen
     e.doc_gen = next.doc_gen
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
     e.eval_dirty = true
     e.cached_save_rev = 0u64
     e.cached_save_bytes = Vec.new<u8>()

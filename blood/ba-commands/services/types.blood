@@ -1207,6 +1207,20 @@ pub struct PluginExecResp {
     pub warnings: Vec<str>
 }
 
+pub struct WarmCyclesFrame {
+    pub width: u32
+    pub height: u32
+    pub samples_done: u32
+    pub elapsed_ms: f64
+    pub rgba8: Vec<u8>
+    pub linear_rgba: Vec<[f32; 4]>
+    pub worker_pid: Option<u32>
+    pub worker_binary: str = ""
+    pub resolved_device: str = ""
+    pub shader_limit_closures: Option<(u32, u32)> = .None
+    pub shader_limit_stack: bool = false
+}
+
 pub struct FarmWorkerInfo {
     pub id: str
     pub hostname: str

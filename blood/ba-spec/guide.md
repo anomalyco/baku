@@ -12,7 +12,7 @@ Model
   same params, results and errors as CLI `ba render.frame --frame 12`, MCP tool render_frame
   (dots become _).
   Open a .blend once. Edit the live scene with
-  Blood 0.0.26 programs via `ba run scene.blood` or `program.run`, save,
+  Blood 0.0.30 programs via `ba run scene.blood` or `program.run`, save,
   render, look at the images. Never reopen a source .blend twice.
   A round is one program.run (or `ba run scene.blood`) against the warm session's NativeEngine.
   Pass code or path (a .blood file defining `pub fn run(s: baku.Scene)`) with optional render/views.
@@ -129,6 +129,9 @@ Blender 5.3 itself
 Blood API
   Entry: use baku; pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { ... }
   For Blood language and stdlib syntax, load the blood skill or run blood guide.
+  Syntax: std.f32.sin/cos/tan/sqrt/abs/atan2/clamp/min/max/pow/floor/ceil/round, std.f32.PI/HALF_PI/TAU (not std.math);
+  convert with .to_f32()/.to_i32()/.to_u32()/.to_u64() (no as); dbg(x) prints stderr and returns x;
+  let is mutable (no let mut), no trailing ;.
   ba run <dir> compiles sibling .blood files into one shared module scope (call sibling functions directly, no use sibling;).
   ? propagates baku.BaError and edits are atomic with rollback.
   Units are metres, Z up, XYZ Euler radians, scene-linear RGB (baku.srgb converts swatches).
@@ -138,12 +141,16 @@ Blood API
   Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,n),
     s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
     s.rounded_box(name,x,y,z,radius,segs), s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed),
-    s.sweep(name,xy,xyz), s.loft(name,rings,LoftOptions{caps,cap_start,cap_end,closed}),
-    s.tube_path(name,path,TubeOptions{radius,radii,radii_xy,segments,caps,closed,up}),
-    s.sweep_with(name,xy,xyz,SweepOptions{scales,scales_xy,twist_deg,twists_deg,caps,closed,up}),
-    s.extrude_2d(name,outline,holes,depth,ExtrudeOptions{z0,caps,bevel,bevel_segments});
-    baku.spline(xyz,segs,closed), baku.spline_2d(xy,segs,closed), baku.ellipse_ring(z,rx,ry,segs)
-    (0 radius/scale or a 1-point end ring makes a shared pointed apex; s.tube stays the hollow cylinder).
+    s.sweep(name,xy,xyz), s.loft(name,rings: [Vec<f32>],opts: baku.LoftOptions),
+    s.tube_path(name,path: [f32],opts: baku.TubeOptions),
+    s.sweep_with(name,profile: [f32],path: [f32],opts: baku.SweepOptions),
+    s.extrude_2d(name,outline: [f32],holes: [Vec<f32>],depth: f32,opts: baku.ExtrudeOptions);
+    baku.spline(pts: [f32],segments: u32,closed: bool)?, baku.spline_2d(pts: [f32],segments: u32,closed: bool)?, baku.ellipse_ring(z: f32,rx: f32,ry: f32,segments: u32)?
+    (packed floats; 0 radius/scale or a 1-point end ring makes a shared pointed apex; s.tube stays the hollow cylinder).
+    Option fields: baku.LoftOptions{caps: bool=true,cap_start: Option<bool>=.None,cap_end: Option<bool>=.None,closed: bool=false};
+    baku.TubeOptions{radius: f32=0.08,radii: Vec<f32>=[],radii_xy: Vec<f32>=[],segments: u32=24u32,caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+    baku.SweepOptions{scales: Vec<f32>=[],scales_xy: Vec<f32>=[],twist_deg: f32=0.0,twists_deg: Vec<f32>=[],caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+    baku.ExtrudeOptions{z0: f32=0.0,caps: bool=true,bevel: f32=0.0,bevel_segments: u32=1u32}.
     Transforms: o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz),
     o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz), o.on(target), o.place_on(target), o.align_to(...).
     Modeling/LOD: o.bevel(width,segs), o.subdivide(cuts,smoothness), o.solidify(thickness,offset),
@@ -161,8 +168,9 @@ Blood API
     m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(r,g,b,strength),
     m.set_ior(v), m.set_subsurface(v), m.albedo_map(path), m.normal_map(path,strength),
     m.roughness_map(path), m.metallic_map(path), m.emission_map(path), m.uv_scale(u,v), m.update(spec),
-    m.set_extra_json(json) (merges), m.replace_extras_json(json), m.clear_extras(), m.remove_extra(key),
-    m.extras_json(), m.set_extra_f32/i64/bool/str/vec3/vec4(key, v) persist in .blend/.glb/.gltf.
+    m.set_extra_json(json)? (merges top-level keys), m.replace_extras_json(json)?, m.clear_extras()?, m.remove_extra(key)?,
+    m.extras_json()?, m.set_extra_f32(key,f32)?, set_extra_i64(key,i64)?, set_extra_bool(key,bool)?, set_extra_str(key,str)?,
+    set_extra_vec3(key,[f32; 3])?, set_extra_vec4(key,[f32; 4])? persist in .blend/.glb/.gltf (non-empty keys, finite floats, JSON object only).
     o.material_slots(), o.set_material_slot(idx, mat), o.clear_material_slot(idx), o.clear_materials().
     Images: s.image_load(path, colorspace), s.image_from_rgba8(...), s.image_from_rgba32f(...),
     s.image_udim("Tiles",[baku.Tile { number: 1001, image: a }], baku.ColorSpace {})?,
@@ -196,6 +204,15 @@ Blood API
     s.beat(baku.Beat { frame, name })?; save with s.save_blend_current(path)?,
     s.save_blend(path, frame)?, s.save_blend_ex(path, baku.SaveBlendOptions { relative_remap: true, autopack: true })?;
     HDR EXR: s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?.
+    ExrOptions fields: passes: str = "beauty", denoise: bool = false, transparent_film: bool = false.
+    RenderSettings fields: baku.RenderSettings { max_bounces: i32 = -1, diffuse_bounces: i32 = -1, glossy_bounces: i32 = -1,
+      transmission_bounces: i32 = -1, transparent_max_bounces: i32 = -1, clamp_direct: f32 = -1.0, clamp_indirect: f32 = -1.0,
+      adaptive_threshold: f32 = -1.0, denoise_prefilter: str = "" } (negative/empty keep current; denoise_prefilter
+      "none"|"fast"|"accurate"; s.render_settings(...) scene-wide, Film.settings one render).
+    ColorConfig fields: baku.ColorConfig { view_transform: str = "AgX", look: str = "", exposure: f32 = 0.0, gamma: f32 = 1.0,
+      curves: Option<CurveMapping> = .None }; CurveMapping { tone: str = "STANDARD", extend: str = "EXTRAPOLATED",
+      combined/red/green/blue: Vec<CurvePoint> = [], black_level: [f32; 3] = [0.0,0.0,0.0], white_level: [f32; 3] = [1.0,1.0,1.0] };
+      CurvePoint { x: f32, y: f32, handle_type: str = "AUTO" }.
   Errors: a script error is three lines: file:line:col, message, hint. Prefer ba describe <command> --full.
 
 Errors, jobs, config
@@ -444,7 +461,7 @@ ba --session s1 run scene.blood --preset workbench --render /path/to/out.png
 ba --session s1 run scene.blood --render /path/to/r1.png
 ba --session s1 program.run --path scene.blood --render /path/to/r1.png
 ```
-  `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.26 in-place on the warm session; out.previews holds rendered previews.
+  `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.30 in-place on the warm session; out.previews holds rendered previews.
   Fast preview: `ba run scene.blood --preset workbench --render out.png` (or `--preset wireframe`, `--preview`, `--frames N --out-dir DIR`, `--device CPU` to force CPU; auto GPU wgpu with parallel CPU fallback). In Blood, set `baku.Film { engine: "WORKBENCH", device: "AUTO", ... }` or `"WIREFRAME"` (default `"CYCLES"`; or `device: "GPU"`) on s.render, s.render_exr (scene-linear beauty.{R,G,B,A}), s.contact_sheet, s.render_sequence and s.views; flip one word to `"CYCLES"` for final production. BKU1 0x10 RenderFrame / 0x1a RenderSequence accept engine tags 2 = BLENDER_WORKBENCH, 3 = WIREFRAME (PNG and scene-linear OPEN_EXR beauty.{R,G,B,A}, isolated ba-frames cache keys).
   Run `ba guide` (or `ba guide --list`) for the unified reference and sections (`run`, `edit`, `shape`, `materials`, `shaders`, `bake`, `assets`, `snow`, `fluid`, `rig`, `scene`, `qa`).
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
@@ -481,11 +498,15 @@ shape
   let low = body.decimate(0.35)?.remesh(0.01)?.merge_by_distance(0.0002)?.recalc_normals(false)?
   body.join([low])?.apply_modifiers()?; body.poly_count()?; body.mesh_counts()?; body.bounds()?
   Primitives: s.box, s.plane, s.sphere, s.cylinder, s.cone, s.tube, s.rounded_box, s.mesh,
-  s.lathe, s.sweep; s.loft(name,rings,LoftOptions{caps,cap_start,cap_end,closed}),
-  s.tube_path(name,path,TubeOptions{radius,radii,radii_xy,segments,caps,closed,up}),
-  s.sweep_with(name,xy,xyz,SweepOptions{scales,scales_xy,twist_deg,twists_deg,caps,closed,up}),
-  s.extrude_2d(name,outline,holes,depth,ExtrudeOptions{z0,caps,bevel,bevel_segments});
-  baku.spline(xyz,segs,closed), baku.spline_2d(xy,segs,closed), baku.ellipse_ring(z,rx,ry,segs).
+  s.lathe, s.sweep; s.loft(name,rings: [Vec<f32>],opts: baku.LoftOptions),
+  s.tube_path(name,path: [f32],opts: baku.TubeOptions),
+  s.sweep_with(name,profile: [f32],path: [f32],opts: baku.SweepOptions),
+  s.extrude_2d(name,outline: [f32],holes: [Vec<f32>],depth: f32,opts: baku.ExtrudeOptions);
+  baku.spline(pts: [f32],segments: u32,closed: bool)?, baku.spline_2d(pts: [f32],segments: u32,closed: bool)?, baku.ellipse_ring(z: f32,rx: f32,ry: f32,segments: u32)?.
+  Option fields: baku.LoftOptions{caps: bool=true,cap_start: Option<bool>=.None,cap_end: Option<bool>=.None,closed: bool=false};
+  baku.TubeOptions{radius: f32=0.08,radii: Vec<f32>=[],radii_xy: Vec<f32>=[],segments: u32=24u32,caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+  baku.SweepOptions{scales: Vec<f32>=[],scales_xy: Vec<f32>=[],twist_deg: f32=0.0,twists_deg: Vec<f32>=[],caps: bool=true,closed: bool=false,up: Option<[f32; 3]>=.None};
+  baku.ExtrudeOptions{z0: f32=0.0,caps: bool=true,bevel: f32=0.0,bevel_segments: u32=1u32}.
   transforms o.at, o.rot, o.scale, o.move_by, o.rotate_by, o.on, o.place_on,
   o.align_to. CSG o.boolean("difference"|"union"|"intersect", cutter), o.boolean_op, o.bevel,
   o.subdivide, o.solidify, o.subsurf, o.mirror, o.array, o.smooth, o.flat, o.remesh, o.decimate.
@@ -505,7 +526,7 @@ MCP primer
   Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
   ba_describe {"command":"render.frame","full":true} for schemas/examples.
   RNA: schema_search, schema_describe.
-  program_run: Blood 0.0.26 (`pub fn run(s: baku.Scene)`), pass code or path with optional render/views/size/spp/device.
+  program_run: Blood 0.0.30 (`pub fn run(s: baku.Scene)`), pass code or path with optional render/views/size/spp/device.
   One round = one program_run against the warm session's NativeEngine, with atomic rollback on failure and automatic preview attachment.
   Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet; render_sequence for animation.
   Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).

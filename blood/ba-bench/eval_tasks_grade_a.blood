@@ -799,6 +799,7 @@ pub fn evaluate_task(
         "fast-lookdev-iteration" => eval_fast_lookdev_iteration(ctx, transcript, eff),
         "bulk-instancing-pointcloud" => eval_bulk_instancing_pointcloud(ctx),
         "farm-url-ext-single-upload" => eval_farm_url_ext_single_upload(ctx, transcript),
+        "stylized-prop-modeling" => eval_stylized_prop_modeling(ctx),
         _ => {
             let checks = Vec.new<OracleCheck>()
             checks.push(OracleCheck.fail("known_task", "unknown task ${str_debug(task_id)}"))

@@ -1115,8 +1115,147 @@ priv fn passes_remove_dir(dir: str) needs { std.sys.Fs } {
     }
 }
 
+@derive(Copy, Eq)
+priv struct passes_WarmPlan {
+    priv diagnostic: bool
+    priv beauty: bool
+    priv alpha: bool
+    priv transmittance: bool
+}
+
+priv fn passes_parse_warm_plan(aovs: str, transparent_film: bool, diagnostic: Option<str>) -> Option<passes_WarmPlan> {
+    if transparent_film {
+        return .None
+    }
+    if diagnostic is .Some(_) {
+        return .Some(passes_WarmPlan { diagnostic: true, beauty: false, alpha: false, transmittance: false })
+    }
+    if aovs.is_empty() {
+        return .None
+    }
+    let plan = passes_WarmPlan { diagnostic: false, beauty: false, alpha: false, transmittance: false }
+    let any = false
+    for token in aovs.split(",") {
+        match token {
+            "beauty" => {
+                plan.beauty = true
+                any = true
+            },
+            "alpha" => {
+                plan.alpha = true
+                any = true
+            },
+            "transmittance" => {
+                plan.transmittance = true
+                any = true
+            },
+            _ => return .None,
+        }
+    }
+    if any {
+        return .Some(plan)
+    }
+    .None
+}
+
+priv fn passes_clamp_unit(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        return 0.0f32
+    }
+    std.f32.clamp(v, 0.0f32, 1.0f32)
+}
+
+priv fn passes_write_warm_exr(
+    width: u32,
+    height: u32,
+    linear: [[f32; 4]],
+    plan: passes_WarmPlan,
+    path: str,
+) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    if width == 0u32 || height == 0u32 {
+        fail err_invalid("EXR image dimensions must be non-zero")
+    }
+    let expected = checked_mul_u64(width.to_u64(), height.to_u64())?
+    if linear.len() != expected {
+        fail err_engine("linear framebuffer length ${linear.len()} does not match ${width}x${height}")
+    }
+    let channels = Vec.new<ba_imaging.exr_io.ExrNamedChannel>()
+    if plan.diagnostic {
+        let r = Vec.with_capacity<f32>(expected)
+        let g = Vec.with_capacity<f32>(expected)
+        let b = Vec.with_capacity<f32>(expected)
+        let a = Vec.with_capacity<f32>(expected)
+        let i: u64 = 0u64
+        while i < expected {
+            let px = linear[i]
+            r.push(px[0u64])
+            g.push(px[1u64])
+            b.push(px[2u64])
+            a.push(px[3u64])
+            i += 1u64
+        }
+        channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "R", values: r })
+        channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "G", values: g })
+        channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "B", values: b })
+        channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "A", values: a })
+    } else {
+        if plan.beauty {
+            let r = Vec.with_capacity<f32>(expected)
+            let g = Vec.with_capacity<f32>(expected)
+            let b = Vec.with_capacity<f32>(expected)
+            let a = Vec.with_capacity<f32>(expected)
+            let i: u64 = 0u64
+            while i < expected {
+                let px = linear[i]
+                r.push(px[0u64])
+                g.push(px[1u64])
+                b.push(px[2u64])
+                a.push(passes_clamp_unit(px[3u64]))
+                i += 1u64
+            }
+            channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "beauty.R", values: r })
+            channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "beauty.G", values: g })
+            channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "beauty.B", values: b })
+            channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "beauty.A", values: a })
+        }
+        if plan.alpha {
+            let a = Vec.with_capacity<f32>(expected)
+            let i: u64 = 0u64
+            while i < expected {
+                a.push(passes_clamp_unit(linear[i][3u64]))
+                i += 1u64
+            }
+            channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "alpha", values: a })
+        }
+        if plan.transmittance {
+            let t = Vec.with_capacity<f32>(expected)
+            let i: u64 = 0u64
+            while i < expected {
+                t.push(1.0f32 - passes_clamp_unit(linear[i][3u64]))
+                i += 1u64
+            }
+            channels.push(ba_imaging.exr_io.ExrNamedChannel { name: "transmittance", values: t })
+        }
+    }
+    let window = ba_imaging.exr_io.ExrWindow.full(width, height)
+    let bytes = ba_imaging.exr_io.encode_exr_scanline_channels(
+        channels.view_of(),
+        ba_imaging.exr_io.ExrDepth.Float,
+        ba_imaging.exr_io.ExrCodec.Zip,
+        window,
+    ) catch {
+        e => fail err_engine("EXR encode failed: ${e.message}")
+    }
+    passes_ensure_parent(path)?
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
 priv fn passes_render_exr_inner(
     mut st: SceneState,
+    scene_handle: u64,
     cfg: BaFilm,
     preview: Option<PreviewPreset>,
     preview_dev: Option<PreviewDevice>,
@@ -1126,12 +1265,14 @@ priv fn passes_render_exr_inner(
     flags: u32,
     need_depth: u32,
     out_path: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if frame > 2147483647u32 {
         fail err_invalid("frame outside scene range")
     }
+    let _ = engine_ensure_sim_frames(mut st, [frame])?
     let snapshot = st.clone()
     snapshot.frame_current = frame.to_i32()
+    film_materialize_sim_overlays(mut snapshot, frame)?
     if preview is .Some(preset) {
         let dev = match preview_dev {
             .Some(d) => d,
@@ -1160,8 +1301,13 @@ priv fn passes_render_exr_inner(
     }
     let (desc, arena) = pair
     let transparent_film = (flags & 2u32) != 0u32
-    let needs_oneshot = transparent_film || (!aovs.is_empty() && aovs != "beauty" && aovs != "clay" && aovs != "ao")
-    if needs_oneshot {
+    let diagnostic_opt: Option<str> = if aovs == "clay" || aovs == "ao" {
+        .Some(aovs.clone())
+    } else {
+        .None
+    }
+    let warm_plan_opt = passes_parse_warm_plan(aovs.clone(), transparent_film, diagnostic_opt)
+    if warm_plan_opt is .None {
         let worker_path = match passes_find_worker() {
             .Some(b) => b,
             .None => fail err_io("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path"),
@@ -1236,34 +1382,55 @@ priv fn passes_render_exr_inner(
         }
         return
     }
+    let plan = match warm_plan_opt {
+        .Some(p) => p,
+        .None => fail err_invalid("unsupported warm pass plan"),
+    }
     let binary: str = match passes_find_worker() {
         .Some(b) => b,
         .None => "",
     }
-    let meta = "$binary|$cycles_device|${cfg.width}|${cfg.height}"
-    let worker_id = st.warm_worker_id
-    let stored_meta = Vec.new<u8>()
-    if st.custom_props.get_cloned("film.warm_meta") is .Some(b) {
-        stored_meta = b
+    let (worker_id, meta_ok) = match warm_worker_get(scene_handle) {
+        .Some(entry) => {
+            let ok = entry.worker_id != 0u64 && entry.binary == binary && entry.device == cycles_device
+            (entry.worker_id, ok)
+        },
+        .None => (0u64, false),
     }
-    let meta_ok = worker_id != 0u64 && bytes_eq(stored_meta.view_of(), std.bytes.of_str(meta).view_of())
+    let wid = worker_id
     if !meta_ok {
-        if worker_id != 0u64 {
-            RenderBackend.warm_close(worker_id)
-            worker_id = 0u64
-            st.warm_worker_id = 0u64
-            let _ = st.custom_props.remove("film.warm_meta")
-            stored_meta = Vec.new<u8>()
+        let spawned = RenderBackend.warm_spawn(binary.clone(), cycles_device.clone())?
+        let prev = warm_worker_replace(scene_handle, WarmWorkerEntry {
+            worker_id: spawned,
+            binary: binary.clone(),
+            device: cycles_device.clone(),
+        })
+        wid = spawned
+        if prev != 0u64 && prev != spawned {
+            RenderBackend.warm_close(prev)
         }
-        worker_id = RenderBackend.warm_spawn(binary, cycles_device)?
-        st.warm_worker_id = worker_id
-        stored_meta = std.bytes.of_str(meta)
-        st.custom_props.insert("film.warm_meta", stored_meta.clone())
     }
     let target = if cfg.samples < 1u32 { 1u32 } else { cfg.samples }
-    let request_id = RenderBackend.warm_submit(worker_id, desc.view_of(), arena.view_of(), cfg.width, cfg.height, target, (flags & 1u32) != 0u32)?
+    let submit_res: Result<u64, FfiError> = try RenderBackend.warm_submit(wid, desc.view_of(), arena.view_of(), cfg.width, cfg.height, target, (flags & 1u32) != 0u32)
+    let request_id = match submit_res {
+        .Ok(id) => id,
+        .Err(e) => {
+            let prev = warm_worker_replace(scene_handle, WarmWorkerEntry {
+                worker_id: 0u64,
+                binary: "",
+                device: "",
+            })
+            if prev != 0u64 {
+                RenderBackend.warm_close(prev)
+            }
+            if wid != 0u64 && wid != prev {
+                RenderBackend.warm_close(wid)
+            }
+            fail e.clone()
+        },
+    }
     let rf_final = loop {
-        let recv_res: Result<RenderedFrame, FfiError> = try RenderBackend.warm_recv_request(worker_id, request_id)
+        let recv_res: Result<RenderedFrame, FfiError> = try RenderBackend.warm_recv_request(wid, request_id)
         match recv_res {
             .Ok(rf) => {
                 if rf.samples_done >= target {
@@ -1271,12 +1438,17 @@ priv fn passes_render_exr_inner(
                 }
             },
             .Err(e) => {
-                if worker_id != 0u64 {
-                    RenderBackend.warm_close(worker_id)
+                let prev = warm_worker_replace(scene_handle, WarmWorkerEntry {
+                    worker_id: 0u64,
+                    binary: "",
+                    device: "",
+                })
+                if prev != 0u64 {
+                    RenderBackend.warm_close(prev)
                 }
-                worker_id = 0u64
-                st.warm_worker_id = 0u64
-                let _ = st.custom_props.remove("film.warm_meta")
+                if wid != 0u64 && wid != prev {
+                    RenderBackend.warm_close(wid)
+                }
                 fail e.clone()
             },
         }
@@ -1291,7 +1463,7 @@ priv fn passes_render_exr_inner(
         let w = rf_final.width
         let h = rf_final.height
         let linear = passes_frame_linear(move rf_final)?
-        MediaBackend.save_exr(w, h, linear.view_of(), out_path)?
+        passes_write_warm_exr(w, h, linear.view_of(), plan, out_path)?
     }
 }
 
@@ -1304,7 +1476,7 @@ priv fn passes_render_exr_entry(
     denoise: u32,
     transparent_film: u32,
     path: u64,
-) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if denoise > 1u32 || transparent_film > 1u32 {
         fail err_invalid("denoise and transparent_film must be 0 or 1")
     }
@@ -1338,7 +1510,7 @@ priv fn passes_render_exr_entry(
     }
     let flags: u32 = (if denoise != 0u32 { 1u32 } else { 0u32 }) | (if transparent_film != 0u32 { 2u32 } else { 0u32 })
     let (s_idx, s_bid, st) = scene_take(scene)?
-    let res = try passes_render_exr_inner(mut st, cfg, preset_opt, preview_dev_opt, cycles_device, pass_text.clone(), frame, flags, need_depth, out_path)
+    let res = try passes_render_exr_inner(mut st, scene, cfg, preset_opt, preview_dev_opt, cycles_device, pass_text.clone(), frame, flags, need_depth, out_path)
     scene_put(s_idx, s_bid, move st)
     match res {
         .Ok(_) => {},
@@ -1385,7 +1557,7 @@ pub fn impl_ba_scene_bake(p0: u64, p1: u64, device: u64, frame: u32, mesh: u32, 
     }
 }
 
-pub fn impl_ba_scene_render_aovs(p0: u64, p1: u64, device: u64, frame: u32, passes: u64, out: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render_aovs(p0: u64, p1: u64, device: u64, frame: u32, passes: u64, out: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     passes_render_exr_entry(p0, p1, device, frame, passes, 0u32, 0u32, out)?
 }
 
@@ -1591,7 +1763,7 @@ pub fn impl_ba_image_apply_glare(in_path: u64, cfg: u64, out_path: u64) needs { 
     MediaBackend.save_image_ex(out_img, output, fmt, 0u32)?
 }
 
-pub fn impl_ba_scene_render_exr(scene: u64, film: u64, device: u64, frame: u32, passes: u64, denoise: u32, transparent_film: u32, path: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render_exr(scene: u64, film: u64, device: u64, frame: u32, passes: u64, denoise: u32, transparent_film: u32, path: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     passes_render_exr_entry(scene, film, device, frame, passes, denoise, transparent_film, path)?
 }
 

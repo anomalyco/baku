@@ -10,10 +10,13 @@ priv struct lr_WarmEntry {
     priv binary: str
     priv device: str
     priv renderer: ba_core.cycles_live.LiveRenderer
+    priv target_samples: u32
+    priv counted_final: bool
 }
 
 priv struct lr_WarmTable {
     priv next_id: u64
+    priv total_elapsed_ms: f64
     priv entries: Vec<lr_WarmEntry>
 }
 
@@ -23,6 +26,7 @@ priv fn lr_ensure_table() -> () needs { ba_host.HostOs } fails { FfiError } {
     }
     let table = lr_WarmTable {
         next_id: 1u64,
+        total_elapsed_ms: 0.0f64,
         entries: Vec.new<lr_WarmEntry>(),
     }
     let put_res = ba_host.slot_put<lr_WarmTable>(ba_host.SLOT_MISC_20, move table)
@@ -56,6 +60,8 @@ priv fn lr_table_add(
             binary: binary.clone(),
             device: device.clone(),
             renderer: renderer,
+            target_samples: 0u32,
+            counted_final: false,
         })
         id
     }}) {
@@ -105,6 +111,94 @@ priv fn lr_table_take(worker_id: u64) -> Option<lr_WarmEntry> needs { ba_host.Ho
     }
 }
 
+priv fn lr_table_set_target(worker_id: u64, target: u32) needs { ba_host.HostOs } {
+    if worker_id == 0u64 || !ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+        return
+    }
+    let _ = ba_host.slot_with<lr_WarmTable, ()>(ba_host.SLOT_MISC_20, { mut t =>
+        let i: u64 = 0u64
+        while i < t.entries.len() {
+            if t.entries[i].worker_id == worker_id {
+                t.entries[i].target_samples = target
+                t.entries[i].counted_final = false
+                break
+            }
+            i = i + 1u64
+        }
+        ()
+    })
+}
+
+priv fn lr_table_note_frame(worker_id: u64, samples_done: u32, elapsed_ms: f64) needs { ba_host.HostOs } {
+    if worker_id == 0u64 || !ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+        return
+    }
+    let _ = ba_host.slot_with<lr_WarmTable, ()>(ba_host.SLOT_MISC_20, { mut t =>
+        let i: u64 = 0u64
+        while i < t.entries.len() {
+            if t.entries[i].worker_id == worker_id {
+                let target = t.entries[i].target_samples
+                if target > 0u32 && samples_done >= target && !t.entries[i].counted_final {
+                    t.entries[i].counted_final = true
+                    if std.f64.is_finite(elapsed_ms) && elapsed_ms > 0.0f64 {
+                        t.total_elapsed_ms = t.total_elapsed_ms + elapsed_ms
+                    }
+                }
+                break
+            }
+            i = i + 1u64
+        }
+        ()
+    })
+}
+
+pub fn lr_warm_total_elapsed_ms() -> f64 needs { ba_host.HostOs } {
+    if !ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+        return 0.0f64
+    }
+    match ba_host.slot_with<lr_WarmTable, f64>(ba_host.SLOT_MISC_20, { t => t.total_elapsed_ms }) {
+        .Ok(v) => v,
+        .Err(_) => 0.0f64,
+    }
+}
+
+pub fn lr_warm_pid(worker_id: u64) -> Option<u32> needs { ba_host.HostOs } {
+    match lr_table_get(worker_id) {
+        .Some(renderer) => ba_core.cycles_live.LiveRenderer.worker_pid(renderer),
+        .None => .None,
+    }
+}
+
+pub fn lr_warm_take_shader_limits(worker_id: u64) -> ba_core.shader_limits.Notices needs { ba_host.HostOs } {
+    match lr_table_get(worker_id) {
+        .Some(renderer) => {
+            let r = renderer
+            ba_core.cycles_live.LiveRenderer.take_shader_limits(mut r)
+        },
+        .None => ba_core.shader_limits.Notices {},
+    }
+}
+
+pub fn lr_warm_close_all() needs { ba_host.HostOs, ba_core.CoreOs, std.sys.Fs } {
+    if !ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+        return
+    }
+    let drained = match ba_host.slot_with<lr_WarmTable, Vec<ba_core.cycles_live.LiveRenderer>>(ba_host.SLOT_MISC_20, { mut t =>
+        let out = Vec.with_capacity<ba_core.cycles_live.LiveRenderer>(t.entries.len())
+        for e in t.entries.view_of() {
+            out.push(e.renderer)
+        }
+        t.entries = Vec.new<lr_WarmEntry>()
+        out
+    }) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<ba_core.cycles_live.LiveRenderer>(),
+    }
+    for live in mut drained {
+        live.destroy()
+    }
+}
+
 priv fn lr_snapshot_from_bsg1(desc: [u8], arena: [u8]) -> ba_scene_graph.Snapshot fails { FfiError } {
     let parsed_res = ba_scene_graph.wire_parse(desc)
     let parsed = match parsed_res {
@@ -138,7 +232,7 @@ priv fn lr_snapshot_from_bsg1(desc: [u8], arena: [u8]) -> ba_scene_graph.Snapsho
     }
 }
 
-priv fn lr_warm_spawn(binary: str, device: str) -> u64 needs {
+pub fn lr_warm_spawn(binary: str, device: str) -> u64 needs {
     ba_host.HostOs,
     ba_core.CoreOs,
     std.sys.Fs,
@@ -169,7 +263,7 @@ priv fn lr_warm_spawn(binary: str, device: str) -> u64 needs {
     }
 }
 
-priv fn lr_warm_submit(
+pub fn lr_warm_submit(
     worker_id: u64,
     desc: [u8],
     arena: [u8],
@@ -177,6 +271,29 @@ priv fn lr_warm_submit(
     height: u32,
     samples: u32,
     denoise: bool,
+) -> u64 needs {
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} fails { FfiError } {
+    let res: Result<u64, FfiError> = try lr_warm_submit_need(worker_id, desc, arena, width, height, samples, denoise, true)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn lr_warm_submit_need(
+    worker_id: u64,
+    desc: [u8],
+    arena: [u8],
+    width: u32,
+    height: u32,
+    samples: u32,
+    denoise: bool,
+    need_linear: bool,
 ) -> u64 needs {
     ba_host.HostOs,
     ba_core.CoreOs,
@@ -192,6 +309,7 @@ priv fn lr_warm_submit(
     let target = if samples < 1u32 { 1u32 } else { samples }
     let marks = Vec.with_capacity<u32>(1u64)
     marks.push(target)
+    lr_table_set_target(worker_id, target)
     let submit_res: Result<u64, ba_core.Error> = ba_core.cycles_live.LiveRenderer.submit_render_with_linear(
         mut renderer,
         snapshot,
@@ -199,7 +317,7 @@ priv fn lr_warm_submit(
         height,
         marks,
         denoise,
-        true,
+        need_linear,
     )
     match submit_res {
         .Ok(id) => id,
@@ -207,7 +325,10 @@ priv fn lr_warm_submit(
     }
 }
 
-priv fn lr_warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame needs {
+pub fn lr_warm_recv_live_frame(
+    worker_id: u64,
+    request_id: u64,
+) -> ba_core.cycles_live.LiveFrame needs {
     ba_host.HostOs,
     ba_core.CoreOs,
     std.sys.Fs,
@@ -223,6 +344,22 @@ priv fn lr_warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame n
         .Ok(f) => f,
         .Err(e) => fail err_engine(ba_core.Error.format(e)),
     }
+    lr_table_note_frame(worker_id, frame.samples_done, frame.elapsed_ms)
+    frame
+}
+
+priv fn lr_warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame needs {
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} fails { FfiError } {
+    let frame_res: Result<ba_core.cycles_live.LiveFrame, FfiError> = try lr_warm_recv_live_frame(worker_id, request_id)
+    let frame = match frame_res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
     let depth = Vec.new<f32>()
     RenderedFrame {
         width: frame.width,
@@ -234,7 +371,7 @@ priv fn lr_warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame n
     }
 }
 
-priv fn lr_warm_close(worker_id: u64) needs {
+pub fn lr_warm_close(worker_id: u64) needs {
     ba_host.HostOs,
     ba_core.CoreOs,
     std.sys.Fs,

@@ -1,5 +1,13 @@
 namespace ba_cli
 
+fn ct_argv(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for s in xs {
+        out.push(s.clone())
+    }
+    out
+}
+
 fn ct_parse(argv: Vec<str>) -> Result<Parsed, ParseError> {
     parse_args_with_env(argv, false, false, "/home/tester", "/work/proj")
 }
@@ -606,4 +614,29 @@ test "texture period parser accepts large finite periods and rejects below two" 
         .Ok(_) => assert false
         .Err(e) => assert e == "--period values must be finite and >= 2"
     }
+}
+
+test "cli_args_may_need_gpu skips gpu for session and control commands" {
+    let argv_ping = ct_argv(["--session", "bench", "session.ping"])
+    assert !cli_args_may_need_gpu(argv_ping.view_of())
+    let argv_ping_eq = ct_argv(["--session=bench", "session.ping"])
+    assert !cli_args_may_need_gpu(argv_ping_eq.view_of())
+    let argv_status = ct_argv(["session.status"])
+    assert !cli_args_may_need_gpu(argv_status.view_of())
+    let argv_shutdown = ct_argv(["--session", "bench", "session.shutdown"])
+    assert !cli_args_may_need_gpu(argv_shutdown.view_of())
+    let argv_config = ct_argv(["config.get"])
+    assert !cli_args_may_need_gpu(argv_config.view_of())
+    let argv_job = ct_argv(["job.list"])
+    assert !cli_args_may_need_gpu(argv_job.view_of())
+    let argv_snapshot = ct_argv(["snapshot.save"])
+    assert !cli_args_may_need_gpu(argv_snapshot.view_of())
+    let argv_scene = ct_argv(["scene.inspect"])
+    assert !cli_args_may_need_gpu(argv_scene.view_of())
+    let argv_native = ct_argv(["--native", "session.ping"])
+    assert cli_args_may_need_gpu(argv_native.view_of())
+    let argv_run = ct_argv(["run", "scene.blood"])
+    assert cli_args_may_need_gpu(argv_run.view_of())
+    let argv_fluid = ct_argv(["fluid", "preview"])
+    assert cli_args_may_need_gpu(argv_fluid.view_of())
 }

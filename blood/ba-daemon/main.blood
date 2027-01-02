@@ -267,7 +267,9 @@ pub fn run_daemon_body() -> u8 needs {
     Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
     Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))
     Os.set_render_cb(std.ffi.CFn.raw(DaemonSyms.render_cb_sym()))
-    main_to_exit_code(main_run())
+    let rc = main_run()
+    ba_commands.svc.host.PluginSvc.release_warm_cycles()
+    main_to_exit_code(rc)
 }
 
 @target(os: "macos")

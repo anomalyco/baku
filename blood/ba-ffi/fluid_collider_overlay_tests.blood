@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: MIT
+// Regression tests for fluid collider scene geometry and overlay frame shrink.
+namespace ba_ffi
+
+priv fn fco_tri_instance(id: u32, poses: Vec<Mat4>) -> SimMeshInstance {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let triangles = Vec.with_capacity<[u32; 3]>(1u64)
+    triangles.push([0u32, 1u32, 2u32])
+    SimMeshInstance {
+        id: id,
+        positions: positions,
+        triangles: triangles,
+        poses: poses.clone(),
+    }
+}
+
+priv fn fco_grid_mesh(cols: u32, rows: u32, z: f32) -> FluidMesh {
+    let positions = Vec.new<[f32; 3]>()
+    let normals = Vec.new<[f32; 3]>()
+    let velocities = Vec.new<[f32; 3]>()
+    let indices = Vec.new<u32>()
+    let y = 0u32
+    while y < rows {
+        let x = 0u32
+        while x < cols {
+            positions.push([x.to_f32() * 0.1f32, y.to_f32() * 0.1f32, z])
+            normals.push([0.0f32, 0.0f32, 1.0f32])
+            velocities.push([0.0f32, 0.0f32, 0.0f32])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let cy = 0u32
+    while cy + 1u32 < rows {
+        let cx = 0u32
+        while cx + 1u32 < cols {
+            let a = cy * cols + cx
+            let b = cy * cols + cx + 1u32
+            let c = (cy + 1u32) * cols + cx
+            let d = (cy + 1u32) * cols + cx + 1u32
+            indices.push(a)
+            indices.push(b)
+            indices.push(d)
+            indices.push(a)
+            indices.push(d)
+            indices.push(c)
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    FluidMesh {
+        positions: positions,
+        normals: normals,
+        velocities: velocities,
+        indices: indices,
+    }
+}
+
+priv fn fco_liquid_source(obstacles: Vec<BaObstacle>) -> LiquidSource {
+    let spec = LiquidSpec {
+        domain: Option<BaLiquidDomain>.None,
+        jet: Option<BaJet>.None,
+        rain: Option<BaRain>.None,
+        weather: Option<BaWeather>.None,
+        look: Option<BaLiquidLook>.None,
+        emitters: Vec.new<BaEmitter>(),
+        obstacles: obstacles.clone(),
+        window_keys: Vec.new<BaWindowKey>(),
+        nested_parent_dir: Option<str>.None,
+        nested_export_dir: Option<str>.None,
+        coupling: Option<BaSnowLiquidCoupling>.None,
+    }
+    LiquidSource {
+        id: 1u32,
+        kind: "jet",
+        preset: "water",
+        material: 0u32,
+        spray_material: 0u32,
+        fps: 24.0f32,
+        fps_base: 1.0f32,
+        cache_dir: Option<str>.None,
+        config_hash: [0u8; 32],
+        options: BaLiquidOptions.standard(),
+        closing_iters: Option<u32>.None,
+        cull_interior_cavities: false,
+        frames: Map.new<u32, CachedJetSurface>(),
+        mixed: false,
+        has_foam: false,
+        spec: Option<LiquidSpec>.Some(spec),
+    }
+}
+
+priv fn fco_snow_source(frames: Map<u32, FluidMesh>) -> SnowSource {
+    SnowSource {
+        id: 0u32,
+        config: BaSnowConfig {
+            cell: 0.1f32,
+            fps: 24.0f32,
+            min: [-1.0f32, -1.0f32, -1.0f32],
+            max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            substeps: 2u32,
+            courant: 0.5f32,
+            rest_speed: 0.05f32,
+            rest_frames: 3u32,
+            measure_contact: 1u32,
+            last_frame: 8u32,
+        },
+        material: BaSnowMaterial {
+            density: 260.0f32,
+            youngs: 1.0e5f32,
+            poisson: 0.22f32,
+            stiffening: 3.0f32,
+            crush: 2.6e3f32,
+            crush_hardening: 3.0f32,
+            tensile: 1.3e3f32,
+            cohesion: 1.9e3f32,
+            strength_hardening: 3.0f32,
+            friction_deg: 29.0f32,
+            crack_opening: 0.0016f32,
+            crack_slip: 0.006f32,
+            healing: 3.0f32,
+            sinter_time: 40.0f32,
+            residual: 0.14f32,
+            displacement: 0.45f32,
+            damping: 1.0f32,
+            variation: 0.4f32,
+            wetness: 0.05f32,
+        },
+        look: BaSnowLook {
+            snow_material: 55u32,
+            flake_material: 55u32,
+            powder_material: 55u32,
+            show_powder_mesh: 0u32,
+            mist_density: 0.0f32,
+            mist_cell: 0.2f32,
+        },
+        cache_dir: Option<str>.None,
+        stats: BaSnowStats {
+            frame: 0u32,
+            substeps: 0u32,
+            sorts: 0u32,
+            particles: 0u32,
+            active: 0u32,
+            blocks: 0u32,
+            active_blocks: 0u32,
+            grid_blocks: 0u32,
+            escaped: 0u32,
+            limited: 0u32,
+            max_speed: 0.0f32,
+        },
+        contacts: Map.new<u32, [f32; 6]>(),
+        vertex_contacts: Map.new<u32, Vec<f32>>(),
+        frame_meshes: frames.clone(),
+        frame_bytes: Map.new<u32, Vec<u8>>(),
+    }
+}
+
+test "fluid collider mesh and deforming mesh shapes come from geometry" {
+    let poses = Vec.with_capacity<Mat4>(1u64)
+    poses.push(Transform {
+        location: [10.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }.to_mat4())
+    let geo = fco_tri_instance(7u32, poses)
+    let mesh_ob = BaObstacle {
+        scene: 1u64,
+        id: 7u32,
+        sticky: BA_OBSTACLE_STATIC | BA_OBSTACLE_STICKY,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: 0.5f32,
+        friction: -1.0f32,
+    }
+    let mesh_col = ls_build_liquid_collider_geometry(3u64, mesh_ob, Option<SimMeshInstance>.Some(geo))?
+    assert mesh_col.id == "Collider.3"
+    assert mesh_col.sticky == true
+    match mesh_col.shape {
+        .TriangleMesh(m) => {
+            assert m.vertices.len() == 3u64
+            assert m.triangles.len() == 1u64
+            assert m.vertices[0u64][0u64] == 10.0f32
+            let ok = try {
+                m.validate()?
+                true
+            } catch {
+                e => fail err_engine(e.message())
+            }
+            assert ok
+        },
+        _ => assert false,
+    }
+
+    let no_geo = try {
+        let _ = ls_build_liquid_collider(3u64, mesh_ob)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert no_geo
+
+    let dposes = Vec.with_capacity<Mat4>(2u64)
+    dposes.push(Transform.identity().to_mat4())
+    dposes.push(Transform {
+        location: [0.0f32, 0.0f32, 1.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }.to_mat4())
+    let dgeo = fco_tri_instance(8u32, dposes)
+    let deform_ob = BaObstacle {
+        scene: 1u64,
+        id: 8u32,
+        sticky: BA_OBSTACLE_DEFORMING_MESH,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let deform_col = ls_build_liquid_collider_geometry(4u64, deform_ob, Option<SimMeshInstance>.Some(dgeo))?
+    match deform_col.shape {
+        .DeformingMesh(dm) => {
+            assert dm.triangles.len() == 1u64
+            assert dm.frames.len() == 2u64
+            assert dm.frames[0u64].frame == 0i32
+            assert dm.frames[1u64].frame == 1i32
+            assert dm.frames[0u64].vertices[0u64][2u64] == 0.0f32
+            assert dm.frames[1u64].vertices[0u64][2u64] == 1.0f32
+            let ok = try {
+                dm.validate()?
+                true
+            } catch {
+                e => fail err_engine(e.message())
+            }
+            assert ok
+        },
+        _ => assert false,
+    }
+
+    let box_ob = BaObstacle {
+        scene: 0u64,
+        id: 0u32,
+        sticky: BA_OBSTACLE_STATIC,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [1.0f32, 2.0f32, 3.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let box_col = ls_build_liquid_collider(5u64, box_ob)?
+    match box_col.shape {
+        .Box { center, half_extents } => {
+            assert center[0u64] == 0.0f32
+            assert half_extents[2u64] == 3.0f32
+        },
+        _ => assert false,
+    }
+}
+
+test "liquid scene request samples animated mesh obstacle poses" {
+    let st = SceneState.new(.Document)
+    let mesh = MeshData.new(21u32, "ColliderMesh")
+    mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+    mesh.indices.push(0u32)
+    mesh.indices.push(1u32)
+    mesh.indices.push(2u32)
+    st.meshes.push(mesh)
+    let obj = SceneObject.new(22u32, "ColliderMesh", BA_OBJ_MESH, Option<u32>.Some(21u32))
+    obj.keys_loc.push(Keyframe3 { frame: 0u32, value: [0.0f32, 0.0f32, 0.0f32], interp: 0u32 })
+    obj.keys_loc.push(Keyframe3 { frame: 2u32, value: [2.0f32, 0.0f32, 0.0f32], interp: 0u32 })
+    st.objects.push(obj)
+    st.frame_end = 2i32
+    let obstacles = Vec.new<BaObstacle>()
+    obstacles.push(BaObstacle {
+        scene: 99u64,
+        id: 22u32,
+        sticky: BA_OBSTACLE_STATIC,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    })
+    obstacles.push(BaObstacle {
+        scene: 99u64,
+        id: 22u32,
+        sticky: BA_OBSTACLE_DEFORMING_MESH,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    })
+    let src = fco_liquid_source(obstacles)
+    let req = liquid_scene_request(st, src)?
+    assert req.obstacles.len() == 2u64
+    assert req.obstacles[0u64].poses.len() == 1u64
+    assert req.obstacles[1u64].poses.len() == 3u64
+    assert req.obstacles[1u64].poses[0u64].m[12u64] == 0.0f32
+    assert req.obstacles[1u64].poses[2u64].m[12u64] == 2.0f32
+}
+
+test "snow overlay smaller frame clears stale edges and validates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let st = SceneState.new(.EngineOwned)
+        st.materials.push(MaterialData.new(55u32, "SnowOverlay"))
+        let frames = Map.new<u32, FluidMesh>()
+        frames.insert(8u32, fco_grid_mesh(5u32, 4u32, 0.5f32))
+        frames.insert(6u32, fco_grid_mesh(2u32, 2u32, 0.4f32))
+        st.snows.push(fco_snow_source(frames))
+        let did8 = engine_materialize_snow_overlay(mut st, 8u32)?
+        assert did8
+        let .Some(oi8) = st.find_object_by_name("SnowGPU") else {
+            fail err_invalid("missing SnowGPU at frame 8")
+        }
+        let .Some(mid8) = st.objects[oi8].data_id else {
+            fail err_invalid("missing SnowGPU mesh at frame 8")
+        }
+        let .Some(mi8) = st.find_mesh_idx(mid8) else {
+            fail err_invalid("missing SnowGPU mesh index at frame 8")
+        }
+        assert st.meshes[mi8].positions.len() == 20u64
+        let m8 = st.meshes[mi8].clone()
+        m8.edges = Vec.new<[i32; 2]>()
+        let ei = 0u64
+        while ei + 1u64 < 20u64 {
+            m8.edges.push([ei.to_i32(), (ei + 1u64).to_i32()])
+            ei += 1u64
+        }
+        m8.sharp_edges = Vec.filled<bool>(19u64, true)
+        m8.edge_creases = Vec.filled<f32>(19u64, 0.5f32)
+        m8.face_offsets = Vec.new<u32>()
+        m8.face_offsets.push(0u32)
+        m8.face_offsets.push(3u32)
+        m8.corner_verts = Vec.new<u32>()
+        m8.corner_verts.push(0u32)
+        m8.corner_verts.push(1u32)
+        m8.corner_verts.push(2u32)
+        m8.uv_layers.push(UvLayer { name: "UVMap", uvs: Vec.filled<[f32; 2]>(3u64, [0.0f32, 0.0f32]) })
+        st.meshes[mi8] = m8
+
+        let did6 = engine_materialize_snow_overlay(mut st, 6u32)?
+        assert did6
+        let .Some(oi6) = st.find_object_by_name("SnowGPU") else {
+            fail err_invalid("missing SnowGPU at frame 6")
+        }
+        let .Some(mid6) = st.objects[oi6].data_id else {
+            fail err_invalid("missing SnowGPU mesh at frame 6")
+        }
+        let .Some(mi6) = st.find_mesh_idx(mid6) else {
+            fail err_invalid("missing SnowGPU mesh index at frame 6")
+        }
+        let m6 = st.meshes[mi6]
+        assert m6.positions.len() == 4u64
+        assert m6.indices.len() == 6u64
+        assert m6.edges.is_empty()
+        assert m6.sharp_edges.is_empty()
+        assert m6.edge_creases.is_empty()
+        assert m6.face_offsets.is_empty()
+        assert m6.corner_verts.is_empty()
+        assert m6.uv_layers.is_empty()
+        assert m6.shape_keys.is_empty()
+        assert m6.vertex_groups.is_empty()
+
+        let eng = match cmd_engine_from_scene(st) {
+            .Ok(v) => v,
+            .Err(msg) => fail err_engine(msg),
+        }
+        let found = false
+        for mi in 0u64..eng.doc.meshes.len() {
+            let md = eng.doc.meshes[mi]
+            if md.name == "SnowGPU" {
+                found = true
+                assert md.geom.positions.len() == 4u64
+                assert !md.geom.edges.is_empty()
+                for ei2 in 0u64..md.geom.edges.len() {
+                    let e = md.geom.edges[ei2]
+                    assert e[0u64] >= 0i32
+                    assert e[1u64] >= 0i32
+                    assert e[0u64].to_u64() < 4u64
+                    assert e[1u64].to_u64() < 4u64
+                }
+                match md.geom.validate() {
+                    .Ok(_) => {},
+                    .Err(msg) => fail err_engine(msg),
+                }
+            }
+        }
+        assert found
+    }
+}
+
+priv layer fco_mock_liq_sim: SimFrameSvc {
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("mock", "solve_liquid_frame")
+    }
+    fn solve_liquid_frame_scene(req: LiquidSceneSolveRequest) -> CachedJetSurface fails { FfiError } {
+        let x = if req.obstacles.len() > 0u64 && req.obstacles[0u64].positions.len() > 0u64 {
+            req.obstacles[0u64].positions[0u64][0u64]
+        } else {
+            -1.0f32
+        }
+        let mesh = FluidMesh.empty()
+        mesh.positions.push([x, 0.0f32, 0.0f32])
+        mesh.positions.push([x + 1.0f32, 0.0f32, 0.0f32])
+        mesh.positions.push([x, 0.0f32, 1.0f32])
+        mesh.normals.push([0.0f32, 0.0f32, 1.0f32])
+        mesh.normals.push([0.0f32, 0.0f32, 1.0f32])
+        mesh.normals.push([0.0f32, 0.0f32, 1.0f32])
+        mesh.indices.push(0u32)
+        mesh.indices.push(1u32)
+        mesh.indices.push(2u32)
+        CachedJetSurface {
+            liquid: move mesh,
+            spray: Option<FluidMesh>.None,
+            wetting_mesh: Option<FluidMesh>.None,
+            wetting_mask: Vec.new<f32>(),
+            spheres: Vec.new<BallisticSphere>(),
+        }
+    }
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("mock", "solve_snow_frame")
+    }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock", "solve_snow_frame_scene")
+    }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock", "solve_garment_scene")
+    }
+}
+
+test "deforming fluid collider evaluates animated shape keys per frame" {
+    let st = SceneState.new(.Document)
+    let mesh = MeshData.new(21u32, "KeyedCollider")
+    mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+    mesh.indices.push(0u32)
+    mesh.indices.push(1u32)
+    mesh.indices.push(2u32)
+    let key_pos = Vec.with_capacity<[f32; 3]>(3u64)
+    key_pos.push([0.0f32, 0.0f32, 2.0f32])
+    key_pos.push([1.0f32, 0.0f32, 2.0f32])
+    key_pos.push([0.0f32, 1.0f32, 2.0f32])
+    let key_frames = Vec.with_capacity<(u32, f32)>(2u64)
+    key_frames.push((0u32, 0.0f32))
+    key_frames.push((2u32, 1.0f32))
+    mesh.shape_keys.push(ShapeKey {
+        name: "Deform",
+        positions: key_pos,
+        weight: 0.0f32,
+        keys: key_frames,
+    })
+    st.meshes.push(mesh)
+    let obj = SceneObject.new(22u32, "KeyedCollider", BA_OBJ_MESH, Option<u32>.Some(21u32))
+    st.objects.push(obj)
+    st.frame_end = 2i32
+    let obstacles = Vec.new<BaObstacle>()
+    obstacles.push(BaObstacle {
+        scene: 99u64,
+        id: 22u32,
+        sticky: BA_OBSTACLE_STATIC,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    })
+    obstacles.push(BaObstacle {
+        scene: 99u64,
+        id: 22u32,
+        sticky: BA_OBSTACLE_DEFORMING_MESH,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    })
+    let src = fco_liquid_source(obstacles)
+    let req = liquid_scene_request(st, src)?
+
+    let static_ob = BaObstacle {
+        scene: 99u64,
+        id: 22u32,
+        sticky: BA_OBSTACLE_STATIC,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let static_col = ls_build_liquid_collider_geometry(0u64, static_ob, Option<SimMeshInstance>.Some(req.obstacles[0u64].clone()))?
+    match static_col.shape {
+        .TriangleMesh(m) => assert m.vertices[0u64][2u64] == 0.0f32,
+        _ => assert false,
+    }
+
+    let deform = req.obstacles[1u64].clone()
+    assert deform.poses.len() == 3u64
+    for fi in 0u64..deform.poses.len() {
+        assert deform.poses[fi].m[12u64] == 0.0f32
+        assert deform.poses[fi].m[13u64] == 0.0f32
+        assert deform.poses[fi].m[14u64] == 0.0f32
+    }
+    assert deform.frame_positions.len() == 3u64
+    assert deform.frame_positions[0u64][0u64][2u64] == 0.0f32
+    assert deform.frame_positions[1u64][0u64][2u64] == 1.0f32
+    assert deform.frame_positions[2u64][0u64][2u64] == 2.0f32
+    let deform_ob = BaObstacle {
+        scene: 99u64,
+        id: 22u32,
+        sticky: BA_OBSTACLE_DEFORMING_MESH,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let dcol = ls_build_liquid_collider_geometry(1u64, deform_ob, Option<SimMeshInstance>.Some(deform))?
+    match dcol.shape {
+        .DeformingMesh(dm) => {
+            assert dm.frames.len() == 3u64
+            assert dm.frames[1u64].vertices[0u64][2u64] == 1.0f32
+            assert dm.frames[2u64].vertices[0u64][2u64] == 2.0f32
+            let ok = try {
+                dm.validate()?
+                true
+            } catch {
+                e => fail err_engine(e.message())
+            }
+            assert ok
+        },
+        _ => assert false,
+    }
+
+    // Static collider with a non-zero frame-0 shape key also samples the key.
+    let st0 = SceneState.new(.Document)
+    let mesh0 = MeshData.new(23u32, "StaticKeyed")
+    mesh0.positions.push([0.0f32, 0.0f32, 0.0f32])
+    mesh0.positions.push([1.0f32, 0.0f32, 0.0f32])
+    mesh0.positions.push([0.0f32, 1.0f32, 0.0f32])
+    mesh0.indices.push(0u32)
+    mesh0.indices.push(1u32)
+    mesh0.indices.push(2u32)
+    let key_pos0 = Vec.with_capacity<[f32; 3]>(3u64)
+    key_pos0.push([0.0f32, 0.0f32, 2.0f32])
+    key_pos0.push([1.0f32, 0.0f32, 2.0f32])
+    key_pos0.push([0.0f32, 1.0f32, 2.0f32])
+    mesh0.shape_keys.push(ShapeKey {
+        name: "Half",
+        positions: key_pos0,
+        weight: 0.5f32,
+        keys: Vec.new<(u32, f32)>(),
+    })
+    st0.meshes.push(mesh0)
+    let obj0 = SceneObject.new(24u32, "StaticKeyed", BA_OBJ_MESH, Option<u32>.Some(23u32))
+    st0.objects.push(obj0)
+    let obs0 = Vec.new<BaObstacle>()
+    obs0.push(BaObstacle {
+        scene: 99u64,
+        id: 24u32,
+        sticky: BA_OBSTACLE_STATIC,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    })
+    let src0 = fco_liquid_source(obs0)
+    let req0 = liquid_scene_request(st0, src0)?
+    assert req0.obstacles[0u64].frame_positions.len() == 1u64
+    assert req0.obstacles[0u64].frame_positions[0u64][0u64][2u64] == 1.0f32
+    let static_ob0 = BaObstacle {
+        scene: 99u64,
+        id: 24u32,
+        sticky: BA_OBSTACLE_STATIC,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    }
+    let scol0 = ls_build_liquid_collider_geometry(0u64, static_ob0, Option<SimMeshInstance>.Some(req0.obstacles[0u64].clone()))?
+    match scol0.shape {
+        .TriangleMesh(m) => assert m.vertices[0u64][2u64] == 1.0f32,
+        _ => assert false,
+    }
+}
+
+test "fluid deforming collider last_frame is resolved per obstacle" {
+    let st = SceneState.new(.Document)
+    let mesh = MeshData.new(31u32, "BoxMesh")
+    mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+    mesh.indices.push(0u32)
+    mesh.indices.push(1u32)
+    mesh.indices.push(2u32)
+    st.meshes.push(mesh)
+    let obj = SceneObject.new(32u32, "Box", BA_OBJ_MESH, Option<u32>.Some(31u32))
+    st.objects.push(obj)
+    st.frame_end = 10i32
+    let obstacles = Vec.new<BaObstacle>()
+    obstacles.push(BaObstacle {
+        scene: 99u64,
+        id: 32u32,
+        sticky: BA_OBSTACLE_DEFORMING_MESH,
+        center: [3.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    })
+    obstacles.push(BaObstacle {
+        scene: 99u64,
+        id: 32u32,
+        sticky: BA_OBSTACLE_DEFORMING_MESH,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        half_extents: [0.0f32, 0.0f32, 0.0f32],
+        adhesion: -1.0f32,
+        friction: -1.0f32,
+    })
+    let src = fco_liquid_source(obstacles)
+    let req = liquid_scene_request(st, src)?
+    assert req.obstacles[0u64].poses.len() == 4u64
+    assert req.obstacles[1u64].poses.len() == 11u64
+}
+
+test "liquid scene geometry change invalidates collider cache and frames" {
+    let tmp = provide { std.sys.SystemEnv } { host_temp_dir() }
+    let id = provide { FfiOs } { FfiOs.next_id() }
+    let root = path_join(tmp, "wt-fco-geo-${id}")
+    let env = std.sys.EnvMap.empty()
+    env = std.sys.EnvMap.set(move env, "HOME", root.clone())?
+    env = std.sys.EnvMap.set(move env, "PWD", root.clone())?
+    env = std.sys.EnvMap.set(move env, "TMPDIR", root.clone())?
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.Env.Fixed(move env), FfiOs, SimFrameSvc = fco_mock_liq_sim } {
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(root.clone())
+        let _ = mk
+        let st = SceneState.new(.Document)
+        let mesh = MeshData.new(21u32, "ColliderMesh")
+        mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+        mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+        mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+        mesh.indices.push(0u32)
+        mesh.indices.push(1u32)
+        mesh.indices.push(2u32)
+        st.meshes.push(mesh)
+        let obj = SceneObject.new(22u32, "ColliderMesh", BA_OBJ_MESH, Option<u32>.Some(21u32))
+        st.objects.push(obj)
+        st.frame_end = 2i32
+        let obstacles = Vec.new<BaObstacle>()
+        obstacles.push(BaObstacle {
+            scene: 99u64,
+            id: 22u32,
+            sticky: BA_OBSTACLE_STATIC,
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.0f32, 0.0f32, 0.0f32],
+            adhesion: -1.0f32,
+            friction: -1.0f32,
+        })
+        let src = fco_liquid_source(obstacles)
+        src.id = 0u32
+        src.config_hash = [5u8; 32]
+        src.cache_dir = Option<str>.Some(path_join(root.clone(), "liquid"))
+        st.liquids.push(src)
+        let changed = engine_ensure_sim_frames(mut st, [1u32])?
+        assert changed
+        let hash1 = st.liquids[0u64].config_hash
+        let dir1_opt = sim_persist_liquid_keyed_dir(st.liquids[0u64].clone())
+        let .Some(dir1) = dir1_opt else { assert false; return }
+        let surf1 = match st.liquids[0u64].frames.lookup(1u32) {
+            .Some(s) => s,
+            .None => { assert false; return }
+        }
+        assert surf1.liquid.positions[0u64][0u64] == 0.0f32
+        let enc = standalone_encode_scene(st.clone(), false)?
+        let dec = standalone_decode_scene_or_fail(enc.view_of(), false)?
+        assert dec.liquids.len() == 1u64
+        assert bytes_eq(dec.liquids[0u64].config_hash, hash1)
+        assert dec.liquids[0u64].base_config_hash is .Some(_)
+        assert !liquid_hash_is_zero(dec.liquids[0u64].obstacle_geo_hash)
+
+        st.meshes[0u64].positions[0u64] = [2.0f32, 0.0f32, 0.0f32]
+        let changed2 = engine_ensure_sim_frames(mut st, [1u32])?
+        assert changed2
+        let hash2 = st.liquids[0u64].config_hash
+        assert !bytes_eq(hash1, hash2)
+        let dir2_opt = sim_persist_liquid_keyed_dir(st.liquids[0u64].clone())
+        let .Some(dir2) = dir2_opt else { assert false; return }
+        assert dir2 != dir1
+        let surf2 = match st.liquids[0u64].frames.lookup(1u32) {
+            .Some(s) => s,
+            .None => { assert false; return }
+        }
+        assert surf2.liquid.positions[0u64][0u64] == 2.0f32
+        // A 16-hex cache root must still segregate a geometry-keyed liquid by its active key.
+        let hex_root = path_join(root.clone(), "0123456789abcdef")
+        let hex_src = st.liquids[0u64].clone()
+        hex_src.cache_dir = Option<str>.Some(hex_root.clone())
+        let .Some(hex_dir) = sim_persist_liquid_keyed_dir(hex_src) else { assert false; return }
+        assert hex_dir != hex_root
+        let file2 = path_join(dir2, sim_persist_fluid_frame_name(1u32))
+        let ex2: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(file2.clone())
+        let ex2_ok = match ex2 { .Ok(v) => v, .Err(_) => false }
+        assert ex2_ok
+    }
+}

@@ -924,6 +924,7 @@ priv fn film_apply_shape_keys(mut st: SceneState, frame: u32) fails { FfiError }
             },
         }
         if basis.len() != mesh.positions.len() { continue }
+        let mode = film_mesh_shape_key_interp(st, mid)
         let out = basis.clone()
         for ki in 0u64..mesh.shape_keys.len() {
             let k = mesh.shape_keys[ki]
@@ -931,7 +932,7 @@ priv fn film_apply_shape_keys(mut st: SceneState, frame: u32) fails { FfiError }
             let w = if k.keys.is_empty() {
                 k.weight
             } else {
-                film_pairs1_eval(k.keys.view_of(), frame, BA_INTERP_LINEAR)
+                film_pairs1_eval(k.keys.view_of(), frame, mode)
             }
             st.meshes[mi].shape_keys[ki].weight = w
             if !std.f32.is_finite(w) || w == 0.0f32 { continue }
@@ -959,6 +960,53 @@ priv fn film_restore_shape_basis(mut st: SceneState) {
             }
         }
     }
+}
+
+priv fn film_mesh_shape_key_interp(st: SceneState, mesh_id: u32) -> u32 {
+    if film_prop_get_u32(st, "film.interp.${mesh_id}.4") is .Some(v) {
+        if v <= BA_INTERP_STEP { return v }
+    }
+    if film_prop_get_u32(st, "film.interp.${mesh_id}.0") is .Some(v) {
+        if v <= BA_INTERP_STEP { return v }
+    }
+    BA_INTERP_LINEAR
+}
+
+/// Evaluate just one mesh's shape-key deformation at a frame without cloning
+/// or mutating the scene. Mirrors film_apply_shape_keys including channel-4 interpolation.
+pub fn film_shape_key_positions_at(st: SceneState, mesh: MeshData, frame: u32) -> Vec<[f32; 3]> fails { FfiError } {
+    if mesh.shape_keys.is_empty() { return mesh.positions.clone() }
+    let basis = match film_sk_basis_get(st, mesh.id) {
+        .Some(b) => b,
+        .None => mesh.positions.clone(),
+    }
+    if basis.len() != mesh.positions.len() {
+        fail err_invalid("mesh shape key basis topology mismatch on mesh ${mesh.id}")
+    }
+    let mode = film_mesh_shape_key_interp(st, mesh.id)
+    let out = basis.clone()
+    for ki in 0u64..mesh.shape_keys.len() {
+        let k = mesh.shape_keys[ki]
+        if k.positions.len() != basis.len() {
+            fail err_invalid("mesh shape key ${ki} topology mismatch on mesh ${mesh.id}")
+        }
+        let w = if k.keys.is_empty() {
+            k.weight
+        } else {
+            film_pairs1_eval(k.keys.view_of(), frame, mode)
+        }
+        if !std.f32.is_finite(w) || w == 0.0f32 { continue }
+        for v in 0u64..out.len() {
+            let b = basis[v]
+            let t = k.positions[v]
+            out[v] = [
+                out[v][0u64] + (t[0u64] - b[0u64]) * w,
+                out[v][1u64] + (t[1u64] - b[1u64]) * w,
+                out[v][2u64] + (t[2u64] - b[2u64]) * w,
+            ]
+        }
+    }
+    out
 }
 
 priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
@@ -1970,8 +2018,22 @@ priv fn film_draw_tile_label(
     }
 }
 
+/// Materialize solved fluid and snow simulation overlays onto a render
+/// snapshot. Shared by still/multi-frame film rendering and EXR/AOV passes.
+pub fn film_materialize_sim_overlays(mut snap: SceneState, frame: u32) needs { std.sys.Fs } fails { FfiError } {
+    if !snap.liquids.is_empty() {
+        match engine_materialize_overlay_classified(mut snap, frame) {
+            .Ok(_) => {},
+            .Err((_kind, msg)) => fail err_engine("failed to materialize Blood fluid overlay at frame ${frame}: ${msg}"),
+        }
+    }
+    if !snap.snows.is_empty() {
+        let _ = engine_materialize_snow_overlay(mut snap, frame)?
+    }
+}
+
 priv fn film_scene_render_inner(
-    st: SceneState,
+    mut st: SceneState,
     scene_handle: u64,
     cfg: BaFilm,
     preview: Option<PreviewPreset>,
@@ -1980,7 +2042,7 @@ priv fn film_scene_render_inner(
     denoise: bool,
     frames: [u32],
     path: str,
-) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if path_parent(path) is .Some(parent) {
         if !parent.is_empty() {
             let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
@@ -1990,6 +2052,7 @@ priv fn film_scene_render_inner(
             }
         }
     }
+    let _ = engine_ensure_sim_frames(mut st, frames)?
     let count = frames.len()
     let columns = cfg.columns.to_u64()
     let sheet = cfg.columns > 0u32
@@ -2025,6 +2088,7 @@ priv fn film_scene_render_inner(
         film_eval_scene_at(mut snap, frame)?
         film_restore_shape_basis(mut snap)
         snap.frame_current = frame.to_i32()
+        film_materialize_sim_overlays(mut snap, frame)?
         if cfg.shutter > 0.0f32 {
             film_cam_shutter_set(mut snap, cfg.shutter)
             let ci = film_main_camera_idx(mut snap)?
@@ -2599,6 +2663,44 @@ priv fn film_scene_assign_inner(mut st: SceneState, mesh_id: u32, material: u32)
     if st.find_material_idx(material) is .None { fail err_invalid("material index") }
     let .Some(assign_oi) = st.find_object_idx(mesh_id) else { fail err_invalid("mesh index") }
     film_linked_readonly_reject(st, assign_oi)?
+    let kind = st.objects[assign_oi].kind
+    let data_opt = st.objects[assign_oi].data_id
+    if kind == BA_OBJ_POINTCLOUD {
+        let .Some(did) = data_opt else {
+            fail err_invalid("point cloud object has no data | fix: recreate the point cloud before assigning a material")
+        }
+        let .Some(pi) = st.find_pointcloud_idx(did) else {
+            fail err_invalid("point cloud object has no data | fix: recreate the point cloud before assigning a material")
+        }
+        let pc = st.pointclouds[pi].clone()
+        let pc_mats = Vec.new<u32>()
+        pc_mats.push(material)
+        pc.materials = pc_mats
+        st.pointclouds[pi] = pc
+        let o = st.objects[assign_oi].clone()
+        o.materials = Vec.new<u32>()
+        o.materials.push(material)
+        st.objects[assign_oi] = o
+        st.edited = true
+        return
+    }
+    if kind == BA_OBJ_CURVE || kind == BA_OBJ_CURVES {
+        let .Some(did) = data_opt else {
+            fail err_invalid("curve object has no data | fix: recreate the curve before assigning a material")
+        }
+        let .Some(ci) = st.find_curve_idx(did) else {
+            fail err_invalid("curve object has no data | fix: recreate the curve before assigning a material")
+        }
+        let cv = st.curves[ci].clone()
+        cv.material = material
+        st.curves[ci] = cv
+        let o = st.objects[assign_oi].clone()
+        o.materials = Vec.new<u32>()
+        o.materials.push(material)
+        st.objects[assign_oi] = o
+        st.edited = true
+        return
+    }
     let mi = film_mesh_index(st, mesh_id)?
     let faces = st.meshes[mi].face_count()
     let m = st.meshes[mi].clone()
@@ -2934,9 +3036,23 @@ priv fn film_scene_shot_inner(mut st: SceneState, frame: u32, name: str, c: BaCa
     if !film_finite3(c.eye) || !film_finite3(c.target) {
         fail err_invalid("nonfinite camera position or target")
     }
-    if c.continuous > 1u32 || !film_nonneg1(c.lens_mm) || !film_nonneg1(c.focus_m) || !film_nonneg1(c.fstop)
-        || c.lens_mm == 0.0f32 || (c.focus_m == 0.0f32) != (c.fstop == 0.0f32) {
-        fail err_invalid("invalid lens or DOF")
+    if c.continuous > 1u32 {
+        fail err_invalid("continuous camera span is ${c.continuous} | fix: pass 0 or 1 for continuous shots")
+    }
+    if !film_nonneg1(c.lens_mm) || c.lens_mm == 0.0f32 {
+        fail err_invalid("camera lens is ${c.lens_mm} mm | fix: pass a positive lens in millimetres, such as 50")
+    }
+    if !film_nonneg1(c.focus_m) {
+        fail err_invalid("camera focus distance is ${c.focus_m} m | fix: pass a finite distance of 0 or more, or 0 with f-stop 0 for no depth of field")
+    }
+    if !film_nonneg1(c.fstop) {
+        fail err_invalid("camera f-stop is ${c.fstop} | fix: pass a finite f-stop above 0, or 0 with focus distance 0 for no depth of field")
+    }
+    if c.focus_m == 0.0f32 && c.fstop != 0.0f32 {
+        fail err_invalid("depth of field has f-stop ${c.fstop} but focus distance is 0 | fix: pass a positive focus distance in dof(focus, f-stop), or set f-stop to 0 for no depth of field")
+    }
+    if c.focus_m != 0.0f32 && c.fstop == 0.0f32 {
+        fail err_invalid("depth of field has focus distance ${c.focus_m} m but f-stop is 0 | fix: pass a positive f-stop in dof(focus, f-stop), such as 2.8, or set focus distance and f-stop to 0 for no depth of field")
     }
     let pose = film_aim(c.eye, c.target)?
     let mut_cam_id: u32 = BA_INVALID_ID
@@ -3175,11 +3291,11 @@ pub fn impl_ba_scene_frame(scene: u64, frame: u32) needs { FfiOs } fails { FfiEr
     }
 }
 
-pub fn impl_ba_scene_render(scene: u64, film: u64, device: u64, frames: u64, count: u64, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render(scene: u64, film: u64, device: u64, frames: u64, count: u64, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     impl_ba_scene_render_ex(scene, film, device, frames, count, 0u32, png)?
 }
 
-pub fn impl_ba_scene_render_ex(scene: u64, film: u64, device: u64, frames: u64, count: u64, denoise: u32, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+pub fn impl_ba_scene_render_ex(scene: u64, film: u64, device: u64, frames: u64, count: u64, denoise: u32, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend, SimFrameSvc } fails { FfiError } {
     if denoise > 1u32 { fail err_invalid("expected denoise 0 or 1") }
     let cfg = read_BaFilm(film)?
     let preset_opt = active_preview_preset()
@@ -3203,7 +3319,7 @@ pub fn impl_ba_scene_render_ex(scene: u64, film: u64, device: u64, frames: u64, 
     }
     let frame_list = read_u32_slice(frames, count)?
     let (s_idx, s_bid, st) = scene_take(scene)?
-    let res = try film_scene_render_inner(st, scene, cfg, preview_opt, preview_dev_opt, cycles_device, denoise != 0u32, frame_list.view_of(), path)
+    let res = try film_scene_render_inner(mut st, scene, cfg, preview_opt, preview_dev_opt, cycles_device, denoise != 0u32, frame_list.view_of(), path)
     scene_put(s_idx, s_bid, move st)
     match res {
         .Ok(_) => {},
@@ -3217,7 +3333,11 @@ priv fn film_scene_find_material_inner(st: SceneState, name: str) -> u32 fails {
             return st.materials[i].id
         }
     }
-    fail err_invalid("unknown material name")
+    let names = Vec.new<str>()
+    for i in 0u64..st.materials.len() {
+        names.push(st.materials[i].name.clone())
+    }
+    fail unknown_name("material", name, names.view_of())
 }
 
 pub fn impl_ba_scene_find_material(scene: u64, name: u64, id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {

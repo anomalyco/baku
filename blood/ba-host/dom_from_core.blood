@@ -2979,6 +2979,44 @@ priv fn dfc_scene_data(blend: ba_blend.Blend, raw: ba_blend.Value, gen: u64, mut
     col.whitebalance_temp = dfc_float_or(raw, "view_settings.temperature", 6500.0f32)
     col.whitebalance_tint = dfc_float_or(raw, "view_settings.tint", 10.0f32)
     col.use_curve_mapping = (vflag & 1i64) != 0i64
+    if col.use_curve_mapping {
+        match ba_core.blend_bridge.extract_view_curves_for_scene(raw) {
+            .Some(vc) => {
+                let curves: [Vec<ba_commands.dom.SceneCurvePoint>; 4] = [
+                    Vec.new<ba_commands.dom.SceneCurvePoint>(),
+                    Vec.new<ba_commands.dom.SceneCurvePoint>(),
+                    Vec.new<ba_commands.dom.SceneCurvePoint>(),
+                    Vec.new<ba_commands.dom.SceneCurvePoint>()
+                ]
+                let ci: u64 = 0u64
+                while ci < 4u64 {
+                    let src = vc.curves[ci]
+                    let pts = Vec.with_capacity<ba_commands.dom.SceneCurvePoint>(src.len())
+                    let pi: u64 = 0u64
+                    while pi < src.len() {
+                        let p = src[pi]
+                        let handle: u32 = match p.handle {
+                            .Auto => 0u32,
+                            .AutoClamped => 1u32,
+                            .Vector => 2u32,
+                        }
+                        pts.push(ba_commands.dom.SceneCurvePoint { x: p.x, y: p.y, handle: handle })
+                        pi += 1u64
+                    }
+                    curves[ci] = pts
+                    ci += 1u64
+                }
+                col.view_curves = .Some(ba_commands.dom.SceneViewCurves {
+                    film_like: vc.film_like,
+                    extrapolate: vc.extrapolate,
+                    curves: curves,
+                    black_level: vc.black_level,
+                    white_level: vc.white_level
+                })
+            },
+            .None => {},
+        }
+    }
     out.color = col
     let tree_opt: Option<ba_blend.Value> = .None
     match raw.follow("nodetree") {

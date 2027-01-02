@@ -20,8 +20,8 @@ priv const STACK_FIX: str = "Fix: simplify or share intermediate texture/math no
 @derive(Copy, Eq, Default)
 pub struct Notices {
     /// `(used, limit)` of the largest shader.
-    closures: Option<(u32, u32)> = .None
-    stack: bool = false
+    pub closures: Option<(u32, u32)> = .None
+    pub stack: bool = false
 }
 
 /// Read whole lines of worker stderr (`scene/scene.cpp` and `scene/svm.cpp` print these).

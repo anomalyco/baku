@@ -2,7 +2,7 @@
 namespace ba_bench
 
 // Pure-Blood port of crates/ba-bench/src/eval/tasks.rs lines 1-1284 and 5780-5995:
-// TaskSpec + all 21 tasks, TaskContext, fixture generators, prompt builder,
+// TaskSpec + all 22 tasks, TaskContext, fixture generators, prompt builder,
 // oracle-smoke dispatch, fixture guard, and visual rubric metadata.
 
 @derive(Eq)
@@ -13,7 +13,7 @@ pub struct TaskSpec {
 }
 
 pub fn tasks_all() -> Vec<TaskSpec> {
-    let out = Vec.with_capacity<TaskSpec>(21u64)
+    let out = Vec.with_capacity<TaskSpec>(22u64)
     out.push(TaskSpec {
         id: "lookdev-matgraph"
         title: "Procedural Blood Lookdev, MatGraph & Color Curves"
@@ -118,6 +118,11 @@ pub fn tasks_all() -> Vec<TaskSpec> {
         id: "farm-url-ext-single-upload"
         title: "Loopback Farm URL Extension Registration & Render"
         summary: "Register pure-Blood ABI v3 extension via HTTP URL (ba farm ext add / --ext-source), render on paired loopback worker, zero manual downloads"
+    })
+    out.push(TaskSpec {
+        id: "stylized-prop-modeling"
+        title: "Stylized Multi-Part Prop Set, Procedural Modeling & glTF Material Extras"
+        summary: "Native curved, ring-blended, custom-swept and holed-extruded hero props -> watertight props.glb with distinct materials + overdriveTint extras and Cycles still"
     })
     out
 }
@@ -1173,7 +1178,7 @@ Deliverables: `assets/hero.blend`, `shot.blood`, `shot.blend`, `workbench.png`, 
 Perform a fast, 3-turn iterative look-development refinement of a grounded studio hero scene inside **one** persistent named warm session (consult `SKILL.md` and `ba guide run` first). Do **not** cold-rebuild the scene from scratch on every turn, and do **not** wrap renders in shell loops or timeout commands.
 
 Requirements:
-1. **Turn 1 — Fast Workbench blocking (`blocking_workbench.png`):** Build the initial scene inside a named warm `--session` containing a grounded surface named `Floor`, a framed hero subject named `Hero`, initial lighting, and a camera. Render a fast **Workbench** blocking preview first (before any Cycles render) to `blocking_workbench.png` (`256x192` or larger).
+1. **Turn 1 — Fast Workbench blocking (`blocking_workbench.png`):** Build the initial scene inside a named warm `--session` containing a grounded surface named `Floor`, a framed hero subject named `Hero`, initial lighting, and a camera. Render a fast **Workbench** blocking preview first (before any Cycles render) to `blocking_workbench.png` (`256x192` or larger, matching the hero framing/aspect ratio; it may be a lower preview resolution than `hero_v1.png`).
 2. **Turn 2 — Initial Cycles pass (`hero_v1.png`):** Reuse the **same** named warm session with an in-place delta update (look up and update the existing `Hero` / lighting rather than recreating `Floor` and `Hero` or duplicating them as `Hero.001` / `Floor.001`). Render the initial **Cycles** look-dev pass to `hero_v1.png` (`256x192` or larger) on the requested device.
 3. **Turn 3 — Lighting & material refinement (`hero_v2.png` + `final.blend`):** Reuse the **same** named warm session with a second in-place delta update that clearly changes `Hero`'s material and the scene lighting (for example shifting from a cool muted look to a warm high-contrast look with an added rim/key light) so `hero_v2.png` differs substantially from `hero_v1.png`. Save the scene to `final.blend` and render the final **Cycles** hero image to `hero_v2.png` (same resolution as `hero_v1.png`, `256x192` or larger) on the requested device.
 4. **Clean shutdown:** Shut down your named warm session cleanly (`session.shutdown`) so zero `ba-daemon`, `ba-cycles-worker`, or socket files remain.
@@ -1214,6 +1219,29 @@ Requirements:
 5. **Tear down cleanly:** Revoke the worker (`ba worker revoke <worker-id>` on Home; also on Worker if still paired), shut down `farmext` (`ba --session farmext session.shutdown`), and leave zero stray `ba-daemon`, `ba-cycles-worker`, or socket files behind.
 
 Deliverables: `ext_list.log`, `frames/frame_0001.png`..`frame_0003.png`, `render.log`, `farm_status.log`."##
+        "stylized-prop-modeling" => r##"## Task: `stylized-prop-modeling`
+Author a pure-Blood program in `scene.blood` (helper `.blood` modules next to it are allowed) that builds a cohesive, museum-grade stylized game prop set in Baku using its built-in procedural curve, surface, and extrusion modeling operations, and renders a clean studio showcase still. Discover the exact modeling and material-metadata bindings from `SKILL.md`, `ba guide`, and the geometry/materials references before writing code.
+
+Do NOT construct any geometry (hero props or stage/backdrop) from raw vertex/triangle-index arrays (no hand-built triangle-soup meshes); use Baku's built-in primitives and native procedural modeling operations. Do NOT post-process `props.glb` with external tools — export it from Baku with the material extras already attached in-scene.
+
+Required hero props (keep all five as separate named objects with these EXACT names, each at a sensible display scale and cleanly seated on the stage):
+1. **`Horn`** — a smooth, curved, tapered stylized horn or claw following a smoothed 3D curve, with elliptical/varying per-point width and thickness and an explicit non-default up-vector orientation, narrowing cleanly to a sharp **pointed tip** (a single shared apex vertex) with a capped base: a watertight closed solid (genus 0).
+2. **`Blade`** — a curved, flattened, twisted stylized ribbon or blade made by sweeping a custom 2D cross-section along a smoothed 3D path with varying width and thickness along its length, noticeable twist along its length (at least a quarter turn / 90 degrees), an explicit non-default up-vector orientation, and a tapered/pointed or cleanly capped tip: a watertight closed solid (genus 0). It must read as a thin flat blade, not a box or round rod.
+3. **`Vessel`** — an organic stylized vessel/amphora formed by blending across stacked 3D cross-section rings of varying elliptical radii (clearly varying profile from foot through belly/neck/rim), with capped ends: a watertight closed solid (genus 0).
+4. **`Handle`** — a seamless closed-loop curved handle (a ring/loop tube with no open ends, attached to the side of `Vessel`): a watertight closed solid of genus 1 (torus topology, Euler characteristic 0), kept as its own named object.
+5. **`Emblem`** — a flat-profile stylized emblem/medallion/flange produced by extruding a smoothed 2D contour (or polygon outline) to a solid thickness with a subtle bevel, containing **at least 2 distinct through-cutout holes** so it is a single watertight solid of genus >= 2 (Euler characteristic <= -2). It must be a plate of solid thickness, not paper-thin or a solid slab without holes.
+
+Materials, glTF extras and exports:
+- Give the hero props distinct stylized PBR materials (at least 4 distinct materials across the five objects — for example ivory/bone horn, forged teal/steel blade, glazed ceramic vessel, gilded brass handle and emblem).
+- Using Baku's native material glTF-extras API (not external edits to the `.glb`), attach custom glTF material `extras` with the key `"overdriveTint"` to EVERY exported hero material. Each `"overdriveTint"` must be a JSON array of exactly 4 finite numbers `[r, g, b, a]` with `r, g, b >= 0`, `r + g + b > 0`, and `0 < a <= 1`; use distinct, non-trivial tints across the materials (at least 3 distinct values, not all `[1,1,1,1]`).
+- Export `props.glb` as binary glTF 2.0 containing **ONLY** the five named hero prop meshes and their materials/extras — export before adding any studio floor, backdrop, lights, or other set pieces (or exclude them). Every hero primitive must have finite `POSITION` values and finite unit-length `NORMAL` values, and the exported geometry must be watertight 2-manifold (no open/boundary edges, degenerate/duplicate triangles, or inconsistent winding).
+
+Stage, scene and render:
+- Add a tasteful lit studio stage (dark floor/backdrop, at least two contrasting lights), configure `AgX` color management, and frame all five hero props cleanly with no clipping, blank frame, or blown-out exposure.
+- Save the scene to `scene.blend` and render `render.png` at least `640x480` with Cycles on the requested device.
+- Verify the scene/program with `ba` (for example `s.lint()` and image stats) and shut down any named `ba` session you opened.
+
+Deliverables: `scene.blood`, `props.glb`, `scene.blend`, `render.png`."##
         _ => r##"Unknown task."##
     }
     "${preamble}${body}\n"
@@ -1452,16 +1480,24 @@ priv fn tm_host_cdylib_filename(stem: str) -> str {
     }
 }
 
-priv fn tm_host_ext_target_triple() -> str needs { BenchOs } {
-    let os_part = if std.os.macos() {
+pub fn tm_ext_target_triple(host_os: str, host_arch: str) -> str {
+    let os_part = if host_os == "macos" || host_os == "darwin" {
         "macos"
-    } else if std.os.windows() {
+    } else if host_os == "windows" {
         "windows"
     } else {
         "linux"
     }
-    let arch = if os_host_arch_str() == "aarch64" { "arm64" } else { "x86_64" }
+    let arch = if host_arch == "aarch64" || host_arch == "arm64" {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
     "${os_part}-${arch}"
+}
+
+priv fn tm_host_ext_target_triple() -> str needs { BenchOs } {
+    tm_ext_target_triple(os_host_os_str(), os_host_arch_str())
 }
 
 priv fn tm_setup_loopback_farm_dirs(ctx: TaskContext) -> () needs { std.sys.Fs } fails { BenchError } {
@@ -1785,6 +1821,9 @@ pub fn run_oracle_smoke(task_id: str, ctx: TaskContext) -> (i32, str) needs { Be
         else if task_id == "farm-url-ext-single-upload" {
             smoke_farm_url_ext_single_upload(ctx, mut log)?
         }
+        else if task_id == "stylized-prop-modeling" {
+            smoke_stylized_prop_modeling(ctx, mut log)?
+        }
         else {
             fail berr("unknown task ${str_debug(task_id)}")
         }
@@ -2036,6 +2075,18 @@ pub fn artifacts_and_rubric(task_id: str, work_dir: str) -> (Vec<str>, Vec<Visua
         let items = Vec.with_capacity<VisualRubricItem>(2u64)
         items.push(tm_rubric_item("frame_0001.png shows the lit, framed scene including the extension-backed actor rendered on the paired worker", path_join(work_dir, "frames/frame_0001.png")))
         items.push(tm_rubric_item("frame_0003.png shows clear motion relative to frame_0001.png with no blank or corrupted tiles", path_join(work_dir, "frames/frame_0003.png")))
+        return (arts, items)
+    }
+    if task_id == "stylized-prop-modeling" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "render.png"))
+        arts.push(path_join(work_dir, "props.glb"))
+        arts.push(path_join(work_dir, "scene.blend"))
+        arts.push(path_join(work_dir, "scene.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("render.png shows all five hero props (Horn, Blade, Vessel with closed-loop Handle, and holed Emblem) cleanly lit, grounded, and fully in frame on a cohesive studio stage", path_join(work_dir, "render.png")))
+        items.push(tm_rubric_item("props.glb contains the five named watertight hero meshes with distinct stylized materials and custom glTF material extras", path_join(work_dir, "props.glb")))
+        items.push(tm_rubric_item("scene.blood builds the props with Baku's native procedural modeling and material-metadata operations rather than raw triangle-soup arrays", path_join(work_dir, "scene.blood")))
         return (arts, items)
     }
     (Vec.new<str>(), Vec.new<VisualRubricItem>())

@@ -3705,6 +3705,7 @@ priv layer scene_engine_tests_fail_render: RenderBackend {
 
 priv layer scene_engine_tests_fail_backends = {
     CoreBackend.Standalone,
+    SimFrameSvc.Standalone,
     MediaBackend.Standalone,
     scene_engine_tests_fail_render,
 }
@@ -4456,6 +4457,135 @@ test "film ba_scene_render recv failure leaves keyed object at current frame" {
         }
         assert scene_engine_tests_scene_frame(scene)? == 1i32
         assert scene_engine_tests_object_pos(scene, obj)? == [1.0f32, 0.0f32, 0.0f32]
+        scene_engine_tests_free_scene(scene)?
+    }
+}
+
+test "scene bevel accepts radius at half shortest side and keeps solid geometry" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = scene_engine_tests_new_scene()?
+        let obj = scene_engine_tests_primitive(scene, "Vise_Jaw", BA_BOX, 0.18f32, 0.04f32, 0.10f32, 4u32)?
+        let op = scene_engine_tests_cstr("bevel")
+        defer FfiOs.free(op)
+        let over: Result<(), FfiError> = try impl_ba_scene_modify(scene, obj, op, 0.0201f32, 0.0f32, 3u32)
+        match over {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.status == .InvalidArgument
+                assert e.message.contains("max safe width 0.02")
+                assert e.message.contains("pass at most 0.02")
+            },
+        }
+        impl_ba_scene_modify(scene, obj, op, 0.02f32, 0.0f32, 3u32)?
+        let (si, sb, st) = scene_take(scene)?
+        let .Some(oi) = st.find_object_idx(obj) else {
+            scene_put(si, sb, move st)
+            assert false
+            return
+        }
+        let .Some(did) = st.objects[oi].data_id else {
+            scene_put(si, sb, move st)
+            assert false
+            return
+        }
+        let .Some(mi) = st.find_mesh_idx(did) else {
+            scene_put(si, sb, move st)
+            assert false
+            return
+        }
+        let mesh = st.meshes[mi].clone()
+        scene_put(si, sb, move st)
+        assert mesh.positions.len() > 8u64
+        assert scene_engine_tests_boundary_edges(mesh.indices.view_of()) == 0u64
+        let lo = [100.0f32, 100.0f32, 100.0f32]
+        let hi = [-100.0f32, -100.0f32, -100.0f32]
+        for p in mesh.positions {
+            assert std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+            for k in 0u64..3u64 {
+                if p[k] < lo[k] { lo[k] = p[k] }
+                if p[k] > hi[k] { hi[k] = p[k] }
+            }
+        }
+        assert scene_engine_tests_approx(lo[0u64], -0.09f32, 1e-4f32)
+        assert scene_engine_tests_approx(hi[0u64], 0.09f32, 1e-4f32)
+        assert scene_engine_tests_approx(lo[1u64], -0.02f32, 1e-4f32)
+        assert scene_engine_tests_approx(hi[1u64], 0.02f32, 1e-4f32)
+        assert scene_engine_tests_approx(lo[2u64], -0.05f32, 1e-4f32)
+        assert scene_engine_tests_approx(hi[2u64], 0.05f32, 1e-4f32)
+        let tris = mesh.indices.len() / 3u64
+        for t in 0u64..tris {
+            let a = mesh.positions[mesh.indices[t * 3u64].to_u64()]
+            let b = mesh.positions[mesh.indices[t * 3u64 + 1u64].to_u64()]
+            let c = mesh.positions[mesh.indices[t * 3u64 + 2u64].to_u64()]
+            let ab = [b[0u64] - a[0u64], b[1u64] - a[1u64], b[2u64] - a[2u64]]
+            let ac = [c[0u64] - a[0u64], c[1u64] - a[1u64], c[2u64] - a[2u64]]
+            let cx = ab[1u64] * ac[2u64] - ab[2u64] * ac[1u64]
+            let cy = ab[2u64] * ac[0u64] - ab[0u64] * ac[2u64]
+            let cz = ab[0u64] * ac[1u64] - ab[1u64] * ac[0u64]
+            assert (cx * cx + cy * cy + cz * cz) > 0.0f32
+        }
+        scene_engine_tests_free_scene(scene)?
+    }
+}
+
+test "scene diagnostics suggest materials and explain invalid f-stop" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = scene_engine_tests_new_scene()?
+        let mat_id = scene_engine_tests_add_material(scene, "Brass_Plate")?
+        let wrong_nm = scene_engine_tests_cstr("BrassPlate")
+        defer FfiOs.free(wrong_nm)
+        let right_nm = scene_engine_tests_cstr("Brass_Plate")
+        defer FfiOs.free(right_nm)
+        let out = FfiOs.alloc(4u64)
+        defer FfiOs.free(out)
+        let bad_mat: Result<(), FfiError> = try impl_ba_scene_find_material(scene, wrong_nm, out)
+        match bad_mat {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.status == .InvalidArgument
+                assert e.message.contains("Brass_Plate")
+                assert e.message.contains("similar names")
+            },
+        }
+        impl_ba_scene_find_material(scene, right_nm, out)?
+        assert raw_read_u32(out) == mat_id
+
+        let cam_ptr = FfiOs.alloc(64u64)
+        defer FfiOs.free(cam_ptr)
+        write_BaCamera(cam_ptr, BaCamera {
+            eye: [0.0f32, -1.0f32, 0.0f32],
+            target: [0.0f32, 0.0f32, 0.0f32],
+            lens_mm: 70.0f32,
+            focus_m: 0.95f32,
+            fstop: 0.0f32,
+            shutter: 0.0f32,
+            shutter_open: 0.0f32,
+            shutter_close: 0.0f32,
+            continuous: 0u32,
+        })?
+        let shot_nm = scene_engine_tests_cstr("BadDof")
+        defer FfiOs.free(shot_nm)
+        let bad_shot: Result<(), FfiError> = try impl_ba_scene_shot(scene, 0u32, shot_nm, cam_ptr)
+        match bad_shot {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.status == .InvalidArgument
+                assert e.message.contains("f-stop")
+                assert e.message.contains("fix:")
+            },
+        }
+        write_BaCamera(cam_ptr, BaCamera {
+            eye: [0.0f32, -1.0f32, 0.0f32],
+            target: [0.0f32, 0.0f32, 0.0f32],
+            lens_mm: 70.0f32,
+            focus_m: 0.95f32,
+            fstop: 2.8f32,
+            shutter: 0.0f32,
+            shutter_open: 0.0f32,
+            shutter_close: 0.0f32,
+            continuous: 0u32,
+        })?
+        impl_ba_scene_shot(scene, 0u32, shot_nm, cam_ptr)?
         scene_engine_tests_free_scene(scene)?
     }
 }

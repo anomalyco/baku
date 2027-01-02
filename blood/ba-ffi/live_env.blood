@@ -10,6 +10,7 @@ pub layer LiveBackends = {
     MediaBackendLive,
     ExtBackendLive,
     SimBackendLive,
+    SimFrameSvcLive,
     RenderBackendLive,
 }
 

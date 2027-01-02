@@ -276,8 +276,19 @@ priv fn sc_apply_cycles_cfg(mut ce: ba_core.dom.NativeEngine, cfg: ba_commands.d
     let _ = ce.rna_set_i32("scene.render.resolution_percentage", 100i32)
     let _ = ce.rna_set_bool("scene.render.film_transparent", cfg.film_transparent)
     let _ = ce.rna_set_i32("scene.cycles.seed", cfg.seed)
+    if cfg.samples > 0u32 {
+        let _ = ce.rna_set_i32("scene.cycles.samples", cfg.samples.to_i32())
+    }
+    if cfg.device == "CPU" || cfg.device.len() == 0u64 {
+        let _ = ce.rna_set_str("scene.cycles.device", "CPU")
+    } else {
+        let _ = ce.rna_set_str("scene.cycles.device", "GPU")
+    }
     let _ = ce.rna_set_bool("scene.cycles.use_adaptive_sampling", cfg.adaptive_sampling)
     let _ = ce.rna_set_f64("scene.cycles.adaptive_threshold", cfg.adaptive_threshold.to_f64())
+    if cfg.engine.len() > 0u64 {
+        let _ = ce.rna_set_str("scene.render.engine", cfg.engine.clone())
+    }
     if cfg.tile_size > 0i32 {
         let _ = ce.rna_set_i32("scene.cycles.tile_size", cfg.tile_size)
     }
@@ -636,6 +647,7 @@ priv fn sc_eval_compositor(e: ba_commands.dom.NativeEngine, out: ba_commands.dom
     let files = Vec.new<ba_commands.svc.types.CompositorFileOut>()
     let dg = e.doc_gen
     let ar = e.authored_rev_val
+    let re = e.restore_epoch
     let pair = match core_slot_take_synced(e) {
         .Ok(v) => v,
         .Err(msg) => return .Err(ba_commands.jv.err_internal(msg)),
@@ -701,14 +713,14 @@ priv fn sc_eval_compositor(e: ba_commands.dom.NativeEngine, out: ba_commands.dom
                     }
                 },
                 .Err(err) => {
-                    sc_release_core(handle, move ce, dg, ar)
+                    sc_release_core(handle, move ce, dg, ar, re)
                     return .Err(ba_commands.jv.err_internal(ba_core.Error.format(err)))
                 },
             }
         },
         .None => {},
     }
-    sc_release_core(handle, move ce, dg, ar)
+    sc_release_core(handle, move ce, dg, ar, re)
     let now = std.perf.now_ns()
     .Ok(ba_commands.svc.types.CompositorEvalResp {
         files: files,
@@ -732,6 +744,7 @@ priv fn sc_evaluate_lasso(
     let eval_frame = sc_active_frame(e)
     let dg = e.doc_gen
     let ar = e.authored_rev_val
+    let re = e.restore_epoch
     let pair = match core_slot_take_synced(e) {
         .Ok(v) => v,
         .Err(msg) => return .Err(ba_commands.jv.err_internal(msg)),
@@ -744,7 +757,7 @@ priv fn sc_evaluate_lasso(
             match ba_core.cam_sidecar.parse_cam_meta_value(meta, [img_w, img_h]) {
                 .Ok(sc) => { mut_sidecar = .Some(sc) },
                 .Err(msg) => {
-                    sc_release_core(handle, move ce, dg, ar)
+                    sc_release_core(handle, move ce, dg, ar, re)
                     return .Err(ba_commands.jv.err_val(msg))
                 },
             }
@@ -753,7 +766,7 @@ priv fn sc_evaluate_lasso(
             let snap = match ba_core.dom.NativeEngine.snapshot(mut ce) {
                 .Ok(s) => s,
                 .Err(err) => {
-                    sc_release_core(handle, move ce, dg, ar)
+                    sc_release_core(handle, move ce, dg, ar, re)
                     return .Err(ba_commands.jv.err_val(ba_core.dom.ShimError.format(err)))
                 },
             }
@@ -772,7 +785,7 @@ priv fn sc_evaluate_lasso(
                     })
                 },
                 .None => {
-                    sc_release_core(handle, move ce, dg, ar)
+                    sc_release_core(handle, move ce, dg, ar, re)
                     return .Err(ba_commands.jv.err_val("No camera panel available for spatial.lasso"))
                 },
             }
@@ -781,18 +794,18 @@ priv fn sc_evaluate_lasso(
     let sidecar = match mut_sidecar {
         .Some(s) => s,
         .None => {
-            sc_release_core(handle, move ce, dg, ar)
+            sc_release_core(handle, move ce, dg, ar, re)
             return .Err(ba_commands.jv.err_val("No camera panel available for spatial.lasso"))
         },
     }
     let surfaces = match ba_core.lasso.surfaces_from_engine(mut ce, .None, .None) {
         .Ok(s) => s,
         .Err(err) => {
-            sc_release_core(handle, move ce, dg, ar)
+            sc_release_core(handle, move ce, dg, ar, re)
             return .Err(sc_core_cmd_err(err))
         },
     }
-    sc_release_core(handle, move ce, dg, ar)
+    sc_release_core(handle, move ce, dg, ar, re)
     let req = ba_core.lasso.LassoRequest {
         image: "",
         reg: sc_lasso_region(reg),
@@ -974,6 +987,25 @@ priv fn sc_install_matrix_camera(
     .Ok(())
 }
 
+priv fn sc_active_camera_name(
+    ce: ba_core.dom.NativeEngine,
+) -> Option<str> {
+    let scene_h = match ce.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    let cam_h = match ce.ptr(scene_h, "camera") {
+        .Ok(.Some(h)) => h,
+        _ => return .None,
+    }
+    let value = match ce.value(cam_h) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let name = value.id_name()
+    if name.len() > 0u64 { .Some(name) } else { .None }
+}
+
 priv fn sc_prepare_camera(
     mut ce: ba_core.dom.NativeEngine,
     camera: Option<str>,
@@ -994,6 +1026,16 @@ priv fn sc_prepare_camera(
     let has_proj: bool = match proj_opt {
         .Some(_) => true,
         .None => false,
+    }
+    if !has_view && !has_proj && need_cam {
+        let cam = match camera.clone() {
+            .Some(c) => c,
+            .None => "",
+        }
+        match sc_active_camera_name(ce) {
+            .Some(active) => if active == cam { return .Ok(.None) },
+            .None => {}
+        }
     }
     let has_camera = sc_scene_has_camera(mut ce)
     let need_auto = !has_camera
@@ -2782,6 +2824,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         std.sys.Process,
         std.sys.Stdio,
         ba_commands.svc.host.JobSvc,
+        ba_commands.svc.host.PluginSvc,
         ba_farm.FarmOs,
 } {
     fn render_preview(
@@ -2792,16 +2835,28 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
     ) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
         let dg = e.doc_gen
         let ar = e.authored_rev_val
+        let re = e.restore_epoch
         let pair = match core_slot_take_synced(e) {
             .Ok(v) => v,
             .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
         }
         let handle = pair.0
         let ce = pair.1
+        let want_f = ba_commands.dom.NativeEngine.frame(e)
+        let want_sf = ba_commands.dom.NativeEngine.subframe(e)
+        if ba_core.dom.NativeEngine.frame(ce) != want_f || std.f32.to_bits(ba_core.dom.NativeEngine.subframe(ce)) != std.f32.to_bits(want_sf) {
+            match ce.frame_set_subframe(want_f, want_sf) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    sc_release_core(handle, move ce, dg, ar, re)
+                    return .Err(sc_core_shim(err))
+                },
+            }
+        }
         let cp_opt = match sc_prepare_camera(mut ce, settings.camera.clone(), settings.view_matrix, settings.proj_matrix, settings.width, settings.height) {
             .Ok(v) => v,
             .Err(err) => {
-                sc_release_core(handle, move ce, dg, ar)
+                sc_release_core(handle, move ce, dg, ar, re)
                 return .Err(sc_core_shim(err))
             },
         }
@@ -2812,7 +2867,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         if cp_opt is .Some(cp) {
             let _ = ce.restore(mut cp)
         }
-        sc_release_core(handle, move ce, dg, ar)
+        sc_release_core(handle, move ce, dg, ar, re)
         match res {
             .Ok(out) => .Ok(sc_preview_output(out)),
             .Err(err) => .Err(sc_core_shim(err)),
@@ -2823,32 +2878,118 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         e: ba_commands.dom.NativeEngine,
         cfg: ba_commands.dom.LiveConfig,
     ) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
+        let owner_key = e.backend_handle
         let dg = e.doc_gen
         let ar = e.authored_rev_val
-        let device = if cfg.device.len() > 0u64 { cfg.device.clone() } else { "CPU" }
+        let re = e.restore_epoch
+        let device = if cfg.device.len() > 0u64 { cfg.device.clone() } else { "CPU".clone() }
         let pair = match core_slot_take_synced(e) {
             .Ok(v) => v,
             .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
         }
         let handle = pair.0
         let ce = pair.1
+        if !ce.gpu && !std.text.eq_ignore_ascii_case(device.clone(), "CPU".clone()) {
+            sc_release_core(handle, move ce, dg, ar, re)
+            return .Err(ba_commands.dom.ShimError.invalid("GPU rendering is disabled for this session"))
+        }
+        let want_f = ba_commands.dom.NativeEngine.frame(e)
+        let want_sf = ba_commands.dom.NativeEngine.subframe(e)
+        if ba_core.dom.NativeEngine.frame(ce) != want_f || std.f32.to_bits(ba_core.dom.NativeEngine.subframe(ce)) != std.f32.to_bits(want_sf) {
+            match ce.frame_set_subframe(want_f, want_sf) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    sc_release_core(handle, move ce, dg, ar, re)
+                    return .Err(sc_core_shim(err))
+                },
+            }
+        }
         let cp = ce.checkpoint()
         sc_apply_cycles_cfg(mut ce, cfg.clone())
+        if cfg.denoiser.len() == 0u64 {
+            match e.active_scene_data() {
+                .Ok(sc) => if sc.render.cycles_denoiser.len() > 0u64 { let _ = ce.rna_set_str("scene.cycles.denoiser", sc.render.cycles_denoiser.clone()) },
+                .Err(_) => (),
+            }
+        }
         let _cam_cp = match sc_prepare_camera(mut ce, cfg.camera.clone(), cfg.view_matrix, cfg.proj_matrix, cfg.width, cfg.height) {
             .Ok(v) => v,
             .Err(err) => {
                 let _ = ce.restore(mut cp)
-                sc_release_core(handle, move ce, dg, ar)
+                sc_release_core(handle, move ce, dg, ar, re)
                 return .Err(sc_core_shim(err))
             },
         }
-        let core_cfg = sc_live_config(cfg.clone())
-        let timeout = std.time.Duration { ns: sc_INFINITE_TIMEOUT_NS }
-        let res = ce.render_cycles_output_cancellable(core_cfg, timeout, { => false }, { _fr => {} })
+        let use_shared_warm = ba_commands.svc.host.PluginSvc.supports_dlopen()
+        let base_res: Result<ba_commands.dom.RenderOutput, ba_core.dom.ShimError> = if use_shared_warm {
+            let snap = match ce.snapshot() {
+                .Ok(v) => v,
+                .Err(err) => {
+                    let _ = ce.restore(mut cp)
+                    sc_release_core(handle, move ce, dg, ar, re)
+                    return .Err(sc_core_shim(err))
+                },
+            }
+            let desc = snap.descriptor()
+            let arena = sc_core_arena(snap.clone())
+            let started_ns = ba_core.os_monotonic_ns()
+            let frame_res = ba_commands.svc.host.PluginSvc.warm_render_cycles(
+                owner_key,
+                cfg.worker.clone(),
+                desc,
+                arena,
+                cfg.width,
+                cfg.height,
+                cfg.samples,
+                device.clone(),
+                cfg.denoise,
+                true,
+            )
+            let now_ns = ba_core.os_monotonic_ns()
+            let wall_ms = if now_ns >= started_ns { (now_ns - started_ns).to_f64() / 1000000.0 } else { 0.0f64 }
+            match frame_res {
+                .Ok(frame) => {
+                    let conv = ba_commands.dom.RenderOutput.default_output()
+                    let frame_pid = frame.worker_pid
+                    let frame_ms = frame.elapsed_ms
+                    let frame_samples = frame.samples_done
+                    let frame_bin = frame.worker_binary
+                    let frame_dev = frame.resolved_device
+                    let notices = ba_core.shader_limits.Notices {
+                        closures: frame.shader_limit_closures,
+                        stack: frame.shader_limit_stack,
+                    }
+                    let obs_worker = if frame_bin.len() > 0u64 { frame_bin } else { cfg.worker.clone() }
+                    ba_core.shader_limits.Ledger.observe(mut ce.shader_limits, notices, obs_worker, snap.clone())
+                    conv.width = frame.width
+                    conv.height = frame.height
+                    conv.rgba = frame.rgba8
+                    conv.linear = frame.linear_rgba
+                    conv.frame = snap.root_record().frame
+                    conv.revision = snap.revision()
+                    conv.samples = frame_samples
+                    let worker_ms: f64 = if std.f64.is_finite(frame_ms) && frame_ms >= 0.0f64 { frame_ms } else { wall_ms }
+                    conv.render_ms = worker_ms
+                    conv.elapsed_ms = wall_ms
+                    conv.engine = "CYCLES".clone()
+                    conv.device = if frame_dev == "CPU" { "CPU".clone() } else { device.clone() }
+                    conv.backend = "Cycles".clone()
+                    conv.worker_pid = frame_pid
+                    .Ok(conv)
+                },
+                .Err(err) => .Err(ba_core.dom.ShimError.io(err.message)),
+            }
+        } else {
+            let core_cfg = sc_live_config(cfg.clone())
+            let timeout = std.time.Duration { ns: sc_INFINITE_TIMEOUT_NS }
+            match ce.render_cycles_output_cancellable(core_cfg, timeout, { => false }, { _fr => {} }) {
+                .Ok(out) => .Ok(sc_cycles_output(out, device.clone())),
+                .Err(err) => .Err(err),
+            }
+        }
         let limit_warnings = ce.take_shader_limit_warnings()
-        let result_res: Result<ba_commands.dom.RenderOutput, ba_core.dom.ShimError> = match res {
-            .Ok(out) => {
-                let conv = sc_cycles_output(out, device.clone())
+        let result_res: Result<ba_commands.dom.RenderOutput, ba_core.dom.ShimError> = match base_res {
+            .Ok(conv) => {
                 let aov_err: Option<ba_core.dom.ShimError> = .None
                 if cfg.passes.len() > 0u64 {
                     let worker: str = if cfg.worker.len() > 0u64 {
@@ -2889,7 +3030,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
             .Err(err) => .Err(err),
         }
         let _ = ce.restore(mut cp)
-        sc_release_core(handle, move ce, dg, ar)
+        sc_release_core(handle, move ce, dg, ar, re)
         match result_res {
             .Ok(conv) => .Ok(conv),
             .Err(err) => .Err(sc_core_shim(err)),
@@ -2908,6 +3049,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
     ) -> Result<Vec<u8>, ba_commands.dom.ShimError> {
         let dg = e.doc_gen
         let ar = e.authored_rev_val
+        let re = e.restore_epoch
         let pair = match core_slot_take_synced(e) {
             .Ok(v) => v,
             .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
@@ -2915,7 +3057,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         let handle = pair.0
         let ce = pair.1
         let res = ce.render_cycles_aov_exr(worker, width, height, samples, device, denoise, aovs)
-        sc_release_core(handle, move ce, dg, ar)
+        sc_release_core(handle, move ce, dg, ar, re)
         match res {
             .Ok(b) => .Ok(b),
             .Err(err) => .Err(sc_core_shim(err)),
@@ -2967,6 +3109,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
     }
 
     fn release_preview_idle() -> () {
+        core_slot_release_gpu_all()
     }
 
     fn eval_compositor(
@@ -2998,6 +3141,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         }
         let dg = e.doc_gen
         let ar = e.authored_rev_val
+        let re = e.restore_epoch
         let pair = match core_slot_take_synced(e) {
             .Ok(v) => v,
             .Err(msg) => return .Err(ba_commands.jv.err_internal(msg)),
@@ -3007,7 +3151,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         let cp = ce.checkpoint()
         let res = sc_bake_cycles_live(mut ce, req)
         let _ = ce.restore(mut cp)
-        sc_release_core(handle, move ce, dg, ar)
+        sc_release_core(handle, move ce, dg, ar, re)
         res
     }
 
@@ -3354,9 +3498,9 @@ priv fn sc_resolve_library_path(raw: str, base_file: str) -> str needs { std.sys
     ba_blend.resolve_library_path(.Some(base_file.clone()), raw)
 }
 
-priv fn sc_release_core(handle: u64, move ce: ba_core.dom.NativeEngine, dg: u64, ar: u64) needs { HostOs, ba_core.CoreOs, std.sys.Fs } {
+priv fn sc_release_core(handle: u64, move ce: ba_core.dom.NativeEngine, dg: u64, ar: u64, re: u64) needs { HostOs, ba_core.CoreOs, std.sys.Fs } {
     if handle != 0u64 {
-        core_slot_put(handle, move ce, dg, ar)
+        core_slot_put(handle, move ce, dg, ar, re)
     } else {
         let owned = move ce
         ba_core.dom.NativeEngine.close(mut owned)

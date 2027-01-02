@@ -1623,6 +1623,7 @@ priv fn run_inner(
         payload: payload_bytes,
     }
 
+    let warm_ms_before = ba_commands.svc.host.PluginSvc.warm_render_ms_total()
     let t0 = std.sys.Clock.now()
     let exec_res = ba_commands.svc.host.PluginSvc.exec_plugin(mut ctx.engine, exec_req)
     let exec_ns = std.sys.Clock.now() - t0
@@ -1823,8 +1824,13 @@ priv fn run_inner(
     }
 
     let render_ms: f64 = ba_commands.jv.ns_to_ms_round3(std.sys.Clock.now() - render_started)
-    let worker_render_ms: f64 = 0.0
-    let worker_pid: Option<u32> = .None
+    let warm_ms_delta = ba_commands.svc.host.PluginSvc.warm_render_ms_total() - warm_ms_before
+    let worker_render_ms: f64 = if warm_ms_delta > 0.0f64 && std.f64.is_finite(warm_ms_delta) {
+        ba_commands.jv.round2(warm_ms_delta)
+    } else {
+        0.0f64
+    }
+    let worker_pid: Option<u32> = ba_commands.svc.host.PluginSvc.warm_worker_pid(ctx.engine.backend_handle)
 
     let qa: std.json.Value = if input.include_qa {
         let empty = ba_commands.jv.obj()

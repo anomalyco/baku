@@ -1039,9 +1039,17 @@ priv fn engine_overlay_materialize_liquid_mesh(
     m2.positions = mesh.positions.clone()
     m2.indices = mesh.indices.clone()
     m2.edges = Vec.new<[i32; 2]>()
+    m2.sharp_edges = Vec.new<bool>()
+    m2.edge_creases = Vec.new<f32>()
+    m2.face_offsets = Vec.new<u32>()
+    m2.corner_verts = Vec.new<u32>()
+    m2.uv_layers = Vec.new<UvLayer>()
+    m2.active_uv = 0u32
+    m2.render_uv = 0u32
+    m2.shape_keys = Vec.new<ShapeKey>()
+    m2.vertex_groups = Vec.new<VertexGroup>()
     m2.material_indices = Vec.filled<u32>(face_count, 0u32)
     m2.sharp_faces = Vec.filled<bool>(face_count, !smooth)
-    m2.sharp_edges = Vec.new<bool>()
     m2.attrs = Vec.new<MeshAttr>()
     if smooth && mesh.normals.len() == mesh.positions.len() && !mesh.normals.is_empty() {
         let flat_normals = Vec.new<f32>()
@@ -1324,8 +1332,8 @@ priv fn engine_overlay_read_optional_cache_file(path: str) -> Option<Vec<u8>> ne
 
 priv fn engine_overlay_attach_liquid_cache_frames(mut s: SceneState, frame: u32) needs { std.sys.Fs } fails { FfiError } {
     for li in 0u64..s.liquids.len() {
+        if s.liquids[li].kind != "jet" { continue }
         let src = s.liquids[li].clone()
-        if src.kind != "jet" { continue }
         if src.frames.lookup(frame) is .Some(_) { continue }
         let dir_opt = sim_persist_liquid_keyed_dir(src.clone())
         let .Some(dir) = dir_opt else { continue }
@@ -1446,6 +1454,16 @@ priv fn engine_overlay_materialize_snow_source(mut st: SceneState, si: u64, fram
             m.normals = mesh_data.normals.clone()
             m.velocities = mesh_data.velocities.clone()
             m.indices = mesh_data.indices.clone()
+            m.edges = Vec.new<[i32; 2]>()
+            m.sharp_edges = Vec.new<bool>()
+            m.edge_creases = Vec.new<f32>()
+            m.face_offsets = Vec.new<u32>()
+            m.corner_verts = Vec.new<u32>()
+            m.uv_layers = Vec.new<UvLayer>()
+            m.active_uv = 0u32
+            m.render_uv = 0u32
+            m.shape_keys = Vec.new<ShapeKey>()
+            m.vertex_groups = Vec.new<VertexGroup>()
             m.material_indices = Vec.filled<u32>(face_count, 0u32)
             m.sharp_faces = Vec.filled<bool>(face_count, false)
             m.attrs = Vec.new<MeshAttr>()

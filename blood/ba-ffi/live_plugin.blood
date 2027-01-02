@@ -239,6 +239,7 @@ priv fn lp_exec_plugin(
     ba_core.CoreOs,
     graphics.gpu.Gpu,
 } {
+    let session_key: u64 = req.scene_handle
     let payload_val: std.json.Value = match ba_commands.jv.parse_bytes(req.payload.view_of()) {
         .Ok(v) => v,
         .Err(_) => {
@@ -355,6 +356,10 @@ priv fn lp_exec_plugin(
             return .Ok(lp_fail_resp("program.run: failed to insert borrowed scene: ${err.message}", "", false, code))
         },
     }
+    let displaced_attach = warm_worker_attach(session_key, scene_handle)
+    if displaced_attach != 0u64 {
+        lr_warm_close(displaced_attach)
+    }
 
     let prev_args = get_host_args()
     let prev_dir = get_base_dir()
@@ -433,6 +438,10 @@ priv fn lp_exec_plugin(
         .Ok(opt) => opt,
         .Err(_) => .None,
     }
+    let displaced_detach = warm_worker_detach(session_key, scene_handle)
+    if displaced_detach != 0u64 {
+        lr_warm_close(displaced_detach)
+    }
 
     let trapped = out_trapped != 0i32 || out_trap_code != 0i32
     let effective_status = out_status
@@ -479,6 +488,17 @@ priv fn lp_exec_plugin(
     match out_scene {
         .Some(updated) => {
             if updated.edited || updated.saved_in_run {
+                updated.warm_worker_id = 0u64
+                let _ = updated.custom_props.remove("film.warm_meta".clone())
+                if !updated.snows.is_empty() || !updated.liquids.is_empty() {
+                    let sync_res: Result<bool, FfiError> = try sim_persist_sync_sim_keys(mut updated)
+                    match sync_res {
+                        .Ok(synced) => if synced { updated.overlay.dirty = true },
+                        .Err(err) => {
+                            return .Ok(lp_fail_resp("program.run: failed to sync simulation keys: ${err.message}", stdout_text, false, BA_INVALID_ARGUMENT))
+                        },
+                    }
+                }
                 let mf: u32 = if updated.frame_current < 0i32 { 0u32 } else { updated.frame_current.to_u32() }
                 match engine_materialize_overlay_classified(mut updated, mf) {
                     .Ok(_) => {},
@@ -493,9 +513,6 @@ priv fn lp_exec_plugin(
                         }
                         return .Err(ce)
                     },
-                }
-                if !updated.snows.is_empty() && !updated.liquids.is_empty() {
-                    let _ = sim_persist_sync_coupled_keys(mut updated)
                 }
                 let specs_encoded = sim_specs_encode_scene(updated)
                 match apply_scene_to_cmd_engine(updated, mut e) {
@@ -723,7 +740,7 @@ priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) -> bool needs { std.
                             }
                         },
                         .None => {
-                            if st.snows[idx].spec is .None {
+                            if !direct_frames && st.snows[idx].spec is .None {
                                 let hash: [u8; 32] = [0u8; 32]
                                 st.snows[idx].spec = .Some(SnowSpec {
                                     config_hash: hash
@@ -1102,12 +1119,83 @@ priv fn lp_prepare_has_jet_liquid(st: SceneState) -> bool {
     false
 }
 
+priv fn lp_warm_retire_owner(owner_key: u64, wid: u64) needs { FfiOs, ba_host.HostOs, ba_core.CoreOs, std.sys.Fs } {
+    let prev = warm_worker_replace(owner_key, WarmWorkerEntry {
+        worker_id: 0u64,
+        binary: "",
+        device: "",
+    })
+    if prev != 0u64 {
+        lr_warm_close(prev)
+    }
+    if wid != 0u64 && wid != prev {
+        lr_warm_close(wid)
+    }
+}
+
+priv fn lp_warm_ensure_worker(
+    owner_key: u64,
+    binary: str,
+    device: str,
+) -> Result<u64, FfiError> needs {
+    FfiOs,
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    match warm_worker_get(owner_key) {
+        .Some(entry) => {
+            let alive = match lr_warm_pid(entry.worker_id) { .Some(_) => true, .None => false }
+            if alive && entry.binary == binary && entry.device == device {
+                return .Ok(entry.worker_id)
+            }
+            let old = warm_worker_take(owner_key)
+            if old != 0u64 {
+                lr_warm_close(old)
+            }
+        },
+        .None => {},
+    }
+    let spawn_res: Result<u64, FfiError> = try lr_warm_spawn(binary, device)
+    let new_id = match spawn_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let prev = warm_worker_replace(owner_key, WarmWorkerEntry {
+        worker_id: new_id,
+        binary: binary.clone(),
+        device: device.clone(),
+    })
+    if prev != 0u64 && prev != new_id {
+        lr_warm_close(prev)
+    }
+    .Ok(new_id)
+}
+
+priv fn lp_warm_release_all() needs {
+    FfiOs,
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+} {
+    let owners = warm_worker_take_all()
+    for wid in owners {
+        if wid != 0u64 {
+            lr_warm_close(wid)
+        }
+    }
+    lr_warm_close_all()
+}
+
 pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
     ba_farm.FarmOs,
     FfiOs,
     ba_host.HostOs,
     std.sys.Fs,
     std.sys.Env,
+    std.sys.Process,
     ba_core.CoreOs,
     ba_ext.ExtOs,
     graphics.gpu.Gpu,
@@ -1143,5 +1231,105 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
         provide { ExtBackendLive, SimFrameSvcLive } {
             lp_prepare_render_frames_inner(mut e, frames, materialize_frame, allow_solve)
         }
+    }
+    fn warm_render_cycles(
+        owner_key: u64,
+        worker: str,
+        desc: Vec<u8>,
+        arena: Vec<u8>,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: str,
+        denoise: bool,
+        need_linear: bool,
+    ) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
+        let explicit: Option<str> = if worker.is_empty() { .None } else { .Some(worker.clone()) }
+        let bin_res: Result<str, FfiError> = try resolve_worker(explicit)
+        let binary = match bin_res {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
+        }
+        let raw_device = if device.is_empty() { "CPU".clone() } else { device.clone() }
+        let norm_res: Result<str, FfiError> = try normalize_device_for_worker(raw_device, .Some(binary.clone()))
+        let norm_device = match norm_res {
+            .Ok(d) => d,
+            .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
+        }
+        let wid = match lp_warm_ensure_worker(owner_key, binary.clone(), norm_device.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_commands.jv.err_internal(e.message)),
+        }
+        // Drain any unconsumed shader-limit notices left by an earlier in-script
+        // render on this shared worker so they are not attributed to this snapshot.
+        let _ = lr_warm_take_shader_limits(wid)
+        let target = if samples < 1u32 { 1u32 } else { samples }
+        let submit_res: Result<u64, FfiError> = try lr_warm_submit_need(
+            wid,
+            desc.view_of(),
+            arena.view_of(),
+            width,
+            height,
+            target,
+            denoise,
+            need_linear,
+        )
+        let request_id = match submit_res {
+            .Ok(id) => id,
+            .Err(e) => {
+                lp_warm_retire_owner(owner_key, wid)
+                return .Err(ba_commands.jv.err_internal(e.message))
+            },
+        }
+        let frame_res: Result<ba_core.cycles_live.LiveFrame, FfiError> = loop {
+            let recv_res: Result<ba_core.cycles_live.LiveFrame, FfiError> = try lr_warm_recv_live_frame(wid, request_id)
+            match recv_res {
+                .Ok(frame) => {
+                    if frame.samples_done >= target {
+                        break .Ok(frame)
+                    }
+                },
+                .Err(e) => break .Err(e),
+            }
+        }
+        let frame = match frame_res {
+            .Ok(f) => f,
+            .Err(e) => {
+                lp_warm_retire_owner(owner_key, wid)
+                return .Err(ba_commands.jv.err_internal(e.message))
+            },
+        }
+        let pid = lr_warm_pid(wid)
+        let notices = lr_warm_take_shader_limits(wid)
+        let w = frame.width
+        let h = frame.height
+        let sd = frame.samples_done
+        let em = frame.elapsed_ms
+        let elapsed = if std.f64.is_finite(em) && em > 0.0f64 { em } else { 0.0f64 }
+        .Ok(ba_commands.svc.types.WarmCyclesFrame {
+            width: w,
+            height: h,
+            samples_done: sd,
+            elapsed_ms: elapsed,
+            rgba8: frame.rgba8,
+            linear_rgba: frame.linear,
+            worker_pid: pid,
+            worker_binary: binary,
+            resolved_device: norm_device,
+            shader_limit_closures: notices.closures,
+            shader_limit_stack: notices.stack,
+        })
+    }
+    fn warm_worker_pid(owner_key: u64) -> Option<u32> {
+        match warm_worker_get(owner_key) {
+            .Some(entry) => if entry.worker_id != 0u64 { lr_warm_pid(entry.worker_id) } else { .None },
+            .None => .None,
+        }
+    }
+    fn warm_render_ms_total() -> f64 {
+        lr_warm_total_elapsed_ms()
+    }
+    fn release_warm_cycles() -> () {
+        lp_warm_release_all()
     }
 }

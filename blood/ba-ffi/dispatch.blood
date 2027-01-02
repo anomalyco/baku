@@ -24,7 +24,7 @@ priv fn dispatch_needs_hw_gpu(op: u32) -> bool {
     }
 }
 
-priv fn dispatch_inner_body(op: u32, args: std.ffi.Ptr<u64>) -> i32 needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Threads, ba_edit.EditOs, FfiOs, CoreBackend, SimBackend, MediaBackend, ExtBackend, RenderBackend } {
+priv fn dispatch_inner_body(op: u32, args: std.ffi.Ptr<u64>) -> i32 needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Threads, ba_edit.EditOs, FfiOs, CoreBackend, SimBackend, SimFrameSvc, MediaBackend, ExtBackend, RenderBackend } {
     if op == OP_BA_POISON_HELD {
         table_poison_held(args.read_at(0u64).to_u32(), args.read_at(1u64).to_u32(), args.read_at(2u64))
         return BA_OK
@@ -144,7 +144,7 @@ pub fn ba_ffi_dispatch_inner_windows(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
     }
 }
 
-priv fn dispatch_status_op(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Threads, ba_edit.EditOs, FfiOs, CoreBackend, SimBackend, MediaBackend, ExtBackend, RenderBackend } fails { FfiError } {
+priv fn dispatch_status_op(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Threads, ba_edit.EditOs, FfiOs, CoreBackend, SimBackend, SimFrameSvc, MediaBackend, ExtBackend, RenderBackend } fails { FfiError } {
     if op >= 3u32 && op <= 92u32 { return dispatch_bucket_0(op, args)? }
     if op >= 93u32 && op <= 182u32 { return dispatch_bucket_1(op, args)? }
     if op >= 183u32 && op <= 272u32 { return dispatch_bucket_2(op, args)? }
@@ -152,7 +152,7 @@ priv fn dispatch_status_op(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, 
     fail err_engine("unknown ba_ffi dispatch opcode $op")
 }
 
-priv fn dispatch_bucket_0(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs, CoreBackend, SimBackend, MediaBackend, RenderBackend } fails { FfiError } {
+priv fn dispatch_bucket_0(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs, CoreBackend, SimBackend, SimFrameSvc, MediaBackend, RenderBackend } fails { FfiError } {
     match op {
         3u32 => impl_ba_bytes_free(args.read_at(0u64))?,
         4u32 => impl_ba_scene_new(args.read_at(0u64))?,
@@ -248,7 +248,7 @@ priv fn dispatch_bucket_0(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, s
     }
 }
 
-priv fn dispatch_bucket_1(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, FfiOs, CoreBackend, SimBackend, MediaBackend, RenderBackend } fails { FfiError } {
+priv fn dispatch_bucket_1(op: u32, args: std.ffi.Ptr<u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, FfiOs, CoreBackend, SimBackend, MediaBackend, RenderBackend, SimFrameSvc } fails { FfiError } {
     match op {
         93u32 => impl_ba_scene_find_mesh(args.read_at(0u64), args.read_at(1u64), args.read_at(2u64))?,
         94u32 => impl_ba_scene_views(args.read_at(0u64), args.read_at(1u64), args.read_at(2u64), args.read_at(3u64).to_u32(), args.read_at(4u64), args.read_at(5u64), args.read_at(6u64), args.read_at(7u64).to_u32(), args.read_at(8u64).to_u32(), args.read_at(9u64))?,

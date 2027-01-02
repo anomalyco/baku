@@ -79,6 +79,18 @@ pub layer MockPluginOk: ba_commands.svc.host.PluginSvc {
     fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
         .Ok(false)
     }
+    fn warm_render_cycles(_owner_key: u64, _worker: str, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_internal("warm render unsupported in mock plugin"))
+    }
+    fn warm_worker_pid(_owner_key: u64) -> Option<u32> {
+        .None
+    }
+    fn warm_render_ms_total() -> f64 {
+        0.0f64
+    }
+    fn release_warm_cycles() -> () {
+        ()
+    }
 }
 
 pub layer MockPluginFail: ba_commands.svc.host.PluginSvc {
@@ -90,6 +102,59 @@ pub layer MockPluginFail: ba_commands.svc.host.PluginSvc {
     }
     fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
         .Ok(false)
+    }
+    fn warm_render_cycles(_owner_key: u64, _worker: str, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_internal("warm render unsupported in mock plugin"))
+    }
+    fn warm_worker_pid(_owner_key: u64) -> Option<u32> {
+        .None
+    }
+    fn warm_render_ms_total() -> f64 {
+        0.0f64
+    }
+    fn release_warm_cycles() -> () {
+        ()
+    }
+}
+
+priv fn warm_mock_marker() -> str needs { std.sys.Env, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    ba_commands.path.join(base, "bacmd-warm-mock-${pid}.txt")
+}
+
+priv fn warm_mock_exists() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match (try std.sys.Fs.exists(warm_mock_marker())) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+pub layer MockPluginWarm: ba_commands.svc.host.PluginSvc needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    fn supports_dlopen() -> bool { true }
+    fn direct_abi_tag() -> str { "mock-plugin-warm" }
+    fn exec_plugin(mut e: ba_commands.dom.NativeEngine, _req: ba_commands.svc.types.PluginExecReq) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
+        let _ = e
+        match (try std.sys.Fs.write(warm_mock_marker(), std.bytes.of_str("1"))) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(ba_commands.jv.err_internal("writing warm mock marker: ${err.kind}")),
+        }
+        .Ok(ba_commands.svc.types.PluginExecResp { ok: true, payload: Vec.new<u8>(), state_bytes: .None, warnings: Vec.new<str>() })
+    }
+    fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
+        .Ok(false)
+    }
+    fn warm_render_cycles(_owner_key: u64, _worker: str, _desc: Vec<u8>, _arena: Vec<u8>, _width: u32, _height: u32, _samples: u32, _device: str, _denoise: bool, _need_linear: bool) -> Result<ba_commands.svc.types.WarmCyclesFrame, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_internal("warm render unsupported in mock plugin"))
+    }
+    fn warm_worker_pid(_owner_key: u64) -> Option<u32> {
+        if warm_mock_exists() { .Some(4242u32) } else { .None }
+    }
+    fn warm_render_ms_total() -> f64 {
+        if warm_mock_exists() { 12.5f64 } else { 0.0f64 }
+    }
+    fn release_warm_cycles() -> () {
+        ()
     }
 }
 
@@ -134,6 +199,11 @@ pub layer MockEnvOk = {
 pub layer MockEnvFail = {
     ba_commands.tests.handlers.MockEnvBase,
     ba_commands.tests.handlers.MockPluginFail
+}
+
+pub layer MockEnvWarm = {
+    ba_commands.tests.handlers.MockEnvBase,
+    ba_commands.tests.handlers.MockPluginWarm
 }
 
 priv fn create_cube_obj(mut ctx: ba_commands.state.CommandContext, name: str, size: f32) -> bool {
@@ -994,6 +1064,96 @@ test "swappable plugin service layers and program run rollback" {
     }
 }
 
+priv fn run_program_with_mock(plugin_hex: str, tag: str) -> Result<std.json.Value, str> needs { ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    let tmp = mk_tmp(tag)
+    let ctx_res = ba_commands.make_context(tag, tmp.clone(), false)
+    let .Ok(ctx) = ctx_res else {
+        cleanup(tmp)
+        return .Err("make_context failed".clone())
+    }
+    let cache = ba_commands.path.join(tmp, "blood-cache")
+    if !make_dir(cache) {
+        cleanup(tmp)
+        return .Err("cache dir".clone())
+    }
+    let ext = ba_commands.blood_compile.plugin_extension()
+    let plugin = ba_commands.path.join(cache, "${plugin_hex}${ext}")
+    if !write_text_file(plugin, "mock-plugin") {
+        cleanup(tmp)
+        return .Err("plugin file".clone())
+    }
+    let params = ba_commands.jv.obj()
+    ba_commands.jv.set(mut params, "plugin", move ba_commands.jv.str_v(plugin))
+    let reg = ba_commands.HandlerRegistry.new()
+    let res = ba_commands.HandlerRegistry.dispatch_ctx(reg, "program.run", params, mut ctx)
+    cleanup(tmp)
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+test "program run reports warm worker pid and render ms" {
+    provide { ba_commands.tests.handlers.MockEnvWarm } {
+        let marker = warm_mock_marker()
+        let _ = try std.sys.Fs.remove(marker.clone())
+        let res = run_program_with_mock("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "warmok")
+        let parsed = match res { .Ok(v) => v, .Err(m) => { assert false; return } }
+        assert ba_commands.jv.u64_at(parsed.clone(), "worker_pid") == .Some(4242u64)
+        assert ba_commands.jv.f64_at(parsed.clone(), "worker_render_ms") == .Some(12.5f64)
+        let _ = try std.sys.Fs.remove(marker)
+    }
+}
+
+test "program run binary reply carries warm worker pid and render ms" {
+    provide { ba_commands.tests.handlers.MockEnvWarm } {
+        let marker = warm_mock_marker()
+        let _ = try std.sys.Fs.remove(marker.clone())
+        let tmp = mk_tmp("warmbin")
+        let ctx_res = ba_commands.make_context("warmbin", tmp.clone(), false)
+        let .Ok(ctx) = ctx_res else {
+            cleanup(tmp)
+            assert false
+            return
+        }
+        let cache = ba_commands.path.join(tmp, "blood-cache")
+        assert make_dir(cache)
+        let ext = ba_commands.blood_compile.plugin_extension()
+        let plugin = ba_commands.path.join(cache, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc${ext}")
+        assert write_text_file(plugin, "mock-plugin")
+        let req = ba_commands.handlers.blood.BinaryProgramRunReq {
+            mode: 2u8,
+            program: plugin,
+            cwd: "".clone(),
+            inputs: Vec.new<str>(),
+            args: Vec.new<(str, str)>(),
+            denoise: true,
+            include_qa: false,
+        }
+        let rep_res = ba_commands.handlers.blood.program_run_binary(mut ctx, req)
+        let rep = match rep_res {
+            .Ok(r) => r,
+            .Err(err) => { cleanup(tmp); assert false; return },
+        }
+        assert rep.worker_pid == 4242u32
+        assert rep.worker_render_ms == 12.5f64
+        cleanup(tmp)
+        let _ = try std.sys.Fs.remove(marker)
+    }
+}
+
+test "program run reports null worker pid and zero ms when no worker ran" {
+    provide { ba_commands.tests.handlers.MockEnvOk } {
+        let res = run_program_with_mock("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "warmnone")
+        let parsed = match res { .Ok(v) => v, .Err(m) => { assert false; return } }
+        match ba_commands.jv.get(parsed.clone(), "worker_pid") {
+            .Some(v) => assert v is .Null,
+            .None => assert false,
+        }
+        assert ba_commands.jv.f64_at(parsed.clone(), "worker_render_ms") == .Some(0.0f64)
+    }
+}
+
 test "watch playback snapshots cursors and split mesh" {
     provide { ba_commands.svc.host.CmdEnv } {
         let tmp = mk_tmp("watch")
@@ -1098,6 +1258,70 @@ test "gpu settings state queue admission and workers that fit" {
         let w_lo = ba_commands.engine_os.workers_that_fit(64u64, 2000u64, 1000u64, 3000u64)
         assert w_hi >= w_lo
         assert w_hi > 0u64
+        cleanup(tmp)
+    }
+}
+
+
+test "checkpoint restore bumps restore epoch only when document diverged" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("epoch")
+        let .Ok(ctx) = ba_commands.make_context("epoch", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        assert create_cube_obj(mut ctx, "Cube", 1.0f32)
+        let .Ok(cam_data) = ctx.engine.create(.Camera, "CamData") else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let .Ok(_) = ctx.engine.create_object("Camera", .Some(cam_data)) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let cp = ctx.engine.checkpoint()
+        let epoch0 = ctx.engine.restore_epoch
+        match ctx.engine.restore(cp) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch0
+        match ctx.engine.frame_set_subframe(7i32, 0.0f32) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        match ctx.engine.restore(cp) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch0 + 1u64
+        assert ctx.engine.frame() == cp.doc.scenes[0u64].frame_current
+        let epoch1 = ctx.engine.restore_epoch
+        match ba_commands.render.views.capture(
+            mut ctx.engine,
+            1i32,
+            .Some("Camera"),
+            .None,
+            [32u32, 24u32],
+        ) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch1
+        let cp2 = ctx.engine.checkpoint()
+        let dg = ctx.engine.doc_gen
+        let ar = ctx.engine.authored_rev_val
+        assert create_cube_obj(mut ctx, "Other", 1.0f32)
+        match ctx.engine.restore(cp2) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.restore_epoch == epoch1 + 1u64
+        assert ctx.engine.doc_gen == dg
+        assert ctx.engine.authored_rev_val == ar
         cleanup(tmp)
     }
 }

@@ -480,7 +480,7 @@ test "shipped_eval_matrix_toml_parses_and_allows_custom_models" {
 
 test "all_tasks_have_clean_prompts_and_rubrics" {
     let all = tasks_all()
-    assert all.len() == 21u64
+    assert all.len() == 22u64
     let ids = Vec.new<str>()
     for spec in all {
         assert !ids.contains(spec.id)

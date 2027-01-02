@@ -1449,3 +1449,24 @@ test "placement merges 8192 coincident copies into one watertight solid" {
     assert placed.positions.len() == 8u64
     assert placed.indices.len() == 12u64
 }
+
+test "rounded box accepts radius at half shortest side and stays watertight" {
+    let cube = ba_shape.unit_cube()
+    let g = ba_shape.round.rounded(cube.clone(), 0.5f32, 3u64)?
+    let _ = st_assert_valid_mesh(g.clone())
+    let report = ba_shape.topology.inspect_geometry(g.clone())?
+    assert report.watertight
+    assert report.boundary_edges == 0u64
+    assert report.non_manifold_edges == 0u64
+    let vol = report.signed_volume ?? 0.0f64
+    assert vol > 0.44f64 && vol < 0.55f64
+    let over = match try ba_shape.round.rounded(cube, 0.5001f32, 3u64) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => ba_shape.ShapeError.message(e),
+    }
+    assert over.contains("max safe width 0.5")
+    assert over.contains("pass at most 0.5")
+}

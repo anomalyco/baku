@@ -2153,6 +2153,50 @@ test "passes image_apply_glare writes bloomed png end to end" {
         assert missing_status == .Io
     }
 }
+test "passes warm plan writes scanline beauty alpha transmittance exr" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.test.TempDir.with_prefix("shader-optics-warm-exr")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let out_path = "${root}/warm.exr"
+        let linear = Vec.with_capacity<[f32; 4]>(4u64)
+        linear.push([2.5f32, 0.25f32, 0.0f32, 1.0f32])
+        linear.push([3.0f32, 0.5f32, 0.1f32, 0.5f32])
+        linear.push([4.0f32, 0.75f32, 0.2f32, 0.25f32])
+        linear.push([5.0f32, 1.0f32, 0.3f32, 0.0f32])
+        let plan_opt = passes_parse_warm_plan("beauty,alpha,transmittance", false, .None)
+        match plan_opt {
+            .Some(plan) => {
+                assert plan.beauty && plan.alpha && plan.transmittance && !plan.diagnostic
+                passes_write_warm_exr(2u32, 2u32, linear.view_of(), plan, out_path)?
+            },
+            .None => assert false,
+        }
+        assert passes_parse_warm_plan("beauty,depth", false, .None) is .None
+        assert passes_parse_warm_plan("beauty", true, .None) is .None
+        match passes_parse_warm_plan("clay", false, .Some("clay")) {
+            .Some(diag) => assert diag.diagnostic && !diag.beauty,
+            .None => assert false,
+        }
+        let bytes = std.sys.Fs.read(out_path)?
+        let meta = ba_imaging.exr_io.parse_exr_meta(bytes.view_of())?
+        assert meta.headers.len() == 1u64
+        assert !meta.is_tiled
+        let hdr = meta.headers[0u64]
+        assert hdr.compression == ba_imaging.exr_io.Compression.Zip16
+        assert hdr.part_type is .Some(pt) && pt == "scanlineimage"
+        assert hdr.channels.len() == 6u64
+        assert hdr.channels[0u64].name == "alpha"
+        assert hdr.channels[1u64].name == "beauty.A"
+        assert hdr.channels[4u64].name == "beauty.R"
+        assert hdr.channels[5u64].name == "transmittance"
+        let decoded = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes.view_of(), .Some("beauty"))?
+        assert decoded.pixels.len() == 4u64
+        assert decoded.pixels[0u64][0u64] == 2.5f32
+        assert decoded.pixels[3u64][3u64] == 0.0f32
+    }
+}
+
 // ---------------------------------------------------------------------------
 // texture.blood tests
 // ---------------------------------------------------------------------------
@@ -4036,5 +4080,345 @@ test "asset obj export evaluates animated frame without mutating scene frame" {
         assert st2.frame_current == 1i32
         assert st2.objects[oi].transform.location[0u64] == 1.0f32
         scene_put(si2, sb2, move st2)
+    }
+}
+test "shader color and value nodes accept aliases and emit configured output" {
+    provide { std.Unsafe, FfiOs, std.sys.SystemEnv } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let p = shader_optics_media_tests_alloc_pbr(shader_optics_media_tests_valid_pbr())?
+        defer FfiOs.free(p)
+        let mname = shader_optics_media_tests_cstr("Mat")
+        defer FfiOs.free(mname)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_pbr(scene, mname, p, out)?
+
+        let color_ty = shader_optics_media_tests_cstr("color")
+        defer FfiOs.free(color_ty)
+        impl_ba_shader_node_add(scene, 0u32, color_ty, out)?
+        assert raw_read_u32(out) == 2u32
+        let rgb_ty = shader_optics_media_tests_cstr("rgb")
+        defer FfiOs.free(rgb_ty)
+        impl_ba_shader_node_add(scene, 0u32, rgb_ty, out)?
+        assert raw_read_u32(out) == 3u32
+        let value_ty = shader_optics_media_tests_cstr("value")
+        defer FfiOs.free(value_ty)
+        impl_ba_shader_node_add(scene, 0u32, value_ty, out)?
+        assert raw_read_u32(out) == 4u32
+
+        let vec = FfiOs.alloc(16u64)
+        defer FfiOs.free(vec)
+        let col_key = shader_optics_media_tests_cstr("color")
+        defer FfiOs.free(col_key)
+        shader_optics_media_tests_write_f32s(vec, [0.1f32, 0.3f32, 0.7f32])
+        impl_ba_shader_set_vec(scene, 0u32, 2u32, col_key, vec)?
+
+        let val_key = shader_optics_media_tests_cstr("value")
+        defer FfiOs.free(val_key)
+        let val_vec = FfiOs.alloc(16u64)
+        defer FfiOs.free(val_vec)
+        shader_optics_media_tests_write_f32s(val_vec, [0.2f32, 0.4f32, 0.6f32])
+        impl_ba_shader_set_vec(scene, 0u32, 3u32, val_key, val_vec)?
+
+        let default_key = shader_optics_media_tests_cstr("default_value")
+        defer FfiOs.free(default_key)
+        let value_bad = try {
+            impl_ba_shader_set_float(scene, 0u32, 4u32, default_key, 0.9f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert value_bad == .InvalidArgument
+
+        impl_ba_shader_set_float(scene, 0u32, 4u32, val_key, 0.25f32)?
+        let rgb_bad = try {
+            impl_ba_shader_set_vec(scene, 0u32, 2u32, rgb_ty, vec)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert rgb_bad == .InvalidArgument
+
+        let (si, sb, st) = scene_take(scene)?
+        let g = st.materials[0u64].graph
+        let c0 = shader_optics_media_tests_param_vec3(g, 2u32, "value") ?? [9.0f32, 9.0f32, 9.0f32]
+        assert c0[0u64] == 0.1f32 && c0[1u64] == 0.3f32 && c0[2u64] == 0.7f32
+        let c1 = shader_optics_media_tests_param_vec3(g, 3u32, "value") ?? [9.0f32, 9.0f32, 9.0f32]
+        assert c1[0u64] == 0.2f32 && c1[1u64] == 0.4f32 && c1[2u64] == 0.6f32
+        assert shader_optics_media_tests_param_f32(g, 4u32, "value") == .Some(0.25f32)
+        let st_copy = st.clone()
+        scene_put(si, sb, move st)
+
+        let doc = lc_build_doc_from_scene(st_copy)
+        let tree = doc.materials[0u64].node_tree
+        let rgb_idx = -1i64
+        let rgb2_idx = -1i64
+        let val_idx = -1i64
+        let ni: u64 = 0u64
+        while ni < tree.nodes.len() {
+            let node = tree.nodes[ni]
+            if node.id == 2u64 { rgb_idx = ni.to_i64() }
+            if node.id == 3u64 { rgb2_idx = ni.to_i64() }
+            if node.id == 4u64 { val_idx = ni.to_i64() }
+            ni += 1u64
+        }
+        assert rgb_idx >= 0i64 && rgb2_idx >= 0i64 && val_idx >= 0i64
+        let rgb_node = tree.nodes[rgb_idx.to_u64()]
+        assert rgb_node.bl_idname == "ShaderNodeRGB"
+        assert rgb_node.inputs.len() == 0u64 && rgb_node.outputs.len() == 1u64
+        match rgb_node.outputs[0u64].default_value {
+            .List { items } => {
+                assert items.len() == 4u64
+                let r = items[0u64].as_f64() ?? -1.0f64
+                let g2 = items[1u64].as_f64() ?? -1.0f64
+                let b = items[2u64].as_f64() ?? -1.0f64
+                let a = items[3u64].as_f64() ?? -1.0f64
+                assert std.f32.abs(r.to_f32() - 0.1f32) < 1e-6f32
+                assert std.f32.abs(g2.to_f32() - 0.3f32) < 1e-6f32
+                assert std.f32.abs(b.to_f32() - 0.7f32) < 1e-6f32
+                assert a == 1.0f64
+            },
+            _ => assert false,
+        }
+        let val_node = tree.nodes[val_idx.to_u64()]
+        assert val_node.bl_idname == "ShaderNodeValue"
+        assert val_node.inputs.len() == 0u64 && val_node.outputs.len() == 1u64
+        let val_default = val_node.outputs[0u64].default_value.clone()
+        match val_default {
+            .Number { .. } => {
+                let x = val_default.as_f64() ?? -1.0f64
+                assert std.f32.abs(x.to_f32() - 0.25f32) < 1e-6f32
+            },
+            _ => assert false,
+        }
+
+        let ce = ba_commands.dom.NativeEngine.empty()
+        match apply_scene_to_cmd_engine(st_copy, mut ce) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let st2 = scene_from_cmd_engine(ce)
+        let g2 = st2.materials[0u64].graph
+        let .Some(ci2) = shader_optics_media_tests_node_index(g2, 2u32) else { assert false; return }
+        match g2.nodes[ci2].params.lookup("value") {
+            .Some(.Vec4 { v }) => {
+                assert std.f32.abs(v[0u64] - 0.1f32) < 1e-6f32
+                assert std.f32.abs(v[1u64] - 0.3f32) < 1e-6f32
+                assert std.f32.abs(v[2u64] - 0.7f32) < 1e-6f32
+                assert v[3u64] == 1.0f32
+            },
+            _ => assert false,
+        }
+        assert shader_optics_media_tests_param_f32(g2, 4u32, "value") == .Some(0.25f32)
+
+        let doc2 = lc_build_doc_from_scene(st2)
+        let tree2 = doc2.materials[0u64].node_tree
+        let ni2: u64 = 0u64
+        let seen_rgb2 = false
+        let seen_rgb3 = false
+        while ni2 < tree2.nodes.len() {
+            let tnode = tree2.nodes[ni2]
+            if tnode.bl_idname == "ShaderNodeRGB" && tnode.id == 2u64 {
+                seen_rgb2 = true
+                match tnode.outputs[0u64].default_value {
+                    .List { items } => {
+                        assert items.len() == 4u64
+                        let r = items[0u64].as_f64() ?? -1.0f64
+                        assert std.f32.abs(r.to_f32() - 0.1f32) < 1e-6f32
+                    },
+                    _ => assert false,
+                }
+            }
+            if tnode.bl_idname == "ShaderNodeRGB" && tnode.id == 3u64 {
+                seen_rgb3 = true
+                match tnode.outputs[0u64].default_value {
+                    .List { items } => {
+                        assert items.len() == 4u64
+                        let r = items[0u64].as_f64() ?? -1.0f64
+                        assert std.f32.abs(r.to_f32() - 0.2f32) < 1e-6f32
+                    },
+                    _ => assert false,
+                }
+            }
+            ni2 += 1u64
+        }
+        assert seen_rgb2 && seen_rgb3
+    }
+}
+
+test "render settings clamp keys roundtrip through dom as sample clamp" {
+    provide { FfiOs, std.sys.SystemEnv } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let (si, sb, st) = scene_take(scene)?
+        st.render_settings.clamp_direct = 5.5f32
+        st.render_settings.clamp_indirect = 3.25f32
+        st.render_settings.denoise_prefilter = 2u32
+        st.edited = true
+        let st_copy = st.clone()
+        scene_put(si, sb, move st)
+
+        let doc = lc_build_doc_from_scene(st_copy)
+        let extra = doc.scenes[0u64].render.cycles_extra.clone()
+        assert extra.contains("sample_clamp_direct")
+        assert extra.contains("sample_clamp_indirect")
+        assert !extra.contains("clamp_direct")
+        assert !extra.contains("clamp_indirect")
+        match extra.get_cloned("sample_clamp_direct") {
+            .Some(v) => {
+                let x = v.as_f64() ?? -1.0f64
+                assert std.f64.abs(x - 5.5f64) < 1e-6f64
+            },
+            .None => assert false,
+        }
+        match extra.get_cloned("sample_clamp_indirect") {
+            .Some(v) => {
+                let x = v.as_f64() ?? -1.0f64
+                assert std.f64.abs(x - 3.25f64) < 1e-6f64
+            },
+            .None => assert false,
+        }
+        let prof = ba_core.blend_bridge.world_settings.integrator_profile({ k => match extra.get_cloned(k) {
+            .Some(v) => match v.as_f64() {
+                .Some(x) => .Some(x.to_f32()),
+                .None => .None,
+            },
+            .None => .None,
+        } }, { _ => .None }, .None, 0i64)
+        assert prof.direct == 5.5f32 && prof.indirect == 3.25f32
+
+        let ce = ba_commands.dom.NativeEngine.empty()
+        match apply_scene_to_cmd_engine(st_copy, mut ce) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let st2 = scene_from_cmd_engine(ce)
+        assert st2.render_settings.clamp_direct == 5.5f32
+        assert st2.render_settings.clamp_indirect == 3.25f32
+        assert st2.render_settings.denoise_prefilter == 2u32
+    }
+}
+
+test "scene view curves serialize through dom and clear cleanly" {
+    provide { std.Unsafe, FfiOs, std.sys.SystemEnv } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let caddr = FfiOs.alloc(64u64)
+        defer FfiOs.free(caddr)
+        let paddr = FfiOs.alloc(64u64)
+        defer FfiOs.free(paddr)
+        let cfg = BaViewCurves {
+            struct_size: 52u32,
+            tone: BA_TONE_FILMLIKE,
+            extend: BA_CURVE_HORIZONTAL,
+            counts: [0u32, 0u32, 0u32, 3u32],
+            black_level: [0.0f32, 0.0f32, 0.0f32],
+            white_level: [1.0f32, 1.0f32, 1.0f32],
+        }
+        let p0 = BaCurvePoint { x: 0.0f32, y: 0.0f32, handle: BA_CURVE_VECTOR }
+        let p1 = BaCurvePoint { x: 0.5f32, y: 0.2f32, handle: BA_CURVE_AUTO_CLAMPED }
+        let p2 = BaCurvePoint { x: 1.0f32, y: 1.0f32, handle: BA_CURVE_AUTO }
+        write_BaViewCurves(caddr, cfg)?
+        write_BaCurvePoint(paddr, p0)?
+        write_BaCurvePoint(paddr + 12u64, p1)?
+        write_BaCurvePoint(paddr + 24u64, p2)?
+        impl_ba_scene_set_view_curves(scene, caddr, paddr, 3u64)?
+
+        let (si, sb, st) = scene_take(scene)?
+        st.color.view_transform = "Standard"
+        let st_copy = st.clone()
+        scene_put(si, sb, move st)
+
+        let doc = lc_build_doc_from_scene(st_copy)
+        let sc = doc.scenes[0u64]
+        assert sc.color.use_curve_mapping
+        assert sc.color.view_transform == "Standard"
+        let vc_opt = sc.color.view_curves
+        let .Some(vc) = vc_opt else { assert false; return }
+        assert vc.film_like && !vc.extrapolate
+        assert vc.curves[3u64].len() == 3u64
+        assert vc.curves[3u64][1u64].x == 0.5f32 && vc.curves[3u64][1u64].y == 0.2f32
+        assert vc.curves[3u64][1u64].handle == 1u32
+        assert vc.curves[3u64][0u64].handle == 2u32
+        assert vc.curves[3u64][2u64].handle == 0u32
+        assert vc.black_level[0u64] == 0.0f32 && vc.white_level[2u64] == 1.0f32
+
+        let mem = ba_commands.dom.encode_memdoc(doc)
+        let dec_res = ba_commands.dom.decode_memdoc(mem.view_of())
+        let doc_dec = match dec_res {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        let sc_dec = doc_dec.scenes[0u64]
+        assert sc_dec.color.use_curve_mapping
+        let dec_vc_opt = sc_dec.color.view_curves
+        let .Some(dec_vc) = dec_vc_opt else { assert false; return }
+        assert dec_vc.film_like && !dec_vc.extrapolate
+        assert dec_vc.curves[3u64].len() == 3u64
+        assert dec_vc.curves[3u64][1u64].x == 0.5f32 && dec_vc.curves[3u64][1u64].handle == 1u32
+
+        let ce = ba_commands.dom.NativeEngine.empty()
+        match apply_scene_to_cmd_engine(st_copy, mut ce) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let st2 = scene_from_cmd_engine(ce)
+        let vc2_opt = st2.color.view_curves
+        let .Some(vc2) = vc2_opt else { assert false; return }
+        assert vc2.struct_size == std.mem.size_of<BaViewCurves>().to_u32()
+        assert vc2.tone == BA_TONE_FILMLIKE && vc2.extend == BA_CURVE_HORIZONTAL
+        assert vc2.counts[3u64] == 3u32
+        assert st2.color.curve_points.len() == 3u64
+        assert st2.color.curve_points[1u64].x == 0.5f32 && st2.color.curve_points[1u64].handle == 1u32
+
+        impl_ba_scene_set_view_curves(scene, 0u64, 0u64, 0u64)?
+        let (si3, sb3, st3) = scene_take(scene)?
+        let st3_copy = st3.clone()
+        scene_put(si3, sb3, move st3)
+        let doc3 = lc_build_doc_from_scene(st3_copy)
+        let sc3 = doc3.scenes[0u64]
+        assert !sc3.color.use_curve_mapping
+        assert sc3.color.view_curves is .None
+    }
+}
+test "live media save exr writes scanline float beauty preserving hdr" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs } {
+        let td = std.test.TempDir.with_prefix("shader-optics-exr")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let path = "${root}/beauty.exr"
+        let px = Vec.with_capacity<[f32; 4]>(37u64 * 29u64)
+        let y: u32 = 0u32
+        while y < 29u32 {
+            let x: u32 = 0u32
+            while x < 37u32 {
+                let fx = x.to_f32() / 37.0f32
+                let fy = y.to_f32() / 29.0f32
+                px.push([fx * 3.5f32 + 12.0f32, fy * 2.25f32 + 3.5f32, 0.25f32 + fx * fy, 0.75f32])
+                x += 1u32
+            }
+            y += 1u32
+        }
+        lm_save_exr_bytes(37u32, 29u32, px.view_of(), path)?
+        let bytes = std.sys.Fs.read(path)?
+        assert bytes[4u64] == 2u8 && bytes[5u64] == 0u8 && bytes[6u64] == 0u8 && bytes[7u64] == 0u8
+        let meta = ba_imaging.exr_io.parse_exr_meta(bytes.view_of())?
+        assert !meta.is_tiled && !meta.is_multipart
+        assert meta.headers[0u64].tiles is .None
+        assert meta.headers[0u64].part_type is .None
+        let dec = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes.view_of(), .None)?
+        assert dec.width == 37u32 && dec.height == 29u32 && dec.has_alpha
+        assert dec.layer is .Some(bl) && bl == "beauty"
+        assert dec.pixels.len() == px.len()
+        let i: u64 = 0u64
+        while i < px.len() {
+            let a = dec.pixels[i]
+            let b = px[i]
+            assert std.f32.abs(a[0u64] - b[0u64]) < 1e-4f32
+            assert std.f32.abs(a[1u64] - b[1u64]) < 1e-4f32
+            assert std.f32.abs(a[2u64] - b[2u64]) < 1e-4f32
+            assert std.f32.abs(a[3u64] - b[3u64]) < 1e-4f32
+            i += 1u64
+        }
+        let info = ba_imaging.exr_io.verify_exr(bytes.view_of(), .Some([37u32, 29u32]), { _ => {} })?
+        assert info.display_size[0u64] == 37u32 && info.display_size[1u64] == 29u32
+        assert info.channel_count == 4u64 && info.alpha
     }
 }
