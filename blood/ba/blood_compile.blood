@@ -1003,14 +1003,26 @@ fn home_dir_env() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+pub fn pinned_blood_dirs(home: str, is_windows: bool) -> Vec<str> {
+    let dirs = Vec.new<str>()
+    if is_windows {
+        dirs.push(std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/bin"))
+    }
+    dirs.push(std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}"))
+    dirs.push(std.path.join(home, ".blood/toolchains/v${EXPECTED_BLOOD_VERSION}"))
+    dirs.push(std.path.join(home, ".local/blood-${EXPECTED_BLOOD_VERSION}"))
+    dirs
+}
+
 fn blood_version_fix_hint() -> str needs { ba_host.HostOs, std.sys.Env } {
     let exe_name = "blood${std.os.EXE_SUFFIX}"
     let default_dir = "~/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
     if home_dir_env() is .Some(home) {
-        let local_dir = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}")
-        let local_bin = std.path.join(local_dir, exe_name)
-        if is_exec_file(local_bin) {
-            return "Expected blood ${EXPECTED_BLOOD_VERSION}. Found a matching binary at '${local_bin}': set BLOOD='${local_bin}' (or BA_BLOOD_BIN='${local_bin}'), or prepend '${local_dir}' to PATH."
+        for local_dir in pinned_blood_dirs(home, std.os.windows()) {
+            let local_bin = std.path.join(local_dir, exe_name)
+            if is_exec_file(local_bin) {
+                return "Expected blood ${EXPECTED_BLOOD_VERSION}. Found a matching binary at '${local_bin}': set BLOOD='${local_bin}' (or BA_BLOOD_BIN='${local_bin}'), or prepend '${local_dir}' to PATH."
+            }
         }
     }
     "Expected blood ${EXPECTED_BLOOD_VERSION}. Set BLOOD=/path/to/${exe_name} (or BA_BLOOD_BIN=/path/to/${exe_name}), or prepend ${default_dir} to PATH."
@@ -1058,15 +1070,11 @@ pub fn discover_blood() -> str needs { ba_host.HostOs, std.sys.Env } fails { Com
     }
 
     if home_dir_env() is .Some(home) {
-        if std.os.windows() {
-            let pinned_bin = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/bin/${exe_name}")
-            if is_exec_file(pinned_bin) {
-                return canonicalize_or(pinned_bin)
+        for pinned_dir in pinned_blood_dirs(home, std.os.windows()) {
+            let pinned = std.path.join(pinned_dir, exe_name)
+            if is_exec_file(pinned) {
+                return canonicalize_or(pinned)
             }
-        }
-        let pinned = std.path.join(home, ".local/share/blood-${EXPECTED_BLOOD_VERSION}/${exe_name}")
-        if is_exec_file(pinned) {
-            return canonicalize_or(pinned)
         }
     }
 
@@ -1092,7 +1100,7 @@ pub fn discover_blood() -> str needs { ba_host.HostOs, std.sys.Env } fails { Com
     }
 
     fail CompileFailure {
-        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BAKU_BLOOD, $$BLOOD, $$BA_BLOOD_BIN, $$PATH, and ~/.local/bin/blood)",
+        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BAKU_BLOOD, $$BLOOD, $$BA_BLOOD_BIN, ~/.local/share/blood-${EXPECTED_BLOOD_VERSION}, ~/.blood/toolchains/v${EXPECTED_BLOOD_VERSION}, $$PATH, and ~/.local/bin/${exe_name})",
         fix_hint: blood_version_fix_hint(),
         is_toolchain: true,
     }

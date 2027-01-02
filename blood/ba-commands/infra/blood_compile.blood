@@ -542,16 +542,31 @@ priv fn home_dir() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+priv fn pinned_blood_dirs(home: str) -> Vec<str> {
+    let dirs = Vec.with_capacity<str>(3u64)
+    let share = ba_commands.path.join3(home, ".local", "share")
+    dirs.push(ba_commands.path.join(share, "blood-${EXPECTED_BLOOD_VERSION}"))
+    let toolchains = ba_commands.path.join3(home, ".blood", "toolchains")
+    dirs.push(ba_commands.path.join(toolchains, "v${EXPECTED_BLOOD_VERSION}"))
+    let local_dir = ba_commands.path.join(home, ".local")
+    dirs.push(ba_commands.path.join(local_dir, "blood-${EXPECTED_BLOOD_VERSION}"))
+    dirs
+}
+
 priv fn blood_version_fix_hint() -> str needs { std.sys.Env, std.sys.Fs } {
     let exe = if eq_str(executable_name(), "blood.exe") { "blood.exe" } else { executable_name() }
     let default_dir = "~/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
     match home_dir() {
         .Some(home) => {
-            let share = ba_commands.path.join3(home, ".local", "share")
-            let local_dir = ba_commands.path.join(share, "blood-${EXPECTED_BLOOD_VERSION}")
-            let local_bin = ba_commands.path.join(local_dir, exe)
-            if is_executable(local_bin) {
-                return "Expected blood ${EXPECTED_BLOOD_VERSION}. Found a matching binary at '${local_bin}': set BLOOD='${local_bin}' (or BA_BLOOD_BIN='${local_bin}'), or prepend '${local_dir}' to PATH."
+            let dirs = pinned_blood_dirs(home)
+            let di: u64 = 0
+            while di < dirs.len() {
+                let local_dir = dirs[di]
+                let local_bin = ba_commands.path.join(local_dir, exe)
+                if is_executable(local_bin) {
+                    return "Expected blood ${EXPECTED_BLOOD_VERSION}. Found a matching binary at '${local_bin}': set BLOOD='${local_bin}' (or BA_BLOOD_BIN='${local_bin}'), or prepend '${local_dir}' to PATH."
+                }
+                di = di + 1u64
             }
         }
         .None => (),
@@ -628,11 +643,14 @@ pub fn find_blood_binary() -> Result<str, BloodToolchainError> needs { std.sys.E
     }
     match home_dir() {
         .Some(home) => {
-            let share = ba_commands.path.join3(home, ".local", "share")
-            let pinned_dir = ba_commands.path.join(share, "blood-${EXPECTED_BLOOD_VERSION}")
-            let pinned = ba_commands.path.join(pinned_dir, exe)
-            if is_executable(pinned) {
-                return .Ok(physical_or(pinned))
+            let dirs = pinned_blood_dirs(home)
+            let di: u64 = 0
+            while di < dirs.len() {
+                let pinned = ba_commands.path.join(dirs[di], exe)
+                if is_executable(pinned) {
+                    return .Ok(physical_or(pinned))
+                }
+                di = di + 1u64
             }
         }
         .None => (),
@@ -677,7 +695,7 @@ pub fn find_blood_binary() -> Result<str, BloodToolchainError> needs { std.sys.E
         .None => (),
     }
     .Err(BloodToolchainError {
-        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BLOOD, $$BA_BLOOD_BIN, $$PATH, ~/.local/share/blood-${EXPECTED_BLOOD_VERSION}, and ~/.local/bin/${exe})",
+        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BLOOD, $$BA_BLOOD_BIN, $$PATH, ~/.local/share/blood-${EXPECTED_BLOOD_VERSION}, ~/.blood/toolchains/v${EXPECTED_BLOOD_VERSION}, and ~/.local/bin/${exe})",
         fix_hint: blood_version_fix_hint(),
     })
 }
