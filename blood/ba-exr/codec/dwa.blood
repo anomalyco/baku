@@ -1,0 +1,968 @@
+/// Clean-room OpenEXR DWA version 2 lossy DCT, RLE and deflate codec.
+namespace ba.exr
+
+priv const DWA_VERSION: u64 = 2
+priv const DWA_HEADER_BYTES: u64 = 88
+priv const DWA_AC_DEFLATE: u64 = 1
+priv const DWA_BLOCK: u64 = 8
+priv const GAMMA_INVERSE: f32 = 0.45454545
+priv const GAMMA_DIRECT: f32 = 2.2
+
+priv const DCT_COSINE: [f32; 64] = [
+    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    0.9807853, 0.8314696, 0.5555702, 0.1950903, -0.1950903, -0.5555702, -0.8314696, -0.9807853,
+    0.9238795, 0.3826834, -0.3826834, -0.9238795, -0.9238795, -0.3826834, 0.3826834, 0.9238795,
+    0.8314696, -0.1950903, -0.9807853, -0.5555702, 0.5555702, 0.9807853, 0.1950903, -0.8314696,
+    0.7071068, -0.7071068, -0.7071068, 0.7071068, 0.7071068, -0.7071068, -0.7071068, 0.7071068,
+    0.5555702, -0.9807853, 0.1950903, 0.8314696, -0.8314696, -0.1950903, 0.9807853, -0.5555702,
+    0.3826834, -0.9238795, 0.9238795, -0.3826834, -0.3826834, 0.9238795, -0.9238795, 0.3826834,
+    0.1950903, -0.5555702, 0.8314696, -0.9807853, 0.9807853, -0.8314696, 0.5555702, -0.1950903,
+]
+
+priv const QUANT_BASE: [f32; 64] = [
+    16.0, 11.0, 10.0, 16.0, 24.0, 40.0, 51.0, 61.0,
+    12.0, 12.0, 14.0, 19.0, 26.0, 58.0, 60.0, 55.0,
+    14.0, 13.0, 16.0, 24.0, 40.0, 57.0, 69.0, 56.0,
+    14.0, 17.0, 22.0, 29.0, 51.0, 87.0, 80.0, 62.0,
+    18.0, 22.0, 37.0, 56.0, 68.0, 109.0, 103.0, 77.0,
+    24.0, 35.0, 55.0, 64.0, 81.0, 104.0, 113.0, 92.0,
+    49.0, 64.0, 78.0, 87.0, 103.0, 121.0, 120.0, 101.0,
+    72.0, 92.0, 95.0, 98.0, 112.0, 100.0, 103.0, 99.0,
+]
+
+priv const ZIGZAG_SCAN: [u64; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+@derive(Eq, Show, Copy)
+priv enum ChannelClass {
+    LossyDct
+    Rle
+    Unknown
+}
+
+@derive(Eq, Show, Copy)
+priv enum DctGroupKind {
+    Single
+    Rgb
+}
+
+@derive(Eq, Show, Copy)
+priv struct DctGroup {
+    priv kind: DctGroupKind
+    priv r: u64
+    priv g: u64
+    priv b: u64
+}
+
+priv struct DctOutput {
+    priv ac_bytes: Vec<u8>
+    priv dc_bytes: Vec<u8>
+    priv run: u64
+}
+
+priv fn DctOutput.new() -> DctOutput {
+    DctOutput { ac_bytes: [], dc_bytes: [], run: 0 }
+}
+
+priv fn channel_layer_name(name: str) -> str {
+    let bytes: [u8] = name
+    let end = 0u64
+    let found = false
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == '.' {
+            end = i
+            found = true
+        }
+        i += 1
+    }
+    if !found { return "" }
+    std.text.from_utf8_slice(bytes[0u64..end]) ?? ""
+}
+
+priv fn channel_base_name(name: str) -> str {
+    let bytes: [u8] = name
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == '.' { start = i + 1u64 }
+        i += 1
+    }
+    std.text.from_utf8_slice(bytes[start..bytes.len()]) ?? ""
+}
+
+priv fn channel_is_dct_name(name: str) -> bool {
+    let base = channel_base_name(name)
+    base == "R" || base == "G" || base == "B" || base == "Y" || base == "RY" || base == "BY"
+}
+
+priv fn channel_is_rle_name(name: str) -> bool {
+    channel_base_name(name) == "A"
+}
+
+priv fn classify_channel(pixel_type: PixelType, name: str) -> ChannelClass {
+    if pixel_type != .Half { return .Unknown }
+    if channel_is_dct_name(name) { return .LossyDct }
+    if channel_is_rle_name(name) { return .Rle }
+    .Unknown
+}
+
+priv fn find_layer_channel(channels: [Channel], layer: str, base: str) -> Option<u64> {
+    let i = 0u64
+    while i < channels.len() {
+        let ptype = channels[i].pixel_type
+        let name = channels[i].name
+        if classify_channel(ptype, name) == .LossyDct && channel_base_name(name) == base && channel_layer_name(name) == layer {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn build_dct_groups(channels: [Channel]) -> Vec<DctGroup> {
+    let groups: Vec<DctGroup> = []
+    let i = 0u64
+    while i < channels.len() {
+        let ptype = channels[i].pixel_type
+        let name = channels[i].name
+        if classify_channel(ptype, name) == .LossyDct {
+            let base = channel_base_name(name)
+            let layer = channel_layer_name(name)
+            if base == "R" || base == "G" || base == "B" {
+                let r = find_layer_channel(channels, layer, "R")
+                let g = find_layer_channel(channels, layer, "G")
+                let b = find_layer_channel(channels, layer, "B")
+                match (r, g, b) {
+                    (.Some(ri), .Some(gi), .Some(bi)) => {
+                        let first = ri
+                        if gi < first { first = gi }
+                        if bi < first { first = bi }
+                        if i == first {
+                            groups.push(DctGroup { kind: .Rgb, r: ri, g: gi, b: bi })
+                        }
+                    }
+                    _ => {
+                        groups.push(DctGroup { kind: .Single, r: i, g: 0, b: 0 })
+                    }
+                }
+            } else {
+                groups.push(DctGroup { kind: .Single, r: i, g: 0, b: 0 })
+            }
+        }
+        i += 1
+    }
+    groups
+}
+
+priv fn layout_row_stride(channels: [Channel], width: u64) -> u64 fails { Error } {
+    let bpp = 0u64
+    let i = 0u64
+    while i < channels.len() {
+        let one = channels[i].pixel_type.byte_size()
+        bpp = match checked_add(bpp, one) {
+            .Some(v) => v,
+            .None => fail Error.Overflow,
+        }
+        i += 1
+    }
+    match checked_mul(width, bpp) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+}
+
+priv fn channel_byte_prefix(channels: [Channel], ci: u64) -> u64 {
+    let prefix = 0u64
+    let i = 0u64
+    while i < ci {
+        prefix += channels[i].pixel_type.byte_size()
+        i += 1
+    }
+    prefix
+}
+
+priv fn gather_channel_bytes(input: [u8], channels: [Channel], ci: u64, width: u64, height: u64) -> Vec<u8> fails { Error } {
+    let bsize = channels[ci].pixel_type.byte_size()
+    let prefix = channel_byte_prefix(channels, ci) * width
+    let row_stride = layout_row_stride(channels, width)?
+    let out: Vec<u8> = []
+    let row = 0u64
+    while row < height {
+        let base = row * row_stride + prefix
+        let x = 0u64
+        while x < width {
+            let off = base + x * bsize
+            let j = 0u64
+            while j < bsize {
+                out.push(input[off + j])
+                j += 1
+            }
+            x += 1
+        }
+        row += 1
+    }
+    out
+}
+
+priv fn scatter_channel_bytes(mut out: Vec<u8>, channels: [Channel], ci: u64, width: u64, height: u64, row_stride: u64, source: [u8], source_offset: u64) {
+    let bsize = channels[ci].pixel_type.byte_size()
+    let prefix = channel_byte_prefix(channels, ci) * width
+    let row = 0u64
+    while row < height {
+        let base = row * row_stride + prefix
+        let x = 0u64
+        while x < width {
+            let off = base + x * bsize
+            let src_base = source_offset + (row * width + x) * bsize
+            let j = 0u64
+            while j < bsize {
+                out[off + j] = source[src_base + j]
+                j += 1
+            }
+            x += 1
+        }
+        row += 1
+    }
+}
+
+priv fn store_u16_le_at(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1u64] = (v >> 8u16).to_u8()
+}
+
+priv fn write_varint64(mut out: Vec<u8>, value_in: u64) {
+    let value = value_in
+    while value >= 0x80u64 {
+        out.push(((value & 0x7fu64) | 0x80u64).to_u8())
+        value >>= 7u64
+    }
+    out.push(value.to_u8())
+}
+
+priv fn read_varint64(data: [u8], mut at: u64) -> u64 fails { Error } {
+    let value = 0u64
+    let shift = 0u64
+    loop {
+        if at >= data.len() { fail Error.Truncated }
+        let b = data[at]
+        at += 1u64
+        if shift >= 64u64 { fail Error.Malformed }
+        if shift == 63u64 && (b & 0x7fu8) > 1u8 { fail Error.Malformed }
+        value |= (b & 0x7fu8).to_u64() << shift
+        if (b & 0x80u8) == 0u8 { break }
+        shift += 7u64
+        if shift >= 64u64 { fail Error.Malformed }
+    }
+    value
+}
+
+priv fn zigzag_encode_i64(v: i64) -> u64 {
+    if v >= 0 {
+        (v.to_u64()) << 1u64
+    } else {
+        (((-v - 1i64).to_u64()) << 1u64) | 1u64
+    }
+}
+
+priv fn zigzag_decode_i64(u: u64) -> i64 {
+    if (u & 1u64) == 0u64 {
+        (u >> 1u64).to_i64()
+    } else {
+        -((u >> 1u64).to_i64()) - 1i64
+    }
+}
+
+priv fn quantize_coefficient(coef: f32, step: f32) -> i64 {
+    let scaled = coef / step
+    if !scaled.is_finite() { return 0i64 }
+    let rounded = scaled.round()
+    if rounded > 1_000_000_000.0 { return 1_000_000_000i64 }
+    if rounded < -1_000_000_000.0 { return -1_000_000_000i64 }
+    rounded.to_i64()
+}
+
+priv fn quant_scale_for_level(compression_level: f32) -> f32 {
+    let level = compression_level
+    if !level.is_finite() { level = 45.0 }
+    if level < 0.1 { level = 0.1 }
+    if level > 1000.0 { level = 1000.0 }
+    (level / 45.0) / 4096.0
+}
+
+priv fn prepare_quant_steps(scale: f32) -> [f32; 64] {
+    let steps: [f32; 64] = [0.0; 64]
+    for i in 0..64u64 {
+        let s = QUANT_BASE[i] * scale
+        steps[i] = if s < 0.000001 { 0.000001 } else { s }
+    }
+    steps
+}
+
+priv fn sanitize_half_value(v: f32) -> f32 {
+    if v.is_nan() { return 0.0 }
+    if v > 65504.0 { return 65504.0 }
+    if v < -65504.0 { return -65504.0 }
+    v
+}
+
+priv fn apply_nonlinear(v: f32) -> f32 {
+    if !v.is_finite() { return 0.0 }
+    if v < 0.0 {
+        -std.f32.pow(-v, GAMMA_INVERSE)
+    } else {
+        std.f32.pow(v, GAMMA_INVERSE)
+    }
+}
+
+priv fn apply_linear(y: f32) -> f32 {
+    if !y.is_finite() { return 0.0 }
+    let v = if y < 0.0 {
+        -std.f32.pow(-y, GAMMA_DIRECT)
+    } else {
+        std.f32.pow(y, GAMMA_DIRECT)
+    }
+    sanitize_half_value(v)
+}
+
+priv fn forward_dct8(mut block: [f32; 64]) {
+    let tmp: [f32; 64] = [0.0; 64]
+    for y in 0..8u64 {
+        for u in 0..8u64 {
+            let sum: f32 = 0.0
+            for x in 0..8u64 {
+                sum += block[y * 8u64 + x] * DCT_COSINE[u * 8u64 + x]
+            }
+            let alpha: f32 = if u == 0u64 { 0.35355339 } else { 0.5 }
+            tmp[y * 8u64 + u] = sum * alpha
+        }
+    }
+    for x in 0..8u64 {
+        for v in 0..8u64 {
+            let sum: f32 = 0.0
+            for y in 0..8u64 {
+                sum += tmp[y * 8u64 + x] * DCT_COSINE[v * 8u64 + y]
+            }
+            let alpha: f32 = if v == 0u64 { 0.35355339 } else { 0.5 }
+            block[v * 8u64 + x] = sum * alpha
+        }
+    }
+}
+
+priv fn inverse_dct8(mut block: [f32; 64]) {
+    let tmp: [f32; 64] = [0.0; 64]
+    for x in 0..8u64 {
+        for y in 0..8u64 {
+            let sum: f32 = 0.0
+            for v in 0..8u64 {
+                let alpha: f32 = if v == 0u64 { 0.35355339 } else { 0.5 }
+                sum += alpha * block[v * 8u64 + x] * DCT_COSINE[v * 8u64 + y]
+            }
+            tmp[y * 8u64 + x] = sum
+        }
+    }
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let sum: f32 = 0.0
+            for u in 0..8u64 {
+                let alpha: f32 = if u == 0u64 { 0.35355339 } else { 0.5 }
+                sum += alpha * tmp[y * 8u64 + u] * DCT_COSINE[u * 8u64 + x]
+            }
+            block[y * 8u64 + x] = sum
+        }
+    }
+}
+
+priv fn encode_dct_plane(plane: [f32], quant: [f32; 64], width: u64, height: u64, mut out: DctOutput) {
+    if width == 0u64 || height == 0u64 { return }
+    let blocks_x = (width + 7u64) / 8u64
+    let blocks_y = (height + 7u64) / 8u64
+    let prev_dc = 0i64
+    let by = 0u64
+    while by < blocks_y {
+        let bx = 0u64
+        while bx < blocks_x {
+            let block: [f32; 64] = [0.0; 64]
+            let dy = 0u64
+            while dy < 8u64 {
+                let py = by * 8u64 + dy
+                if py < height {
+                    let dx = 0u64
+                    while dx < 8u64 {
+                        let px = bx * 8u64 + dx
+                        if px < width {
+                            block[dy * 8u64 + dx] = plane[py * width + px]
+                        }
+                        dx += 1u64
+                    }
+                }
+                dy += 1u64
+            }
+            forward_dct8(mut block)
+            let qdc = quantize_coefficient(block[0], quant[0])
+            let diff = qdc - prev_dc
+            write_varint64(mut out.dc_bytes, zigzag_encode_i64(diff))
+            prev_dc = qdc
+            for k in 1..64u64 {
+                let natural = ZIGZAG_SCAN[k]
+                let q = quantize_coefficient(block[natural], quant[natural])
+                if q == 0i64 {
+                    out.run += 1u64
+                } else {
+                    write_varint64(mut out.ac_bytes, out.run)
+                    write_varint64(mut out.ac_bytes, zigzag_encode_i64(q))
+                    out.run = 0u64
+                }
+            }
+            bx += 1u64
+        }
+        by += 1u64
+    }
+}
+
+priv fn decode_dct_plane(dc_values: [i64], mut dc_pos: u64, ac_values: [i64], mut ac_pos: u64, quant: [f32; 64], width: u64, height: u64) -> Vec<f32> fails { Error } {
+    let plane: Vec<f32> = []
+    let total = width * height
+    let z = 0u64
+    while z < total {
+        plane.push(0.0)
+        z += 1u64
+    }
+    if width == 0u64 || height == 0u64 { return plane }
+    let blocks_x = (width + 7u64) / 8u64
+    let blocks_y = (height + 7u64) / 8u64
+    let by = 0u64
+    while by < blocks_y {
+        let bx = 0u64
+        while bx < blocks_x {
+            if dc_pos >= dc_values.len() { fail Error.Malformed }
+            let dc_q = dc_values[dc_pos]
+            dc_pos += 1u64
+            let coeffs: [f32; 64] = [0.0; 64]
+            coeffs[0] = dc_q.to_f32() * quant[0]
+            for k in 1..64u64 {
+                if ac_pos >= ac_values.len() { fail Error.Malformed }
+                let q = ac_values[ac_pos]
+                ac_pos += 1u64
+                let natural = ZIGZAG_SCAN[k]
+                coeffs[natural] = q.to_f32() * quant[natural]
+            }
+            inverse_dct8(mut coeffs)
+            let dy = 0u64
+            while dy < 8u64 {
+                let py = by * 8u64 + dy
+                if py < height {
+                    let dx = 0u64
+                    while dx < 8u64 {
+                        let px = bx * 8u64 + dx
+                        if px < width {
+                            plane[py * width + px] = coeffs[dy * 8u64 + dx]
+                        }
+                        dx += 1u64
+                    }
+                }
+                dy += 1u64
+            }
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    plane
+}
+
+priv fn encode_run_stream(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = input.len()
+    let i = 0u64
+    while i < n {
+        let run = 1u64
+        while i + run < n && input[i + run] == input[i] && run < 130u64 {
+            run += 1u64
+        }
+        if run >= 3u64 {
+            out.push((128u64 + run - 3u64).to_u8())
+            out.push(input[i])
+            i += run
+        } else {
+            let lit_start = i
+            let lit = 0u64
+            while i < n && lit < 128u64 {
+                if lit > 0u64 {
+                    let probe = 1u64
+                    while i + probe < n && input[i + probe] == input[i] && probe < 3u64 {
+                        probe += 1u64
+                    }
+                    if probe >= 3u64 { break }
+                }
+                i += 1u64
+                lit += 1u64
+            }
+            out.push((lit - 1u64).to_u8())
+            let j = 0u64
+            while j < lit {
+                out.push(input[lit_start + j])
+                j += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_run_stream(input: [u8], raw_size: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < input.len() {
+        let token = input[i]
+        i += 1u64
+        if token < 128u8 {
+            let len = token.to_u64() + 1u64
+            if len > input.len() - i { fail Error.Truncated }
+            if out.len() > raw_size || len > raw_size - out.len() { fail Error.CompressedSize }
+            let j = 0u64
+            while j < len {
+                out.push(input[i + j])
+                j += 1u64
+            }
+            i += len
+        } else {
+            let len = (token.to_u64() - 128u64) + 3u64
+            if i >= input.len() { fail Error.Truncated }
+            let b = input[i]
+            i += 1u64
+            if out.len() > raw_size || len > raw_size - out.len() { fail Error.CompressedSize }
+            let j = 0u64
+            while j < len {
+                out.push(b)
+                j += 1u64
+            }
+        }
+    }
+    if out.len() != raw_size { fail Error.CompressedSize }
+    out
+}
+
+priv fn alloc_zero_bytes(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < size {
+        out.push(0u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn dct_plane_count(groups: [DctGroup]) -> u64 {
+    let planes = 0u64
+    for g in groups {
+        match g.kind {
+            .Rgb => planes += 3u64,
+            .Single => planes += 1u64,
+        }
+    }
+    planes
+}
+
+priv fn dwa_compress(input: [u8], channels: [Channel], width: u32, height: u32, compression_level: f32) -> Vec<u8> fails { Error } {
+    let i = 0u64
+    while i < channels.len() {
+        if channels[i].x_sampling != 1 || channels[i].y_sampling != 1 { fail Error.Unsupported }
+        i += 1u64
+    }
+    let expected = block_raw_size(channels, width, height)?
+    if input.len() != expected { fail Error.Malformed }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_stride = layout_row_stride(channels, w)?
+    let quant = prepare_quant_steps(quant_scale_for_level(compression_level))
+    let unknown_raw: Vec<u8> = []
+    let rle_ordered: Vec<u8> = []
+    let dct_out = DctOutput.new()
+    write_f32_le(mut dct_out.dc_bytes, quant_scale_for_level(compression_level))
+    let ci = 0u64
+    while ci < channels.len() {
+        let ptype = channels[ci].pixel_type
+        let name = channels[ci].name
+        match classify_channel(ptype, name) {
+            .Unknown => {
+                let chunk = gather_channel_bytes(input, channels, ci, w, h)?
+                unknown_raw.push_bytes(chunk.view_of())
+            }
+            .Rle => {
+                let chunk = gather_channel_bytes(input, channels, ci, w, h)?
+                let bsize = channels[ci].pixel_type.byte_size()
+                let n = w * h
+                let j = 0u64
+                while j < bsize {
+                    let s = 0u64
+                    while s < n {
+                        rle_ordered.push(chunk[s * bsize + j])
+                        s += 1u64
+                    }
+                    j += 1u64
+                }
+            }
+            .LossyDct => {}
+        }
+        ci += 1u64
+    }
+    let groups = build_dct_groups(channels)
+    for g in groups {
+        match g.kind {
+            .Rgb => {
+                let r_prefix = channel_byte_prefix(channels, g.r) * w
+                let g_prefix = channel_byte_prefix(channels, g.g) * w
+                let b_prefix = channel_byte_prefix(channels, g.b) * w
+                let y_plane: Vec<f32> = []
+                let cb_plane: Vec<f32> = []
+                let cr_plane: Vec<f32> = []
+                let row = 0u64
+                while row < h {
+                    let row_base = row * row_stride
+                    let x = 0u64
+                    while x < w {
+                        let off_r = row_base + r_prefix + x * 2u64
+                        let off_g = row_base + g_prefix + x * 2u64
+                        let off_b = row_base + b_prefix + x * 2u64
+                        let rv = f32_from_half_bits(std.bytes.load_u16_le(input, off_r))
+                        let gv = f32_from_half_bits(std.bytes.load_u16_le(input, off_g))
+                        let bv = f32_from_half_bits(std.bytes.load_u16_le(input, off_b))
+                        let yy = 0.2126 * rv + 0.7152 * gv + 0.0722 * bv
+                        let cbv = -0.114572106 * rv - 0.385427894 * gv + 0.5 * bv
+                        let crv = 0.5 * rv - 0.454152908 * gv - 0.045847092 * bv
+                        y_plane.push(apply_nonlinear(yy))
+                        cb_plane.push(apply_nonlinear(cbv))
+                        cr_plane.push(apply_nonlinear(crv))
+                        x += 1u64
+                    }
+                    row += 1u64
+                }
+                encode_dct_plane(y_plane.view_of(), quant, w, h, mut dct_out)
+                encode_dct_plane(cb_plane.view_of(), quant, w, h, mut dct_out)
+                encode_dct_plane(cr_plane.view_of(), quant, w, h, mut dct_out)
+            }
+            .Single => {
+                let prefix = channel_byte_prefix(channels, g.r) * w
+                let plane: Vec<f32> = []
+                let row = 0u64
+                while row < h {
+                    let row_base = row * row_stride
+                    let x = 0u64
+                    while x < w {
+                        let off = row_base + prefix + x * 2u64
+                        let v = f32_from_half_bits(std.bytes.load_u16_le(input, off))
+                        plane.push(apply_nonlinear(v))
+                        x += 1u64
+                    }
+                    row += 1u64
+                }
+                encode_dct_plane(plane.view_of(), quant, w, h, mut dct_out)
+            }
+        }
+    }
+    let unknown_comp = zlib_compress(unknown_raw.view_of())
+    let ac_comp = zlib_compress(dct_out.ac_bytes.view_of())
+    let dc_comp = zlib_compress(dct_out.dc_bytes.view_of())
+    let rle_stream = encode_run_stream(rle_ordered.view_of())
+    let rle_comp = zlib_compress(rle_stream.view_of())
+    let out: Vec<u8> = []
+    write_u64_le(mut out, DWA_VERSION)
+    write_u64_le(mut out, unknown_raw.len())
+    write_u64_le(mut out, unknown_comp.len())
+    write_u64_le(mut out, ac_comp.len())
+    write_u64_le(mut out, dc_comp.len())
+    write_u64_le(mut out, rle_comp.len())
+    write_u64_le(mut out, rle_stream.len())
+    write_u64_le(mut out, rle_ordered.len())
+    write_u64_le(mut out, dct_out.ac_bytes.len())
+    write_u64_le(mut out, dct_out.dc_bytes.len())
+    write_u64_le(mut out, DWA_AC_DEFLATE)
+    out.push_bytes(unknown_comp.view_of())
+    out.push_bytes(ac_comp.view_of())
+    out.push_bytes(dc_comp.view_of())
+    out.push_bytes(rle_comp.view_of())
+    out
+}
+
+priv fn dwa_decompress(input: [u8], channels: [Channel], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    let i = 0u64
+    while i < channels.len() {
+        if channels[i].x_sampling != 1 || channels[i].y_sampling != 1 { fail Error.Unsupported }
+        i += 1u64
+    }
+    let expected_raw = block_raw_size(channels, width, height)?
+    if input.len() < DWA_HEADER_BYTES { fail Error.Truncated }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_stride = layout_row_stride(channels, w)?
+    let at = 0u64
+    let version = read_u64_le(input, mut at)?
+    let unknown_uncompressed_size = read_u64_le(input, mut at)?
+    let unknown_compressed_size = read_u64_le(input, mut at)?
+    let ac_compressed_size = read_u64_le(input, mut at)?
+    let dc_compressed_size = read_u64_le(input, mut at)?
+    let rle_compressed_size = read_u64_le(input, mut at)?
+    let rle_uncompressed_size = read_u64_le(input, mut at)?
+    let rle_raw_size = read_u64_le(input, mut at)?
+    let total_ac_uncompressed_count = read_u64_le(input, mut at)?
+    let total_dc_uncompressed_count = read_u64_le(input, mut at)?
+    let ac_compression = read_u64_le(input, mut at)?
+    if version != DWA_VERSION { fail Error.InvalidVersion }
+    match ac_compression {
+        DWA_AC_DEFLATE => {}
+        0 => fail Error.Unsupported,
+        _ => fail Error.Malformed,
+    }
+    let unknown_start = DWA_HEADER_BYTES
+    let unknown_end = match checked_add(unknown_start, unknown_compressed_size) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    let ac_end = match checked_add(unknown_end, ac_compressed_size) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    let dc_end = match checked_add(ac_end, dc_compressed_size) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    let rle_end = match checked_add(dc_end, rle_compressed_size) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    if input.len() < rle_end { fail Error.Truncated }
+    if input.len() > rle_end { fail Error.Malformed }
+    let n_samples = match checked_mul(w, h) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    let expected_unknown = 0u64
+    let expected_rle = 0u64
+    let ci = 0u64
+    while ci < channels.len() {
+        let ptype = channels[ci].pixel_type
+        let name = channels[ci].name
+        let ch_bytes = match checked_mul(n_samples, ptype.byte_size()) {
+            .Some(v) => v,
+            .None => fail Error.Overflow,
+        }
+        match classify_channel(ptype, name) {
+            .Unknown => {
+                expected_unknown = match checked_add(expected_unknown, ch_bytes) {
+                    .Some(v) => v,
+                    .None => fail Error.Overflow,
+                }
+            }
+            .Rle => {
+                expected_rle = match checked_add(expected_rle, ch_bytes) {
+                    .Some(v) => v,
+                    .None => fail Error.Overflow,
+                }
+            }
+            .LossyDct => {}
+        }
+        ci += 1u64
+    }
+    if unknown_uncompressed_size != expected_unknown { fail Error.CompressedSize }
+    if rle_raw_size != expected_rle { fail Error.CompressedSize }
+    if rle_raw_size == 0u64 {
+        if rle_uncompressed_size != 0u64 { fail Error.CompressedSize }
+    } else {
+        let max_rle_stream = match checked_add(rle_raw_size, rle_raw_size / 2u64 + 1024u64) {
+            .Some(v) => v,
+            .None => std.u64.MAX,
+        }
+        if rle_uncompressed_size > max_rle_stream { fail Error.CompressedSize }
+    }
+    let groups = build_dct_groups(channels)
+    let planes = dct_plane_count(groups.view_of())
+    let blocks_x = (w + 7u64) / 8u64
+    let blocks_y = (h + 7u64) / 8u64
+    let blocks_per_plane = match checked_mul(blocks_x, blocks_y) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    let total_blocks = match checked_mul(planes, blocks_per_plane) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    let total_ac_coeffs = match checked_mul(total_blocks, 63u64) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+    let max_dc_bytes = match checked_add(match checked_mul(total_blocks, 10u64) { .Some(v) => v, .None => std.u64.MAX }, 64u64) {
+        .Some(v) => v,
+        .None => std.u64.MAX,
+    }
+    if total_dc_uncompressed_count > max_dc_bytes { fail Error.CompressedSize }
+    let max_ac_bytes = match checked_add(match checked_mul(total_ac_coeffs, 16u64) { .Some(v) => v, .None => std.u64.MAX }, 64u64) {
+        .Some(v) => v,
+        .None => std.u64.MAX,
+    }
+    if total_ac_uncompressed_count > max_ac_bytes { fail Error.CompressedSize }
+    let unknown_comp = input[unknown_start..unknown_end]
+    let ac_comp = input[unknown_end..ac_end]
+    let dc_comp = input[ac_end..dc_end]
+    let rle_comp = input[dc_end..rle_end]
+    let unknown_raw = zlib_decompress(unknown_comp, unknown_uncompressed_size)?
+    let ac_raw = zlib_decompress(ac_comp, total_ac_uncompressed_count)?
+    let dc_raw = zlib_decompress(dc_comp, total_dc_uncompressed_count)?
+    let rle_stream = zlib_decompress(rle_comp, rle_uncompressed_size)?
+    let rle_ordered = decode_run_stream(rle_stream.view_of(), rle_raw_size)?
+    let dc_slice = dc_raw.view_of()
+    if dc_slice.len() < 4u64 { fail Error.Malformed }
+    let dc_at = 0u64
+    let scale = read_f32_le(dc_slice, mut dc_at)?
+    if !scale.is_finite() || scale <= 0.0 || scale > 1.0 { fail Error.Malformed }
+    let quant = prepare_quant_steps(scale)
+    let ac_slice = ac_raw.view_of()
+    let dc_values: Vec<i64> = []
+    let g = 0u64
+    while g < groups.len() {
+        let plane_count: u64 = match groups[g].kind {
+            .Rgb => 3u64,
+            .Single => 1u64,
+        }
+        let p = 0u64
+        while p < plane_count {
+            let prev = 0i64
+            let b = 0u64
+            while b < blocks_per_plane {
+                let u = read_varint64(dc_slice, mut dc_at)?
+                let diff = zigzag_decode_i64(u)
+                let val = prev + diff
+                dc_values.push(val)
+                prev = val
+                b += 1u64
+            }
+            p += 1u64
+        }
+        g += 1u64
+    }
+    if dc_at != dc_slice.len() { fail Error.Malformed }
+    let ac_values: Vec<i64> = []
+    let ac_at = 0u64
+    while ac_at < ac_slice.len() {
+        let run = read_varint64(ac_slice, mut ac_at)?
+        let zz = read_varint64(ac_slice, mut ac_at)?
+        let val = zigzag_decode_i64(zz)
+        if val == 0i64 { fail Error.Malformed }
+        if ac_values.len() > total_ac_coeffs || run > total_ac_coeffs - ac_values.len() { fail Error.CompressedSize }
+        let j = 0u64
+        while j < run {
+            ac_values.push(0i64)
+            j += 1u64
+        }
+        if ac_values.len() >= total_ac_coeffs { fail Error.CompressedSize }
+        ac_values.push(val)
+    }
+    if ac_values.len() > total_ac_coeffs { fail Error.CompressedSize }
+    if ac_values.len() < total_ac_coeffs {
+        ac_values.reserve(total_ac_coeffs - ac_values.len())
+        while ac_values.len() < total_ac_coeffs {
+            ac_values.push(0i64)
+        }
+    }
+    let out = alloc_zero_bytes(expected_raw)
+    let dc_view = dc_values.view_of()
+    let ac_view = ac_values.view_of()
+    let dc_pos = 0u64
+    let ac_pos = 0u64
+    let gi = 0u64
+    while gi < groups.len() {
+        let g = groups[gi]
+        match g.kind {
+            .Rgb => {
+                let y_plane = decode_dct_plane(dc_view, mut dc_pos, ac_view, mut ac_pos, quant, w, h)?
+                let cb_plane = decode_dct_plane(dc_view, mut dc_pos, ac_view, mut ac_pos, quant, w, h)?
+                let cr_plane = decode_dct_plane(dc_view, mut dc_pos, ac_view, mut ac_pos, quant, w, h)?
+                let r_prefix = channel_byte_prefix(channels, g.r) * w
+                let g_prefix = channel_byte_prefix(channels, g.g) * w
+                let b_prefix = channel_byte_prefix(channels, g.b) * w
+                let row = 0u64
+                while row < h {
+                    let row_base = row * row_stride
+                    let x = 0u64
+                    while x < w {
+                        let idx = row * w + x
+                        let yn = apply_linear(y_plane[idx])
+                        let cbn = apply_linear(cb_plane[idx])
+                        let crn = apply_linear(cr_plane[idx])
+                        let rv = yn + 1.5748 * crn
+                        let bv = yn + 1.8556 * cbn
+                        let gv = yn - 0.187324 * cbn - 0.468124 * crn
+                        store_u16_le_at(mut out, row_base + r_prefix + x * 2u64, half_bits_from_f32(sanitize_half_value(rv)))
+                        store_u16_le_at(mut out, row_base + g_prefix + x * 2u64, half_bits_from_f32(sanitize_half_value(gv)))
+                        store_u16_le_at(mut out, row_base + b_prefix + x * 2u64, half_bits_from_f32(sanitize_half_value(bv)))
+                        x += 1u64
+                    }
+                    row += 1u64
+                }
+            }
+            .Single => {
+                let plane = decode_dct_plane(dc_view, mut dc_pos, ac_view, mut ac_pos, quant, w, h)?
+                let prefix = channel_byte_prefix(channels, g.r) * w
+                let row = 0u64
+                while row < h {
+                    let row_base = row * row_stride
+                    let x = 0u64
+                    while x < w {
+                        let idx = row * w + x
+                        let v = sanitize_half_value(apply_linear(plane[idx]))
+                        store_u16_le_at(mut out, row_base + prefix + x * 2u64, half_bits_from_f32(v))
+                        x += 1u64
+                    }
+                    row += 1u64
+                }
+            }
+        }
+        gi += 1u64
+    }
+    let unknown_view = unknown_raw.view_of()
+    let unknown_pos = 0u64
+    let ci2 = 0u64
+    while ci2 < channels.len() {
+        let ptype = channels[ci2].pixel_type
+        let name = channels[ci2].name
+        if classify_channel(ptype, name) == .Unknown {
+            scatter_channel_bytes(mut out, channels, ci2, w, h, row_stride, unknown_view, unknown_pos)
+            unknown_pos += n_samples * ptype.byte_size()
+        }
+        ci2 += 1u64
+    }
+    if unknown_pos != expected_unknown { fail Error.CompressedSize }
+    let rle_view = rle_ordered.view_of()
+    let rle_base = 0u64
+    let ci3 = 0u64
+    while ci3 < channels.len() {
+        let ptype = channels[ci3].pixel_type
+        let name = channels[ci3].name
+        if classify_channel(ptype, name) == .Rle {
+            let bsize = ptype.byte_size()
+            let prefix = channel_byte_prefix(channels, ci3) * w
+            let row = 0u64
+            while row < h {
+                let row_base = row * row_stride + prefix
+                let x = 0u64
+                while x < w {
+                    let sample_idx = row * w + x
+                    let j = 0u64
+                    while j < bsize {
+                        let v = rle_view[rle_base + j * n_samples + sample_idx]
+                        out[row_base + x * bsize + j] = v
+                        j += 1u64
+                    }
+                    x += 1u64
+                }
+                row += 1u64
+            }
+            rle_base += n_samples * bsize
+        }
+        ci3 += 1u64
+    }
+    if rle_base != expected_rle { fail Error.CompressedSize }
+    out
+}
