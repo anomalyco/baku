@@ -1944,7 +1944,7 @@ priv fn dfc_strict_material_extras(raw: ba_blend.Value, mut out: ba_commands.dom
                     out.idprop_bytes.insert(key.clone(), move fallback_bytes)
                 }
             }
-        } else if ty == 0i64 && sub == 1i64 {
+        } else if ty == 0i64 {
             let _ = out.idprops.remove(key.clone())
             if out.idprop_bytes.get_cloned(key) is .None {
                 out.idprop_bytes.insert(key.clone(), dfc_idprop_bytes(member))

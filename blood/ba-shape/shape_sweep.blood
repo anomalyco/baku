@@ -398,15 +398,261 @@ priv fn sw_max_seam_roll(
     worst
 }
 
-priv fn sw_build_frames(
+priv fn sw_apply_frame_twist(
+    frames: [sw_Frame],
+    lengths: [f64],
+    total: f64,
+    seam_frac: [f64],
+    seam: f64,
+    twist_rad: f64,
+    twists_deg: [f32],
+) -> Vec<sw_Frame> {
+    let n = frames.len()
+    let out = Vec.with_capacity<sw_Frame>(n)
+    for i in 0u64..n {
+        let angle = if twists_deg.len() > 0u64 {
+            ba_shape.f64_to_rad(twists_deg[i].to_f64()) - seam * seam_frac[i]
+        } else {
+            twist_rad * (lengths[i] / total) - seam * seam_frac[i]
+        }
+        let sc = std.f64.sin_cos(angle)
+        let s = sc.0
+        let c = sc.1
+        let fr = frames[i]
+        let u_rot = math.DVec3.add(math.DVec3.scale(fr.u, c), math.DVec3.scale(fr.v, s))
+        let v_rot = math.DVec3.sub(math.DVec3.scale(fr.v, c), math.DVec3.scale(fr.u, s))
+        out.push(sw_Frame { u: u_rot, v: v_rot, t: fr.t })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct sw_SpanTri {
+    priv idx: [u32; 3] = [0u32, 0u32, 0u32]
+    priv lo: f64 = 0.0f64
+    priv hi: f64 = 0.0f64
+    priv min_x: f64 = 0.0f64
+    priv max_x: f64 = 0.0f64
+    priv min_y: f64 = 0.0f64
+    priv max_y: f64 = 0.0f64
+    priv min_z: f64 = 0.0f64
+    priv max_z: f64 = 0.0f64
+}
+
+priv fn sw_proj2(p: math.DVec3, drop_axis: u64) -> math.DVec2 {
+    if drop_axis == 0u64 {
+        math.DVec2.new(p.y, p.z)
+    } else if drop_axis == 1u64 {
+        math.DVec2.new(p.x, p.z)
+    } else {
+        math.DVec2.new(p.x, p.y)
+    }
+}
+
+priv fn sw_orient2(a: math.DVec2, b: math.DVec2, c: math.DVec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn sw_seg2_cross(a: math.DVec2, b: math.DVec2, c: math.DVec2, d: math.DVec2, eps: f64) -> bool {
+    let o1 = sw_orient2(a, b, c)
+    let o2 = sw_orient2(a, b, d)
+    let o3 = sw_orient2(c, d, a)
+    let o4 = sw_orient2(c, d, b)
+    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
+        && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+}
+
+priv fn sw_pt_in_tri2(p: math.DVec2, a: math.DVec2, b: math.DVec2, c: math.DVec2, eps: f64) -> bool {
+    let o1 = sw_orient2(a, b, p)
+    let o2 = sw_orient2(b, c, p)
+    let o3 = sw_orient2(c, a, p)
+    (o1 > eps && o2 > eps && o3 > eps) || (o1 < -eps && o2 < -eps && o3 < -eps)
+}
+
+priv fn sw_seg_tri_hit(p0: math.DVec3, p1: math.DVec3, a: math.DVec3, b: math.DVec3, c: math.DVec3) -> bool {
+    let d = math.DVec3.sub(p1, p0)
+    let e1 = math.DVec3.sub(b, a)
+    let e2 = math.DVec3.sub(c, a)
+    let n = math.DVec3.cross(e1, e2)
+    let dlen = math.DVec3.length(d)
+    let nlen = math.DVec3.length(n)
+    let scale = dlen * nlen
+    if !(scale > 0.0f64 && std.f64.is_finite(scale)) {
+        return false
+    }
+    let h = math.DVec3.cross(d, e2)
+    let det = math.DVec3.dot(e1, h)
+    if std.f64.abs(det) <= 1e-12f64 * scale {
+        let s = math.DVec3.sub(p0, a)
+        let tri_span = std.f64.max(dlen, std.f64.max(math.DVec3.length(e1), math.DVec3.length(e2)))
+        if std.f64.abs(math.DVec3.dot(s, n)) > 1e-12f64 * nlen * tri_span {
+            return false
+        }
+        let ax = std.f64.abs(n.x)
+        let ay = std.f64.abs(n.y)
+        let az = std.f64.abs(n.z)
+        let drop_axis = if ax >= ay && ax >= az { 0u64 } else if ay >= az { 1u64 } else { 2u64 }
+        let q0 = sw_proj2(p0, drop_axis)
+        let q1 = sw_proj2(p1, drop_axis)
+        let ta = sw_proj2(a, drop_axis)
+        let tb = sw_proj2(b, drop_axis)
+        let tc = sw_proj2(c, drop_axis)
+        let eps2 = 1e-12f64 * tri_span * tri_span
+        return sw_seg2_cross(q0, q1, ta, tb, eps2)
+            || sw_seg2_cross(q0, q1, tb, tc, eps2)
+            || sw_seg2_cross(q0, q1, tc, ta, eps2)
+            || sw_pt_in_tri2(q0, ta, tb, tc, eps2)
+            || sw_pt_in_tri2(q1, ta, tb, tc, eps2)
+    }
+    let inv = 1.0f64 / det
+    let s = math.DVec3.sub(p0, a)
+    let u = inv * math.DVec3.dot(s, h)
+    if u < -1e-12f64 || u > 1.0f64 + 1e-12f64 {
+        return false
+    }
+    let q = math.DVec3.cross(s, e1)
+    let v = inv * math.DVec3.dot(d, q)
+    if v < -1e-12f64 || u + v > 1.0f64 + 1e-12f64 {
+        return false
+    }
+    let t = inv * math.DVec3.dot(e2, q)
+    let seg_interior = t > 1e-12f64 && t < 1.0f64 - 1e-12f64
+    let tri_interior = u > 1e-12f64 && v > 1e-12f64 && u + v < 1.0f64 - 1e-12f64
+    let seg_closed = t >= -1e-12f64 && t <= 1.0f64 + 1e-12f64
+    seg_interior || (seg_closed && tri_interior)
+}
+
+priv fn sw_tri_has(t: [u32; 3], v: u32) -> bool {
+    t[0] == v || t[1] == v || t[2] == v
+}
+
+priv fn sw_tri_pair_hit(positions: [[f32; 3]], t1: [u32; 3], t2: [u32; 3]) -> bool {
+    let shared = 0u64
+    if sw_tri_has(t2, t1[0]) { shared += 1u64 }
+    if sw_tri_has(t2, t1[1]) { shared += 1u64 }
+    if sw_tri_has(t2, t1[2]) { shared += 1u64 }
+    if shared >= 2u64 {
+        return false
+    }
+    let a1 = ba_shape.dv3_from_arr(positions[t1[0].to_u64()])
+    let b1 = ba_shape.dv3_from_arr(positions[t1[1].to_u64()])
+    let c1 = ba_shape.dv3_from_arr(positions[t1[2].to_u64()])
+    let a2 = ba_shape.dv3_from_arr(positions[t2[0].to_u64()])
+    let b2 = ba_shape.dv3_from_arr(positions[t2[1].to_u64()])
+    let c2 = ba_shape.dv3_from_arr(positions[t2[2].to_u64()])
+    let edges: [[u64; 2]; 3] = [[0u64, 1u64], [1u64, 2u64], [2u64, 0u64]]
+    for ei in 0u64..3u64 {
+        let u1 = t1[edges[ei][0]]
+        let v1 = t1[edges[ei][1]]
+        if !sw_tri_has(t2, u1) && !sw_tri_has(t2, v1) {
+            if sw_seg_tri_hit(ba_shape.dv3_from_arr(positions[u1.to_u64()]), ba_shape.dv3_from_arr(positions[v1.to_u64()]), a2, b2, c2) {
+                return true
+            }
+        }
+        let u2 = t2[edges[ei][0]]
+        let v2 = t2[edges[ei][1]]
+        if !sw_tri_has(t1, u2) && !sw_tri_has(t1, v2) {
+            if sw_seg_tri_hit(ba_shape.dv3_from_arr(positions[u2.to_u64()]), ba_shape.dv3_from_arr(positions[v2.to_u64()]), a1, b1, c1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sw_make_span_tri(positions: [[f32; 3]], idx: [u32; 3], origin: math.DVec3, axis: math.DVec3) -> sw_SpanTri {
+    let a = ba_shape.dv3_from_arr(positions[idx[0].to_u64()])
+    let b = ba_shape.dv3_from_arr(positions[idx[1].to_u64()])
+    let c = ba_shape.dv3_from_arr(positions[idx[2].to_u64()])
+    let pa = math.DVec3.dot(math.DVec3.sub(a, origin), axis)
+    let pb = math.DVec3.dot(math.DVec3.sub(b, origin), axis)
+    let pc = math.DVec3.dot(math.DVec3.sub(c, origin), axis)
+    sw_SpanTri {
+        idx: idx,
+        lo: std.f64.min(pa, std.f64.min(pb, pc)),
+        hi: std.f64.max(pa, std.f64.max(pb, pc)),
+        min_x: std.f64.min(a.x, std.f64.min(b.x, c.x)),
+        max_x: std.f64.max(a.x, std.f64.max(b.x, c.x)),
+        min_y: std.f64.min(a.y, std.f64.min(b.y, c.y)),
+        max_y: std.f64.max(a.y, std.f64.max(b.y, c.y)),
+        min_z: std.f64.min(a.z, std.f64.min(b.z, c.z)),
+        max_z: std.f64.max(a.z, std.f64.max(b.z, c.z)),
+    }
+}
+
+priv fn sw_closed_spans_self_intersect(
+    positions: [[f32; 3]],
+    points: [math.Vec3],
+    starts: [u32],
+    sides: u64,
+) -> bool {
+    for p in positions {
+        if !(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])) {
+            return false
+        }
+    }
+    let m = starts.len()
+    let count = sides.to_u32()
+    let boxes = Vec.with_capacity<sw_SpanTri>(sides * 2u64)
+    for i in 0u64..m {
+        let j = (i + 1u64) % m
+        let origin = ba_shape.dv3_from_f32(points[i])
+        let seg = math.DVec3.sub(ba_shape.dv3_from_f32(points[j]), origin)
+        let slen = math.DVec3.length(seg)
+        let axis = if slen > 0.0f64 && std.f64.is_finite(slen) {
+            sw_initial_frame_d(math.DVec3.scale(seg, 1.0f64 / slen)).0
+        } else {
+            math.DVec3.new(1.0f64, 0.0f64, 0.0f64)
+        }
+        let a = starts[i]
+        let b = starts[j]
+        boxes.clear()
+        let g_lo = std.f64.INFINITY
+        let g_hi = std.f64.NEG_INFINITY
+        for k in 0u32..count {
+            let l = (k + 1u32) % count
+            let t1 = sw_make_span_tri(positions, [a + k, a + l, b + l], origin, axis)
+            let t2 = sw_make_span_tri(positions, [a + k, b + l, b + k], origin, axis)
+            g_lo = std.f64.min(g_lo, std.f64.min(t1.lo, t2.lo))
+            g_hi = std.f64.max(g_hi, std.f64.max(t1.hi, t2.hi))
+            boxes.push(t1)
+            boxes.push(t2)
+        }
+        let eps = 1e-12f64 * std.f64.max(slen, std.f64.max(0.0f64, g_hi - g_lo))
+        boxes.sort_by { x, y =>
+            if x.lo < y.lo { Ordering.Less } else if x.lo > y.lo { Ordering.Greater } else { Ordering.Equal }
+        }
+        let nb = boxes.len()
+        for p in 0u64..nb {
+            let bp = boxes[p]
+            for q in (p + 1u64)..nb {
+                let bq = boxes[q]
+                if bq.lo > bp.hi + eps {
+                    break
+                }
+                if bp.max_x + eps < bq.min_x || bq.max_x + eps < bp.min_x
+                    || bp.max_y + eps < bq.min_y || bq.max_y + eps < bp.min_y
+                    || bp.max_z + eps < bq.min_z || bq.max_z + eps < bp.min_z
+                {
+                    continue
+                }
+                if sw_tri_pair_hit(positions, bp.idx, bq.idx) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn sw_build_frame_candidates(
     path: [math.Vec3],
     closed: bool,
     twist_deg: f32,
     twists_deg: [f32],
     up: Option<[f32; 3]>,
-    ring_sides: u64,
     label: str,
-) -> Vec<sw_Frame> fails { ba_shape.ShapeError } {
+) -> Vec<Vec<sw_Frame>> fails { ba_shape.ShapeError } {
     let n = path.len()
     if n < 2u64 {
         fail ba_shape.err("the ${label} has fewer than 2 distinct points | fix: pass at least 2")
@@ -613,142 +859,91 @@ priv fn sw_build_frames(
             seam_frac[i] = lengths[i] / total
         }
     }
+    let twist_rad = ba_shape.f64_to_rad(twist_deg.to_f64())
+    if closed && used_up {
+        let last_i = (anchor_idx + n - 1u64) % n
+        let uv_ret = sw_step_up_frame(
+            frames[last_i].u,
+            frames[last_i].t,
+            tangents[anchor_idx],
+            up_dir,
+        )
+        let u_ret = uv_ret.0
+        let u_a = frames[anchor_idx].u
+        let t_a = tangents[anchor_idx]
+        let raw_seam = std.f64.atan2(
+            math.DVec3.dot(t_a, math.DVec3.cross(u_a, u_ret)),
+            math.DVec3.dot(u_a, u_ret),
+        )
+        let b_frames = Vec.filled<sw_Frame>(n, sw_Frame {})
+        b_frames[anchor_idx] = frames[anchor_idx]
+        for step in 1u64..n {
+            let prev_i = (anchor_idx + step - 1u64) % n
+            let cur_i = (anchor_idx + step) % n
+            let prev = b_frames[prev_i]
+            let uv = sw_transport_frame_d(prev.u, prev.t, tangents[cur_i])
+            b_frames[cur_i] = sw_Frame { u: uv.0, v: uv.1, t: tangents[cur_i] }
+        }
+        let b_end = sw_transport_frame_d(b_frames[last_i].u, b_frames[last_i].t, t_a).0
+        let b_seam = std.f64.atan2(
+            math.DVec3.dot(t_a, math.DVec3.cross(u_a, b_end)),
+            math.DVec3.dot(u_a, b_end),
+        )
+        let uni_frac = Vec.filled<f64>(n, 0.0f64)
+        let nf = n.to_f64()
+        for step in 1u64..n {
+            uni_frac[(anchor_idx + step) % n] = step.to_f64() / nf
+        }
+        let cands = Vec.with_capacity<Vec<sw_Frame>>(6u64)
+        if std.f64.abs(raw_seam) <= 1e-9f64 {
+            // Prefer exact projected-up frames when they do not fold any span.
+            cands.push(sw_apply_frame_twist(frames.view_of(), lengths.view_of(), total, seam_frac.view_of(), 0.0f64, twist_rad, twists_deg))
+            cands.push(sw_apply_frame_twist(b_frames.view_of(), lengths.view_of(), total, seam_frac.view_of(), b_seam, twist_rad, twists_deg))
+            cands.push(sw_apply_frame_twist(b_frames.view_of(), lengths.view_of(), total, uni_frac.view_of(), b_seam, twist_rad, twists_deg))
+        } else {
+            let alt = if raw_seam > 0.0f64 { raw_seam - std.f64.TAU } else { raw_seam + std.f64.TAU }
+            let r_raw = sw_max_seam_roll(frames.view_of(), tangents.view_of(), seam_frac.view_of(), raw_seam)
+            let r_alt = sw_max_seam_roll(frames.view_of(), tangents.view_of(), seam_frac.view_of(), alt)
+            let r_barc = sw_max_seam_roll(b_frames.view_of(), tangents.view_of(), seam_frac.view_of(), b_seam)
+            let order: Vec<(f64, u64)> = [(r_raw, 0u64), (r_alt, 1u64), (r_barc, 2u64)]
+            order.sort_by { x, y =>
+                if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater }
+                else if x.1 < y.1 { Ordering.Less } else if x.1 > y.1 { Ordering.Greater }
+                else { Ordering.Equal }
+            }
+            for item in order {
+                if item.1 == 0u64 {
+                    cands.push(sw_apply_frame_twist(frames.view_of(), lengths.view_of(), total, seam_frac.view_of(), raw_seam, twist_rad, twists_deg))
+                } else if item.1 == 1u64 {
+                    cands.push(sw_apply_frame_twist(frames.view_of(), lengths.view_of(), total, seam_frac.view_of(), alt, twist_rad, twists_deg))
+                } else {
+                    cands.push(sw_apply_frame_twist(b_frames.view_of(), lengths.view_of(), total, seam_frac.view_of(), b_seam, twist_rad, twists_deg))
+                }
+            }
+            cands.push(sw_apply_frame_twist(b_frames.view_of(), lengths.view_of(), total, uni_frac.view_of(), b_seam, twist_rad, twists_deg))
+        }
+        if std.f64.abs(b_seam) > 1e-9f64 {
+            let b_alt = if b_seam > 0.0f64 { b_seam - std.f64.TAU } else { b_seam + std.f64.TAU }
+            cands.push(sw_apply_frame_twist(b_frames.view_of(), lengths.view_of(), total, seam_frac.view_of(), b_alt, twist_rad, twists_deg))
+            cands.push(sw_apply_frame_twist(b_frames.view_of(), lengths.view_of(), total, uni_frac.view_of(), b_alt, twist_rad, twists_deg))
+        }
+        return cands
+    }
     let seam = 0.0f64
     if closed {
-        if used_up {
-            let last_i = (anchor_idx + n - 1u64) % n
-            let uv_ret = sw_step_up_frame(
-                frames[last_i].u,
-                frames[last_i].t,
-                tangents[anchor_idx],
-                up_dir,
-            )
-            let u_ret = uv_ret.0
-            let u_a = frames[anchor_idx].u
-            let t_a = tangents[anchor_idx]
-            let raw_seam = std.f64.atan2(
-                math.DVec3.dot(t_a, math.DVec3.cross(u_a, u_ret)),
-                math.DVec3.dot(u_a, u_ret),
-            )
-            let fold_limit = if ring_sides >= 3u64 {
-                std.f64.PI - std.f64.TAU / ring_sides.to_f64()
-            } else {
-                std.f64.PI
-            }
-            let best_seam = 0.0f64
-            let best_roll = 0.0f64
-            let has_seam = std.f64.abs(raw_seam) > 1e-9f64
-            if has_seam {
-                let alt = if raw_seam > 0.0f64 {
-                    raw_seam - std.f64.TAU
-                } else {
-                    raw_seam + std.f64.TAU
-                }
-                let roll_raw = sw_max_seam_roll(
-                    frames.view_of(),
-                    tangents.view_of(),
-                    seam_frac.view_of(),
-                    raw_seam,
-                )
-                let roll_alt = sw_max_seam_roll(
-                    frames.view_of(),
-                    tangents.view_of(),
-                    seam_frac.view_of(),
-                    alt,
-                )
-                if roll_alt < roll_raw {
-                    best_seam = alt
-                    best_roll = roll_alt
-                } else {
-                    best_seam = raw_seam
-                    best_roll = roll_raw
-                }
-            } else {
-                best_roll = sw_max_seam_roll(
-                    frames.view_of(),
-                    tangents.view_of(),
-                    seam_frac.view_of(),
-                    0.0f64,
-                )
-            }
-            if has_seam || best_roll >= fold_limit {
-                let b_frames = Vec.filled<sw_Frame>(n, sw_Frame {})
-                b_frames[anchor_idx] = frames[anchor_idx]
-                for step in 1u64..n {
-                    let prev_i = (anchor_idx + step - 1u64) % n
-                    let cur_i = (anchor_idx + step) % n
-                    let prev = b_frames[prev_i]
-                    let uv = sw_transport_frame_d(prev.u, prev.t, tangents[cur_i])
-                    b_frames[cur_i] = sw_Frame { u: uv.0, v: uv.1, t: tangents[cur_i] }
-                }
-                let b_end = sw_transport_frame_d(b_frames[last_i].u, b_frames[last_i].t, t_a).0
-                let b_seam = std.f64.atan2(
-                    math.DVec3.dot(t_a, math.DVec3.cross(u_a, b_end)),
-                    math.DVec3.dot(u_a, b_end),
-                )
-                let roll_b_arc = sw_max_seam_roll(
-                    b_frames.view_of(),
-                    tangents.view_of(),
-                    seam_frac.view_of(),
-                    b_seam,
-                )
-                if roll_b_arc < best_roll {
-                    frames = b_frames.clone()
-                    best_seam = b_seam
-                    best_roll = roll_b_arc
-                }
-                if best_roll >= fold_limit {
-                    let uni_frac = Vec.filled<f64>(n, 0.0f64)
-                    let nf = n.to_f64()
-                    for step in 1u64..n {
-                        uni_frac[(anchor_idx + step) % n] = step.to_f64() / nf
-                    }
-                    let roll_b_uni = sw_max_seam_roll(
-                        b_frames.view_of(),
-                        tangents.view_of(),
-                        uni_frac.view_of(),
-                        b_seam,
-                    )
-                    if roll_b_uni < best_roll {
-                        frames = b_frames
-                        seam_frac = uni_frac
-                        best_seam = b_seam
-                        best_roll = roll_b_uni
-                    }
-                }
-                if best_roll >= fold_limit {
-                    fail ba_shape.err("closed path twists too sharply across one span for ${ring_sides} sides | fix: add intermediate path points or increase segments")
-                }
-            }
-            seam = best_seam
-        } else {
-            let last = frames[n - 1u64]
-            let uv_end = sw_transport_frame_d(last.u, last.t, tangents[0])
-            let u_end = uv_end.0
-            let u0 = frames[0].u
-            let t0 = tangents[0]
-            seam = std.f64.atan2(
-                math.DVec3.dot(t0, math.DVec3.cross(u0, u_end)),
-                math.DVec3.dot(u0, u_end),
-            )
-        }
+        let last = frames[n - 1u64]
+        let uv_end = sw_transport_frame_d(last.u, last.t, tangents[0])
+        let u_end = uv_end.0
+        let u0 = frames[0].u
+        let t0 = tangents[0]
+        seam = std.f64.atan2(
+            math.DVec3.dot(t0, math.DVec3.cross(u0, u_end)),
+            math.DVec3.dot(u0, u_end),
+        )
     }
-    let twist_rad = ba_shape.f64_to_rad(twist_deg.to_f64())
-    for i in 0u64..n {
-        let angle = if twists_deg.len() > 0u64 {
-            ba_shape.f64_to_rad(twists_deg[i].to_f64()) - seam * seam_frac[i]
-        } else {
-            twist_rad * (lengths[i] / total) - seam * seam_frac[i]
-        }
-        let sc = std.f64.sin_cos(angle)
-        let s = sc.0
-        let c = sc.1
-        let fr = frames[i]
-        let u_rot = math.DVec3.add(math.DVec3.scale(fr.u, c), math.DVec3.scale(fr.v, s))
-        let v_rot = math.DVec3.sub(math.DVec3.scale(fr.v, c), math.DVec3.scale(fr.u, s))
-        frames[i] = sw_Frame { u: u_rot, v: v_rot, t: fr.t }
-    }
-    frames
+    let out = Vec.with_capacity<Vec<sw_Frame>>(1u64)
+    out.push(sw_apply_frame_twist(frames.view_of(), lengths.view_of(), total, seam_frac.view_of(), seam, twist_rad, twists_deg))
+    out
 }
 
 priv fn sw_apex_counts(
@@ -990,7 +1185,7 @@ pub fn build_tube_core(
         fail ba_shape.err("the tube has no point with a positive radius | fix: give at least one path point a radius above 0")
     }
     let no_twists = Vec.with_capacity<f32>(0u64)
-    let frames = sw_build_frames(points.view_of(), closed, 0.0f32, no_twists.view_of(), up, segs, "path")?
+    let frame_cands = sw_build_frame_candidates(points.view_of(), closed, 0.0f32, no_twists.view_of(), up, "path")?
     let do_start = !closed && caps && !is_apex[0]
     let do_end = !closed && caps && !is_apex[m - 1u64]
     let counts = sw_apex_counts(is_apex.view_of(), segs, closed, do_start, do_end, "tube")?
@@ -998,29 +1193,43 @@ pub fn build_tube_core(
     let total_tris = counts.1
     let positions = Vec.with_capacity<[f32; 3]>(verts)
     let starts = Vec.with_capacity<u32>(m)
-    for i in 0u64..m {
-        starts.push(positions.len().to_u32())
-        if is_apex[i] {
-            let p = points[i]
-            positions.push([p.x, p.y, p.z])
-        } else {
-            let fr = frames[i]
-            let center = ba_shape.dv3_from_f32(points[i])
-            let rx = radii[i][0].to_f64()
-            let ry = radii[i][1].to_f64()
-            for j in 0u64..segs {
-                let angle = std.f64.TAU * j.to_f64() / segs.to_f64()
-                let sc = std.f64.sin_cos(angle)
-                let s = sc.0
-                let c = sc.1
-                let radial = math.DVec3.add(
-                    math.DVec3.scale(fr.u, c * rx),
-                    math.DVec3.scale(fr.v, s * ry),
-                )
-                let q = math.DVec3.add(center, radial)
-                positions.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32()])
+    let check_spans = frame_cands.len() > 1u64
+    let chosen = false
+    for ci in 0u64..frame_cands.len() {
+        let frames = frame_cands[ci].view_of()
+        positions.clear()
+        starts.clear()
+        for i in 0u64..m {
+            starts.push(positions.len().to_u32())
+            if is_apex[i] {
+                let p = points[i]
+                positions.push([p.x, p.y, p.z])
+            } else {
+                let fr = frames[i]
+                let center = ba_shape.dv3_from_f32(points[i])
+                let rx = radii[i][0].to_f64()
+                let ry = radii[i][1].to_f64()
+                for j in 0u64..segs {
+                    let angle = std.f64.TAU * j.to_f64() / segs.to_f64()
+                    let sc = std.f64.sin_cos(angle)
+                    let s = sc.0
+                    let c = sc.1
+                    let radial = math.DVec3.add(
+                        math.DVec3.scale(fr.u, c * rx),
+                        math.DVec3.scale(fr.v, s * ry),
+                    )
+                    let q = math.DVec3.add(center, radial)
+                    positions.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32()])
+                }
             }
         }
+        if !check_spans || !sw_closed_spans_self_intersect(positions.view_of(), points.view_of(), starts.view_of(), segs) {
+            chosen = true
+            break
+        }
+    }
+    if !chosen {
+        fail ba_shape.err("closed tube folds across a single span | fix: add intermediate path points, increase segments, or adjust up")
     }
     let indices = Vec.with_capacity<[u32; 3]>(total_tris)
     sw_push_apex_spans(mut indices, starts.view_of(), is_apex.view_of(), closed, segs, "path")?
@@ -1423,7 +1632,7 @@ pub fn build_sweep_core(
     if !any_full {
         fail ba_shape.err("the sweep has no point with a non-zero scale | fix: give at least one path point a positive scale")
     }
-    let frames = sw_build_frames(points.view_of(), closed, twist_deg, twists.view_of(), up, n, "path")?
+    let frame_cands = sw_build_frame_candidates(points.view_of(), closed, twist_deg, twists.view_of(), up, "path")?
     let do_start = !closed && caps && !is_apex[0]
     let do_end = !closed && caps && !is_apex[m - 1u64]
     let counts = sw_apex_counts(is_apex.view_of(), n, closed, do_start, do_end, "sweep")?
@@ -1431,26 +1640,40 @@ pub fn build_sweep_core(
     let total_tris = counts.1
     let positions = Vec.with_capacity<[f32; 3]>(verts)
     let starts = Vec.with_capacity<u32>(m)
-    for i in 0u64..m {
-        starts.push(positions.len().to_u32())
-        if is_apex[i] {
-            let p = points[i]
-            positions.push([p.x, p.y, p.z])
-        } else {
-            let fr = frames[i]
-            let center = ba_shape.dv3_from_f32(points[i])
-            let sx = scales[i][0].to_f64()
-            let sy = scales[i][1].to_f64()
-            for pi in 0u64..n {
-                let p = profile[pi]
-                let local = math.DVec3.add(
-                    math.DVec3.scale(fr.u, p[0].to_f64() * sx),
-                    math.DVec3.scale(fr.v, p[1].to_f64() * sy),
-                )
-                let q = math.DVec3.add(center, local)
-                positions.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32()])
+    let check_spans = frame_cands.len() > 1u64
+    let chosen = false
+    for ci in 0u64..frame_cands.len() {
+        let frames = frame_cands[ci].view_of()
+        positions.clear()
+        starts.clear()
+        for i in 0u64..m {
+            starts.push(positions.len().to_u32())
+            if is_apex[i] {
+                let p = points[i]
+                positions.push([p.x, p.y, p.z])
+            } else {
+                let fr = frames[i]
+                let center = ba_shape.dv3_from_f32(points[i])
+                let sx = scales[i][0].to_f64()
+                let sy = scales[i][1].to_f64()
+                for pi in 0u64..n {
+                    let p = profile[pi]
+                    let local = math.DVec3.add(
+                        math.DVec3.scale(fr.u, p[0].to_f64() * sx),
+                        math.DVec3.scale(fr.v, p[1].to_f64() * sy),
+                    )
+                    let q = math.DVec3.add(center, local)
+                    positions.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32()])
+                }
             }
         }
+        if !check_spans || !sw_closed_spans_self_intersect(positions.view_of(), points.view_of(), starts.view_of(), n) {
+            chosen = true
+            break
+        }
+    }
+    if !chosen {
+        fail ba_shape.err("closed sweep folds across a single span | fix: add intermediate path points, simplify twist, or adjust up")
     }
     let indices = Vec.with_capacity<[u32; 3]>(total_tris)
     sw_push_apex_spans(mut indices, starts.view_of(), is_apex.view_of(), closed, n, "path")?

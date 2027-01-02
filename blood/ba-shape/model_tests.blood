@@ -2481,22 +2481,60 @@ test "model closed up tube falls back to transport without self-intersection" {
         [1.0f32, 1.0f32, 2.0f32],
         [2.0f32, 0.0f32, -2.0f32],
     ]
-    for segs in [3u64, 4u64, 8u64] {
-        let g = ba_shape.model.tube(
-            path,
-            ba_shape.model.TubeOptions {
-                radius: 0.0625f32,
-                segments: segs,
-                closed: true,
-                up: .Some([0.0f32, 0.0f32, 1.0f32]),
-            },
-        )?
-        let rep = ba_shape.topology.inspect_geometry(g)?
-        assert rep.watertight
-        assert rep.consistent_winding
-        assert rep.euler == 0i64
-        assert mt_count_disjoint_tri_hits(g) == 0u64
+    let path_d: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 2.0f32, 1.0f32],
+        [1.0f32, 0.0f32, -1.0f32],
+    ]
+    let path_a: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 1.0f32],
+        [-1.0f32, 4.0f32, -3.0f32],
+        [1.0f32, 0.0f32, -1.0f32],
+    ]
+    let path_b: [[f32; 3]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    let cases: [([[f32; 3]; 4], [f32; 3]); 4] = [
+        (path, [0.0f32, 0.0f32, 1.0f32]),
+        (path_d, [0.0f32, 0.0f32, 1.0f32]),
+        (path_a, [0.0f32, 0.0f32, 1.0f32]),
+        (path_b, [4.0f32, 0.0f32, 1.0f32]),
+    ]
+    for item in cases {
+        for segs in [3u64, 4u64, 8u64] {
+            let g = ba_shape.model.tube(
+                item.0,
+                ba_shape.model.TubeOptions {
+                    radius: 0.0625f32,
+                    segments: segs,
+                    closed: true,
+                    up: .Some(item.1),
+                },
+            )?
+            let rep = ba_shape.topology.inspect_geometry(g)?
+            assert rep.watertight
+            assert rep.consistent_winding
+            assert rep.euler == 0i64
+            assert mt_count_disjoint_tri_hits(g) == 0u64
+        }
     }
+    // Unresolvable 180-deg-per-span twist on a closed 3-sided loop must be rejected.
+    let tri_prof: [[f32; 2]; 3] = [[0.1f32, 0.0f32], [-0.05f32, 0.0866f32], [-0.05f32, -0.0866f32]]
+    let tri_path: [[f32; 3]; 3] = [[1.0f32, 0.0f32, 0.0f32], [-0.5f32, 0.866f32, 0.0f32], [-0.5f32, -0.866f32, 0.0f32]]
+    mt_reject_geom(try ba_shape.model.sweep_with(
+        tri_prof,
+        tri_path,
+        ba_shape.model.SweepOptions {
+            twists_deg: [0.0f32, 180.0f32, 0.0f32],
+            closed: true,
+            up: .Some([0.0f32, 0.0f32, 1.0f32]),
+        },
+    ))
 }
 
 test "model extrude_2d rejects bevel that flattens one axis at float32 precision" {

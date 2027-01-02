@@ -272,7 +272,7 @@ test "object-valued gltf2_extras canonicalizes to JSON string and round-trips" {
     }
 }
 
-priv fn host_find_extras_loc(saved: [u8]) -> Option<(u64, u64, u64, u64, i64)> {
+priv fn host_find_extras_loc(saved: [u8]) -> Option<(u64, u64, u64, u64, i64, u64)> {
     let .Ok(owned) = ba_blend.BlendOwned.parse(saved) else { return .None }
     let view = ba_blend.BlendOwned.as_view(owned)
     let ids = ba_blend.Blend.ids(view, "MA")
@@ -283,7 +283,9 @@ priv fn host_find_extras_loc(saved: [u8]) -> Option<(u64, u64, u64, u64, i64)> {
                     for member in props.list("data.group") {
                         if member.ty == "IDProperty" && member.string("name") == "gltf2_extras" {
                             if member.field("len") is .Some(lf) {
-                                return .Some((id.old, member.old, lf.offset, member.ptr("data.pointer"), member.int("len")))
+                                if member.field("subtype") is .Some(sf) {
+                                    return .Some((id.old, member.old, lf.offset, member.ptr("data.pointer"), member.int("len"), sf.offset))
+                                }
                             }
                         }
                     }
@@ -349,5 +351,18 @@ test "host blend reload quarantines truncated len and invalid utf8 material gltf
         assert ba_commands.assets.scene.validate_gltf_material_extras(re_utf8, ref_model).is_err()
         assert re_utf8.create(ba_commands.dom.Kind.Material, "Touch").is_ok()
         assert encode_cmd_engine_blend_rooted(re_utf8, false, .None).is_err()
+
+        // 3. Unsupported string subtype = 2 with truncated len = 3 must be quarantined too.
+        let .Ok(owned_sub) = ba_blend.BlendOwned.parse(saved.view_of()) else { assert false; return }
+        let sub_patch: [u8; 1] = [2u8]
+        assert ba_blend.BlendOwned.patch_bytes_in(mut owned_sub, loc.0, loc.1, loc.5, sub_patch).is_ok()
+        assert ba_blend.BlendOwned.patch_bytes_in(mut owned_sub, loc.0, loc.1, loc.2, len_patch).is_ok()
+        let .Ok(bad_sub_bytes) = ba_blend.Blend.to_raw_bytes(ba_blend.BlendOwned.as_view(owned_sub)) else { assert false; return }
+        let .Ok(re_sub) = cmd_engine_from_blend_bytes(bad_sub_bytes.view_of(), "", false) else { assert false; return }
+        assert host_material_prop(re_sub.doc.materials.view_of(), "ExtrasMat", key).is_none()
+        assert host_material_has_bytes(re_sub.doc.materials.view_of(), "ExtrasMat", key)
+        assert ba_commands.assets.scene.validate_gltf_material_extras(re_sub, ref_model).is_err()
+        assert re_sub.create(ba_commands.dom.Kind.Material, "Touch").is_ok()
+        assert encode_cmd_engine_blend_rooted(re_sub, false, .None).is_err()
     }
 }
