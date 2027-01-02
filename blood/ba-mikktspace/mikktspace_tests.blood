@@ -1,0 +1,735 @@
+/// Hermetic tests for `ba.mikktspace`: cube, sphere, cylinder, torus and plane tangent
+/// invariants, seams, order independence, degenerate fallbacks, validation and empty input.
+namespace ba.mikktspace
+
+priv const TEST_PI: f32 = 3.14159265
+
+@derive(Copy)
+priv struct VertexData {
+    priv p: [f32; 3]
+    priv n: [f32; 3]
+    priv t: [f32; 2]
+}
+
+priv fn make_vertex(p: [f32; 3], n: [f32; 3], t: [f32; 2]) -> VertexData {
+    VertexData { p: p, n: n, t: t }
+}
+
+priv fn add_tri(mut mesh: Mesh, a: VertexData, b: VertexData, c: VertexData) {
+    mesh.positions.push(a.p)
+    mesh.normals.push(a.n)
+    mesh.texcoords.push(a.t)
+    mesh.positions.push(b.p)
+    mesh.normals.push(b.n)
+    mesh.texcoords.push(b.t)
+    mesh.positions.push(c.p)
+    mesh.normals.push(c.n)
+    mesh.texcoords.push(c.t)
+    mesh.face_vertex_counts.push(3u32)
+}
+
+priv fn add_quad(mut mesh: Mesh, a: VertexData, b: VertexData, c: VertexData, d: VertexData) {
+    mesh.positions.push(a.p)
+    mesh.normals.push(a.n)
+    mesh.texcoords.push(a.t)
+    mesh.positions.push(b.p)
+    mesh.normals.push(b.n)
+    mesh.texcoords.push(b.t)
+    mesh.positions.push(c.p)
+    mesh.normals.push(c.n)
+    mesh.texcoords.push(c.t)
+    mesh.positions.push(d.p)
+    mesh.normals.push(d.n)
+    mesh.texcoords.push(d.t)
+    mesh.face_vertex_counts.push(4u32)
+}
+
+priv fn test_dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+priv fn test_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+priv fn test_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+priv fn test_scale(a: [f32; 3], s: f32) -> [f32; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+
+priv fn test_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn test_len(a: [f32; 3]) -> f32 { std.f32.sqrt(test_dot(a, a)) }
+
+priv fn test_norm(a: [f32; 3]) -> [f32; 3] {
+    let l = test_len(a)
+    if l > 0.0 && std.f32.is_finite(l) { test_scale(a, 1.0 / l) } else { a }
+}
+
+priv fn test_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+priv fn test_v3_near(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    test_near(a[0], b[0], eps) && test_near(a[1], b[1], eps) && test_near(a[2], b[2], eps)
+}
+
+priv fn test_vertex_at(mesh: Mesh, fv: u64) -> u32 {
+    if mesh.indices.len() == 0 { fv.to_u32() } else { mesh.indices[fv] }
+}
+
+priv fn test_check_corner(
+    mesh: Mesh, tangents: Vec<Tangent>, idx: u64,
+    td: [f32; 3], bd: [f32; 3], check_dirs: bool, tol: f32,
+) needs { std.test.Asserts } {
+    let vid = test_vertex_at(mesh, idx).to_u64()
+    let n = test_norm(mesh.normals[vid])
+    let t = tangents[idx]
+    let tv = [t.x, t.y, t.z]
+    assert test_near(test_len(tv), 1.0, 1.0e-3)
+    assert test_near(test_dot(tv, n), 0.0, 1.0e-3)
+    assert t.sign == 1.0 || t.sign == -1.0
+    if check_dirs {
+        assert test_dot(tv, td) > tol
+        let br = test_scale(test_cross(n, tv), t.sign)
+        assert test_dot(br, bd) > tol
+    }
+}
+
+priv fn test_check_face_alignment(mesh: Mesh, tangents: Vec<Tangent>, tol: f32) needs { std.test.Asserts } {
+    let fv_start: u64 = 0u64
+    for f in 0..mesh.face_vertex_counts.len() {
+        let count = mesh.face_vertex_counts[f].to_u64()
+        let v0 = test_vertex_at(mesh, fv_start).to_u64()
+        let v1 = test_vertex_at(mesh, fv_start + 1u64).to_u64()
+        let v3 = test_vertex_at(mesh, fv_start + if count == 4u64 { 3u64 } else { 2u64 }).to_u64()
+        let p0 = mesh.positions[v0]
+        let p1 = mesh.positions[v1]
+        let p2 = mesh.positions[v3]
+        let u0 = mesh.texcoords[v0]
+        let u1 = mesh.texcoords[v1]
+        let u2 = mesh.texcoords[v3]
+        let e1 = test_sub(p1, p0)
+        let e2 = test_sub(p2, p0)
+        let w1 = [u1[0] - u0[0], u1[1] - u0[1]]
+        let w2 = [u2[0] - u0[0], u2[1] - u0[1]]
+        let det = w1[0] * w2[1] - w1[1] * w2[0]
+        let traw = [
+            e1[0] * w2[1] - e2[0] * w1[1],
+            e1[1] * w2[1] - e2[1] * w1[1],
+            e1[2] * w2[1] - e2[2] * w1[1],
+        ]
+        let braw = [
+            e2[0] * w1[0] - e1[0] * w2[0],
+            e2[1] * w1[0] - e1[1] * w2[0],
+            e2[2] * w1[0] - e1[2] * w2[0],
+        ]
+        let valid = det.abs() > 1.0e-12 && test_len(traw) > 1.0e-12 && test_len(braw) > 1.0e-12
+        if valid {
+            let fs = if det > 0.0 { 1.0f32 } else { -1.0f32 }
+            let td = test_scale(test_norm(traw), fs)
+            let bd = test_scale(test_norm(braw), fs)
+            for c in 0..count {
+                test_check_corner(mesh, tangents, fv_start + c, td, bd, true, tol)
+            }
+        } else {
+            for c in 0..count {
+                test_check_corner(mesh, tangents, fv_start + c, [1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0], false, tol)
+            }
+        }
+        fv_start += count
+    }
+}
+
+// ── Mesh builders ───────────────────────────────────────────────────────────────
+
+priv fn cube_axis_data(which: u64, index: u64) -> [f32; 3] {
+    let origins: [[f32; 3]; 6] = [
+        [0.5f32, -0.5, 0.5], [-0.5f32, -0.5, -0.5], [-0.5f32, 0.5, 0.5],
+        [-0.5f32, -0.5, -0.5], [-0.5f32, -0.5, 0.5], [0.5f32, -0.5, -0.5],
+    ]
+    let dus: [[f32; 3]; 6] = [
+        [0.0f32, 0.0, -1.0], [0.0f32, 0.0, 1.0], [1.0f32, 0.0, 0.0],
+        [1.0f32, 0.0, 0.0], [1.0f32, 0.0, 0.0], [-1.0f32, 0.0, 0.0],
+    ]
+    let dvs: [[f32; 3]; 6] = [
+        [0.0f32, 1.0, 0.0], [0.0f32, 1.0, 0.0], [0.0f32, 0.0, -1.0],
+        [0.0f32, 0.0, 1.0], [0.0f32, 1.0, 0.0], [0.0f32, 1.0, 0.0],
+    ]
+    let norms: [[f32; 3]; 6] = [
+        [1.0f32, 0.0, 0.0], [-1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0],
+        [0.0f32, -1.0, 0.0], [0.0f32, 0.0, 1.0], [0.0f32, 0.0, -1.0],
+    ]
+    let i = index
+    if which == 0u64 { origins[i] } else if which == 1u64 { dus[i] } else if which == 2u64 { dvs[i] } else { norms[i] }
+}
+
+priv fn make_cube_quads() -> Mesh {
+    let mesh = Mesh.empty()
+    for face in 0..6u64 {
+        let o = cube_axis_data(0u64, face)
+        let du = cube_axis_data(1u64, face)
+        let dv = cube_axis_data(2u64, face)
+        let n = cube_axis_data(3u64, face)
+        let p0 = o
+        let p1 = test_add(o, du)
+        let p2 = test_add(p1, dv)
+        let p3 = test_add(o, dv)
+        add_quad(
+            mut mesh,
+            make_vertex(p0, n, [0.0f32, 0.0]),
+            make_vertex(p1, n, [1.0f32, 0.0]),
+            make_vertex(p2, n, [1.0f32, 1.0]),
+            make_vertex(p3, n, [0.0f32, 1.0]),
+        )
+    }
+    mesh
+}
+
+priv fn make_cube_tris() -> Mesh {
+    let positions: Vec<[f32; 3]> = []
+    let normals: Vec<[f32; 3]> = []
+    let texcoords: Vec<[f32; 2]> = []
+    let counts: Vec<u32> = []
+    let indices: Vec<u32> = []
+    for face in 0..6u64 {
+        let o = cube_axis_data(0u64, face)
+        let du = cube_axis_data(1u64, face)
+        let dv = cube_axis_data(2u64, face)
+        let n = cube_axis_data(3u64, face)
+        let p0 = o
+        let p1 = test_add(o, du)
+        let p2 = test_add(p1, dv)
+        let p3 = test_add(o, dv)
+        positions.push(p0)
+        positions.push(p1)
+        positions.push(p2)
+        positions.push(p3)
+        for _ in 0..4u64 { normals.push(n) }
+        texcoords.push([0.0f32, 0.0])
+        texcoords.push([1.0f32, 0.0])
+        texcoords.push([1.0f32, 1.0])
+        texcoords.push([0.0f32, 1.0])
+        let base = (face * 4u64).to_u32()
+        counts.push(3u32)
+        indices.push(base)
+        indices.push(base + 1u32)
+        indices.push(base + 2u32)
+        counts.push(3u32)
+        indices.push(base)
+        indices.push(base + 2u32)
+        indices.push(base + 3u32)
+    }
+    Mesh { positions: positions, normals: normals, texcoords: texcoords, face_vertex_counts: counts, indices: indices }
+}
+
+priv fn make_plane_quads() -> Mesh {
+    let mesh = Mesh.empty()
+    let cells: u64 = 2u64
+    for i in 0..cells {
+        for j in 0..cells {
+            let x0 = -1.0f32 + 2.0f32 * i.to_f32() / cells.to_f32()
+            let x1 = -1.0f32 + 2.0f32 * (i + 1u64).to_f32() / cells.to_f32()
+            let y0 = -1.0f32 + 2.0f32 * j.to_f32() / cells.to_f32()
+            let y1 = -1.0f32 + 2.0f32 * (j + 1u64).to_f32() / cells.to_f32()
+            let n = [0.0f32, 0.0, 1.0]
+            add_quad(
+                mut mesh,
+                make_vertex([x0, y0, 0.0], n, [x0, y0]),
+                make_vertex([x1, y0, 0.0], n, [x1, y0]),
+                make_vertex([x1, y1, 0.0], n, [x1, y1]),
+                make_vertex([x0, y1, 0.0], n, [x0, y1]),
+            )
+        }
+    }
+    mesh
+}
+
+priv fn make_plane_tri_grid() -> Mesh {
+    let mesh = Mesh.empty()
+    let cells: u64 = 2u64
+    for i in 0..cells {
+        for j in 0..cells {
+            let x0 = -1.0f32 + 2.0f32 * i.to_f32() / cells.to_f32()
+            let x1 = -1.0f32 + 2.0f32 * (i + 1u64).to_f32() / cells.to_f32()
+            let y0 = -1.0f32 + 2.0f32 * j.to_f32() / cells.to_f32()
+            let y1 = -1.0f32 + 2.0f32 * (j + 1u64).to_f32() / cells.to_f32()
+            let n = [0.0f32, 0.0, 1.0]
+            let p00 = make_vertex([x0, y0, 0.0], n, [x0, y0])
+            let p10 = make_vertex([x1, y0, 0.0], n, [x1, y0])
+            let p11 = make_vertex([x1, y1, 0.0], n, [x1, y1])
+            let p01 = make_vertex([x0, y1, 0.0], n, [x0, y1])
+            add_tri(mut mesh, p00, p10, p11)
+            add_tri(mut mesh, p00, p11, p01)
+        }
+    }
+    mesh
+}
+
+priv fn sphere_lat(i: u64, n: u64) -> f32 {
+    let lo: f32 = -TEST_PI * 0.5 + 0.2
+    let hi: f32 = TEST_PI * 0.5 - 0.2
+    lo + (hi - lo) * i.to_f32() / n.to_f32()
+}
+
+priv fn sphere_lon(j: u64, n: u64) -> f32 {
+    2.0f32 * TEST_PI * j.to_f32() / n.to_f32()
+}
+
+priv fn sphere_vertex(lat: f32, lon: f32) -> VertexData {
+    let cl = std.f32.cos(lat)
+    let sl = std.f32.sin(lat)
+    let p = [cl * std.f32.cos(lon), sl, cl * std.f32.sin(lon)]
+    let n = test_norm(p)
+    let t = [lon / (2.0f32 * TEST_PI), lat / TEST_PI]
+    make_vertex(p, n, t)
+}
+
+priv fn make_sphere_tris() -> Mesh {
+    let mesh = Mesh.empty()
+    let nlat: u64 = 15u64
+    let nlon: u64 = 24u64
+    for i in 0..nlat {
+        let lat0 = sphere_lat(i, nlat)
+        let lat1 = sphere_lat(i + 1u64, nlat)
+        for j in 0..nlon {
+            let lon0 = sphere_lon(j, nlon)
+            let lon1 = sphere_lon(j + 1u64, nlon)
+            let a = sphere_vertex(lat0, lon0)
+            let b = sphere_vertex(lat1, lon0)
+            let c = sphere_vertex(lat1, lon1)
+            let d = sphere_vertex(lat0, lon1)
+            add_tri(mut mesh, a, b, c)
+            add_tri(mut mesh, a, c, d)
+        }
+    }
+    mesh
+}
+
+priv fn cylinder_h(i: u64, n: u64) -> f32 { -1.0f32 + 2.0f32 * i.to_f32() / n.to_f32() }
+
+priv fn cylinder_side(lon: f32, h: f32) -> VertexData {
+    let cx = std.f32.cos(lon)
+    let sz = std.f32.sin(lon)
+    make_vertex([cx, h, sz], [cx, 0.0, sz], [lon / (2.0f32 * TEST_PI), h * 0.5 + 0.5])
+}
+
+priv fn cylinder_cap(lon: f32, h: f32, n: [f32; 3]) -> VertexData {
+    let cx = std.f32.cos(lon)
+    let sz = std.f32.sin(lon)
+    make_vertex([cx, h, sz], n, [cx * 0.5 + 0.5, sz * 0.5 + 0.5])
+}
+
+priv fn make_cylinder_tris() -> Mesh {
+    let mesh = Mesh.empty()
+    let nlon: u64 = 24u64
+    let nheight: u64 = 2u64
+    for i in 0..nheight {
+        let h0 = cylinder_h(i, nheight)
+        let h1 = cylinder_h(i + 1u64, nheight)
+        for j in 0..nlon {
+            let lon0 = sphere_lon(j, nlon)
+            let lon1 = sphere_lon(j + 1u64, nlon)
+            let a = cylinder_side(lon0, h0)
+            let b = cylinder_side(lon0, h1)
+            let c = cylinder_side(lon1, h1)
+            let d = cylinder_side(lon1, h0)
+            add_tri(mut mesh, a, b, c)
+            add_tri(mut mesh, a, c, d)
+        }
+    }
+    let top_n = [0.0f32, 1.0, 0.0]
+    let bot_n = [0.0f32, -1.0, 0.0]
+    let top_c = make_vertex([0.0f32, 1.0, 0.0], top_n, [0.5f32, 0.5])
+    let bot_c = make_vertex([0.0f32, -1.0, 0.0], bot_n, [0.5f32, 0.5])
+    for j in 0..nlon {
+        let lon0 = sphere_lon(j, nlon)
+        let lon1 = sphere_lon(j + 1u64, nlon)
+        let t0 = cylinder_cap(lon0, 1.0, top_n)
+        let t1 = cylinder_cap(lon1, 1.0, top_n)
+        add_tri(mut mesh, top_c, t1, t0)
+        let b0 = cylinder_cap(lon0, -1.0, bot_n)
+        let b1 = cylinder_cap(lon1, -1.0, bot_n)
+        add_tri(mut mesh, bot_c, b0, b1)
+    }
+    mesh
+}
+
+priv fn torus_angle(i: u64, n: u64) -> f32 { 2.0f32 * TEST_PI * i.to_f32() / n.to_f32() }
+
+priv fn torus_vertex(u: f32, v: f32) -> VertexData {
+    let big: f32 = 1.0
+    let small: f32 = 0.35
+    let cv = std.f32.cos(v)
+    let sv = std.f32.sin(v)
+    let cu = std.f32.cos(u)
+    let su = std.f32.sin(u)
+    let rv = big + small * cv
+    let p = [rv * cu, small * sv, rv * su]
+    let n = test_norm([cv * cu, sv, cv * su])
+    let t = [u / (2.0f32 * TEST_PI), v / (2.0f32 * TEST_PI)]
+    make_vertex(p, n, t)
+}
+
+priv fn make_torus_tris() -> Mesh {
+    let mesh = Mesh.empty()
+    let nu: u64 = 24u64
+    let nv: u64 = 12u64
+    for i in 0..nu {
+        let u0 = torus_angle(i, nu)
+        let u1 = torus_angle(i + 1u64, nu)
+        for j in 0..nv {
+            let v0 = torus_angle(j, nv)
+            let v1 = torus_angle(j + 1u64, nv)
+            let a = torus_vertex(u0, v0)
+            let b = torus_vertex(u0, v1)
+            let c = torus_vertex(u1, v1)
+            let d = torus_vertex(u1, v0)
+            add_tri(mut mesh, a, b, c)
+            add_tri(mut mesh, a, c, d)
+        }
+    }
+    mesh
+}
+
+priv fn make_mirrored_seam() -> Mesh {
+    let mesh = Mesh.empty()
+    let n = [0.0f32, 0.0, 1.0]
+    // Left quad maps u from 1 to 0 as x rises, mirrored against the right quad at the seam.
+    add_quad(
+        mut mesh,
+        make_vertex([-1.0f32, 0.0, 0.0], n, [1.0f32, 0.0]),
+        make_vertex([0.0f32, 0.0, 0.0], n, [0.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 0.0], n, [0.0f32, 1.0]),
+        make_vertex([-1.0f32, 1.0, 0.0], n, [1.0f32, 1.0]),
+    )
+    add_quad(
+        mut mesh,
+        make_vertex([0.0f32, 0.0, 0.0], n, [0.0f32, 0.0]),
+        make_vertex([1.0f32, 0.0, 0.0], n, [1.0f32, 0.0]),
+        make_vertex([1.0f32, 1.0, 0.0], n, [1.0f32, 1.0]),
+        make_vertex([0.0f32, 1.0, 0.0], n, [0.0f32, 1.0]),
+    )
+    mesh
+}
+
+priv fn make_split_uv_seam() -> Mesh {
+    let mesh = Mesh.empty()
+    let n = [0.0f32, 0.0, 1.0]
+    add_quad(
+        mut mesh,
+        make_vertex([-1.0f32, 0.0, 0.0], n, [0.0f32, 0.0]),
+        make_vertex([0.0f32, 0.0, 0.0], n, [1.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 0.0], n, [1.0f32, 1.0]),
+        make_vertex([-1.0f32, 1.0, 0.0], n, [0.0f32, 1.0]),
+    )
+    add_quad(
+        mut mesh,
+        make_vertex([0.0f32, 0.0, 0.0], n, [0.0f32, 1.0]),
+        make_vertex([1.0f32, 0.0, 0.0], n, [0.0f32, 0.0]),
+        make_vertex([1.0f32, 1.0, 0.0], n, [1.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 0.0], n, [1.0f32, 1.0]),
+    )
+    mesh
+}
+
+priv fn make_hard_normal_seam() -> Mesh {
+    let mesh = Mesh.empty()
+    let nz = [0.0f32, 0.0, 1.0]
+    add_quad(
+        mut mesh,
+        make_vertex([-1.0f32, 0.0, 0.0], nz, [0.0f32, 0.0]),
+        make_vertex([0.0f32, 0.0, 0.0], nz, [1.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 0.0], nz, [1.0f32, 1.0]),
+        make_vertex([-1.0f32, 1.0, 0.0], nz, [0.0f32, 1.0]),
+    )
+    let nx = [1.0f32, 0.0, 0.0]
+    add_quad(
+        mut mesh,
+        make_vertex([0.0f32, 0.0, 0.0], nx, [0.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 0.0], nx, [1.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 1.0], nx, [1.0f32, 1.0]),
+        make_vertex([0.0f32, 0.0, 1.0], nx, [0.0f32, 1.0]),
+    )
+    mesh
+}
+
+priv fn test_expect_error(mesh: Mesh, options: Options, want: Error) needs { std.test.Asserts } {
+    let got: Option<Error> = (try generate(mesh, options)).err()
+    assert got == .Some(want)
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────
+
+test "unit cube quads and triangles match analytic UV derivatives and invariants" {
+    let quads = make_cube_quads()
+    let qt = generate(quads)?
+    assert qt.len() == 24u64
+    test_check_face_alignment(quads, qt, 0.99)
+
+    let tris = make_cube_tris()
+    let tt = generate(tris)?
+    assert tt.len() == 36u64
+    test_check_face_alignment(tris, tt, 0.99)
+}
+
+test "uv sphere tangents are orthogonal to normals and align with UV derivatives" {
+    let sphere = make_sphere_tris()
+    let st = generate(sphere)?
+    test_check_face_alignment(sphere, st, 0.90)
+}
+
+test "cylinder side and caps have orthogonal tangents aligned with UV derivatives" {
+    let cylinder = make_cylinder_tris()
+    let ct = generate(cylinder)?
+    test_check_face_alignment(cylinder, ct, 0.90)
+}
+
+test "torus tangents are orthogonal to normals and align with UV derivatives" {
+    let torus = make_torus_tris()
+    let tt = generate(torus)?
+    test_check_face_alignment(torus, tt, 0.90)
+}
+
+test "plane quads have orthogonal tangents aligned with UV derivatives" {
+    let plane = make_plane_quads()
+    let pt = generate(plane)?
+    test_check_face_alignment(plane, pt, 0.99)
+}
+
+test "mirrored UV seam keeps opposite signs and does not cancel tangents at the seam" {
+    let mesh = make_mirrored_seam()
+    let tangents = generate(mesh)?
+    test_check_face_alignment(mesh, tangents, 0.99)
+
+    assert tangents[1u64].sign == -1.0 && tangents[2u64].sign == -1.0
+    assert tangents[4u64].sign == 1.0 && tangents[7u64].sign == 1.0
+    assert tangents[1u64].x < -0.99 && tangents[4u64].x > 0.99
+    let tl = [tangents[1u64].x, tangents[1u64].y, tangents[1u64].z]
+    let tr = [tangents[4u64].x, tangents[4u64].y, tangents[4u64].z]
+    assert test_dot(tl, tr) < -0.99
+    assert test_near(test_len(tl), 1.0, 1.0e-3)
+    assert test_near(test_len(tr), 1.0, 1.0e-3)
+}
+
+test "tangent space reports true UV magnitudes, bitangent and orientation" {
+    let mesh = Mesh.empty()
+    let n = [0.0f32, 0.0, 1.0]
+    add_quad(
+        mut mesh,
+        make_vertex([0.0f32, 0.0, 0.0], n, [0.0f32, 0.0]),
+        make_vertex([1.0f32, 0.0, 0.0], n, [2.0f32, 0.0]),
+        make_vertex([1.0f32, 1.0, 0.0], n, [2.0f32, 3.0]),
+        make_vertex([0.0f32, 1.0, 0.0], n, [0.0f32, 3.0]),
+    )
+    let spaces = generate_tangent_spaces(mesh)?
+    assert spaces.len() == 4u64
+    for i in 0..4u64 {
+        let s = spaces[i]
+        assert test_v3_near(s.tangent, [1.0f32, 0.0, 0.0], 1.0e-4)
+        assert test_v3_near(s.bitangent, [0.0f32, 1.0, 0.0], 1.0e-4)
+        assert test_near(s.mag_s, 0.5, 1.0e-4)
+        assert test_near(s.mag_t, 1.0 / 3.0, 1.0e-4)
+        assert s.is_orientation_preserving
+    }
+    let basic = generate(mesh)?
+    assert basic[0u64].sign == 1.0
+}
+
+test "split-UV and hard-normal seams keep independent tangents on each side" {
+    let split = make_split_uv_seam()
+    let st = generate(split)?
+    test_check_face_alignment(split, st, 0.99)
+    for i in 0..4u64 {
+        assert st[i].x > 0.99 && st[i].y.abs() < 0.01
+    }
+    for i in 4..8u64 {
+        assert st[i].y > 0.99 && st[i].x.abs() < 0.01
+    }
+
+    let hard = make_hard_normal_seam()
+    let ht = generate(hard)?
+    test_check_face_alignment(hard, ht, 0.99)
+    for i in 0..4u64 {
+        assert ht[i].x > 0.99
+    }
+    for i in 4..8u64 {
+        assert ht[i].y > 0.99
+    }
+}
+
+test "shuffling faces and cyclically rotating triangles leaves tangents identical" {
+    let mesh = make_plane_tri_grid()
+    let base = generate(mesh)?
+    let nfaces = mesh.face_vertex_counts.len()
+    assert nfaces == 8u64
+    let perm: [u32; 8] = [5u32, 0, 7, 2, 4, 1, 6, 3]
+    let rots: [u64; 8] = [1u64, 2, 0, 1, 2, 0, 1, 2]
+    let other = Mesh.empty()
+    let map: Vec<u64> = Vec.filled<u64>(base.len(), 0u64)
+    for np in 0..nfaces {
+        let old_face = perm[np].to_u64()
+        let r = rots[np]
+        let start = old_face * 3u64
+        for k in 0..3u64 {
+            let old_c = (k + r) % 3u64
+            let src_fv = start + old_c
+            other.positions.push(mesh.positions[src_fv])
+            other.normals.push(mesh.normals[src_fv])
+            other.texcoords.push(mesh.texcoords[src_fv])
+            map[src_fv] = np * 3u64 + k
+        }
+        other.face_vertex_counts.push(3u32)
+    }
+    let got = generate(other)?
+    assert got.len() == base.len()
+    for old in 0..base.len() {
+        let ni = map[old]
+        assert base[old].x == got[ni].x
+        assert base[old].y == got[ni].y
+        assert base[old].z == got[ni].z
+        assert base[old].sign == got[ni].sign
+    }
+}
+
+test "degenerate 3D and collapsed UV triangles stay finite and leave neighbors unchanged" {
+    let mesh = make_plane_tri_grid()
+    let base = generate(mesh)?
+    assert base.len() == 24u64
+
+    // Collinear triangle: degenerate in 3D but with a non-zero UV area.
+    add_tri(
+        mut mesh,
+        make_vertex([2.0f32, 0.0, 0.0], [0.0f32, 0.0, 1.0], [0.0f32, 0.0]),
+        make_vertex([3.0f32, 0.0, 0.0], [0.0f32, 0.0, 1.0], [1.0f32, 0.0]),
+        make_vertex([4.0f32, 0.0, 0.0], [0.0f32, 0.0, 1.0], [0.0f32, 1.0]),
+    )
+    // Collapsed texture coordinates on a non-degenerate triangle.
+    add_tri(
+        mut mesh,
+        make_vertex([2.0f32, 1.0, 0.0], [0.0f32, 0.0, 1.0], [0.5f32, 0.5]),
+        make_vertex([3.0f32, 1.0, 0.0], [0.0f32, 0.0, 1.0], [0.5f32, 0.5]),
+        make_vertex([2.0f32, 2.0, 0.0], [0.0f32, 0.0, 1.0], [0.5f32, 0.5]),
+    )
+    // Collapsed UV triangle sharing the first grid corner; its welded corner inherits.
+    add_tri(
+        mut mesh,
+        make_vertex([-1.0f32, -1.0, 0.0], [0.0f32, 0.0, 1.0], [-1.0f32, -1.0]),
+        make_vertex([0.25f32, 0.25, 0.0], [0.0f32, 0.0, 1.0], [-1.0f32, -1.0]),
+        make_vertex([0.5f32, 0.25, 0.0], [0.0f32, 0.0, 1.0], [-1.0f32, -1.0]),
+    )
+
+    let got = generate(mesh)?
+    assert got.len() == 33u64
+    for i in 0..got.len() {
+        let t = got[i]
+        let tv = [t.x, t.y, t.z]
+        assert std.f32.is_finite(t.x) && std.f32.is_finite(t.y) && std.f32.is_finite(t.z)
+        assert t.sign == 1.0 || t.sign == -1.0
+        assert test_near(test_len(tv), 1.0, 1.0e-3)
+        let n = test_norm(mesh.normals[i])
+        assert test_near(test_dot(tv, n), 0.0, 1.0e-3)
+    }
+    for i in 0..base.len() {
+        assert base[i].x == got[i].x
+        assert base[i].y == got[i].y
+        assert base[i].z == got[i].z
+        assert base[i].sign == got[i].sign
+    }
+    assert got[30u64].x > 0.99 && got[30u64].sign == base[0u64].sign
+}
+
+test "malformed meshes and invalid options fail with precise errors" {
+    let bad_buffers = Mesh.empty()
+    bad_buffers.positions.push([0.0f32, 0.0, 0.0])
+    bad_buffers.normals.push([0.0f32, 0.0, 1.0])
+    bad_buffers.normals.push([0.0f32, 0.0, 1.0])
+    bad_buffers.texcoords.push([0.0f32, 0.0])
+    test_expect_error(
+        bad_buffers,
+        Options {},
+        Error.MismatchedBuffers { positions: 1u64, normals: 2u64, texcoords: 1u64 },
+    )
+
+    let bad_count = Mesh.empty()
+    bad_count.face_vertex_counts.push(5u32)
+    test_expect_error(bad_count, Options {}, Error.FaceVertexCount { face: 0u64, count: 5u32 })
+
+    let bad_unindexed = Mesh.empty()
+    bad_unindexed.positions.push([0.0f32, 0.0, 0.0])
+    bad_unindexed.normals.push([0.0f32, 0.0, 1.0])
+    bad_unindexed.texcoords.push([0.0f32, 0.0])
+    bad_unindexed.face_vertex_counts.push(3u32)
+    test_expect_error(bad_unindexed, Options {}, Error.UnindexedLength { expected: 3u64, actual: 1u64 })
+
+    let bad_index_count = Mesh.empty()
+    for i in 0..3u64 {
+        bad_index_count.positions.push([i.to_f32(), 0.0, 0.0])
+        bad_index_count.normals.push([0.0f32, 0.0, 1.0])
+        bad_index_count.texcoords.push([i.to_f32(), 0.0])
+    }
+    bad_index_count.face_vertex_counts.push(3u32)
+    bad_index_count.indices.push(0u32)
+    bad_index_count.indices.push(1u32)
+    test_expect_error(bad_index_count, Options {}, Error.IndexCount { expected: 3u64, actual: 2u64 })
+
+    let bad_index = Mesh.empty()
+    for i in 0..3u64 {
+        bad_index.positions.push([i.to_f32(), 0.0, 0.0])
+        bad_index.normals.push([0.0f32, 0.0, 1.0])
+        bad_index.texcoords.push([i.to_f32(), 0.0])
+    }
+    bad_index.face_vertex_counts.push(3u32)
+    bad_index.indices.push(0u32)
+    bad_index.indices.push(1u32)
+    bad_index.indices.push(5u32)
+    test_expect_error(
+        bad_index,
+        Options {},
+        Error.IndexOutOfRange { face_vertex: 2u64, index: 5u32, vertex_count: 3u64 },
+    )
+
+    let bad_finite = make_plane_tri_grid()
+    bad_finite.positions[0u64] = [std.f32.NAN, 0.0, 0.0]
+    test_expect_error(bad_finite, Options {}, Error.NonFinite { vertex: 0u64 })
+
+    let good = make_plane_tri_grid()
+    test_expect_error(good, Options { angular_threshold_deg: std.f32.NAN }, Error.InvalidOptions)
+    test_expect_error(good, Options { angular_threshold_deg: -1.0 }, Error.InvalidOptions)
+    test_expect_error(good, Options { angular_threshold_deg: 181.0 }, Error.InvalidOptions)
+}
+
+test "empty mesh produces empty output" {
+    let mesh = Mesh.empty()
+    let tangents = generate(mesh)?
+    assert tangents.len() == 0u64
+    let spaces = generate_tangent_spaces(mesh)?
+    assert spaces.len() == 0u64
+}
+
+test "angular threshold splits or merges groups across shared vertices" {
+    let mesh = Mesh.empty()
+    let n = [0.0f32, 0.0, 1.0]
+    add_tri(
+        mut mesh,
+        make_vertex([0.0f32, 0.0, 0.0], n, [0.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 0.0], n, [0.0f32, 1.0]),
+        make_vertex([-1.0f32, 0.5, 0.0], n, [1.0f32, 0.5]),
+    )
+    add_tri(
+        mut mesh,
+        make_vertex([0.0f32, 0.0, 0.0], n, [0.0f32, 0.0]),
+        make_vertex([0.0f32, 1.0, 0.0], n, [0.0f32, 1.0]),
+        make_vertex([1.0f32, 0.5, 1.0], n, [1.0f32, 0.5]),
+    )
+
+    let merged = generate(mesh)?
+    let m0 = [merged[0u64].x, merged[0u64].y, merged[0u64].z]
+    let m3 = [merged[3u64].x, merged[3u64].y, merged[3u64].z]
+    assert test_dot(m0, m3) > 0.99
+
+    let split = generate(mesh, Options { angular_threshold_deg: 30.0 })?
+    let s0 = [split[0u64].x, split[0u64].y, split[0u64].z]
+    let s3 = [split[3u64].x, split[3u64].y, split[3u64].z]
+    assert split[0u64].sign == -1.0 && split[3u64].sign == -1.0
+    assert test_dot(s0, s3) < -0.9
+}

@@ -1,0 +1,9 @@
+/// `ba.mikktspace`: pure-Blood MikkTSpace tangent-space generation for triangle and quad meshes.
+/// No capabilities, no FFI and no `unsafe`. `tests` holds its hermetic tests.
+Package {
+    name: "ba.mikktspace"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "."
+    caps: []
+}

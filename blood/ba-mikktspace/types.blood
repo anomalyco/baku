@@ -1,0 +1,67 @@
+/// MikkTSpace input, options, errors and output types.
+namespace ba.mikktspace
+
+/// Knobs for MikkTSpace tangent-space generation.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    /// Largest angle in degrees between adjacent face normals that may share an averaged tangent.
+    /// Must be finite and in `0..=180`; `180` disables angular splitting.
+    pub angular_threshold_deg: f32 = 180.0
+}
+
+/// A unit tangent and MikkTSpace handedness sign for one face-vertex.
+@derive(Eq, Show, Copy)
+pub struct Tangent {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    /// `+1.0` when the UV mapping preserves orientation, `-1.0` when it is mirrored.
+    pub sign: f32
+}
+
+/// A unit tangent and bitangent perpendicular to the vertex normal, with true UV magnitudes.
+@derive(Copy)
+pub struct TangentSpace {
+    pub tangent: [f32; 3]
+    pub bitangent: [f32; 3]
+    pub mag_s: f32
+    pub mag_t: f32
+    pub is_orientation_preserving: bool
+}
+
+/// Face-vertex mesh input for [[generate]] and [[generate_tangent_spaces]].
+///
+/// `face_vertex_counts` holds one 3 or 4 per face. When `indices` is empty the mesh is
+/// unindexed and face-vertex `i` uses vertex `i`; otherwise every face-vertex indexes the
+/// vertex arrays. All position, normal and texture-coordinate values must be finite.
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub texcoords: Vec<[f32; 2]>
+    pub face_vertex_counts: Vec<u32>
+    pub indices: Vec<u32>
+}
+
+/// An empty unindexed mesh.
+pub fn Mesh.empty() -> Mesh {
+    Mesh { positions: [], normals: [], texcoords: [], face_vertex_counts: [], indices: [] }
+}
+
+/// Why tangent-space generation refused its input.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// Position, normal and texture-coordinate arrays do not have the same length.
+    MismatchedBuffers { positions: u64, normals: u64, texcoords: u64 }
+    /// An unindexed mesh has a different vertex count than its faces need.
+    UnindexedLength { expected: u64, actual: u64 }
+    /// The index array length does not equal the total face-vertex count.
+    IndexCount { expected: u64, actual: u64 }
+    /// A face listed a vertex count other than 3 or 4.
+    FaceVertexCount { face: u64, count: u32 }
+    /// A face-vertex index points outside the vertex arrays.
+    IndexOutOfRange { face_vertex: u64, index: u32, vertex_count: u64 }
+    /// A vertex component is NaN or infinite.
+    NonFinite { vertex: u64 }
+    /// `Options.angular_threshold_deg` is non-finite or outside `0..=180`.
+    InvalidOptions
+}

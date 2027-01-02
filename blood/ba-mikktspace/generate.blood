@@ -1,0 +1,868 @@
+/// MikkTSpace tangent-space generation.
+namespace ba.mikktspace
+
+priv const UV_AREA_EPS: f32 = 1.0e-20
+priv const GEOM_AREA_SQ_EPS: f32 = 1.0e-30
+priv const ANGLE_EPS: f32 = 1.0e-5
+priv const PI: f64 = 3.141592653589793
+
+@derive(Copy)
+priv struct Tri {
+    priv fv: [u32; 3]
+    priv weld: [u32; 3]
+    priv orient: bool
+}
+
+@derive(Copy)
+priv struct Basis {
+    priv os: [f32; 3]
+    priv ot: [f32; 3]
+    priv face_normal: [f32; 3]
+    priv mag_s: f32
+    priv mag_t: f32
+    priv uv_area: f32
+    priv orient: bool
+    priv good: bool
+}
+
+// ── Vector helpers ──────────────────────────────────────────────────────────────
+
+@inline
+priv fn v3_is_finite(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2])
+}
+
+@inline
+priv fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+@inline
+priv fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline
+priv fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+
+@inline
+priv fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+@inline
+priv fn v3_len(a: [f32; 3]) -> f32 {
+    let x = a[0].to_f64()
+    let y = a[1].to_f64()
+    let z = a[2].to_f64()
+    std.f64.sqrt(x * x + y * y + z * z).to_f32()
+}
+
+@inline
+priv fn v3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    dx * dx + dy * dy + dz * dz
+}
+
+@inline
+priv fn v2_dist_sq(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    dx * dx + dy * dy
+}
+
+@inline
+priv fn v3_perp(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    v3_sub(v, v3_scale(n, v3_dot(v, n)))
+}
+
+priv fn v3_normalize(a: [f32; 3]) -> Option<[f32; 3]> {
+    if !v3_is_finite(a) { return .None }
+    let ax = a[0].abs()
+    let ay = a[1].abs()
+    let az = a[2].abs()
+    let m = if ax >= ay && ax >= az { ax } else if ay >= az { ay } else { az }
+    if m == 0.0 { return .None }
+    let x = a[0] / m
+    let y = a[1] / m
+    let z = a[2] / m
+    let d = std.f32.sqrt(x * x + y * y + z * z)
+    if !std.f32.is_finite(d) || d == 0.0 { return .None }
+    let u = [x / d, y / d, z / d]
+    if !v3_is_finite(u) { return .None }
+    .Some(u)
+}
+
+priv fn fallback_tangent(n: [f32; 3]) -> [f32; 3] {
+    let ax = n[0].abs()
+    let ay = n[1].abs()
+    let az = n[2].abs()
+    let axis: [f32; 3] = if ax <= ay && ax <= az {
+        [1.0f32, 0.0, 0.0]
+    } else if ay <= az {
+        [0.0f32, 1.0, 0.0]
+    } else {
+        [0.0f32, 0.0, 1.0]
+    }
+    match v3_normalize(v3_cross(n, axis)) {
+        .Some(u) => u
+        .None => [1.0f32, 0.0, 0.0]
+    }
+}
+
+priv fn cmp_f32(a: f32, b: f32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_v3(a: [f32; 3], b: [f32; 3]) -> std.Ordering {
+    let c0 = cmp_f32(a[0], b[0])
+    if c0 != .Equal { return c0 }
+    let c1 = cmp_f32(a[1], b[1])
+    if c1 != .Equal { return c1 }
+    cmp_f32(a[2], b[2])
+}
+
+priv fn same_v3(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn same_v2(a: [f32; 2], b: [f32; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+// ── Input validation and welding ────────────────────────────────────────────────
+
+priv fn validate_mesh(mesh: Mesh) -> () fails { Error } {
+    let npos = mesh.positions.len()
+    let nnorm = mesh.normals.len()
+    let nuv = mesh.texcoords.len()
+    if npos != nnorm || npos != nuv {
+        fail Error.MismatchedBuffers { positions: npos, normals: nnorm, texcoords: nuv }
+    }
+    let total: u64 = 0
+    for f in 0..mesh.face_vertex_counts.len() {
+        let c = mesh.face_vertex_counts[f]
+        if c != 3u32 && c != 4u32 { fail Error.FaceVertexCount { face: f, count: c } }
+        total += c.to_u64()
+    }
+    if mesh.indices.len() == 0 {
+        if total != npos { fail Error.UnindexedLength { expected: total, actual: npos } }
+    } else {
+        if mesh.indices.len() != total {
+            fail Error.IndexCount { expected: total, actual: mesh.indices.len() }
+        }
+        for i in 0..mesh.indices.len() {
+            let idx = mesh.indices[i]
+            if idx.to_u64() >= npos {
+                fail Error.IndexOutOfRange { face_vertex: i, index: idx, vertex_count: npos }
+            }
+        }
+    }
+    for v in 0..npos {
+        let p = mesh.positions[v]
+        let n = mesh.normals[v]
+        let t = mesh.texcoords[v]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) ||
+            !std.f32.is_finite(n[0]) || !std.f32.is_finite(n[1]) || !std.f32.is_finite(n[2]) ||
+            !std.f32.is_finite(t[0]) || !std.f32.is_finite(t[1]) {
+            fail Error.NonFinite { vertex: v }
+        }
+    }
+}
+
+priv fn validate_options(options: Options) -> () fails { Error } {
+    let a = options.angular_threshold_deg
+    if !std.f32.is_finite(a) || a < 0.0 || a > 180.0 { fail Error.InvalidOptions }
+}
+
+priv fn threshold_cos(options: Options) -> f32 {
+    let a = options.angular_threshold_deg
+    if a >= 180.0 { -1.0 }
+    else if a <= 0.0 { 1.0 }
+    else { std.f64.cos(a.to_f64() * PI / 180.0).to_f32() }
+}
+
+priv fn build_vertex_ids(mesh: Mesh, total: u64) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(total)
+    if mesh.indices.len() == 0 {
+        for i in 0..total { ids.push(i.to_u32()) }
+    } else {
+        for i in 0..total { ids.push(mesh.indices[i]) }
+    }
+    ids
+}
+
+priv fn face_vertex_key_cmp(
+    ia: u32, ib: u32,
+    positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, texcoords: Vec<[f32; 2]>,
+    vertex_ids: Vec<u32>,
+) -> std.Ordering {
+    let va = vertex_ids[ia.to_u64()].to_u64()
+    let vb = vertex_ids[ib.to_u64()].to_u64()
+    let c0 = cmp_v3(positions[va], positions[vb])
+    if c0 != .Equal { return c0 }
+    let c1 = cmp_v3(normals[va], normals[vb])
+    if c1 != .Equal { return c1 }
+    let ua = texcoords[va]
+    let ub = texcoords[vb]
+    let c2 = cmp_f32(ua[0], ub[0])
+    if c2 != .Equal { return c2 }
+    cmp_f32(ua[1], ub[1])
+}
+
+priv fn face_vertex_same(
+    ia: u32, ib: u32,
+    positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, texcoords: Vec<[f32; 2]>,
+    vertex_ids: Vec<u32>,
+) -> bool {
+    let va = vertex_ids[ia.to_u64()].to_u64()
+    let vb = vertex_ids[ib.to_u64()].to_u64()
+    same_v3(positions[va], positions[vb]) &&
+        same_v3(normals[va], normals[vb]) &&
+        same_v2(texcoords[va], texcoords[vb])
+}
+
+// ── Triangulation and initial tangent basis ─────────────────────────────────────
+
+priv fn quad_split_diagonal_02(
+    weld_positions: Vec<[f32; 3]>, weld_texcoords: Vec<[f32; 2]>, w: [u32; 4],
+) -> bool {
+    let p0 = weld_positions[w[0].to_u64()]
+    let p1 = weld_positions[w[1].to_u64()]
+    let p2 = weld_positions[w[2].to_u64()]
+    let p3 = weld_positions[w[3].to_u64()]
+    let d02 = v3_dist_sq(p0, p2)
+    let d13 = v3_dist_sq(p1, p3)
+    if d02 < d13 { return true }
+    if d13 < d02 { return false }
+
+    let u0 = weld_texcoords[w[0].to_u64()]
+    let u1 = weld_texcoords[w[1].to_u64()]
+    let u2 = weld_texcoords[w[2].to_u64()]
+    let u3 = weld_texcoords[w[3].to_u64()]
+    let t02 = v2_dist_sq(u0, u2)
+    let t13 = v2_dist_sq(u1, u3)
+    if t02 < t13 { return true }
+    if t13 < t02 { return false }
+
+    let m02 = [
+        p0[0] * 0.5 + p2[0] * 0.5,
+        p0[1] * 0.5 + p2[1] * 0.5,
+        p0[2] * 0.5 + p2[2] * 0.5,
+    ]
+    let m13 = [
+        p1[0] * 0.5 + p3[0] * 0.5,
+        p1[1] * 0.5 + p3[1] * 0.5,
+        p1[2] * 0.5 + p3[2] * 0.5,
+    ]
+    let cp = cmp_v3(m02, m13)
+    if cp != .Equal { return cp == .Less }
+
+    let mu02 = [u0[0] * 0.5 + u2[0] * 0.5, u0[1] * 0.5 + u2[1] * 0.5]
+    let mu13 = [u1[0] * 0.5 + u3[0] * 0.5, u1[1] * 0.5 + u3[1] * 0.5]
+    let cu0 = cmp_f32(mu02[0], mu13[0])
+    if cu0 != .Equal { return cu0 == .Less }
+    let cu1 = cmp_f32(mu02[1], mu13[1])
+    if cu1 != .Equal { return cu1 == .Less }
+    true
+}
+
+priv fn rotation_less(w: [u32; 3], r: u64, best: u64) -> bool {
+    let a0 = w[(r + 0u64) % 3u64]
+    let a1 = w[(r + 1u64) % 3u64]
+    let a2 = w[(r + 2u64) % 3u64]
+    let b0 = w[(best + 0u64) % 3u64]
+    let b1 = w[(best + 1u64) % 3u64]
+    let b2 = w[(best + 2u64) % 3u64]
+    if a0 != b0 { return a0 < b0 }
+    if a1 != b1 { return a1 < b1 }
+    a2 < b2
+}
+
+priv fn canonical_rotation(w: [u32; 3]) -> u64 {
+    let best: u64 = 0u64
+    if rotation_less(w, 1u64, best) { best = 1u64 }
+    if rotation_less(w, 2u64, best) { best = 2u64 }
+    best
+}
+
+priv fn canonical_tri(t: Tri) -> Tri {
+    let r = canonical_rotation(t.weld)
+    if r == 0u64 { return t }
+    if r == 1u64 {
+        return Tri {
+            fv: [t.fv[1], t.fv[2], t.fv[0]],
+            weld: [t.weld[1], t.weld[2], t.weld[0]],
+            orient: t.orient,
+        }
+    }
+    Tri {
+        fv: [t.fv[2], t.fv[0], t.fv[1]],
+        weld: [t.weld[2], t.weld[0], t.weld[1]],
+        orient: t.orient,
+    }
+}
+
+priv fn make_basis(
+    weld_positions: Vec<[f32; 3]>, weld_texcoords: Vec<[f32; 2]>, w: [u32; 3],
+) -> Basis {
+    let p0 = weld_positions[w[0].to_u64()]
+    let p1 = weld_positions[w[1].to_u64()]
+    let p2 = weld_positions[w[2].to_u64()]
+    let u0 = weld_texcoords[w[0].to_u64()]
+    let u1 = weld_texcoords[w[1].to_u64()]
+    let u2 = weld_texcoords[w[2].to_u64()]
+
+    let e1 = v3_sub(p1, p0)
+    let e2 = v3_sub(p2, p0)
+    let du1 = u1[0] - u0[0]
+    let du2 = u2[0] - u0[0]
+    let dv1 = u1[1] - u0[1]
+    let dv2 = u2[1] - u0[1]
+    let det = du1 * dv2 - dv1 * du2
+    let abs_area = det.abs()
+    let f_sign = if det > 0.0 { 1.0 } else { -1.0 }
+
+    let t_raw = [
+        e1[0] * dv2 - e2[0] * dv1,
+        e1[1] * dv2 - e2[1] * dv1,
+        e1[2] * dv2 - e2[2] * dv1,
+    ]
+    let b_raw = [
+        e2[0] * du1 - e1[0] * du2,
+        e2[1] * du1 - e1[1] * du2,
+        e2[2] * du1 - e1[2] * du2,
+    ]
+    let cross = v3_cross(e1, e2)
+    let cross_sq = v3_dot(cross, cross)
+
+    let fnorm: [f32; 3] = [0.0, 0.0, 1.0]
+    let geom_ok = match v3_normalize(cross) {
+        .Some(nf) => {
+            fnorm = nf
+            cross_sq > GEOM_AREA_SQ_EPS
+        }
+        .None => false
+    }
+
+    let os: [f32; 3] = [1.0, 0.0, 0.0]
+    let ot: [f32; 3] = [0.0, 1.0, 0.0]
+    let mag_s: f32 = 1.0
+    let mag_t: f32 = 1.0
+    let orient = true
+    let good = false
+
+    if abs_area > UV_AREA_EPS && std.f32.is_finite(abs_area) {
+        orient = det > 0.0
+        match v3_normalize(t_raw) {
+            .Some(tu) => match v3_normalize(b_raw) {
+                .Some(bu) => {
+                    let ms = v3_len(t_raw) / abs_area
+                    let mt = v3_len(b_raw) / abs_area
+                    if std.f32.is_finite(ms) && std.f32.is_finite(mt) && ms > 0.0 && mt > 0.0 {
+                        os = v3_scale(tu, f_sign)
+                        ot = v3_scale(bu, f_sign)
+                        mag_s = ms
+                        mag_t = mt
+                        good = geom_ok
+                    }
+                }
+                .None => ()
+            }
+            .None => ()
+        }
+    }
+
+    Basis {
+        os: os
+        ot: ot
+        face_normal: fnorm
+        mag_s: mag_s
+        mag_t: mag_t
+        uv_area: abs_area
+        orient: orient
+        good: good
+    }
+}
+
+priv fn tri_key_cmp(a: Tri, b: Tri) -> std.Ordering {
+    let c0 = cmp_u32(a.weld[0], b.weld[0])
+    if c0 != .Equal { return c0 }
+    let c1 = cmp_u32(a.weld[1], b.weld[1])
+    if c1 != .Equal { return c1 }
+    let c2 = cmp_u32(a.weld[2], b.weld[2])
+    if c2 != .Equal { return c2 }
+    if a.orient == b.orient { return .Equal }
+    if a.orient { .Greater } else { .Less }
+}
+
+priv fn corner_angle(weld_positions: Vec<[f32; 3]>, w: [u32; 3], c: u64) -> f32 {
+    let origin = weld_positions[w[c].to_u64()]
+    let ia = w[(c + 1u64) % 3u64].to_u64()
+    let ib = w[(c + 2u64) % 3u64].to_u64()
+    let ea = v3_sub(weld_positions[ia], origin)
+    let eb = v3_sub(weld_positions[ib], origin)
+    let na = match v3_normalize(ea) { .Some(u) => u, .None => return 1.0 }
+    let nb = match v3_normalize(eb) { .Some(u) => u, .None => return 1.0 }
+    let d = v3_dot(na, nb)
+    if d > 1.0 { d = 1.0 } else if d < -1.0 { d = -1.0 }
+    let ang = std.f64.acos(d.to_f64()).to_f32()
+    if std.f32.is_finite(ang) && ang > 0.0 { ang } else { 1.0 }
+}
+
+priv fn corners_compatible(
+    code_a: u64, code_b: u64,
+    tris: Vec<Tri>, bases: Vec<Basis>,
+    cos_threshold: f32, angle_free: bool,
+) -> bool {
+    let ta = code_a / 3u64
+    let ca = code_a % 3u64
+    let tb = code_b / 3u64
+    let cb = code_b % 3u64
+    if ta == tb { return false }
+    let wa = tris[ta].weld
+    let wb = tris[tb].weld
+    let a1 = wa[(ca + 1u64) % 3u64]
+    let a2 = wa[(ca + 2u64) % 3u64]
+    let b1 = wb[(cb + 1u64) % 3u64]
+    let b2 = wb[(cb + 2u64) % 3u64]
+    let share = a1 == b1 || a1 == b2 || a2 == b1 || a2 == b2
+    if !share { return false }
+    if tris[ta].orient != tris[tb].orient { return false }
+    if angle_free { return true }
+    v3_dot(bases[ta].face_normal, bases[tb].face_normal) + ANGLE_EPS >= cos_threshold
+}
+
+priv fn evaluate_space(
+    normal_in: [f32; 3], sum_os: [f32; 3], sum_ot: [f32; 3],
+    mag_s: f32, mag_t: f32, orient: bool,
+) -> TangentSpace {
+    let n = match v3_normalize(normal_in) { .Some(u) => u, .None => [0.0f32, 0.0, 1.0] }
+    let tangent = match v3_normalize(v3_perp(sum_os, n)) {
+        .Some(u) => u
+        .None => match v3_normalize(v3_perp(sum_ot, n)) {
+            .Some(u) => u
+            .None => fallback_tangent(n)
+        }
+    }
+    let bitangent = match v3_normalize(v3_perp(sum_ot, n)) {
+        .Some(u) => u
+        .None => match v3_normalize(v3_cross(n, tangent)) {
+            .Some(u) => u
+            .None => fallback_tangent(n)
+        }
+    }
+    let ms = if std.f32.is_finite(mag_s) && mag_s > 0.0 { mag_s } else { 1.0 }
+    let mt = if std.f32.is_finite(mag_t) && mag_t > 0.0 { mag_t } else { 1.0 }
+    TangentSpace {
+        tangent: tangent
+        bitangent: bitangent
+        mag_s: ms
+        mag_t: mt
+        is_orientation_preserving: orient
+    }
+}
+
+priv fn isolated_space(normal_in: [f32; 3], orient: bool) -> TangentSpace {
+    let n = match v3_normalize(normal_in) { .Some(u) => u, .None => [0.0f32, 0.0, 1.0] }
+    let tangent = fallback_tangent(n)
+    let bitangent = match v3_normalize(v3_cross(n, tangent)) {
+        .Some(u) => u
+        .None => fallback_tangent(n)
+    }
+    TangentSpace {
+        tangent: tangent
+        bitangent: bitangent
+        mag_s: 1.0
+        mag_t: 1.0
+        is_orientation_preserving: orient
+    }
+}
+
+// ── Public entrypoints ──────────────────────────────────────────────────────────
+
+/// Generates one unit tangent and handedness sign per face-vertex.
+pub fn generate(mesh: Mesh, options: Options = Options {}) -> Vec<Tangent> fails { Error } {
+    let spaces = generate_tangent_spaces(mesh, options)?
+    let out: Vec<Tangent> = Vec.with_capacity(spaces.len())
+    for s in spaces {
+        out.push(Tangent {
+            x: s.tangent[0]
+            y: s.tangent[1]
+            z: s.tangent[2]
+            sign: if s.is_orientation_preserving { 1.0 } else { -1.0 }
+        })
+    }
+    out
+}
+
+/// Generates full tangent spaces (unit tangent, unit bitangent, UV magnitudes, orientation).
+pub fn generate_tangent_spaces(mesh: Mesh, options: Options = Options {}) -> Vec<TangentSpace> fails { Error } {
+    validate_mesh(mesh)?
+    validate_options(options)?
+
+    let face_count = mesh.face_vertex_counts.len()
+    let total_fv: u64 = 0u64
+    for f in 0..face_count { total_fv += mesh.face_vertex_counts[f].to_u64() }
+    if total_fv == 0u64 {
+        let empty: Vec<TangentSpace> = []
+        return empty
+    }
+
+    let vertex_ids = build_vertex_ids(mesh, total_fv)
+
+    // Weld face-vertices with identical (position, normal, texcoord), ordered by key so
+    // weld IDs are independent of input face order.
+    let order: Vec<u32> = Vec.with_capacity(total_fv)
+    for i in 0..total_fv { order.push(i.to_u32()) }
+    order.sort_by({ (a: u32, b: u32) -> std.Ordering =>
+        face_vertex_key_cmp(a, b, mesh.positions, mesh.normals, mesh.texcoords, vertex_ids)
+    })
+
+    let weld_of_fv: Vec<u32> = Vec.filled<u32>(total_fv, 0u32)
+    let weld_positions: Vec<[f32; 3]> = []
+    let weld_normals: Vec<[f32; 3]> = []
+    let weld_texcoords: Vec<[f32; 2]> = []
+    let weld_count: u64 = 0u64
+    for k in 0..total_fv {
+        let fv = order[k]
+        let fresh = k == 0u64 || !face_vertex_same(
+            fv, order[k - 1u64],
+            mesh.positions, mesh.normals, mesh.texcoords, vertex_ids,
+        )
+        if fresh {
+            let vid = vertex_ids[fv.to_u64()].to_u64()
+            weld_positions.push(mesh.positions[vid])
+            weld_normals.push(mesh.normals[vid])
+            weld_texcoords.push(mesh.texcoords[vid])
+            weld_count += 1u64
+        }
+        weld_of_fv[fv.to_u64()] = (weld_count - 1u64).to_u32()
+    }
+
+    // Triangulate faces and compute each triangle's initial tangent basis.
+    let tris: Vec<Tri> = Vec.with_capacity(face_count * 2u64)
+    let bases: Vec<Basis> = Vec.with_capacity(face_count * 2u64)
+    let quad_a: Vec<u32> = []
+    let quad_b: Vec<u32> = []
+    let face_start: u64 = 0u64
+    for f in 0..face_count {
+        let count = mesh.face_vertex_counts[f].to_u64()
+        let f0 = face_start.to_u32()
+        let f1 = (face_start + 1u64).to_u32()
+        let f2 = (face_start + 2u64).to_u32()
+        if count == 3u64 {
+            let fv = [f0, f1, f2]
+            let w = [weld_of_fv[fv[0].to_u64()], weld_of_fv[fv[1].to_u64()], weld_of_fv[fv[2].to_u64()]]
+            let raw = canonical_tri(Tri { fv: fv, weld: w, orient: true })
+            let basis = make_basis(weld_positions, weld_texcoords, raw.weld)
+            let tri = Tri { fv: raw.fv, weld: raw.weld, orient: basis.orient }
+            tris.push(tri)
+            bases.push(basis)
+        } else {
+            let f3 = (face_start + 3u64).to_u32()
+            let fvs = [f0, f1, f2, f3]
+            let w4 = [
+                weld_of_fv[fvs[0].to_u64()], weld_of_fv[fvs[1].to_u64()],
+                weld_of_fv[fvs[2].to_u64()], weld_of_fv[fvs[3].to_u64()],
+            ]
+            let split02 = quad_split_diagonal_02(weld_positions, weld_texcoords, w4)
+            let t_choice: [[u32; 3]; 2] = if split02 {
+                [[fvs[0], fvs[1], fvs[2]], [fvs[0], fvs[2], fvs[3]]]
+            } else {
+                [[fvs[0], fvs[1], fvs[3]], [fvs[1], fvs[2], fvs[3]]]
+            }
+            let quad_idx: [u32; 2] = [0u32, 0u32]
+            for q in 0..2u64 {
+                let fv = t_choice[q]
+                let w = [
+                    weld_of_fv[fv[0].to_u64()],
+                    weld_of_fv[fv[1].to_u64()],
+                    weld_of_fv[fv[2].to_u64()],
+                ]
+                let raw = canonical_tri(Tri { fv: fv, weld: w, orient: true })
+                let basis = make_basis(weld_positions, weld_texcoords, raw.weld)
+                let tri = Tri { fv: raw.fv, weld: raw.weld, orient: basis.orient }
+                quad_idx[q] = tris.len().to_u32()
+                tris.push(tri)
+                bases.push(basis)
+            }
+            quad_a.push(quad_idx[0])
+            quad_b.push(quad_idx[1])
+        }
+        face_start += count
+    }
+
+    // Keep both halves of a quad in one orientation; choose the dominant UV area on a conflict.
+    for q in 0..quad_a.len() {
+        let ta = quad_a[q].to_u64()
+        let tb = quad_b[q].to_u64()
+        let ga = bases[ta].good
+        let gb = bases[tb].good
+        if ga && gb {
+            if tris[ta].orient != tris[tb].orient {
+                let use_a = if bases[ta].uv_area > bases[tb].uv_area { true }
+                    else if bases[ta].uv_area < bases[tb].uv_area { false }
+                    else { tri_key_cmp(tris[ta], tris[tb]) == .Less }
+                let o = if use_a { tris[ta].orient } else { tris[tb].orient }
+                tris[ta].orient = o
+                tris[tb].orient = o
+            }
+        } else if ga {
+            tris[tb].orient = tris[ta].orient
+        } else if gb {
+            tris[ta].orient = tris[tb].orient
+        }
+    }
+
+    // Canonical triangle order so accumulation is independent of input face order.
+    let ntri = tris.len()
+    let tri_order: Vec<u32> = Vec.with_capacity(ntri)
+    for t in 0..ntri { tri_order.push(t.to_u32()) }
+    tri_order.sort_by({ (a: u32, b: u32) -> std.Ordering =>
+        tri_key_cmp(tris[a.to_u64()], tris[b.to_u64()])
+    })
+    let ordered_tris: Vec<Tri> = Vec.with_capacity(ntri)
+    let ordered_bases: Vec<Basis> = Vec.with_capacity(ntri)
+    for idx in tri_order {
+        let ti = idx.to_u64()
+        ordered_tris.push(tris[ti])
+        ordered_bases.push(bases[ti])
+    }
+
+    let cos_threshold = threshold_cos(options)
+    let angle_free = options.angular_threshold_deg >= 180.0
+
+    // Build CSR lists of good triangle corners per welded vertex.
+    let corner_counts: Vec<u32> = Vec.filled<u32>(weld_count, 0u32)
+    for t in 0..ntri {
+        if !ordered_bases[t].good { continue }
+        let w = ordered_tris[t].weld
+        for c in 0..3u64 {
+            let wi = w[c].to_u64()
+            corner_counts[wi] += 1u32
+        }
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(weld_count + 1u64)
+    let acc: u64 = 0u64
+    for w in 0..weld_count {
+        offsets.push(acc)
+        acc += corner_counts[w].to_u64()
+    }
+    offsets.push(acc)
+    let cursor: Vec<u64> = Vec.with_capacity(weld_count)
+    for w in 0..weld_count { cursor.push(offsets[w]) }
+    let corner_list: Vec<u64> = Vec.filled<u64>(acc, 0u64)
+    for t in 0..ntri {
+        if !ordered_bases[t].good { continue }
+        for c in 0..3u64 {
+            let wi = ordered_tris[t].weld[c].to_u64()
+            let pos = cursor[wi]
+            corner_list[pos] = t * 3u64 + c
+            cursor[wi] = pos + 1u64
+        }
+    }
+
+    let corner_total = ntri * 3u64
+    let corner_tan: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(corner_total, [0.0, 0.0, 0.0])
+    let corner_bit: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(corner_total, [0.0, 0.0, 0.0])
+    let corner_ms: Vec<f32> = Vec.filled<f32>(corner_total, 0.0)
+    let corner_mt: Vec<f32> = Vec.filled<f32>(corner_total, 0.0)
+    let corner_w: Vec<f32> = Vec.filled<f32>(corner_total, 0.0)
+    let corner_valid: Vec<bool> = Vec.filled<bool>(corner_total, false)
+
+    let default_space = TangentSpace {
+        tangent: [0.0, 0.0, 1.0]
+        bitangent: [0.0, 1.0, 0.0]
+        mag_s: 1.0
+        mag_t: 1.0
+        is_orientation_preserving: true
+    }
+    let weld_space_pres: Vec<TangentSpace> = Vec.filled<TangentSpace>(weld_count, default_space)
+    let weld_space_mir: Vec<TangentSpace> = Vec.filled<TangentSpace>(weld_count, default_space)
+    let weld_has_pres: Vec<bool> = Vec.filled<bool>(weld_count, false)
+    let weld_has_mir: Vec<bool> = Vec.filled<bool>(weld_count, false)
+
+    // Group connected incident corners per welded vertex and average angle-weighted bases.
+    for w in 0..weld_count {
+        let start = offsets[w]
+        let end = offsets[w + 1u64]
+        let k = end - start
+        if k == 0u64 { continue }
+
+        let labels: Vec<i32> = Vec.filled<i32>(k, -1i32)
+        let label_count: u32 = 0u32
+        for i in 0..k {
+            if labels[i] >= 0i32 { continue }
+            let lab = label_count.to_i32()
+            label_count += 1u32
+            labels[i] = lab
+            let changed = true
+            while changed {
+                changed = false
+                for a in 0..k {
+                    if labels[a] != lab { continue }
+                    let code_a = corner_list[start + a]
+                    for b in 0..k {
+                        if labels[b] >= 0i32 { continue }
+                        let code_b = corner_list[start + b]
+                        if corners_compatible(
+                            code_a, code_b, ordered_tris, ordered_bases, cos_threshold, angle_free,
+                        ) {
+                            labels[b] = lab
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+
+        for lab_idx in 0..label_count {
+            let lab = lab_idx.to_i32()
+            let sum_os: [f32; 3] = [0.0, 0.0, 0.0]
+            let sum_ot: [f32; 3] = [0.0, 0.0, 0.0]
+            let sum_ms: f32 = 0.0
+            let sum_mt: f32 = 0.0
+            let sum_w: f32 = 0.0
+            let group_orient = true
+            let have_orient = false
+            for a in 0..k {
+                if labels[a] != lab { continue }
+                let code = corner_list[start + a]
+                let t = code / 3u64
+                let c = code % 3u64
+                let wt = corner_angle(weld_positions, ordered_tris[t].weld, c)
+                let bs = ordered_bases[t]
+                sum_os = v3_add(sum_os, v3_scale(bs.os, wt))
+                sum_ot = v3_add(sum_ot, v3_scale(bs.ot, wt))
+                sum_ms += bs.mag_s * wt
+                sum_mt += bs.mag_t * wt
+                sum_w += wt
+                if !have_orient {
+                    group_orient = ordered_tris[t].orient
+                    have_orient = true
+                }
+            }
+            let avg_ms = if sum_w > 0.0 && std.f32.is_finite(sum_w) { sum_ms / sum_w } else { 1.0 }
+            let avg_mt = if sum_w > 0.0 && std.f32.is_finite(sum_w) { sum_mt / sum_w } else { 1.0 }
+            let space = evaluate_space(weld_normals[w], sum_os, sum_ot, avg_ms, avg_mt, group_orient)
+            if group_orient {
+                if !weld_has_pres[w] {
+                    weld_has_pres[w] = true
+                    weld_space_pres[w] = space
+                }
+            } else {
+                if !weld_has_mir[w] {
+                    weld_has_mir[w] = true
+                    weld_space_mir[w] = space
+                }
+            }
+            for a in 0..k {
+                if labels[a] != lab { continue }
+                let code = corner_list[start + a]
+                let t = code / 3u64
+                let c = code % 3u64
+                let wt = corner_angle(weld_positions, ordered_tris[t].weld, c)
+                corner_tan[code] = space.tangent
+                corner_bit[code] = space.bitangent
+                corner_ms[code] = space.mag_s
+                corner_mt[code] = space.mag_t
+                corner_w[code] = wt
+                corner_valid[code] = true
+            }
+        }
+    }
+
+    // Orientation hint per face-vertex for degenerate inheritance.
+    let fv_orient: Vec<bool> = Vec.filled<bool>(total_fv, true)
+    for t in 0..ntri {
+        let tr = ordered_tris[t]
+        for c in 0..3u64 {
+            let fv = tr.fv[c].to_u64()
+            fv_orient[fv] = tr.orient
+        }
+    }
+
+    // CSR lists of valid corner results per output face-vertex.
+    let fv_counts: Vec<u32> = Vec.filled<u32>(total_fv, 0u32)
+    for t in 0..ntri {
+        let tr = ordered_tris[t]
+        for c in 0..3u64 {
+            let code = t * 3u64 + c
+            if corner_valid[code] {
+                let fv = tr.fv[c].to_u64()
+                fv_counts[fv] += 1u32
+            }
+        }
+    }
+    let fv_offsets: Vec<u64> = Vec.with_capacity(total_fv + 1u64)
+    let acc2: u64 = 0u64
+    for fv in 0..total_fv {
+        fv_offsets.push(acc2)
+        acc2 += fv_counts[fv].to_u64()
+    }
+    fv_offsets.push(acc2)
+    let fv_cursor: Vec<u64> = Vec.with_capacity(total_fv)
+    for fv in 0..total_fv { fv_cursor.push(fv_offsets[fv]) }
+    let fv_corners: Vec<u64> = Vec.filled<u64>(acc2, 0u64)
+    for t in 0..ntri {
+        let tr = ordered_tris[t]
+        for c in 0..3u64 {
+            let code = t * 3u64 + c
+            if corner_valid[code] {
+                let fv = tr.fv[c].to_u64()
+                let pos = fv_cursor[fv]
+                fv_corners[pos] = code
+                fv_cursor[fv] = pos + 1u64
+            }
+        }
+    }
+
+    let out_spaces: Vec<TangentSpace> = Vec.with_capacity(total_fv)
+    for fv in 0..total_fv {
+        let start = fv_offsets[fv]
+        let end = fv_offsets[fv + 1u64]
+        let w = weld_of_fv[fv].to_u64()
+        if start == end {
+            let want = fv_orient[fv]
+            let space = if want {
+                if weld_has_pres[w] { weld_space_pres[w] }
+                else if weld_has_mir[w] { weld_space_mir[w] }
+                else { isolated_space(weld_normals[w], want) }
+            } else {
+                if weld_has_mir[w] { weld_space_mir[w] }
+                else if weld_has_pres[w] { weld_space_pres[w] }
+                else { isolated_space(weld_normals[w], want) }
+            }
+            out_spaces.push(space)
+        } else {
+            let sum_t: [f32; 3] = [0.0, 0.0, 0.0]
+            let sum_b: [f32; 3] = [0.0, 0.0, 0.0]
+            let sum_ms: f32 = 0.0
+            let sum_mt: f32 = 0.0
+            let sum_w: f32 = 0.0
+            for p in start..end {
+                let code = fv_corners[p]
+                let wt = corner_w[code]
+                let wgt = if std.f32.is_finite(wt) && wt > 0.0 { wt } else { 1.0 }
+                sum_t = v3_add(sum_t, v3_scale(corner_tan[code], wgt))
+                sum_b = v3_add(sum_b, v3_scale(corner_bit[code], wgt))
+                sum_ms += corner_ms[code] * wgt
+                sum_mt += corner_mt[code] * wgt
+                sum_w += wgt
+            }
+            let ms = if sum_w > 0.0 && std.f32.is_finite(sum_w) { sum_ms / sum_w } else { 1.0 }
+            let mt = if sum_w > 0.0 && std.f32.is_finite(sum_w) { sum_mt / sum_w } else { 1.0 }
+            let space = evaluate_space(weld_normals[w], sum_t, sum_b, ms, mt, fv_orient[fv])
+            out_spaces.push(space)
+        }
+    }
+    out_spaces
+}
