@@ -350,15 +350,16 @@ priv fn cdv_do_provision(mut r: cdv_Run, mut st: CloudState, tag: str, ikey: str
     let pref = if r.region_name.len() > 0u64 { r.region_name.clone() } else { preset.region_name.clone() }; let dc = Vec.new<str>()
     if r.cfg.adapter.create.body.data_centers.len() > 0u64 && pref.len() > 0u64 { dc = cdv_resolve_dcs(r.clone(), preset.gpu.clone(), pref) }
     let spec_rgn = if dc.len() > 0u64 { std.text.join(dc.clone(), ",") } else if r.region_name.len() > 0u64 { r.region_name.clone() } else { "".clone() }
-    let cur_s = now_unix_ms() / 1000u64; let start_s = match cdv_find_pod(st.clone(), tag.clone()) { .Some(pd) => if pd.started_at_ms > 0u64 { pd.started_at_ms / 1000u64 } else { r.now_s }, .None => r.now_s }
+    let start_s = match cdv_find_pod(st.clone(), tag.clone()) { .Some(pd) => if pd.started_at_ms > 0u64 { pd.started_at_ms / 1000u64 } else { r.now_s }, .None => r.now_s }
     let exp_s = if r.cfg.limits.max_lifetime_s > 0u64 { sat_add_u64(start_s, r.cfg.limits.max_lifetime_s) } else { 0u64 }
     let spec = LaunchSpec { tag: tag.clone(), idempotency_key: ikey.clone(), preset: preset.clone(), image: img, join_token: token.clone(),
-        region_name: spec_rgn, volume_id: r.volume_id.clone(), volume_mount: vmnt, env_extra: extra, expires_at_s: exp_s, now_s: cur_s }
-    let call = match provider_build_create(r.cfg.clone(), spec, r.api_key.clone()) { .Ok(c) => c, .Err(e) => { cdv_reject(mut r, mut st, mut queue, tag, e.message); return } }
+        region_name: spec_rgn, volume_id: r.volume_id.clone(), volume_mount: vmnt, env_extra: extra, expires_at_s: exp_s, now_s: start_s }
     let outcome: Option<ProvisionResult> = .None; let final_resp: Option<HttpResponse> = .None
     let max_tries = if CloudState.at_last_preset(st.clone()) { 3u64 } else { 1u64 }; let tries = 1u64
     while tries <= max_tries {
-        let resp = match cdv_send(r.clone(), call.clone()) {
+        let sp_try = spec.clone(); sp_try.now_s = now_unix_ms() / 1000u64
+        let call = match provider_build_create(r.cfg.clone(), sp_try, r.api_key.clone()) { .Ok(c) => c, .Err(e) => { cdv_reject(mut r, mut st, mut queue, tag, e.message); return } }
+        let resp = match cdv_send(r.clone(), call) {
             .Ok(v) => v,
             .Err(e) => {
                 let reason = cdv_redact(e.message, r.secrets.clone()); r.last_reason = reason.clone(); r.ambiguous_tag = tag.clone(); r.ambiguous_reason = reason.clone()

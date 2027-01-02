@@ -16,7 +16,7 @@ pub struct TaskPayload {
     pub run_id: Id16, pub session_id: str, pub ordinal: u32, pub recipe: Recipe, pub unit: Unit,
     pub ext_spec: ExtSpec, pub remote_spec: Option<RemoteRunSpec>, pub manifest_digest: [u8; 32],
     pub scene_bytes: u64, pub is_remote_only: bool, pub is_gateway: bool, pub file_format: str,
-    pub peer_routes: Vec<PeerRouteHint>, pub swarm_grant: Vec<u8>, pub extra: Vec<u8>, pub home_gen: u64 = 0u64,
+    pub peer_routes: Vec<PeerRouteHint>, pub swarm_grant: Vec<u8>, pub extra: Vec<u8>, pub home_gen: u64 = 0u64, pub manifest_len: u64 = 0u64,
 }
 pub struct CompleteMeta {
     pub sha256: [u8; 32], pub output_len: u64, pub render_ms: u64, pub stage_ms: u64, pub home_bytes: u64,
@@ -143,7 +143,7 @@ pub fn task_payload_encode(p: TaskPayload) -> Vec<u8> {
     w.bytes32(p.manifest_digest); w.u64_le(p.scene_bytes); w.bool(p.is_remote_only); w.bool(p.is_gateway); w.var_str(p.file_format)
     w.var_u64(p.peer_routes.len())
     for i in 0..p.peer_routes.len() { wm_hint_put(mut w, p.peer_routes[i]) }
-    w.var_bytes(p.swarm_grant); w.var_bytes(p.extra); w.u64_le(p.home_gen); w.finish()
+    w.var_bytes(p.swarm_grant); w.var_bytes(p.extra); w.u64_le(p.home_gen); w.u64_le(p.manifest_len); w.finish()
 }
 pub fn task_payload_decode(bytes: [u8]) -> Result<TaskPayload, str> {
     let c = BinCur.new(bytes)
@@ -161,10 +161,10 @@ pub fn task_payload_decode(bytes: [u8]) -> Result<TaskPayload, str> {
     if pn > c.remaining() / 42u64 { return .Err("truncated peer route hints") }
     let peer_routes = Vec.with_capacity<PeerRouteHint>(pn)
     for _ in 0..pn { peer_routes.push(wm_hint_get(mut c)?) }
-    let swarm_grant = c.var_bytes()?; let extra = c.var_bytes()?; let home_gen = c.u64_le()?
+    let swarm_grant = c.var_bytes()?; let extra = c.var_bytes()?; let home_gen = c.u64_le()?; let manifest_len = c.u64_le()?
     c.finish()?
     .Ok(TaskPayload { run_id, session_id, ordinal, recipe, unit, ext_spec, remote_spec, manifest_digest,
-        scene_bytes, is_remote_only, is_gateway, file_format, peer_routes, swarm_grant, extra, home_gen })
+        scene_bytes, is_remote_only, is_gateway, file_format, peer_routes, swarm_grant, extra, home_gen, manifest_len })
 }
 
 pub fn complete_meta_encode(m: CompleteMeta) -> Vec<u8> {

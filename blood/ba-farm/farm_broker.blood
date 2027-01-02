@@ -41,7 +41,7 @@ pub struct BrokerRun {
     pub started_ms: Option<u64>, pub finished_ms: Option<u64>, pub error_code: str, pub error_msg: str, pub stage: str,
     pub cancelled_predispatch: bool, pub home_bytes_total: u64, pub peer_bytes_total: u64, pub cache_hit_bytes_total: u64,
     pub p2p_succeeded_total: u64, pub p2p_fallbacks_total: u64, pub allowed_peers: Vec<[u8; 32]>,
-    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64, pub final_inspect: Option<JobInspect> = .None, pub final_winners: Vec<Option<[u8; 32]>> = Vec.new<Option<[u8; 32]>>(),
+    pub pinned_peer: Option<[u8; 32]>, pub provenance: Vec<BrokerProvenanceRow>, pub output_bytes: u64, pub failed_worker: str = "", pub sample_bytes: u64 = 0u64, pub desc_bytes_total: u64 = 0u64, pub final_inspect: Option<JobInspect> = .None, pub final_winners: Vec<Option<[u8; 32]>> = Vec.new<Option<[u8; 32]>>(), pub manifest_len: u64 = 0u64,
 }
 pub struct BrokerState {
     pub home_id: [u8; 32], pub seed: [u8; 32], pub epoch: u64, pub policy: FarmPolicy, pub paths: FarmPaths,
@@ -49,7 +49,7 @@ pub struct BrokerState {
     pub sched: Scheduler, pub peers: Vec<BrokerPeer>, pub grants: Vec<CloudGrant>, pub permits: Vec<CloudPermit>,
     pub waiters: Vec<BrokerWaiter>, pub runs: Vec<BrokerRun>, pub cloud_summary: CloudStatusSummary, pub reason: Option<str>,
     pub stale_rejections: u64, pub cache_used_bytes: u64, pub cache_budget_bytes: u64, pub cache_chunks: u64,
-    pub cache_evictions: u64, pub revoked_peers: Vec<[u8; 32]>, pub changed_seq: u64, pub last_unix_s: u64 = 0u64, pub boot_gen: u64 = 0u64,
+    pub cache_evictions: u64, pub revoked_peers: Vec<[u8; 32]>, pub changed_seq: u64, pub last_unix_s: u64 = 0u64, pub boot_gen: u64 = 0u64, pub home_persisting: Option<(u64, u64)> = .None,
 }
 pub struct BrokerTickOut {
     pub events: Vec<SchedEvent>, pub revoked_peers: Vec<[u8; 32]>, pub offline_peers: Vec<[u8; 32]>,
@@ -469,7 +469,7 @@ pub fn broker_cancel_run(mut st: BrokerState, run_id: Id16, now_ms: u64) -> (Can
             st.runs[ri].error_code = "cancelled".clone(); st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].pending_events.push_back(BrokerRunEvent.Cancelled) },
         .CancelledActive => { st.runs[ri].stage = "cancelled".clone(); st.runs[ri].error_code = "cancelled".clone()
             st.runs[ri].finished_ms = .Some(now_ms); st.runs[ri].pending_events.push_back(BrokerRunEvent.Cancelled) },
-        .AlreadyTerminal => {}, .NotFound => {},
+        .AlreadyTerminal => if st.runs[ri].stage == "publishing" { st.runs[ri].stage = "failed".clone(); st.runs[ri].error_code = "publication_failed".clone(); st.runs[ri].finished_ms = .Some(now_ms); broker_prune_finished_run(mut st, ri) }, .NotFound => {},
     }
     st.changed_seq = st.changed_seq + 1u64; (outcome, evs)
 }
@@ -506,7 +506,7 @@ priv fn bk_payload_for_task(mut st: BrokerState, job_id: u64, task_id: u64, peer
     .Some(TaskPayload { run_id: run.run_id, session_id: run.session_id.clone(), ordinal, recipe: run.spec.recipe, unit,
         ext_spec: run.spec.extensions.clone(), remote_spec: run.remote_spec.clone(), manifest_digest: run.manifest_digest,
         scene_bytes: run.scene_bytes, is_remote_only: run.is_remote_only, is_gateway, file_format: run.file_format.clone(),
-        peer_routes: routes, swarm_grant: grant_bytes, extra: run.ext_extra.clone(), home_gen: st.boot_gen })
+        peer_routes: routes, swarm_grant: grant_bytes, extra: run.ext_extra.clone(), home_gen: st.boot_gen, manifest_len: run.manifest_len })
 }
 pub fn broker_claim_for_peer(mut st: BrokerState, peer: [u8; 32], now_ms: u64) -> (ClaimOutcome, Option<TaskPayload>) {
     let outcome = st.sched.claim_task(peer, now_ms); let snap = outcome.clone()
@@ -639,6 +639,7 @@ pub fn broker_tick(mut st: BrokerState, now_ms: u64, now_s: u64) -> BrokerTickOu
             st.sched.disconnect_worker(p.id, now_ms)
         }
     }
+    if st.home_persisting is .Some(hp) { let _ = st.sched.heartbeat(st.home_id, hp.0, hp.1, TaskProgress { phase: .Uploading, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 1u64 }, now_ms) }
     let tevs = st.sched.tick(now_ms); for i in 0..tevs.len() { out.events.push(tevs[i]) }
     for i in 0..st.peers.len() {
         let p = st.peers[i].clone()

@@ -5,24 +5,24 @@ namespace ba_farm
 // and worker extension-target collection.
 
 pub fn broker_revoke_peer_task_cas(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], task_id: u64) {
-    let drops = std.sync.Shared.with_mutex(broker, { st =>
-        let out = Vec.new<[u8; 32]>()
-        if peer == st.home_id { return out }
-        let z = Id16 { raw: [0u8; 16] }
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, peer: [u8; 32], task_id: u64) -> Vec<u64> {
+    std.sync.Shared.with_mutex(broker, { st =>
+        let jobs = Vec.new<u64>()
+        if peer == st.home_id { return jobs }
+        let drops = Vec.new<[u8; 32]>(); let z = Id16 { raw: [0u8; 16] }
         for i in 0..st.runs.len() {
             if !std.Map.contains(st.runs[i].task_to_ordinal, task_id) { continue }
             let r = st.runs[i].clone()
             if r.allowed_peers.contains(peer) { continue }
+            if r.job_id != 0u64 && r.stage != "complete" && r.stage != "failed" && r.stage != "cancelled" && !jobs.contains(r.job_id) { jobs.push(r.job_id) }
             let ms = bka_run_manifests(r)
             for mi in 0..ms.len() {
-                if !bka_peer_still_needs_manifest(st, peer, ms[mi], z) && !out.contains(ms[mi]) { out.push(ms[mi]) }
+                if !bka_peer_still_needs_manifest(st, peer, ms[mi], z) && !drops.contains(ms[mi]) { drops.push(ms[mi]) }
             }
         }
-        out })
-    if drops.len() == 0u64 { return }
-    let _ = std.sync.Shared.with_mutex(cas, { mut c =>
-        for i in 0..drops.len() { c.revoke_manifest_for_peer(peer, drops[i]) }; true })
+        if drops.len() > 0u64 { let _ = std.sync.Shared.with_mutex(cas, { mut c =>
+            for i in 0..drops.len() { c.revoke_manifest_for_peer(peer, drops[i]) }; true }) }
+        jobs })
 }
 
 pub fn broker_prune_finished_run(mut st: BrokerState, ri: u64) {
@@ -102,4 +102,39 @@ pub fn broker_commit_journal_atomic(mut st: BrokerState, mut j: RunJournal, comm
     if !j_ok { return (2u8, .Rejected, Vec.new<SchedEvent>()) }
     let (oc, evs) = broker_complete_task(mut st, peer, task_id, lease_token, outputs, meta, now_ms)
     (0u8, oc, evs)
+}
+
+pub fn broker_cas_allow_if_authorized(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, job_id: u64, peer: [u8; 32],
+    manifest: [u8; 32], extra: [u8]) needs { std.sys.Fs } {
+    let _ = std.sync.Shared.with_mutex(broker, { st =>
+        if st.revoked_peers.contains(peer) { return false }
+        let ok = false
+        for i in 0..st.runs.len() {
+            if st.runs[i].job_id == job_id {
+                let sg = st.runs[i].stage.clone()
+                if sg != "complete" && sg != "failed" && sg != "cancelled" && st.runs[i].allowed_peers.contains(peer) { ok = true }
+            }
+        }
+        if !ok { return false }
+        hm_cas_allow(cas, peer, manifest, extra); true })
+}
+
+pub fn broker_resolve_start_peers(st: BrokerState, trust: view std.sync.Shared<std.sync.Mutex<TrustStore>>,
+    session: str, permit_id: Option<Id16>, gen: Option<Id16>, now_s: u64) -> Vec<[u8; 32]> {
+    let peers = Vec.new<[u8; 32]>()
+    if permit_id is .Some(pid) {
+        if broker_validate_permit(st.clone(), session.clone(), pid, now_s) is .Some(p) {
+            peers = broker_permit_peers(st.clone(), p)
+        }
+    }
+    if peers.len() == 0u64 {
+        if gen is .Some(g) { peers = ips_trust_peers(trust, g) }
+    }
+    peers
+}
+
+pub fn broker_set_home_persisting(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    lease: Option<(u64, u64)>) {
+    let _ = std.sync.Shared.with_mutex(broker, { mut st => { st.home_persisting = lease; true } })
 }

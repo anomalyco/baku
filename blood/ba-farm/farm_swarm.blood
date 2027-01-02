@@ -16,7 +16,7 @@ pub struct SwarmFetchReq {
     pub job_id: u64, pub manifest_digest: [u8; 32], pub home_id: [u8; 32], pub self_epoch: u64,
     pub self_cluster: str, pub is_gateway: bool, pub is_remote_only: bool, pub pin_owner: str,
     pub shared_cas_dir: Option<str>, pub peers: Vec<PeerRouteHint>, pub grant_bytes: Vec<u8>,
-    pub grant_issued: u64, pub peer_idle_ms: u64, }
+    pub grant_issued: u64, pub peer_idle_ms: u64, pub manifest_len: u64 = 0u64, }
 priv struct sw_StreamArg {
     priv net: NetHandle, priv sid: u64, priv peer: [u8; 32], priv cas: std.sync.Shared<std.sync.Mutex<CasStore>>,
     priv auth: std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -84,7 +84,7 @@ pub fn SwarmAuthState.revoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) {
     std.Map.for_each_mut(mut st.active, { _j, mut g =>
         let kept = Vec.new<SwarmRosterEntry>(); for e in g.body.roster { if !ct_eq_32(e.peer_id, peer) { kept.push(e.clone()) } }; g.body.roster = kept }) }
 pub fn SwarmAuthState.unrevoke_peer(mut st: SwarmAuthState, peer: [u8; 32]) { st.revoked_peers.retain { p => !ct_eq_32(p, peer) } }
-pub fn SwarmAuthState.clear_active(mut st: SwarmAuthState) { st.active = Map.new<u64, sw_ActiveGrant>() }
+pub fn SwarmAuthState.clear_active(mut st: SwarmAuthState) -> Vec<u64> { let ks = std.Map.keys(st.active); st.active = Map.new<u64, sw_ActiveGrant>(); ks }
 pub fn SwarmAuthState.is_job_revoked(st: SwarmAuthState, job_id: u64, issued: u64) -> bool {
     match std.Map.lookup(st.revoked_issued, job_id) { .Some(rev) => issued <= rev, .None => false } }
 pub fn SwarmAuthState.authorize_pull(st: SwarmAuthState, caller_peer: [u8; 32], job_id: u64,
@@ -429,15 +429,17 @@ priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route
                 if !ct_eq_32(digest, req.manifest_digest) { net.stream_reset(sid); return .Ok(.None) }
                 if !have_total {
                     let over = match max_bytes { .Some(mb) => tl > mb, .None => false }
-                    if tl < 64u64 || (tl - 64u64) % 40u64 != 0u64 || over { net.stream_reset(sid); return .Ok(.None) }
+                    let len_bad = req.manifest_len > 0u64 && tl != req.manifest_len
+                    if tl < 64u64 || (tl - 64u64) % 40u64 != 0u64 || over || len_bad { net.stream_reset(sid); return .Ok(.None) }
                     have_total = true; total_len = tl
                 } else if total_len != tl { net.stream_reset(sid); return .Ok(.None) }
                 if offset != acc.len() || data.len() > total_len - acc.len() { net.stream_reset(sid); return .Ok(.None) }
                 acc.push_bytes(data.view_of())
                 if !hdr_ok && acc.len() >= 32u64 {
-                    let hv = acc.view_of(); let cc = std.bytes.load_u64_le(hv, 24u64)
+                    let hv = acc.view_of(); let tb = std.bytes.load_u64_le(hv, 16u64); let cc = std.bytes.load_u64_le(hv, 24u64)
+                    let min_ok = cc == 0u64 || (tb > 0u64 && cc <= tb)
                     if std.bytes.load_u64_le(hv, 0u64) != 0x32303030464d4b42u64 || std.bytes.load_u32_le(hv, 8u64) != 2u32
-                        || cc > (std.u64.MAX - 64u64) / 40u64 || cc * 40u64 + 64u64 != total_len { net.stream_reset(sid); return .Ok(.None) }
+                        || !min_ok || cc > (std.u64.MAX - 64u64) / 40u64 || cc * 40u64 + 64u64 != total_len { net.stream_reset(sid); return .Ok(.None) }
                     hdr_ok = true }
                 if is_last {
                     if acc.len() != total_len { net.stream_reset(sid); return .Ok(.None) }

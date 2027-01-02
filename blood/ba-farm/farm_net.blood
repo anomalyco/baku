@@ -160,9 +160,9 @@ priv fn fn_remove_peer_at(mut rs: fn_Rt, pi: u64) needs { std.sys.Net, std.sys.P
 priv fn fn_reset_peer_streams(mut rs: fn_Rt, peer: [u8;
     32]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
-        std.Map.for_each_mut(mut g.streams, { _k, mut s =>
-            if ct_eq_32(s.peer, peer) { s.reset = true; s.rx.clear(); s.rx_bytes = 0u64; s.tx.clear(); s.tx_bytes = 0u64 }
-        })
+        let drop_ks = Vec.new<u64>()
+        for k in std.Map.keys(g.streams) { if std.Map.get_view(g.streams, k) is .Some(s) && ct_eq_32(s.peer, peer) { drop_ks.push(k) } }
+        for k in drop_ks { let _ = std.Map.remove(mut g.streams, k) }
         net_ring_bell(mut g); true
     })
     if fn_peer_idx(rs, peer) is .Some(pi) {

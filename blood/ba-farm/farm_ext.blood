@@ -8,7 +8,7 @@ pub struct ExtResolved {
 pub struct ExtStaged {
     pub id: str, pub version: str, pub target: Option<str>, pub source: str, pub is_url: bool,
     pub in_cas: bool, pub manifest_digest: [u8; 32], pub tree_blake3: [u8; 32], pub size: u64,
-    pub integrity: ExtIntegrity, pub local_dir: Option<str>,
+    pub integrity: ExtIntegrity, pub local_dir: Option<str>, pub manifest_len: u64 = 0u64,
 }
 priv const ex_STAGED_MAGIC: [u8; 8] = b"BAEXTS01"
 priv const ex_STAGED_VERSION: u32 = 1u32
@@ -245,14 +245,14 @@ priv fn ex_candidate(req: ExtRequirement, src: ExtSource, mut tried: Vec<str>) -
     if path.len() == 0u64 { tried.push("source is empty".clone()); return .Ok(.None) }
     if ef_is_dir(path.clone()) {
         let direct = farm_path_join(path.clone(), "extension.toml".clone())
-        if ef_lstat_opt(direct.clone())? is .Some(_) { return ex_resolved_local_dir(req.clone(), path, false) }
-        let found = ex_find_discovered_root(path.clone(), req.id.clone()); if found is .Some(root) { return ex_resolved_local_dir(req.clone(), root.clone(), false) }
+        if ef_lstat_opt(direct.clone())? is .Some(_) { let r = ex_resolved_local_dir(req.clone(), path, false)?; return .Ok(match r { .Some(v) => { v.target = src.target.clone(); .Some(v) }, .None => .None }) }
+        let found = ex_find_discovered_root(path.clone(), req.id.clone()); if found is .Some(root) { let r = ex_resolved_local_dir(req.clone(), root.clone(), false)?; return .Ok(match r { .Some(v) => { v.target = src.target.clone(); .Some(v) }, .None => .None }) }
         tried.push("source ${path}: no matching extension.toml for '${req.id}'".clone()); return .Ok(.None)
     }
     if ef_is_file(path.clone()) {
         let base = farm_path_base(path.clone())
         if base.eq_ignore_ascii_case("extension.toml".clone()) {
-            match farm_path_parent(path.clone()) { .Some(par) => return ex_resolved_local_dir(req.clone(), par.clone(), false), .None => {} }
+            match farm_path_parent(path.clone()) { .Some(par) => { let r = ex_resolved_local_dir(req.clone(), par.clone(), false)?; return .Ok(match r { .Some(v) => { v.target = src.target.clone(); .Some(v) }, .None => .None }) }, .None => {} }
         }
         .Ok(.Some(ExtResolved { id: req.id.clone(), version: ex_prov_version(req.clone()), target: src.target.clone(), source: path.clone(),
             is_url: false, clean_url: "".clone(), integrity: ExtIntegrity { blake3: .None, sha256: .None },
@@ -373,7 +373,7 @@ pub fn ext_stage_local_to_cas(mut cas: CasStore, resolved: [ExtResolved], pin_ow
                 let report = match cas.ingest_file(tmp.clone(), .Some(pin_owner.clone())) { .Ok(v) => v, .Err(e) => return .Err(ex_cas_err(e)) }
                 out.push(ExtStaged { id: r.id.clone(), version: r.version.clone(), target: r.target.clone(), source: r.source.clone(), is_url: false, in_cas: true,
                     manifest_digest: report.manifest_digest, tree_blake3: tree_b3, size: if report.total_bytes > 0u64 { report.total_bytes } else { size },
-                    integrity: r.integrity.clone(), local_dir: .Some(dir.clone()) }); continue
+                    integrity: r.integrity.clone(), local_dir: .Some(dir.clone()), manifest_len: sat_add_u64(report.chunk_count * 40u64, 64u64) }); continue
             },
             .None => r.local_archive.clone(),
         }
@@ -382,7 +382,7 @@ pub fn ext_stage_local_to_cas(mut cas: CasStore, resolved: [ExtResolved], pin_ow
                 let bytes = ef_read_all(apath.clone(), "reading extension archive")?; let tree_b3 = std.hash.blake3(bytes.view_of()); let size = bytes.len()
                 let report = match cas.ingest_file(apath.clone(), .Some(pin_owner.clone())) { .Ok(v) => v, .Err(e) => return .Err(ex_cas_err(e)) }
                 out.push(ExtStaged { id: r.id.clone(), version: r.version.clone(), target: r.target.clone(), source: apath.clone(), is_url: false, in_cas: true,
-                    manifest_digest: report.manifest_digest, tree_blake3: tree_b3, size: size, integrity: r.integrity.clone(), local_dir: .None })
+                    manifest_digest: report.manifest_digest, tree_blake3: tree_b3, size: size, integrity: r.integrity.clone(), local_dir: .None, manifest_len: sat_add_u64(report.chunk_count * 40u64, 64u64) })
             },
             .None => return .Err(ex_err(.MissingExt, "missing_extension: extension '${r.id}' has no local directory or archive")),
         }
@@ -629,7 +629,7 @@ pub fn ext_staged_encode(items: [ExtStaged]) -> Vec<u8> {
     for i in 0u64..items.len() {
         let it = items[i].clone(); w.lp_str(it.id.clone()); w.lp_str(it.version.clone()); w.opt_str(it.target.clone()); w.lp_str(it.source.clone())
         w.bool(it.is_url); w.bool(it.in_cas); w.bytes32(it.manifest_digest); w.bytes32(it.tree_blake3); w.u64_le(it.size)
-        w.opt_bytes32(it.integrity.blake3); w.opt_bytes32(it.integrity.sha256); w.opt_str(it.local_dir.clone())
+        w.opt_bytes32(it.integrity.blake3); w.opt_bytes32(it.integrity.sha256); w.opt_str(it.local_dir.clone()); w.u64_le(it.manifest_len)
     }
     w.finish()
 }
@@ -640,9 +640,9 @@ priv fn ex_decode_staged(mut c: BinCur) -> Result<ExtStaged, FarmError> {
     let manifest_digest = ef_unwrap_arr32(c.bytes32(), "BAEXTS01 manifest_digest")?
     let tree_blake3 = ef_unwrap_arr32(c.bytes32(), "BAEXTS01 tree_blake3")?; let size = ef_unwrap_u64(c.u64_le(), "BAEXTS01 size")?
     let b3 = ef_unwrap_opt_arr32(c.opt_bytes32(), "BAEXTS01 blake3")?; let sha = ef_unwrap_opt_arr32(c.opt_bytes32(), "BAEXTS01 sha256")?
-    let local_dir = ef_unwrap_opt_str(c.opt_str(), "BAEXTS01 local_dir")?
+    let local_dir = ef_unwrap_opt_str(c.opt_str(), "BAEXTS01 local_dir")?; let manifest_len = ef_unwrap_u64(c.u64_le(), "BAEXTS01 manifest_len")?
     .Ok(ExtStaged { id: id, version: version, target: target, source: source, is_url: is_url, in_cas: in_cas,
-        manifest_digest: manifest_digest, tree_blake3: tree_blake3, size: size, integrity: ExtIntegrity { blake3: b3, sha256: sha }, local_dir: local_dir })
+        manifest_digest: manifest_digest, tree_blake3: tree_blake3, size: size, integrity: ExtIntegrity { blake3: b3, sha256: sha }, local_dir: local_dir, manifest_len: manifest_len })
 }
 pub fn ext_staged_decode(bytes: [u8]) -> Result<Vec<ExtStaged>, FarmError> {
     if bytes.len() < 16u64 || !std.bytes.eq(bytes[0u64..8u64], ex_STAGED_MAGIC[0u64..8u64]) { return .Err(ex_err(.Protocol, "invalid BAEXTS01 magic")) }

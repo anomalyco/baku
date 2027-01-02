@@ -266,10 +266,11 @@ priv fn cdo_lease_run(env: FarmEnv, opts: PoolUpOpts, rec: ProviderRecord, mut r
     let bytes = std.bytes.Bytes.new(); let first = 0u8; let got = false; while true {
         let n: u64 = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => 0u64 }
         if n == 0u64 { break }; if !got { let v = bytes.view_of(); if v.len() > 0u64 { first = v[0u64]; got = true; break } }
-    }; let committed = got && first == 49u8; cdv_release_use_fds(mut r); let retire = Vec.new<str>(); if !committed { for t in r.created_tags.clone() { retire.push(t.clone()) } }
+    }; let committed = got && first == 49u8; let retire = Vec.new<str>(); if !committed { for t in r.created_tags.clone() { retire.push(t.clone()) } }
     else if kw == 0u64 { for t in r.lease_tags.clone() { retire.push(t.clone()) } }
-    let lock_opt = cdv_lock_open(cdir.clone(), "${r.name}.lock", true, false)?
-    let .Some(lfd) = lock_opt else { return .Err(farm_err(.Conflict, "cloud provider busy")) }; defer { cdv_lock_release(lfd) }
+    let lock_opt = match cdv_lock_open(cdir.clone(), "${r.name}.lock", true, false) { .Ok(v) => v, .Err(e) => { cdv_release_use_fds(mut r); return .Err(e) } }
+    let .Some(lfd) = lock_opt else { cdv_release_use_fds(mut r); return .Err(farm_err(.Conflict, "cloud provider busy")) }; defer { cdv_lock_release(lfd) }
+    cdv_release_use_fds(mut r)
     let st_res = ledger_load(r.state_dir.clone(), r.name.clone(), r.cfg.clone(), r.key)
     let st = match st_res { .Ok(v) => v, .Err(e) => return .Err(e) }
     if committed && kw > 0u64 {
