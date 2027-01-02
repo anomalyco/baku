@@ -509,7 +509,8 @@ priv fn exri_make_part_header2(
     move channels: Vec<ChannelDesc>,
     codec: ExrCodec,
     window: ExrWindow,
-    color_interop: bool
+    color_interop: bool,
+    tiled: bool
 ) -> PartHeader fails { ba_imaging.Error } {
     let dw = window.data_size[0].to_u64()
     let dh = window.data_size[1].to_u64()
@@ -529,21 +530,50 @@ priv fn exri_make_part_header2(
     if x1 > max_i32 || x1 < min_i32 || y1 > max_i32 || y1 < min_i32 || dx1 > max_i32 || dx1 < min_i32 || dy1 > max_i32 || dy1 < min_i32 {
         fail ba_imaging.err("window size exceeding integer maximum")
     }
-    let tw = 64u64
-    let th = 64u64
-    let tiles_x = (dw - 1u64) / tw + 1u64
-    let tiles_y = (dh - 1u64) / th + 1u64
-    if tiles_x != 0u64 && tiles_y > std.u64.MAX / tiles_x {
-        fail ba_imaging.err("EXR pixel count overflow")
+    let comp = codec.to_exr_compression()
+    let count: u64 = if tiled {
+        let tw = 64u64
+        let th = 64u64
+        let tiles_x = (dw - 1u64) / tw + 1u64
+        let tiles_y = (dh - 1u64) / th + 1u64
+        if tiles_x != 0u64 && tiles_y > std.u64.MAX / tiles_x {
+            fail ba_imaging.err("EXR pixel count overflow")
+        }
+        tiles_x * tiles_y
+    } else {
+        let spb = comp.scanlines_per_block().to_u64()
+        if spb == 0u64 {
+            fail ba_imaging.err("invalid EXR scanline block size")
+        }
+        (dh - 1u64) / spb + 1u64
     }
-    let count = tiles_x * tiles_y
     if count > 2147483647u64 {
         fail ba_imaging.err("EXR chunkCount exceeds i32 range")
     }
-    let comp = codec.to_exr_compression()
+    let has_name = name is .Some(_)
+    let part_type: Option<str> = if has_name || tiled {
+        if tiled { .Some("tiledimage") } else { .Some("scanlineimage") }
+    } else {
+        .None
+    }
+    let tiles_opt: Option<TileDesc> = if tiled {
+        .Some(TileDesc {
+            x_size: 64u32,
+            y_size: 64u32,
+            level_mode: .OneLevel,
+            rounding_mode: .Down,
+        })
+    } else {
+        .None
+    }
+    let chunk_count_opt: Option<u32> = if has_name || tiled {
+        .Some(count.to_u32())
+    } else {
+        .None
+    }
     PartHeader {
         name: exri_opt_str_own(name),
-        part_type: .Some("tiledimage"),
+        part_type: part_type,
         channels: channels,
         compression: comp,
         data_window: Box2i {
@@ -562,13 +592,8 @@ priv fn exri_make_part_header2(
         pixel_aspect_ratio: 1.0f32,
         screen_window_center: [0.0f32, 0.0f32],
         screen_window_width: 1.0f32,
-        tiles: .Some(TileDesc {
-            x_size: 64u32,
-            y_size: 64u32,
-            level_mode: .OneLevel,
-            rounding_mode: .Down,
-        }),
-        chunk_count: .Some(count.to_u32()),
+        tiles: tiles_opt,
+        chunk_count: chunk_count_opt,
         chromaticities: .Some(rec709_chromaticities()),
         time_code: .None,
         color_interop_id: if color_interop { .Some(LIN_REC709_SCENE) } else { .None },
@@ -670,60 +695,103 @@ priv fn exri_encode_exr(headers: Vec<PartHeader>, rasters: Vec<ExriPartRaster>) 
     let p: u64 = 0u64
     while p < headers.len() {
         let hdr = headers[p].clone()
-        let .Some(tile) = hdr.tiles else {
-            fail ba_imaging.err("tiled EXR is missing tiles attribute")
-        }
         let dw64 = exri_box_span(hdr.data_window.min_x, hdr.data_window.max_x)
         let dh64 = exri_box_span(hdr.data_window.min_y, hdr.data_window.max_y)
         if dw64 == 0u64 || dh64 == 0u64 {
             fail ba_imaging.err("empty data window")
         }
-        let tw = tile.x_size.to_u64()
-        let th = tile.y_size.to_u64()
-        if tw == 0u64 || th == 0u64 {
-            fail ba_imaging.err("invalid EXR tile size")
+        if p > 2147483647u64 {
+            fail ba_imaging.err("EXR chunk index exceeds i32 range")
         }
-        let tiles_x = (dw64 - 1u64) / tw + 1u64
-        let tiles_y = (dh64 - 1u64) / th + 1u64
-        let ty: u64 = 0u64
-        while ty < tiles_y {
-            let y0 = ty * th
-            let remy = dh64 - y0
-            let bh64 = if remy < th { remy } else { th }
-            let bh = bh64.to_u32()
-            let tx: u64 = 0u64
-            while tx < tiles_x {
-                let x0 = tx * tw
-                let remx = dw64 - x0
-                let bw64 = if remx < tw { remx } else { tw }
-                let bw = bw64.to_u32()
-                let raw = exri_build_block_raw(hdr.channels.view_of(), rasters[p], dw64.to_u32(), x0, y0, bw, bh)?
-                let payload = exri_compress_block(hdr.compression, hdr.channels.view_of(), raw.view_of(), bw, bh)?
-                let payload_len = payload.len()
-                if payload_len > 2147483647u64 {
-                    fail ba_imaging.err("EXR chunk data exceeds i32 size")
+        match hdr.tiles {
+            .Some(tile) => {
+                let tw = tile.x_size.to_u64()
+                let th = tile.y_size.to_u64()
+                if tw == 0u64 || th == 0u64 {
+                    fail ba_imaging.err("invalid EXR tile size")
                 }
-                if p > 2147483647u64 || tx > 2147483647u64 || ty > 2147483647u64 {
-                    fail ba_imaging.err("EXR chunk index exceeds i32 range")
+                let tiles_x = (dw64 - 1u64) / tw + 1u64
+                let tiles_y = (dh64 - 1u64) / th + 1u64
+                let ty: u64 = 0u64
+                while ty < tiles_y {
+                    let y0 = ty * th
+                    let remy = dh64 - y0
+                    let bh64 = if remy < th { remy } else { th }
+                    let bh = bh64.to_u32()
+                    let tx: u64 = 0u64
+                    while tx < tiles_x {
+                        let x0 = tx * tw
+                        let remx = dw64 - x0
+                        let bw64 = if remx < tw { remx } else { tw }
+                        let bw = bw64.to_u32()
+                        let raw = exri_build_block_raw(hdr.channels.view_of(), rasters[p], dw64.to_u32(), x0, y0, bw, bh)?
+                        let payload = exri_compress_block(hdr.compression, hdr.channels.view_of(), raw.view_of(), bw, bh)?
+                        let payload_len = payload.len()
+                        if payload_len > 2147483647u64 {
+                            fail ba_imaging.err("EXR chunk data exceeds i32 size")
+                        }
+                        if tx > 2147483647u64 || ty > 2147483647u64 {
+                            fail ba_imaging.err("EXR chunk index exceeds i32 range")
+                        }
+                        let start = out.len()
+                        if multipart {
+                            ba_imaging.push_i32_le(mut out, p.to_i32())
+                        }
+                        ba_imaging.push_i32_le(mut out, tx.to_i32())
+                        ba_imaging.push_i32_le(mut out, ty.to_i32())
+                        ba_imaging.push_i32_le(mut out, 0i32)
+                        ba_imaging.push_i32_le(mut out, 0i32)
+                        ba_imaging.push_i32_le(mut out, payload_len.to_i32())
+                        out.push_bytes(payload.view_of())
+                        let chunk_index = ty * tiles_x + tx
+                        let slot_base = ba_imaging.checked_mul_u64(chunk_index, 8u64)?
+                        let slot_at = ba_imaging.checked_add_u64(table_offsets[p], slot_base)?
+                        let slot = out.slice_mut(slot_at, slot_at + 8u64)
+                        exri_put_u64_le(mut slot, start)
+                        tx = tx + 1u64
+                    }
+                    ty = ty + 1u64
                 }
-                let start = out.len()
-                if multipart {
-                    ba_imaging.push_i32_le(mut out, p.to_i32())
+            },
+            .None => {
+                let spb = hdr.compression.scanlines_per_block().to_u64()
+                if spb == 0u64 {
+                    fail ba_imaging.err("invalid EXR scanline block size")
                 }
-                ba_imaging.push_i32_le(mut out, tx.to_i32())
-                ba_imaging.push_i32_le(mut out, ty.to_i32())
-                ba_imaging.push_i32_le(mut out, 0i32)
-                ba_imaging.push_i32_le(mut out, 0i32)
-                ba_imaging.push_i32_le(mut out, payload_len.to_i32())
-                out.push_bytes(payload.view_of())
-                let chunk_index = ty * tiles_x + tx
-                let slot_base = ba_imaging.checked_mul_u64(chunk_index, 8u64)?
-                let slot_at = ba_imaging.checked_add_u64(table_offsets[p], slot_base)?
-                let slot = out.slice_mut(slot_at, slot_at + 8u64)
-                exri_put_u64_le(mut slot, start)
-                tx = tx + 1u64
-            }
-            ty = ty + 1u64
+                let block_count = (dh64 - 1u64) / spb + 1u64
+                let block: u64 = 0u64
+                while block < block_count {
+                    let y0 = block * spb
+                    let remy = dh64 - y0
+                    let bh64 = if remy < spb { remy } else { spb }
+                    let bh = bh64.to_u32()
+                    let raw = exri_build_block_raw(hdr.channels.view_of(), rasters[p], dw64.to_u32(), 0u64, y0, dw64.to_u32(), bh)?
+                    let payload = exri_compress_block(hdr.compression, hdr.channels.view_of(), raw.view_of(), dw64.to_u32(), bh)?
+                    let payload_len = payload.len()
+                    if payload_len > 2147483647u64 {
+                        fail ba_imaging.err("EXR chunk data exceeds i32 size")
+                    }
+                    if block > 2147483647u64 {
+                        fail ba_imaging.err("EXR chunk index exceeds i32 range")
+                    }
+                    let y_abs = hdr.data_window.min_y.to_i64() + y0.to_i64()
+                    if y_abs < -2147483648i64 || y_abs > 2147483647i64 {
+                        fail ba_imaging.err("EXR scanline coordinate exceeds i32 range")
+                    }
+                    let start = out.len()
+                    if multipart {
+                        ba_imaging.push_i32_le(mut out, p.to_i32())
+                    }
+                    ba_imaging.push_i32_le(mut out, y_abs.to_i32())
+                    ba_imaging.push_i32_le(mut out, payload_len.to_i32())
+                    out.push_bytes(payload.view_of())
+                    let slot_base = ba_imaging.checked_mul_u64(block, 8u64)?
+                    let slot_at = ba_imaging.checked_add_u64(table_offsets[p], slot_base)?
+                    let slot = out.slice_mut(slot_at, slot_at + 8u64)
+                    exri_put_u64_le(mut slot, start)
+                    block = block + 1u64
+                }
+            },
         }
         p = p + 1u64
     }
@@ -739,7 +807,7 @@ priv fn exri_write_single_layer(
     let headers = Vec.with_capacity<PartHeader>(1u64)
     let rasters = Vec.with_capacity<ExriPartRaster>(1u64)
     let res = try {
-        let hdr = exri_make_part_header2(.None, move channels, codec, window, true)?
+        let hdr = exri_make_part_header2(.None, move channels, codec, window, true, false)?
         headers.push(hdr)
         rasters.push(raster)
         exri_encode_exr(headers, rasters)?
@@ -1045,7 +1113,7 @@ priv fn exri_encode_multilayer_build(
             lens: lens,
         }
         let color = exri_is_scene_linear_color_pass(pass)
-        let hdr = exri_make_part_header2(.Some(pname), move channels, codec, window, color)?
+        let hdr = exri_make_part_header2(.Some(pname), move channels, codec, window, color, false)?
         headers.push(hdr)
         rasters.push(raster)
         pi = pi + 1u64

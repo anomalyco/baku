@@ -366,3 +366,122 @@ test "host blend reload quarantines truncated len and invalid utf8 material gltf
         assert encode_cmd_engine_blend_rooted(re_sub, false, .None).is_err()
     }
 }
+
+priv fn met_curves_engine(enabled: bool) -> Result<ba_commands.dom.NativeEngine, ba_commands.dom.ShimError> {
+    let eng = ba_commands.dom.NativeEngine.new()?
+    if enabled {
+        let curves: [Vec<ba_commands.dom.SceneCurvePoint>; 4] = [
+            Vec.new<ba_commands.dom.SceneCurvePoint>(),
+            Vec.new<ba_commands.dom.SceneCurvePoint>(),
+            Vec.new<ba_commands.dom.SceneCurvePoint>(),
+            Vec.new<ba_commands.dom.SceneCurvePoint>()
+        ]
+        let combined = Vec.new<ba_commands.dom.SceneCurvePoint>()
+        combined.push(ba_commands.dom.SceneCurvePoint { x: 0.0f32, y: 0.0f32, handle: 2u32 })
+        combined.push(ba_commands.dom.SceneCurvePoint { x: 0.5f32, y: 0.25f32, handle: 1u32 })
+        combined.push(ba_commands.dom.SceneCurvePoint { x: 1.0f32, y: 1.0f32, handle: 0u32 })
+        curves[3u64] = combined
+        eng.doc.scenes[0u64].color.use_curve_mapping = true
+        eng.doc.scenes[0u64].color.view_curves = .Some(ba_commands.dom.SceneViewCurves {
+            film_like: true,
+            extrapolate: false,
+            curves: curves,
+            black_level: [0.0f32, 0.0f32, 0.0f32],
+            white_level: [1.0f32, 1.0f32, 1.0f32]
+        })
+    }
+    .Ok(eng)
+}
+
+test "scene view curves save load and bake baview01 in snapshot" {
+    provide { std.sys.Host, ba_core.CoreOs, ba_farm.FarmOs } {
+        let eng = match met_curves_engine(true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let bytes = match encode_cmd_engine_blend_rooted(eng, false, .None) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert std.bytes.starts_with(bytes.view_of(), b"BLENDER")
+        let reopened = match cmd_engine_from_blend_bytes(bytes.view_of(), "", false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert reopened.doc.scenes[0u64].color.use_curve_mapping
+        let rv_opt = reopened.doc.scenes[0u64].color.view_curves
+        let .Some(rv) = rv_opt else { assert false; return }
+        assert rv.film_like && !rv.extrapolate
+        assert rv.curves[3u64].len() == 3u64
+        assert rv.curves[3u64][1u64].x == 0.5f32 && rv.curves[3u64][1u64].y == 0.25f32
+        assert rv.curves[3u64][1u64].handle == 1u32
+        assert rv.curves[3u64][0u64].handle == 2u32
+
+        let core = match core_engine_from_cmd(reopened) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let snap = match ba_core.dom.NativeEngine.snapshot(mut core) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let slabs = snap.slabs()
+        let found = Vec.new<u8>()
+        let si: u64 = 0u64
+        while si < slabs.len() {
+            let sb = slabs[si].bytes.view_of()
+            if std.bytes.starts_with(sb, b"BAVIEW01") {
+                found.push_bytes(sb)
+            }
+            si += 1u64
+        }
+        assert found.len() > 0u64
+        let curves = ba_imaging.view.ViewCurves.from_baview01(found.view_of())?
+        assert curves.film_like
+        let mapped = ba_imaging.view.ViewCurves.apply(curves, [0.5f32, 0.5f32, 0.5f32])
+        assert mapped[0u64] > 0.05f32 && mapped[0u64] < 0.45f32
+
+        let off_eng = match met_curves_engine(false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let off_core = match core_engine_from_cmd(off_eng) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let off_snap = match ba_core.dom.NativeEngine.snapshot(mut off_core) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let off_slabs = off_snap.slabs()
+        let oi: u64 = 0u64
+        while oi < off_slabs.len() {
+            assert !std.bytes.starts_with(off_slabs[oi].bytes.view_of(), b"BAVIEW01")
+            oi += 1u64
+        }
+    }
+}

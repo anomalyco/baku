@@ -282,6 +282,116 @@ priv fn et_encode_single_part_channels(
     out
 }
 
+
+priv fn et_encode_tiled_single_part_channels(
+    w: u32,
+    h: u32,
+    channels: [(str, Vec<f32>)]
+) -> Vec<u8> fails { ba_imaging.Error } {
+    let descs = Vec.with_capacity<ChannelDesc>(channels.len())
+    let ci: u64 = 0u64
+    while ci < channels.len() {
+        descs.push(ChannelDesc {
+            name: channels[ci].0.clone(),
+            sample_type: .Float,
+            p_linear: false,
+            x_sampling: 1u32,
+            y_sampling: 1u32,
+        })
+        ci += 1u64
+    }
+    let tw: u32 = 64u32
+    let th: u32 = 64u32
+    let nx = (w.to_u64() - 1u64) / tw.to_u64() + 1u64
+    let ny = (h.to_u64() - 1u64) / th.to_u64() + 1u64
+    let hdr = PartHeader {
+        name: .None,
+        part_type: .Some("tiledimage"),
+        channels: descs,
+        compression: .Uncompressed,
+        data_window: Box2i {
+            min_x: 0i32,
+            min_y: 0i32,
+            max_x: w.to_i32() - 1i32,
+            max_y: h.to_i32() - 1i32,
+        },
+        display_window: Box2i {
+            min_x: 0i32,
+            min_y: 0i32,
+            max_x: w.to_i32() - 1i32,
+            max_y: h.to_i32() - 1i32,
+        },
+        line_order: .Increasing,
+        pixel_aspect_ratio: 1.0f32,
+        screen_window_center: [0.0f32, 0.0f32],
+        screen_window_width: 1.0f32,
+        tiles: .Some(TileDesc {
+            x_size: tw,
+            y_size: th,
+            level_mode: .OneLevel,
+            rounding_mode: .Down,
+        }),
+        chunk_count: .Some((nx * ny).to_u32()),
+        chromaticities: .Some(rec709_chromaticities()),
+        time_code: .None,
+        color_interop_id: .Some(LIN_REC709_SCENE),
+        dwa_compression_level: .None,
+        view: .None,
+    }
+    let headers = Vec.with_capacity<PartHeader>(1u64)
+    headers.push(hdr)
+    let out = Vec.new<u8>()
+    let starts = write_exr_headers(headers.view_of(), mut out)?
+    let slot_table = starts[0u64]
+    let ty: u64 = 0u64
+    while ty < ny {
+        let y0 = ty * th.to_u64()
+        let remy = h.to_u64() - y0
+        let bh = if remy < th.to_u64() { remy } else { th.to_u64() }
+        let tx: u64 = 0u64
+        while tx < nx {
+            let x0 = tx * tw.to_u64()
+            let remx = w.to_u64() - x0
+            let bw = if remx < tw.to_u64() { remx } else { tw.to_u64() }
+            let payload_len = bw * bh * channels.len() * 4u64
+            if payload_len > 2147483647u64 {
+                fail ba_imaging.err("tile payload too large")
+            }
+            let start = out.len()
+            ba_imaging.push_i32_le(mut out, tx.to_i32())
+            ba_imaging.push_i32_le(mut out, ty.to_i32())
+            ba_imaging.push_i32_le(mut out, 0i32)
+            ba_imaging.push_i32_le(mut out, 0i32)
+            ba_imaging.push_u32_le(mut out, payload_len.to_u32())
+            let row: u64 = 0u64
+            while row < bh {
+                let ci2: u64 = 0u64
+                while ci2 < channels.len() {
+                    let vals = channels[ci2].1
+                    let col: u64 = 0u64
+                    while col < bw {
+                        let idx = (y0 + row) * w.to_u64() + x0 + col
+                        ba_imaging.push_f32_le(mut out, vals[idx])
+                        col += 1u64
+                    }
+                    ci2 += 1u64
+                }
+                row += 1u64
+            }
+            let chunk_index = ty * nx + tx
+            let at = slot_table + chunk_index * 8u64
+            let k: u64 = 0u64
+            while k < 8u64 {
+                out[at + k] = ((start >> (k * 8u64)) & 255u64).to_u8()
+                k += 1u64
+            }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    out
+}
+
 priv fn et_expect_verify_fail(label: str, bytes: [u8], expected: Option<[u32; 2]>) fails { ba_imaging.Error } {
     let ok = try {
         let _ = verify_exr(bytes, expected, { _ => {} })?
@@ -1987,13 +2097,16 @@ test "exr huffman interleaved long codes decode" {
 }
 
 test "verify exr rejects duplicate offsets missing coverage and invalid levels" {
-    let px = et_gradient(65u32, 1u32)
-    let bytes = encode_exr_single(px.view_of(), ExrOptions {
-        depth: .Half,
-        channels: .Rgb,
-        codec: .Zip,
-        window: ExrWindow.full(65u32, 1u32),
-    })?
+    let parts = et_gradient(65u32, 1u32)
+    let chan = Vec.with_capacity<(str, Vec<f32>)>(1u64)
+    let vals = Vec.with_capacity<f32>(65u64)
+    let pi: u64 = 0u64
+    while pi < 65u64 {
+        vals.push(parts[pi][0u64])
+        pi += 1u64
+    }
+    chan.push(("R", vals))
+    let bytes = et_encode_tiled_single_part_channels(65u32, 1u32, chan.view_of())?
     let meta = parse_exr_meta(bytes.view_of())?
     let hdr = meta.headers[0u64].clone()
     let count = expected_chunk_count(hdr)?
@@ -2309,4 +2422,76 @@ test "exr omitted optional header attributes use rust defaults" {
     assert dec.pixels[0u64][2u64] == 0.25f32
     et_expect_verify_fail("omitted lineOrder strict", bytes.view_of(), .Some([1u32, 1u32]))?
     et_expect_verify_sha_fail("omitted lineOrder sha strict", bytes.view_of(), .Some([1u32, 1u32]))?
+}
+test "encode exr scanline beauty hdr odd dims and multilayer roundtrip" {
+    let sizes: [u32; 6] = [37u32, 29u32, 1u32, 1u32, 256u32, 192u32]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let w = sizes[si * 2u64]
+        let h = sizes[si * 2u64 + 1u64]
+        let n = w.to_u64() * h.to_u64()
+        let px = Vec.with_capacity<[f32; 4]>(n)
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let fx = x.to_f32() / w.to_f32()
+                let fy = y.to_f32() / h.to_f32()
+                px.push([fx * 3.5f32 + 12.0f32, fy * 2.25f32 + 3.5f32, 0.5f32 + fx * fy, 0.75f32])
+                x += 1u32
+            }
+            y += 1u32
+        }
+        let bytes = encode_exr_beauty(px.view_of(), .Float, .Zip, ExrWindow.full(w, h))?
+        assert ba_imaging.read_u32_le(bytes.view_of(), 4u64) == 2u32
+        let meta = parse_exr_meta(bytes.view_of())?
+        assert meta.version_flags == 2u32
+        assert !meta.is_tiled && !meta.is_multipart
+        let hdr = meta.headers[0u64].clone()
+        assert hdr.tiles is .None
+        assert hdr.part_type is .None
+        assert hdr.channels.len() == 4u64
+        assert hdr.channels[0u64].name == "beauty.A"
+        assert hdr.channels[1u64].name == "beauty.B"
+        assert hdr.channels[2u64].name == "beauty.G"
+        assert hdr.channels[3u64].name == "beauty.R"
+        assert expected_chunk_count(hdr)? == (h.to_u64() - 1u64) / 16u64 + 1u64
+        let dec = read_exr_rgba_from_bytes(bytes.view_of(), .None)?
+        assert dec.width == w && dec.height == h && dec.has_alpha
+        assert dec.layer is .Some(bl) && bl == "beauty"
+        et_check_pixel_list("scanline beauty ${w}x${h}", dec.pixels.view_of(), px.view_of())?
+        let info = verify_exr(bytes.view_of(), .Some([w, h]), { _ => {} })?
+        assert info.display_size[0u64] == w && info.display_size[1u64] == h
+        assert info.channel_count == 4u64 && info.alpha
+        let single_bytes = encode_exr_single(px.view_of(), ExrOptions {
+            depth: .Float,
+            channels: .Rgba,
+            codec: .Zip,
+            window: ExrWindow.full(w, h),
+        })?
+        assert ba_imaging.read_u32_le(single_bytes.view_of(), 4u64) == 2u32
+        let smeta = parse_exr_meta(single_bytes.view_of())?
+        assert !smeta.is_tiled && !smeta.is_multipart
+        assert smeta.headers[0u64].tiles is .None
+        let sdec = read_exr_rgba_from_bytes(single_bytes.view_of(), .None)?
+        et_check_pixel_list("scanline single ${w}x${h}", sdec.pixels.view_of(), px.view_of())?
+        si += 1u64
+    }
+
+    let passes = Vec.with_capacity<ExrPass>(2u64)
+    passes.push(et_rgba_pass_n("beauty", 256u64))
+    passes.push(et_rgba_pass_n("depth", 256u64))
+    let multi = encode_exr_multilayer(passes.view_of(), .Float, .Zip, ExrWindow.full(16u32, 16u32))?
+    let mmeta = parse_exr_meta(multi.view_of())?
+    assert mmeta.is_multipart && !mmeta.is_tiled
+    assert mmeta.headers.len() == 2u64
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let mhdr = mmeta.headers[mi].clone()
+        assert mhdr.tiles is .None
+        assert mhdr.part_type is .Some(tn) && tn == "scanlineimage"
+        mi += 1u64
+    }
+    let mdec = read_exr_rgba_from_bytes(multi.view_of(), .Some("depth"))?
+    assert mdec.width == 16u32 && mdec.height == 16u32
 }

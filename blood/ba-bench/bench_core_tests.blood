@@ -514,3 +514,69 @@ test "capture_returns_a_usable_writer" {
         w.close()
     }
 }
+
+test "baimaging scanline exr decodes in bench and commands img codec" {
+    provide { std.sys.Host, ba_host.ImagingSvcLive } {
+        let sizes: [u32; 6] = [37u32, 29u32, 1u32, 1u32, 256u32, 192u32]
+        let si: u64 = 0u64
+        while si < 3u64 {
+            let w = sizes[si * 2u64]
+            let h = sizes[si * 2u64 + 1u64]
+            let img = ba_commands.codec.img.RgbaF32.new(w, h)
+            let y: u32 = 0u32
+            while y < h {
+                let x: u32 = 0u32
+                while x < w {
+                    let fx = x.to_f32() / w.to_f32()
+                    let fy = y.to_f32() / h.to_f32()
+                    img.set_px(x, y, [fx * 3.5f32 + 12.0f32, fy * 2.25f32 + 3.5f32, 0.5f32 + fx * fy, 0.75f32])
+                    x += 1u32
+                }
+                y += 1u32
+            }
+            let enc = match ba_commands.svc.media.ImagingSvc.encode_exr_beauty(img, false, true) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return }
+            }
+            assert enc[4u64] == 2u8 && enc[5u64] == 0u8 && enc[6u64] == 0u8 && enc[7u64] == 0u8
+            let dec = exr_decode_bytes(enc.view_of())?
+            assert dec.is_scanline && dec.is_single_part && dec.is_zip16
+            assert dec.width == w && dec.height == h
+            let .Some(rvals) = dec.channel("beauty.R") else { assert false; return }
+            let .Some(gvals) = dec.channel("beauty.G") else { assert false; return }
+            assert rvals.len() == w.to_u64() * h.to_u64()
+            assert std.f32.abs(rvals[0u64] - 12.0f32) < 1e-4f32
+            assert std.f32.abs(gvals[0u64] - 3.5f32) < 1e-4f32
+            let last = rvals.len() - 1u64
+            let last_px = img.get_px(w - 1u32, h - 1u32)
+            assert std.f32.abs(rvals[last] - last_px[0u64]) < 1e-4f32
+            let cdec = match ba_commands.codec.img.decode_exr_rgba(enc.view_of()) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return }
+            }
+            assert cdec.width == w && cdec.height == h
+            let c0 = cdec.get_px(0u32, 0u32)
+            assert std.f32.abs(c0[0u64] - 12.0f32) < 1e-4f32
+            assert std.f32.abs(c0[1u64] - 3.5f32) < 1e-4f32
+            let clast = cdec.get_px(w - 1u32, h - 1u32)
+            assert std.f32.abs(clast[0u64] - last_px[0u64]) < 1e-4f32
+
+            let enc_single = match ba_commands.svc.media.ImagingSvc.encode_exr(img, false, true) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return }
+            }
+            assert enc_single[4u64] == 2u8 && enc_single[5u64] == 0u8
+            let sdec = exr_decode_bytes(enc_single.view_of())?
+            assert sdec.is_scanline && sdec.is_single_part && sdec.is_zip16
+            let .Some(sr) = sdec.channel("R") else { assert false; return }
+            assert std.f32.abs(sr[0u64] - 12.0f32) < 1e-4f32
+            let c_single = match ba_commands.codec.img.decode_exr_rgba(enc_single.view_of()) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return }
+            }
+            let cs0 = c_single.get_px(0u32, 0u32)
+            assert std.f32.abs(cs0[0u64] - 12.0f32) < 1e-4f32
+            si += 1u64
+        }
+    }
+}

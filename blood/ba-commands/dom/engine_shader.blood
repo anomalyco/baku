@@ -1243,12 +1243,12 @@ priv fn ds_fill_node_sockets(mut e: NativeEngine, mut node: ShaderNode, idname: 
     }
     if idname == "ShaderNodeRGB" || idname == "CompositorNodeRGB" {
         ds_out_c(mut e, mut node, "Color")
-        node.outputs[0].default_value = ba_commands.jv.f32_4_v([0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        node.outputs[0].default_value = ba_commands.jv.f32_4_v([0.8f32, 0.8f32, 0.8f32, 1.0f32])
         return
     }
     if idname == "ShaderNodeValue" || idname == "CompositorNodeValue" {
         ds_out_f(mut e, mut node, "Value")
-        node.outputs[0].default_value = ba_commands.jv.f32_v(0.5f32)
+        node.outputs[0].default_value = ba_commands.jv.f32_v(0.0f32)
         return
     }
     if idname == "ShaderNodeInvert" {

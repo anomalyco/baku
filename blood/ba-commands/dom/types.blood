@@ -1711,6 +1711,45 @@ pub fn TimeMarkerData.new(name: str, frame: i32) -> TimeMarkerData {
     TimeMarkerData { name: name.clone(), frame: frame, camera: .None, select: false }
 }
 
+/// A point of the scene view curve mapping. `handle` matches ba_ffi's
+/// BaCurvePoint handles: 0 AUTO, 1 AUTO_CLAMPED, 2 VECTOR.
+@derive(Copy)
+pub struct SceneCurvePoint {
+    pub x: f32
+    pub y: f32
+    pub handle: u32
+}
+
+pub fn SceneCurvePoint.new(x: f32, y: f32, handle: u32) -> SceneCurvePoint {
+    SceneCurvePoint { x: x, y: y, handle: handle }
+}
+
+/// Baked source data for Blender's `view_settings.curve_mapping`: red, green,
+/// blue and combined curves plus the level scaling. Empty curves are straight lines.
+pub struct SceneViewCurves {
+    pub film_like: bool
+    pub extrapolate: bool
+    pub curves: [Vec<SceneCurvePoint>; 4]
+    pub black_level: [f32; 3]
+    pub white_level: [f32; 3]
+}
+
+pub fn SceneViewCurves.default() -> SceneViewCurves {
+    let curves: [Vec<SceneCurvePoint>; 4] = [
+        Vec.new<SceneCurvePoint>(),
+        Vec.new<SceneCurvePoint>(),
+        Vec.new<SceneCurvePoint>(),
+        Vec.new<SceneCurvePoint>()
+    ]
+    SceneViewCurves {
+        film_like: false,
+        extrapolate: true,
+        curves: curves,
+        black_level: [0.0f32, 0.0f32, 0.0f32],
+        white_level: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
 pub struct SceneColorSettings {
     pub display_device: str
     pub view_transform: str
@@ -1721,6 +1760,7 @@ pub struct SceneColorSettings {
     pub whitebalance_temp: f32
     pub whitebalance_tint: f32
     pub use_curve_mapping: bool
+    pub view_curves: Option<SceneViewCurves>
 }
 
 pub fn SceneColorSettings.default_settings() -> SceneColorSettings {
@@ -1733,7 +1773,8 @@ pub fn SceneColorSettings.default_settings() -> SceneColorSettings {
         use_whitebalance: false,
         whitebalance_temp: 6500.0f32,
         whitebalance_tint: 10.0f32,
-        use_curve_mapping: false
+        use_curve_mapping: false,
+        view_curves: .None
     }
 }
 

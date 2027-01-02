@@ -1749,6 +1749,41 @@ priv fn dtc_make_worlds(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
     .Ok(())
 }
 
+priv fn dtc_view_curves_from_dom(v: ba_commands.dom.SceneViewCurves) -> Result<ba_core.blend_bridge.world_view.ViewCurves, str> {
+    let curves: [Vec<ba_core.blend_bridge.world_view.ViewCurvePoint>; 4] = [
+        Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>(),
+        Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>(),
+        Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>(),
+        Vec.new<ba_core.blend_bridge.world_view.ViewCurvePoint>()
+    ]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let src = v.curves[ci]
+        let pts = Vec.with_capacity<ba_core.blend_bridge.world_view.ViewCurvePoint>(src.len())
+        let pi: u64 = 0u64
+        while pi < src.len() {
+            let p = src[pi]
+            let handle: ba_core.blend_bridge.world_view.CurveHandle = match p.handle {
+                0u32 => .Auto,
+                1u32 => .AutoClamped,
+                2u32 => .Vector,
+                _ => return .Err("unknown view curve handle ${p.handle}"),
+            }
+            pts.push(ba_core.blend_bridge.world_view.ViewCurvePoint { x: p.x, y: p.y, handle: handle })
+            pi += 1u64
+        }
+        curves[ci] = pts
+        ci += 1u64
+    }
+    .Ok(ba_core.blend_bridge.world_view.ViewCurves {
+        film_like: v.film_like,
+        extrapolate: v.extrapolate,
+        curves: curves,
+        black_level: v.black_level,
+        white_level: v.white_level
+    })
+}
+
 priv fn dtc_apply_scene(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, refs: dtc_Refs, scene_h: ba_core.dom.Handle) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
     let count = doc.scenes.len()
     if count == 0u64 { return .Ok(()) }
@@ -1869,7 +1904,19 @@ priv fn dtc_apply_scene(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
     dtc_try_bool(mut eng, scene_h, "view_settings.use_white_balance", col.use_whitebalance)
     dtc_try_f32(mut eng, scene_h, "view_settings.white_balance_temperature", col.whitebalance_temp)
     dtc_try_f32(mut eng, scene_h, "view_settings.white_balance_tint", col.whitebalance_tint)
-    dtc_try_bool(mut eng, scene_h, "view_settings.use_curve_mapping", col.use_curve_mapping)
+    if col.use_curve_mapping {
+        match col.view_curves {
+            .Some(vc) => {
+                let cv = dtc_view_curves_from_dom(vc)?
+                dtc_e(eng.set_view_curves(scene_h, .Some(cv)))?
+            },
+            .None => {
+                dtc_try_bool(mut eng, scene_h, "view_settings.use_curve_mapping", true)
+            },
+        }
+    } else {
+        dtc_try_bool(mut eng, scene_h, "view_settings.use_curve_mapping", false)
+    }
     if sc.use_nodes {
         if sc.compositor_tree is .Some(ct) {
             let tname = if ct.name.len() > 0u64 { ct.name.clone() } else { "Compositing Nodetree".clone() }

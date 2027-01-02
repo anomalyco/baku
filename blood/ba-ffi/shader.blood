@@ -275,6 +275,9 @@ priv fn shader_input_alias(ty: str, key: str) -> str {
     if ty == "rgb_curves" {
         if k == "color" { return "value".clone() }
     }
+    if ty == "color" {
+        if k == "color" { return "value".clone() }
+    }
     if ty == "vector_curves" {
         if k == "vector" { return "value".clone() }
     }
@@ -1107,7 +1110,11 @@ priv fn shader_val_coerce(item_ty: str, tag: u32, move val: ShaderVal) -> Option
         } else {
             .None
         },
-        .Vec4 { v } => .None,
+        .Vec4 { v } => if tag == 6u32 && (item_ty == "Color" || item_ty == "Vector") {
+            .Some(.Vec4 { v: v })
+        } else {
+            .None
+        },
     }
 }
 

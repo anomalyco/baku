@@ -1732,6 +1732,12 @@ pub fn extract_color_settings(
     return ba_core.blend_bridge.world_settings.extract_color_settings(file)
 }
 
+pub fn extract_view_curves(
+    file: ba_blend.Blend,
+) -> Option<ba_core.blend_bridge.world_view.ViewCurves> {
+    return ba_core.blend_bridge.world_view.extract_view_curves(file)
+}
+
 pub fn set_view_curves(mut scene: ba_scene_graph.Scene, move baked: Vec<u8>) {
     ba_core.blend_bridge.world_view.set_view_curves(mut scene, move baked)
 }
