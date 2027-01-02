@@ -84,23 +84,49 @@ priv fn wk_outbox_sent(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>, task
 priv fn wk_outbox_mark_sent(slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>, task_id: u64, lease_token: u64) {
     let _ = std.sync.Shared.with_mutex(slot, { mut s => { s.sent_outbox.push((task_id, lease_token)); true } })
 }
+priv fn wk_outbox_entry_meta(outbox: Outbox, e: OutboxEntry) -> CompleteMeta needs { std.sys.Fs } {
+    match Outbox.meta_bytes(outbox, e.clone()) {
+        .Some(raw) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m, .Err(_) => wk_outbox_meta(e.clone()) },
+        .None => wk_outbox_meta(e.clone()),
+    }
+}
+priv fn wk_sync_outbox_gen(outbox: Outbox, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>) needs { std.sys.Fs } {
+    let cur_gen = std.sync.Shared.with_mutex(slot, { s => s.home_boot_gen })
+    let entries = Outbox.list(outbox); let old_n = 0u64
+    if cur_gen != 0u64 {
+        for i in 0..entries.len() {
+            let m = wk_outbox_entry_meta(outbox, entries[i].clone())
+            if m.home_gen != cur_gen { old_n = old_n + 1u64 }
+        }
+    }
+    let _ = std.sync.Shared.with_mutex(slot, { mut s => {
+        s.outbox_frames = entries.len(); s.outbox_ready = true
+        if s.home_boot_gen == cur_gen { s.old_ob_count = old_n; s.old_ob_checked_gen = cur_gen }
+        true } })
+}
 priv fn wk_flush_outbox(net: NetHandle, home_id: [u8; 32], outbox: Outbox,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>, slot: view std.sync.Shared<std.sync.Mutex<wk_Slot>>)
     needs { std.sys.Fs, std.sys.Clock } {
+    let cur_gen = std.sync.Shared.with_mutex(slot, { s => s.home_boot_gen })
     let entries = Outbox.list(outbox)
     for i in 0..entries.len() {
         if wk_flag(stop) { break }
         let e = entries[i].clone()
         if wk_outbox_sent(slot, e.task_id, e.lease_token) { continue }
+        let meta = wk_outbox_entry_meta(outbox, e.clone())
+        if cur_gen != 0u64 && meta.home_gen != cur_gen {
+            // Prior Home boot generation: Home rejects on home_gen without reading CAS, so skip
+            // uploading pixels (prevents a smaller post-restart CAS budget from stalling drain).
+            wk_push_post(slot, wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token,
+                outputs: Vec.new<WireBlob>(), meta: meta, from_outbox: true })
+            wk_outbox_mark_sent(slot, e.task_id, e.lease_token)
+            continue
+        }
         let path = Outbox.data_path(outbox, e.clone())
         let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
         let .Some(data) = data_opt else { continue }
         match swarm_push_bytes(net, home_id, data.view_of(), stop) {
             .Ok(digest) => {
-                let meta = match Outbox.meta_bytes(outbox, e.clone()) {
-                    .Some(raw) => match complete_meta_decode(raw.view_of()) { .Ok(m) => m, .Err(_) => wk_outbox_meta(e.clone()) },
-                    .None => wk_outbox_meta(e.clone()),
-                }
                 let outputs = Vec.new<WireBlob>(); outputs.push(WireBlob { digest: digest, size: e.len })
                 wk_push_post(slot, wk_Post.Complete { task_id: e.task_id, lease_token: e.lease_token, outputs: outputs, meta: meta, from_outbox: true })
                 wk_outbox_mark_sent(slot, e.task_id, e.lease_token)

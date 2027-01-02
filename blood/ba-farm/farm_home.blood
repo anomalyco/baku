@@ -203,13 +203,12 @@ priv fn hm_unpin_uploads(cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, ou
         let _ = std.sync.Shared.with_mutex(cas, { mut c => c.unpin_chunk(d, owner.clone()) }) } }
 priv fn hm_job_revoke_prepare(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     auth: view std.sync.Shared<std.sync.Mutex<SwarmAuthState>>, job_id: u64) -> hm_JobRev {
-    let run_id: Option<Id16> = .None; let last_issued = 0u64; let allowed = Vec.new<[u8; 32]>(); let peers = Vec.new<[u8; 32]>()
+    let run_id: Option<Id16> = .None; let last_issued = 0u64; let peers = Vec.new<[u8; 32]>()
     let _ = std.sync.Shared.with_mutex(broker, { st =>
         for i in 0..st.runs.len() {
-            if st.runs[i].job_id == job_id { run_id = .Some(st.runs[i].run_id); last_issued = st.runs[i].swarm_last_issued
-                allowed = st.runs[i].allowed_peers.clone(); break } }
+            if st.runs[i].job_id == job_id { run_id = .Some(st.runs[i].run_id); last_issued = st.runs[i].swarm_last_issued; break } }
         for i in 0..st.peers.len() {
-            let p = st.peers[i].clone(); if p.connected && !st.revoked_peers.contains(p.id) && (allowed.len() == 0u64 || allowed.contains(p.id)) { peers.push(p.id) }
+            let p = st.peers[i].clone(); if p.connected && !st.revoked_peers.contains(p.id) { peers.push(p.id) }
         }; true })
     let issued = last_issued
     let _ = std.sync.Shared.with_mutex(auth, { mut a =>
@@ -554,9 +553,10 @@ priv fn hm_ctrl_entry(move a: hm_CtrlArg) -> ()
                             .FailTask { task_id, lease_token, failure_tag, code, detail } => {
                                 let kind = hm_failure_kind(failure_tag)
                                 let (fo, evs) = std.sync.Shared.with_mutex(broker, { mut st => broker_fail_task(mut st, peer, task_id, lease_token, kind, code, detail, now_ms) })
-                                let _ = fo; let ex_jobs = broker_revoke_peer_task_cas(broker, cas, peer, task_id)
-                                for jid in ex_jobs.clone() { hm_revoke_swarm_job(net, broker, auth, jid) }
-                                if ex_jobs.len() > 0u64 { broker_reissue_swarm_grants(net, broker, auth, ex_jobs.view_of()) }
+                                if fo == .Requeued || fo == .StillRunningHedge || fo == .TaskFailed {
+                                    let ex_jobs = broker_revoke_peer_task_cas(broker, cas, peer, task_id)
+                                    for jid in ex_jobs.clone() { hm_revoke_swarm_job(net, broker, auth, jid) }
+                                    if ex_jobs.len() > 0u64 { broker_reissue_swarm_grants(net, broker, auth, ex_jobs.view_of()) } }
                                 hm_after_events(net, broker, cas, auth, evs, now_ms)
                                 let _ = home_publish_status_now(broker, cfg.paths.clone(), cfg.pid); dirty = true },
                             .CacheReport { eviction_gen, used_bytes, budget_bytes, digests } => {

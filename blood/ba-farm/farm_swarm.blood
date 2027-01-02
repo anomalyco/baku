@@ -429,7 +429,7 @@ priv fn sw_try_get_manifest(net: NetHandle, peer_id: [u8; 32], routes: Vec<Route
                 if !ct_eq_32(digest, req.manifest_digest) { net.stream_reset(sid); return .Ok(.None) }
                 if !have_total {
                     let over = match max_bytes { .Some(mb) => tl > mb, .None => false }
-                    let len_bad = req.manifest_len > 0u64 && tl != req.manifest_len
+                    let len_bad = req.manifest_len < 64u64 || tl != req.manifest_len
                     if tl < 64u64 || (tl - 64u64) % 40u64 != 0u64 || over || len_bad { net.stream_reset(sid); return .Ok(.None) }
                     have_total = true; total_len = tl
                 } else if total_len != tl { net.stream_reset(sid); return .Ok(.None) }

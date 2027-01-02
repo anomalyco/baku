@@ -49,7 +49,7 @@ pub struct BrokerState {
     pub sched: Scheduler, pub peers: Vec<BrokerPeer>, pub grants: Vec<CloudGrant>, pub permits: Vec<CloudPermit>,
     pub waiters: Vec<BrokerWaiter>, pub runs: Vec<BrokerRun>, pub cloud_summary: CloudStatusSummary, pub reason: Option<str>,
     pub stale_rejections: u64, pub cache_used_bytes: u64, pub cache_budget_bytes: u64, pub cache_chunks: u64,
-    pub cache_evictions: u64, pub revoked_peers: Vec<[u8; 32]>, pub changed_seq: u64, pub last_unix_s: u64 = 0u64, pub boot_gen: u64 = 0u64, pub home_persisting: Option<(u64, u64)> = .None,
+    pub cache_evictions: u64, pub revoked_peers: Vec<[u8; 32]>, pub changed_seq: u64, pub last_unix_s: u64 = 0u64, pub boot_gen: u64 = 0u64, pub home_persisting: Vec<(u64, u64)> = Vec.new<(u64, u64)>(),
 }
 pub struct BrokerTickOut {
     pub events: Vec<SchedEvent>, pub revoked_peers: Vec<[u8; 32]>, pub offline_peers: Vec<[u8; 32]>,
@@ -639,7 +639,7 @@ pub fn broker_tick(mut st: BrokerState, now_ms: u64, now_s: u64) -> BrokerTickOu
             st.sched.disconnect_worker(p.id, now_ms)
         }
     }
-    if st.home_persisting is .Some(hp) { let _ = st.sched.heartbeat(st.home_id, hp.0, hp.1, TaskProgress { phase: .Uploading, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 1u64 }, now_ms) }
+    for hp in st.home_persisting.clone() { let _ = st.sched.heartbeat(st.home_id, hp.0, hp.1, TaskProgress { phase: .Uploading, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 1u64 }, now_ms) }
     let tevs = st.sched.tick(now_ms); for i in 0..tevs.len() { out.events.push(tevs[i]) }
     for i in 0..st.peers.len() {
         let p = st.peers[i].clone()

@@ -116,7 +116,8 @@ int ba_farmos_win_peer_same_user(SOCKET s, uint32_t *out_pid) {
     if (WSAIoctl(s, SIO_AF_UNIX_GETPEERPID, NULL, 0u, &pid, (DWORD)sizeof(pid), &bytes, NULL, NULL) != 0) {
         return 0;
     }
-    if (bytes < (DWORD)sizeof(pid) || pid == 0u) return 0;
+    /* Windows afunix.sys sets pid and returns 0 while leaving lpcbBytesReturned == 0. */
+    if (pid == 0u) return 0;
     HANDLE peer = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
     if (!peer) return 0;
     TOKEN_USER *self_u = win_proc_token_user(GetCurrentProcess());

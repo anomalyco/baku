@@ -134,7 +134,18 @@ pub fn broker_resolve_start_peers(st: BrokerState, trust: view std.sync.Shared<s
     peers
 }
 
-pub fn broker_set_home_persisting(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-    lease: Option<(u64, u64)>) {
-    let _ = std.sync.Shared.with_mutex(broker, { mut st => { st.home_persisting = lease; true } })
+pub fn broker_home_persist_set(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    task_id: u64, token: u64, active: bool) {
+    let _ = std.sync.Shared.with_mutex(broker, { mut st => {
+        if active { st.home_persisting.push((task_id, token)) }
+        else { st.home_persisting.retain { p => !(p.0 == task_id && p.1 == token) } }
+        true } })
+}
+
+pub fn broker_pin_manifest_len(pin: RemoteScenePin) -> Option<u64> {
+    if pin.manifest_descriptor.len() < 64u64 { return .None }
+    match cas_decode_manifest(pin.manifest_descriptor.view_of()) {
+        .Ok(m) => if ct_eq_32(m.digest, pin.manifest_sha256.raw) { .Some(pin.manifest_descriptor.len()) } else { .None },
+        .Err(_) => .None,
+    }
 }

@@ -306,6 +306,7 @@ pub fn RenderPool.render_frame(mut pool: RenderPool, req: ExecRenderReq, cancel:
         .Ok(_) => {},
         .Err(e) => { ec_pool_drop(mut pool); return .Err(ec_fail(.Fatal, "worker_render_failed", "rendered frame validation failed: ${e.message}")) }, }
     if pool.shader_stage.len() > 0u64 && pool.cache_root.len() > 0u64 { shader_cache_commit(pool.cache_root.clone(), pool.shader_stage.clone()) }
+    if !retain { ec_pool_drop(mut pool) }
     ec_progress(progress, .Executing, 1u64, 1u64)
     let render_ms = sat_sub_u64(times.1, times.0) / 1000u64
     let format_name = ec_format_name(req.file_format.clone(), bytes.view_of()); let digest = sha256_bytes(bytes.view_of())

@@ -188,7 +188,7 @@ priv fn ips_frame_elapsed(broker: view std.sync.Shared<std.sync.Mutex<BrokerStat
             let pr = st.runs[i].provenance.clone(); for j in 0..pr.len() { if pr[j].frame == frame { out = pr[j].elapsed_ms } } } }; out } }) }
 priv fn ips_complete_home(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>, cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, net: NetHandle, run_id: Id16,
     recipe: Recipe, task_id: u64, token: u64, sha: [u8; 32], image: [u8], elapsed_ms: u64, owner: str) -> Result<(), FarmError> needs { std.sys.Fs, std.sys.Clock } {
-    broker_set_home_persisting(broker, .Some((task_id, token))); defer broker_set_home_persisting(broker, .None)
+    broker_home_persist_set(broker, task_id, token, true); defer broker_home_persist_set(broker, task_id, token, false)
     let len = image.len(); ips_store_frame_blob(broker, run_id, sha, image)?; let bres = std.sync.Shared.with_mutex(cas, { mut c => c.put_chunk(image, Option.Some(owner.clone())) })
     let bdig: [u8; 32] = match bres { .Ok(p) => p.0, .Err(_) => [0u8; 32] }
     let dims = recipe.dimensions(); let (wdt, hgt) = match dims { .Some(p) => p, .None => (recipe.width, recipe.height) }
@@ -558,7 +558,7 @@ priv fn ips_h_start_remote(broker: view std.sync.Shared<std.sync.Mutex<BrokerSta
     let run_id = Id16 { raw: rand_bytes_16() }; let owner = "run-${hex_16(run_id.raw)}"; let cloud_only = false
     match permit { .Some(p) => if p.skip_home || p.cloud_only { cloud_only = true }, .None => {} }
     let pid_opt: Option<Id16> = match permit { .Some(p) => .Some(p.permit_id), .None => .None }
-    let pmlen = if pin.manifest_descriptor.len() >= 64u64 { pin.manifest_descriptor.len() } else { 0u64 }
+    let .Some(pmlen) = broker_pin_manifest_len(pin.clone()) else { return ips_bfi_refused(fd, "invalid_request", "BRSP0001 scene pin missing valid manifest descriptor", "") }
     let start = std.sync.Shared.with_mutex(broker, { mut st => { let fp = broker_resolve_start_peers(st, trust, spec.session.clone(), pid_opt, req.generation, now_unix_s())
         let sr = broker_start_pinned_remote(mut st, run_id, spec.clone(), rspec, pin.manifest_sha256.raw, pin.logical_bytes, pin.meta.file_format.clone(), pin.seeder_id.raw, fp, cloud_only, false, now_mono_ms())
         if sr is .Ok(j) { for i in 0..st.runs.len() { if st.runs[i].job_id == j { st.runs[i].manifest_len = pmlen } } }; sr } })
@@ -601,9 +601,9 @@ priv fn ips_h_pull_scene(broker: view std.sync.Shared<std.sync.Mutex<BrokerState
             (st.home_id, st.epoch, sid, routes, epoch, cluster) } })
         if hash32_is_zero(Hash32 { raw: info.2 }) { return ips_bfi_refused(fd, "remote_seeder_unavailable",
             "pinned seeder is not online", "Re-run the cloud bake or use a scratch volume.") }
+        let .Some(pmlen) = broker_pin_manifest_len(pin.clone()) else { return ips_bfi_refused(fd, "invalid_request", "BRSP0001 scene pin missing valid manifest descriptor", "") }
         let hints = Vec.new<PeerRouteHint>(); hints.push(PeerRouteHint { peer_id: info.2, epoch: info.4, cluster_id: info.5, routes: info.3.clone() })
-        let freq = SwarmFetchReq { job_id: 0u64, manifest_digest: manifest, home_id: info.0, self_epoch: info.1, self_cluster: "".clone(), is_gateway: false,
-            is_remote_only: true, pin_owner: owner.clone(), shared_cas_dir: .None, peers: hints, grant_bytes: Vec.new<u8>(), grant_issued: 0u64, peer_idle_ms: 0u64, manifest_len: if pin.manifest_descriptor.len() >= 64u64 { pin.manifest_descriptor.len() } else { 0u64 } }
+        let freq = SwarmFetchReq { job_id: 0u64, manifest_digest: manifest, home_id: info.0, self_epoch: info.1, self_cluster: "".clone(), is_gateway: false, is_remote_only: true, pin_owner: owner.clone(), shared_cas_dir: .None, peers: hints, grant_bytes: Vec.new<u8>(), grant_issued: 0u64, peer_idle_ms: 0u64, manifest_len: pmlen }
         let progress = std.sync.Shared.new_mutex(TaskProgress { phase: .Staging, bytes_done: 0u64, bytes_total: 0u64, units_done: 0u64, units_total: 0u64 })
         let fres = swarm_fetch_manifest(net, cas, auth, freq, stop, progress); std.sync.Shared.release_mutex(move progress)
         match fres { .Ok(_) => {}, .Err(e) => { ips_unpin(cas, owner.clone()); return ips_bfi_refused(fd, ips_reason(e.kind), e.message, e.fix) } } }

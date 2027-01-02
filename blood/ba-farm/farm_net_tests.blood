@@ -1479,7 +1479,8 @@ test "net_loopback_control_and_swarm_p2p" {
         peers.push(PeerRouteHint { peer_id: idB, epoch: 1u64, cluster_id: "".clone(), routes: addrB.routes.clone() })
         let req = SwarmFetchReq { job_id: 5u64, manifest_digest: manifest, home_id: idB, self_epoch: 1u64,
             self_cluster: "".clone(), is_gateway: false, is_remote_only: false, pin_owner: "job-5".clone(),
-            shared_cas_dir: .None, peers: peers, grant_bytes: Vec.new<u8>(), grant_issued: 0u64, peer_idle_ms: 5000u64 }
+            shared_cas_dir: .None, peers: peers, grant_bytes: Vec.new<u8>(), grant_issued: 0u64, peer_idle_ms: 5000u64,
+            manifest_len: std.sync.Shared.with_mutex(cas_b_sh, { c => match c.get_manifest_bytes(manifest) { .Ok(b) => b.len(), .Err(_) => 0u64 } }) }
         let fetch_res = swarm_fetch_manifest(hA, cas_a_sh, auth_a_sh, req, cancel_a_sh, progress_sh)?
         let m_got = fetch_res.0
         let stats = fetch_res.1

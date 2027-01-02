@@ -606,7 +606,7 @@ priv fn bka_peer_still_needs_manifest(st: BrokerState, peer: [u8; 32], md: [u8; 
 }
 pub fn broker_revoke_run_cas(broker: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     cas: view std.sync.Shared<std.sync.Mutex<CasStore>>, run_id: Id16) {
-    let drops = std.sync.Shared.with_mutex(broker, { st =>
+    let _ = std.sync.Shared.with_mutex(broker, { st =>
         let out = Vec.new<([u8; 32], [u8; 32])>()
         for i in 0..st.runs.len() {
             if !id16_eq(st.runs[i].run_id, run_id) { continue }
@@ -618,10 +618,9 @@ pub fn broker_revoke_run_cas(broker: view std.sync.Shared<std.sync.Mutex<BrokerS
                 }
             }
         }
-        out })
-    if drops.len() == 0u64 { return }
-    let _ = std.sync.Shared.with_mutex(cas, { mut c =>
-        for i in 0..drops.len() { c.revoke_manifest_for_peer(drops[i].0, drops[i].1) }; true })
+        if out.len() > 0u64 { let _ = std.sync.Shared.with_mutex(cas, { mut c =>
+            for i in 0..out.len() { c.revoke_manifest_for_peer(out[i].0, out[i].1) }; true }) }
+        true })
 }
 pub fn broker_unhost_session_peer(mut st: BrokerState, session: str, peer: [u8; 32], now_ms: u64) -> (Vec<u64>, Vec<[u8; 32]>, Vec<SchedEvent>) {
     let jobs = Vec.new<u64>(); let cands = Vec.new<[u8; 32]>(); let evs = Vec.new<SchedEvent>()
